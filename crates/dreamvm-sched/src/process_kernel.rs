@@ -1837,6 +1837,71 @@ impl ProcessKernel {
     pub(crate) fn drain_native_process_signals(&mut self, pid: &ErlPid) -> bool {
         let mut progressed = false;
         loop {
+            // A socket can be handed to a Rust host, lifecycle-only process, or
+            // fiber. Those owners have no Dispatcher slot, so advance the same
+            // arrival-positioned HTTP charlist builder here. One invocation
+            // performs at most one bounded slice; the scheduler wrapper
+            // re-publishes a wake while construction remains.
+            let deferred = self
+                .table
+                .get_mut(pid)
+                .and_then(|process| process.inbox.take_next_deferred_message_signal());
+            if let Some((index, id)) = deferred {
+                progressed = true;
+                #[cfg(feature = "unsafe-arena")]
+                #[allow(unsafe_code)]
+                let arena_guard = self.table.get_mut(pid).map(|process| {
+                    // SAFETY: this owner-thread drain exclusively owns the
+                    // parked process for the duration of the builder slice.
+                    unsafe { process.heap.install_arena() }
+                });
+                let step = self
+                    .table
+                    .get_mut(pid)
+                    .and_then(|process| process.resume_deferred_message_builder(id));
+                #[cfg(feature = "unsafe-arena")]
+                drop(arena_guard);
+                match step {
+                    Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
+                        if let Some(process) = self.table.get_mut(pid) {
+                            process.reductions =
+                                process.reductions.saturating_add(u64::from(reductions));
+                            process
+                                .inbox
+                                .restore_signal_in_place(index, Signal::DeferredMessage { id });
+                        }
+                        break;
+                    }
+                    Some(dreamvm_error::DeferredMessageBuildStep::Complete {
+                        messages,
+                        reductions,
+                        off_heap,
+                    }) => {
+                        let traces = messages.clone();
+                        if let Some(process) = self.table.get_mut(pid) {
+                            process.reductions =
+                                process.reductions.saturating_add(u64::from(reductions));
+                            process.finish_deferred_message_builder(id);
+                            process
+                                .inbox
+                                .convert_signal_in_place_many(index, messages, off_heap);
+                        }
+                        for message in &traces {
+                            self.table.trace_message_enqueued(pid, message);
+                        }
+                        if reductions > 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    None => {
+                        if let Some(process) = self.table.get_mut(pid) {
+                            process.discard_signal_slot(index);
+                        }
+                        continue;
+                    }
+                }
+            }
             let signal = self
                 .table
                 .get_mut(pid)
@@ -2084,15 +2149,19 @@ impl ProcessKernel {
     ) -> Option<dreamvm_gc::GcStats> {
         let (process, pending_dist_roots) = self.table.get_mut_with_pending_dist_roots(pid);
         let process = process?;
+        let deferred_message_roots_len = process.deferred_message_root_count();
         let process_heap = &mut process.heap;
         let mut roots = dreamvm_gc::Rootset::with_capacity(
-            process.inbox.message_len() + pending_dist_roots.len() + 4,
+            process.inbox.message_len() + deferred_message_roots_len + pending_dist_roots.len() + 4,
         );
         roots.extend(process.inbox.roots_mut());
         for pending in process.pending_apply_fun.iter_mut() {
             roots.extend(pending.term_roots_mut());
         }
         if let Some(rare) = process.rare.as_deref_mut() {
+            for builder in rare.deferred_message_builders.values_mut() {
+                roots.extend(builder.term_roots_mut());
+            }
             for (key, value) in rare.pending_pdict_writes.iter_mut() {
                 roots.push(key);
                 roots.push(value);
@@ -2127,6 +2196,16 @@ impl ProcessKernel {
         let mut progressed = false;
         let mut fatal_exits = Vec::new();
         for host in &mut self.rust_hosts {
+            if self
+                .table
+                .get(host.pid())
+                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+            {
+                // The placeholder is a mailbox ordering barrier. Later native
+                // messages must not reach the host until its bounded builder
+                // has converted that slot.
+                continue;
+            }
             // Native hosts run between interpreter slots, so they need their
             // own attribution boundary. This makes VM-scoped facilities such
             // as the Rust `log` bridge observe the host's pid instead of an
@@ -2159,6 +2238,13 @@ impl ProcessKernel {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
         for pid in pids {
+            if self
+                .table
+                .get(&pid)
+                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+            {
+                continue;
+            }
             let Some(resume) = self.resolve_fiber_wake(&pid) else {
                 continue;
             };
@@ -2809,6 +2895,31 @@ mod tests {
 
     use super::*;
 
+    struct TwoSliceDeferredBuilder(bool);
+
+    impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
+        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
+            if !self.0 {
+                self.0 = true;
+                dreamvm_error::DeferredMessageBuildStep::Yielded { reductions: 256 }
+            } else {
+                dreamvm_error::DeferredMessageBuildStep::Complete {
+                    messages: vec![Term::int(100), Term::int(101)],
+                    reductions: 1,
+                    off_heap: false,
+                }
+            }
+        }
+
+        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn term_root_count(&self) -> usize {
+            0
+        }
+    }
+
     #[derive(Encode)]
     #[term(tuple)]
     struct MultiPing(u32);
@@ -2834,6 +2945,106 @@ mod tests {
         assert_eq!(after.live_node(), assigned);
         assert_eq!(before.node().as_str(), "nonode@nohost");
         assert_eq!(before.mint_alias().node().as_str(), "nonode@nohost");
+    }
+
+    #[test]
+    fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let process = kernel.table.get_mut(&pid).expect("spawned process");
+        process.push_with_nil_token(Term::int(1));
+        process.push_deferred_message_builder(Box::new(TwoSliceDeferredBuilder(false)));
+        process.push_with_nil_token(Term::int(2));
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get(&pid).expect("live process");
+        assert!(process.has_deferred_message_builders());
+        assert_eq!(process.reductions, 256);
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get_mut(&pid).expect("live process");
+        assert!(!process.has_deferred_message_builders());
+        assert_eq!(process.reductions, 257);
+        assert_eq!(
+            std::mem::take(&mut process.inbox)
+                .drain_messages()
+                .collect::<Vec<_>>(),
+            vec![Term::int(1), Term::int(100), Term::int(101), Term::int(2)],
+            "taskless DATA and PASSIVE replace the placeholder without overtaking"
+        );
+    }
+
+    #[test]
+    fn off_heap_taskless_http_builder_never_enters_process_heap_or_roots() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts {
+            message_queue_data_off_heap: Some(true),
+            ..SpawnOpts::default()
+        });
+        let process = kernel.table.get_mut(&pid).expect("spawned process");
+        let young_before = process.heap.young_len();
+        let off_heap = process.deferred_message_stored_off_heap();
+        assert!(
+            off_heap,
+            "the production arena collector honours off_heap msgq"
+        );
+        process.push_deferred_message_builder(Box::new(
+            dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
+                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                Term::int(55),
+                dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                false,
+                off_heap,
+            ),
+        ));
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get_mut(&pid).expect("live process");
+        assert!(process.has_deferred_message_builders());
+        assert_eq!(process.deferred_message_root_count(), 0);
+        assert_eq!(process.heap.young_len(), young_before);
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get_mut(&pid).expect("live process");
+        assert!(!process.has_deferred_message_builders());
+        assert_eq!(process.heap.young_len(), young_before);
+        assert_eq!(
+            process.inbox.roots_mut().count(),
+            0,
+            "completed off-heap DATA is marked outside the process rootset"
+        );
+        assert_eq!(process.inbox.message_len(), 1);
+    }
+
+    #[test]
+    fn on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let process = kernel.table.get_mut(&pid).expect("spawned process");
+        let young_before = process.heap.young_len();
+        process.push_deferred_message_builder(Box::new(
+            dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
+                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                Term::int(55),
+                dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                false,
+                false,
+            ),
+        ));
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get_mut(&pid).expect("live process");
+        assert_eq!(process.heap.young_len() - young_before, 512);
+        assert!(process.deferred_message_root_count() > 0);
+
+        assert!(kernel.drain_native_process_signals(&pid));
+        let process = kernel.table.get_mut(&pid).expect("live process");
+        assert_eq!(
+            process.heap.young_len() - young_before,
+            607,
+            "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
+        );
+        assert_eq!(process.inbox.roots_mut().count(), 1);
     }
 
     #[test]

@@ -350,6 +350,16 @@ pub enum Signal {
         /// bit stays valid whenever the alias is still active at conversion).
         priority: bool,
     },
+
+    /// Placeholder for a mailbox message whose process-heap payload is being
+    /// built across bounded owner turns.
+    ///
+    /// The builder itself lives on the target [`crate::Process`]; this signal
+    /// carries only its process-local id so cloning and transfer never move a
+    /// partially-built heap term. Signal conversion replaces this exact inbox
+    /// slot, preserving arrival order relative to later messages and signals.
+    #[doc(hidden)]
+    DeferredMessage { id: u64 },
 }
 
 impl Signal {
@@ -399,7 +409,8 @@ impl Signal {
             | Signal::Link { .. }
             | Signal::Unlink { .. }
             | Signal::UnlinkAck { .. }
-            | Signal::SetGroupLeader { .. } => {}
+            | Signal::SetGroupLeader { .. }
+            | Signal::DeferredMessage { .. } => {}
         }
     }
 

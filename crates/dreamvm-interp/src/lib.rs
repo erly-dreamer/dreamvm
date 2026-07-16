@@ -1865,6 +1865,14 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// Internal owner-resident mailbox construction yielded after one bounded
+    /// slice. [`Dispatcher::run`] charges the work, preserves the current
+    /// module, and translates this to [`Self::Yielded`] before returning to the
+    /// scheduler.
+    #[doc(hidden)]
+    #[error("deferred mailbox message build yielded ({reductions} reductions)")]
+    DeferredMessageBuildYielded { reductions: u32 },
+
     /// The process executed a `wait_timeout` with a finite, positive timeout
     /// and an empty mailbox: it must park AND arm a receive-after timer.
     ///
@@ -11970,20 +11978,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// and `docs/perf/experiments/jit-net-win.md`). Without `unsafe-jit` there is
     /// only the hook-free `run_slot::<false>`, so the interpreter build is
     /// unchanged.
-    pub fn run(self) -> Result<Term, InterpError> {
+    pub fn run(mut self) -> Result<Term, InterpError> {
         #[cfg(feature = "unsafe-jit")]
         {
-            // The `&mut` borrow ends before `self` is moved into `run_slot`.
+            // The short borrow ends before the selected mutable slot call.
             let jit = self.process.jit_pick_slot();
-            if jit {
+            let result = if jit {
                 self.run_slot::<true>()
             } else {
                 self.run_slot::<false>()
-            }
+            };
+            self.finish_deferred_message_yield(result)
         }
         #[cfg(not(feature = "unsafe-jit"))]
         {
-            self.run_slot::<false>()
+            let result = self.run_slot::<false>();
+            self.finish_deferred_message_yield(result)
+        }
+    }
+
+    fn finish_deferred_message_yield(
+        &mut self,
+        result: Result<Term, InterpError>,
+    ) -> Result<Term, InterpError> {
+        match result {
+            Err(InterpError::DeferredMessageBuildYielded { reductions }) => {
+                self.process.charge_raw_reductions(reductions);
+                self.save_dispatch_module();
+                Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                })
+            }
+            other => other,
         }
     }
 
@@ -11991,7 +12017,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// call hooks are live (`JIT`). See [`Self::run`] for the per-slot pick. With
     /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
     /// dead code, so the hot loop is identical to the plain interpreter's.
-    fn run_slot<const JIT: bool>(mut self) -> Result<Term, InterpError> {
+    fn run_slot<const JIT: bool>(&mut self) -> Result<Term, InterpError> {
         let pending_introspect = self.has_pending_introspect();
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
@@ -12044,6 +12070,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // so killing the caller could not discard the only copy of the
             // remaining victim batches. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
+            let caller = self.process.pid.inner().clone();
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                drain_signals(ctx, &caller)?;
+            }
+        }
+
+        // Active socket delivery can reserve an inbox signal slot while a
+        // large charlist payload is built in this process's mailbox residency.
+        // Drain that
+        // placeholder before any bytecode can inspect the mailbox. A bounded
+        // slice returns the internal deferred-build yield, which `run()` maps
+        // to the ordinary runnable-process continuation path.
+        let deferred_message = {
+            let fallback = self.process.pid.inner();
+            self.proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.current_process_or(fallback))
+                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+        };
+        if deferred_message {
             let caller = self.process.pid.inner().clone();
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 drain_signals(ctx, &caller)?;
@@ -27988,6 +28034,9 @@ enum DrainOutcome {
         /// (`erl_proc_sig_queue.c:4746`, `:5184`).
         priority: bool,
     },
+    /// Replace the placeholder with adjacent ordinary messages. Active-N uses
+    /// this for the data message followed by its passive notification.
+    ConvertMany { messages: Vec<Term>, off_heap: bool },
     /// A non-converting signal (monitor/link/unlink mutation, or a silenced /
     /// discarded exit/down): settle the vacated slot only.
     Discard,
@@ -28168,6 +28217,7 @@ fn drain_signals(
         // save_ptr / mailbox length). `(ref, converted)`; only built while the
         // trace gate is on.
         let mut alias_trace_capture: Option<(erly_symbols::Ref, bool)> = None;
+        let mut deferred_yield_reductions = None;
 
         let outcome = match signal {
             Signal::Exit {
@@ -28707,6 +28757,41 @@ fn drain_signals(
                 ctx.table.pending_self_system_task = true;
                 DrainOutcome::Discard
             }
+            Signal::DeferredMessage { id } => {
+                let step = ctx
+                    .current_process_mut_or(caller_erl_pid)
+                    .and_then(|proc| proc.resume_deferred_message_builder(id));
+                match step {
+                    Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
+                        if let (Some(i), Some(proc)) =
+                            (index, ctx.current_process_mut_or(caller_erl_pid))
+                        {
+                            proc.inbox
+                                .restore_signal_in_place(i, Signal::DeferredMessage { id });
+                        }
+                        return Err(InterpError::DeferredMessageBuildYielded { reductions });
+                    }
+                    Some(dreamvm_error::DeferredMessageBuildStep::Complete {
+                        messages,
+                        reductions,
+                        off_heap,
+                    }) => {
+                        if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
+                            proc.finish_deferred_message_builder(id);
+                        }
+                        // Completion can be cheap (for example `http_eoh`), but
+                        // any cells built in this final slice still count.
+                        if reductions > 0 {
+                            // The completed message is visible before the yield;
+                            // charge through the same internal boundary after
+                            // the slot settles below.
+                            deferred_yield_reductions = Some(reductions);
+                        }
+                        DrainOutcome::ConvertMany { messages, off_heap }
+                    }
+                    None => DrainOutcome::Discard,
+                }
+            }
         };
 
         // Settle the caller's own arrival slot exactly once. A converted
@@ -28746,11 +28831,25 @@ fn drain_signals(
                     ctx.table.trace_message_enqueued(caller_erl_pid, &trace_msg);
                 }
             }
+            DrainOutcome::ConvertMany { messages, off_heap } => {
+                let traces = messages.clone();
+                if let (Some(i), Some(proc)) = (index, ctx.current_process_mut_or(caller_erl_pid)) {
+                    proc.inbox
+                        .convert_signal_in_place_many(i, messages, off_heap);
+                    for message in &traces {
+                        ctx.table.trace_message_enqueued(caller_erl_pid, message);
+                    }
+                }
+            }
             DrainOutcome::Discard => {
                 if let (Some(i), Some(proc)) = (index, ctx.current_process_mut_or(caller_erl_pid)) {
                     proc.discard_signal_slot(i);
                 }
             }
+        }
+
+        if let Some(reductions) = deferred_yield_reductions {
+            return Err(InterpError::DeferredMessageBuildYielded { reductions });
         }
 
         // HOP 11: record the receiver-side alias event now that the slot has

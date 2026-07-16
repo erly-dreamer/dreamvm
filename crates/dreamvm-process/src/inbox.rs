@@ -328,6 +328,9 @@ enum StagedSignalKind {
         token: StagedMsgToken,
         priority: bool,
     },
+    DeferredMessage {
+        id: u64,
+    },
 }
 
 impl StagedSignal {
@@ -396,6 +399,7 @@ impl StagedSignal {
                 token: StagedMsgToken::detach(token),
                 priority,
             },
+            Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
         })
     }
 
@@ -513,6 +517,7 @@ impl StagedSignal {
                 token: token.into_token(),
                 priority,
             },
+            StagedSignalKind::DeferredMessage { id } => Signal::DeferredMessage { id },
         }
     }
 }
@@ -1610,6 +1615,34 @@ impl Inbox {
         }
     }
 
+    /// Take the next arrival-ordered signal only when it is a deferred-message
+    /// placeholder and no high-priority signal is pending.
+    ///
+    /// Native/taskless owners use this narrow probe before their ordinary
+    /// signal fold. It leaves every other signal untouched so lifecycle work
+    /// ahead of the placeholder retains its established drain semantics.
+    pub fn take_next_deferred_message_signal(&mut self) -> Option<(usize, u64)> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.debug_assert_signal_floor();
+        let index = (self.signal_floor..self.entries.len())
+            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+        let InboxEntry::Signal(signal) = &self.entries[index] else {
+            unreachable!("position matched a Signal")
+        };
+        let Signal::DeferredMessage { id } = signal.as_ref() else {
+            return None;
+        };
+        let id = *id;
+        self.signal_floor = index;
+        let InboxEntry::Signal(_) = self.entries.remove(index).expect("index in-bounds") else {
+            unreachable!("position matched a Signal")
+        };
+        self.signal_count -= 1;
+        Some((index, id))
+    }
+
     /// Fold a drained signal's converted message into the slot the signal
     /// occupied, mirroring OTP `convert_to_msg`'s `*next_sig = msg`.
     ///
@@ -1674,6 +1707,52 @@ impl Inbox {
         if index < self.save_ptr {
             self.save_ptr = index;
         }
+    }
+
+    /// Replace one drained signal slot with one or more ordinary messages.
+    ///
+    /// Deferred message construction uses this when a data delivery also emits
+    /// its active-N passive notification. The messages stay adjacent at the
+    /// placeholder's original arrival position and therefore remain ahead of
+    /// every later inbox entry.
+    pub fn convert_signal_in_place_many(
+        &mut self,
+        index: usize,
+        messages: Vec<Term>,
+        off_heap: bool,
+    ) {
+        debug_assert!(!messages.is_empty());
+        let count = messages.len();
+        for (offset, term) in messages.into_iter().enumerate() {
+            self.entries.insert(
+                index + offset,
+                InboxEntry::Message {
+                    term,
+                    token: MsgToken::Undefined,
+                    off_heap,
+                },
+            );
+        }
+        self.message_count += count;
+        if count > 1 {
+            // Replacing one slot with multiple entries shifts every later
+            // physical index. A native mailbox-await watermark lives outside
+            // the inbox, so make it conservatively restart its next scan.
+            self.removals = self.removals.wrapping_add(1);
+        }
+        self.signal_floor = self.signal_floor.max(index) + count;
+        if index < self.save_ptr {
+            self.save_ptr = index;
+        }
+    }
+
+    /// Restore a signal that yielded while being handled to the exact slot it
+    /// occupied before [`Self::take_next_queued_signal`] removed it.
+    pub fn restore_signal_in_place(&mut self, index: usize, signal: Signal) {
+        self.entries
+            .insert(index, InboxEntry::Signal(Box::new(signal)));
+        self.signal_count += 1;
+        self.signal_floor = self.signal_floor.min(index);
     }
 
     /// Settle a non-converting drained signal: apply the save-pointer
@@ -2408,6 +2487,46 @@ mod tests {
             ib.try_receive(msg_match(42)),
             RecvResult::Consumed(int(42)),
             "the converted reply is scannable; pre-fix it was skipped (Suspend)"
+        );
+    }
+
+    #[test]
+    fn convert_many_keeps_passive_adjacent_and_invalidates_both_scan_floors() {
+        // Active-N HTTP completion replaces one signal with DATA then PASSIVE.
+        // The extra physical entry must neither strand either message behind a
+        // selective-receive save pointer nor leave a native-await watermark
+        // believing its old physical indexes are still stable.
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_signal(Signal::DeferredMessage { id: 7 });
+        ib.push_message(int(2), MsgToken::Undefined);
+
+        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::NoMatch);
+        assert_eq!(ib.save_ptr(), 3);
+        let removals = ib.removals();
+        let (index, signal) = ib.take_next_queued_signal().expect("deferred signal");
+        assert!(matches!(signal, Signal::DeferredMessage { id: 7 }));
+        assert_eq!(ib.removals(), removals);
+
+        ib.convert_signal_in_place_many(index, vec![int(100), int(101)], false);
+        assert_eq!(ib.removals(), removals + 1);
+        assert_eq!(
+            ib.save_ptr(),
+            index,
+            "DATA is visible to the parked receive"
+        );
+        assert_eq!(
+            ib.try_receive(msg_match(101)),
+            RecvResult::Consumed(int(101)),
+            "the adjacent PASSIVE notification is visible too"
+        );
+        // `MailboxAwaitState` snapshots this counter and restarts from zero
+        // when it changes, so the old watermark cannot skip either insertion.
+        assert_ne!(ib.removals(), removals);
+        assert_eq!(
+            ib.drain_messages().collect::<Vec<_>>(),
+            vec![int(1), int(100), int(2)],
+            "DATA stays at the placeholder and PASSIVE immediately followed it"
         );
     }
 

@@ -69,6 +69,7 @@ fn should_collect_at_boundary(
 
 struct RunningGcSnapshot {
     mailbox_roots_len: usize,
+    deferred_message_roots_len: usize,
     heap_before_gc: usize,
     young_limit: usize,
     gc_request: Option<dreamvm_process::GcRequest>,
@@ -93,6 +94,7 @@ impl Default for RunningGcSnapshot {
     fn default() -> Self {
         Self {
             mailbox_roots_len: 0,
+            deferred_message_roots_len: 0,
             heap_before_gc: 0,
             young_limit: usize::MAX,
             gc_request: None,
@@ -2452,6 +2454,7 @@ impl Scheduler {
                     .get(&erl_pid)
                     .map(|p| RunningGcSnapshot {
                         mailbox_roots_len: p.inbox.message_len(),
+                        deferred_message_roots_len: p.deferred_message_root_count(),
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
                         gc_request: p.flags.gc_request,
@@ -2467,8 +2470,10 @@ impl Scheduler {
                 // include them.
                 let pending_dist_roots_len: usize =
                     self.kernel.table.pending_dist_term_roots_mut().count();
-                let roots_len: usize =
-                    interp_roots_len + gc_snapshot.mailbox_roots_len + pending_dist_roots_len;
+                let roots_len: usize = interp_roots_len
+                    + gc_snapshot.mailbox_roots_len
+                    + gc_snapshot.deferred_message_roots_len
+                    + pending_dist_roots_len;
 
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -2708,6 +2713,9 @@ impl Scheduler {
                         // Split-borrow `proc.rare` (a distinct field from the
                         // outstanding `proc_heap = &mut proc.heap` borrow above).
                         if let Some(r) = proc.rare.as_deref_mut() {
+                            for builder in r.deferred_message_builders.values_mut() {
+                                roots.extend(builder.term_roots_mut());
+                            }
                             for (k, v) in r.pending_pdict_writes.iter_mut() {
                                 roots.push(k);
                                 roots.push(v);

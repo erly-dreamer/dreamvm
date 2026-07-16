@@ -40,7 +40,11 @@ Classic inet sockets are DREAM resources. Connected TCP streams are split into
 independent owned read and write halves so a pending receive cannot prevent a
 concurrent send. Active-mode reader tasks send typed deliveries through
 `dreamvm-resources`; the scheduler builds the final BEAM message in the owning
-process's region.
+process's region. Active `{packet, http}` charlist fields retain parsed bytes
+behind an arrival-positioned inbox placeholder and build at most 256 cons cells
+per owner turn. The placeholder also owns the immediately-following passive
+notification when an active-N budget reaches zero. Binary and `http_bin`
+deliveries have no unbounded cons spine and keep the direct delivery path.
 
 Modern `socket` handles use the shape expected by `socket.erl`:
 `{'$socket', Reference}`. The reference identifies an entry in the current
@@ -63,6 +67,12 @@ VM's `PrimSocketRegistry`.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   `controlling_process/2` also moves already-queued socket messages from the old
   owner's mailbox through interpreter-owned mailbox helpers.
+- Deferred active-HTTP charlists are process-lifecycle state: on-heap partial
+  terms are GC roots, while `message_queue_data = off_heap` builds directly in
+  independent fragments and stays outside heap/root accounting. Both pin the
+  non-`Send` owner against scheduler migration and are dropped on owner exit.
+  Interpreter, native-host, taskless, and fiber owners all advance one bounded
+  slice before they may observe messages behind the placeholder.
 - Closing a socket stops its reader task, removes the registry entry, and
   releases the host descriptor. Process exit closes sockets owned by that
   process.

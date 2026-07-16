@@ -610,6 +610,46 @@ pub trait YieldingBifContinuation: 'static {
     fn term_root_count(&self) -> usize;
 }
 
+/// One bounded slice of a mailbox message whose payload is built directly in
+/// its receiving mailbox residency (the process heap or an off-heap fragment).
+///
+/// Unlike [`YieldingBifStep`], completion does not become a BIF return value.
+/// The process signal drain converts the placeholder at its original arrival
+/// position into these messages.
+#[doc(hidden)]
+pub enum DeferredMessageBuildStep {
+    /// More construction remains. The placeholder stays in the inbox and the
+    /// process yields before it can inspect later messages.
+    Yielded { reductions: u32 },
+    /// Construction finished. `messages` replaces the placeholder in order.
+    Complete {
+        messages: Vec<dreamvm_term::Term>,
+        reductions: u32,
+        /// Whether `messages` live in independent off-heap fragments.
+        off_heap: bool,
+    },
+}
+
+/// Process-owned builder for a mailbox message that cannot be constructed in
+/// one bounded scheduler turn.
+///
+/// Implementations retain raw input plus any partially-built terms. Every
+/// retained process-heap term must be exposed as a mutable root so a collection
+/// between slices can relocate it; independently-owned off-heap terms are not
+/// roots. Builders are intentionally not `Send`;
+/// lifecycle state pins the process to its scheduler until all builders finish.
+#[doc(hidden)]
+pub trait DeferredMessageBuilder: 'static {
+    /// Run one bounded construction slice.
+    fn resume(&mut self) -> DeferredMessageBuildStep;
+
+    /// Visit every retained process-heap term.
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
+
+    /// Number of slots returned by [`Self::term_roots_mut`].
+    fn term_root_count(&self) -> usize;
+}
+
 /// The native selective-receive request payload ([`NativeOutcome::AwaitMailbox`]).
 ///
 /// A native body returns this to park until an inbox MESSAGE whose term carries

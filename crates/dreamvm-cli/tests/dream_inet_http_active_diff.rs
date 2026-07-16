@@ -7,9 +7,9 @@
 //! `http_header_inetdrv` / `http_eoh_inetdrv`). DREAM builds those `Parsed` tuples
 //! at delivery from the parsed structure the reader task ships
 //! (`SocketMessage::FramedHttp`), deferred off the reader task so the `http`-mode
-//! charlist string fields cons in the owner's `Region` rather than the off-slot
-//! immortal `Box`-RAII form the Cheney GC never reclaims (the leak this change
-//! closes). This test locks that the DEFERRED build produces terms byte-identical
+//! charlist string fields cons in bounded owner turns rather than the off-slot
+//! immortal `Box`-RAII form the Cheney GC never reclaims. This test locks that
+//! the deferred build produces terms byte-identical
 //! to OTP's: it runs one escript under both OTP `escript` and `dreamvm escript`,
 //! collecting the delivered `Parsed` terms (the socket handle stripped, since it
 //! differs per run) and `~w`-formatting them, then byte-compares. Both VMs format
@@ -43,6 +43,12 @@ main(_) ->
     io:format("http_resp=~w~n", [collect(L, Port, http, Resp, 2)]),
     AbsUri = <<"GET http://host.com:8080/p HTTP/1.1\r\n\r\n">>,
     io:format("http_absuri=~w~n", [collect(L, Port, http, AbsUri, 2)]),
+    LongPath = [$/ | lists:duplicate(1536, $x)],
+    LongValue = lists:duplicate(1543, $v),
+    LongReq = iolist_to_binary(["GET ", LongPath, " HTTP/1.1\r\n",
+                                "X-Long: ", LongValue, "\r\n\r\n"]),
+    io:format("http_long_active_n=~w~n",
+              [collect_multi(L, Port, LongReq, 3)]),
     gen_tcp:close(L),
     halt(0).
 
@@ -70,6 +76,38 @@ recv_n(A, N, Acc) ->
         {tcp_closed, A} -> lists:reverse(Acc)
     after 3000 -> lists:reverse(Acc)
     end.
+
+collect_multi(L, Port, Request, ActiveN) ->
+    Parent = self(),
+    spawn(fun() ->
+        {ok, S} = gen_tcp:connect({127,0,0,1}, Port,
+                                  [binary, {active, false}, {packet, raw}]),
+        ok = gen_tcp:send(S, Request),
+        timer:sleep(300),
+        gen_tcp:close(S),
+        Parent ! sender_done
+    end),
+    {ok, A} = gen_tcp:accept(L, 3000),
+    ok = inet:setopts(A, [{packet, http}, {active, ActiveN}]),
+    Events = recv_events(A, ActiveN + 1, []),
+    receive sender_done -> ok after 3000 -> ok end,
+    gen_tcp:close(A),
+    Events.
+
+recv_events(_A, 0, Acc) -> lists:reverse(Acc);
+recv_events(A, N, Acc) ->
+    receive
+        {http, A, Msg} -> recv_events(A, N - 1, [summarize(Msg) | Acc]);
+        {tcp_passive, A} -> recv_events(A, N - 1, [tcp_passive | Acc]);
+        {tcp_closed, A} -> lists:reverse(Acc)
+    after 3000 -> lists:reverse(Acc)
+    end.
+
+summarize({http_request, Method, {abs_path, Path}, Version}) ->
+    {http_request, Method, length(Path), Version};
+summarize({http_header, Num, Field, Reserved, Value}) ->
+    {http_header, Num, Field, length(Reserved), length(Value)};
+summarize(Msg) -> Msg.
 "#;
 
 fn write_probe(name: &str, body: &str) -> TempFile {
@@ -128,8 +166,8 @@ fn active_http_delivery_matches_otp() {
     );
     assert_eq!(
         otp.len(),
-        4,
-        "expected 4 labelled lines from OTP, got:\n{otp_stdout}"
+        5,
+        "expected 5 labelled lines from OTP, got:\n{otp_stdout}"
     );
     assert_eq!(
         otp, dream,

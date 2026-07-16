@@ -146,8 +146,6 @@ alone.
   file/code paths, and QLC before optimizing those areas. Recheck
   [`investigate-later.md`](../perf/investigate-later.md) against current code
   and a measured row.
-- Bound active-mode `{packet,http}` charlist delivery with a stateful reader
-  deferral. Binary and `http_bin` paths do not share this residual.
 - Inline JIT bit-syntax field decoding; add `bs_get_tail` and
   `bs_get_binary2` admission; cover never-returning call-outs and the remaining
   `is_tuple`/`test_arity` Y-source cases. Use the current admission design and

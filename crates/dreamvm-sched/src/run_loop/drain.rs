@@ -208,6 +208,16 @@ impl Scheduler {
             if let Some(process) = self.kernel.table.get_mut(pid) {
                 process.status = ProcessStatus::TrapWaiting;
             }
+            if self
+                .kernel
+                .table
+                .get(pid)
+                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+            {
+                // Do not let the fiber inspect messages that arrived after the
+                // placeholder. The wrapper queued the next bounded build turn.
+                return true;
+            }
             if self.kernel.table.get(pid).is_some() {
                 self.kernel.table.publish_pending_trap(pid);
             }
@@ -2399,6 +2409,17 @@ impl Scheduler {
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &ErlPid) {
         self.kernel.drain_native_process_signals(pid);
+        if self
+            .kernel
+            .table
+            .get(pid)
+            .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+        {
+            // One native drain advances one bounded builder slice. Publish a
+            // fresh owner-thread turn instead of looping through an unbounded
+            // charlist in this one.
+            self.kernel.table.pending_wakeups.push(pid.clone());
+        }
     }
 
     /// Drive every installed native host's mailbox once, then reap exited hosts.
@@ -5525,6 +5546,48 @@ impl Scheduler {
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
             if self.kernel.table.get(&owner).is_none() {
+                continue;
+            }
+
+            // `{packet,http}` list-mode fields may be arbitrarily large. Keep
+            // their parsed bytes off-heap and reserve this delivery's exact
+            // inbox position; the owner builds at most one bounded charlist
+            // slice each time it is scheduled. `http_bin` remains the direct
+            // binary path below.
+            if let socket_delivery::SocketMessage::FramedHttp {
+                parsed,
+                binary: false,
+            } = &delivery.message
+            {
+                let (should_wake, off_heap) = self
+                    .kernel
+                    .table
+                    .get(&owner)
+                    .map(|process| {
+                        (
+                            process.wake_eligible(),
+                            process.deferred_message_stored_off_heap(),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if let Some(process) = self.kernel.table.get_mut(&owner) {
+                    process.push_deferred_message_builder(Box::new(
+                        dreamvm_resources::http_delivery::DeferredHttpMessageBuilder::new(
+                            parsed.clone(),
+                            delivery.socket_term,
+                            delivery.kind,
+                            delivery.emit_passive,
+                            off_heap,
+                        ),
+                    ));
+                }
+                if should_wake {
+                    // Route through the unified wake drain: ordinary BEAM
+                    // owners become runnable, while a mailbox-aware fiber gets
+                    // bounded native construction without scheduling its
+                    // synthetic bytecode tail.
+                    self.kernel.table.pending_wakeups.push(owner);
+                }
                 continue;
             }
             // #47: build the active-delivery term on the OWNER's young `Region`

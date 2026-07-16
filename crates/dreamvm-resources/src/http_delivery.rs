@@ -32,7 +32,17 @@
 //! `inet_drv.c:2798`). The parser hands back raw byte slices; the
 //! binary-vs-charlist choice lives here, at [`http_parsed_to_term`].
 
+use dreamvm_error::{DeferredMessageBuildStep, DeferredMessageBuilder};
 use dreamvm_term::Term;
+
+use crate::socket_delivery::SocketKind;
+
+/// Maximum HTTP charlist cells built by one owner-process continuation slice.
+///
+/// One cell is charged as one reduction. The bound is deliberately much
+/// smaller than the ordinary 4,000-reduction process turn so a single large
+/// request target or header value cannot monopolise the scheduler.
+pub const HTTP_CHARLIST_CELLS_PER_SLICE: usize = 256;
 
 /// A parsed HTTP version `{Major, Minor}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,12 +151,13 @@ fn http_string(bytes: &[u8], binary: bool) -> Term {
 }
 
 /// Build the request-URI term per OTP `http_load_uri` (`inet_drv.c:2856`).
-fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
+fn http_uri_term_with<F>(uri: &HttpUri, string: &mut F) -> Term
+where
+    F: FnMut(&[u8]) -> Term,
+{
     match uri {
         HttpUri::Star => http_atom(b"*"),
-        HttpUri::AbsPath(path) => {
-            Term::tuple(vec![http_atom(b"abs_path"), http_string(path, binary)])
-        }
+        HttpUri::AbsPath(path) => Term::tuple(vec![http_atom(b"abs_path"), string(path)]),
         HttpUri::AbsoluteUri {
             https,
             host,
@@ -166,17 +177,15 @@ fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
             Term::tuple(vec![
                 http_atom(b"absoluteURI"),
                 scheme,
-                http_string(host, binary),
+                string(host),
                 port_term,
-                http_string(path, binary),
+                string(path),
             ])
         }
-        HttpUri::Scheme { scheme, rest } => Term::tuple(vec![
-            http_atom(b"scheme"),
-            http_string(scheme, binary),
-            http_string(rest, binary),
-        ]),
-        HttpUri::String(s) => http_string(s, binary),
+        HttpUri::Scheme { scheme, rest } => {
+            Term::tuple(vec![http_atom(b"scheme"), string(scheme), string(rest)])
+        }
+        HttpUri::String(s) => string(s),
     }
 }
 
@@ -190,6 +199,13 @@ fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
 /// builds the identical payload in-slot at trap resume. Active `{http, S, P}`
 /// and passive `{ok, P}` therefore carry a byte-identical `P`.
 pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
+    http_parsed_to_term_with(parsed, &mut |bytes| http_string(bytes, binary))
+}
+
+fn http_parsed_to_term_with<F>(parsed: &HttpParsed, string: &mut F) -> Term
+where
+    F: FnMut(&[u8]) -> Term,
+{
     match parsed {
         HttpParsed::Request {
             method,
@@ -198,7 +214,7 @@ pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
         } => {
             let meth_term = match method {
                 Ok(name) => http_atom(name.as_bytes()),
-                Err(bytes) => http_string(bytes, binary),
+                Err(bytes) => string(bytes),
             };
             let version_term = Term::tuple(vec![
                 Term::int(version.major as i64),
@@ -207,7 +223,7 @@ pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
             Term::tuple(vec![
                 http_atom(b"http_request"),
                 meth_term,
-                http_uri_term(uri, binary),
+                http_uri_term_with(uri, string),
                 version_term,
             ])
         }
@@ -224,7 +240,7 @@ pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
                 http_atom(b"http_response"),
                 version_term,
                 Term::int(*status as i64),
-                http_string(phrase, binary),
+                string(phrase),
             ])
         }
         HttpParsed::Header {
@@ -235,19 +251,177 @@ pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
             // {http_header, FieldNum, Field, Reserved, Value}
             let (field_num, field_term) = match field {
                 Ok((num, atom)) => (*num as i64, http_atom(atom.as_bytes())),
-                Err(name) => (0, http_string(name, binary)),
+                Err(name) => (0, string(name)),
             };
             Term::tuple(vec![
                 http_atom(b"http_header"),
                 Term::int(field_num),
                 field_term,
-                http_string(reserved, binary),
-                http_string(value, binary),
+                string(reserved),
+                string(value),
             ])
         }
         HttpParsed::Eoh => http_atom(b"http_eoh"),
-        HttpParsed::Error(line) => {
-            Term::tuple(vec![http_atom(b"http_error"), http_string(line, binary)])
+        HttpParsed::Error(line) => Term::tuple(vec![http_atom(b"http_error"), string(line)]),
+    }
+}
+
+fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
+    match parsed {
+        HttpParsed::Request { method, uri, .. } => {
+            let mut fields: [Option<&[u8]>; 4] = [None; 4];
+            let mut len = 0;
+            if let Err(bytes) = method {
+                fields[len] = Some(bytes);
+                len += 1;
+            }
+            match uri {
+                HttpUri::Star => {}
+                HttpUri::AbsPath(path) | HttpUri::String(path) => {
+                    fields[len] = Some(path);
+                }
+                HttpUri::AbsoluteUri { host, path, .. } => {
+                    fields[len] = Some(host);
+                    fields[len + 1] = Some(path);
+                }
+                HttpUri::Scheme { scheme, rest } => {
+                    fields[len] = Some(scheme);
+                    fields[len + 1] = Some(rest);
+                }
+            }
+            fields.into_iter().flatten().nth(index)
+        }
+        HttpParsed::Response { phrase, .. } => (index == 0).then_some(phrase),
+        HttpParsed::Header {
+            field,
+            reserved,
+            value,
+        } => match (field, index) {
+            (Err(name), 0) => Some(name),
+            (Err(_), 1) => Some(reserved),
+            (Err(_), 2) => Some(value),
+            (Ok(_), 0) => Some(reserved),
+            (Ok(_), 1) => Some(value),
+            _ => None,
+        },
+        HttpParsed::Eoh => None,
+        HttpParsed::Error(line) => (index == 0).then_some(line),
+    }
+}
+
+/// Stateful active-mode `http` message builder.
+///
+/// The reader task supplies only parsed bytes. This builder is installed on
+/// the controlling process and incrementally conses string fields directly in
+/// the mailbox's configured residency: the young region for `on_heap`, or an
+/// independent fragment for `off_heap`. `http_bin` never uses this path because
+/// its string fields are binaries and have no unbounded cons spine.
+pub struct DeferredHttpMessageBuilder {
+    parsed: HttpParsed,
+    socket: Term,
+    kind: SocketKind,
+    emit_passive: bool,
+    off_heap: bool,
+    field: usize,
+    next_byte: usize,
+    current: Term,
+    built: Vec<Term>,
+}
+
+impl DeferredHttpMessageBuilder {
+    /// Create an owner-process builder for one active HTTP delivery.
+    pub fn new(
+        parsed: HttpParsed,
+        socket: Term,
+        kind: SocketKind,
+        emit_passive: bool,
+        off_heap: bool,
+    ) -> Self {
+        let next_byte = string_field(&parsed, 0).map_or(0, <[u8]>::len);
+        Self {
+            parsed,
+            socket,
+            kind,
+            emit_passive,
+            off_heap,
+            field: 0,
+            next_byte,
+            current: Term::nil(),
+            built: Vec::new(),
+        }
+    }
+
+    fn finish_messages(&self) -> Vec<Term> {
+        let mut built = self.built.iter().cloned();
+        let payload = http_parsed_to_term_with(&self.parsed, &mut |_| {
+            built.next().expect("every HTTP string field was built")
+        });
+        debug_assert!(built.next().is_none());
+        let data_atom = match self.kind {
+            SocketKind::Ssl => b"https".as_slice(),
+            SocketKind::Tcp | SocketKind::Udp => b"http".as_slice(),
+        };
+        let mut messages = vec![Term::tuple(vec![
+            http_atom(data_atom),
+            self.socket.clone(),
+            payload,
+        ])];
+        if self.emit_passive {
+            let passive = match self.kind {
+                SocketKind::Tcp => b"tcp_passive".as_slice(),
+                SocketKind::Ssl => b"ssl_passive".as_slice(),
+                SocketKind::Udp => b"udp_passive".as_slice(),
+            };
+            messages.push(Term::tuple(vec![http_atom(passive), self.socket.clone()]));
+        }
+        messages
+    }
+}
+
+impl DeferredMessageBuilder for DeferredHttpMessageBuilder {
+    fn resume(&mut self) -> DeferredMessageBuildStep {
+        let _off_heap = self.off_heap.then(dreamvm_term::OffHeapScope::enter);
+        let mut reductions = 0u32;
+        while reductions < HTTP_CHARLIST_CELLS_PER_SLICE as u32 {
+            let Some(bytes) = string_field(&self.parsed, self.field) else {
+                return DeferredMessageBuildStep::Complete {
+                    messages: self.finish_messages(),
+                    reductions,
+                    off_heap: self.off_heap,
+                };
+            };
+            if self.next_byte == 0 {
+                self.built
+                    .push(std::mem::replace(&mut self.current, Term::nil()));
+                self.field += 1;
+                self.next_byte = string_field(&self.parsed, self.field).map_or(0, <[u8]>::len);
+                continue;
+            }
+            self.next_byte -= 1;
+            self.current = Term::cons(
+                Term::int(bytes[self.next_byte] as i64),
+                self.current.clone(),
+            );
+            reductions += 1;
+        }
+        DeferredMessageBuildStep::Yielded { reductions }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        if self.off_heap {
+            return Box::new(std::iter::empty());
+        }
+        Box::new(
+            std::iter::once(&mut self.socket)
+                .chain(std::iter::once(&mut self.current).chain(self.built.iter_mut())),
+        )
+    }
+
+    fn term_root_count(&self) -> usize {
+        if self.off_heap {
+            0
+        } else {
+            2 + self.built.len()
         }
     }
 }
@@ -332,5 +506,60 @@ mod tests {
     fn http_eoh_is_a_bare_atom() {
         let t = http_parsed_to_term(&HttpParsed::Eoh, false);
         assert!(matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"));
+    }
+
+    #[test]
+    fn deferred_http_charlist_is_bounded_and_emits_passive_adjacent() {
+        let line = (0..(HTTP_CHARLIST_CELLS_PER_SLICE * 2 + 17))
+            .map(|n| b'a' + (n % 26) as u8)
+            .collect::<Vec<_>>();
+        let mut builder = DeferredHttpMessageBuilder::new(
+            HttpParsed::Error(line.clone()),
+            Term::int(55),
+            SocketKind::Tcp,
+            true,
+            false,
+        );
+
+        for _ in 0..2 {
+            assert_eq!(builder.term_root_count(), 2);
+            assert!(matches!(
+                builder.resume(),
+                DeferredMessageBuildStep::Yielded { reductions }
+                    if reductions == HTTP_CHARLIST_CELLS_PER_SLICE as u32
+            ));
+        }
+        let DeferredMessageBuildStep::Complete {
+            messages,
+            reductions,
+            off_heap,
+        } = builder.resume()
+        else {
+            panic!("the third bounded slice must complete")
+        };
+        assert_eq!(reductions, 17, "the final slice charges remaining cells");
+        assert!(!off_heap);
+        assert_eq!(messages.len(), 2);
+
+        let ReprView::Tuple(data) = messages[0].view() else {
+            panic!("HTTP data message is a tuple")
+        };
+        assert!(matches!(data[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http"));
+        assert_eq!(data[1], Term::int(55));
+        let ReprView::Tuple(payload) = data[2].view() else {
+            panic!("http_error payload is a tuple")
+        };
+        assert!(
+            matches!(payload[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_error")
+        );
+        assert_eq!(charlist_bytes(&payload[1]), line);
+
+        let ReprView::Tuple(passive) = messages[1].view() else {
+            panic!("passive notification is a tuple")
+        };
+        assert!(
+            matches!(passive[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_passive")
+        );
+        assert_eq!(passive[1], Term::int(55));
     }
 }

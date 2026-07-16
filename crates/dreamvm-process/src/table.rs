@@ -9459,6 +9459,26 @@ mod tests {
     use dreamvm_term::Term;
     use erly_symbols::Atom;
 
+    struct TestDeferredBuilder;
+
+    impl dreamvm_error::DeferredMessageBuilder for TestDeferredBuilder {
+        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
+            dreamvm_error::DeferredMessageBuildStep::Complete {
+                messages: vec![Term::int(1)],
+                reductions: 0,
+                off_heap: false,
+            }
+        }
+
+        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn term_root_count(&self) -> usize {
+            0
+        }
+    }
+
     fn table() -> ProcessTable {
         ProcessTable::new(Arc::new(AtomTable::default()))
     }
@@ -14582,6 +14602,21 @@ mod tests {
             table.get(&sys).is_some(),
             "a refused pack must leave the process in the table"
         );
+
+        // A steal candidate can already have been removed from a sibling's run
+        // queue when its migration request reaches this table. The pack seam
+        // rechecks the lifecycle predicate and must refuse a non-Send mailbox
+        // builder installed during that race.
+        let deferred = table.spawn(SpawnOpts::default());
+        table
+            .get_mut(&deferred)
+            .expect("spawned process")
+            .push_deferred_message_builder(Box::new(TestDeferredBuilder));
+        assert!(
+            table.pack_for_migration(&deferred).is_none(),
+            "pack recheck refuses a process that gained a deferred builder"
+        );
+        assert!(table.get(&deferred).is_some());
 
         // A pid with no record at all: pack is a clean None.
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();

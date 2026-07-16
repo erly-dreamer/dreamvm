@@ -129,13 +129,13 @@ pub enum SocketMessage {
     /// A `{packet, http | http_bin}` payload carried as the PARSED STRUCTURE
     /// ([`HttpParsed`]) plus the http-vs-http_bin flag, so the
     /// `{http_request, ...}` tuple -- and, in `http` (charlist) mode, its string
-    /// fields' cons spines -- are built in [`message_term`], on the scheduler
-    /// thread at delivery with the owner's young `Region` installed. Building the
+    /// fields' cons spines -- are built by an owner-process continuation, in
+    /// bounded slices with the owner's young `Region` installed. Building the
     /// charlist strings off-slot on the reader task would strand them in the
     /// immortal `Box`-RAII form the Cheney GC never reclaims. This is the HTTP
     /// analogue of the [`Self::FramedList`] list-mode leak. `http_bin` payloads
-    /// are binaries and were already leak-safe, but route through here too for a
-    /// single deferred-build path. `message_term` wraps as `{http, Socket, _}`
+    /// are binaries and were already leak-safe, and use [`message_term`]'s direct
+    /// path. The bounded charlist builder wraps as `{http, Socket, _}`
     /// (`{https, ...}` for SSL), OTP `http_request_inetdrv` (`inet_drv.c:2925`).
     /// Spends one active-mode credit exactly like `Framed` / `Data`.
     FramedHttp {
@@ -953,11 +953,11 @@ where
             ])
         }
         SocketMessage::FramedHttp { parsed, binary } => {
-            // Build the `{http_request,...}` etc. tuple HERE (in-slot at delivery,
-            // owner `Region` installed by the scheduler) so a `http`-mode charlist
-            // string field's cons spine is GC-reclaimable, not off-slot immortal
-            // (#60). Wrap as `{http, S, Payload}` (OTP `http_request_inetdrv`,
-            // `inet_drv.c:2925`); SSL uses `https`.
+            // This direct conversion serves `http_bin` and standalone callers.
+            // Active `http` charlists are intercepted by the scheduler and built
+            // through `DeferredHttpMessageBuilder` so one long field cannot
+            // monopolise a turn. Wrap as `{http, S, Payload}` (OTP
+            // `http_request_inetdrv`, `inet_drv.c:2925`); SSL uses `https`.
             let wrap_atom = match delivery.kind {
                 SocketKind::Ssl => "https",
                 _ => "http",

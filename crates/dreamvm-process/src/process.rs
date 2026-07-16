@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use dreamvm_bif_traits::KernelMask;
-use dreamvm_error::Exception;
+use dreamvm_error::{DeferredMessageBuilder, Exception};
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
@@ -2497,6 +2497,11 @@ pub struct ProcessRareState {
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
+    /// Owner-heap mailbox builders keyed by the id carried in the matching
+    /// arrival-ordered `Signal::DeferredMessage` placeholder.
+    pub deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
+    /// Next process-local deferred-message id.
+    pub next_deferred_message_id: u64,
     /// The bidirectional link set: pids this process is linked to. Empty for
     /// the common (unlinked) process; materialised on the first `link/1` /
     /// `spawn_link` and walked on exit to propagate exit signals.
@@ -3030,6 +3035,7 @@ impl Process {
             && self.status != ProcessStatus::TrapWaiting
             && self.mailbox_await.is_none()
             && self.pending_introspect_is_empty()
+            && !self.has_deferred_message_builders()
     }
 
     /// Whether a message / signal / DOWN / timer arrival should wake this
@@ -3304,6 +3310,65 @@ impl Process {
     /// Signals admitted to this process but not yet folded or handled.
     pub fn pending_signal_len(&self) -> usize {
         self.inbox.pending_signal_len()
+    }
+
+    /// Reserve an arrival-ordered inbox slot for a process-heap message build.
+    ///
+    /// The raw builder state stays on this lifecycle record and is dropped with
+    /// it on exit. Its signal placeholder prevents later messages from
+    /// overtaking a payload whose charlist is still being constructed.
+    pub fn push_deferred_message_builder(&mut self, builder: Box<dyn DeferredMessageBuilder>) {
+        let rare = self.rare_mut();
+        let id = rare.next_deferred_message_id;
+        rare.next_deferred_message_id = rare.next_deferred_message_id.wrapping_add(1);
+        let replaced = rare.deferred_message_builders.insert(id, builder);
+        debug_assert!(
+            replaced.is_none(),
+            "deferred message ids do not repeat while live"
+        );
+        self.push_signal(Signal::DeferredMessage { id });
+    }
+
+    /// Whether this process owns unfinished mailbox construction.
+    pub fn has_deferred_message_builders(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| !rare.deferred_message_builders.is_empty())
+    }
+
+    /// Resume the builder named by an inbox placeholder.
+    pub fn resume_deferred_message_builder(
+        &mut self,
+        id: u64,
+    ) -> Option<dreamvm_error::DeferredMessageBuildStep> {
+        self.rare_opt_mut()?
+            .deferred_message_builders
+            .get_mut(&id)
+            .map(|builder| builder.resume())
+    }
+
+    /// Drop a completed builder after its placeholder has converted.
+    pub fn finish_deferred_message_builder(&mut self, id: u64) {
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.deferred_message_builders.remove(&id);
+        }
+    }
+
+    /// Number of GC root slots retained by unfinished mailbox builders.
+    pub fn deferred_message_root_count(&self) -> usize {
+        self.rare_opt().map_or(0, |rare| {
+            rare.deferred_message_builders
+                .values()
+                .map(|builder| builder.term_root_count())
+                .sum()
+        })
+    }
+
+    /// Mutable GC roots retained by unfinished mailbox builders.
+    pub fn deferred_message_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        self.rare
+            .iter_mut()
+            .flat_map(|rare| rare.deferred_message_builders.values_mut())
+            .flat_map(|builder| builder.term_roots_mut())
     }
 
     /// Non-materialising mutable access to the cold-state cluster.
@@ -3736,6 +3801,14 @@ impl Process {
         }
     }
 
+    /// Residency to use for a deferred mailbox builder installed right now.
+    /// This is the same policy ordinary message copy observes, exposed for the
+    /// scheduler-owned builder seam so construction starts in its final home.
+    #[doc(hidden)]
+    pub fn deferred_message_stored_off_heap(&self) -> bool {
+        self.message_stored_off_heap()
+    }
+
     /// Enqueue a message carrying a `NIL` seq_trace token (reset semantics).
     ///
     /// On receive, the receiver's active token is reset to `[]` -- OTP's
@@ -3981,6 +4054,26 @@ impl Process {
 mod tests {
     use super::*;
     use crate::pid_gen::PidGenerator;
+
+    struct TestDeferredBuilder;
+
+    impl dreamvm_error::DeferredMessageBuilder for TestDeferredBuilder {
+        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
+            dreamvm_error::DeferredMessageBuildStep::Complete {
+                messages: vec![Term::int(1)],
+                reductions: 0,
+                off_heap: false,
+            }
+        }
+
+        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn term_root_count(&self) -> usize {
+            0
+        }
+    }
 
     fn make_pid() -> Pid {
         let pid_gen = PidGenerator::local();
@@ -4383,6 +4476,18 @@ mod tests {
         assert!(
             !introspecting.is_migratable(),
             "a mid-introspect process is pinned until it serves the request"
+        );
+
+        // Deferred mailbox builders contain process-heap pointers and are
+        // deliberately non-Send. A runnable owner must remain pinned until the
+        // exact-position placeholder is completed or dropped with the process.
+        let mut deferred = Process::new(make_pid(), SpawnOpts::default());
+        deferred.status = ProcessStatus::Runnable;
+        deferred.push_deferred_message_builder(Box::new(TestDeferredBuilder));
+        assert!(deferred.has_deferred_message_builders());
+        assert!(
+            !deferred.is_migratable(),
+            "a process with a non-Send deferred builder cannot enter a handoff"
         );
     }
 
