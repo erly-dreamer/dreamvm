@@ -14,8 +14,9 @@
 //! (`call_ext`), which the merged BIF table dispatches; those functions locally
 //! call `nif_*` (a local call bypasses BIF dispatch). So DREAM intercepts the
 //! public API and the raw Erlang `socket.beam`/`prim_socket.beam` bytecode drives
-//! the rest. Send operations trap; receive/connect/accept operations use
-//! nonblocking readiness notifications. Neither path blocks a scheduler thread.
+//! the rest. Stream send and receive/connect/accept operations use nonblocking
+//! readiness notifications; datagram send still traps. Neither path blocks a
+//! scheduler thread.
 //!
 //! These tests compare real `socket:*` calls on DREAM with OTP 29.0.1. The
 //! suite also covers a `gen_tcp {inet_backend, socket}` round-trip; DREAM's
@@ -149,6 +150,123 @@ main(_) ->
                 Deadline, DeadlineMailbox,
                 SelectReceived, SelectedData, BlockingData,
                 QueuedCancel, QueuedMailbox, QueuedData}]),
+    halt(0).
+"#;
+
+/// The Unix select-mode state machine for stream `socket:send/4`. Large writes
+/// make partial progress before blocking on loopback; exact byte counts are
+/// host-dependent, so the probe compares continuation shapes and lifecycle
+/// behavior instead.
+const SEND_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Pair = fun() ->
+        {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+        ok = socket:listen(L),
+        {ok, #{port := Port}} = socket:sockname(L),
+        {ok, C} = socket:open(inet, stream, tcp),
+        ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+        {ok, A} = socket:accept(L),
+        ok = socket:close(L),
+        {C, A}
+    end,
+    ClosePair = fun(C, A) ->
+        ok = socket:close(C),
+        ok = socket:close(A)
+    end,
+    Drain = fun F(S, N, 0) ->
+                    case socket:recv(S, 0, [], 0) of
+                        {ok, Bin} -> F(S, N + byte_size(Bin), 20);
+                        {error, timeout} -> N
+                    end;
+                F(S, N, Tries) ->
+                    case socket:recv(S, 0, [], 0) of
+                        {ok, Bin} -> F(S, N + byte_size(Bin), 20);
+                        {error, timeout} ->
+                            timer:sleep(1),
+                            F(S, N, Tries - 1)
+                    end
+            end,
+    Large = <<0:(16 * 1024 * 1024 * 8)>>,
+
+    {SmallC, SmallA} = Pair(),
+    Small = socket:send(SmallC, <<"ok">>, [], nowait),
+    {ok, <<"ok">>} = socket:recv(SmallA, 2),
+    ClosePair(SmallC, SmallA),
+
+    {CancelC, CancelA} = Pair(),
+    {select, {{select_info, {send, 0}, CancelHandle} = CancelInfo,
+              CancelRest}} = socket:send(CancelC, Large, [], nowait),
+    CancelShape = is_reference(CancelHandle) andalso
+                  is_binary(CancelRest) andalso byte_size(CancelRest) > 0,
+    Cancel = socket:cancel(CancelC, CancelInfo),
+    CancelMailbox = receive _ -> message after 0 -> empty end,
+    ClosePair(CancelC, CancelA),
+
+    {DeadlineC, DeadlineA} = Pair(),
+    Deadline0 = socket:send(DeadlineC, Large, [], 10),
+    Deadline =
+        case Deadline0 of
+            {error, {timeout, DeadlineRest}}
+              when is_binary(DeadlineRest), byte_size(DeadlineRest) > 0 ->
+                partial_timeout;
+            OtherDeadline -> OtherDeadline
+        end,
+    DeadlineMailbox = receive _ -> message after 0 -> empty end,
+    ClosePair(DeadlineC, DeadlineA),
+
+    {HandleC, HandleA} = Pair(),
+    ExplicitHandle = make_ref(),
+    {select, {{select_info, {send, 0}, ExplicitHandle} = ExplicitInfo,
+              ExplicitRest}} = socket:send(HandleC, Large, [], ExplicitHandle),
+    ExplicitShape = is_binary(ExplicitRest) andalso byte_size(ExplicitRest) > 0,
+    ExplicitCancel = socket:cancel(HandleC, ExplicitInfo),
+    ClosePair(HandleC, HandleA),
+
+    {QueuedC, QueuedA} = Pair(),
+    {select, {{select_info, {send, 0}, _QueuedHandle} = QueuedInfo,
+              QueuedRest}} = socket:send(QueuedC, Large, [], nowait),
+    QueuedShape = is_binary(QueuedRest) andalso byte_size(QueuedRest) > 0,
+    Drained = Drain(QueuedA, 0, 20),
+    timer:sleep(20),
+    QueuedCancel = socket:cancel(QueuedC, QueuedInfo),
+    QueuedMailbox = receive _ -> message after 0 -> empty end,
+    ClosePair(QueuedC, QueuedA),
+
+    {CloseC, CloseA} = Pair(),
+    {select, {{select_info, {send, 0}, CloseHandle}, CloseRest}} =
+        socket:send(CloseC, Large, [], nowait),
+    CloseShape = is_binary(CloseRest) andalso byte_size(CloseRest) > 0,
+    ok = socket:close(CloseC),
+    CloseAbort =
+        receive
+            {'$socket', CloseC, abort, {CloseHandle, closed}} -> true
+        after 1000 -> false
+        end,
+    ok = socket:close(CloseA),
+
+    {BlockingC, BlockingA} = Pair(),
+    Parent = self(),
+    spawn(fun() ->
+        Parent ! {blocking_recv,
+                  case socket:recv(BlockingA, byte_size(Large), [], infinity) of
+                      {ok, Got} -> byte_size(Got) =:= byte_size(Large);
+                      _ -> false
+                  end}
+    end),
+    BlockingSend = socket:send(BlockingC, Large, [], infinity),
+    BlockingRecv = receive {blocking_recv, B} -> B after 5000 -> timeout end,
+    ClosePair(BlockingC, BlockingA),
+
+    io:format("send_modes=~0p~n",
+              [{Small,
+                CancelShape, Cancel, CancelMailbox,
+                Deadline, DeadlineMailbox,
+                ExplicitShape, ExplicitCancel,
+                QueuedShape, Drained > 0, QueuedCancel, QueuedMailbox,
+                CloseShape, CloseAbort,
+                BlockingSend, BlockingRecv}]),
     halt(0).
 "#;
 
@@ -719,6 +837,32 @@ fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:recvfrom/4 modes diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Stream sends must make one nonblocking attempt and preserve OTP's partial
+/// write continuation, timeout, cancellation, close-abort, and blocking-driver
+/// contracts without parking a scheduler thread.
+#[test]
+fn dream_socket_send_modes_and_cancellation_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-send-modes", SEND_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "send_modes=");
+    let dream = dream_line(&script, "send_modes=");
+
+    let expected = "send_modes={ok,true,ok,empty,partial_timeout,empty,true,ok,true,true,ok,empty,true,true,ok,true}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 stream-send select contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:send/4 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
