@@ -19,10 +19,10 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AsyncCtx, AtomError, AtomTableError, CallError, Child, CompileError, DetachedReplyError,
-    EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome, FiberRecvTimeout,
-    FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome, NodeDest,
-    NodeDestError, Port, ProcessEffectError,
+    AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
+    DetachedReplyError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome,
+    FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
+    NodeDest, NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, ThreadCtx, Timeout, TryRecvError, WaitError, atom,
@@ -880,6 +880,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<ApplicationBundleError>();
     assert_error::<AppKeysLoadError>();
     assert_error::<AtomError>();
+    assert_error::<AtomInternError>();
     assert_error::<AtomTableError>();
     assert_error::<BeamEnvironmentError>();
     assert_error::<BeamException>();
@@ -1240,8 +1241,8 @@ mod tests {
     use sdk::imports::ImportError;
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
-        AtomError, AtomTableError, CallError, EvalError, FiberCallError, FiberEvalError, NodeDest,
-        NodeDestError, ResolveError, SpawnError,
+        AtomError, AtomInternError, AtomTableError, CallError, EvalError, FiberCallError,
+        FiberEvalError, NodeDest, NodeDestError, ResolveError, SpawnError,
     };
 
     #[test]
@@ -1458,7 +1459,9 @@ mod tests {
         let too_long = "a".repeat(256);
         assert!(matches!(
             vm.node().intern_atom(&too_long),
-            Err(AtomTableError::NameTooLong { len: 256, max: 255 })
+            Err(AtomInternError::Rejected {
+                source: AtomTableError::NameTooLong { len: 256, max: 255 }
+            })
         ));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }

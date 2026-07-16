@@ -297,8 +297,9 @@ them into a second set of startup variants.
 - Fixed atom names use the prelude's `atom("name")`, which accepts only static
   names and returns the canonical `erly-symbols` identity. Names selected at
   runtime use `Node::intern_atom`, so construction participates in the owning
-  VM's atom quota and returns `AtomTableError` instead of bypassing the VM
-  boundary.
+  VM's lifecycle and atom quota. `AtomInternError` distinguishes a stopped VM
+  from atom-policy rejection and retains `AtomTableError` as the rejection's
+  typed source.
 - `Vm::start` can create several independent VMs in one process. With the
   default `beam` feature, `VmConfig::named_node` gives each VM its own named
   distribution service without connecting peers implicitly. `LocalCluster`

@@ -3,9 +3,17 @@
 use sdk::embed::BootError;
 use sdk::prelude::*;
 use sdk::process::{
-    AsyncProcessSpec, CallError, Child, EvalError, FiberProcessSpec, NodeDest, ResolveError,
-    SendError, ServiceStart, ThreadProcessSpec,
+    AsyncProcessSpec, AtomInternError, CallError, Child, EvalError, FiberProcessSpec, NodeDest,
+    ResolveError, SendError, ServiceStart, ThreadProcessSpec,
 };
+
+/// Classify atom interning failures without depending on implementation crates.
+pub fn classify_atom_intern_error(error: &AtomInternError) -> &'static str {
+    match error {
+        AtomInternError::VmStopped => "vm_stopped",
+        AtomInternError::Rejected { .. } => "rejected",
+    }
+}
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
@@ -167,6 +175,7 @@ pub fn process_specs() {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -176,9 +185,9 @@ mod tests {
 
     use sdk::codec::TermBuilder;
     use sdk::process::{
-        CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner, SpawnError, SpecError,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorSpec,
-        SupervisorStartError, TypedHibernate,
+        AtomTableError, CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner,
+        SpawnError, SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorSpec, SupervisorStartError, TypedHibernate,
     };
     use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
 
@@ -347,6 +356,34 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn dynamic_atom_admission_obeys_the_vm_lifecycle() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node().clone();
+
+        let rejection = node
+            .intern_atom(&"a".repeat(256))
+            .expect_err("an overlong dynamic atom is rejected");
+        assert!(matches!(
+            &rejection,
+            AtomInternError::Rejected {
+                source: AtomTableError::NameTooLong { len: 256, max: 255 }
+            }
+        ));
+        assert!(
+            rejection
+                .source()
+                .is_some_and(|source| source.is::<AtomTableError>()),
+            "the host error retains AtomTableError as its typed source"
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        assert!(matches!(
+            node.intern_atom("after_vm_stop"),
+            Err(AtomInternError::VmStopped)
+        ));
     }
 
     #[test]

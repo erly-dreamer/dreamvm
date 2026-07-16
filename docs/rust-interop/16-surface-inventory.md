@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (183 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (184 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -191,13 +191,14 @@ requires every prelude item to have a tiered named-module owner.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (72 items)
+### `dreamvm_native::process` -- tier `experimental` (73 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AsyncCtx` | `dreamvm-host-runtime` |
 | `Atom` | `erly-symbols` |
 | `AtomError` | `erly-symbols` |
+| `AtomInternError` | `dreamvm-host-runtime` |
 | `AtomTableError` | `dreamvm-host-runtime` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |

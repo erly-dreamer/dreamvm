@@ -327,6 +327,43 @@ pub struct Node {
     thread_pool: Arc<ThreadTierPool>,
 }
 
+/// Why [`Node::intern_atom`] could not create or find a dynamic atom.
+#[derive(Debug)]
+pub enum AtomInternError {
+    /// The VM stopped accepting external work before atom interning began.
+    VmStopped,
+    /// The VM's atom policy rejected the name or could not reserve an atom
+    /// identity.
+    Rejected {
+        /// The atom-table failure that rejected the operation.
+        source: dreamvm_atom_table::AtomTableError,
+    },
+}
+
+impl std::fmt::Display for AtomInternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VmStopped => f.write_str("VM stopped before atom interning began"),
+            Self::Rejected { source } => write!(f, "dynamic atom rejected: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for AtomInternError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected { source } => Some(source),
+            Self::VmStopped => None,
+        }
+    }
+}
+
+impl From<dreamvm_atom_table::AtomTableError> for AtomInternError {
+    fn from(source: dreamvm_atom_table::AtomTableError) -> Self {
+        Self::Rejected { source }
+    }
+}
+
 /// Stable identity for the VM-owned ingress shared by one node's handles.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VmScopeId(usize);
@@ -1146,17 +1183,26 @@ impl Node {
     /// Use [`Atom::known`] for fixed protocol names. This method is for names
     /// discovered at runtime: it applies this VM's atom limit and reserves the
     /// process-wide immediate-term identity before returning the canonical
-    /// atom.
+    /// atom. As with other `Node` operations, a call racing with shutdown may
+    /// finish if the VM was still accepting external work when the call began.
+    /// Once that ingress closes, this method rejects the call without touching
+    /// the atom table.
     ///
     /// # Errors
     ///
-    /// Returns [`dreamvm_atom_table::AtomTableError`] when the name exceeds
-    /// BEAM's 255-character limit, this VM has reached its configured atom
-    /// limit, or all process-wide immediate atom identities are occupied.
-    pub fn intern_atom(&self, name: &str) -> Result<Atom, dreamvm_atom_table::AtomTableError> {
+    /// Returns [`AtomInternError::VmStopped`] after the VM stops accepting
+    /// external work. [`AtomInternError::Rejected`] retains the typed
+    /// [`dreamvm_atom_table::AtomTableError`] when the name exceeds BEAM's
+    /// 255-character limit, this VM has reached its configured atom limit, or
+    /// all process-wide immediate atom identities are occupied.
+    pub fn intern_atom(&self, name: &str) -> Result<Atom, AtomInternError> {
+        if self.eval.vm_ingress_is_closed() {
+            return Err(AtomInternError::VmStopped);
+        }
         self.atom_table
             .intern(name)
             .map(|index| index.atom().clone())
+            .map_err(AtomInternError::from)
     }
 
     /// Read node-wide process memory totals.

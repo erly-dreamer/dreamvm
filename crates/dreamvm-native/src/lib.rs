@@ -576,7 +576,8 @@ pub mod process {
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the
     //! program and [`Node::intern_atom`] for a name selected at runtime.
-    //! [`AtomError`] and [`MfaParseError`] report fallible dynamic construction.
+    //! [`AtomInternError`] reports VM lifecycle and atom-policy failures;
+    //! [`AtomError`] and [`MfaParseError`] cover unscoped identity parsing.
     //!
     //! Implement [`raw::GenServer`] when the callback must inspect raw ETF
     //! terms or system messages, then use
@@ -590,12 +591,12 @@ pub mod process {
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, EvalError,
-        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage,
-        Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
-        ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, ServiceStart,
-        Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
+        EvalError, ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome,
+        NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
+        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec,
+        RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec,
+        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
         SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
         SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
         ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,

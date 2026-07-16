@@ -86,9 +86,10 @@ already constructed and cannot be rebuilt, use `ServiceStart::typed(value)`
 with `spawn_service_once_blocking`. `atom` accepts a fixed `&'static str`; for a
 name supplied at runtime, use
 `vm.node().intern_atom(name)`. That method applies this VM's atom quota and
-returns `AtomTableError` when the name cannot be admitted. Inside a `#[bif]`
-body, use `env.intern_atom(name)`; capacity failures become the BEAM
-`system_limit` exception.
+returns `AtomInternError`. `VmStopped` means a retained node no longer has a
+running VM; `Rejected` retains the typed `AtomTableError` when the name cannot
+be admitted. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
+failures become the BEAM `system_limit` exception.
 
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
 request and an automated test.

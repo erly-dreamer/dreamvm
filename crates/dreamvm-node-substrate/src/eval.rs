@@ -81,6 +81,13 @@ pub struct EvalHandle {
 }
 
 impl EvalHandle {
+    /// Whether this VM has stopped accepting work through its external
+    /// ingress lane.
+    #[doc(hidden)]
+    pub fn vm_ingress_is_closed(&self) -> bool {
+        self.ingress.is_closed()
+    }
+
     /// Whether two handles feed the same VM-owned eval registry.
     ///
     /// Used by the host facade to scope process handles without exposing the

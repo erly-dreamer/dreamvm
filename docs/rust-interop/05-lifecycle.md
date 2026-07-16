@@ -14,6 +14,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | --- | --- | --- |
 | `Vm::start` | Running `Vm` | `BootError`, including distinct cancelled and panicked async host tasks |
 | `Vm::stop` | Inspectable drained, timed-out, stopped, or scheduler-panicked `ShutdownOutcome` | `ShutdownError` if the async host task is cancelled or panics |
+| `Node::intern_atom` | VM-scoped dynamic `Atom` | `AtomInternError`, distinguishing a stopped VM from a typed atom-policy rejection |
 | `TermRef::decode` | Rust value | `ConvError` |
 | Native BIF | BEAM term | BEAM exception |
 | `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |

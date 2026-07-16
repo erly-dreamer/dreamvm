@@ -126,9 +126,11 @@ BEAM node name without exposing the private ingress identity.
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
 canonical `erly_symbols::Atom`. Fixed protocol names continue to use
-`Atom::known`. The dynamic path reports the 255-character limit, the VM's
-configured quota, and aggregate process-wide immediate-atom exhaustion as
-typed errors.
+`Atom::known`. `AtomInternError::VmStopped` rejects handles retained after the
+VM closes its ingress. Its `Rejected` variant retains `AtomTableError` for the
+255-character limit, the VM's configured quota, and aggregate process-wide
+immediate-atom exhaustion. A call already racing shutdown may complete when it
+observes an open ingress, matching the other `Node` operations.
 
 ### Hosted Rust services
 

@@ -226,10 +226,10 @@ pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install
 #[cfg(feature = "beam")]
 pub use node::CompileError;
 pub use node::{
-    CallError, DetachedReplyError, EvalError, IntoNodeDest, IntrospectionError, MultiCallOutcome,
-    Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError,
-    SendError, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus,
-    SupervisorHandle, WaitError,
+    AtomInternError, CallError, DetachedReplyError, EvalError, IntoNodeDest, IntrospectionError,
+    MultiCallOutcome, Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome,
+    RegisteredNameOwner, ResolveError, SendError, SpawnError, SupervisorChild,
+    SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle, WaitError,
 };
 // Async and bounded-thread process homes.
 pub use process_tier::{
