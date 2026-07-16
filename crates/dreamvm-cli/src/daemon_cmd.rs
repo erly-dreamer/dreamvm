@@ -683,6 +683,11 @@ fn extract_erlexec_frontend_flags(tokens: Vec<String>) -> Result<ErlexecFrontend
             flags.extend(tokens[i..].iter().cloned());
             break;
         }
+        if tokens[i] == "++S" {
+            flags.push("-S".to_owned());
+            flags.extend(tokens[i + 1..].iter().cloned());
+            break;
+        }
         if tokens[i] == "-env" {
             let Some(name) = tokens.get(i + 1) else {
                 return Err(DaemonError::usage("-env requires NAME and VALUE"));
@@ -738,7 +743,7 @@ fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>, String> {
 
     while i < tokens.len() {
         let token = tokens[i].as_str();
-        if token == "-extra" {
+        if matches!(token, "-extra" | "++S") {
             break;
         }
         if token == "-start_epmd" {
@@ -775,7 +780,7 @@ fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
 
     while i < tokens.len() {
         let token = tokens[i].as_str();
-        if token == "-extra" {
+        if matches!(token, "-extra" | "++S") {
             break;
         }
         if matches!(token, "-emu_type" | "-emu_flavor") {
@@ -845,9 +850,10 @@ fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
 /// OTP rewrites `-compile` at the option's position to
 /// `-noshell -noinput -s c lc_batch` and continues scanning. It rewrites
 /// `-make` to `-noshell -noinput -s make all_or_nothing`, ignores every later
-/// command-line token, and appends `-s erlang halt`. Keeping those
-/// transformations at the launcher boundary lets boot selection, shell
-/// selection, `.erlang`, and `init:get_arguments/0` all observe the same
+/// command-line token, and appends `-s erlang halt`. Command-line `-S` injects
+/// `-noshell` and makes every remaining token an argument to its terminal MFA.
+/// Keeping those transformations at the launcher boundary lets boot selection,
+/// shell selection, `.erlang`, and `init:get_arguments/0` all observe the same
 /// effective flags as OTP.
 ///
 /// The boolean reports whether a rewrite occurred. `run_inner` uses it only for
@@ -867,6 +873,17 @@ pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>,
             rewritten = true;
             i += 1;
             continue;
+        }
+        if tokens[i] == "-S" {
+            // OTP uses ++S internally so a second erlexec pass can distinguish
+            // this command-line terminal mode from a literal flag source.
+            flags.extend(["-noshell", "++S"].map(str::to_owned));
+            flags.extend(tokens[i + 1..].iter().cloned());
+            return (flags, true);
+        }
+        if tokens[i] == "++S" {
+            flags.extend(tokens[i..].iter().cloned());
+            return (flags, rewritten);
         }
         if tokens[i] == "-make" {
             flags.extend(
@@ -889,6 +906,20 @@ pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>,
         i = end;
     }
     (flags, rewritten)
+}
+
+fn terminal_s_missing_module(tokens: &[String]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-extra" {
+            return false;
+        }
+        if matches!(tokens[i].as_str(), "-S" | "++S") {
+            return i + 1 == tokens.len();
+        }
+        i += 1 + erlexec_value_skip(tokens, i);
+    }
+    false
 }
 
 fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
@@ -929,7 +960,7 @@ fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
     let mut i = 0;
     while i < erl_flags.len() {
         let tok = erl_flags[i].as_str();
-        if tok == "-extra" {
+        if matches!(tok, "-extra" | "++S") {
             break;
         }
         if tok == needle {
@@ -965,15 +996,15 @@ fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
 /// - `-configfd 0` -- config arrives on stdin; erlexec injects
 ///   `-noshell -noinput` (other fds do not suppress)
 ///
-/// Scanning stops at `-extra`: everything after it belongs to
-/// `init:get_plain_arguments/0`, not the flag set.
+/// Scanning stops at `-extra` or the internal terminal `++S` marker: everything
+/// after either belongs to the program, not the launcher flag set.
 pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
     let detached = erl_shim_sees_flag(erl_flags, "-detached");
     let mut wants = true;
     let mut i = 0;
     while i < erl_flags.len() {
         let tok = erl_flags[i].as_str();
-        if tok == "-extra" {
+        if matches!(tok, "-extra" | "++S") {
             break;
         }
         // user_sup matches flag arity after init groups plain values, while
@@ -1002,7 +1033,7 @@ pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
 fn erl_shim_halts_before_shell(erl_flags: &[String]) -> bool {
     erl_flags[..erl_flags
         .iter()
-        .position(|token| token == "-extra")
+        .position(|token| matches!(token.as_str(), "-extra" | "++S"))
         .unwrap_or(erl_flags.len())]
         .windows(3)
         .any(|tokens| tokens[0] == "-s" && tokens[1] == "erlang" && tokens[2] == "halt")
@@ -1024,7 +1055,7 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
     let mut i = 0;
     while i < erl_flags.len() {
         let tok = erl_flags[i].as_str();
-        if tok == "-extra" {
+        if matches!(tok, "-extra" | "++S") {
             break;
         }
         // `-smp disable` is the two-token spelling of `-smpdisable`; OTP 29
@@ -1103,7 +1134,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
-        | "-compile"
+        | "-compile" | "-S"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -1130,7 +1161,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         "-configfd"
         | "-epmd"
         | "-no_epmd"
-        | "-S"
         | "-man"
         | "-version"
         | "-emu_args"
@@ -1417,6 +1447,13 @@ fn run_inner(
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
     let (expanded, batch_mode) = normalize_erlexec_mode_flags(expanded);
+    if terminal_s_missing_module(&expanded) {
+        eprint!(
+            "Error! The -S option must be followed by at least a module to start, such as \
+             `-S Module` or `-S Module Function` to start with a function.\r\n\r\n"
+        );
+        return Ok(0);
+    }
     let expanded = if batch_mode {
         // This path is only needed when a batch mode arrived through an args file
         // after the outer launcher made its shell and boot decisions.
@@ -2607,6 +2644,8 @@ fn read_vm_args_recursive(
 /// remaining tokens stay on the `-extra` flag's `args` so `configure_init_args`
 /// routes them into `plain_args` instead of minting phantom flags --
 /// real OTP opens a shell on `erl -extra -noshell`.
+/// Command-line `-S` is likewise terminal, but its remaining tokens become the
+/// single string-list argument to the selected MFA.
 ///
 /// The grouping is built directly into [`VmArgs`] rather than serialised to
 /// `vm.args` text and re-parsed. `erl_flags` is already structured argv (one
@@ -2625,7 +2664,10 @@ fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
     let mut in_extra = false;
     for tok in tokens {
         if !in_extra && (tok.starts_with('-') || tok.starts_with('+')) {
-            in_extra = tok == "-extra";
+            // Command-line `-S` is an ending start argument in init. Every
+            // remaining token belongs to its one list argument, including
+            // values beginning with `-` or `+`.
+            in_extra = matches!(tok.as_str(), "-extra" | "-S");
             // `line` mirrors the one-flag-per-line shape the text bridge used
             // to produce; it is only surfaced in `MalformedFlag` diagnostics,
             // which this direct construction cannot raise.
@@ -5235,13 +5277,13 @@ fn path_candidates(name: &str) -> Vec<PathBuf> {
 }
 
 /// Return `true` if the flag token stream contains any scripting-mode entry
-/// (`-eval`, `-run`, or `-s`) before `-extra`. Used by the CB-Gleam boot
+/// (`-eval`, `-run`, `-s`, or terminal `-S`) before `-extra`. Used by the CB-Gleam boot
 /// injection in the OTP-tool launcher to decide whether kernel/AC is needed.
 fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
     tokens
         .iter()
         .take_while(|t| t.as_str() != "-extra")
-        .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s"))
+        .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s" | "-S" | "++S"))
 }
 
 /// True when the flag stream installs a custom `-user <Mod>` process (before
@@ -5254,7 +5296,7 @@ fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
 fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
     tokens
         .iter()
-        .take_while(|t| t.as_str() != "-extra")
+        .take_while(|t| !matches!(t.as_str(), "-extra" | "++S"))
         .any(|t| t.as_str() == "-user")
 }
 
@@ -5307,7 +5349,7 @@ pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
     let mut i = 0;
     while i < tokens.len() {
         match tokens[i].as_str() {
-            "-extra" => break,
+            "-extra" | "++S" => break,
             "-boot" => {
                 value = tokens.get(i + 1).cloned();
                 i += 2;
@@ -5332,7 +5374,7 @@ pub(crate) fn extract_boot_var_flags(tokens: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < tokens.len() {
         match tokens[i].as_str() {
-            "-extra" => break,
+            "-extra" | "++S" => break,
             "-boot_var" => {
                 if let (Some(var), Some(dir)) = (tokens.get(i + 1), tokens.get(i + 2)) {
                     out.push(var.clone());
@@ -6037,7 +6079,7 @@ fn run_erl_shim_flags_scaled(
     Ok((exit, shim_siblings))
 }
 
-/// Run the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were collected.
+/// Run the OTP erl-shim flags (`-s`, `-run`, `-S`, `-eval`) that were collected.
 ///
 /// Returns `Ok(None)` on normal completion, `Ok(Some(exit_code))` when
 /// `erlang:halt/0,1,2` or `init:stop/0,1` was called during execution (the
@@ -6055,7 +6097,7 @@ fn run_erl_shim_flags(
     run_erl_shim_inner(scheduler, &s_entries, on_demand_dist)
 }
 
-/// Collect the ordered stream of `-s` / `-run` / `-eval` / `-noshell` flags from
+/// Collect the ordered stream of `-s` / `-run` / `-S` / `-eval` / `-noshell` flags from
 /// both sources (vm.args file first, then inline `erl_flags`), preserving
 /// inter-flag order. Shared by the synchronous shim ([`run_erl_shim_flags`], the
 /// non-distributed path) and the deferred distributed runner
@@ -6070,14 +6112,20 @@ fn collect_shim_entries(
         // Expand -args_file chains so nested includes are processed in order.
         let parsed = read_vm_args(path)?;
         for flag in &parsed.flags {
-            if matches!(flag.name.as_str(), "-s" | "-run" | "-eval" | "-noshell") {
+            if matches!(
+                flag.name.as_str(),
+                "-s" | "-run" | "-S" | "-eval" | "-noshell"
+            ) {
                 s_entries.push((flag.name.clone(), flag.args.clone()));
             }
         }
     }
     if !args.erl_flags.is_empty() {
         for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
-            if matches!(flag.name.as_str(), "-s" | "-run" | "-eval" | "-noshell") {
+            if matches!(
+                flag.name.as_str(),
+                "-s" | "-run" | "-S" | "-eval" | "-noshell"
+            ) {
                 s_entries.push((flag.name.clone(), flag.args.clone()));
             }
         }
@@ -6086,7 +6134,7 @@ fn collect_shim_entries(
     Ok(s_entries)
 }
 
-/// Execute the collected `-s`/`-run`/`-eval`/`-noshell` entries.
+/// Execute the collected `-s`/`-run`/`-S`/`-eval`/`-noshell` entries.
 ///
 /// Returns `Ok(None)` when all entries ran without requesting a halt,
 /// or `Ok(Some(exit_code))` when `erlang:halt` / `init:stop` fired during
@@ -6207,7 +6255,7 @@ fn run_erl_shim_inner(
     }
 }
 
-/// Convert the collected `-s`/`-run`/`-eval`/`-noshell` entries into the ordered
+/// Convert the collected `-s`/`-run`/`-S`/`-eval`/`-noshell` entries into the ordered
 /// `(module, function, args)` MFAs they dispatch. `-noshell` produces nothing
 /// (it is a flag, not an MFA). Shared by the synchronous shim
 /// ([`run_erl_shim_inner`], which wraps each in `Apply(M, F, Args)`) and the
@@ -6300,6 +6348,12 @@ fn shim_entries_to_mfas(
                 // With one arg:   -run M F -> M:F()
                 // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as binaries
                 mfas.push(run_flag_to_mfa(raw_args));
+            }
+            "-S" => {
+                // Command-line -S consumes the rest of argv and always calls
+                // the selected function with one list of string arguments,
+                // including an empty list when only M or M:F was supplied.
+                mfas.push(terminal_s_flag_to_mfa(raw_args));
             }
             _ => {}
         }
@@ -6518,6 +6572,50 @@ fn run_flag_to_mfa(
     };
 
     (module, function, args)
+}
+
+/// Build the terminal command-line `-S M [F [A1 A2...]]` MFA.
+///
+/// Unlike `-run`, `-S` consumes every remaining argv token and always calls
+/// the selected function with one list of strings. With no explicit arguments
+/// that list is empty: `-S M F` invokes `M:F([])`, not `M:F()`.
+fn terminal_s_flag_to_mfa(
+    raw_args: &[String],
+) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let module = raw_args
+        .first()
+        .and_then(|value| Atom::from_utf8(value.as_bytes()).ok())
+        .expect("a normalized -S entry has a module");
+    let function = raw_args
+        .get(1)
+        .and_then(|value| Atom::from_utf8(value.as_bytes()).ok())
+        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+    let elements = raw_args
+        .get(2..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|value| EtfTerm::List {
+            elements: value
+                .as_bytes()
+                .iter()
+                .copied()
+                .map(EtfTerm::SmallInteger)
+                .collect(),
+            tail: Box::new(EtfTerm::Nil),
+        })
+        .collect();
+
+    (
+        module,
+        function,
+        vec![EtfTerm::List {
+            elements,
+            tail: Box::new(EtfTerm::Nil),
+        }],
+    )
 }
 
 /// Evaluate the OTP per-user startup file `$HOME/.erlang` on the lazy-load boot
@@ -13853,6 +13951,82 @@ mod tests {
     }
 
     #[test]
+    fn terminal_s_mode_suppresses_the_shell_and_consumes_the_rest() {
+        let (tokens, rewritten) = normalize_erlexec_mode_flags(flags(&[
+            "-pa", "ebin", "-S", "runner", "main", "one", "--", "-two",
+        ]));
+
+        assert!(rewritten);
+        assert_eq!(
+            tokens,
+            flags(&[
+                "-pa", "ebin", "-noshell", "++S", "runner", "main", "one", "--", "-two",
+            ])
+        );
+        let frontend = extract_erlexec_frontend_flags(tokens.clone()).expect("valid -S mode");
+        let parsed = erl_flags_to_vm_args(&frontend.flags);
+        let terminal = parsed.flags.last().expect("terminal -S flag");
+        assert_eq!(terminal.name, "-S");
+        assert_eq!(
+            terminal.args,
+            flags(&["runner", "main", "one", "--", "-two"])
+        );
+        assert!(!terminal_s_missing_module(&tokens));
+        assert!(terminal_s_missing_module(&flags(&["-noshell", "++S"])));
+        check_compat_flag_support("erl", &flags(&["-S", "runner"]))
+            .expect("the implemented launcher mode is classified as supported");
+    }
+
+    #[test]
+    fn terminal_s_mfa_always_receives_one_string_list() {
+        let (module, function, args) =
+            terminal_s_flag_to_mfa(&flags(&["runner", "main", "one", "--", "-two"]));
+        assert_eq!(module.as_str(), "runner");
+        assert_eq!(function.as_str(), "main");
+        assert_eq!(
+            args,
+            vec![erly_etf::Term::List {
+                elements: vec![
+                    erly_etf::Term::List {
+                        elements: b"one"
+                            .iter()
+                            .copied()
+                            .map(erly_etf::Term::SmallInteger)
+                            .collect(),
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                    erly_etf::Term::List {
+                        elements: b"--"
+                            .iter()
+                            .copied()
+                            .map(erly_etf::Term::SmallInteger)
+                            .collect(),
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                    erly_etf::Term::List {
+                        elements: b"-two"
+                            .iter()
+                            .copied()
+                            .map(erly_etf::Term::SmallInteger)
+                            .collect(),
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                ],
+                tail: Box::new(erly_etf::Term::Nil),
+            }]
+        );
+
+        let (_, _, args) = terminal_s_flag_to_mfa(&flags(&["runner", "main"]));
+        assert_eq!(
+            args,
+            vec![erly_etf::Term::List {
+                elements: vec![],
+                tail: Box::new(erly_etf::Term::Nil),
+            }]
+        );
+    }
+
+    #[test]
     fn a_later_make_mode_still_ignores_the_rest_after_compile_rewrite() {
         assert_eq!(
             normalize_erlexec_mode_flags(flags(&[
@@ -13898,6 +14072,13 @@ mod tests {
             normalize_erlexec_mode_flags(positional.clone()),
             (positional, false),
             "-compile is the positional value of +A here"
+        );
+
+        let positional = flags(&["+A", "-S", "-noshell"]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(positional.clone()),
+            (positional, false),
+            "-S is the positional value of +A here"
         );
 
         let plain = flags(&["-extra", "-make"]);

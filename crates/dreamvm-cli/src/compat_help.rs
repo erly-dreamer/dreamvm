@@ -197,6 +197,8 @@ Common runtime controls:
   -make                       Compile changed Erlang modules from Emakefile,
                               then halt
   -compile FILE...            Compile the named Erlang source files, then halt
+  -S MOD [FUN [ARGS...]]      Call one terminal MFA with all remaining
+                              arguments as strings
 
 These controls use the OTP spellings but configure DREAM's runtime. The daemon
 command's help covers persistent configuration, releases, logging, and service

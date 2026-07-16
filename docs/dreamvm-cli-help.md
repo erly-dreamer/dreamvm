@@ -199,6 +199,10 @@ For an explicit file list, use the compiler batch mode:
 $ dreamvm erl -compile src/example.erl
 ```
 
+`-S` runs one terminal MFA and passes every remaining token as a list of
+strings. For example, `dreamvm erl -S project_tool main check --verbose` calls
+`project_tool:main(["check", "--verbose"])` with no interactive shell.
+
 Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console

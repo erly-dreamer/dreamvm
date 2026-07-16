@@ -1270,6 +1270,55 @@ fn namespaced_erl_compile_compiles_the_named_files() {
     assert!(project.join("beta.beam").is_file());
 }
 
+#[test]
+fn namespaced_erl_terminal_s_forwards_every_remaining_argument() {
+    let project = support::tempdir("erl-terminal-s");
+    std::fs::write(
+        project.join("terminal_s_probe.erl"),
+        "-module(terminal_s_probe).\n\
+         -export([main/1]).\n\
+         main(Args) -> io:format(\"args=~p~n\", [Args]), halt().\n",
+    )
+    .expect("write Erlang source");
+    dreamvm_cli()
+        .current_dir(&project)
+        .args(["erlc", "terminal_s_probe.erl"])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-pa",
+            project.to_str().expect("UTF-8 temp path"),
+            "-S",
+            "terminal_s_probe",
+            "main",
+            "one",
+            "--",
+            "-two",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout("args=[\"one\",\"--\",\"-two\"]\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn namespaced_erl_terminal_s_without_a_module_matches_erlexec_failure() {
+    dreamvm_cli()
+        .args(["erl", "-S"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            "Error! The -S option must be followed by at least a module to start, such as \
+             `-S Module` or `-S Module Function` to start with a function.\r\n\r\n",
+        );
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
@@ -1320,6 +1369,11 @@ fn compatibility_launchers_match_the_pinned_tools() {
                 "-eval",
                 "io:format(\"start_epmd_ok~n\"), halt().",
             ],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "erl",
+            args: &["-S"],
             toolchain: Toolchain::Otp,
         },
         ExactCase {
@@ -1497,6 +1551,50 @@ fn compatibility_launchers_match_the_pinned_tools() {
     assert_eq!(actual.stdout, expected.stdout, "erl -compile stdout");
     assert_eq!(actual.stderr, expected.stderr, "erl -compile stderr");
     assert_eq!(actual_beam, expected_beam, "erl -compile compiled BEAM");
+
+    std::fs::write(
+        make_project.join("terminal_s_probe.erl"),
+        "-module(terminal_s_probe).\n\
+         -export([main/1]).\n\
+         main(Args) -> io:format(\"args=~p~n\", [Args]), halt().\n",
+    )
+    .expect("write terminal -S probe");
+    let compile = std::process::Command::new(otp_root.join("bin/erlc"))
+        .current_dir(&make_project)
+        .arg("terminal_s_probe.erl")
+        .output()
+        .expect("compile terminal -S probe with pinned erlc");
+    assert!(compile.status.success(), "pinned erlc: {compile:?}");
+    let terminal_args = [
+        "-pa",
+        ".",
+        "-S",
+        "terminal_s_probe",
+        "main",
+        "one",
+        "--",
+        "-two",
+    ];
+    let expected = std::process::Command::new(otp_root.join("bin/erl"))
+        .current_dir(&make_project)
+        .args(terminal_args)
+        .env("HOME", &make_home)
+        .output()
+        .expect("run pinned erl -S");
+    let actual = dream_path_command("erl", &path)
+        .current_dir(&make_project)
+        .args(terminal_args)
+        .env("HOME", &make_home)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .output()
+        .expect("run DREAM erl -S");
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "erl -S status"
+    );
+    assert_eq!(actual.stdout, expected.stdout, "erl -S stdout");
+    assert_eq!(actual.stderr, expected.stderr, "erl -S stderr");
 
     // `-S mix` is a script lookup in upstream Elixir. DREAM's compatibility
     // names all point to one executable, so it must evaluate the installed

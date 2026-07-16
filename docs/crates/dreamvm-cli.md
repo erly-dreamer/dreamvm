@@ -311,6 +311,11 @@ does not rely on a host `erl` executable.
 exits with its status. Unlike `-make`, it keeps the following arguments so the
 named files reach `c:lc_batch/1`.
 
+Command-line `erl -S MOD [FUN [ARGS...]]` suppresses the shell and treats every
+remaining token as part of one terminal call. The selected function always
+receives one list of strings, including an empty list when no arguments follow;
+tokens such as `--` and `-option` are values rather than new VM flags.
+
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to
 EOF with OTP's 128 MiB bound, closes it, resolves string includes relative to
