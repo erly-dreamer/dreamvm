@@ -81,9 +81,11 @@ count that does not match its arity before dispatch.
 
 Malformed call and eval envelopes remain inspectable:
 `CallError::InvalidReply` and `EvalError::InvalidReply` carry the complete
-detached reply. Likewise, `ResolveError::NotPid` retains a registry's
-non-pid `whereis_name/1` result. Display implementations summarize these terms,
-but application code can decode the original `OwnedTerm` without parsing text.
+detached reply. Likewise, `ResolveError::NotPid` retains a registry's canonical
+module `Atom` and its non-pid `whereis_name/1` result; `ResolveError::Eval`
+keeps the same module identity beside the eval failure. Display implementations
+summarize these values, but application code can use the atom or decode the
+original `OwnedTerm` without parsing text.
 
 `Node::multi_call` and `multi_call_blocking` encode the request once and return
 one `MultiCallOutcome` per input destination, in input order. Each outcome keeps

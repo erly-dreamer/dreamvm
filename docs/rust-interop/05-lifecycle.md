@@ -113,8 +113,10 @@ remote connection loss returns `CallError::ServerDown(noconnection)`.
 Eval and typed-import transport errors follow the same rule:
 `EvalError::InvalidReply` and `ImportError::InvalidReply` retain the unexpected
 detached term. Registry resolution also keeps a non-pid `whereis_name/1` result
-in `ResolveError::NotPid.returned`. Match those variants and inspect or decode
-the term; display text is only a human-readable summary.
+in `ResolveError::NotPid.returned`. Both resolver variants retain the registry
+module as a canonical `Atom`, ready to compare or reuse without parsing display
+text. Match the variants and inspect or decode the returned term; display text
+is only a human-readable summary.
 
 `Node::multi_call` encodes one request and sends the detached term to several
 destinations under one shared deadline. It returns one `MultiCallOutcome` per

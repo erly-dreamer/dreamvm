@@ -2306,11 +2306,12 @@ impl Node {
                 Ok(name_to_send_dest(name, node, self.eval.node()))
             }
             #[cfg(feature = "beam")]
-            NodeDestRepr::Global(name) => self.resolve_whereis("global", &name, timeout).await,
-            #[cfg(feature = "beam")]
-            NodeDestRepr::Via(module, name) => {
-                self.resolve_whereis(module.as_str(), &name, timeout).await
+            NodeDestRepr::Global(name) => {
+                self.resolve_whereis(Atom::known("global"), &name, timeout)
+                    .await
             }
+            #[cfg(feature = "beam")]
+            NodeDestRepr::Via(module, name) => self.resolve_whereis(module, &name, timeout).await,
         }
     }
 
@@ -2350,14 +2351,15 @@ impl Node {
     #[cfg(feature = "beam")]
     async fn resolve_whereis(
         &self,
-        module: &str,
+        module: Atom,
         name: &OwnedTerm,
         timeout: Duration,
     ) -> Result<SendDest, ResolveDestError> {
+        let registry = module.clone();
         let outcome = self
-            .eval_outcome(
+            .eval_outcome_atoms(
                 module,
-                "whereis_name",
+                Atom::known("whereis_name"),
                 vec![name.clone().into_off_heap()],
                 timeout,
             )
@@ -2367,7 +2369,7 @@ impl Node {
                     ResolveDestError::VmStopped
                 } else {
                     ResolveDestError::Resolve(ResolveError::Eval {
-                        module: module.to_owned(),
+                        module: registry.clone(),
                         source,
                     })
                 }
@@ -2375,7 +2377,7 @@ impl Node {
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
-                module: module.to_owned(),
+                module: registry,
                 returned: OwnedTerm::from_raw(&outcome),
             })),
         }
@@ -2390,7 +2392,7 @@ impl Node {
         name: &OwnedTerm,
         deadline: BlockingDeadline,
     ) -> Result<SendDest, ResolveDestError> {
-        let module_name = module.as_str().to_owned();
+        let registry = module.clone();
         let outcome = self
             .eval_blocking_detached_atoms(
                 module,
@@ -2403,7 +2405,7 @@ impl Node {
                     ResolveDestError::VmStopped
                 } else {
                     ResolveDestError::Resolve(ResolveError::Eval {
-                        module: module_name.clone(),
+                        module: registry.clone(),
                         source,
                     })
                 }
@@ -2411,7 +2413,7 @@ impl Node {
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
-                module: module_name,
+                module: registry,
                 returned: OwnedTerm::from_raw(&outcome),
             })),
         }
@@ -3279,15 +3281,15 @@ impl std::error::Error for SpawnError {
 pub enum ResolveError {
     /// Calling the destination registry's `whereis_name/1` failed.
     Eval {
-        /// Registry module (`global` or the requested `via` module).
-        module: String,
+        /// Canonical registry module (`global` or the requested `via` module).
+        module: Atom,
         /// The eval failure.
         source: EvalError,
     },
     /// The registry returned a value other than a pid.
     NotPid {
-        /// Registry module (`global` or the requested `via` module).
-        module: String,
+        /// Canonical registry module (`global` or the requested `via` module).
+        module: Atom,
         /// The complete value returned by the registry.
         returned: OwnedTerm,
     },

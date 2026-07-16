@@ -14,7 +14,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
-    CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner,
+    CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner, ResolveError,
     SchedulerRuntime, ServiceSpec, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
@@ -392,7 +392,13 @@ async fn multi_call_scatters_and_gathers_partial_results() {
             .map(|(module, _)| module.as_str()),
         Some("missing_registry")
     );
-    assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
+    let registry = match outcomes[3].result() {
+        Err(CallError::Resolve(
+            ResolveError::Eval { module, .. } | ResolveError::NotPid { module, .. },
+        )) => module,
+        other => panic!("missing via registry must retain a resolve error, got {other:?}"),
+    };
+    assert_eq!(registry.as_str(), "missing_registry");
 
     drop(vm);
 }
@@ -871,10 +877,13 @@ fn blocking_call_to_an_unresolved_global_dest_is_a_typed_resolve_error() {
         SumReq { a: 1, b: 1 },
         std::time::Duration::from_secs(2),
     );
-    assert!(
-        matches!(outcome, Err(CallError::Resolve(_))),
-        "a missing global resolver must be a typed resolve error, got {outcome:?}"
-    );
+    let registry = match outcome {
+        Err(CallError::Resolve(
+            ResolveError::Eval { module, .. } | ResolveError::NotPid { module, .. },
+        )) => module,
+        other => panic!("a missing global resolver must be a resolve error, got {other:?}"),
+    };
+    assert_eq!(registry, atom("global"));
 
     drop(vm);
     drop(rt);

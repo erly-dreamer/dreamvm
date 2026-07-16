@@ -1051,10 +1051,18 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
     }
 }
 
-pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<&OwnedTerm> {
+pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<(&Atom, &OwnedTerm)> {
     match error {
-        ResolveError::NotPid { returned, .. } => Some(returned),
+        ResolveError::NotPid { module, returned } => Some((module, returned)),
         _ => None,
+    }
+}
+
+/// Every resolver failure retains a canonical registry identity through the
+/// one-dependency facade.
+pub fn resolver_module(error: &ResolveError) -> &Atom {
+    match error {
+        ResolveError::Eval { module, .. } | ResolveError::NotPid { module, .. } => module,
     }
 }
 
@@ -1607,13 +1615,14 @@ mod tests {
         );
 
         let not_pid = ResolveError::NotPid {
-            module: "global".to_owned(),
+            module: atom("global"),
             returned: unexpected.clone(),
         };
         assert_eq!(
             crate::non_pid_resolver_reply(&not_pid),
-            Some(&unexpected)
+            Some((&atom("global"), &unexpected))
         );
+        assert_eq!(crate::resolver_module(&not_pid), &atom("global"));
 
         let runtime = RuntimeBundle::otp(
             b"not a ZIP".as_slice(),
@@ -1677,9 +1686,10 @@ mod tests {
         );
 
         let resolve = ResolveError::Eval {
-            module: "global".to_owned(),
+            module: atom("global"),
             source: EvalError::Timeout,
         };
+        assert_eq!(crate::resolver_module(&resolve), &atom("global"));
         assert!(
             resolve
                 .source()
