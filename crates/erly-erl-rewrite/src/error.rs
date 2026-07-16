@@ -54,6 +54,18 @@ pub enum RewriteError {
         /// Source position of the clause whose body went empty.
         anno: Anno,
     },
+    /// A rename pass (`RenameModule` / `RenameFunction`) could not
+    /// proceed because the requested new name already names an existing
+    /// entity in the module, so applying the rename would create a
+    /// duplicate definition -- a name capture. The pass refuses rather
+    /// than silently merging or shadowing the two. Pick a new name that
+    /// does not collide, or remove the existing definition first.
+    RenameConflict {
+        /// Name of the pass that detected the conflict.
+        pass: &'static str,
+        /// Human-readable description of the collision.
+        reason: String,
+    },
 }
 
 impl fmt::Display for RewriteError {
@@ -75,6 +87,9 @@ impl fmt::Display for RewriteError {
                      {function} was a call to the configured bump M:F; the user's source \
                      calls the same M:F. Pick a bump M:F unlikely to collide."
                 )
+            }
+            RewriteError::RenameConflict { pass, reason } => {
+                write!(f, "pass `{pass}`: rename conflict: {reason}")
             }
         }
     }

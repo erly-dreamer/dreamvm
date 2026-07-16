@@ -75,6 +75,10 @@
 //! - [`Instrument`] - insert counter-bump calls at selected sites
 //!   (every clause body, every branch arm, or every source line).
 //! - [`Uninstrument`] - strip the bump calls inserted by [`Instrument`].
+//! - [`RenameModule`] / [`RenameFunction`] - rewrite a module or
+//!   function name and every same-module reference to it.
+//! - [`ConstantFold`] - collapse a `case` on a literal subject to the
+//!   matching clause body (dead-arm elimination after desugar).
 //! - [`BranchKind`] / [`BranchLabel`] - vocabulary shared with
 //!   coverage callers that key on arm identity.
 //! - [`RewriteError`] - typed errors for malformed or unsupported
@@ -97,17 +101,23 @@
 #![warn(missing_docs)]
 
 mod branch;
+mod constant_fold;
 mod desugar;
 mod error;
 mod guard;
 mod instrument;
 mod pass;
+mod rename_function;
+mod rename_module;
 mod uninstrument;
 mod walk;
 
 pub use branch::{BranchKind, BranchLabel};
+pub use constant_fold::ConstantFold;
 pub use desugar::DesugarBooleanOps;
 pub use error::RewriteError;
 pub use instrument::{BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite};
 pub use pass::{Pass, run_passes};
+pub use rename_function::RenameFunction;
+pub use rename_module::RenameModule;
 pub use uninstrument::Uninstrument;

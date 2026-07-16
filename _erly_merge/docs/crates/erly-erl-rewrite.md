@@ -42,11 +42,16 @@ no mutation of the input, no I/O.
 
 ## Scope
 
-A `Pass` trait, three concrete passes, a `run_passes` runner, the
-shared branch vocabulary (`BranchKind`, `BranchLabel`), and a typed
-`RewriteError` enum. Surface shaped to mirror the OTP compile-pass
-idiom so each pass is a self-contained `Module -> Module`
-transformation.
+A `Pass` trait, six concrete passes (`DesugarBooleanOps`,
+`Instrument`, `Uninstrument`, `RenameModule`, `RenameFunction`,
+`ConstantFold`), a `run_passes` runner, the shared branch vocabulary
+(`BranchKind`, `BranchLabel`), and a typed `RewriteError` enum.
+Surface shaped to mirror the OTP compile-pass idiom so each pass is a
+self-contained `Module -> Module` transformation. `DesugarBooleanOps`,
+`Instrument`, and `Uninstrument` are the v0.1 passes; `RenameModule`,
+`RenameFunction`, and `ConstantFold` were added after v0.1 to close
+the correspondingly-named Known-gap entries once their (non-stale)
+blockers were re-triaged away.
 
 ### Entry points
 
@@ -336,6 +341,126 @@ symbols::FunctionRef, anno: Anno }` rather than synthesising a
 placeholder. The caller's resolution is to pick a different
 bump `M:F` and retry.
 
+### `RenameModule` pass
+
+Rewrites a module's `-module(_)` attribute from `from` to `to` and
+updates every same-module reference that names `from` in a *module
+position*: qualified self-calls (`from:f(...)`), qualified fun
+references (`fun from:f/A`), and a self-qualified `-spec from:f/A`.
+
+```text
+pub struct RenameModule {
+    pub from: Atom,
+    pub to: Atom,
+}
+
+impl Pass for RenameModule { ... }
+```
+
+Only module *positions* are rewritten. A literal atom equal to `from`
+in a data position (`X = from`, `apply(from, f, [])`, a hand-crafted
+`{module, from}` tuple) is left untouched: at the abstract-form level
+there is no honest way to distinguish "the atom that happens to equal
+the module name" from "a deliberate reference to the module", so
+rewriting data-position atoms would fabricate intent. This is the
+scope-doc resolution "do not rewrite literal `{module, OldName}`
+tuples" made concrete. `?MODULE` is already preprocessor-expanded to
+the literal module atom by the time we see the abstract form, so the
+literal `from:...` positions are the only same-module references.
+Single-module by the `Pass` contract: callsites in *other* modules
+that name `from` are the caller's responsibility (a separate
+invocation per module). No `erly-spec` dependency and no binder /
+scope analysis is required -- module names are not lexically-scoped
+variables, so the "variable renaming / scope-aware transforms" gap
+does not gate this pass (the earlier doc claim that it did was the
+triage error corrected here). A no-op when `from == to`.
+
+### `RenameFunction` pass
+
+Renames a locally-defined function `from.name/from.arity` to
+`to`/`from.arity`, preserving arity and updating every intra-module
+reference: the definition form, the `-export` entry, a local `-spec`
+(and a self-qualified remote spec), unqualified local calls
+(`from.name(...)`), self-qualified calls (`ThisModule:from.name(...)`),
+and fun references (`fun from.name/A`, `fun ThisModule:from.name/A`).
+
+```text
+pub struct RenameFunction {
+    pub from: erly_erl_ast::FunRef,   // name + arity
+    pub to: Atom,                     // new name, arity preserved
+}
+
+impl Pass for RenameFunction { ... }
+```
+
+Arity is preserved: changing arity is a *signature* change (it would
+require rewriting every callsite's argument list, not a mechanical
+substitution) and is out of scope. Hygiene:
+
+- **Target must be locally defined.** The pass first confirms the
+  module defines a `Form::Function` matching `from`; without one it is
+  a no-op and rewrites nothing. An unqualified call `from.name(...)`
+  whose target is not a local function resolves to an auto-imported
+  BIF or an `-import`ed function; gating on a visible local definition
+  guarantees the unqualified calls it renames are the local function
+  (a local definition shadows the auto-imported BIF and cannot coexist
+  with an `-import` of the same name/arity).
+- **No capture.** If the module already defines `to`/`from.arity`, the
+  rename would produce two definitions of the same function; the pass
+  refuses with `RewriteError::RenameConflict` rather than merging them.
+- **Unqualified calls are unambiguously function calls.** `f(...)`
+  with an atom callee is always a function-name call; a variable in
+  call position is `F(...)` (an `Expr::Var` callee), never touched --
+  so there is no variable-capture hazard, and (as with `RenameModule`)
+  no binder / scope analysis is required.
+
+### `ConstantFold` pass
+
+Conservative dead-arm elimination: a `case` whose subject is a literal
+and whose clause selection is *statically decidable* is folded to the
+body of the clause that matches. The abstract-form analogue of OTP's
+`sys_core_fold` clause-selection-on-known-values fold (which operates
+on core Erlang). The motivating input is the output of
+`DesugarBooleanOps`: `true andalso B` desugars to `case true of true
+-> B; false -> false; Cov -> erlang:error({badarg, Cov}) end`, whose
+literal subject `true` lets `ConstantFold` collapse it to `B`.
+
+```text
+pub struct ConstantFold;
+
+impl Pass for ConstantFold { ... }
+```
+
+The fold fires only when the subject is a decidable literal (atom,
+integer, character, or `[]`) and:
+
+- the subject literal is side-effect-free, so discarding its
+  evaluation preserves semantics;
+- a clause is considered only when it has no guard (so "this clause
+  matches" is decidable from the pattern alone);
+- a pattern is decidable only when it is the wildcard `_` (matches,
+  binds nothing) or a literal of the same decidable kind (equal =>
+  definite match; differing value *or kind* => definite non-match,
+  skipped, mirroring Erlang first-match selection);
+- the first *definite match* wins; any earlier undecidable clause (a
+  guard, a binding variable pattern, a compound pattern, a
+  non-decidable literal) makes the pass give up on that `case` and
+  leave it untouched, so no observable match is reordered.
+
+Binding-variable patterns (`case v of X -> use(X) end`) are treated as
+undecidable and never folded (folding would require substituting the
+bound variable throughout the arm -- a scope-aware transform this pass
+deliberately does not attempt); the wildcard `_` binds nothing and is
+foldable. A folded single-expression clause body becomes that
+expression; a multi-expression body is wrapped in a `begin ... end`
+block so "evaluate in sequence, result is last" survives as one
+expression. Arithmetic folding (`1 + 2 => 3`), `if`-clause folding,
+and any fold that could change which exception is raised are out of
+scope for this conservative pass -- notably to avoid i64-vs-bignum
+overflow divergence and division-by-zero exception changes. Runs
+bottom-up so an inner fold that exposes a newly-literal subject in an
+enclosing `case` is picked up in the same pass.
+
 ### `RewriteError`
 
 ```text
@@ -368,6 +493,15 @@ pub enum RewriteError {
     BumpCallCollision {
         function: erly_symbols::FunctionRef,
         anno: Anno,
+    },
+    /// A rename pass (`RenameModule` / `RenameFunction`) could not
+    /// proceed because the requested new name already names an
+    /// existing entity in the module, so applying the rename would
+    /// create a duplicate definition (a name capture). The pass
+    /// refuses rather than silently merging or shadowing the two.
+    RenameConflict {
+        pass: &'static str,
+        reason: String,
     },
 }
 ```
@@ -454,22 +588,35 @@ this is; a future release of this crate does not pick them up.
 ### Known gaps (in-domain, not yet implemented)
 
 In-domain functionality a reasonable tool builder would expect,
-where the v0.1 surface ships without it. The `Status: ready`
-claim is in tension with these gaps; each is a candidate for a
-follow-up release. The passes that did ship (`DesugarBooleanOps`,
+where the current surface ships without it; each is a candidate for
+a follow-up release. The v0.1 passes (`DesugarBooleanOps`,
 `Instrument`, `Uninstrument`) cover the OTP `sys_coverage.erl`
-precedent that motivated the crate; the gaps below are the
-broader rewriter surface that a general-purpose AST-rewrite
-framework would also expose.
+precedent that motivated the crate; a later increment added
+`RenameModule`, `RenameFunction`, and `ConstantFold` (see Scope),
+closing the three same-named gaps that had been mis-deferred behind
+stale or aesthetic reasons. The gaps below are the remaining
+rewriter surface a general-purpose AST-rewrite framework would also
+expose; each carries its corrected (non-stale) deferral reason.
 
 - **Type-aware / spec-aware transformations.** Refining `-spec`s
   after desugar, narrowing return types after dead-arm
   elimination, threading spec information through `Instrument`
   to type the bump-call args. `erly-spec` shipped (Status: ready,
-  v0.1); the v0.1 deferral reason ("requires `erly-spec` which
-  is not yet in the workspace") is stale. The remaining work is
-  the integration: add the dep edge, thread the spec types
-  through the pass context. No engineering blocker remains.
+  v0.1), so the original deferral reason ("requires `erly-spec`
+  which is not yet in the workspace") is stale -- the *dependency*
+  is unblocked. What remains blocked is not engineering but shape:
+  there is no single well-defined transform here, only an
+  open-ended family of them, and no caller has surfaced *which*
+  spec-aware rewrite it needs or what its output should be.
+  "Refine the spec after desugar" and "narrow the return type after
+  a dead-arm fold" are different transforms with different
+  contracts; picking one without a caller risks shipping
+  unexercised scaffolding (the speculative-ergonomics failure mode
+  the toolbox philosophy rejects). Corrected status: dependency-
+  unblocked, deferred pending a caller that defines a concrete
+  spec-aware transform. The integration mechanics (add the
+  `erly-spec` dep edge, thread `SpecDb` through the pass context)
+  are cheap once that transform exists.
 - **Variable renaming / scope-aware transforms.** Alpha-renaming
   to avoid shadowing, hoisting case scrutinees into let-bindings,
   any pass that needs a general symbol table. The
@@ -483,44 +630,33 @@ framework would also expose.
   (`erly-erl-ast`'s scope doc does not claim it; no roadmap phase
   names it); the gap is real engineering work (binder analysis,
   free-variable computation across all binding forms) with no
-  blocker besides the work itself.
-- **`RenameModule` pass.** Rewriting a module's `-module(_)`
-  attribute and updating any same-module callsites (`?MODULE`
-  is already preprocessor-expanded by the time we see the
-  abstract form, so the only same-module references are
-  `Mod:f(...)` callsites that name the original module
-  literally). Useful for sandboxed-execution shapes (load a
-  renamed copy of a module alongside the original) and
-  selective hot-reload safety scenarios. Same scope-tracking
-  gap as above; the open design question (whether to rewrite
-  literal `{module, OldName}` tuples buried in code; likely
-  no, a caller hand-crafting such tuples is using the literal
-  intentionally) resolves to "no, do not rewrite literal
-  tuples" without affecting the rest of the pass.
-- **`RenameFunction` pass.** Rewriting a function's name and
-  arity, updating intra-module callsites. Useful for
-  wrapping (rename `f` to `f__inner`, define new `f` that
-  delegates with logging). Same scope-tracking gap as above.
+  blocker besides the work itself. `erly-spec` is irrelevant to
+  this gap and never gated it. Note: the now-shipped `RenameModule`
+  and `RenameFunction` passes were *not* blocked by this gap -- the
+  earlier doc claim that they shared "the same scope-tracking gap"
+  was a triage error. Module and function names are not
+  lexically-scoped variables; renaming them is a targeted
+  module/function-position rewrite that needs no binder analysis
+  (see their Scope entries). This entry is strictly about renaming
+  *variables*, which does need the binder analysis.
 - **List / bitstring / map comprehension desugar.**
   Rewriting `[X || X <- L, P(X)]` into explicit recursion or
   `lists:filter(P, L)` so coverage / instrumentation passes
   can hook the per-element step. OTP's `v3_core.erl::lc_tq/5`
-  is the precedent (translates comprehensions into core
-  Erlang lambdas). The v0.1 deferral reason ("the surface
-  needs enough thought") is the shape-uncertainty deadlock
-  the toolbox philosophy rejects: the OTP precedent fixes the
-  shape, and pre-1.0 the shape is cheap to revise on contact.
-  The remaining work is the multiple generator kinds (list,
-  bitstring, map, zip) and the `into` clause; no engineering
-  blocker, just the implementation surface.
-- **`ConstantFold` pass.** Dead-arm elimination after desugar
-  (`true andalso B` collapses to `B`). The v0.1 deferral
-  reason ("blurs the desugar / fold pass boundary") is an
-  aesthetic concern, not an engineering blocker; the pass
-  is a separate `Pass` implementation that composes after
-  `DesugarBooleanOps`. OTP's `sys_core_fold` is the precedent
-  (operates on core Erlang; this would be the abstract-form
-  analogue). No engineering blocker.
+  (list), `bc_tq/4` (bitstring), and the `mc`/`izip` clauses are
+  the precedent -- but they translate comprehensions into *core
+  Erlang* recursive helper lambdas during core lowering, not into
+  abstract forms. The original deferral reason ("the surface needs
+  enough thought") is dependency-unblocked, but an abstract-form
+  desugaring that must preserve semantics across every generator
+  kind (list, bitstring, map, zip) and their strict variants is
+  subtle enough that property tests against our own model cannot
+  catch an implementation bias -- it needs a differential oracle
+  against real OTP to be trustworthy (compile original and
+  desugared, execute, assert equal outputs). Per the no-oracle
+  discipline for this work, corrected status: deferred until it can
+  ship oracle-backed. The multi-generator implementation surface is
+  the work; the oracle is the trust gate.
 
 ### Speculative ergonomics (wait for a caller)
 
@@ -700,7 +836,16 @@ deferred for a concrete engineering reason.
   round-trip to the original `Module` (when the original contained
   no calls to the configured bump-call `M:F`). The generators
   produce small well-formed `Module` values via `erly-erl-ast`'s
-  public constructors.
+  public constructors. `tests/property_rename_fold.rs` adds the
+  rename / fold invariants: `RenameModule` and `RenameFunction`
+  each round-trip (rename `a->b` then `b->a` is identity) and
+  rewrite every reference site while leaving data-position atoms and
+  different-arity calls untouched; `RenameFunction` errors with
+  `RenameConflict` on a target-name capture and is a no-op on an
+  undefined target; `ConstantFold` is idempotent, folds a
+  literal-subject `case` to the matching arm, leaves non-literal
+  subjects and binding-variable clauses untouched, and composed
+  after `DesugarBooleanOps` collapses `true andalso X` to `X`.
 - **Real-OTP differential tests.** Self-skip by default via
   `escript_available()` guard (runs automatically when the OTP
   toolchain is present; skips cleanly when absent -- no
