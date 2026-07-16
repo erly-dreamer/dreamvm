@@ -22,9 +22,11 @@
 //!
 //! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_node::DreamNode;
+//! use erly_symbols::NodeName;
 //!
 //! let atoms = Arc::new(AtomTable::default());
-//! let node = DreamNode::start("example@localhost", "secret", atoms)?;
+//! let name = NodeName::parse("example@localhost").expect("valid node name");
+//! let node = DreamNode::start(name, "secret", atoms)?;
 //! assert_eq!(node.local_name().as_str(), "example@localhost");
 //! assert_eq!(node.connection_count(), 0);
 //! # Ok::<(), dreamvm_node::NodeCoordError>(())
