@@ -224,8 +224,9 @@ pub fn nodes(
 /// asks "who is this peer connected to?" wants the full connection set;
 /// `nodes(connected)` is the OTP spelling for that.
 ///
-/// Reference: `erts/preloaded/src/erlang.erl` `nodes/1` and
-/// `lib/kernel/src/net_kernel.erl` (`{nodes_info, [connected]}` path).
+/// Reference: `erts/preloaded/src/erlang.erl` `nodes/1` (line 11565). This
+/// is a BIF (the `erlang.erl` clause is a stub dispatching to C); the
+/// connection set is resolved in the runtime, not in `net_kernel`.
 pub fn nodes_connected(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {

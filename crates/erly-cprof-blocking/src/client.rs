@@ -118,8 +118,8 @@ impl<A: Adapter> CprofClient<A> {
     /// Returns the number of matching functions that now have call-count
     /// breakpoints (same semantics as OTP's return value).
     ///
-    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
-    /// `start/2` (line 107), `start/3` (line 122).
+    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 90),
+    /// `start/2` (line 102), `start/3` (line 119).
     pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError> {
         let env = encode_start_call(scope)?;
         let label = env.label;

@@ -97,9 +97,11 @@ impl<'a> DetsFile<'a> {
     /// Verify the v9(c) header MD5 digest.
     ///
     /// v9(a) and v9(b) files store all-zero bytes at the MD5 field.
-    /// OTP short-circuits on `has_md5 = false` (`dets_v9.erl` line
-    /// 515) and so does this method: if `header.md5 == [0; 16]` it
-    /// returns `Ok(())` immediately without computing anything.
+    /// OTP sets `has_md5 = false` when that field is all-zero
+    /// (`dets_v9.erl` line 514) and gates verification on the flag
+    /// (`dets_v9.erl` lines 532-533). This method short-circuits the
+    /// same way: if `header.md5 == [0; 16]` it returns `Ok(())`
+    /// immediately without computing anything.
     ///
     /// For v9(c) and later files the digest covers the byte span
     /// `bytes[12..168]` (156 bytes), which excludes the leading

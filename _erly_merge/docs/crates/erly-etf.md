@@ -217,8 +217,10 @@ sites `.map_err` to their own error type. Helpers:
   Erlang standard term order (the order used by `erlang:'<'/2`,
   `lists:sort/1`, and `ordered_set` ETS / Mnesia tables). This is the
   workspace comparator: consumers needing Erlang-order sorting
-  (`erly-io-lib`'s `~k` / `~K` map printing, `erly-mnesia`'s
-  `ordered_set` key order) call it rather than re-deriving the rules.
+  (`erly-io-lib`'s `~k` map printing --- `~K`, the custom-ordering-fun
+  form, is out of scope there and is not backed by this comparator;
+  `erly-mnesia`'s `ordered_set` key order) call it rather than
+  re-deriving the rules.
   Deliberately a free function, not `impl Ord for Term`: `Term` carries
   an `f64`, so committing `Term: Ord` is a pre-1.0 public-API decision
   (ADR 0007) reserved for the 1.0 review; the free function gives the
@@ -240,6 +242,17 @@ sites `.map_err` to their own error type. Helpers:
   expressible and so is unit-tested rather than oracle-verified. See
   the module docs in `src/order.rs` for the exact-mode mechanism and
   the oracle in `tests/order_oracle.rs`.
+  - **Atom-keyed map ordering follows atom *name* order.** Map keys
+    are compared in standard term order, so atom keys sort by name
+    (code-point order). A live BEAM node orders a *flatmap*'s atom
+    keys by the atom *table index* --- a runtime value not recoverable
+    from the term alone. For a map whose atom keys' index order differs
+    from their name order, `compare_terms` disagrees with a running
+    node on the internal key order. Name order is the only stable,
+    reproducible choice for a table-less comparator, so it is
+    deliberate; it is also precisely why this corner is outside the
+    differential oracle's coverage (the atom index is not expressible
+    in Erlang source).
 
 ## Out of scope
 

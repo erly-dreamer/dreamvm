@@ -305,8 +305,9 @@ pub fn parse_change_code_reply(term: Term, call: &'static str) -> Result<(), Sys
 /// - `ok` atom for `true`, `{true, N}`, `false`, `print` flags.
 /// - `{ok, [system_event()]}` 2-tuple for the `get` flag.
 ///
-/// Reference: `lib/stdlib/src/sys.erl::debug_cmd({log, ...}, ...)` lines
-/// 1033-1042.
+/// Reference: `lib/stdlib/src/sys.erl::debug_cmd({log, ...}, ...)` clauses
+/// (lines 1029-1046); the load-bearing `{log, get}` clause returning
+/// `{ok, [system_event()]}` is at line 1040.
 pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(SysError::BadRpc {

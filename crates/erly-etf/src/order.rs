@@ -3,9 +3,10 @@
 //! [`compare_terms`] implements the total order that `erlang:'<'/2`,
 //! `lists:sort/1`, and `ordered_set` ETS / Mnesia tables use. It is the
 //! canonical comparator for the workspace: consumers that need
-//! Erlang-order sorting (`erly-io-lib`'s `~k`/`~K` map printing,
-//! `erly-mnesia`'s `ordered_set` key order) call it rather than
-//! re-deriving the rules.
+//! Erlang-order sorting (`erly-io-lib`'s `~k` map printing --- `~K`,
+//! the custom-ordering-fun form, is out of scope there and is not
+//! backed by this comparator; `erly-mnesia`'s `ordered_set` key
+//! order) call it rather than re-deriving the rules.
 //!
 //! # Why a free function and not `impl Ord`
 //!
@@ -131,6 +132,23 @@ use crate::term::{BigInt, Export, NativeRecord, NewFun, Sign, Term};
 /// assert_eq!(compare_terms(&one_i, &two_f), Ordering::Less);
 /// assert_eq!(compare_terms(&two_f, &Term::SmallInteger(3)), Ordering::Less);
 /// ```
+///
+/// # Limitation: atom-keyed map ordering
+///
+/// Map keys here are compared in standard term order, so atom keys sort
+/// by their *name* (Unicode code-point order). A live BEAM node orders
+/// the keys of a *flatmap* (a small map, `map_size =< 32`) by the atom
+/// *table index* --- a runtime-assigned value that is not recoverable
+/// from the term alone. For a map whose atom keys' index order differs
+/// from their name order, this comparator therefore disagrees with a
+/// running node on the internal key order (and hence on the pairwise
+/// comparison of two such maps). Name order is the only stable,
+/// reproducible choice for a table-less, data-model comparator, so it
+/// is deliberate --- but it is exactly the corner the differential
+/// oracle (`tests/order_oracle.rs`) cannot cover, because the atom
+/// index is not expressible in Erlang source. Consumers that need
+/// byte-identical agreement with a specific node on atom-keyed-map
+/// order cannot get it from a term-only comparator.
 pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
     cmp(a, b, false)
 }

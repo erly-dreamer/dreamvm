@@ -212,12 +212,14 @@ pub enum SysReply<S> {
 
 /// The reply returned by [`GenServer::handle_continue`].
 ///
-/// OTP's `handle_continue/2` (added in OTP 21, `gen_server.erl:1160-1179`) is
+/// OTP's `handle_continue/2` (added in OTP 21, `-callback handle_continue/2`
+/// at `gen_server.erl:439-442`) is
 /// invoked *immediately after* a callback returns `{..., {continue, Continue}}`,
 /// before the process handles its next mailbox message. Its return shapes are
 /// the `noreply` family of `handle_cast` / `handle_info` **plus** the ability to
-/// chain a further `{continue, Continue}` (a continue may itself continue,
-/// `gen_server.erl:1173`). There is no `reply` shape: a continue never answers a
+/// chain a further `{continue, Continue}` (a continue may itself continue, via
+/// the `{noreply, NewState, Action}` return at `gen_server.erl:441`). There is
+/// no `reply` shape: a continue never answers a
 /// caller directly (a deferred `gen_server:call` is answered later via the held
 /// envelope).
 pub enum ContinueReply<S> {
@@ -245,7 +247,7 @@ pub enum ContinueReply<S> {
     },
     /// Chain another continue: run [`GenServer::handle_continue`] again with
     /// `cont` before touching the mailbox (OTP `{noreply, State, {continue,
-    /// Continue}}` from within `handle_continue`, `gen_server.erl:1173`).
+    /// Continue}}` from within `handle_continue`, `gen_server.erl:441`).
     Continue {
         /// The next state.
         state: S,
