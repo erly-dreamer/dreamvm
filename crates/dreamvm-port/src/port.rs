@@ -53,7 +53,7 @@ use dreamvm_term::Term;
 use std::os::fd::AsFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 
@@ -458,8 +458,10 @@ impl PortDeliverySignals {
 /// `mpsc::Receiver` channel from the stdout-reader tokio task.
 ///
 /// A port that reads from the child moves the `Child` into its reader task so
-/// that task can reap it after stdout reaches EOF. A port without a reader
-/// keeps the handle here.
+/// that task can reap it after stdout reaches EOF. Its close signal makes that
+/// task drop the data descriptor before the command descriptor, then wait for
+/// the child without terminating it. A port without a reader keeps the handle
+/// here.
 pub struct Port {
     /// VM-owned I/O aggregate captured before any background work is spawned.
     io_accounting: Arc<IoAccounting>,
@@ -513,6 +515,13 @@ pub struct Port {
     /// The child process handle when no reader task owns it. `None` for a
     /// reading port and after `close()` has been called.
     pub child: Option<Child>,
+
+    /// Signals a reader task to close its data and command descriptors.
+    ///
+    /// The task owns the data descriptor, so explicit close must go through
+    /// this channel instead of merely dropping the table entry. `None` for a
+    /// spawn port without a reader.
+    close_tx: Option<oneshot::Sender<oneshot::Sender<()>>>,
 
     /// Whether the port has been marked as closed (eof or explicit close).
     pub closed: bool,
@@ -630,7 +639,11 @@ impl Port {
         // Build the tokio command. `arg0` changes the argument-vector label,
         // not the executable selected by `Command::new`.
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args).kill_on_drop(true); // prevent child leak on Port drop or panic unwind
+        // A port owns descriptors, not the lifetime of the external program.
+        // OTP's Unix spawn driver does not promise to kill the child when the
+        // port closes. Tokio retains its default `kill_on_drop(false)` so a
+        // child can observe command EOF and continue running.
+        cmd.args(&config.args);
 
         #[cfg(unix)]
         if let Some(arg0) = &config.arg0 {
@@ -828,6 +841,7 @@ impl Port {
                 .take()
                 .map(|stream| Box::new(stream) as Box<dyn AsyncWrite + Send + Unpin>)
         });
+        let stdin = Arc::new(AsyncMutex::new(stdin));
         let stdout: Option<Box<dyn AsyncRead + Send + Unpin>> = mapped_stdout.or_else(|| {
             child
                 .stdout
@@ -864,19 +878,20 @@ impl Port {
         // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line 3353;
         // `driver_failure_eof` / `erts_deliver_port_exit` for the EOF signal.
         if let Some(stdout) = stdout {
+            let (close_tx, mut close_rx) = oneshot::channel::<oneshot::Sender<()>>();
             let want_eof = config.eof;
             let want_exit_status = config.exit_status;
             let packet_mode = config.packet;
             // Move the child into the reader task so it can await wait() after
-            // stdout reaches EOF. `Port::close()` can still close the command
-            // pipe, but it cannot directly manage this child handle.
+            // stdout reaches EOF. `Port::close()` signals this task to close
+            // both descriptors and wait without killing the child.
             let mut child_for_task = child;
             let notify_for_task = Arc::clone(&signals.data_notify);
             let bytes_in_for_task = Arc::clone(&bytes_in);
             let pending_for_task = Arc::clone(&signals.pending_messages);
             let io_accounting_for_task = Arc::clone(&signals.io_accounting);
             handle.spawn(async move {
-                let Some(deferred) = read_stdout_framed(
+                let mut read = Box::pin(read_stdout_framed(
                     stdout,
                     packet_mode,
                     &tx,
@@ -884,9 +899,33 @@ impl Port {
                     &bytes_in_for_task,
                     &pending_for_task,
                     &io_accounting_for_task,
-                )
-                .await
-                else {
+                ));
+                let deferred = tokio::select! {
+                    biased;
+                    request = &mut close_rx => {
+                        // Dropping the read future releases stdout before the
+                        // acknowledgement lets close release stdin.
+                        drop(read);
+                        if let Ok(data_closed) = request {
+                            let _ = data_closed.send(());
+                        }
+                        let _ = child_for_task.wait().await;
+                        return;
+                    }
+                    result = &mut read => result,
+                };
+                // Prevent a close request from landing after the read branch
+                // won. If one was already queued, acknowledge it only after
+                // dropping the completed read future.
+                close_rx.close();
+                if let Ok(data_closed) = close_rx.try_recv() {
+                    drop(read);
+                    let _ = data_closed.send(());
+                    let _ = child_for_task.wait().await;
+                    return;
+                }
+                drop(read);
+                let Some(deferred) = deferred else {
                     return;
                 };
 
@@ -949,9 +988,10 @@ impl Port {
                 os_pid,
                 binary_mode: config.binary_mode,
                 packet: config.packet,
-                stdin: Arc::new(AsyncMutex::new(stdin)),
+                stdin,
                 messages: rx,
                 child: None, // child moved into reader task
+                close_tx: Some(close_tx),
                 closed: false,
                 bytes_in,
                 bytes_out,
@@ -970,9 +1010,10 @@ impl Port {
             os_pid,
             binary_mode: config.binary_mode,
             packet: config.packet,
-            stdin: Arc::new(AsyncMutex::new(stdin)),
+            stdin,
             messages: rx,
             child: Some(child),
+            close_tx: None,
             closed: false,
             bytes_in,
             bytes_out,
@@ -1068,6 +1109,8 @@ impl Port {
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
         let bytes_in = Arc::new(AtomicU64::new(0));
         let bytes_out = Arc::new(AtomicU64::new(0));
+        let stdin = Arc::new(AsyncMutex::new(Some(write)));
+        let (close_tx, mut close_rx) = oneshot::channel::<oneshot::Sender<()>>();
 
         // Spawn the reader task over the `In` stream, reusing the shared packet
         // framing. There is no child to reap, so the post-EOF tail is just the
@@ -1084,7 +1127,7 @@ impl Port {
         let pending_for_task = Arc::clone(&signals.pending_messages);
         let io_accounting_for_task = Arc::clone(&signals.io_accounting);
         handle.spawn(async move {
-            let Some(deferred) = read_stdout_framed(
+            let mut read = Box::pin(read_stdout_framed(
                 read,
                 packet_mode,
                 &tx,
@@ -1092,9 +1135,26 @@ impl Port {
                 &bytes_in_for_task,
                 &pending_for_task,
                 &io_accounting_for_task,
-            )
-            .await
-            else {
+            ));
+            let deferred = tokio::select! {
+                biased;
+                request = &mut close_rx => {
+                    drop(read);
+                    if let Ok(data_closed) = request {
+                        let _ = data_closed.send(());
+                    }
+                    return;
+                }
+                result = &mut read => result,
+            };
+            close_rx.close();
+            if let Ok(data_closed) = close_rx.try_recv() {
+                drop(read);
+                let _ = data_closed.send(());
+                return;
+            }
+            drop(read);
+            let Some(deferred) = deferred else {
                 return;
             };
             for message in deferred {
@@ -1120,9 +1180,10 @@ impl Port {
             os_pid: None,
             binary_mode: config.binary_mode,
             packet: config.packet,
-            stdin: Arc::new(AsyncMutex::new(Some(write))),
+            stdin,
             messages: rx,
             child: None,
+            close_tx: Some(close_tx),
             closed: false,
             bytes_in,
             bytes_out,
@@ -1386,45 +1447,51 @@ impl Port {
         self.busy.load(Ordering::Acquire)
     }
 
-    /// Close the port's command pipe, clean up any locally held child handle,
-    /// and mark the port as closed.
+    /// Close the port-side data and command descriptors and mark the port as
+    /// closed.
     ///
     /// Does NOT deliver the `{Port, closed}` mailbox message -- that is the
     /// caller's responsibility after this function returns, using the port's
     /// `id` and `owner_pid`.
     ///
-    /// A non-reading port still owns its child handle, so cleanup is
-    /// fire-and-forget via `handle.spawn`. A reading port's task owns that
-    /// handle and reaps it after stdout reaches EOF. Blocking the scheduler
-    /// thread here would freeze every other BEAM process while the OS reaps the
-    /// child.
+    /// Closing a port does not terminate its OS child. A reader task closes the
+    /// data descriptor before the command descriptor and then waits for the
+    /// child. A non-reading port hands its child to a detached waiter after
+    /// closing the command descriptor. Blocking the scheduler thread here
+    /// would freeze every other BEAM process while the OS reaps the child.
     pub fn close(&mut self, handle: &tokio::runtime::Handle) {
         self.closed = true;
-        // Close the write end of the pipe by clearing the stdin handle.  This
-        // signals EOF to the child's stdin reader.
-        {
-            // Best-effort: if we can lock synchronously, clear; otherwise the
-            // AsyncMutex will be dropped when the Arc refcount reaches zero.
-            if let Ok(mut guard) = self.stdin.try_lock() {
-                *guard = None;
+        if let Some(close_tx) = self.close_tx.take() {
+            let (data_closed_tx, data_closed_rx) = oneshot::channel();
+            if close_tx.send(data_closed_tx).is_ok() {
+                // The reader task owns the data descriptor. Once it confirms
+                // that descriptor is gone, close the command descriptor. This
+                // ordering prevents the child from racing command EOF while
+                // data is still open.
+                let stdin = Arc::clone(&self.stdin);
+                handle.spawn(async move {
+                    let _ = data_closed_rx.await;
+                    let mut write = stdin.lock().await;
+                    *write = None;
+                });
+                return;
             }
         }
-        // Kill the child and reap it asynchronously to avoid zombies.  Using
-        // `handle.spawn` (fire-and-forget) rather than `handle.block_on` so
-        // the scheduler thread is not stalled while the OS reaps the child.
-        //
-        // This is DREAM's current cleanup for a child without a reader task.
-        // OTP's Unix spawn driver's `stop` callback closes its command and data
-        // descriptors; it does not promise to signal or terminate the OS child
-        // (`erts/emulator/sys/unix/sys_drivers.c`). Reading ports need the same
-        // descriptor-close lifecycle; that remaining mismatch is tracked in
-        // the project backlog.
-        if let Some(mut child) = self.child.take() {
-            handle.spawn(async move {
-                let _ = child.kill().await;
+
+        // There is no live reader task. Serialize command-descriptor closure
+        // behind any in-flight writer, then reap the child when it chooses to
+        // exit. Keeping both actions in one task ensures a contended mutex can
+        // never leave the child waiting forever for command EOF.
+        let stdin = Arc::clone(&self.stdin);
+        let mut child = self.child.take();
+        handle.spawn(async move {
+            let mut write = stdin.lock().await;
+            *write = None;
+            drop(write);
+            if let Some(child) = child.as_mut() {
                 let _ = child.wait().await;
-            });
-        }
+            }
+        });
     }
 
     /// Transfer port ownership to a new process (`{connect, Pid}` command).
@@ -2037,6 +2104,68 @@ mod tests {
         assert!(!port.closed);
         port.close(&handle);
         assert!(port.closed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_reader_close_releases_command_pipe_after_writer_unlocks() {
+        let handle = local_handle();
+        let marker = std::env::temp_dir().join(format!(
+            "dreamvm-port-contended-close-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "read _ || :; printf closed > \"$DREAM_PORT_CLOSE_MARKER\"".to_string(),
+            ],
+            env: vec![(
+                "DREAM_PORT_CLOSE_MARKER".to_string(),
+                Some(marker.to_string_lossy().into_owned()),
+            )],
+            binary_mode: true,
+            direction: Direction::WriteOnly,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(30),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn write-only child");
+
+        let stdin = Arc::clone(&port.stdin);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        handle.spawn(async move {
+            let _write = stdin.lock().await;
+            locked_tx.send(()).expect("report held write lock");
+            let _ = release_rx.await;
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("test writer acquired the command-pipe lock");
+
+        port.close(&handle);
+        release_tx.send(()).expect("release test writer");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "close left the child waiting for command EOF after an in-flight writer released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("read child marker"),
+            "closed"
+        );
+        let _ = std::fs::remove_file(marker);
     }
 
     #[test]

@@ -134,6 +134,13 @@ Stdout and stderr consequently keep their write order, pass through the same
 packet or line framer, and produce one EOF after both descriptors close. Two
 independent reader tasks cannot provide those guarantees.
 
+Explicit close releases the port-side data descriptor before the command
+descriptor, matching the Unix spawn driver's stop callback. The child receives
+command EOF but is not killed; DREAM keeps an asynchronous waiter only to reap
+it when it exits. The live differential in `tests/spawn_close.rs` uses a child
+that ignores `SIGPIPE`, observes both descriptor closures, and continues long
+enough to report the result against the pinned OTP runtime.
+
 Pipe EOF and process exit remain separate events. Without `exit_status`, DREAM
 reports EOF or normal port exit as soon as the pipe closes and reaps the child
 in a detached task. With `exit_status`, the pinned OTP implementation waits for
@@ -442,13 +449,6 @@ the engineering reason for deferral, and the milestone target.
   Other targets reject `arg0` and `nouse_stdio`; their stderr fallback does
   not provide an fd-level merge. Completing this needs a target-native child
   handle implementation and a matching OTP/Elixir oracle on that target.
-
-- **Explicit close lifecycle.** OTP's Unix spawn driver closes the command and
-  data descriptors without promising to kill the OS child. DREAM currently
-  kills a non-reading child during explicit cleanup, but a reading port's task
-  owns the child and data pipe, so close only drops the command pipe. The
-  ownership needs refactoring so both port-side descriptors close consistently
-  while the child remains governed by descriptor semantics.
 
 - ~~**`{Port, eof}` only delivered when `eof` option is set; no exit-signal
   without option.**~~ RESOLVED. Both halves are now OTP-faithful. Without the

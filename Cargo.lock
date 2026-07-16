@@ -2190,6 +2190,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-harness",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "rustix",
  "serde",

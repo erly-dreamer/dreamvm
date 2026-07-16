@@ -27,6 +27,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true }
 toml = { workspace = true }
 # `net`: `tokio::net::unix::pipe` for the fd-port round-trip test (a real OS

@@ -282,9 +282,6 @@ first, and then rebuild DREAM against the result.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
-- **Spawn-port close.** Give explicit close one descriptor lifecycle. Closing
-  should drop command and data descriptors without promising to kill the
-  child. Differential-test a child that survives command EOF.
 - **Debugger substrate.** Add suspended-process register/stack inspection for
   `stack_frames/2`, `peek_stack_frame_slot/4`, `xregs_count/1`, and
   `peek_xreg/3`. Add `+beam_debug_info` flags and an executable-line table for
