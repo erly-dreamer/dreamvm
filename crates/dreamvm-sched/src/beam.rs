@@ -7,6 +7,7 @@ pub mod affinity;
 mod autoload;
 mod break_info;
 mod code_service;
+mod crashdump;
 pub mod controllers;
 pub mod drive_ledger;
 mod environment;
@@ -38,6 +39,7 @@ pub use controllers::application::{
     load_app_keys_from_bytes, pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use crashdump::CrashDumpHandle;
 pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
     query_process_killer_list,
@@ -427,6 +429,8 @@ pub struct Scheduler {
     /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
     /// pending wire replies, and halt state.
     io: SchedulerIo,
+    /// Cooperative, VM-wide crashdump capture lane.
+    crashdump: crashdump::CrashDumpControl,
     /// Submission handle and scheduler-owned state for explicit `code:*`
     /// operations that may perform filesystem work.
     code_service: dreamvm_interp::CodeServiceHandle,
@@ -934,7 +938,7 @@ impl Scheduler {
             environment,
         ));
         table.set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
-        let env = Environment::new(
+        let env = Arc::new(Environment::new(
             Arc::clone(&atom_table),
             bif_table,
             dispatch_table,
@@ -942,7 +946,7 @@ impl Scheduler {
             EtsRegistry::new(),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
-        );
+        ));
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
@@ -959,14 +963,20 @@ impl Scheduler {
             Arc::clone(&env.code_operation_pending),
             Arc::clone(&io.sched_inbox_notify),
         ));
+        let crashdump = crashdump::CrashDumpControl::new_primary(
+            Arc::clone(&env),
+            SchedulerId::FIRST,
+            Arc::clone(&io.sched_inbox_notify),
+        );
         let mut sched = Self {
             pool: Pool::new(),
             kernel,
-            env: Arc::new(env),
+            env,
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
             io,
+            crashdump,
             code_service,
             code_operations: crate::code_service::CodeOperationState::new(),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
@@ -1098,6 +1108,11 @@ impl Scheduler {
             Arc::clone(&env.code_operation_pending),
             Arc::clone(&io.sched_inbox_notify),
         ));
+        let crashdump = crashdump::CrashDumpControl::new_sibling(
+            &self.crashdump,
+            id,
+            Arc::clone(&io.sched_inbox_notify),
+        );
         let sched = Self {
             pool: Pool::new(),
             kernel,
@@ -1106,6 +1121,7 @@ impl Scheduler {
             runtime_helper_pid,
             boot_parent_pid: None,
             io,
+            crashdump,
             code_service,
             code_operations: crate::code_service::CodeOperationState::new(),
             id,
@@ -2963,17 +2979,16 @@ impl Scheduler {
     // Crashdump / introspection snapshot
     // -----------------------------------------------------------------------
 
-    /// Populate the process and ETS sections of a [`dreamvm_logging::CrashDump`].
+    /// Populate a crashdump from this scheduler and the VM state it shares.
     ///
-    /// Converts the `ProcessSnapshot` and `EtsTableSnapshot` plain-data
-    /// snapshots from the owned subsystems into the schema types the crashdump
-    /// model understands. The `node` and `schedulers` sections (which need
-    /// `DreamNode` and pool introspection beyond what the scheduler exposes)
-    /// are left to the L9 capture site.
+    /// This synchronous convenience is intended for a scheduler that is
+    /// quiescent on the calling thread, including single-scheduler tests. It
+    /// includes only this scheduler's process table, run queue, and port table.
+    /// For a running VM, use [`Scheduler::crashdump_handle`]; that handle asks
+    /// every scheduler owner for its local contribution without crossing the
+    /// ownership boundary.
     ///
-    /// Called at fault time by the daemon (SIGUSR1, panic hook). Safe to call
-    /// from any thread: `process_snapshot` / `ets_snapshot` are read-only
-    /// passes over the in-memory tables.
+    /// The node/distribution section remains the composition root's concern.
     pub fn fill_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
         use dreamvm_logging::crashdump::{EtsTableInfo, ModuleInfo, ProcessInfo};
 
@@ -2986,12 +3001,12 @@ impl Scheduler {
         let scheduler_id = self.id.get();
         dump.triggering_thread = Some(format!("scheduler:{scheduler_id}"));
 
-        // This scheduler's local snapshot. Node-wide capture may append sibling
-        // snapshots at the composition root in the future.
+        // This synchronous path intentionally captures one scheduler. Running
+        // multi-scheduler VMs use CrashDumpHandle's cooperative aggregation.
         dump.schedulers = vec![dreamvm_logging::crashdump::SchedulerInfo {
             id: scheduler_id,
             current_process: None,
-            run_queue_len: Some(self.pool.task_count() as u64),
+            run_queue_len: Some(self.pool.runnable_count() as u64),
         }];
 
         // Per-process snapshot.
@@ -3009,39 +3024,13 @@ impl Scheduler {
         // OTP: "Current call" in `erl_crash.dump` is written by
         // `erl_crash_dump.c::print_process_info` via `erts_lookup_function_info`
         // which walks the code index to map a pc to `{Module, Function, Arity}`.
+        let current_functions = self.crashdump_current_functions();
         dump.processes = self
             .kernel.table
             .process_snapshot()
             .into_iter()
             .map(|s| {
-                // Resolve the PID string back to an ErlPid for pool lookup.
-                // The pool is keyed by ErlPid, so we must parse the formatted
-                // "<N.N.N>" back. Fortunately the scheduler stores the process
-                // table which has an iter_pids() -- find the pid whose Display
-                // matches s.pid.  O(n) over process count; acceptable on the
-                // fault path.
-                let current_function = self
-                    .kernel.table
-                    .iter_pids()
-                    .find(|pid| format!("{pid}") == s.pid)
-                    .and_then(|pid| self.pool.get_task(&pid))
-                    .and_then(|task| {
-                        // Prefer dispatch_module (the current execution module
-                        // after cross-module calls) over module (the entry
-                        // snapshot). Mirrors what render_process_snapshot does.
-                        let module = task
-                            .interp
-                            .dispatch_module
-                            .as_ref()
-                            .or(task.interp.module.as_ref())?;
-                        let func = module.function_at_ip(task.interp.ip)?;
-                        Some(format!(
-                            "{}:{}/{}",
-                            module.name.atom().as_str(),
-                            func.name.atom().as_str(),
-                            func.arity
-                        ))
-                    });
+                let current_function = current_functions.get(&s.pid).cloned();
                 ProcessInfo {
                     pid: s.pid,
                     registered_name: s.registered_name,

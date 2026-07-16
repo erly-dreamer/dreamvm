@@ -425,6 +425,14 @@ state once. ETS and port break views still need an ownership-aware node-wide
 strategy. A host must not take a lock around the process table or invent a
 second name, pid, or mailbox registry.
 
+Crashdump capture follows the same ownership rule through a dedicated
+diagnostic lane. A thread-safe handle asks each scheduler to snapshot its own
+process table, run queue, and ports at a slot boundary, then merges the replies
+that arrive before the dump deadline. Shared modules and ETS are sampled once
+with non-blocking lock attempts. A faulted or stalled scheduler is absent from
+the result rather than represented by guessed data, and an uncapped dump still
+limits the scheduler-response wait so diagnostics cannot deadlock the VM.
+
 Remote direct calls retain the same monitored-call contract. The scheduler
 queues one detached record containing the exact pid or registered-name target,
 the request, and the shared monitor/alias reference. The node driver then

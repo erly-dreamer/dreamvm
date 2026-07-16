@@ -1370,21 +1370,22 @@ fn run_inner(
 
     // 2c. Install the panic hook: capture a crashdump on a Rust-level panic
     //     before the default panic handler aborts the process. The hook runs on
-    //     the panicking thread with no async context; it uses only std primitives.
+    //     the panicking thread with no async context; capture uses a synchronous,
+    //     deadline-bounded request/reply path.
     //
-    //     Design: we snapshot only the log ring (the only safely-readable section
-    //     from the panic hook -- process/ETS tables are accessed under the
-    //     scheduler's borrow chain and may be partially mutated). This is the
-    //     same best-effort stance OTP takes: the crash dump writer in
-    //     `erl_crash.c` runs while the emulator is in an undefined state.
+    //     Scheduler-owned state is collected through the cooperative crashdump
+    //     handle. The faulting scheduler is skipped because it cannot reach a
+    //     safe slot boundary; healthy siblings can still contribute. Shared
+    //     registries use non-blocking lock attempts and unavailable data stays
+    //     absent.
     //
     //     The hook clones the crashdump path out of the config before installing
     //     so the closure is 'static (no borrow of `config`).
     let panic_dump_path = config.crashdump.path.clone();
     let panic_dump_seconds = config.crashdump.dump_seconds;
     let panic_dump_format = config.crashdump.format;
-    let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
-    let hook_backend_slot = Arc::clone(&panic_backend_slot);
+    let panic_capture = Arc::new(PanicCapture::default());
+    let hook_capture = Arc::clone(&panic_capture);
     std::panic::set_hook(Box::new(move |info| {
         let payload = info
             .payload()
@@ -1411,12 +1412,13 @@ fn run_inner(
         let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
         eprintln!("dreamvm daemon: PANIC at {location}: {reason}");
 
-        // Write a crashdump (ring-buffer only; no scheduler/node access from hook).
+        // Write a best-effort VM-wide crashdump. The node handle is not retained
+        // by the panic hook, so distribution state remains absent.
         write_crashdump_now(
             &reason,
-            None, // scheduler not safely accessible from panic hook
+            hook_capture.crashdump.get(),
             None, // node not safely accessible from panic hook
-            hook_backend_slot.get().map(Arc::as_ref),
+            hook_capture.logging_backend.get().map(Arc::as_ref),
             panic_dump_path.as_deref(),
             panic_dump_seconds,
             panic_dump_format,
@@ -1546,7 +1548,7 @@ fn run_inner(
         args,
         config,
         release_layout,
-        panic_backend_slot,
+        panic_capture,
         bundle,
         atom_table,
     )
@@ -1564,7 +1566,7 @@ fn run_node_on_scheduler_thread(
     args: DaemonArgs,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
-    panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
+    panic_capture: Arc<PanicCapture>,
     bundle: dreamvm_code_server::RuntimeBundle,
     atom_table: AtomTable,
 ) -> Result<u8, DaemonError> {
@@ -1576,7 +1578,7 @@ fn run_node_on_scheduler_thread(
                 args,
                 config,
                 release_layout,
-                panic_backend_slot,
+                panic_capture,
                 bundle,
                 atom_table,
             ));
@@ -2853,7 +2855,7 @@ async fn run_node(
     args: DaemonArgs,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
-    panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
+    panic_capture: Arc<PanicCapture>,
     bundle: dreamvm_code_server::RuntimeBundle,
     atom_table: AtomTable,
 ) -> Result<u8, DaemonError> {
@@ -2948,9 +2950,14 @@ async fn run_node(
             .logging_backend()
             .configure(config.logging.ring_capacity, threshold);
     }
-    panic_backend_slot
+    panic_capture
+        .logging_backend
         .set(scheduler.logging_backend())
         .unwrap_or_else(|_| panic!("panic hook logging backend installed twice"));
+    panic_capture
+        .crashdump
+        .set(scheduler.crashdump_handle())
+        .unwrap_or_else(|_| panic!("panic hook crashdump handle installed twice"));
 
     // ADR 0033: `run_node_on_scheduler_thread` constructed this scheduler on
     // its final OS thread. Boot actions, the serve loop, and drop all happen on
@@ -3154,6 +3161,7 @@ async fn run_node(
         config.crashdump.dump_seconds,
         config.crashdump.format,
         scheduler.logging_backend(),
+        scheduler.crashdump_handle(),
     );
 
     // Boot-time SIGTERM watchdog: catch SIGTERM during the boot phase and
@@ -10498,6 +10506,14 @@ static OOM_DUMP_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Matches the discriminants of [`dreamvm_config::CrashdumpFormat`].
 static OOM_DUMP_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// VM-owned state made available to the process-wide panic hook after the
+/// scheduler has been constructed.
+#[derive(Default)]
+struct PanicCapture {
+    logging_backend: std::sync::OnceLock<Arc<dreamvm_logging::Backend>>,
+    crashdump: std::sync::OnceLock<dreamvm_sched::CrashDumpHandle>,
+}
+
 /// Install the allocator error hook that writes a crashdump before OOM abort.
 ///
 /// # Stability gap
@@ -10590,7 +10606,7 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
     // Best-effort crashdump (ring-buffer only; scheduler/node not accessible).
     write_crashdump_now(
         "VM aborted: out of memory",
-        None, // scheduler not safely accessible from OOM hook
+        None, // cooperative capture may allocate and is not OOM-safe
         None, // node not safely accessible from OOM hook
         None, // no allocation-safe VM backend handle is available here
         path,
@@ -10670,9 +10686,9 @@ fn crashdump_calling_thread() -> String {
 /// - The panic hook (dump-on-Rust-panic).
 ///
 /// The `slogan` describes the reason (e.g. `"Received SIGUSR1"`,
-/// `"Rust panic"`). The `scheduler` argument is optional: a None means the
-/// call happens before the scheduler is available (e.g. very early panic).
-/// The `node` argument is optional: a None means non-distributed.
+/// `"Rust panic"`). The cooperative `crashdump_handle` is optional because a
+/// very early fault may happen before VM construction. The `node` argument is
+/// also optional: a None means distribution state is unavailable.
 ///
 /// `format` controls which file(s) are written:
 ///
@@ -10693,16 +10709,13 @@ fn crashdump_calling_thread() -> String {
 ///
 /// # Safety
 ///
-/// This function MUST remain async-signal-safe enough to call from a
-/// post-panic context. It performs only:
-/// - std::time::Instant::now()
-/// - std::fs::File::create / write_all (safe after fork(2) restrictions
-///   do not apply here -- this is not a signal handler calling write(2),
-///   just a function called from the panic hook on the panicking thread).
-/// - No allocation beyond what ciborium/serde needs (the dump is small).
+/// This is not invoked from an OS signal handler directly. SIGUSR1 is converted
+/// into a Tokio task wakeup first; panic capture calls it on the panicking
+/// thread. Capture and encoding allocate, so the allocator-error hook retains
+/// its smaller ring-only path.
 pub fn write_crashdump_now(
     slogan: &str,
-    scheduler: Option<&dreamvm_sched::Scheduler>,
+    crashdump_handle: Option<&dreamvm_sched::CrashDumpHandle>,
     node: Option<&dreamvm_node::DreamNode>,
     logging_backend: Option<&dreamvm_logging::Backend>,
     crashdump_path: Option<&std::path::Path>,
@@ -10819,8 +10832,13 @@ pub fn write_crashdump_now(
         .unwrap_or(false)
     {
         eprintln!("dreamvm: ERL_CRASH_DUMP_SECONDS budget expired before process snapshot");
-    } else if let Some(sched) = scheduler {
-        sched.fill_crashdump(&mut dump);
+    } else if let Some(handle) = crashdump_handle {
+        let faulting_scheduler = dump
+            .triggering_thread
+            .as_deref()
+            .and_then(|thread| thread.strip_prefix("scheduler:"))
+            .and_then(|id| id.parse().ok());
+        handle.fill_crashdump(&mut dump, deadline, faulting_scheduler);
     }
 
     // Node / distribution section.
@@ -10986,15 +11004,9 @@ fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 /// background tokio tasks that handle:
 ///
 /// - **SIGUSR1** -- write a crashdump to `$ERL_CRASH_DUMP` without stopping
-///   the VM. Standard OTP behaviour: `erl` writes `erl_crash.dump` on SIGUSR1
-///   and continues running (`erts/emulator/sys/unix/sys.c`,
-///   `os_signal_handler`). The task captures a point-in-time snapshot of the
-///   running scheduler and node; the scheduler/node Arc references are cloned
-///   into the task so it can snapshot them without borrowing the drive loop.
-///   NOTE: because DREAM is single-scheduler and the snapshot is taken from
-///   a separate tokio task while the scheduler is running on the drive thread,
-///   the snapshot races the drive thread. This is the same trade-off OTP makes:
-///   `erl_crash.dump` is a best-effort snapshot, not a stopped-world copy.
+///   the VM. Each scheduler contributes from an ownership-safe slot boundary.
+///   The capture is best-effort rather than stop-the-world: a scheduler that
+///   cannot respond before the deadline is omitted.
 ///
 /// - **SIGUSR2** -- the `heart` binary uses SIGUSR2 for VM communication
 ///   (`erts/emulator/sys/unix/sys.c`, `os_signal_handler`: sets
@@ -11015,6 +11027,7 @@ pub fn install_signal_handlers(
     erl_crash_dump_seconds: Option<u64>,
     crashdump_format: dreamvm_config::CrashdumpFormat,
     logging_backend: Arc<dreamvm_logging::Backend>,
+    crashdump_handle: dreamvm_sched::CrashDumpHandle,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -11032,19 +11045,12 @@ pub fn install_signal_handlers(
         loop {
             stream.recv().await;
             tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
-            // Snapshot with no scheduler/node: a live dump without
-            // stopping the scheduler is a best-effort read of the global
-            // log ring (the only safely readable section from another
-            // thread). Full process/ETS introspection from a separate
-            // async task while the scheduler runs on its dedicated thread
-            // risks reading partially-mutated state. The log ring is
-            // protected by a Mutex and safe to read concurrently.
-            //
-            // A future improvement: park the scheduler, snapshot, resume
-            // (requires a cross-thread park mechanism not yet present).
+            // Scheduler-local sections are requested through the cooperative
+            // owner lane. Shared registries are read without waiting on their
+            // locks, so live diagnosis cannot wedge the VM.
             write_crashdump_now(
                 "Received SIGUSR1",
-                None, // scheduler not safely accessible here (runs on drive thread)
+                Some(&crashdump_handle),
                 None, // node similarly
                 Some(&logging_backend),
                 path_usr1.as_deref(),
@@ -11136,6 +11142,7 @@ pub fn install_signal_handlers(
     _erl_crash_dump_seconds: Option<u64>,
     _crashdump_format: dreamvm_config::CrashdumpFormat,
     _logging_backend: Arc<dreamvm_logging::Backend>,
+    _crashdump_handle: dreamvm_sched::CrashDumpHandle,
 ) {
 }
 
@@ -11373,14 +11380,14 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("test runtime builds");
-            let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
+            let panic_capture = Arc::new(PanicCapture::default());
 
             let result = run_node_on_scheduler_thread(
                 runtime,
                 args,
                 config,
                 None,
-                panic_backend_slot,
+                panic_capture,
                 bundle,
                 AtomTable::default(),
             )
@@ -12333,6 +12340,60 @@ mod tests {
         .expect("read crashdump");
         assert_eq!(dump.recent_log.len(), 1);
         assert_eq!(dump.recent_log[0].message, "selected marker");
+    }
+
+    #[test]
+    fn crashdump_writer_uses_the_vm_wide_scheduler_handle() {
+        let set = dreamvm_sched::SchedulerSet::build(
+            dreamvm_sched::Scheduler::new(
+                AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
+            ),
+            2,
+        );
+        let handle = set.primary().crashdump_handle();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workers: Vec<_> = set
+            .into_schedulers()
+            .into_iter()
+            .map(|mut scheduler| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = scheduler.run_one_gated();
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dump_path = dir.path().join("vm-wide.cbor");
+
+        write_crashdump_now(
+            "vm-wide capture",
+            Some(&handle),
+            None,
+            None,
+            Some(&dump_path),
+            Some(1),
+            dreamvm_config::CrashdumpFormat::Cbor,
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for worker in workers {
+            worker.join().expect("scheduler worker joins");
+        }
+        let dump = dreamvm_logging::read_crashdump(
+            std::fs::File::open(&dump_path).expect("open crashdump"),
+        )
+        .expect("read crashdump");
+        assert_eq!(
+            dump.schedulers
+                .iter()
+                .map(|scheduler| scheduler.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     /// `install_oom_hook` is callable with a path and does not panic.

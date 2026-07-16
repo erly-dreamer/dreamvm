@@ -39,7 +39,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId, SchedulerSet};
 use dreamvm_term::Term;
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -87,6 +87,38 @@ fn run_factorial_and_keep_scheduler() -> Scheduler {
         }
     }
     panic!("factorial did not exit in 2000 slots")
+}
+
+fn scheduler_with_parked_task() -> (Scheduler, erly_symbols::Pid) {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("purge_live_frame");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse purge_live_frame.beam");
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    let module =
+        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower purge_live_frame");
+    let mut scheduler = Scheduler::new(atom_table, bif_table);
+    scheduler.register_module(Arc::new(module.clone()));
+    let park = scheduler.atom_table().intern("park").expect("intern park");
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function: park,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+
+    for _ in 0..16 {
+        if matches!(scheduler.run_one(), RunResult::Waiting(waiting) if waiting == pid) {
+            assert_eq!(
+                scheduler.process_count(),
+                1,
+                "the parked task remains owned by the pool"
+            );
+            return (scheduler, pid);
+        }
+    }
+    panic!("process did not park")
 }
 
 /// `fill_crashdump` populates `spawned_as`, `reductions`, `stack_heap_words`,
@@ -379,5 +411,150 @@ fn sibling_capture_reports_the_triggering_scheduler() {
     assert!(
         text.contains("Calling Thread: scheduler:7\n"),
         "OTP text header must carry the sibling id; got:\n{text}"
+    );
+}
+
+#[test]
+fn two_scheduler_crashdump_includes_every_scheduler() {
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    // The daemon installs its signal and panic handlers before SchedulerSet is
+    // built. A handle cloned at that point must observe the later N-way wiring.
+    let handle = primary.crashdump_handle();
+    let set = SchedulerSet::build(primary, 2);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let workers: Vec<_> = set
+        .into_schedulers()
+        .into_iter()
+        .map(|mut scheduler| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = scheduler.run_one_gated();
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    let mut dump = CrashDump::new("two scheduler crash", "now", "DREAM test");
+
+    handle.fill_crashdump(
+        &mut dump,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        None,
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    for worker in workers {
+        worker.join().expect("scheduler worker joins");
+    }
+
+    let scheduler_ids: Vec<_> = dump.schedulers.iter().map(|entry| entry.id).collect();
+    assert_eq!(scheduler_ids, vec![1, 2]);
+    assert!(
+        dump.processes.len() >= 2,
+        "each scheduler's task-less runtime helper must be represented"
+    );
+}
+
+#[test]
+fn crashdump_run_queue_excludes_a_parked_task() {
+    let (scheduler, parked_pid) = scheduler_with_parked_task();
+    let handle = scheduler.crashdump_handle();
+    let set = SchedulerSet::build(scheduler, 1);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let mut scheduler = set.into_schedulers().remove(0);
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = scheduler.run_one_gated();
+            std::thread::yield_now();
+        }
+    });
+    let mut dump = CrashDump::new("parked task", "now", "DREAM test");
+
+    handle.fill_crashdump(
+        &mut dump,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        None,
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    worker.join().expect("scheduler worker joins");
+    assert_eq!(dump.schedulers[0].run_queue_len, Some(0));
+    let parked = dump
+        .processes
+        .iter()
+        .find(|process| process.pid == parked_pid.to_string())
+        .expect("parked process appears in the dump");
+    assert_eq!(
+        parked.current_function.as_deref(),
+        Some("purge_live_frame:park/0")
+    );
+}
+
+#[test]
+fn crashdump_deadline_omits_a_stalled_scheduler() {
+    let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
+    let handle = set.primary().crashdump_handle();
+    let mut schedulers = set.into_schedulers();
+    let mut responsive = schedulers.remove(0);
+    let _stalled = schedulers.remove(0);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = responsive.run_one_gated();
+            std::thread::yield_now();
+        }
+    });
+    let mut dump = CrashDump::new("stalled sibling", "now", "DREAM test");
+    let started = std::time::Instant::now();
+
+    handle.fill_crashdump(
+        &mut dump,
+        Some(started + std::time::Duration::from_millis(50)),
+        None,
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    worker.join().expect("responsive scheduler joins");
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(
+        dump.schedulers
+            .iter()
+            .map(|scheduler| scheduler.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+
+#[test]
+fn crashdump_skips_the_faulting_scheduler_without_waiting_for_it() {
+    let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), BifTable::new()), 2);
+    let handle = set.primary().crashdump_handle();
+    let mut schedulers = set.into_schedulers();
+    let _faulting = schedulers.remove(0);
+    let mut healthy = schedulers.remove(0);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = healthy.run_one_gated();
+            std::thread::yield_now();
+        }
+    });
+    let mut dump = CrashDump::new("faulting primary", "now", "DREAM test");
+    let started = std::time::Instant::now();
+
+    handle.fill_crashdump(&mut dump, None, Some(1));
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    worker.join().expect("healthy scheduler joins");
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(
+        dump.schedulers
+            .iter()
+            .map(|scheduler| scheduler.id)
+            .collect::<Vec<_>>(),
+        vec![2]
     );
 }

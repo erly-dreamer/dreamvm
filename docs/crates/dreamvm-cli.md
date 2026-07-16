@@ -102,6 +102,12 @@ composition boundary. Likewise, it decides whether to start an embedded EPMD,
 but the EPMD protocol implementation and node registration stay in erly and
 `dreamvm-node`.
 
+SIGUSR1 and the panic hook retain the scheduler crate's cooperative crashdump
+handle. Live capture therefore includes every scheduler that answers before
+the configured deadline. A scheduler panicking on the calling thread is not
+queried; healthy siblings can still contribute without waiting on the faulted
+owner.
+
 ## Runtime composition
 
 ### Runtime bundles

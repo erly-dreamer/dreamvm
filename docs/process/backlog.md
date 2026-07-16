@@ -288,11 +288,6 @@ first, and then rebuild DREAM against the result.
   `peek_xreg/3`. Add `+beam_debug_info` flags and an executable-line table for
   `breakpoints/1,3` and `breakpoint/3` unsupported-module discrimination. See
   the `erl_debugger.rs` module documentation.
-- **VM-wide crashdumps.** The daemon currently asks one scheduler to fill a
-  crashdump, so an N>1 dump omits sibling scheduler records and run queues, as
-  well as sibling-owned processes. Aggregate across the VM and add a real N=2
-  regression.
-
 ### Acceptance and test infrastructure
 
 `just preflight` uses cargo-nextest for workspace tests. The remaining

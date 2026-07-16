@@ -455,6 +455,11 @@ fn wire_scheduler_refs(
         .iter()
         .map(|scheduler| scheduler.quiescence_wake_handle())
         .collect();
+    let crashdump_targets: Vec<_> = scheds
+        .iter()
+        .map(|scheduler| scheduler.crashdump_target())
+        .collect();
+    scheds[0].install_crashdump_targets(crashdump_targets);
     let cross_sched_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // Every scheduler shares one producer directory. Process messages and

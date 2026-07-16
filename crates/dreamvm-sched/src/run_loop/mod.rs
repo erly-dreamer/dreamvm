@@ -522,6 +522,7 @@ impl Scheduler {
         // applied delivery into an ordinary runnable migration candidate.
         {
             let _vm_global_guard = self.install_vm_globals();
+            self.drain_crashdump_requests();
             self.drain_scheduler_inbox();
             self.drain_substrate_queries();
             self.drain_table_signal_wakeups();
@@ -819,6 +820,12 @@ impl Scheduler {
             };
 
             if !continuation_slot {
+                // Crashdump requests originate off-thread, but every local
+                // snapshot is produced by this scheduler at an ownership-safe
+                // slot boundary. Keep this lane unthrottled: fault capture has
+                // a short deadline and may be the only work waking an idle VM.
+                self.drain_crashdump_requests();
+
                 // A fiber may exit while a transient resolver or eval runner is
                 // still active. ProcessTable records that ownership before it
                 // drops the fiber; reclaim the runner and its result route at
