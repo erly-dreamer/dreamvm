@@ -835,6 +835,14 @@ pub async fn wait_for_process(process: &ProcessHandle) -> Result<OwnedTerm, Wait
     process.wait().await
 }
 
+/// Await a process with one deadline covering monitor setup and exit delivery.
+pub async fn wait_for_process_timeout(
+    process: &ProcessHandle,
+    timeout: std::time::Duration,
+) -> Result<OwnedTerm, WaitError> {
+    process.wait_timeout(timeout).await
+}
+
 /// Blocking lifecycle wait for an ordinary host thread.
 pub fn wait_for_process_blocking(process: &ProcessHandle) -> Result<OwnedTerm, WaitError> {
     process.wait_blocking()

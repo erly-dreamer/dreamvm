@@ -736,6 +736,17 @@ impl ProcessHandle {
         }
     }
 
+    /// Wait for this process to exit, bounded by one async deadline.
+    ///
+    /// The deadline covers monitor registration and the exit wait. A timeout
+    /// unregisters the monitor and does not stop the target process.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        match AsyncDeadline::new(timeout).run(self.wait()).await {
+            Some(result) => result,
+            None => Err(WaitError::Timeout),
+        }
+    }
+
     /// Blocking counterpart to [`Self::wait`].
     ///
     /// # Panics
@@ -3459,8 +3470,8 @@ impl std::error::Error for NodeDestError {}
 pub enum WaitError {
     /// The VM stopped before it could report a monitor reason.
     VmStopped,
-    /// The blocking wait's deadline elapsed. The monitor is unregistered and
-    /// the target process continues running.
+    /// A bounded wait's deadline elapsed. The monitor is unregistered and the
+    /// target process continues running.
     Timeout,
     /// The monitor-only route received an ordinary reply instead of `DOWN`.
     /// The unexpected detached term is retained for diagnosis.

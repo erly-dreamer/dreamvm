@@ -272,6 +272,47 @@ fn blocking_wait_timeout_is_bounded_and_does_not_stop_the_process() {
 }
 
 #[test]
+fn async_wait_timeout_is_bounded_and_does_not_stop_the_process() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn parked process");
+
+    async_runtime().block_on(async {
+        assert!(matches!(
+            process.wait_timeout(Duration::from_millis(20)).await,
+            Err(WaitError::Timeout)
+        ));
+        assert!(
+            process
+                .summary()
+                .await
+                .expect("read process state after timeout")
+                .is_some(),
+            "timed-out wait must leave the process running"
+        );
+
+        let (reason, _) = tokio::join!(
+            process.wait_timeout(Duration::from_secs(2)),
+            process.send(atom("go")),
+        );
+        assert_eq!(
+            reason
+                .expect("later wait observes process exit")
+                .decode::<Atom>()
+                .expect("atom reason")
+                .as_str(),
+            "normal"
+        );
+    });
+}
+
+#[test]
 fn vm_stop_closes_an_established_wait_and_rejects_later_ingress() {
     let vm = runtime();
     let process = vm

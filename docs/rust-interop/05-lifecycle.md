@@ -22,7 +22,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | `Node::call` | `Request::Reply` | `CallError` |
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
-| `ProcessHandle::wait`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, the blocking deadline elapses, or the completion route is invalid |
+| `ProcessHandle::wait`, `wait_timeout`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, a deadline elapses, or the completion route is invalid |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server call | Decoded reply | `CallError::ServerDown` if the service stops without replying or panics |
@@ -179,17 +179,17 @@ when registration reaches the scheduler, the reason is `noproc`; a waiter that
 registered first receives the later exact reason. Multiple waiters are
 independent monitors.
 
-The async wait has no timeout argument. Compose the deadline needed by the
-caller around the future:
+Use `wait_timeout` when the async caller needs a deadline:
 
 ```rust
-let reason = tokio::time::timeout(deadline, worker.wait()).await??;
+let reason = worker.wait_timeout(deadline).await?;
 ```
 
-Dropping that future unregisters the monitor. For a remote pid, DREAM
-establishes `DOP_MONITOR_P`, reports `noconnection` if the peer is unavailable,
-and sends `DOP_DEMONITOR_P` when a cancelled wait had already reached the
-connection.
+The timeout covers monitor registration and exit delivery. Reaching it, or
+dropping either async wait future, unregisters the monitor. For a remote pid,
+DREAM establishes `DOP_MONITOR_P`, reports `noconnection` if the peer is
+unavailable, and sends `DOP_DEMONITOR_P` when a cancelled wait had already
+reached the connection.
 
 `wait_blocking` provides the indefinite ordinary-thread form.
 `wait_timeout_blocking` applies one deadline to monitor registration and the
@@ -198,7 +198,7 @@ follow the same current-thread-Tokio and scheduler/fiber panic rules as other
 blocking SDK methods.
 
 `WaitError::VmStopped` means the VM closed before it could deliver a reason.
-`WaitError::Timeout` means a bounded blocking wait reached its deadline.
+`WaitError::Timeout` means a bounded wait reached its deadline.
 `WaitError::UnexpectedCompletion` is a protocol-boundary defense; it retains
 the ordinary completion term that arrived on a monitor-only route.
 
