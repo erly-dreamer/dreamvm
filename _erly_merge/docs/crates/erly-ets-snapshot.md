@@ -39,14 +39,14 @@ up an OTP node.
 
 References:
 `~/github/erlang/otp/lib/stdlib/src/ets.erl` (`tab2file/2,3`
-at lines 2870-2970, `file2tab/1,2` and the validation
+at lines 2870-2993, `file2tab/1,2` and the validation
 helpers `get_header_data` / `verify_header_mandatory` /
-`md5_*` at lines 3140-3340 -- the canonical write and read
+`md5_*` at lines 3132-3460 -- the canonical write and read
 paths);
 `~/github/erlang/otp/lib/kernel/src/disk_log_1.erl` (the
 underlying framing layer this crate inherits via
 `erly-disk-log`);
-`~/github/erlang/otp/lib/kernel/include/disk_log.hrl` (the
+`~/github/erlang/otp/lib/kernel/src/disk_log.hrl` (the
 disk_log magic bytes and item-header layout).
 
 Oracle posture follows ADR 0008. The differential oracle pins
@@ -311,13 +311,9 @@ major=0/minor=0 and parse as best-effort.
   `Vec<erly_etf::Term>`. *Engineering reason:* ETS
   snapshots fit comfortably in memory for typical
   forensic workloads (millions of small tuples = tens of
-  MB). A `objects_iter() -> impl Iterator<...>` lands when
-  a caller surfaces with multi-GB tables.
-- **Verifying mid-dump consistency for `public` tables.**
-  ets.erl line 3240-3251 checks `size == count(rows)` only
-  when `extended_info=[]`; this is best-effort because
-  `public` tables can be modified during the dump. v0.1
-  exposes both values via the API; callers decide.
+  MB). Speculative ergonomics: a streaming API only
+  matters for multi-GB snapshots, which are outside the
+  typical forensic workload the crate targets.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 
