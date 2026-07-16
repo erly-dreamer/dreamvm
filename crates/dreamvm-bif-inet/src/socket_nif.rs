@@ -1519,6 +1519,21 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
             slot.bound.store(true, Ordering::Release);
             Ok(ok())
         }
+        SockState::Udp(socket) if !slot.bound.load(Ordering::Acquire) => {
+            // A prior `sendto` can promote a datagram descriptor into Tokio's
+            // reactor before the host has assigned it a local address. Let the
+            // host decide whether that descriptor is still bindable. After a
+            // successful implicit bind, bind(2) returns `EINVAL` as it does for
+            // OTP's descriptor.
+            let address: socket2::SockAddr = sa.into();
+            match socket2::SockRef::from(socket.as_ref()).bind(&address) {
+                Ok(()) => {
+                    slot.bound.store(true, Ordering::Release);
+                    Ok(ok())
+                }
+                Err(error) => Ok(io_err(&error)),
+            }
+        }
         SockState::Closed => Ok(err_atom("closed")),
         _ => Ok(err_atom("einval")),
     }
@@ -2163,14 +2178,6 @@ fn ps_sendto(
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
-    let udp = {
-        let st = slot.state.lock().expect("slot lock");
-        match &*st {
-            SockState::Udp(u) => u.clone(),
-            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
-            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
-        }
-    };
     let dest = match parse_sockaddr(to) {
         Some(sa) => sa,
         None => {
@@ -2190,6 +2197,34 @@ fn ps_sendto(
     };
     let Some(handle) = select_handle(sendref) else {
         return Err(Exception::badarg());
+    };
+    let udp = {
+        let mut state = slot.state.lock().expect("slot lock");
+        match &mut *state {
+            SockState::Udp(socket) => Arc::clone(socket),
+            SockState::Raw(socket) if slot.typ == SockType::Dgram => {
+                // POSIX sendto(2) implicitly binds a fresh datagram socket.
+                // Promote it to the reactor first so the initial syscall is
+                // nonblocking and a WouldBlock result can use the ordinary
+                // select lifecycle. The state mutex makes promotion atomic
+                // with respect to another first sender.
+                if let Err(error) = socket.set_nonblocking(true) {
+                    return Ok(NativeOutcome::Return(io_err(&error)));
+                }
+                let raw = std::mem::replace(&mut *state, SockState::Closed);
+                let SockState::Raw(raw) = raw else {
+                    unreachable!("checked Raw above")
+                };
+                let udp = match UdpSocket::from_std(raw.into()) {
+                    Ok(socket) => Arc::new(socket),
+                    Err(error) => return Ok(NativeOutcome::Return(io_err(&error))),
+                };
+                *state = SockState::Udp(Arc::clone(&udp));
+                udp
+            }
+            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
+        }
     };
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_send, owner.as_ref());
@@ -2745,7 +2780,14 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
             ),
             SockState::Listener(_) => (atom_list(&["bound", "listening"]), Term::nil()),
             SockState::Stream(_) => (Term::nil(), atom_list(&["connected"])),
-            SockState::Udp(_) => (atom_list(&["bound"]), Term::nil()),
+            SockState::Udp(_) => (
+                if bound {
+                    atom_list(&["bound"])
+                } else {
+                    Term::nil()
+                },
+                Term::nil(),
+            ),
             SockState::Connecting(_) => (Term::nil(), atom_list(&["connecting"])),
             SockState::Closed => (
                 if bound {

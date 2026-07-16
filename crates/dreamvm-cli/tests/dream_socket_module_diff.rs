@@ -14,9 +14,8 @@
 //! (`call_ext`), which the merged BIF table dispatches; those functions locally
 //! call `nif_*` (a local call bypasses BIF dispatch). So DREAM intercepts the
 //! public API and the raw Erlang `socket.beam`/`prim_socket.beam` bytecode drives
-//! the rest. Stream send and receive/connect/accept operations use nonblocking
-//! readiness notifications; datagram send still traps. Neither path blocks a
-//! scheduler thread.
+//! the rest. Stream and datagram send, receive, connect, and accept operations
+//! use nonblocking readiness notifications and never block a scheduler thread.
 //!
 //! These tests compare real `socket:*` calls on DREAM with OTP 29.0.1. The
 //! suite also covers a `gen_tcp {inet_backend, socket}` round-trip; DREAM's
@@ -89,6 +88,49 @@ main(_) ->
         {Addr, Data}
     catch Cl:E -> {caught, Cl, E} end,
     io:format("udp_roundtrip=~p~n", [R]),
+    halt(0).
+"#;
+
+/// The first `sendto` on a fresh UDP socket asks the host for an ephemeral
+/// local address and port. OTP leaves its descriptor-state lists unchanged by
+/// that implicit host bind even though `sockname` and the received source
+/// address expose the assigned port.
+const UNBOUND_SENDTO_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, Receiver} = socket:open(inet, dgram, udp),
+    ok = socket:bind(
+           Receiver, #{family => inet, addr => loopback, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(Receiver),
+    {ok, Sender} = socket:open(inet, dgram, udp),
+    {ok, #{addr := BeforeAddr, port := BeforePort}} =
+        socket:sockname(Sender),
+    BeforeInfo = socket:info(Sender),
+    Dest = #{family => inet, addr => loopback, port => Port},
+
+    Send = socket:sendto(Sender, <<"auto">>, Dest),
+    {ok, #{addr := AfterAddr, port := AfterPort}} =
+        socket:sockname(Sender),
+    AfterInfo = socket:info(Sender),
+    Received =
+        case socket:recvfrom(Receiver, 0, [], 50) of
+            {ok, {#{addr := SourceAddr, port := SourcePort}, Data}} ->
+                {Data, SourceAddr, SourcePort =:= AfterPort};
+            Other -> Other
+        end,
+    BindAgain = socket:bind(
+                  Sender, #{family => inet, addr => loopback, port => 0}),
+
+    Result =
+        {Send,
+         {BeforeAddr, BeforePort,
+          maps:get(rstates, BeforeInfo), maps:get(wstates, BeforeInfo)},
+         {AfterAddr, is_integer(AfterPort), AfterPort > 0,
+          maps:get(rstates, AfterInfo), maps:get(wstates, AfterInfo)},
+         Received, BindAgain},
+    ok = socket:close(Sender),
+    ok = socket:close(Receiver),
+    io:format("unbound_sendto=~0p~n", [Result]),
     halt(0).
 "#;
 
@@ -1121,6 +1163,32 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:* UDP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// A UDP socket becomes host-bound on its first `sendto`, without requiring a
+/// preceding `socket:bind/2`. Its assigned source port must be observable and
+/// reusable for replies while the esock state lists retain OTP's native shape.
+#[test]
+fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-unbound-sendto", UNBOUND_SENDTO_PROBE);
+    let otp = otp_line(&otp_root, &script, "unbound_sendto=");
+    let dream = dream_line(&script, "unbound_sendto=");
+
+    let expected = "unbound_sendto={ok,{{0,0,0,0},0,[],[]},{{0,0,0,0},true,true,[],[]},{<<\"auto\">>,{127,0,0,1},true},{error,einval}}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 implicit UDP bind contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM first socket:sendto/3 on an unbound UDP socket diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

@@ -149,16 +149,19 @@ half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
 blocking, deadline, and `nowait` calls in `socket.erl`. Stream sends preserve
 the unsent binary after a partial write and retry only after writability;
 cancellation does not write abandoned data. Datagram sends remain atomic and
-use the opaque continuation shape expected by `prim_socket:sendto/4`. Partial
-stream receives preserve the bytes already read in the public result, and
-cancellation does not consume later data. Accept readiness does not dequeue a
-connection before the caller retries. Connect readiness leaves result
-verification to the caller's `connect/1` finalizer. Accept, connect, stream and
-datagram send, stream receive, and `recvfrom` registrations can be canceled
-without leaving a select notification for the caller, while closing the socket
-sends the standard `{Handle, closed}` abort. Owner exit retires the same
-readiness tasks silently. DREAM's Unix host produces select notifications;
-completion notifications are the Windows IOCP contract and are not produced.
+use the opaque continuation shape expected by `prim_socket:sendto/4`. A first
+`sendto` on a fresh datagram socket lets the host choose its local address and
+port without a separate bind, including OTP's distinction between that host
+state and the descriptor's explicit `bound` state. Partial stream receives
+preserve the bytes already read in the public result, and cancellation does not
+consume later data. Accept readiness does not dequeue a connection before the
+caller retries. Connect readiness leaves result verification to the caller's
+`connect/1` finalizer. Accept, connect, stream and datagram send, stream receive,
+and `recvfrom` registrations can be canceled without leaving a select
+notification for the caller, while closing the socket sends the standard
+`{Handle, closed}` abort. Owner exit retires the same readiness tasks silently.
+DREAM's Unix host produces select notifications; completion notifications are
+the Windows IOCP contract and are not produced.
 
 ## Compatibility gaps
 
@@ -231,10 +234,8 @@ claims that the behavior is permanently out of scope.
   `invalid` socket-option error; capability queries advertise only the hosted
   subset. This includes commonly used options such as buffer sizing, linger,
   timeouts, multicast controls, and ancillary-data controls.
-- An unbound datagram socket is not implicitly bound by its first `sendto`;
-  DREAM returns `einval` until the caller binds it, while OTP lets the host
-  choose a local address and port. Message flags are not yet advertised, and
-  non-empty flag lists are not guaranteed to affect the host send.
+- Message flags are not yet advertised, and non-empty flag lists are not
+  guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other
   calling processes behind the current reader, writer, or acceptor. DREAM does
   not yet model those per-socket operation queues; concurrent readers can all
