@@ -73,7 +73,8 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
         .spawn_service_blocking(ServiceSpec::typed(|| DiscountRules).registered(name))?;
 
     // build.rs compiled and packed the Erlang application. The generated
-    // import gives its stable MFA an ordinary Rust signature.
+    // import turns the module, function, and arity into an ordinary Rust
+    // function signature.
     let quote = order_rules::quote_blocking(node, 120, 20, Duration::from_secs(2))?;
 
     let shutdown = vm.stop_blocking();

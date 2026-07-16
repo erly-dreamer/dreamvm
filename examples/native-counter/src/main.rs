@@ -72,8 +72,9 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // default `beam` feature when an application also needs BEAM modules.
     let vm = Vm::start_blocking(VmConfig::new())?;
     let node = vm.node();
-    // The handle keeps off-VM routing attached to this DREAM instance. Its
-    // `pid()` remains the canonical pid encoded into process protocols.
+    // The handle remembers which VM owns this process, so calls cannot
+    // accidentally reach the same pid value in another VM. `pid()` exposes
+    // the ordinary BEAM pid when a protocol needs it.
     let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter { value: 0 }))?;
     let incremented = counter.call_blocking(Increment { by: 42 }, Duration::from_secs(2))?;
     counter.cast_blocking(Add { by: 8 })?;

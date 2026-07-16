@@ -6,7 +6,7 @@ This example runs a typed Rust service inside an embedded DREAM VM. It covers:
 - implementing a typed gen server;
 - starting DREAM inside the Rust application;
 - spawning the service and receiving a VM-scoped process handle;
-- making typed calls through that handle.
+- making typed calls and sending a typed cast through that handle.
 
 It does not require an Erlang or Elixir installation. From the DREAM repository
 root, run:
@@ -18,7 +18,7 @@ cargo run --manifest-path examples/native-counter/Cargo.toml
 Expected output:
 
 ```text
-count: 42
+count: 50
 shutdown: Drained
 ```
 
@@ -34,8 +34,8 @@ without linking the BEAM bytecode engine, BIFs, ETS, ports, distribution, or
 code loading. Enable the default `beam` feature when the application also needs
 to run Erlang, Elixir, or Gleam modules.
 
-The program checks the result of `Vm::stop`; `Drained` means the scheduler
-completed its bounded shutdown work.
+The program checks the result of `Vm::stop`; `Drained` means DREAM completed
+graceful shutdown before its configured deadline.
 
 Next, read the
 [Rust interop guide](../../docs/rust-interop/11-coming-from-rust.md) to choose

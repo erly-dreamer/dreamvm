@@ -19,7 +19,7 @@ cargo run --manifest-path examples/native-counter/Cargo.toml
 The program prints:
 
 ```text
-count: 42
+count: 50
 shutdown: Drained
 ```
 
@@ -92,7 +92,7 @@ be admitted. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
 failures become the BEAM `system_limit` exception.
 
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
-request and an automated test.
+request, a typed cast, and an automated test.
 
 After [installing `dreamvm`](../install.md), create a standalone Rust project:
 
