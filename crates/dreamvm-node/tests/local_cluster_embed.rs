@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{BootError, ShutdownOutcome, VmConfig};
+use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, VmConfig};
 use dreamvm_node::{EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError};
 use erly_symbols::Atom;
 
@@ -190,8 +190,9 @@ fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
         error,
         LocalClusterStartError::NodeBoot {
             node,
-            source: BootError::KernelApplication { .. },
+            source: BootError::Beam(source),
         } if node == "rollback_beta@127.0.0.1"
+            && source.stage() == BeamBootStage::KernelApplication
     ));
     TcpListener::bind(epmd).expect("rollback released the cluster-owned EPMD");
 }

@@ -12,8 +12,9 @@ use crate::{Node, SchedulerRuntimeService, ThreadTierPool, VmConfig};
 ///
 /// The factory runs on the scheduler thread after the VM substrate is wired
 /// and before OTP applications start. Its error becomes
-/// [`BootError::RuntimeService`](crate::BootError::RuntimeService). The factory
-/// owns cleanup of resources it creates before returning an error.
+/// [`BootError::Beam`](crate::BootError::Beam) with
+/// [`BeamBootStage::RuntimeService`](crate::BeamBootStage::RuntimeService).
+/// The factory owns cleanup of resources it creates before returning an error.
 #[cfg(feature = "beam")]
 pub fn attach_runtime_service<F, S, E>(config: VmConfig, factory: F) -> VmConfig
 where

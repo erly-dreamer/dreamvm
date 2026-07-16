@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnError, Vm, VmConfig,
-    runtime_assembly,
+    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnError,
+    Vm, VmConfig, runtime_assembly,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -209,7 +209,10 @@ fn application_boot_failure_aborts_a_service_created_before_applications() {
         configured_service(None, Arc::clone(&events)).start_application("missing_application"),
     ));
 
-    assert!(matches!(error, BootError::KernelApplication { .. }));
+    assert!(matches!(
+        error,
+        BootError::Beam(ref source) if source.stage() == BeamBootStage::KernelApplication
+    ));
     assert_eq!(
         *events.lock().expect("events lock"),
         vec!["factory", "abort", "drop"],
@@ -295,9 +298,12 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
         ),
     ));
     match error {
-        BootError::RuntimeService { source } => {
-            assert!(source.downcast_ref::<FactoryFailure>().is_some());
-        }
+        BootError::Beam(source) if source.stage() == BeamBootStage::RuntimeService => assert!(
+            source
+                .as_runtime_service_source()
+                .and_then(|source| source.downcast_ref::<FactoryFailure>())
+                .is_some()
+        ),
         other => panic!("expected runtime-service boot error, got {other}"),
     }
     wait_for(&owned_events, "factory-resource-drop");
@@ -347,9 +353,12 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
         ),
     ));
     match error {
-        BootError::RuntimeService { source } => {
-            assert!(source.downcast_ref::<FactoryFailure>().is_some());
-        }
+        BootError::Beam(source) if source.stage() == BeamBootStage::RuntimeService => assert!(
+            source
+                .as_runtime_service_source()
+                .and_then(|source| source.downcast_ref::<FactoryFailure>())
+                .is_some()
+        ),
         other => panic!("expected runtime-service boot error, got {other}"),
     }
     wait_for(&lent_events, "factory-resource-drop");

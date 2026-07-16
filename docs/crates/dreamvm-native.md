@@ -50,16 +50,16 @@ particular VM loads. `VmConfig::new()` starts with an empty application
 bundle and no filesystem code path. Add a `RuntimeBundle`, library directories,
 or both when that VM should load BEAM modules.
 
-Embedded startup errors remain matchable through the facade. `BootError`
-separates runtime metadata and application-name failures from the live
-`BootExecError`. When BEAM code raises during startup, the executor variant
-retains an `OwnedTerm` reason that application code can decode without parsing
-the error message. Driver wedges, crashes, and resource watchdogs have their
-own variants because they are runtime diagnostics rather than BEAM terms. The
-`embed` module names `BootExecError`, `BootScriptError`, and
-`AppKeysLoadError`; `OwnedTerm` and `AtomError` remain available from their
-ordinary `codec` and `process` homes. Matching an error source therefore does
-not require a dependency on an implementation crate.
+Embedded startup errors remain matchable through the facade. `BootError` has
+the same exhaustive-match contract in native-only and feature-unified builds.
+Its common lifecycle and runtime variants stay flat; `BootError::Beam` carries
+an opaque `BeamBootError`, and `BeamBootError::stage` provides a small stable
+classification. With `beam` enabled, typed source accessors recover
+`BootExecError`, `AppKeysLoadError`, invalid application names and atoms,
+missing imports, child-command failures, and runtime-service failures. When
+BEAM code raises during startup, `BootExecError` retains an `OwnedTerm` reason
+that application code can decode without parsing text. The same values remain
+available through `Error::source`.
 
 The same rule covers embedded distribution. The `embed` module names
 `EpmdOwnership`, `EpmdStartError`, `NodeCoordError`, and `SpawnLimitError`

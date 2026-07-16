@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_node::{EpmdStrategy, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 use erly_epmd_tokio::{EpmdClient, PortResponse};
 use erly_symbols::Atom;
@@ -42,7 +42,9 @@ fn boot_error(config: VmConfig) -> BootError {
 
 fn named_source(error: &BootError) -> &NamedNodeBootError {
     match error {
-        BootError::RuntimeService { source } => source
+        BootError::Beam(source) if source.stage() == BeamBootStage::RuntimeService => source
+            .as_runtime_service_source()
+            .expect("runtime-service stage retains its source")
             .downcast_ref::<NamedNodeBootError>()
             .expect("runtime-service error retains the named-node source"),
         other => panic!("expected named-node runtime-service error, got {other:?}"),
@@ -179,7 +181,10 @@ fn application_boot_failure_releases_named_node_resources() {
             .named_node(private_node("failed_app@127.0.0.1", epmd))
             .start_application("missing_application"),
     );
-    assert!(matches!(error, BootError::KernelApplication { .. }));
+    assert!(matches!(
+        error,
+        BootError::Beam(ref source) if source.stage() == BeamBootStage::KernelApplication
+    ));
     TcpListener::bind(epmd).expect("failed application boot released its embedded EPMD");
 }
 

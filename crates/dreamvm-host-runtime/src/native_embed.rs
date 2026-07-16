@@ -11,42 +11,11 @@
 
 use std::time::Duration;
 
+use crate::boot_error::BootError;
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
+use crate::scheduler_runtime::SchedulerRuntime;
 pub use crate::scheduler_runtime::ShutdownOutcome;
-use crate::scheduler_runtime::{SchedulerRuntime, SchedulerRuntimeError};
-
-/// Why a native DREAM runtime could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum BootError {
-    /// Native panic isolation requires unwinding at process boundaries.
-    #[error("DREAM native processes require panic=unwind")]
-    PanicAbort,
-    /// Runtime construction panicked before the scheduler thread started.
-    #[error("DREAM boot panicked before the process kernel started")]
-    BootPanicked,
-    /// Tokio cancelled the blocking task which was constructing the runtime.
-    #[error("Tokio cancelled DREAM's startup task")]
-    HostTaskCancelled {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-    /// The blocking startup task panicked outside DREAM's boot boundary.
-    #[error("DREAM's startup task panicked")]
-    HostTaskPanicked {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-    /// The scheduler's Tokio runtime or owning thread could not start.
-    #[error("DREAM could not start its scheduler runtime: {source}")]
-    Runtime {
-        /// The runtime infrastructure failure.
-        #[source]
-        source: SchedulerRuntimeError,
-    },
-}
 
 /// Configuration for a native-process-only DREAM runtime.
 ///

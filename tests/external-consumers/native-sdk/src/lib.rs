@@ -943,7 +943,7 @@ pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<&OwnedTerm> {
 /// Prove boot validation exposes a typed, inspectable target collection.
 pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets> {
     match error {
-        BootError::MissingNativeImports { targets } => Some(targets),
+        BootError::Beam(source) => source.missing_native_imports(),
         _ => None,
     }
 }
@@ -954,27 +954,30 @@ pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
 
 /// Prove an embedded application's BEAM failure remains an inspectable term.
 pub fn application_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
-    match error {
-        BootError::ApplicationBoot {
-            source: BootExecError::ApplyFailed { reason, .. },
-        }
-        | BootError::ApplicationBoot {
-            source: BootExecError::KernelProcess { reason, .. },
-        } => Some(reason),
+    let source = match error {
+        BootError::Beam(source) => source.as_application_boot_source()?,
+        _ => return None,
+    };
+    match source {
+        BootExecError::ApplyFailed { reason, .. }
+        | BootExecError::KernelProcess { reason, .. } => Some(reason),
         _ => None,
     }
 }
 
 pub fn kernel_application_source(error: &BootError) -> Option<&AppKeysLoadError> {
     match error {
-        BootError::KernelApplication { source } => Some(source),
+        BootError::Beam(source) => source.as_kernel_application_source(),
         _ => None,
     }
 }
 
 pub fn invalid_application_name_source(error: &BootError) -> Option<(&str, &AtomError)> {
     match error {
-        BootError::InvalidApplicationName { name, source } => Some((name, source)),
+        BootError::Beam(source) => Some((
+            source.invalid_application_name()?,
+            source.as_invalid_application_name_source()?,
+        )),
         _ => None,
     }
 }

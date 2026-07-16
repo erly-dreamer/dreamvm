@@ -2,7 +2,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::{BootError, Vm, VmConfig};
+use dreamvm_host_runtime::{BeamBootStage, BootError, Vm, VmConfig};
 use dreamvm_nif::beam_module;
 
 // Every Scheduler preloads this module, whose only public entry is `run/1`.
@@ -17,7 +17,10 @@ mod imports {
 #[test]
 fn embedded_boot_rejects_an_import_missing_from_a_loaded_module() {
     match Vm::start_blocking(VmConfig::new()) {
-        Err(BootError::MissingNativeImports { targets }) => {
+        Err(BootError::Beam(source)) if source.stage() == BeamBootStage::MissingNativeImports => {
+            let targets = source
+                .missing_native_imports()
+                .expect("missing-import stage retains its targets");
             assert_eq!(targets.len(), 1);
             let target = &targets.as_slice()[0];
             assert_eq!(target.module.as_str(), "dreamvm_boot_driver");

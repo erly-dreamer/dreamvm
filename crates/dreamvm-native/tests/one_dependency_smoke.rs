@@ -25,8 +25,9 @@ mod author_surface {
     };
     use dreamvm_native::config::AppEnvError;
     use dreamvm_native::embed::{
-        ApplicationBundle, ApplicationBundleError, BootError, EmbeddedApplication,
-        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+        ApplicationBundle, ApplicationBundleError, BeamBootError, BeamBootStage, BootError,
+        EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile,
     };
     use dreamvm_native::env::EnvOps;
     use dreamvm_native::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
@@ -144,6 +145,8 @@ mod author_surface {
     type NamesVm = Vm;
     type NamesVmConfig = VmConfig;
     type NamesBootError = BootError;
+    type NamesBeamBootError = BeamBootError;
+    type NamesBeamBootStage = BeamBootStage;
     type NamesApplicationBundle = ApplicationBundle;
     type NamesEmbeddedApplication = EmbeddedApplication;
     type NamesApplicationBundleError = ApplicationBundleError;

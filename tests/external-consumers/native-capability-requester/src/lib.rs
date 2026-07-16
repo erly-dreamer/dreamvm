@@ -1,5 +1,6 @@
 //! One-dependency consumer for DREAM's native process capability.
 
+use sdk::embed::BootError;
 use sdk::prelude::*;
 use sdk::process::{
     AsyncProcessSpec, CallError, Child, EvalError, FiberProcessSpec, NodeDest, ResolveError,
@@ -52,6 +53,29 @@ pub fn inspect_native_destination(
     destination: &NodeDest,
 ) -> (Option<&ProcessHandle>, Option<&Atom>) {
     (destination.as_process(), destination.as_local_name())
+}
+
+/// Feature-independent startup categories used by this native-only consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootFailureKind {
+    PanicStrategy,
+    ConstructionPanic,
+    HostTaskCancelled,
+    HostTaskPanicked,
+    Runtime,
+    Beam,
+}
+
+/// Prove Cargo feature unification cannot change `BootError`'s matchable shape.
+pub fn classify_boot_error(error: &BootError) -> BootFailureKind {
+    match error {
+        BootError::PanicAbort => BootFailureKind::PanicStrategy,
+        BootError::BootPanicked => BootFailureKind::ConstructionPanic,
+        BootError::HostTaskCancelled { .. } => BootFailureKind::HostTaskCancelled,
+        BootError::HostTaskPanicked { .. } => BootFailureKind::HostTaskPanicked,
+        BootError::Runtime { .. } => BootFailureKind::Runtime,
+        BootError::Beam(_) => BootFailureKind::Beam,
+    }
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]

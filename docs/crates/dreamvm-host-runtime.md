@@ -188,12 +188,16 @@ The `beam` configuration additionally owns:
 
 Boot-time native import failures expose their missing targets as sorted typed
 module/function/arity values rather than one comma-separated diagnostic.
-Application startup follows the same rule. `BootError` distinguishes missing
-or invalid `kernel.app` metadata, invalid application atoms, and live executor
-failures. `BootError::ApplicationBoot` retains `BootExecError` as its source;
-BEAM failures inside `primLoad`, `kernelProcess`, `apply`, and node termination
-retain their detached `OwnedTerm` reason. Driver crashes, wedges, and watchdog
-limits remain separate diagnostic variants.
+Application startup follows the same rule. `BootError` has one matchable shape
+in native-only and feature-unified builds: common lifecycle and runtime failures
+stay flat, while `BootError::Beam` carries an opaque `BeamBootError`.
+`BeamBootError::stage` classifies missing or invalid `kernel.app` metadata,
+invalid application atoms, missing imports, child-command setup, runtime
+services, and live executor failures. With `beam` enabled, typed source
+accessors recover the concrete error without exposing implementation crates.
+`as_application_boot_source` returns `BootExecError`; BEAM failures inside
+`primLoad`, `kernelProcess`, `apply`, and node termination retain their detached
+`OwnedTerm` reason. The standard `Error::source` chain retains the same values.
 
 These settings belong to one `Vm`; they are not process-global. Filesystem
 code paths are load-only unless `VmConfig::start_application` names an

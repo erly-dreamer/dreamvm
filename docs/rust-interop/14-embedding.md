@@ -77,19 +77,24 @@ slots and fibers reject blocking calls and use their scheduler-aware methods.
 
 ## Inspect startup failures
 
-`BootError` identifies the stage that stopped startup. Missing or invalid
-`kernel.app` metadata and invalid application names have dedicated variants.
-`Runtime` retains a typed `SchedulerRuntimeError` when Tokio runtime or
-scheduler-thread creation fails. Unexpected construction panics remain
-`BootPanicked` rather than unwinding through the embedding boundary. If Tokio
-cannot return the async startup task, `HostTaskCancelled` and
-`HostTaskPanicked` preserve its `JoinError` separately.
-When the live boot driver fails, `ApplicationBoot` retains the complete
-`BootExecError`. BEAM failures keep their detached reason term:
+`BootError` has the same exhaustive-match shape in native-only and
+feature-unified builds. `Runtime` retains a typed `SchedulerRuntimeError` when
+Tokio runtime or scheduler-thread creation fails. Unexpected construction
+panics remain `BootPanicked` rather than unwinding through the embedding
+boundary. If Tokio cannot return the async startup task, `HostTaskCancelled`
+and `HostTaskPanicked` preserve its `JoinError` separately.
+
+BEAM-specific failures use one `BootError::Beam` arm. Classify the opaque
+`BeamBootError` with `stage()`, then use its typed accessor. The normal
+`Error::source` chain retains the wrapper and concrete source too. When the
+live boot driver fails, `as_application_boot_source` returns the complete
+`BootExecError`, including detached BEAM reason terms:
 
 ```rust
 use dreamvm_native::codec::OwnedTerm;
-use dreamvm_native::embed::{BootError, BootExecError, SchedulerRuntimeError};
+use dreamvm_native::embed::{
+    BeamBootStage, BootError, BootExecError, SchedulerRuntimeError,
+};
 
 fn scheduler_start_error(error: &BootError) -> Option<&SchedulerRuntimeError> {
     match error {
@@ -99,13 +104,15 @@ fn scheduler_start_error(error: &BootError) -> Option<&SchedulerRuntimeError> {
 }
 
 fn beam_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
-    match error {
-        BootError::ApplicationBoot {
-            source: BootExecError::ApplyFailed { reason, .. },
-        }
-        | BootError::ApplicationBoot {
-            source: BootExecError::KernelProcess { reason, .. },
-        } => Some(reason),
+    let BootError::Beam(error) = error else {
+        return None;
+    };
+    if error.stage() != BeamBootStage::ApplicationBoot {
+        return None;
+    }
+    match error.as_application_boot_source()? {
+        BootExecError::ApplyFailed { reason, .. }
+        | BootExecError::KernelProcess { reason, .. } => Some(reason),
         _ => None,
     }
 }

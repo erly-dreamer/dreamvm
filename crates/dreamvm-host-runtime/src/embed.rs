@@ -54,13 +54,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 pub use crate::scheduler_runtime::ShutdownOutcome;
 use crate::scheduler_runtime::{
-    RuntimeService, SchedulerRuntime, SchedulerRuntimeError, SchedulerRuntimeService,
-    SchedulerRuntimeStartError,
+    RuntimeService, SchedulerRuntime, SchedulerRuntimeService, SchedulerRuntimeStartError,
 };
 
 /// An immutable set of already-built OTP applications for one embedded VM.
@@ -247,7 +247,7 @@ fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
 pub struct NativeImportTargets(Vec<erly_symbols::Mfa>);
 
 impl NativeImportTargets {
-    fn from_registrations(
+    pub(crate) fn from_registrations(
         registrations: impl IntoIterator<Item = &'static dreamvm_nif::imports::BeamImportRegistration>,
     ) -> Self {
         let mut targets = registrations
@@ -317,100 +317,6 @@ impl IntoIterator for NativeImportTargets {
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }
-}
-
-/// Why an embedded [`Vm::start`] refused to boot.
-#[derive(Debug, thiserror::Error)]
-pub enum BootError {
-    /// The binary was compiled with `panic = "abort"`, but native panic
-    /// isolation requires unwinding at the call boundary.
-    #[error(
-        "DREAM requires panic=unwind for native-call isolation. Remove \
-         `-C panic=abort` from RUSTFLAGS and set `panic = \"unwind\"` in \
-         your binary's release profile."
-    )]
-    PanicAbort,
-
-    /// The boot itself panicked (module wiring / scheduler seed). Surfaced as a
-    /// typed error rather than propagating the panic from `Vm::start`.
-    #[error("DREAM boot panicked before the VM came up")]
-    BootPanicked,
-
-    /// Tokio cancelled the blocking task which was constructing the VM.
-    #[error("Tokio cancelled DREAM's startup task")]
-    HostTaskCancelled {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-
-    /// The blocking startup task panicked outside DREAM's boot boundary.
-    #[error("DREAM's startup task panicked")]
-    HostTaskPanicked {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-
-    /// The scheduler's Tokio runtime or owning thread could not start.
-    #[error("DREAM could not start its scheduler runtime: {source}")]
-    Runtime {
-        /// The runtime infrastructure failure.
-        #[source]
-        source: SchedulerRuntimeError,
-    },
-
-    /// The selected runtime profile or an explicitly requested application
-    /// could not start through OTP's application controller.
-    #[error("DREAM could not start its embedded applications: {source}")]
-    ApplicationBoot {
-        /// The typed executor failure. BEAM reasons remain inspectable terms.
-        #[source]
-        source: BootExecError,
-    },
-
-    /// The configured code path did not provide valid `kernel.app` metadata.
-    #[error("DREAM could not prepare the kernel application: {source}")]
-    KernelApplication {
-        /// The application-resource lookup or parse failure.
-        #[source]
-        source: AppKeysLoadError,
-    },
-
-    /// An application name could not be represented as a BEAM atom.
-    #[error("DREAM cannot start application {name:?}: {source}")]
-    InvalidApplicationName {
-        /// The rejected application name.
-        name: String,
-        /// Why atom construction failed.
-        #[source]
-        source: erly_symbols::AtomError,
-    },
-
-    /// A typed import names a loaded BEAM module which does not export the
-    /// declared function and arity.
-    #[error("DREAM boot found missing native import targets: {targets}")]
-    MissingNativeImports {
-        /// Missing targets in deterministic module/function/arity order.
-        targets: NativeImportTargets,
-    },
-
-    /// The embedding executable could not be exposed to VM-spawned child
-    /// programs under the configured command names.
-    #[error("DREAM could not prepare child commands for the embedded VM: {source}")]
-    ChildCommands {
-        /// The child-command installation failure.
-        #[source]
-        source: crate::ChildCommandInstallError,
-    },
-
-    /// A VM-local runtime service could not acquire its boot resources.
-    #[error("DREAM could not start a VM-local runtime service: {source}")]
-    RuntimeService {
-        /// The higher runtime layer's service-construction failure.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
 }
 
 type RuntimeServiceFactory = Arc<
@@ -743,18 +649,9 @@ impl Vm {
     ///
     /// - [`BootError::PanicAbort`] if the binary is compiled `panic = "abort"`
     ///   (the native-call contract requires unwinding).
-    /// - [`BootError::ApplicationBoot`] if a runtime-profile application or an
-    ///   application requested through [`VmConfig::start_application`] cannot
-    ///   start.
-    /// - [`BootError::KernelApplication`] if `kernel.app` is absent or invalid.
-    /// - [`BootError::InvalidApplicationName`] if a requested application name
-    ///   cannot be represented as a BEAM atom.
-    /// - [`BootError::ChildCommands`] if the configured child-command entries
-    ///   cannot be installed for this VM.
-    /// - [`BootError::MissingNativeImports`] if a typed import names an export
-    ///   that is absent from the installed code.
-    /// - [`BootError::RuntimeService`] if a higher runtime layer cannot acquire
-    ///   its VM-local resources.
+    /// - [`BootError::Beam`] if application startup, `kernel.app`, application
+    ///   names, child commands, native imports, or a VM-local runtime service
+    ///   fails. [`crate::BeamBootError::stage`] classifies the exact stage.
     /// - [`BootError::Runtime`] if the scheduler's runtime or thread cannot be
     ///   created.
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
@@ -814,7 +711,7 @@ impl Vm {
             .as_ref()
             .map(|policy| install_child_commands(&environment, policy, false))
             .transpose()
-            .map_err(|source| BootError::ChildCommands { source })?
+            .map_err(|source| BootError::from(BeamBootError::from_child_commands(source)))?
             .flatten();
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
@@ -847,11 +744,9 @@ impl Vm {
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
-            return Err(BootError::MissingNativeImports {
-                targets: NativeImportTargets::from_registrations(
-                    validation.imports.missing.iter().copied(),
-                ),
-            });
+            return Err(BootError::from(BeamBootError::from_missing_native_imports(
+                NativeImportTargets::from_registrations(validation.imports.missing.iter().copied()),
+            )));
         }
 
         let boot = move |scheduler: &mut dreamvm_sched::Scheduler,
@@ -861,8 +756,9 @@ impl Vm {
                 runtime_service_factory
                     .as_ref()
                     .map(|factory| {
-                        factory(scheduler, handle)
-                            .map_err(|source| BootError::RuntimeService { source })
+                        factory(scheduler, handle).map_err(|source| {
+                            BootError::from(BeamBootError::from_runtime_service(source))
+                        })
                     })
                     .transpose()
             }))
@@ -992,13 +888,15 @@ fn boot_applications(
     scheduler.remove_synthetic_otp_logger_ets();
     let atoms = scheduler.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms)
-        .map_err(|error| BootError::KernelApplication { source: error })?;
+        .map_err(|source| BootError::from(BeamBootError::from_kernel_application(source)))?;
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
     let atom = |name: &str| {
-        Atom::from_utf8(name.as_bytes()).map_err(|source| BootError::InvalidApplicationName {
-            name: name.to_owned(),
-            source,
+        Atom::from_utf8(name.as_bytes()).map_err(|source| {
+            BootError::from(BeamBootError::from_invalid_application_name(
+                name.to_owned(),
+                source,
+            ))
         })
     };
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
@@ -1022,7 +920,7 @@ fn boot_applications(
             version: "1.0".into(),
             instructions,
         })
-        .map_err(|source| BootError::ApplicationBoot { source })
+        .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))
 }
 
 fn seed_prim_loader_config(scheduler: &mut dreamvm_sched::Scheduler) {

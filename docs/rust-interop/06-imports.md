@@ -365,7 +365,8 @@ Each generated import registers its MFA in the final Rust binary. A VM checks
 those registrations against its own code server:
 
 - At boot, an import whose module is already loaded but whose export is missing
-  causes `Vm::start` to return `BootError::MissingNativeImports`. The error
+  causes `Vm::start` to return `BootError::Beam` with stage
+  `BeamBootStage::MissingNativeImports`. Its `missing_native_imports` accessor
   exposes every missing target as a typed module, function, and arity record in
   deterministic order.
 - A module not loaded at boot is allowed. DREAM checks its imports when the

@@ -349,32 +349,33 @@ pub mod embed {
     //! an empty code path and is ready for native Rust processes. Runtime
     //! bundles and library directories add BEAM code explicitly.
     //!
-    //! [`BootError`] keeps startup stages distinct. With `beam` enabled,
-    //! `BootError::ApplicationBoot` carries the matching `BootExecError`;
-    //! caught BEAM failures expose their reason as an
-    //! [`OwnedTerm`](crate::codec::OwnedTerm) instead of diagnostic text.
+    //! [`BootError`] has the same matchable shape in native-only and
+    //! feature-unified builds. [`BootError::Beam`] carries an opaque
+    //! [`BeamBootError`]; use [`BeamBootError::stage`] to classify it and the
+    //! typed source accessors to inspect the concrete failure. Caught BEAM
+    //! failures expose their reason as an [`OwnedTerm`](crate::codec::OwnedTerm)
+    //! instead of diagnostic text.
     //! [`BootError::Runtime`] retains the scheduler infrastructure error, while
     //! async startup and shutdown keep cancelled and panicked Tokio host tasks
     //! distinct in [`BootError`] and [`ShutdownError`]. Nested failures are
     //! available through `std::error::Error::source`.
     //!
-    //! Named-node and local-cluster results are equally inspectable through
-    //! this module. [`EpmdOwnership`] describes whether a cluster owns its
-    //! discovery service. [`EpmdStartError`], [`NodeCoordError`], and
-    //! [`SpawnLimitError`] name the concrete sources retained by
-    //! [`LocalClusterStartError`] and [`NamedNodeBootError`], so an application
-    //! can match them without depending on DREAM's node or process internals.
+    //! With `beam`, named-node and local-cluster results are equally inspectable
+    //! through this module. `EpmdOwnership` describes whether a cluster owns its
+    //! discovery service. `EpmdStartError`, `NodeCoordError`, and
+    //! `SpawnLimitError` name the concrete sources retained by
+    //! `LocalClusterStartError` and `NamedNodeBootError`, so an application can
+    //! match them without depending on DREAM's node or process internals.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
-        BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
+        BeamEnvironmentError, BootExecError, BootScriptError, ChildCommandInstallError,
         ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, NativeImportTargets,
         RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
-        SchedulerRuntimeError, ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
-    #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{
-        BootError, SchedulerRuntimeError, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+        BeamBootError, BeamBootStage, BootError, SchedulerRuntimeError, ShutdownError,
+        ShutdownOutcome, Vm, VmConfig,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{

@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (181 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (183 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -151,13 +151,15 @@ requires every prelude item to have a tiered named-module owner.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (33 items)
+### `dreamvm_native::embed` -- tier `experimental` (35 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AppKeysLoadError` | `dreamvm-host-runtime` |
 | `ApplicationBundle` | `dreamvm-host-runtime` |
 | `ApplicationBundleError` | `dreamvm-host-runtime` |
+| `BeamBootError` | `dreamvm-host-runtime` |
+| `BeamBootStage` | `dreamvm-host-runtime` |
 | `BeamEnvironment` | `dreamvm-host-runtime` |
 | `BeamEnvironmentError` | `dreamvm-host-runtime` |
 | `BootError` | `dreamvm-host-runtime` |

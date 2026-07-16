@@ -42,7 +42,8 @@ The root module is the supported import path:
 - `NamedNodeConfig` and `VmConfigNodeExt`: public composition of that runtime
   service into owned or borrowed `Vm` boot;
 - `NamedNodeBootError`: typed configuration, EPMD, listener, and host-install
-  failures preserved through `BootError::RuntimeService`;
+  failures preserved through `BootError::Beam` at
+  `BeamBootStage::RuntimeService`;
 - `LocalClusterConfig`, `LocalCluster`, and `LocalClusterStartError`: an
   in-process full-mesh composition with shared EPMD and runtime ownership,
   typed partial-start rollback, member lookup, and deterministic shutdown;

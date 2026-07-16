@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    ApplicationBundle, BootError, RuntimeBundle, ShutdownOutcome, Vm, VmConfig,
+    ApplicationBundle, BeamBootStage, BootError, RuntimeBundle, ShutdownOutcome, Vm, VmConfig,
 };
 use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::BootExecError;
@@ -114,17 +114,17 @@ fn application_boot_preserves_the_executor_and_beam_failure_reason() {
         }
         Err(error) => error,
     };
-    let BootError::ApplicationBoot {
-        source:
-            BootExecError::KernelProcess {
-                module,
-                function,
-                reason,
-                ..
-            },
-    } = error
-    else {
+    let BootError::Beam(source) = error else {
         panic!("expected a typed kernel-process boot failure, got {error:?}");
+    };
+    let Some(BootExecError::KernelProcess {
+        module,
+        function,
+        reason,
+        ..
+    }) = source.as_application_boot_source()
+    else {
+        panic!("expected a typed kernel-process boot failure, got {source:?}");
     };
     assert_eq!(module, "application_controller");
     assert_eq!(function, "start");
@@ -261,7 +261,10 @@ fn otp_profile_reports_a_missing_kernel_application_at_boot() {
         }
         Err(error) => error,
     };
-    assert!(matches!(error, BootError::KernelApplication { .. }));
+    assert!(matches!(
+        error,
+        BootError::Beam(ref source) if source.stage() == BeamBootStage::KernelApplication
+    ));
     assert!(
         error.to_string().contains("kernel.app"),
         "the error should explain the missing runtime prerequisite: {error}"

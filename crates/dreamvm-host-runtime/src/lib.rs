@@ -43,6 +43,7 @@ pub use inventory;
 
 #[doc(hidden)]
 pub mod blocking;
+mod boot_error;
 #[cfg(feature = "beam")]
 mod child_commands;
 #[cfg(feature = "beam")]
@@ -204,6 +205,7 @@ pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost}
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
 // The net_kernel host. Node event sentinels live in dreamvm-node-substrate so
 // the scheduler producer and this host share one contract.
+pub use boot_error::{BeamBootError, BeamBootStage, BootError};
 #[doc(hidden)]
 pub use scheduler_runtime::SchedulerRuntime;
 pub use scheduler_runtime::{
@@ -214,12 +216,11 @@ pub use scheduler_runtime::{
 #[cfg(feature = "beam")]
 pub use embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
-    BeamEnvironmentError, BootError, BootExecError, BootScriptError, EmbeddedApplication,
-    NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
-    Vm, VmConfig,
+    BeamEnvironmentError, BootExecError, BootScriptError, EmbeddedApplication, NativeImportTargets,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile, Vm, VmConfig,
 };
 #[cfg(not(feature = "beam"))]
-pub use embed::{BootError, Vm, VmConfig};
+pub use embed::{Vm, VmConfig};
 #[cfg(feature = "beam")]
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 #[cfg(feature = "beam")]
