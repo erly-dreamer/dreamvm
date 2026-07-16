@@ -405,6 +405,21 @@ pub mod process {
     //! `thread` runs on an admission-controlled OS thread, and `fiber` runs on
     //! a VM-owned coroutine stack in the scheduler. Each has a pid, mailbox,
     //! links, monitors, and supervision behavior.
+    //! [`AsyncProcessSpec`], [`ThreadProcessSpec`], and [`FiberProcessSpec`]
+    //! name the three resulting spec types when an application needs a return
+    //! type or reusable supervisor factory:
+    //!
+    //! ```
+    //! use dreamvm_native::prelude::*;
+    //! use dreamvm_native::process::{AsyncProcessSpec, Child};
+    //!
+    //! fn worker() -> AsyncProcessSpec {
+    //!     AsyncProcessSpec::async_task(|_ctx| async { Ok(()) })
+    //! }
+    //!
+    //! let child = Child::process(atom("worker"), worker);
+    //! # let _ = child;
+    //! ```
     //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
     //! values through [`AsyncCtx`] or [`ThreadCtx`]. Both provide `try_recv`
@@ -549,6 +564,18 @@ pub mod process {
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
         TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
+
+    /// A reusable specification for a process hosted on a Tokio task.
+    pub type AsyncProcessSpec =
+        dreamvm_host_runtime::ProcessSpec<dreamvm_host_runtime::home::AsyncTask>;
+
+    /// A reusable specification for a process hosted on a bounded OS thread.
+    pub type ThreadProcessSpec =
+        dreamvm_host_runtime::ProcessSpec<dreamvm_host_runtime::home::Thread>;
+
+    /// A reusable specification for a process hosted on a VM-owned fiber stack.
+    pub type FiberProcessSpec =
+        dreamvm_host_runtime::ProcessSpec<dreamvm_host_runtime::home::Fiber>;
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, ResolveError};
     // The fiber timeout is re-exported under a distinct name. The thread

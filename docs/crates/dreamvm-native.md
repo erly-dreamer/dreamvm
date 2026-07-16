@@ -225,6 +225,10 @@ exposing OTP's reply-tag representation. Immediate and delayed replies both
 preserve the complete tag used by `gen_server:multi_call/4`.
 Registration is an explicit `.registered(name)` builder on `ProcessSpec`,
 `ServiceSpec`, or `ServiceStart`.
+When a helper or supervisor factory needs to name its return type, use
+`process::AsyncProcessSpec`, `ThreadProcessSpec`, or `FiberProcessSpec`. The
+home marker remains an implementation detail; these aliases are intentionally
+kept in the named `process` module rather than the common prelude.
 When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
 `process::raw::register_native_gen_server!` adds its type to the executable's link-time
 registry. This is the raw counterpart to

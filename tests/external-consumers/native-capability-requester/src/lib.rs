@@ -1,7 +1,9 @@
 //! One-dependency consumer for DREAM's native process capability.
 
 use sdk::prelude::*;
-use sdk::process::ServiceStart;
+use sdk::process::{
+    AsyncProcessSpec, Child, FiberProcessSpec, ServiceStart, ThreadProcessSpec,
+};
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
@@ -41,6 +43,26 @@ impl HandleCall<Ping> for Echo {
     }
 }
 
+/// Name an async process specification without an implementation-crate path.
+pub fn async_process_spec() -> AsyncProcessSpec {
+    AsyncProcessSpec::async_task(|_ctx| async { Ok(()) })
+}
+
+/// Name a thread process specification without its internal home marker.
+pub fn thread_process_spec() -> ThreadProcessSpec {
+    ThreadProcessSpec::thread(|_ctx| Ok(()))
+}
+
+/// Name a fiber process specification without its internal home marker.
+pub fn fiber_process_spec() -> FiberProcessSpec {
+    FiberProcessSpec::fiber(|_fiber| Ok(()))
+}
+
+/// Use a named spec return type as a restart-safe supervisor factory.
+pub fn reusable_process_child() -> Child {
+    Child::process(atom("reusable_async"), async_process_spec)
+}
+
 /// Construct every native receive-loop home through the facade.
 pub fn process_specs() {
     let _async = ProcessSpec::async_task(|ctx| async move {
@@ -62,6 +84,12 @@ pub fn process_specs() {
                 .try_with_pending_signals(64)
                 .expect("valid SDK limit"),
         );
+    let _reusable_specs = (
+        async_process_spec(),
+        thread_process_spec(),
+        fiber_process_spec(),
+    );
+    let _reusable_child = reusable_process_child();
     let service = ServiceSpec::typed(|| Echo)
         .registered(atom("native_echo"))
         .pending_work_limits(
