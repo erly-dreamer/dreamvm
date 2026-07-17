@@ -1197,8 +1197,17 @@ main(_) ->
          maps:get(iov_max, SI0) =:= maps:get(iov_max, PI0),
          lists:all(fun(K) -> is_boolean(maps:get(K, SI0)) end, BoolKeys),
          {lists:sort(maps:keys(Backend)),
-          is_atom(maps:get(name, Backend)),
-          maps:get(sctp, Backend)}},
+          is_atom(maps:get(name, Backend))}},
+    %% The backend's sctp slot is a BUILD capability, not a version
+    %% contract: the same pinned OTP reports `undefined` without libsctp
+    %% at build time and a capability map with it. Print it separately so
+    %% the strict differential stays build-independent.
+    SctpSlot =
+        case maps:get(sctp, Backend) of
+            undefined -> absent;
+            M when is_map(M) -> supported;
+            Other -> {unexpected, Other}
+        end,
     Zero = Counters(),
     {ok, L} = socket:open(inet, stream, tcp),
     Open = Counters(),
@@ -1220,6 +1229,7 @@ main(_) ->
     io:format("socket_global_info=~0p~n",
               [{Host, Zero, Open, Live, AfterIo, ClosedOne, ClosedAll}]),
     io:format("socket_global_load_result=~0p~n", [LoadResult]),
+    io:format("socket_sctp_backend=~0p~n", [SctpSlot]),
     halt(0).
 "#;
 
@@ -1963,8 +1973,10 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     let otp = otp_line(&otp_root, &script, "socket_global_info=");
     let dream = dream_line(&script, "socket_global_info=");
     let dream_load_result = dream_line(&script, "socket_global_load_result=");
+    let otp_sctp = otp_line(&otp_root, &script, "socket_sctp_backend=");
+    let dream_sctp = dream_line(&script, "socket_sctp_backend=");
 
-    let expected = "socket_global_info={{[counters,debug,eei,io_backend,iov_max,iow,load_nif_result,socket_debug,use_registry],[counters,debug,eei,io_backend,iov_max,iow,socket_debug,use_registry],[num_cnt_bits,num_dinet,num_dinet6,num_dlocal,num_pip,num_psctp,num_ptcp,num_pudp,num_sockets,num_tdgrams,num_tseqpkgs,num_tstreams],true,1024,true,true,{[name,sctp],true,undefined}},[64,0,0,0,0,0,0,0,0,0,0,0],[64,1,0,1,0,0,1,0,0,1,0,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,3,1,2,0,0,2,1,0,2,1,0],[64,0,0,0,0,0,0,0,0,0,0,0]}";
+    let expected = "socket_global_info={{[counters,debug,eei,io_backend,iov_max,iow,load_nif_result,socket_debug,use_registry],[counters,debug,eei,io_backend,iov_max,iow,socket_debug,use_registry],[num_cnt_bits,num_dinet,num_dinet6,num_dlocal,num_pip,num_psctp,num_ptcp,num_pudp,num_sockets,num_tdgrams,num_tseqpkgs,num_tstreams],true,1024,true,true,{[name,sctp],true}},[64,0,0,0,0,0,0,0,0,0,0,0],[64,1,0,1,0,0,1,0,0,1,0,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,3,1,2,0,0,2,1,0,2,1,0],[64,0,0,0,0,0,0,0,0,0,0,0]}";
     assert_eq!(
         otp.as_deref(),
         Some(expected),
@@ -1973,6 +1985,23 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:info/0 diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+    // The backend sctp slot is a build capability of the host's OTP
+    // compile (libsctp present or not), not part of the 29.0.1 version
+    // contract. OTP may report either; DREAM has no SCTP backend until
+    // the triggered gen_sctp work activates (see the backlog's SCTP
+    // entry), so its slot is pinned to `absent`.
+    assert!(
+        matches!(
+            otp_sctp.as_deref(),
+            Some("socket_sctp_backend=absent") | Some("socket_sctp_backend=supported")
+        ),
+        "sanity: OTP sctp backend slot has an unexpected shape: {otp_sctp:?}"
+    );
+    assert_eq!(
+        dream_sctp.as_deref(),
+        Some("socket_sctp_backend=absent"),
+        "DREAM must not advertise an sctp backend capability"
     );
     assert_eq!(
         dream_load_result.as_deref(),
