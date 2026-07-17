@@ -225,13 +225,32 @@ impl OtpNodeSpec {
 /// A booted-and-ready epmd + erl pair.
 ///
 /// Within a single test binary, every `OtpFixture::start` call shares
-/// one `epmd` daemon via a per-binary `SHARED_EPMD: OnceLock<EpmdGuard>`.
-/// The first call spawns the daemon (under `FIXTURE_START_LOCK`) and
-/// installs it in the OnceLock; subsequent calls reuse it. The daemon
-/// lives for the test binary's process lifetime. Individual fixtures
-/// do NOT own an `EpmdGuard`. The cluster path
+/// one `epmd` daemon via a per-binary
+/// `SHARED_EPMD: OnceLock<SharedEpmd>` (initialised under
+/// `FIXTURE_START_LOCK`; subsequent calls reuse it). `SharedEpmd` has two
+/// regimes:
+///
+/// - `External(port)`: under `xtask preflight`, the internal
+///   `erly-test-epmd` coordinator has already spawned ONE daemon and
+///   written its port to a port file. The first `start` reads that file
+///   (via `erly_test_epmd::read_port_file`) and, if a live EPMD answers
+///   the `port_please` probe, borrows the port WITHOUT owning the daemon
+///   -- `xtask preflight` kills it on exit. This collapses the per-run
+///   EPMD-spawn count to O(1).
+/// - `Owned(EpmdGuard)`: plain `cargo test`, or any coordinator failure
+///   (port file absent, malformed, stale, or unreachable). The harness
+///   spawns its own daemon exactly as before -- the bulletproof fallback.
+///   The `EpmdGuard`'s `Drop` is dead code for a `static` (Rust does not
+///   run `Drop` on statics at exit) and `epmd -daemon` reparents to init,
+///   so an owned daemon leaks for the process lifetime. That leak is now
+///   BOUNDED: preflight (the high-volume path) takes the `External`
+///   branch, and plain `cargo test` leaks at most one daemon per binary.
+///
+/// Individual fixtures do NOT own an `EpmdGuard`. The cluster path
 /// (`OtpFixture::start_cluster`) is excluded: `OtpClusterFixture` owns
-/// its own per-cluster `EpmdGuard` for cluster-scoped isolation.
+/// its own per-cluster `EpmdGuard` -- a genuinely short-lived,
+/// stack-scoped guard whose `Drop` DOES fire -- for cluster-scoped
+/// isolation.
 pub struct OtpFixture { /* private; holds OtpNodeGuard, no EpmdGuard */ }
 
 impl OtpFixture {

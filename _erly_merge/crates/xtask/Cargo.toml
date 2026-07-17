@@ -40,3 +40,7 @@ erly-symbols = { path = "../erly-symbols" }
 # encodes each term to ETF hex (the bytes fed to the real ei_print_term
 # via the C probe). Build-time only.
 erly-etf = { path = "../erly-etf" }
+# The `test-epmd start`/`stop` subcommands and the `preflight` bracket
+# wrap this internal test-infra coordinator crate (one `epmd -daemon` per
+# preflight run). Build-time only.
+erly-test-epmd = { path = "../erly-test-epmd" }

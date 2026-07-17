@@ -2039,6 +2039,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "erly-test-epmd",
  "rustls",
  "rustls-pki-types",
  "tempfile",
@@ -2564,6 +2565,10 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "erly-test-epmd"
+version = "0.0.0"
 
 [[package]]
 name = "erly-trace-blocking"
@@ -4882,6 +4887,7 @@ dependencies = [
  "erly-spec",
  "erly-spec-lower",
  "erly-symbols",
+ "erly-test-epmd",
  "erly-types",
  "md-5",
  "serde",

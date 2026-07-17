@@ -149,6 +149,9 @@ members = [
     "crates/erly-system-info-blocking",
     "crates/erly-system-info-tokio",
     "crates/erly-otp-harness",
+    # Workspace EPMD coordinator (test-infra; no runtime consumers,
+    # excluded from the layer map).
+    "crates/erly-test-epmd",
     "crates/erly-companion-beams",
     "crates/erly-dialect",
     "crates/erly-types",

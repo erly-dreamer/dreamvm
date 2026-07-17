@@ -681,12 +681,14 @@ use cargo_metadata::MetadataCommand;
 
 mod oracle;
 mod otp_matrix;
+mod test_epmd;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("preflight-matrix") => exit_on_err(cmd_preflight_matrix()),
+        Some("test-epmd") => exit_on_err(test_epmd::cmd(args.next().as_deref())),
         Some("check-otp-matrix") => exit_on_err(otp_matrix::check()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-msrv") => exit_on_err(cmd_check_msrv()),
@@ -795,7 +797,8 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, preflight-matrix, check-otp-matrix, \
+        "available: preflight, preflight-matrix, test-epmd (start|stop), \
+         check-otp-matrix, \
          check-layers, check-msrv, check-roadmap-status, check-deferrals, \
          check-scope-docs, check-badrpc-discipline, check-anticipated-stub, \
          check-fixtures-compile, \
@@ -845,6 +848,17 @@ fn usage() {
 /// my work green?" with a single command. Stops at the first
 /// failure and exits non-zero.
 fn cmd_preflight() -> Result<(), String> {
+    // Bring up the shared-EPMD coordinator before any stage runs so the
+    // realotp test stage reuses one daemon instead of each test binary
+    // spawning (and leaking) its own. This is a stack guard: its `Drop`
+    // runs `test-epmd stop` on every exit path below -- the ok return, an
+    // early `Err(...)` from a failed stage, or an unwinding panic -- so the
+    // coordinator is always torn down, unlike the `SHARED_EPMD` static
+    // whose `Drop` never fires. Start is best-effort; if it fails, the test
+    // binaries fall back to spawning their own EPMD (pre-coordinator
+    // behaviour), so a coordinator problem never fails preflight.
+    let _epmd_coordinator = test_epmd::PreflightEpmd::start();
+
     let stages: &[(&str, &[&str])] = &[
         ("fmt", &["fmt", "--check", "--all"]),
         ("build", &["build", "--workspace"]),
@@ -2829,11 +2843,14 @@ fn cmd_check_layers() -> Result<(), String> {
     // `[dev-dependencies]` entry of live-node realotp suites;
     // `erly-node-substrate-conformance` is likewise a test-only support
     // crate (the StubSubstrate conformance test-double) consumed only as
-    // a `[dev-dependencies]` entry of the host-crate test suites.
+    // a `[dev-dependencies]` entry of the host-crate test suites;
+    // `erly-test-epmd` is the workspace EPMD coordinator, test-infra with
+    // no runtime consumers (only `xtask` and `erly-otp-harness` call it).
     let excluded: HashSet<&str> = [
         "xtask",
         "erly-otp-harness",
         "erly-node-substrate-conformance",
+        "erly-test-epmd",
     ]
     .iter()
     .copied()
