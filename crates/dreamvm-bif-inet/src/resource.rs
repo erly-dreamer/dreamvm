@@ -2518,6 +2518,193 @@ pub fn socket_set_linger(fd: impl AsFd, onoff: bool, seconds: u32) {
     let _ = socket2::SockRef::from(&fd).set_linger(dur);
 }
 
+/// Write a c_int-valued `setsockopt(2)` option (companion to `read_int_opt`).
+#[cfg(unix)]
+fn write_int_opt(
+    fd: &impl AsFd,
+    level: i32,
+    optname: i32,
+    val: libc::c_int,
+) -> std::io::Result<()> {
+    crate::raw_sockopt::raw_setsockopt(fd, level, optname, &val.to_ne_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// IP-level and TCP keepalive tuning setters
+//
+// Each follows the same best-effort pattern as the setters above: the
+// `setsockopt` call is made, the result discarded. OTP's inet driver
+// applies these via `inet_drv.c::inet_set_opts` -> `setsockopt(2)`;
+// a failed host call stores the requested value internally but the
+// descriptor is unchanged, matching the discard here.
+// ---------------------------------------------------------------------------
+
+/// Apply `SO_BROADCAST` to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `broadcast` -> `SOL_SOCKET / SO_BROADCAST`.
+pub fn socket_set_broadcast(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_broadcast(val);
+}
+
+/// Apply `IP_TTL` (IPv4 time-to-live) to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `ttl` -> `IPPROTO_IP / IP_TTL`.
+pub fn socket_set_ttl(fd: impl AsFd, ttl: u32) {
+    let _ = socket2::SockRef::from(&fd).set_ttl(ttl);
+}
+
+/// Apply `IP_RECVTOS` (receive IPv4 type-of-service ancillary data).
+///
+/// OTP: `prim_inet:setopts` option `recvtos` -> `IPPROTO_IP / IP_RECVTOS`.
+pub fn socket_set_recvtos(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_recv_tos(val);
+}
+
+/// Apply `IPV6_RECVTCLASS` (receive IPv6 traffic-class ancillary data).
+///
+/// OTP: `prim_inet:setopts` option `recvtclass` -> `IPPROTO_IPV6 / IPV6_RECVTCLASS`.
+pub fn socket_set_recvtclass(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_recv_tclass_v6(val);
+}
+
+/// Apply `IPV6_V6ONLY` (restrict AF_INET6 socket to IPv6 only).
+///
+/// OTP: `prim_inet:setopts` option `ipv6_v6only` -> `IPPROTO_IPV6 / IPV6_V6ONLY`.
+pub fn socket_set_ipv6_v6only(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_only_v6(val);
+}
+
+/// Apply `SO_DONTROUTE` (bypass normal routing, send directly to interface).
+///
+/// OTP: `prim_inet:setopts` option `dontroute` -> `SOL_SOCKET / SO_DONTROUTE`.
+#[cfg(unix)]
+pub fn socket_set_dontroute(fd: impl AsFd, val: bool) {
+    let _ = write_int_opt(
+        &fd,
+        libc::SOL_SOCKET,
+        libc::SO_DONTROUTE,
+        val as libc::c_int,
+    );
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_dontroute(_fd: impl AsFd, _val: bool) {}
+
+/// Apply `IP_RECVTTL` (receive IPv4 TTL ancillary data).
+///
+/// OTP: `prim_inet:setopts` option `recvttl` -> `IPPROTO_IP / IP_RECVTTL`.
+#[cfg(unix)]
+pub fn socket_set_recvttl(fd: impl AsFd, val: bool) {
+    let _ = write_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL, val as libc::c_int);
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_recvttl(_fd: impl AsFd, _val: bool) {}
+
+/// Apply `IPV6_TCLASS` (IPv6 traffic class).
+///
+/// OTP: `prim_inet:setopts` option `tclass` -> `IPPROTO_IPV6 / IPV6_TCLASS`.
+#[cfg(unix)]
+pub fn socket_set_tclass(fd: impl AsFd, val: u32) {
+    let _ = write_int_opt(
+        &fd,
+        libc::IPPROTO_IPV6,
+        libc::IPV6_TCLASS,
+        val as libc::c_int,
+    );
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_tclass(_fd: impl AsFd, _val: u32) {}
+
+/// Apply `TCP_KEEPIDLE` (seconds before first keepalive probe).
+///
+/// OTP: `prim_inet:setopts` option `keepidle` -> `IPPROTO_TCP / TCP_KEEPIDLE`.
+#[cfg(unix)]
+pub fn socket_set_keepidle(fd: impl AsFd, secs: u32) {
+    let _ = write_int_opt(
+        &fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPIDLE,
+        secs as libc::c_int,
+    );
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_keepidle(_fd: impl AsFd, _secs: u32) {}
+
+/// Apply `TCP_KEEPINTVL` (seconds between keepalive probes).
+///
+/// OTP: `prim_inet:setopts` option `keepintvl` -> `IPPROTO_TCP / TCP_KEEPINTVL`.
+#[cfg(unix)]
+pub fn socket_set_keepintvl(fd: impl AsFd, secs: u32) {
+    let _ = write_int_opt(
+        &fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        secs as libc::c_int,
+    );
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_keepintvl(_fd: impl AsFd, _secs: u32) {}
+
+/// Apply `TCP_KEEPCNT` (number of keepalive probes before giving up).
+///
+/// OTP: `prim_inet:setopts` option `keepcnt` -> `IPPROTO_TCP / TCP_KEEPCNT`.
+#[cfg(unix)]
+pub fn socket_set_keepcnt(fd: impl AsFd, count: u32) {
+    let _ = write_int_opt(
+        &fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPCNT,
+        count as libc::c_int,
+    );
+}
+
+#[cfg(not(unix))]
+pub fn socket_set_keepcnt(_fd: impl AsFd, _count: u32) {}
+
+/// Apply `TCP_USER_TIMEOUT` (milliseconds before aborting a connection).
+///
+/// OTP: `prim_inet:setopts` option `user_timeout` -> `IPPROTO_TCP / TCP_USER_TIMEOUT`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn socket_set_user_timeout(fd: impl AsFd, ms: u32) {
+    let _ = write_int_opt(
+        &fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_USER_TIMEOUT,
+        ms as libc::c_int,
+    );
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn socket_set_user_timeout(_fd: impl AsFd, _ms: u32) {}
+
+/// Apply `nopush` (TCP_CORK on Linux, TCP_NOPUSH on FreeBSD/NetBSD).
+///
+/// OTP: `prim_inet:setopts` option `nopush` -> `IPPROTO_TCP / INET_TCP_NOPUSH`
+/// (inet_drv.c: `#if defined(TCP_CORK) ... #elif defined(TCP_NOPUSH) && !defined(__DARWIN__)`).
+/// macOS (Darwin) is excluded by OTP's macro; on other platforms without either
+/// constant the option is a no-op.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn socket_set_nopush(fd: impl AsFd, val: bool) {
+    let _ = write_int_opt(&fd, libc::IPPROTO_TCP, libc::TCP_CORK, val as libc::c_int);
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+pub fn socket_set_nopush(fd: impl AsFd, val: bool) {
+    let _ = write_int_opt(&fd, libc::IPPROTO_TCP, libc::TCP_NOPUSH, val as libc::c_int);
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+)))]
+pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
+
 /// A one-shot read of every live kernel socket option `getopts` reports.
 ///
 /// `getopts` cannot hold a borrowed listener / UDP fd across its per-key loop

@@ -64,9 +64,12 @@ use crate::resource::{
     FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
     bytes_to_charlist, listener_accept, listener_close, socket_close, socket_local_addr,
     socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
-    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_priority,
-    socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf, socket_set_tos, socket_shutdown,
-    spawn_socket_reader,
+    socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive,
+    socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl, socket_set_linger,
+    socket_set_nodelay, socket_set_nopush, socket_set_priority, socket_set_recbuf,
+    socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr,
+    socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
+    socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::{trap_io, trap_io_build};
 
@@ -3150,6 +3153,85 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), (
                 };
                 let priority = i32::try_from(n).map_err(|_| ())?;
                 socket_set_priority(fd, priority).map_err(|_| ())?;
+            }
+            // IP-level and TCP keepalive tuning options.
+            // Each maps to a single setsockopt call (prim_inet.erl type_opt_1).
+            "dontroute" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_dontroute(fd, v.atom().as_str() == "true");
+                }
+            }
+            "broadcast" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_broadcast(fd, v.atom().as_str() == "true");
+                }
+            }
+            "ipv6_v6only" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_ipv6_v6only(fd, v.atom().as_str() == "true");
+                }
+            }
+            "recvtos" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_recvtos(fd, v.atom().as_str() == "true");
+                }
+            }
+            "recvtclass" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_recvtclass(fd, v.atom().as_str() == "true");
+                }
+            }
+            "recvttl" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_recvttl(fd, v.atom().as_str() == "true");
+                }
+            }
+            "nopush" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_nopush(fd, v.atom().as_str() == "true");
+                }
+            }
+            "ttl" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_ttl(fd, n as u32);
+                }
+            }
+            "tclass" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_tclass(fd, n as u32);
+                }
+            }
+            "keepidle" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_keepidle(fd, n as u32);
+                }
+            }
+            "keepintvl" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_keepintvl(fd, n as u32);
+                }
+            }
+            "keepcnt" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_keepcnt(fd, n as u32);
+                }
+            }
+            "user_timeout" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_user_timeout(fd, n as u32);
+                }
             }
             _ => {}
         }
@@ -11928,6 +12010,76 @@ mod tests {
             matches!(getopt_value(&r, "ttl").view(), ReprView::Int(_)),
             "mixed getopts must include ttl, got {r:?}"
         );
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `setopts` now writes IP-level and TCP keepalive options to the live
+    /// descriptor.  Before the write-side fix, these 13 options were
+    /// recognised (returned `ok`) but silently ignored: `setsockopt` was
+    /// never called.  This test proves the round-trip: set a value, read it
+    /// back with `getopts`, and assert the kernel reflects the write.
+    #[test]
+    fn setopts_ip_level_options_reach_the_kernel() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // Boolean options: set true, read back.
+        for name in ["broadcast", "dontroute"] {
+            let opts = list(vec![Term::tuple(vec![atom_term(name), atom_term("true")])]);
+            let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+            assert!(
+                is_ok_atom(&r),
+                "setopts([{name}, true]) must return ok, got {r:?}"
+            );
+
+            let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term(name)]))
+                .expect("getopts must not raise");
+            assert_atom(&getopt_value(&r, name), "true");
+        }
+
+        // Integer options: set a known value, read back.
+        let ttl_val = 1u32;
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("ttl"),
+            int(ttl_val as i64),
+        ])]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&r),
+            "setopts([{{ttl, 1}}]) must return ok, got {r:?}"
+        );
+
+        let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("ttl")]))
+            .expect("getopts must not raise");
+        assert_int(&getopt_value(&r, "ttl"), ttl_val as i64);
+
+        // TCP keepalive tuning: set all three, read back.
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("keepidle"), int(100)]),
+            Term::tuple(vec![atom_term("keepintvl"), int(20)]),
+            Term::tuple(vec![atom_term("keepcnt"), int(5)]),
+        ]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&r),
+            "setopts keepalive tuning must return ok, got {r:?}"
+        );
+
+        let r = bif_getopts_2_inner(
+            sock.clone(),
+            list(vec![
+                atom_term("keepidle"),
+                atom_term("keepintvl"),
+                atom_term("keepcnt"),
+            ]),
+        )
+        .expect("getopts must not raise");
+        assert_int(&getopt_value(&r, "keepidle"), 100);
+        assert_int(&getopt_value(&r, "keepintvl"), 20);
+        assert_int(&getopt_value(&r, "keepcnt"), 5);
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);

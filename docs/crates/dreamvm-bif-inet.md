@@ -251,16 +251,6 @@ claims that the behavior is permanently out of scope.
 - Several accepted options are not behaviorally complete. `{deliver, port}`
   is reported by `getopts` but delivery keeps the term-message shape;
   `delay_send` and watermark options are not modeled.
-- Classic `setopts` recognises all `prim_inet.erl::type_opt_1/1` option
-  names, but `inet_apply_kernel_opt` only writes 8 of them to the live
-  descriptor (`nodelay`, `keepalive`, `recbuf`, `sndbuf`, `reuseaddr`,
-  `linger`, `tos`, `priority`). The remaining kernel-level options
-  (`ttl`, `dontroute`, `broadcast`, `ipv6_v6only`, `keepcnt`,
-  `keepidle`, `keepintvl`, `recvtos`, `recvtclass`, `recvttl`,
-  `tclass`, `nopush`, `user_timeout`) are silently accepted: `setopts`
-  returns `ok` but the value never reaches `setsockopt(2)`. The read
-  side (`getopts`) is complete for all of these via
-  `read_kernel_opts`. The gap is write-side only.
 
 ### Resolution and host integration
 
