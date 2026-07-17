@@ -253,9 +253,12 @@ pub mod codec {
     //! signature, or `#[term(byte_list)]` on a derived field, so the list shape
     //! is intentional. [`IoData`]
     //! flattens iodata during decode and can move that buffer into [`Bytes`].
-    //! [`TermRef`] provides a borrowed view for [`DecodeRef`], while
+    //! [`TermRef`] provides a borrowed view for [`DecodeRef`] and supports
+    //! exact comparison or collection lookup without detaching the value.
     //! [`OwnedTerm`] carries an arbitrary detached term across threads or
-    //! suspension. [`BigInt`] represents arbitrary-precision integers.
+    //! suspension. Both term forms use exact BEAM equality, ordering, and
+    //! hashing; `cmp_arith` provides coercing numeric comparison. [`BigInt`]
+    //! represents arbitrary-precision integers.
     //! [`ConvError`] records the nested decode path, and [`ConvErrorKind`]
     //! provides its structured reason.
     //!

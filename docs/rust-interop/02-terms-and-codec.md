@@ -261,7 +261,8 @@ while its delivery owns that backing. See
 The codec exposes three term-facing types:
 
 - `TermRef<'a>` is a read-only borrowed view. It is `Copy`, but is neither
-  `Send` nor `Sync`.
+  `Send` nor `Sync`. It can be compared, sorted, or used as a local map key
+  without detaching the value.
 - `OwnedTerm` is a detached term that is `Send` and may outlive a call or cross
   a thread boundary.
 - `TermBuilder` is the sink used by `Encode`. Derives and native API verbs
@@ -289,10 +290,12 @@ resource backing can remain reference-counted rather than copying the payload
 bytes or Rust state. `OwnedTerm::borrow()` returns a `TermRef` for inspection or
 borrowed decoding.
 
-`OwnedTerm` equality, ordering, and hashing follow BEAM's exact term semantics,
-so it can be a `HashMap`, `HashSet`, or `BTreeMap` key. Integer `1` sorts before
-float `1.0` and hashes differently; use `cmp_arith` when those values should
-compare as numerically equal.
+`TermRef` and `OwnedTerm` equality, ordering, and hashing follow BEAM's exact
+term semantics, so either can be a `HashMap`, `HashSet`, or `BTreeMap` key for
+as long as its backing remains alive. Integer `1` sorts before float `1.0` and
+hashes differently; use `cmp_arith` when those values should compare as
+numerically equal. Choose `OwnedTerm` only when the value must survive its
+borrow or cross a thread or suspension boundary.
 
 ## Accept iodata
 

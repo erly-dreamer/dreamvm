@@ -122,8 +122,9 @@ pub fn encode_return<T: Encode>(value: T) -> Term {
 ///
 /// It is `Copy` but deliberately neither `Send` nor `Sync`. The lifetime is
 /// tied to the call slot, received message, or [`OwnedTerm`] that keeps its
-/// backing storage alive.
-#[derive(Clone, Copy)]
+/// backing storage alive. Equality, ordering, and hashing use the same exact
+/// BEAM-term semantics as [`OwnedTerm`], without detaching the value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermRef<'a> {
     term: &'a Term,
     /// `*const ()` makes the view `!Send`/`!Sync` while staying `Copy`.
@@ -160,6 +161,16 @@ impl<'a> TermRef<'a> {
     #[inline]
     pub fn decode_ref<T: DecodeRef<'a>>(self) -> Result<T, ConvError> {
         T::decode_ref(self)
+    }
+
+    /// Compare with BEAM's coercing arithmetic order (`==` family).
+    ///
+    /// [`Ord`] uses BEAM's exact total term order, where integer `1` sorts
+    /// before float `1.0`; this method treats those numerically equal values
+    /// as equal.
+    #[inline]
+    pub fn cmp_arith(&self, other: &Self) -> std::cmp::Ordering {
+        self.term.cmp_arith(other.term)
     }
 
     /// Detach this borrowed view into an owning, thread-safe term.

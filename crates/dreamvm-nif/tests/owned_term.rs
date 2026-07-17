@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder, TermRef};
 
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
 #[term(tuple)]
@@ -72,6 +72,21 @@ fn owned_term_hashes_with_its_exact_equality() {
     assert_eq!(terms.len(), 2);
     assert!(terms.contains(&integer));
     assert!(terms.contains(&float));
+}
+
+#[test]
+fn borrowed_terms_share_exact_and_arithmetic_comparison_without_detaching() {
+    let integer = OwnedTerm::encode(&1_i64);
+    let same_integer = OwnedTerm::encode(&1_i64);
+    let float = OwnedTerm::encode(&1.0_f64);
+
+    let terms =
+        HashSet::<TermRef<'_>>::from([integer.borrow(), same_integer.borrow(), float.borrow()]);
+    assert_eq!(terms.len(), 2);
+    assert!(terms.contains(&integer.borrow()));
+    assert!(terms.contains(&float.borrow()));
+    assert_eq!(integer.borrow().cmp(&float.borrow()), Ordering::Less);
+    assert_eq!(integer.borrow().cmp_arith(&float.borrow()), Ordering::Equal);
 }
 
 #[test]

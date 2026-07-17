@@ -500,6 +500,21 @@ pub fn unique_terms(
     values.into_iter().collect()
 }
 
+/// Borrowed terms retain exact BEAM identity without detaching their storage.
+pub fn unique_borrowed_terms<'a>(
+    values: impl IntoIterator<Item = TermRef<'a>>,
+) -> std::collections::HashSet<TermRef<'a>> {
+    values.into_iter().collect()
+}
+
+/// Compare borrowed terms using exact Rust ordering and BEAM arithmetic order.
+pub fn compare_borrowed_terms(
+    left: TermRef<'_>,
+    right: TermRef<'_>,
+) -> (bool, std::cmp::Ordering, std::cmp::Ordering) {
+    (left == right, left.cmp(&right), left.cmp_arith(&right))
+}
+
 /// Detached work can answer only through the VM that received the call.
 pub async fn reply_from_detached_work(
     node: &Node,
@@ -1426,8 +1441,8 @@ mod tests {
 
     use crate::{
         ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
-        binary_wrapper_contract, borrow_open_envelope, index_node_destinations,
-        is_first_row_value, unique_terms,
+        binary_wrapper_contract, borrow_open_envelope, compare_borrowed_terms,
+        index_node_destinations, is_first_row_value, unique_borrowed_terms, unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -1563,6 +1578,28 @@ mod tests {
             .expect_err("binary is not an integer");
         assert_eq!(error.path(), Some("rows[0][value]"));
         assert!(is_first_row_value(error.path_segments()));
+    }
+
+    #[test]
+    fn borrowed_terms_compare_and_deduplicate_without_detaching() {
+        let terms = [
+            OwnedTerm::encode(&1_i64),
+            OwnedTerm::encode(&1_i64),
+            OwnedTerm::encode(&1.0_f64),
+        ];
+        let unique = unique_borrowed_terms(terms.iter().map(OwnedTerm::borrow));
+
+        assert_eq!(unique.len(), 2);
+        assert!(unique.contains(&terms[0].borrow()));
+        assert!(unique.contains(&terms[2].borrow()));
+        assert_eq!(
+            compare_borrowed_terms(terms[0].borrow(), terms[2].borrow()),
+            (
+                false,
+                std::cmp::Ordering::Less,
+                std::cmp::Ordering::Equal,
+            )
+        );
     }
 
     #[test]

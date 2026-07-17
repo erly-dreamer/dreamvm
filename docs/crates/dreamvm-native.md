@@ -110,7 +110,9 @@ consumer; it is not a requirement that every public item be glob-importable.
   `Decode`, and `DecodeRef` facade paths and their derive macros. Derived
   `Vec<u8>` fields require `#[term(byte_list)]`; binary fields use `Bytes`.
   `TermRef<'a>` composes inside borrowed derives for an intentionally open
-  field, while `OwnedTerm` is the retention and cross-suspension form.
+  field and compares or hashes without detaching, while `OwnedTerm` is the
+  retention and cross-suspension form. Both use exact BEAM term identity;
+  `cmp_arith` adds coercing numeric comparison.
 - `messaging` defines typed requests, deliveries, destinations, and reply
   capabilities. Arbitrary foreign values, exit reasons, pg groups, registry
   names, and unknown node-down reasons use the same `OwnedTerm` exposed by
