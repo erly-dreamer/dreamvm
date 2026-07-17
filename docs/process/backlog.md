@@ -159,12 +159,27 @@ alone.
   (listening sockets, EPMD registration, time rebase, entropy). The output
   feeds the boot-snapshot design's resume-hook contract in triggered work;
   do not build a test-only or VM-native snapshot mechanism from this spike.
-- Measure the reduction-accounting tax once the current control surface is
-  inventoried: an instructions-counter A/B of representative compute rows
-  with accounting on versus off, so compute-heavy embedders can see what the
-  preemption contract costs. Frame any disable knob as a per-VM embedder
-  policy at the Rust boundary; pure-BEAM code on a default VM keeps BEAM
-  preemption semantics.
+- Measure the reduction-accounting tax. The control surface is monomorphic
+  scaffolding, not a shipped knob: `SchedulingPolicy` carries `SLOT_BUDGET`,
+  `ALLOW_PREEMPTION`, cost multipliers, `CostModel`, and `YieldStrategy` as
+  compile-time associated items, but `LatencyPolicy` is the only production
+  policy and is hardcoded at the three `Pool<LatencyPolicy>` sites
+  (`dreamvm-sched` beam/run_loop and the `dreamvm` facade); the
+  `ThroughputPolicy`/`CooperativePolicy` names exist only in doc comments,
+  and the public SDK exposes no budget or preemption control. An honest
+  counting-off A/B therefore needs a second `SchedulingPolicy`
+  (zero `CostModel`, `NoYield`, `ALLOW_PREEMPTION = false`, zero BIF
+  multiplier) and an off-build that swaps the pool type at those sites;
+  the runtime `Dispatcher::preemptible` seam gates only the yield check and
+  cannot serve as the counting-off arm. If the tax is material, an
+  embedder-facing policy selection is API-contract-review work — per-VM at
+  the Rust boundary, with pure-BEAM code on a default VM keeping BEAM
+  preemption semantics unchanged.
+- Resolve the pinned OTP path in `scripts/perf-counters.sh` and
+  `scripts/perf-subsystems.sh` through `mise where erlang` (or the
+  `mise.toml` pin) instead of the hardcoded
+  `~/.local/share/mise/installs/erlang/29.0.1`; today an OTP bump silently
+  requires hand-editing both scripts.
 - Extend [`subsystem-measurements.md`](../perf/subsystem-measurements.md) with
   distribution round trips, process-exit fanout, active tracing, cold
   file/code paths, and QLC before optimizing those areas. Recheck
