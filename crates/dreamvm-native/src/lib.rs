@@ -728,13 +728,14 @@ pub mod process {
         dreamvm_host_runtime::ProcessSpec<dreamvm_host_runtime::home::Fiber>;
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::CompileError;
-    // The fiber timeout is re-exported under a distinct name. The thread
-    // context's channel-backed timeout also carries `Closed`, while a fiber
-    // mailbox does not close.
+    // Every fiber-owned type is re-exported under a Fiber-prefixed name.
+    // FiberRecvTimeout differs from RecvTimeout because a fiber mailbox never
+    // closes; FiberTimeout is the wait-deadline input only fiber operations
+    // accept, since off-VM calls deliberately require a finite Duration.
     pub use dreamvm_fiber::{
         CallError as FiberCallError, EvalError as FiberEvalError, Fiber,
-        MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout, Timeout,
-        UnroutableDest as FiberUnroutableDest,
+        MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout,
+        Timeout as FiberTimeout, UnroutableDest as FiberUnroutableDest,
     };
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 

@@ -27,11 +27,11 @@ use sdk::messaging::{
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
     DetachedReplyError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome,
-    FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
+    FiberRecvTimeout, FiberTimeout, FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
     NodeDest, NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
-    SupervisorStartError, ThreadCtx, Timeout, TryRecvError, WaitError, atom,
+    SupervisorStartError, ThreadCtx, TryRecvError, WaitError, atom,
     register_native_typed_gen_server,
 };
 use sdk::process::raw::{
@@ -803,8 +803,8 @@ pub fn eval_mfa_from_fiber(
 }
 
 /// Build both public fiber timeout forms without naming the lower fiber crate.
-pub fn fiber_timeout_contract(duration: std::time::Duration) -> (Timeout, Timeout) {
-    (duration.into(), Timeout::infinity())
+pub fn fiber_timeout_contract(duration: std::time::Duration) -> (FiberTimeout, FiberTimeout) {
+    (duration.into(), FiberTimeout::infinity())
 }
 
 /// Use the same receive-deadline verb as the async and thread process homes.

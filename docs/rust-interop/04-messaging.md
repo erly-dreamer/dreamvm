@@ -235,7 +235,7 @@ let reply = fiber.call(worker_pid, request, Duration::from_millis(2_000))?;
 
 `Fiber::call` monitors the target while it waits. It returns `ServerDown` when
 the target fails and `Timeout` when its timeout expires. Finite fiber waits
-accept `Duration` directly. Use `Timeout::infinity()` only when an operation
+accept `Duration` directly. Use `FiberTimeout::infinity()` only when an operation
 should wait indefinitely; this keeps ordinary call sites in standard Rust time
 units without making infinity look like a very large duration.
 

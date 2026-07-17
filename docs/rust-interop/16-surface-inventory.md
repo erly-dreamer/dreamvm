@@ -218,6 +218,7 @@ The named modules below remain the complete facade.
 | `FiberEvalError` | `dreamvm-fiber` |
 | `FiberMultiCallOutcome` | `dreamvm-fiber` |
 | `FiberRecvTimeout` | `dreamvm-fiber` |
+| `FiberTimeout` | `dreamvm-fiber` |
 | `FiberUnroutableDest` | `dreamvm-fiber` |
 | `HandleCall` | `dreamvm-host-runtime` |
 | `HibernateAfter` | `dreamvm-host-runtime` |
@@ -265,7 +266,6 @@ The named modules below remain the complete facade.
 | `SupervisorStartError` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
-| `Timeout` | `dreamvm-fiber` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |

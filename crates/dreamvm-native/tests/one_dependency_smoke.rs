@@ -38,7 +38,7 @@ mod author_surface {
         SystemMessage, Timeout as RawTimeout,
     };
     use dreamvm_native::process::{
-        AsyncCtx, Fiber, FiberRecvTimeout, RecvTimeout, SpawnError, ThreadCtx, Timeout,
+        AsyncCtx, Fiber, FiberRecvTimeout, FiberTimeout, RecvTimeout, SpawnError, ThreadCtx,
         TypedDeferredReply,
     };
     use dreamvm_native::resources::{
@@ -136,9 +136,9 @@ mod author_surface {
     fn names_exit_reason_ext<R: ExitReasonExt>() {}
 
     // The scheduler-fiber process home. Receive operations are inherent methods
-    // on `Fiber`; finite waits accept Duration and infinity uses Timeout.
+    // on `Fiber`; finite waits accept Duration and infinity uses FiberTimeout.
     type NamesFiber<'y> = Fiber<'y>;
-    type NamesTimeout = Timeout;
+    type NamesFiberTimeout = FiberTimeout;
     type NamesFiberRecvTimeout = FiberRecvTimeout;
 
     // --- resources and bundle assembly use their named modules. ---

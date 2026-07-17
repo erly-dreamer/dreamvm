@@ -202,7 +202,7 @@ terminal for the process body and preserves the BEAM reason; a trapping
 self-exit other than `kill` returns and arrives as `Delivery::Exit`.
 
 Finite fiber waits and sleeps use `std::time::Duration`. Timeout-bearing
-methods accept it directly; `Timeout::infinity()` is the explicit unbounded
+methods accept it directly; `FiberTimeout::infinity()` is the explicit unbounded
 form. Scheduler-owned timer delays in every process home use the same
 millisecond rule: zero is immediate, and a nonzero fractional millisecond
 rounds up so the timer cannot fire earlier than requested.
