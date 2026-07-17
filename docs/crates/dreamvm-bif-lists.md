@@ -97,6 +97,9 @@ The verification layers answer different questions:
 - `dreamvm-bif-lists/tests/keymember_continuation.rs` pins the same shared OTP
   key-scan bound for `keymember/3`; real bytecode covers scheduled resumption,
   a first match before an improper suffix, and a miss reaching late `badarg`.
+- `dreamvm-bif-lists/tests/keysearch_continuation.rs` pins that shared bound for
+  `keysearch/3`; real bytecode covers scheduled resumption, its wrapped first
+  match before an improper suffix, and a miss reaching late `badarg`.
 - `dreamvm-bif-lists/tests/reverse_continuation.rs` pins the 160,000-cell
   `reverse/2` bound and the `reverse/1` clause handoff; the real-bytecode suite
   covers scheduled resumption, tail return, and a late `badarg`.
@@ -121,11 +124,11 @@ input in one scheduler turn. `member/2` likewise retains its element and
 unvisited tail in the process-owned CPU continuation, scanning at most 64,000
 cells per turn under OTP's 16-cells-per-reduction rule. An individual exact
 term comparison remains indivisible, as it is inside OTP's bounded loop.
-`keyfind/3` and `keymember/3` retain their key and unvisited tail and examine at
-most 40,000 list cells per activation, matching their shared OTP
-`10 * CONTEXT_REDS` loop. Completed partial slices keep OTP's fixed-cost
-behavior; exhausting a slice charges the full 4,000 reductions. One structural
-key comparison remains indivisible.
+`keyfind/3`, `keysearch/3`, and `keymember/3` retain their key and unvisited
+tail and examine at most 40,000 list cells per activation, matching their
+shared OTP `10 * CONTEXT_REDS` loop. Completed partial slices keep OTP's
+fixed-cost behavior; exhausting a slice charges the full 4,000 reductions. One
+structural key comparison remains indivisible.
 `reverse/1,2` retain the remaining input and accumulated output as their two
 GC roots and build at most 160,000 result cells per activation, following OTP's
 40-cells-per-reduction allocation path. `reverse/1` preserves the stdlib's

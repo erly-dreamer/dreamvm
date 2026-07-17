@@ -372,6 +372,77 @@ fn yielding_keymember_preserves_first_match_and_late_badarg() {
     }
 }
 
+/// The direct continuation contract pins the shared OTP key-loop boundary;
+/// this real-bytecode probe verifies installed `keysearch/3` state is resumed
+/// by the scheduler and permits sibling progress before returning.
+#[test]
+fn yielding_keysearch_interleaves_and_completes() {
+    let vm = build_vm();
+    let missing = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"missing_keysearch").expect("valid atom"),
+    );
+    let present = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"present_keysearch").expect("valid atom"),
+    );
+    let row = dreamvm_term::Term::tuple(vec![present, dreamvm_term::Term::int(1)]);
+    let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(row.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "keysearch_interleave",
+            &[missing, list],
+        )
+        .expect("large keysearch/3 miss completes");
+    let values = tuple(&result);
+    assert!(!bool_atom(&values[0]));
+    assert!(
+        int(&values[1]) > 0,
+        "the installed keysearch continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
+    let vm = build_vm();
+    let target = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"keysearch_target").expect("valid atom"),
+    );
+    let ordinary =
+        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let target_row = dreamvm_term::Term::tuple(vec![target.clone(), dreamvm_term::Term::int(3)]);
+    let proper = (0..100_000).fold(
+        dreamvm_term::Term::cons(target_row, dreamvm_term::Term::int(9)),
+        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "keysearch_tail",
+            &[target.clone(), proper],
+        )
+        .expect("late keysearch match must return before inspecting an improper suffix");
+    let wrapped = tuple(&result);
+    match wrapped[0].view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "value"),
+        other => panic!("expected value atom, got {other:?}"),
+    }
+    let matched = tuple(&wrapped[1]);
+    assert_eq!(matched[0], target);
+
+    let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
+        dreamvm_term::Term::cons(ordinary.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "keysearch_catch", &[target, improper])
+        .expect("late improper-tail exception re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
+}
+
 /// Once the direct continuation contract has established that a large miss
 /// yields in-call, this real-bytecode probe verifies that the scheduler
 /// re-enqueues the process, resumes the retained tail, and permits sibling

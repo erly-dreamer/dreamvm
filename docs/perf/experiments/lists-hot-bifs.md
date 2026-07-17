@@ -15,9 +15,8 @@ The cleanest wins from this doc landed:
   call `term_to_vec` (which materialised a `Vec<Term>` of every tuple
   head before scanning). They stream the cons spine and test each tuple in
   place; a hit now pays O(match_pos), a miss pays no intermediate collection.
-  `keyfind/3` and `keymember/3` additionally use process-owned continuations
-  capped at the shared OTP key loop's 40,000 cells per activation;
-  `keysearch/3` remains an eager borrowed scan.
+  All three use process-owned continuations capped at the shared OTP key
+  loop's 40,000 cells per activation.
 - `lists:keytake/3` runs a two-pass scan: borrow-only to locate the
   match, then a bounded prefix-rebuild walk. On miss it allocates
   nothing (was N head-clones via `term_to_vec`).

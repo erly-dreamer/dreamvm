@@ -195,10 +195,10 @@ real-BEAM test observes sibling progress before the encode returns.
 `lists:member/2` uses the same seam with OTP's 16-cells-per-reduction rule: a
 turn scans at most 64,000 cons cells, retaining the searched term and unvisited
 tail as GC roots. One exact comparison remains indivisible, matching OTP's
-`eq()` call inside the bounded spine loop. `lists:keyfind/3` and
-`lists:keymember/3` scan at most 40,000 cells per activation through OTP's
-shared key loop, retaining their key and unvisited tail as GC roots; matching
-one structural key remains indivisible as in OTP.
+`eq()` call inside the bounded spine loop. `lists:keyfind/3`,
+`lists:keysearch/3`, and `lists:keymember/3` scan at most 40,000 cells per
+activation through OTP's shared key loop, retaining their key and unvisited
+tail as GC roots; matching one structural key remains indivisible as in OTP.
 `lists:reverse/1,2` retain the remaining input and accumulated output as roots
 and process at most 160,000 cells per activation under OTP's
 40-cells-per-reduction allocation-path rule. `lists:subtract/2` exposes both
