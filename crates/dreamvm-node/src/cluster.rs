@@ -26,6 +26,44 @@ struct MemberConfig {
     config: VmConfig,
 }
 
+/// A running or downed member of a [`LocalCluster`].
+///
+/// The `base_config` is the caller's declared [`VmConfig`] without the
+/// cluster-appended Tokio handle or named-distribution service. A restart
+/// re-applies both from the surviving cluster's shared runtime and EPMD lease,
+/// so a restarted member keeps its declared code, applications, and process
+/// limits while re-registering under the same node identity (local takeover).
+struct Member {
+    name: NodeName,
+    base_config: VmConfig,
+    state: MemberState,
+}
+
+enum MemberState {
+    /// The member VM is booted and its distribution control lane is live. The
+    /// `Vm` is boxed to keep the enum small (the down variant carries nothing).
+    Running {
+        vm: Box<Vm>,
+        control: DistributionControl,
+    },
+    /// The member was taken down by [`LocalCluster::kill`]. Its node name is
+    /// free for a same-identity restart; no VM or control lane is held.
+    Down,
+}
+
+impl Member {
+    fn running(&self) -> Option<(&Vm, &DistributionControl)> {
+        match &self.state {
+            MemberState::Running { vm, control } => Some((vm.as_ref(), control)),
+            MemberState::Down => None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.state, MemberState::Running { .. })
+    }
+}
+
 /// Configuration for a full-mesh cluster of embedded DREAM VMs.
 ///
 /// Every member uses the same cookie, Tokio runtime, and EPMD service. Each
@@ -229,6 +267,55 @@ pub enum LocalClusterStartError {
     },
 }
 
+/// Why a single-member lifecycle operation on a running [`LocalCluster`] could
+/// not complete.
+///
+/// These are the failure modes of [`LocalCluster::kill`] and
+/// [`LocalCluster::restart`], distinct from whole-cluster startup.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalClusterMemberError {
+    /// The named node is not a declared member of this cluster.
+    #[error("{node:?} is not a member of this cluster")]
+    UnknownMember {
+        /// The name that did not match any declared member.
+        node: NodeName,
+    },
+    /// [`LocalCluster::kill`] was asked to take down an already-down member.
+    #[error("cluster member {node:?} is already down")]
+    AlreadyDown {
+        /// The member that was already down.
+        node: NodeName,
+    },
+    /// [`LocalCluster::restart`] was asked to restart a still-running member.
+    #[error("cluster member {node:?} is already running")]
+    AlreadyRunning {
+        /// The member that was still running.
+        node: NodeName,
+    },
+    /// A restart could not re-boot the member or re-establish its mesh edges.
+    /// The member is left down; the cluster's other members are unaffected.
+    #[error("cluster member could not be restarted: {source}")]
+    Restart {
+        /// The boot, connection, or convergence failure from the restart.
+        #[source]
+        source: LocalClusterStartError,
+    },
+    /// Tokio cancelled the blocking member-lifecycle task.
+    #[error("Tokio cancelled DREAM's cluster member task")]
+    TaskCancelled {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The blocking member-lifecycle task panicked.
+    #[error("DREAM's cluster member task panicked")]
+    TaskPanicked {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+}
+
 /// A running full-mesh cluster of independent DREAM VMs in one OS process.
 ///
 /// The cluster is a lifecycle and topology convenience, not a security
@@ -237,8 +324,8 @@ pub enum LocalClusterStartError {
 /// the shared EPMD; call [`Self::stop`] for bounded application drains and
 /// deterministic network teardown.
 pub struct LocalCluster {
-    members: Vec<(NodeName, Vm)>,
-    controls: Vec<DistributionControl>,
+    cookie: String,
+    members: Vec<Member>,
     epmd: Option<EpmdLease>,
     runtime_handle: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
@@ -253,7 +340,7 @@ impl std::fmt::Debug for LocalCluster {
                 &self
                     .members
                     .iter()
-                    .map(|(name, _)| name)
+                    .map(|member| (&member.name, member.is_running()))
                     .collect::<Vec<_>>(),
             )
             .field("epmd_address", &self.epmd_address())
@@ -323,50 +410,38 @@ impl LocalCluster {
         };
         let epmd_address = epmd.address();
         let mut cluster = Self {
+            cookie: config.cookie,
             members: Vec::with_capacity(config.members.len()),
-            controls: Vec::with_capacity(config.members.len()),
             epmd: Some(epmd),
             runtime_handle,
             owned_runtime,
         };
 
         for member in config.members {
-            let (control_publisher, control_receiver) = std::sync::mpsc::sync_channel(1);
-            let named = NamedNodeConfig::new(member.name.clone(), &config.cookie)
-                .epmd(EpmdStrategy::External, epmd_address)
-                .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .publish_control(control_publisher);
-            let config = member
-                .config
-                .tokio_handle(cluster.runtime_handle.clone())
-                .named_node(named);
-            match Vm::start_blocking(config) {
-                Ok(vm) => match control_receiver.recv() {
-                    Ok(control) => {
-                        cluster.members.push((member.name, vm));
-                        cluster.controls.push(control);
-                    }
-                    Err(_) => {
-                        drop(vm);
-                        let error = LocalClusterStartError::DistributionControlUnavailable {
-                            node: member.name,
-                        };
-                        cluster.rollback_start();
-                        return Err(error);
-                    }
-                },
-                Err(source) => {
-                    let error = LocalClusterStartError::NodeBoot {
-                        node: member.name,
-                        source,
-                    };
+            match boot_member(
+                &member.name,
+                member.config.clone(),
+                &cluster.cookie,
+                &cluster.runtime_handle,
+                epmd_address,
+            ) {
+                Ok((vm, control)) => cluster.members.push(Member {
+                    name: member.name,
+                    base_config: member.config,
+                    state: MemberState::Running {
+                        vm: Box::new(vm),
+                        control,
+                    },
+                }),
+                Err(error) => {
                     cluster.rollback_start();
                     return Err(error);
                 }
             }
         }
 
-        if let Err(error) = cluster.establish_full_mesh() {
+        let snapshot = cluster.running_snapshot();
+        if let Err(error) = connect_full_mesh(&snapshot).and_then(|()| await_full_mesh(&snapshot)) {
             cluster.rollback_start();
             return Err(error);
         }
@@ -374,17 +449,35 @@ impl LocalCluster {
     }
 
     /// Borrow the host-facing handle for one named member.
+    ///
+    /// Returns `None` for an unknown name and for a member that is currently
+    /// down (see [`Self::kill`]).
     #[must_use]
     pub fn node(&self, name: &NodeName) -> Option<&Node> {
         self.members
             .iter()
-            .find(|(member, _)| member == name)
-            .map(|(_, vm)| vm.node())
+            .find(|member| &member.name == name)
+            .and_then(|member| member.running())
+            .map(|(vm, _)| vm.node())
     }
 
     /// Iterate member names in declaration order.
+    ///
+    /// Down members remain listed; use [`Self::is_member_running`] to
+    /// distinguish them.
     pub fn member_names(&self) -> impl ExactSizeIterator<Item = &NodeName> {
-        self.members.iter().map(|(name, _)| name)
+        self.members.iter().map(|member| &member.name)
+    }
+
+    /// Whether the named member currently has a running VM.
+    ///
+    /// Returns `false` for an unknown name and for a member taken down by
+    /// [`Self::kill`] that has not been restarted.
+    #[must_use]
+    pub fn is_member_running(&self, name: &NodeName) -> bool {
+        self.members
+            .iter()
+            .any(|member| &member.name == name && member.is_running())
     }
 
     /// The shared EPMD address used by every member.
@@ -405,11 +498,126 @@ impl LocalCluster {
             .ownership()
     }
 
+    /// Take one member down while retaining its identity for a later restart.
+    ///
+    /// The member's VM is gracefully stopped so its peers observe an ordinary
+    /// `nodedown` and its node name is released from the shared EPMD. The
+    /// declared [`VmConfig`] is retained so [`Self::restart`] can boot a fresh
+    /// incarnation under the same node name (local takeover). The cluster's
+    /// other members keep running.
+    ///
+    /// This is the failover primitive: a member goes away and can come back
+    /// with a stable identity. It is a deterministic in-process member stop,
+    /// not a wire-level fault injection; corrupting or delaying live links is
+    /// the distribution transport hook's job, not this method's.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalClusterMemberError::UnknownMember`] for an unknown name and
+    /// [`LocalClusterMemberError::AlreadyDown`] for a member that is not
+    /// currently running.
+    pub async fn kill(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let (vm, _control) = self.take_member_vm(name)?;
+        let _ = vm.stop().await;
+        Ok(())
+    }
+
+    /// Blocking twin of [`Self::kill`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    pub fn kill_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let (vm, _control) = self.take_member_vm(name)?;
+        dreamvm_host_runtime::blocking::run(move || {
+            let _ = vm.stop_blocking();
+        });
+        Ok(())
+    }
+
+    /// Restart a downed member under its original node identity.
+    ///
+    /// A fresh VM boots from the member's declared [`VmConfig`], the shared
+    /// Tokio runtime, and the shared EPMD lease, registering under the same node
+    /// name. It then dials every currently-running member and startup returns
+    /// only after the full mesh is visible to every member again. On failure the
+    /// member is left down and the other members are unaffected.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalClusterMemberError::UnknownMember`] for an unknown name,
+    /// [`LocalClusterMemberError::AlreadyRunning`] for a member that is still
+    /// up, [`LocalClusterMemberError::Restart`] for a boot, connection, or
+    /// convergence failure, and the task variants for a cancelled or panicked
+    /// blocking boot task.
+    pub async fn restart(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let index = self.prepare_restart(name)?;
+        let member = &self.members[index];
+        let boot_name = member.name.clone();
+        let base_config = member.base_config.clone();
+        let cookie = self.cookie.clone();
+        let handle = self.runtime_handle.clone();
+        let epmd_address = self.epmd_address();
+        let peers = self.running_snapshot();
+        let (vm, control) = tokio::task::spawn_blocking(move || {
+            dreamvm_host_runtime::blocking::run(move || {
+                restart_member_blocking(
+                    &boot_name,
+                    base_config,
+                    &cookie,
+                    &handle,
+                    epmd_address,
+                    peers,
+                )
+            })
+        })
+        .await
+        .map_err(classify_member_task_error)?
+        .map_err(|source| LocalClusterMemberError::Restart { source })?;
+        self.members[index].state = MemberState::Running {
+            vm: Box::new(vm),
+            control,
+        };
+        Ok(())
+    }
+
+    /// Blocking twin of [`Self::restart`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    pub fn restart_blocking(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        let index = self.prepare_restart(name)?;
+        let boot_name = self.members[index].name.clone();
+        let base_config = self.members[index].base_config.clone();
+        let cookie = self.cookie.clone();
+        let handle = self.runtime_handle.clone();
+        let epmd_address = self.epmd_address();
+        let peers = self.running_snapshot();
+        let (vm, control) = dreamvm_host_runtime::blocking::run(move || {
+            restart_member_blocking(
+                &boot_name,
+                base_config,
+                &cookie,
+                &handle,
+                epmd_address,
+                peers,
+            )
+        })
+        .map_err(|source| LocalClusterMemberError::Restart { source })?;
+        self.members[index].state = MemberState::Running {
+            vm: Box::new(vm),
+            control,
+        };
+        Ok(())
+    }
+
     /// Gracefully stop every member and then release shared EPMD ownership.
     ///
     /// Members stop in reverse declaration order so dependencies can be
     /// declared first and retained longest. Outcomes are returned in original
-    /// declaration order for stable lookup and reporting.
+    /// declaration order for stable lookup and reporting. Members already down
+    /// (via [`Self::kill`]) are omitted from the returned outcomes.
     ///
     /// # Panics
     ///
@@ -425,12 +633,16 @@ impl LocalCluster {
     }
 
     /// Async twin of [`Self::stop_blocking`]. Each member retains a Tokio task
-    /// failure separately from its scheduler shutdown outcome.
+    /// failure separately from its scheduler shutdown outcome. Members already
+    /// down (via [`Self::kill`]) are omitted from the returned outcomes.
     pub async fn stop(mut self) -> Vec<(NodeName, Result<ShutdownOutcome, ShutdownError>)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
-        while let Some((name, vm)) = self.members.pop() {
-            self.controls.pop();
-            outcomes.push((name, vm.stop().await));
+        while let Some(mut member) = self.members.pop() {
+            if let MemberState::Running { vm, .. } =
+                std::mem::replace(&mut member.state, MemberState::Down)
+            {
+                outcomes.push((member.name, (*vm).stop().await));
+            }
         }
         outcomes.reverse();
         if let Some(epmd) = self.epmd.take() {
@@ -440,85 +652,47 @@ impl LocalCluster {
         outcomes
     }
 
-    fn establish_full_mesh(&self) -> Result<(), LocalClusterStartError> {
-        for from in 0..self.members.len() {
-            for to in (from + 1)..self.members.len() {
-                let from_name = &self.members[from].0;
-                let to_name = &self.members[to].0;
-                if let Err(error) = self.controls[from].connect(to_name, TOPOLOGY_OPERATION_TIMEOUT)
-                {
-                    return Err(match error {
-                        DistributionControlError::Node(source) => LocalClusterStartError::Connect {
-                            from: from_name.clone(),
-                            to: to_name.clone(),
-                            source,
-                        },
-                        DistributionControlError::Timeout => {
-                            LocalClusterStartError::DistributionControlTimeout {
-                                node: from_name.clone(),
-                                operation: "peer connection",
-                            }
-                        }
-                        DistributionControlError::Stopped => {
-                            LocalClusterStartError::DistributionControlStopped {
-                                node: from_name.clone(),
-                                operation: "peer connection",
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        self.await_full_mesh()
+    /// Clone the `(name, control)` pair of every currently-running member, in
+    /// declaration order. The clone decouples mesh formation from the borrow of
+    /// `self`, so it can run on Tokio's blocking pool during a restart.
+    fn running_snapshot(&self) -> Vec<(NodeName, DistributionControl)> {
+        self.members
+            .iter()
+            .filter_map(|member| {
+                member
+                    .running()
+                    .map(|(_, control)| (member.name.clone(), control.clone()))
+            })
+            .collect()
     }
 
-    fn await_full_mesh(&self) -> Result<(), LocalClusterStartError> {
-        let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
-        loop {
-            let mut incomplete = None;
-            for (index, (name, _vm)) in self.members.iter().enumerate() {
-                let mut expected = self
-                    .members
-                    .iter()
-                    .filter(|(peer, _)| peer != name)
-                    .map(|(peer, _)| peer.clone())
-                    .collect::<Vec<_>>();
-                expected.sort();
-                let mut observed = match self.controls[index]
-                    .connected_nodes(TOPOLOGY_OPERATION_TIMEOUT)
-                {
-                    Ok(observed) => observed,
-                    Err(DistributionControlError::Timeout) => {
-                        return Err(LocalClusterStartError::DistributionControlTimeout {
-                            node: name.clone(),
-                            operation: "topology observation",
-                        });
-                    }
-                    Err(DistributionControlError::Stopped | DistributionControlError::Node(_)) => {
-                        return Err(LocalClusterStartError::DistributionControlStopped {
-                            node: name.clone(),
-                            operation: "topology observation",
-                        });
-                    }
-                };
-                observed.sort();
-                if observed != expected {
-                    incomplete = Some((name.clone(), expected, observed));
-                    break;
-                }
-            }
-            if incomplete.is_none() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                let (node, expected, observed) = incomplete.expect("checked as incomplete");
-                return Err(LocalClusterStartError::TopologyTimeout {
-                    node,
-                    expected,
-                    observed,
-                });
-            }
-            std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
+    /// Validate that `name` is a member that can be restarted and return its
+    /// index. Does not mutate state.
+    fn prepare_restart(&self, name: &NodeName) -> Result<usize, LocalClusterMemberError> {
+        let index = self
+            .members
+            .iter()
+            .position(|member| &member.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        if self.members[index].is_running() {
+            return Err(LocalClusterMemberError::AlreadyRunning { node: name.clone() });
+        }
+        Ok(index)
+    }
+
+    /// Move a running member's VM out and mark it down.
+    fn take_member_vm(
+        &mut self,
+        name: &NodeName,
+    ) -> Result<(Vm, DistributionControl), LocalClusterMemberError> {
+        let member = self
+            .members
+            .iter_mut()
+            .find(|member| &member.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        match std::mem::replace(&mut member.state, MemberState::Down) {
+            MemberState::Running { vm, control } => Ok((*vm, control)),
+            MemberState::Down => Err(LocalClusterMemberError::AlreadyDown { node: name.clone() }),
         }
     }
 
@@ -530,9 +704,12 @@ impl LocalCluster {
 
     fn stop_members(&mut self) -> Vec<(NodeName, ShutdownOutcome)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
-        while let Some((name, vm)) = self.members.pop() {
-            self.controls.pop();
-            outcomes.push((name, vm.stop_blocking()));
+        while let Some(mut member) = self.members.pop() {
+            if let MemberState::Running { vm, .. } =
+                std::mem::replace(&mut member.state, MemberState::Down)
+            {
+                outcomes.push((member.name, (*vm).stop_blocking()));
+            }
         }
         outcomes.reverse();
         outcomes
@@ -551,12 +728,172 @@ impl LocalCluster {
 
 impl Drop for LocalCluster {
     fn drop(&mut self) {
-        while let Some((_name, vm)) = self.members.pop() {
-            self.controls.pop();
-            drop(vm);
-        }
+        self.members.clear();
         drop(self.epmd.take());
         self.release_runtime();
+    }
+}
+
+/// Boot one cluster member and wait for its distribution control lane.
+///
+/// `base_config` is the caller's declared config; the cluster's shared Tokio
+/// handle and a fresh named-distribution service pointing at the shared EPMD
+/// lease are appended here so every incarnation is composed identically.
+fn boot_member(
+    name: &NodeName,
+    base_config: VmConfig,
+    cookie: &str,
+    runtime_handle: &tokio::runtime::Handle,
+    epmd_address: SocketAddr,
+) -> Result<(Vm, DistributionControl), LocalClusterStartError> {
+    let (control_publisher, control_receiver) = std::sync::mpsc::sync_channel(1);
+    let named = NamedNodeConfig::new(name.clone(), cookie)
+        .epmd(EpmdStrategy::External, epmd_address)
+        .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .publish_control(control_publisher);
+    let config = base_config
+        .tokio_handle(runtime_handle.clone())
+        .named_node(named);
+    match Vm::start_blocking(config) {
+        Ok(vm) => match control_receiver.recv() {
+            Ok(control) => Ok((vm, control)),
+            Err(_) => {
+                drop(vm);
+                Err(LocalClusterStartError::DistributionControlUnavailable { node: name.clone() })
+            }
+        },
+        Err(source) => Err(LocalClusterStartError::NodeBoot {
+            node: name.clone(),
+            source,
+        }),
+    }
+}
+
+/// Boot a member and re-establish its edges to every surviving peer, blocking
+/// until the full mesh is visible again. Runs entirely off the caller's async
+/// thread (Tokio blocking pool or `blocking::run`).
+fn restart_member_blocking(
+    name: &NodeName,
+    base_config: VmConfig,
+    cookie: &str,
+    runtime_handle: &tokio::runtime::Handle,
+    epmd_address: SocketAddr,
+    peers: Vec<(NodeName, DistributionControl)>,
+) -> Result<(Vm, DistributionControl), LocalClusterStartError> {
+    let (vm, control) = boot_member(name, base_config, cookie, runtime_handle, epmd_address)?;
+    let restarted = (name.clone(), control.clone());
+    if let Err(error) = connect_to_peers(&restarted, &peers) {
+        let _ = vm.stop_blocking();
+        return Err(error);
+    }
+    let mut mesh = peers;
+    mesh.push(restarted);
+    if let Err(error) = await_full_mesh(&mesh) {
+        let _ = vm.stop_blocking();
+        return Err(error);
+    }
+    Ok((vm, control))
+}
+
+/// Dial every unordered pair of members once, in deterministic order.
+fn connect_full_mesh(
+    members: &[(NodeName, DistributionControl)],
+) -> Result<(), LocalClusterStartError> {
+    for from in 0..members.len() {
+        for to in (from + 1)..members.len() {
+            connect_edge(&members[from], &members[to].0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Dial `from` -> each peer once.
+fn connect_to_peers(
+    from: &(NodeName, DistributionControl),
+    peers: &[(NodeName, DistributionControl)],
+) -> Result<(), LocalClusterStartError> {
+    for peer in peers {
+        connect_edge(from, &peer.0)?;
+    }
+    Ok(())
+}
+
+fn connect_edge(
+    from: &(NodeName, DistributionControl),
+    to: &NodeName,
+) -> Result<(), LocalClusterStartError> {
+    from.1
+        .connect(to, TOPOLOGY_OPERATION_TIMEOUT)
+        .map_err(|error| match error {
+            DistributionControlError::Node(source) => LocalClusterStartError::Connect {
+                from: from.0.clone(),
+                to: to.clone(),
+                source,
+            },
+            DistributionControlError::Timeout => {
+                LocalClusterStartError::DistributionControlTimeout {
+                    node: from.0.clone(),
+                    operation: "peer connection",
+                }
+            }
+            DistributionControlError::Stopped => {
+                LocalClusterStartError::DistributionControlStopped {
+                    node: from.0.clone(),
+                    operation: "peer connection",
+                }
+            }
+        })
+}
+
+/// Poll each member's BEAM-visible peer view until every member observes every
+/// other member, or the topology deadline elapses.
+fn await_full_mesh(
+    members: &[(NodeName, DistributionControl)],
+) -> Result<(), LocalClusterStartError> {
+    let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
+    loop {
+        let mut incomplete = None;
+        for (name, control) in members {
+            let mut expected = members
+                .iter()
+                .filter(|(peer, _)| peer != name)
+                .map(|(peer, _)| peer.clone())
+                .collect::<Vec<_>>();
+            expected.sort();
+            let mut observed = match control.connected_nodes(TOPOLOGY_OPERATION_TIMEOUT) {
+                Ok(observed) => observed,
+                Err(DistributionControlError::Timeout) => {
+                    return Err(LocalClusterStartError::DistributionControlTimeout {
+                        node: name.clone(),
+                        operation: "topology observation",
+                    });
+                }
+                Err(DistributionControlError::Stopped | DistributionControlError::Node(_)) => {
+                    return Err(LocalClusterStartError::DistributionControlStopped {
+                        node: name.clone(),
+                        operation: "topology observation",
+                    });
+                }
+            };
+            observed.retain(|peer| members.iter().any(|(member, _)| member == peer));
+            observed.sort();
+            if observed != expected {
+                incomplete = Some((name.clone(), expected, observed));
+                break;
+            }
+        }
+        if incomplete.is_none() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let (node, expected, observed) = incomplete.expect("checked as incomplete");
+            return Err(LocalClusterStartError::TopologyTimeout {
+                node,
+                expected,
+                observed,
+            });
+        }
+        std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
     }
 }
 
@@ -589,6 +926,14 @@ fn classify_start_task_error(source: tokio::task::JoinError) -> LocalClusterStar
         LocalClusterStartError::StartTaskCancelled { source }
     } else {
         LocalClusterStartError::StartTaskPanicked { source }
+    }
+}
+
+fn classify_member_task_error(source: tokio::task::JoinError) -> LocalClusterMemberError {
+    if source.is_cancelled() {
+        LocalClusterMemberError::TaskCancelled { source }
+    } else {
+        LocalClusterMemberError::TaskPanicked { source }
     }
 }
 

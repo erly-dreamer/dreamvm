@@ -25,6 +25,10 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # and the scheduler's host-operation channel. Test-support crates are excluded
 # from the production layer graph.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+# The in-process cluster substrate (LocalCluster + member kill/restart) that
+# `TestCluster` wraps. dreamvm-test is a layer-excluded test facade, so this
+# dependency on the layer-9 node coordinator does not violate the layer graph.
+dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
@@ -46,6 +50,9 @@ erly-symbols = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # The LiveVm integration test drives async `Node::send` calls.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# The TestCluster dogfood stages the committed cluster probe fixture under a
+# temporary `ebin` so each member can load it from its code path.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

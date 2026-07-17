@@ -1,9 +1,11 @@
 # Testing experience
 
-Status: design search. Nothing here is committed API. This document maps the
-space of testing capabilities DREAM can offer that the BEAM ecosystem cannot,
-ranks them, and names the seams each one needs. Implementation increments
-should be dispatched from the sequencing section at the end.
+Status: design search, with pillar 1's Rust wrapper landed (see the Pillar 1
+status note below). Except where a pillar records landed work, nothing here is
+committed API. This document maps the space of testing capabilities DREAM can
+offer that the BEAM ecosystem cannot, ranks them, and names the seams each one
+needs. Implementation increments should be dispatched from the sequencing
+section at the end.
 
 ## The bar
 
@@ -75,6 +77,55 @@ Needs: per-test wrapper over `LocalClusterConfig`, member kill/restart with
 stable identity (tests takeover locally), and eventually the in-memory
 transport from pillar 2 so nothing touches real TCP. Kill/restart of a member
 is also the missing primitive for failover tests nobody writes today.
+
+#### Status: Rust wrapper landed (increment 1)
+
+The Rust-facing `dreamvm_test::TestCluster` wraps `LocalCluster`:
+
+- `TestCluster::start(["a", "b", "c"]).await` boots the startup-verified full
+  mesh (bare names resolve to `<name>@127.0.0.1`); `TestCluster::config()` sets
+  a cookie, per-member `VmConfig`, or the capability flag.
+- `kill(node)` / `restart(node)` are the failover primitive. Kill is a
+  deterministic graceful member stop (peers observe an ordinary `nodedown`, the
+  node name is released); restart re-boots from the member's declared `VmConfig`
+  under the same node name (local takeover) and waits for the mesh to reconverge
+  before returning. These landed on `LocalCluster` itself
+  (`kill`/`kill_blocking`, `restart`/`restart_blocking`), since the shared EPMD
+  lease, Tokio handle, per-member config, and the `pub(crate)` distribution
+  control lane all live there; `TestCluster` adds the capability gate and the
+  ergonomics.
+- `on(node, |handle| async { ... })` runs a closure against a member's
+  host-runtime `Node` handle and returns its result. Every effect crosses the
+  scheduler-owned host-op/query channels, so there is no torn read.
+- Teardown is automatic: `TestCluster` holds a `LocalCluster`, whose `Drop`
+  aborts every VM and releases the shared EPMD lease. Each cluster owns its own
+  VMs and a private EPMD lease on an OS-assigned loopback port, so `async: true`
+  tests never share ports.
+
+Capability judgment (recorded here per the workspace's genuine-ambiguity rule):
+the safety posture wants the capability decided at VM construction and never
+inferred from live VM state. In this increment the test surface *is* the
+`TestCluster`, so the capability is a token minted at `TestCluster`
+construction and checked on every hook; a `test_capability(false)` cluster
+returns a typed `CapabilityRequired` from `on`/`kill`/`restart`, giving a real
+negative path. Pure-BEAM code cannot observe the surface because the
+BEAM-visible `dreamvm_test` module does not exist yet. When that veneer lands
+(last, per the sequencing rule) the capability graduates to a genuine
+VM-construction flag so the module can be absent on a production VM. Threading a
+capability flag through `dreamvm-native`'s production `VmConfig` now would add
+test-only surface to the production boot path for no reachable consumer.
+
+Dogfood: `crates/dreamvm-test/tests/test_cluster.rs` re-expresses the
+`partition_heal` acceptance scenario over `TestCluster` -- full mesh, kill a
+member (survivors observe it leave), restart it (survivors observe it rejoin
+under the same identity) -- with none of the raw-`DreamNode` listener/accept/poll
+ceremony. A blocking twin lives in
+`crates/dreamvm-node/tests/local_cluster_embed.rs`.
+
+Not yet in this increment: the in-memory transport and link-level fault
+injection (pillar 2), TLS members (a `DreamNode` capability the `LocalCluster`
+facade does not expose), and the BEAM-facing `dreamvm_test`/`DreamVM.Test`
+veneer (lands last).
 
 ### 2. Distribution fault injection and wire taps
 

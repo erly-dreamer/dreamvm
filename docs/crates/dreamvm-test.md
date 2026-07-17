@@ -130,6 +130,44 @@ the `mise.toml`-pinned OTP toolchain. ADR 0008 owns that rule.
 The stateless facade loads it directly; the persistent facade uses
 `erlang:load_module/2` inside the running VM.
 
+## Hermetic in-process clusters
+
+`TestCluster` is the per-test wrapper over `dreamvm-node`'s `LocalCluster`
+(testing-experience pillar 1). It boots a startup-verified in-process full mesh
+of independent DREAM VMs, runs closures against individual members, kills and
+restarts members under a stable node identity, and tears everything down on
+drop.
+
+- `TestCluster::start(["a", "b", "c"]).await` boots a loopback full mesh with
+  the default cookie and the test capability enabled. A bare name resolves to
+  `<name>@127.0.0.1`; a name with `@` is used verbatim.
+- `TestCluster::config()` sets a custom cookie, attaches a per-member `VmConfig`
+  (`node_with`, re-exported `VmConfig`), or disables the test capability.
+- `on(node, |handle| async { ... })` runs a closure against a member's
+  host-runtime `Node` handle and returns its result. Every effect crosses the
+  scheduler-owned host-op and query channels, so the observation is coherent at
+  slot boundaries -- there is no off-thread process-table read.
+- `kill(node)` gracefully stops a member (peers observe an ordinary `nodedown`,
+  the node name is released) and `restart(node)` re-boots it under the same node
+  name and waits for the mesh to reconverge. This is the failover primitive.
+- `is_running(node)`, `members()`, and `has_test_capability()` inspect state.
+- Teardown is automatic on drop; `stop().await` is the bounded, deterministic
+  variant.
+
+The surface is capability-gated at construction. A cluster built with
+`test_capability(false)` returns `TestClusterError::CapabilityRequired` from
+`on`, `kill`, and `restart`, modelling a production VM composition that never
+opted into the test surface. The capability is decided at construction and
+checked on every hook, never inferred from live VM state. In this increment the
+capability is a property of the `TestCluster`; when the BEAM-facing
+`dreamvm_test` veneer lands it graduates to a VM-construction flag so the module
+is absent on a production VM. See `docs/design/testing-experience.md`, pillar 1.
+
+Each cluster owns its own VMs and a private EPMD lease on an OS-assigned
+loopback port, so `async: true` tests never share ports. TLS members, in-memory
+transport, and link-level fault injection (pillar 2) are not part of this
+wrapper.
+
 ## Typed protocols
 
 The crate re-exports `Encode`, `Decode`, `Request`, the codec term views, and
@@ -205,8 +243,11 @@ a larger development-dependency graph.
   code under test.
 - There is no booted OTP or Elixir constructor for application-controller
   tests.
-- There is no multi-node or distribution harness in this crate. Process-level
-  cluster acceptance belongs in `dreamvm-acceptance` and `dreamvm-test-epmd`.
+- `TestCluster` covers hermetic in-process clusters (pillar 1): full-mesh
+  startup, `on`, and member kill/restart under a stable identity. It does not
+  cover TLS members, link-level fault injection or partitions (pillar 2), or the
+  BEAM-facing `dreamvm_test` veneer. Raw-`DreamNode` and real-daemon cluster
+  acceptance still live in `dreamvm-acceptance` and `dreamvm-test-epmd`.
 - Oracle replay applies one module and function to every entry. A richer format
   belongs in the shared oracle owner, not a crate-local parser.
 - The test attribute has no OTP or Elixir options.

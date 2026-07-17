@@ -6,7 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, VmConfig};
-use dreamvm_node::{EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError};
+use dreamvm_node::{
+    EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
+};
 use erly_symbols::{Atom, NodeName};
 
 const COOKIE: &str = "local_cluster_embed_cookie";
@@ -66,6 +68,27 @@ fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
         .collect::<Vec<_>>();
     nodes.sort();
     nodes
+}
+
+/// Poll `member`'s peer view until it equals `expected` or a deadline elapses.
+fn await_connected(cluster: &LocalCluster, member: &str, expected: &[&str]) {
+    let mut expected = expected
+        .iter()
+        .map(|peer| (*peer).to_owned())
+        .collect::<Vec<_>>();
+    expected.sort();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed = connected_nodes(cluster, member);
+        if observed == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{member} never converged: expected {expected:?}, last saw {observed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -248,6 +271,61 @@ fn membership_validation_fails_before_runtime_acquisition() {
         Err(LocalClusterStartError::DuplicateNode { node })
             if node == node_name("duplicate@127.0.0.1")
     ));
+}
+
+#[test]
+fn killing_and_restarting_a_member_reforms_the_mesh_under_a_stable_identity() {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let mut cluster = LocalCluster::start_blocking(
+        LocalClusterConfig::new(COOKIE)
+            .node(node_name("takeover_a@127.0.0.1"), member_config(&fixture))
+            .node(node_name("takeover_b@127.0.0.1"), member_config(&fixture))
+            .node(node_name("takeover_c@127.0.0.1"), member_config(&fixture)),
+    )
+    .expect("three-node cluster boots as a full mesh");
+
+    // Kill the middle member: its identity is retained, the survivors keep
+    // running, and it drops out of their peer view (nodedown is
+    // eventually-consistent, so poll for it).
+    cluster
+        .kill_blocking(&node_name("takeover_b@127.0.0.1"))
+        .expect("member b is taken down");
+    assert!(!cluster.is_member_running(&node_name("takeover_b@127.0.0.1")));
+    assert!(cluster.node(&node_name("takeover_b@127.0.0.1")).is_none());
+    await_connected(&cluster, "takeover_a@127.0.0.1", &["takeover_c@127.0.0.1"]);
+    await_connected(&cluster, "takeover_c@127.0.0.1", &["takeover_a@127.0.0.1"]);
+
+    // A double kill is a typed error, not a panic.
+    assert!(matches!(
+        cluster.kill_blocking(&node_name("takeover_b@127.0.0.1")),
+        Err(LocalClusterMemberError::AlreadyDown { node })
+            if node == node_name("takeover_b@127.0.0.1")
+    ));
+
+    // Restart under the same node name; the full mesh reforms. Restart waits
+    // for convergence before returning, so the survivors see b immediately.
+    cluster
+        .restart_blocking(&node_name("takeover_b@127.0.0.1"))
+        .expect("member b restarts and rejoins");
+    assert!(cluster.is_member_running(&node_name("takeover_b@127.0.0.1")));
+    assert_eq!(
+        connected_nodes(&cluster, "takeover_a@127.0.0.1"),
+        ["takeover_b@127.0.0.1", "takeover_c@127.0.0.1"]
+    );
+    assert_eq!(
+        connected_nodes(&cluster, "takeover_b@127.0.0.1"),
+        ["takeover_a@127.0.0.1", "takeover_c@127.0.0.1"]
+    );
+
+    // Restarting a running member is refused.
+    assert!(matches!(
+        cluster.restart_blocking(&node_name("takeover_a@127.0.0.1")),
+        Err(LocalClusterMemberError::AlreadyRunning { node })
+            if node == node_name("takeover_a@127.0.0.1")
+    ));
+
+    let _ = cluster.stop_blocking();
 }
 
 struct FixtureLibrary {

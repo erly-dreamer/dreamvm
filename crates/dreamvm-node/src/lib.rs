@@ -78,7 +78,9 @@ mod listener;
 mod node;
 mod runtime;
 
-pub use cluster::{LocalCluster, LocalClusterConfig, LocalClusterStartError};
+pub use cluster::{
+    LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
+};
 pub use embed::{BeamBootErrorNodeExt, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;

@@ -1,0 +1,176 @@
+//! Pillar 1 dogfood: the `partition_heal` acceptance scenario, re-expressed
+//! over [`TestCluster`].
+//!
+//! `crates/dreamvm-acceptance/tests/partition_heal.rs` proves, at the raw
+//! `DreamNode` level with hand-driven polling and a private EPMD, that a member
+//! leaving the mesh is observed by the survivors (`nodedown`, drops out of
+//! `nodes()`) and that it rejoins under the same node identity when it comes
+//! back (`nodeup`, reappears in `nodes()`). This test proves the same shape
+//! through the wrapper: a startup-verified full mesh, a member kill that the
+//! survivors observe, and a restart that reforms the mesh under a stable node
+//! name -- with none of the manual listener/accept/poll ceremony.
+//!
+//! It runs fully in-process against an embedded EPMD on an OS-assigned loopback
+//! port, so it needs no external `epmd` and no OTP toolchain, and it is safe to
+//! run in parallel with sibling clusters.
+
+use std::path::Path;
+use std::time::Duration;
+
+use dreamvm_test::{Atom, TestCluster, TestClusterError, VmConfig};
+
+const OP_TIMEOUT: Duration = Duration::from_secs(5);
+const CONVERGE_DEADLINE: Duration = Duration::from_secs(10);
+const CONVERGE_POLL: Duration = Duration::from_millis(50);
+
+/// A temporary OTP library directory holding the committed `named_boot_probe`
+/// fixture, so each member VM can load `named_boot_probe:connected_nodes/0` off
+/// its code path. The `.beam` is compiled from
+/// `crates/dreamvm-test-fixtures/sources/named_boot_probe.erl` by the pinned OTP
+/// toolchain -- real BEAM code, not a mock.
+struct ProbeLibrary {
+    root: tempfile::TempDir,
+}
+
+impl ProbeLibrary {
+    fn stage() -> Self {
+        let root = tempfile::tempdir().expect("create probe library");
+        let ebin = root.path().join("named_boot_probe-1.0.0").join("ebin");
+        std::fs::create_dir_all(&ebin).expect("create probe ebin");
+        std::fs::write(
+            ebin.join("named_boot_probe.beam"),
+            dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
+        )
+        .expect("write committed cluster probe");
+        Self { root }
+    }
+
+    fn member_config(&self) -> VmConfig {
+        VmConfig::new().library_dir(self.root())
+    }
+
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+/// The visible peers `node` currently reports through `named_boot_probe:`
+/// `connected_nodes/0` (`nodes()`), as short strings, sorted. Read by running a
+/// closure on the member through its scheduler-owned eval path.
+async fn connected(cluster: &TestCluster, node: &str) -> Vec<String> {
+    let mut peers = cluster
+        .on(node, |handle| async move {
+            handle
+                .eval::<Vec<Atom>, i64>("named_boot_probe", "connected_nodes", &[], OP_TIMEOUT)
+                .await
+        })
+        .await
+        .expect("on() reaches a running member")
+        .expect("connected_nodes/0 evaluates on the member");
+    peers.sort();
+    peers
+        .into_iter()
+        .map(|peer| peer.as_str().to_owned())
+        .collect()
+}
+
+/// Poll `node`'s peer view until it equals `expected` or the deadline elapses.
+async fn await_view(cluster: &TestCluster, node: &str, expected: &[&str]) {
+    let mut expected = expected
+        .iter()
+        .map(|peer| (*peer).to_owned())
+        .collect::<Vec<_>>();
+    expected.sort();
+    let deadline = std::time::Instant::now() + CONVERGE_DEADLINE;
+    loop {
+        let observed = connected(cluster, node).await;
+        if observed == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{node} never converged: expected {expected:?}, last saw {observed:?}"
+        );
+        tokio::time::sleep(CONVERGE_POLL).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
+    let probe = ProbeLibrary::stage();
+    let mut cluster = TestCluster::config()
+        .node_with("a", probe.member_config())
+        .node_with("b", probe.member_config())
+        .node_with("c", probe.member_config())
+        .start()
+        .await
+        .expect("three-node cluster starts as a full mesh");
+
+    // Startup is verified: every member already sees the other two.
+    assert_eq!(
+        connected(&cluster, "a").await,
+        ["b@127.0.0.1", "c@127.0.0.1"]
+    );
+    assert_eq!(
+        connected(&cluster, "b").await,
+        ["a@127.0.0.1", "c@127.0.0.1"]
+    );
+    assert_eq!(
+        connected(&cluster, "c").await,
+        ["a@127.0.0.1", "b@127.0.0.1"]
+    );
+
+    // Kill b. The survivors observe it leave the mesh (partition_heal proof #1:
+    // nodedown -> drops from nodes()). b itself is down.
+    cluster.kill("b").await.expect("b is killed");
+    assert!(!cluster.is_running("b"));
+    await_view(&cluster, "a", &["c@127.0.0.1"]).await;
+    await_view(&cluster, "c", &["a@127.0.0.1"]).await;
+
+    // A hook against the downed member is a typed error, not a torn read.
+    let down = cluster
+        .on("b", |handle| async move { handle.name() })
+        .await
+        .expect_err("b is down");
+    assert!(matches!(down, TestClusterError::MemberDown { .. }));
+
+    // Restart b under the same node name (local takeover). The mesh reforms:
+    // survivors observe it rejoin (partition_heal proofs #4/#5: nodeup ->
+    // reappears in nodes() with the same identity).
+    cluster.restart("b").await.expect("b restarts and rejoins");
+    assert!(cluster.is_running("b"));
+    await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
+    await_view(&cluster, "b", &["a@127.0.0.1", "c@127.0.0.1"]).await;
+    await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
+
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_off_cluster_refuses_every_hook() {
+    let mut cluster = TestCluster::config()
+        .test_capability(false)
+        .node("solo")
+        .start()
+        .await
+        .expect("a capability-off cluster still boots");
+
+    assert!(!cluster.has_test_capability());
+
+    let on_err = cluster
+        .on("solo", |handle| async move { handle.name() })
+        .await
+        .expect_err("on() is gated");
+    assert!(matches!(on_err, TestClusterError::CapabilityRequired));
+
+    let kill_err = cluster.kill("solo").await.expect_err("kill() is gated");
+    assert!(matches!(kill_err, TestClusterError::CapabilityRequired));
+
+    let restart_err = cluster
+        .restart("solo")
+        .await
+        .expect_err("restart() is gated");
+    assert!(matches!(restart_err, TestClusterError::CapabilityRequired));
+
+    cluster.stop().await;
+}

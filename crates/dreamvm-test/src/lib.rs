@@ -91,13 +91,17 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_code_server::{CodePath, CodePathSources};
 
+mod cluster;
 mod live;
 mod source;
 mod stub;
 
+pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
 pub use dreamvm::{Term, VmError};
 /// Structured failure from an eval performed through [`LiveVm`].
 pub use dreamvm_host_runtime::EvalError;
+/// Per-member VM configuration for [`TestClusterConfig::node_with`].
+pub use dreamvm_host_runtime::VmConfig;
 /// Host handles exposed by [`LiveVm`] and [`stub_server`].
 pub use dreamvm_host_runtime::{Node, ProcessHandle};
 /// Associate a typed request with the reply its server returns.
@@ -110,7 +114,7 @@ pub use dreamvm_test_harness::OracleParseError;
 pub use dreamvm_test_macro::test;
 /// Canonical BEAM identities returned by [`LiveVm::sink`] and
 /// [`LiveVm::sink_pid`].
-pub use erly_symbols::{Atom, Pid};
+pub use erly_symbols::{Atom, NodeName, Pid};
 /// A persistent VM for process and message tests.
 pub use live::LiveVm;
 /// A module compiled from inline Erlang source.

@@ -258,6 +258,22 @@ connection loss is still recorded by each coordinator, but the cluster does
 not run `reconnect_dropped` or a periodic seed sweep. Production discovery and
 healing cadence require an explicit higher-level policy.
 
+`LocalCluster` also exposes a per-member failover primitive. `kill`
+(`kill_blocking`) gracefully stops one member's VM while retaining its declared
+`VmConfig`: its peers observe an ordinary `nodedown` and its node name is
+released from the shared EPMD, so the member's identity is free for a
+same-identity restart. `restart` (`restart_blocking`) boots a fresh incarnation
+from that retained config against the surviving cluster's shared Tokio runtime
+and EPMD lease, re-registers under the same node name (local takeover), dials
+every currently-running member, and returns only after the full mesh is visible
+to every member again. `node` returns `None` for a downed member and
+`is_member_running` distinguishes down members from unknown names.
+`LocalClusterMemberError` reports an unknown member, an already-down kill, an
+already-running restart, a restart boot/connect/convergence failure, or a
+cancelled or panicked blocking task. This is a deterministic in-process member
+stop, not wire-level fault injection; corrupting or delaying live links belongs
+to the distribution transport hook, not this facade.
+
 ### Drive loop and routing
 
 `drive_scheduler_once` is the normal runtime drive step. Call it between bounded
@@ -352,8 +368,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
   `epmd_module` through the application facade; those remain lower-level
   `DreamNode` capabilities until a coherent public configuration needs them.
 - `LocalCluster` is deliberately a full mesh. Sparse or dynamic topology,
-  membership changes, and automatic reconnect policy are not part of this
-  facade.
+  adding or removing declared members after startup, and automatic reconnect
+  policy are not part of this facade. Taking a declared member down and
+  restarting it under the same identity is supported (`kill` / `restart`); a
+  restart re-forms the full mesh among the members that are running.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
   cluster, and a cookie or distribution TLS certificate is not per-service
   authorization.

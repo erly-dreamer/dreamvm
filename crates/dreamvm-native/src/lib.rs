@@ -468,8 +468,8 @@ pub mod embed {
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
         BeamBootErrorNodeExt, EpmdOwnership, EpmdStartError, EpmdStrategy, LocalCluster,
-        LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
-        NodeCoordError, VmConfigNodeExt,
+        LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError, NamedNodeBootError,
+        NamedNodeConfig, NodeCoordError, VmConfigNodeExt,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_process::SpawnLimitError;

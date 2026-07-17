@@ -44,7 +44,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (195 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (196 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -149,7 +149,7 @@ The named modules below remain the complete facade.
 | `encode_return` | `dreamvm-nif` |
 | `register_nif_interception` | `dreamvm-code-server` |
 
-### `dreamvm_native::embed` -- tier `experimental` (42 items)
+### `dreamvm_native::embed` -- tier `experimental` (43 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -176,6 +176,7 @@ The named modules below remain the complete facade.
 | `EpmdStrategy` | `dreamvm-node` |
 | `LocalCluster` | `dreamvm-node` |
 | `LocalClusterConfig` | `dreamvm-node` |
+| `LocalClusterMemberError` | `dreamvm-node` |
 | `LocalClusterStartError` | `dreamvm-node` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
 | `NamedNodeBootError` | `dreamvm-node` |

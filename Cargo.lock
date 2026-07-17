@@ -2347,6 +2347,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",
+ "dreamvm-node",
  "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
@@ -2358,6 +2359,7 @@ dependencies = [
  "dreamvm-test-macro",
  "dreamvm-test-toolchain",
  "erly-symbols",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
