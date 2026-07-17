@@ -72,6 +72,21 @@ fn bool_atom(t: &dreamvm_term::Term) -> bool {
     }
 }
 
+fn proper_list_len(term: &dreamvm_term::Term) -> usize {
+    let mut current = term;
+    let mut count = 0usize;
+    loop {
+        match current.view() {
+            ReprView::Nil => return count,
+            ReprView::Cons(_, tail) => {
+                count += 1;
+                current = tail;
+            }
+            other => panic!("expected proper list, got {other:?}"),
+        }
+    }
+}
+
 /// The reduction-count delta over a 10x-larger input must grow by a clear
 /// margin for every converted BIF. A flat cost would make the deltas roughly
 /// equal (the loop's own baseline reductions are identical); the proportional
@@ -133,6 +148,51 @@ fn proportional_bif_loop_yields_to_sibling() {
          monopolised the scheduler (pre-Gap-B flat-cost behaviour)",
         int(&e[1])
     );
+}
+
+/// The direct boundary test establishes that `lists:reverse/1` yields in-call;
+/// this real-bytecode probe verifies scheduler resumption of its retained input
+/// and accumulator while a sibling remains runnable.
+#[test]
+fn yielding_reverse_interleaves_and_completes() {
+    let vm = build_vm();
+    let element = dreamvm_term::Term::int(1);
+    let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(element.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "reverse_interleave", &[list])
+        .expect("large reverse/1 completes");
+    let values = tuple(&result);
+    assert_eq!(int(&values[0]), 1);
+    assert!(
+        int(&values[1]) > 0,
+        "the installed reverse continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_reverse_preserves_tail_return_and_late_badarg() {
+    let vm = build_vm();
+    let element = dreamvm_term::Term::int(1);
+    let proper = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(element.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "reverse_tail", &[proper])
+        .expect("multi-slice reverse completes through tail position");
+    assert_eq!(proper_list_len(&result), 200_000);
+
+    let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
+        dreamvm_term::Term::cons(element.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "reverse_catch", &[improper])
+        .expect("late improper-tail exception re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
 }
 
 /// Once the direct continuation contract has established that a large miss

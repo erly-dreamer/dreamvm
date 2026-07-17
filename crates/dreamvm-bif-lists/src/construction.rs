@@ -3,7 +3,10 @@
 //! `last/1`, `nth/2`, `nthtail/2`, `prefix/2`, `suffix/2`,
 //! `subtract/2`, `delete/2`, `droplast/1`, `duplicate/2`.
 
-use dreamvm_error::Exception;
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use num_bigint::BigInt as NumBigInt;
 
@@ -207,16 +210,11 @@ pub(crate) fn value_atom_term() -> Term {
 // Reduction cost constants
 // ---------------------------------------------------------------------------
 //
-// The classically-*trapping* lists BIFs -- the ones OTP charges proportional
-// to input size and traps/reschedules on (`reverse/1,2`, `member/2`,
-// `subtract/2`/`--`, `++`/`append`, `length/1`) -- now declare a
-// size-proportional `#[bif(cost = "len(argN) / D")]` cost (K3 Gap B,
-// `docs/design/reduction-cost-model.md`), matching OTP's `*_PER_RED` divisors.
-// That cost flows through the `#[bif]` `cost_fn` dispatch path, so DREAM's
-// `process_info(reductions)` grows with the list size and the process yields
-// like C BEAM. Per the Gap C decision DREAM charges proportionally *after* the
-// call rather than slicing+trapping mid-call; the scheduling effect (yield +
-// reschedule) is preserved via the negative-`fcalls` carry.
+// The classically-*trapping* lists BIFs follow two scheduler shapes.
+// `reverse/1,2` and `member/2` retain process-owned continuation state and
+// charge completed slices. Other proportional operations still declare a
+// `#[bif(cost = "len(argN) / D")]` cost (K3 Gap B,
+// `docs/design/reduction-cost-model.md`) and carry post-return reduction debt.
 //
 // The constant below is the residual flat charge for the *non-trapping* linear
 // lists BIFs (`flatten/1`, `last/1`, `min/1`, `delete/2`, ...) -- the ones OTP
@@ -226,8 +224,8 @@ pub(crate) fn value_atom_term() -> Term {
 // live reduction charge is the `#[bif]` `cost_fn`, not the registry field.)
 
 /// Flat reduction charge for the non-trapping O(n) linear list-traversal BIFs.
-/// The size-proportional trapping BIFs use a `len(argN) / D` cost instead; see
-/// the module note above.
+/// Other linear BIFs use a continuation or `len(argN) / D`; see the module
+/// note above.
 pub(crate) const LISTS_LINEAR_COST: u32 = 3;
 
 /// Flat reduction charge for O(n log n) sort BIFs. See the module note above.
@@ -246,25 +244,97 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 ///
 /// BEAM `bif.tab` line 435: `bif lists:reverse/2`.
 ///
-/// Cost is size-proportional (K3 Gap B): OTP `lists_reverse_alloc`
-/// (`erl_bif_lists.c:1147`) charges `CELLS_PER_RED = 40` cells per reduction
-/// and traps (`BIF_TRAP2`) when it cannot finish in budget. `len(arg1)` is the
-/// reversed list's cons-cell count, the cost driver (the appended tail is O(1)).
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 2, cost = "len(arg1) / 40")]
-pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
-    // Walk list, collecting head elements; terminate at Nil and prepend tail.
-    let mut acc = tail;
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok(acc),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, rest) = (cell_h, cell_t);
-                acc = Term::cons(head, acc);
-                cur = rest;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+/// OTP `lists_reverse_alloc` (`erl_bif_lists.c:1147`) charges
+/// `CELLS_PER_RED = 40` and traps with the remaining input plus accumulated
+/// output. DREAM retains those terms in a process-owned continuation and
+/// bounds each activation to one 4,000-reduction slice (160,000 cells).
+#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 2, cost = 1)]
+pub fn bif_reverse_2(list: Term, tail: Term) -> Result<NativeOutcome, Exception> {
+    Ok(start_reverse(list, tail))
+}
+
+const REVERSE_CELLS_PER_REDUCTION: usize = 40;
+const REVERSE_REDUCTIONS_PER_SLICE: usize = 4_000;
+const REVERSE_CELLS_PER_SLICE: usize = REVERSE_CELLS_PER_REDUCTION * REVERSE_REDUCTIONS_PER_SLICE;
+
+fn start_reverse(list: Term, acc: Term) -> NativeOutcome {
+    let mut continuation = Box::new(ReverseContinuation { list, acc });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
         }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct ReverseContinuation {
+    list: Term,
+    acc: Term,
+}
+
+impl ReverseContinuation {
+    fn reductions_for(cells: usize) -> u32 {
+        (cells / REVERSE_CELLS_PER_REDUCTION)
+            .try_into()
+            .expect("one reverse slice is bounded to 4,000 reductions")
+    }
+}
+
+impl YieldingBifContinuation for ReverseContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        for scanned in 0..REVERSE_CELLS_PER_SLICE {
+            let current = std::mem::replace(&mut self.list, Term::nil());
+            match current.into_repr_owned() {
+                ReprOwned::Nil => {
+                    return YieldingBifStep::Complete {
+                        result: Ok(std::mem::replace(&mut self.acc, Term::nil())),
+                        reductions: Self::reductions_for(scanned),
+                    };
+                }
+                ReprOwned::Cons(head, tail) => {
+                    let acc = std::mem::replace(&mut self.acc, Term::nil());
+                    self.acc = Term::cons(head, acc);
+                    self.list = tail;
+                }
+                other => {
+                    self.list = Term::from_repr_owned(other);
+                    return YieldingBifStep::Complete {
+                        result: Err(Exception::badarg_no_interner()),
+                        reductions: Self::reductions_for(scanned),
+                    };
+                }
+            }
+        }
+
+        let result = match self.list.view() {
+            ReprView::Nil => Some(Ok(std::mem::replace(&mut self.acc, Term::nil()))),
+            ReprView::Cons(_, _) => None,
+            _ => Some(Err(Exception::badarg_no_interner())),
+        };
+        match result {
+            Some(result) => YieldingBifStep::Complete {
+                result,
+                reductions: REVERSE_REDUCTIONS_PER_SLICE as u32,
+            },
+            None => YieldingBifStep::Yielded {
+                reductions: REVERSE_REDUCTIONS_PER_SLICE as u32,
+            },
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.list, &mut self.acc].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
     }
 }
 
@@ -294,20 +364,22 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
 ///   on the non-list `L`.
 /// - A proper list reverses normally.
 ///
-/// Cost is size-proportional (K3 Gap B): like `reverse/2` it charges
-/// `len(arg1) / 40` (OTP `CELLS_PER_RED = 40`, `erl_bif_lists.c:1147`).
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = "len(arg1) / 40")]
-pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
+/// Inputs of two or more cells delegate to the same bounded state machine as
+/// `reverse/2`, after preserving these Erlang clause-specific edge cases.
+#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 1)]
+pub fn bif_reverse_1(list: Term) -> Result<NativeOutcome, Exception> {
     // Clause 1: reverse([]) -> [].
     let (first, rest) = match list.into_repr_owned() {
-        ReprOwned::Nil => return Ok(Term::nil()),
+        ReprOwned::Nil => return Ok(NativeOutcome::Return(Term::nil())),
         ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
         // Non-list argument matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
     };
     // Clause 2: reverse([_]) -> [_] (single element, proper tail).
     let (second, tail) = match rest.into_repr_owned() {
-        ReprOwned::Nil => return Ok(Term::cons(first, Term::nil())),
+        ReprOwned::Nil => {
+            return Ok(NativeOutcome::Return(Term::cons(first, Term::nil())));
+        }
         ReprOwned::Cons(cell_h, cell_t) => (cell_h, cell_t),
         // Single-element improper list `[X | Y]` matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
@@ -315,7 +387,7 @@ pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
     // Clauses 3 + 4: 2+ elements. `[A, B]` -> `[B, A]`; `[A, B | L]` ->
     // reverse(L, [B, A]). reverse/2 raises `badarg` on an improper `L`.
     let acc = Term::cons(second, Term::cons(first, Term::nil()));
-    bif_reverse_2_inner(tail, acc)
+    Ok(start_reverse(tail, acc))
 }
 
 // ---------------------------------------------------------------------------

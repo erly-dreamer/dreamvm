@@ -38,6 +38,7 @@
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
+         reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
          member_interleave/1, member_tail/2, member_catch/2,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
@@ -145,6 +146,31 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% Exercise a large lists:reverse/1 through the real scheduler while a sibling
+%% remains runnable. The direct Rust continuation test separately pins that
+%% reverse/1 itself yields; this fixture proves the installed input/accumulator
+%% state resumes to completion and permits sibling progress.
+reverse_interleave(List) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:reverse(List),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {hd(Result), drain_markers(0)}.
+
+%% Tail-position and late-error probes cross a reverse continuation boundary.
+reverse_tail(List) ->
+    lists:reverse(List).
+
+reverse_catch(List) ->
+    try lists:reverse(List) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
     end.
 
 %% Exercise a large lists:keyfind/3 miss through the real scheduler while a

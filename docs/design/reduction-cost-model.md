@@ -87,7 +87,6 @@ Current source-backed dynamic charges include:
 | --- | --- |
 | `erlang:length/1` | `len(arg1) / 16` |
 | `erlang:++/2`, `lists:append/1,2` | `len(arg1) / 32` |
-| `lists:reverse/1,2` | `len(arg1) / 40` |
 | `lists:subtract/2`, `erlang:--/2` | `len(arg1) / 32` |
 | `erlang:list_to_binary/1` | `len(arg1) / 8` |
 | `erlang:binary_to_list/1` | `len(arg1) / 256` |
@@ -198,9 +197,11 @@ turn scans at most 64,000 cons cells, retaining the searched term and unvisited
 tail as GC roots. One exact comparison remains indivisible, matching OTP's
 `eq()` call inside the bounded spine loop. `lists:keyfind/3` scans at most
 40,000 cells per activation, retaining its key and unvisited tail as GC roots;
-matching one structural key remains indivisible as in OTP. New unbounded
-operations should use this protocol when their state can be made explicit and
-fully rooted.
+matching one structural key remains indivisible as in OTP.
+`lists:reverse/1,2` retain the remaining input and accumulated output as roots
+and process at most 160,000 cells per activation under OTP's
+40-cells-per-reduction allocation-path rule. New unbounded operations should
+use this protocol when their state can be made explicit and fully rooted.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime

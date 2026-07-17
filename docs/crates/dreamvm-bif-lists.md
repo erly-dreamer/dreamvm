@@ -94,6 +94,9 @@ The verification layers answer different questions:
 - `dreamvm-bif-lists/tests/keyfind_continuation.rs` pins OTP's 40,000-cell
   `keyfind/3` activation bound; the real-bytecode reduction-cost suite covers
   scheduled resumption, a late match, and an improper-tail error.
+- `dreamvm-bif-lists/tests/reverse_continuation.rs` pins the 160,000-cell
+  `reverse/2` bound and the `reverse/1` clause handoff; the real-bytecode suite
+  covers scheduled resumption, tail return, and a late `badarg`.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are reference inputs; the full-VM tests
   own DREAM execution because adding the interpreter as this crate's dev
@@ -115,6 +118,10 @@ term comparison remains indivisible, as it is inside OTP's bounded loop.
 cells per activation, matching OTP's `10 * CONTEXT_REDS` bound. Completed
 partial slices keep OTP's fixed-cost behavior; exhausting a slice charges the
 full 4,000 reductions. One structural key comparison remains indivisible.
+`reverse/1,2` retain the remaining input and accumulated output as their two
+GC roots and build at most 160,000 result cells per activation, following OTP's
+40-cells-per-reduction allocation path. `reverse/1` preserves the stdlib's
+empty, singleton, and two-cell clause semantics before entering that state.
 
 `benches/lists_search.rs` measures search, delete, subtraction, and key
 mutation through `BifTable::dispatch` for representative list sizes. No-op
