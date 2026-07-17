@@ -1258,7 +1258,6 @@ main(_) ->
          socket:supports(unknown),
          socket:supports(options, unknown),
          socket:is_supported(ipv6),
-         socket:is_supported(sctp),
          socket:is_supported(protocols),
          socket:is_supported(protocols, tcp),
          socket:is_supported(protocols, udp),
@@ -1267,6 +1266,10 @@ main(_) ->
          socket:is_supported(options, {otp, domain}),
          socket:is_supported(msg_flags, unknown)},
     io:format("supports_common=~0p~n", [Common]),
+    %% is_supported(sctp) is a BUILD capability of the host's OTP compile
+    %% (libsctp present or not), not a version contract; print it on its
+    %% own line so the strict differential stays build-independent.
+    io:format("supports_sctp=~0p~n", [socket:is_supported(sctp)]),
     True = fun(L) -> lists:sort([K || {K, true} <- L]) end,
     DreamContract =
         {{socket:is_supported(ipv6), socket:is_supported(local),
@@ -2024,14 +2027,32 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let dream = dream_line(&script, "supports_common=");
     let dream_contract = dream_line(&script, "dream_contract=");
 
+    let otp_sctp = otp_line(&otp_root, &script, "supports_sctp=");
+    let dream_sctp = dream_line(&script, "supports_sctp=");
+
     let common = otp.as_deref().expect("OTP must print capability contract");
     assert!(
-        common.contains(",true,false,true,true,true,false,true,false,false}"),
+        common.contains(",true,true,true,true,false,true,false,false}"),
         "sanity: OTP representative capability answers changed: {common}"
     );
     assert_eq!(
         dream, otp,
         "DREAM socket capability query shapes/common answers diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+    // is_supported(sctp) tracks the host OTP's build capability (libsctp at
+    // compile time), not the 29.0.1 version contract; DREAM stays `false`
+    // until the backlog's triggered gen_sctp work activates.
+    assert!(
+        matches!(
+            otp_sctp.as_deref(),
+            Some("supports_sctp=true") | Some("supports_sctp=false")
+        ),
+        "sanity: OTP sctp support answer has an unexpected shape: {otp_sctp:?}"
+    );
+    assert_eq!(
+        dream_sctp.as_deref(),
+        Some("supports_sctp=false"),
+        "DREAM must not advertise sctp support"
     );
     let reuseport = cfg!(all(
         unix,
