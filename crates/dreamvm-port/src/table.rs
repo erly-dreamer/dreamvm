@@ -2,17 +2,15 @@
 //!
 //! The table is a plain scheduler-owned `HashMap<u64, Port>` with no concurrent
 //! access. The key is the port's numeric `id` field from `erly_symbols::Port`
-//! (`Port::id() -> u64`). This matches the shape of `ProcessTable` -- a local
-//! ID space, no distribution at v0.3.
+//! (`Port::id() -> u64`). This matches the scheduler-owned shape of
+//! `ProcessTable`; ports remain local to their VM.
 //!
 //! ## Owner-exit handling
 //!
 //! When a process exits, `close_ports_for_owner(owner)` must be called.
 //! The method iterates the table, collects all ports owned by the given
-//! process, closes their port-side streams, and returns
-//! a list of `(ErlPort, ErlPid)` pairs for the caller to deposit `{Port, closed}`
-//! messages into the owner's mailbox -- which the owner can no longer receive,
-//! but the protocol requires the delivery attempt per OTP semantics.
+//! process, closes their port-side streams, and returns the affected port and
+//! owner identities so the scheduler can finish the protocol cleanup.
 //!
 //! The port owner is stored as a full `erly_symbols::Pid` (ADR 0004: identity
 //! lives in erly-symbols). This allows `port_info(Port, connected)` to return

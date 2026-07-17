@@ -1,25 +1,17 @@
-//! `dreamvm-port`: Erlang Port driver mechanism for DREAM.
+//! Erlang ports for child processes, inherited descriptors, and DREAM's
+//! built-in port drivers.
 //!
-//! ## What this crate is
+//! [`PortTable`] is the scheduler-owned runtime state. It coordinates canonical
+//! port identities, asynchronous child I/O, owner cleanup, port data, limits,
+//! and introspection. [`Port`] represents an OS-backed port; [`RamFilePort`] and
+//! [`IpTracerPort`] provide the linked-in drivers required by OTP applications.
 //!
-//! Implements the Erlang Port mechanism: an OS-process or pipe wrapper exposed
-//! to Erlang code as a Pid-like identifier. Implements `open_port/2` for the
-//! `{spawn, Cmd}` and `{spawn_executable, Path}` port types, plus
-//! `port_command/2`, `port_close/1`, and `port_info/1-2`.
+//! Live port BIFs need scheduler context and are dispatched by the interpreter.
+//! [`BIF_REGISTRY`] keeps their MFAs available to workspace inventory and
+//! resolution tooling.
 //!
-//! ## OTP citations
-//!
-//! - `open_port/2`: `erts/preloaded/src/erlang.erl` line 7960.
-//! - Port message shapes `{Port, {data, Data}}`, `{Port, eof}`,
-//!   `{Port, closed}`, `{Port, {exit_status, N}}`:
-//!   `erts/emulator/beam/io.c` `deliver_read_message` line 3353.
-//! - `port_command/2`: `erts/preloaded/src/erlang.erl` line 11944.
-//! - `port_close/1`: `erts/preloaded/src/erlang.erl` line 12105.
-//! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` line 12248.
-//!
-//! ## Scope doc
-//!
-//! `docs/crates/dreamvm-port.md`.
+//! See `docs/crates/dreamvm-port.md` for supported operations, runtime behavior,
+//! and compatibility limits.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

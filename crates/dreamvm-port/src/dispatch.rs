@@ -158,9 +158,9 @@ impl BifTable {
 
     /// Dispatch a BIF call by [`BifRef`].
     ///
-    /// **v0.3 note**: port BIFs cannot be dispatched through this path; the
-    /// stubs always return `error:badarg`.  Real dispatch is out-of-band via
-    /// `PortTable` methods.
+    /// Port BIFs cannot be dispatched through this context-free path; the
+    /// stubs return `error:badarg`. Live calls use the interpreter's
+    /// scheduler-aware port intercept.
     pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> dreamvm_error::NativeOutcome {
         // Out-of-range BifRef is a caller bug at a protocol boundary; return
         // badarg rather than panic (stewardship resilience principle:
