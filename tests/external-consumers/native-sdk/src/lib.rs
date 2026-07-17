@@ -693,6 +693,16 @@ pub fn binary_wrapper_contract(
     ))
 }
 
+/// Byte wrapper maps accept borrowed slices without allocating lookup keys.
+pub fn lookup_byte_wrappers<'a>(
+    binaries: &'a std::collections::HashMap<Bytes, u64>,
+    byte_lists: &'a std::collections::HashMap<ByteList, u64>,
+    iodata: &'a std::collections::HashMap<IoData, u64>,
+    key: &[u8],
+) -> [Option<&'a u64>; 3] {
+    [binaries.get(key), byte_lists.get(key), iodata.get(key)]
+}
+
 #[beam_module("erlang")]
 pub mod beam {
     #[import]
@@ -1442,11 +1452,12 @@ mod tests {
     use crate::{
         ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
         binary_wrapper_contract, borrow_open_envelope, compare_borrowed_terms,
-        index_node_destinations, is_first_row_value, unique_borrowed_terms, unique_terms,
+        index_node_destinations, is_first_row_value, lookup_byte_wrappers, unique_borrowed_terms,
+        unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
-    use sdk::codec::ConvError;
+    use sdk::codec::{ConvError, IoData};
     use sdk::config::{AppEnvError, AppEnvLookupError};
     use sdk::embed::{
         ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
@@ -1521,6 +1532,27 @@ mod tests {
                 binary: Bytes::from(source.clone()),
                 byte_list: source,
             })
+        );
+    }
+
+    #[test]
+    fn byte_wrapper_maps_accept_borrowed_slice_keys() {
+        let key = b"dream".to_vec();
+        let iodata = OwnedTerm::encode_owned(ByteList::from(key.clone()))
+            .decode::<IoData>()
+            .expect("byte list is iodata");
+        let binaries = std::collections::HashMap::from([(Bytes::from(key.clone()), 1)]);
+        let byte_lists =
+            std::collections::HashMap::from([(ByteList::from(key.clone()), 2)]);
+        let iodata = std::collections::HashMap::from([(iodata, 3)]);
+
+        assert_eq!(
+            lookup_byte_wrappers(&binaries, &byte_lists, &iodata, b"dream"),
+            [Some(&1), Some(&2), Some(&3)]
+        );
+        assert_eq!(
+            lookup_byte_wrappers(&binaries, &byte_lists, &iodata, b"awake"),
+            [None, None, None]
         );
     }
 

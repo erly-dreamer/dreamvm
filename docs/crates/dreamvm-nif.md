@@ -46,10 +46,12 @@ cannot depend on the SDK facade.
   list of byte integers. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list. A
   derived field containing `Vec<u8>` requires `#[term(byte_list)]` to confirm
   that the integer-list shape is intentional; `Bytes` remains the only owned
-  binary codec.
+  binary codec. Both wrappers implement `Borrow<[u8]>`, so maps and sets can be
+  queried with a byte slice without allocating a wrapper key.
 - `IoData` decodes binaries, byte lists, and nested iodata into a flattened
   buffer exposed through slice traits and `into_vec`. `into_bytes` moves that
-  flattened buffer into the encodable binary type without copying it.
+  flattened buffer into the encodable binary type without copying it. It uses
+  the same borrowed-slice collection lookup as the owned byte wrappers.
 - `Resource<T>` and the resource derives expose typed native resources.
 - `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
   typed codec. Application code normally imports them through `dreamvm-native`.

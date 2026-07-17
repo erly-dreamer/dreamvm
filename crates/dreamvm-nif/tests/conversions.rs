@@ -1303,6 +1303,20 @@ fn iodata_borrows_like_bytes_and_moves_into_an_encodable_binary() {
 }
 
 #[test]
+fn byte_wrapper_maps_accept_borrowed_slice_keys() {
+    let key = b"dream".to_vec();
+    let iodata =
+        IoData::decode(TermRef::new(&Term::binary(key.clone()))).expect("binary is iodata");
+    let binaries = HashMap::from([(Bytes::from(key.clone()), 1)]);
+    let byte_lists = HashMap::from([(ByteList::from(key), 2)]);
+    let iodata = HashMap::from([(iodata, 3)]);
+
+    assert_eq!(binaries.get(b"dream".as_slice()), Some(&1));
+    assert_eq!(byte_lists.get(b"dream".as_slice()), Some(&2));
+    assert_eq!(iodata.get(b"dream".as_slice()), Some(&3));
+}
+
+#[test]
 fn iodata_rejects_bad_bytes_and_improper_tails() {
     // An integer element outside 0..=255.
     let t = cons_list(vec![256i64.to_term()], Term::nil());

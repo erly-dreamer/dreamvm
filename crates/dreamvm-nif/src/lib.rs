@@ -1029,8 +1029,9 @@ where
 /// `Vec<u8>`, which is the proper-list container (`[b0, b1, ...]`). By-value
 /// encoding avoids cloning the buffer before DREAM constructs the term binary.
 /// Use [`Bytes::as_slice`], [`AsRef<[u8]>`](AsRef), or dereferencing to inspect
-/// the contents, and [`Bytes::into_vec`] when ownership of a `Vec<u8>` is
-/// needed.
+/// the contents. [`Borrow<[u8]>`](std::borrow::Borrow) also permits borrowed
+/// slice lookup in maps and sets keyed by `Bytes`. Use [`Bytes::into_vec`] when
+/// ownership of a `Vec<u8>` is needed.
 ///
 /// Derived protocols require an explicit marker for the less-common byte-list
 /// shape:
@@ -1096,6 +1097,13 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
+impl std::borrow::Borrow<[u8]> for Bytes {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl Decode for Bytes {
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
@@ -1127,7 +1135,8 @@ impl Encode for Bytes {
 /// import, and application-environment signatures. Use [`Bytes`] when the
 /// wire value is a binary. Ordinary `Vec<T>` remains the generic proper-list
 /// codec; derived fields may instead acknowledge an intentional `Vec<u8>` with
-/// `#[term(byte_list)]`.
+/// `#[term(byte_list)]`. Maps and sets keyed by `ByteList` accept borrowed
+/// byte slices for lookup through [`Borrow<[u8]>`](std::borrow::Borrow).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ByteList(Vec<u8>);
 
@@ -1177,6 +1186,13 @@ impl std::ops::Deref for ByteList {
 impl AsRef<[u8]> for ByteList {
     #[inline]
     fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for ByteList {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
         &self.0
     }
 }
@@ -1563,7 +1579,9 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 /// rather than general iodata. Use [`IoData::as_slice`], [`AsRef<[u8]>`](AsRef),
 /// or dereferencing to inspect the flattened bytes. [`IoData::into_bytes`]
 /// turns the flattened buffer into an encodable binary without copying it;
-/// [`IoData::into_vec`] returns the ordinary Rust buffer instead.
+/// [`IoData::into_vec`] returns the ordinary Rust buffer instead. Maps and
+/// sets keyed by `IoData` accept borrowed byte slices for lookup through
+/// [`Borrow<[u8]>`](std::borrow::Borrow).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct IoData(Vec<u8>);
 
@@ -1601,6 +1619,13 @@ impl std::ops::Deref for IoData {
 impl AsRef<[u8]> for IoData {
     #[inline]
     fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for IoData {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
         &self.0
     }
 }

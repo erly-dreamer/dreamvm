@@ -109,6 +109,8 @@ consumer; it is not a requirement that every public item be glob-importable.
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
   `Decode`, and `DecodeRef` facade paths and their derive macros. Derived
   `Vec<u8>` fields require `#[term(byte_list)]`; binary fields use `Bytes`.
+  Maps and sets keyed by `Bytes`, `ByteList`, or flattened `IoData` accept a
+  borrowed byte slice for lookup without allocating another wrapper.
   `TermRef<'a>` composes inside borrowed derives for an intentionally open
   field and compares or hashes without detaching, while `OwnedTerm` is the
   retention and cross-suspension form. Both use exact BEAM term identity;

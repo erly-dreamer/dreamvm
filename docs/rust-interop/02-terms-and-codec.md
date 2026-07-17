@@ -196,6 +196,17 @@ acknowledgement.
 
 Read the buffer through `as_slice()`, `AsRef<[u8]>`, or dereferencing. Use
 `into_vec()` when the next operation should take ownership of the bytes.
+`Bytes` and `ByteList` also implement `Borrow<[u8]>`, so a map or set keyed by
+either wrapper can be queried with an existing byte slice:
+
+```rust
+use std::collections::HashMap;
+
+use dreamvm_native::codec::Bytes;
+
+let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
+assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
+```
 
 Use `String` for an owned UTF-8 binary. Decoding either `Bytes` or `String`
 copies the binary into Rust-owned storage. Use `DecodeRef` with `&[u8]` or
@@ -312,7 +323,8 @@ fn consume(body: IoData) -> Vec<u8> {
 ```
 
 Use `as_slice()`, `AsRef<[u8]>`, or dereferencing when the consumer only needs
-to borrow the flattened bytes. When a function accepts iodata and returns one
+to borrow the flattened bytes. `IoData` also supports the borrowed-slice map
+and set lookup shown above. When a function accepts iodata and returns one
 binary, `into_bytes()` moves the flattened allocation into the binary wrapper:
 
 ```rust

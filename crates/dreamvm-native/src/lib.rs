@@ -251,8 +251,9 @@ pub mod codec {
     //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
     //! protocol expects a binary. Use [`ByteList`] in a typed boundary
     //! signature, or `#[term(byte_list)]` on a derived field, so the list shape
-    //! is intentional. [`IoData`]
-    //! flattens iodata during decode and can move that buffer into [`Bytes`].
+    //! is intentional. [`IoData`] flattens iodata during decode and can move
+    //! that buffer into [`Bytes`]. All three owned byte wrappers support
+    //! borrowed `&[u8]` lookup when used as map or set keys.
     //! [`TermRef`] provides a borrowed view for [`DecodeRef`] and supports
     //! exact comparison or collection lookup without detaching the value.
     //! [`OwnedTerm`] carries an arbitrary detached term across threads or
