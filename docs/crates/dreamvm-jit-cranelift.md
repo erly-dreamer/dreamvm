@@ -103,15 +103,29 @@ Calls use several native shapes:
 - self-tail recursion becomes a native loop;
 - eligible self-recursive, mutually recursive, and tail-cycle groups compile
   as a strongly connected component with explicit yield and unwind state;
-- a head-level cross-module `CallExt` or `CallExtOnly` may call native code when
-  the target is already compiled in the same hook and satisfies the external
-  call contract.
+- a head-level cross-module `CallExt` or `CallExtOnly` resolves through a
+  versioned per-MFA dispatch slot (Gate-2 A0): the site emits the code-load
+  epoch guard, loads the slot's entry word, and calls indirectly through it.
 
-Cross-module lowering is deliberately opportunistic. The callee must be warm
-and resident in the same per-thread JIT module, and each native call site
-checks the VM's code-load epoch before entering it. Nested external calls
-inside an inlined local callee and several recursive or process-dependent
-external targets still use the interpreter.
+Each dispatch slot is an address-stable `{entry, generation}` pair owned by
+the hook's `DispatchTable` (inside its `JitCache`); slots are created on
+first reference and never removed, only reset, because generated code bakes
+slot addresses as immediates. The entry is either a compiled `ext_callable`
+callee (installed when that callee compiles) or the interpreter trampoline,
+a Rust function with the generated-function ABI that returns the deopt
+status -- so a not-yet-compiled or non-`ext_callable` callee routes the
+caller through its ordinary whole-region deopt into the live interpreter,
+and the callee's own warmup later upgrades the slot in place. Caller
+admission therefore no longer depends on the callee's compile state; what
+may be installed into a slot still does (the external-call contract below).
+`generation` records the code-load epoch at install/reset; the per-site
+epoch guard remains the emitted staleness check because it also bounds the
+cross-thread reload observation window. Retirement (deopt demotion) returns
+the slot to the trampoline in the same step as the graveyard move; an epoch
+clear resets every slot under the new generation. Nested external calls
+inside an inlined local callee, recursion-mode call-outs, and several
+recursive or process-dependent external targets still use the interpreter
+or the pre-A0 baked resolution.
 
 ### Process-aware regions
 

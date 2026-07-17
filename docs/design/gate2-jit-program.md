@@ -44,6 +44,21 @@ Three constraints apply to every increment:
 
 ### A0: versioned dispatch slots
 
+**Status: LANDED and measurement-gated PROCEED (2026-07-17).** The slot,
+trampoline, lowering, and correctness matrix are in
+`crates/dreamvm-jit-cranelift` (`src/dispatch.rs` + the slot arms of the
+`CallExt`/`CallExtOnly` lowering; `tests/dispatch_slot.rs`). The interleaved
+counter verdict and the Mix-corpus admissibility count live in
+[the A0 run record](../perf/runs/a0-dispatch-slot-2026-07-17.md): the slot
+indirection measured free against the baked native call (+0.12%
+instructions), staying native through the slot beat the interpreted-caller
+fallback ~3.6x in instructions on the checkpoint workload, and relaxing the
+ext_call boundary alone admits 185 more Mix-corpus body-recursive functions
+(536 -> 721). The pre-A0 baked scheme survives only as the measurement
+control (`DREAM_JIT_EXT_DISPATCH=baked`); delete it when A1 work begins.
+
+The original increment description follows.
+
 Build the smallest persistent, code-generation-aware per-MFA dispatch table.
 A slot must support a compiled entry, an interpreter trampoline, replacement
 with a new code generation, and safe retirement or purge of an old target.
@@ -189,15 +204,15 @@ measured ceiling.
 
 ## Next checkpoint
 
-The next structural checkpoint is A0's bounded measurement and ABI design:
-
-- one versioned per-MFA slot;
-- one interpreter trampoline;
-- one hot caller over a real callee with its own frame;
-- reload and purge correctness; and
-- an interleaved performance and corpus-coverage verdict.
-
-Do not scale the table to universal coverage until that checkpoint is
-positive. Independent work may continue on measured bit-syntax density and
-the process-row program, but the rejected Type-chunk expansion is not an
-active parallel lane.
+A0's bounded measurement and ABI design is DONE and positive (see the A0
+status above and the
+[run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). The next
+structural checkpoint is A1: compiled callers staying native across ordinary
+cross-module calls, judged on real corpus activation -- which requires the
+callee-side liftings A0 deliberately did not touch (callee deopt/heap
+shortfall identifying the callee's module, slot calls under recursion-mode
+bodies, and widening what may be INSTALLED into a slot beyond today's
+`ext_callable` leaves). A1's first act should be deleting the baked
+measurement control. Independent work may continue on measured bit-syntax
+density and the process-row program, but the rejected Type-chunk expansion
+is not an active parallel lane.

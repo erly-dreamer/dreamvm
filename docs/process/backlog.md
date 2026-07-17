@@ -158,7 +158,19 @@ alone.
   [`gate2-jit-program.md`](../design/gate2-jit-program.md), with background in
   [`beamasm-architecture-study.md`](../design/beamasm-architecture-study.md)
   and [`gate2-capability-map.md`](../design/gate2-capability-map.md). The
-  continuation stack remains; BeamAsm does not use stack maps.
+  continuation stack remains; BeamAsm does not use stack maps. A0 (the slot
+  foundation) is landed and measurement-gated PROCEED
+  ([run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)); the next
+  increment is A1, whose first act is deleting the baked measurement-control
+  mode (`DREAM_JIT_EXT_DISPATCH`).
+- **`jit_call_paths` bench `jit_callext/jit` leg panics.** Pre-existing on
+  main (reproduced with main's JIT crate and bench, both dispatch modes):
+  `Vm::call` surfaces `CallError(Yielded { resume_ip: 19 })` when the
+  compiled `jit_callext_a:run/2` self-tail loop yields at the boot-eval
+  seam; the CLI daemon path runs the same loop natively end-to-end
+  (`perf-throughput.sh`). Until fixed, the Part A quiet-host runbook cannot
+  run that leg (`-- --test` panics); all other legs pass. Diagnose the
+  `Vm::call` yield-resume seam for compiled self-tail loops.
 - **Process-row end state.** Follow
   [`process-row-endstate.md`](../design/process-row-endstate.md). Both a boxed
   table and safe by-value checkout/check-in were rejected by matched message
