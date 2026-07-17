@@ -82,6 +82,7 @@ ADR 0029 owns the architecture. Task guides live in
   to a Rust implementation — the inverse of typed imports. Scope the v0.8
   slice to a demo-grade vertical: mount, render+diff, handle_event, server
   push; components/uploads/live-navigation follow the demo's evidence.
+- **Application-scale compilation.** Keep `Node::compile_and_load` small and
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,
   resolve includes through the VM resource view, and load a coherent module
