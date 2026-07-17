@@ -1,11 +1,11 @@
 //! K3 Gap B: size-proportional BIF reduction costs -- differential probe.
 //!
 //! The size-proportional BIFs (`length/1`, `++/2`, `binary_to_list/1`,
-//! `list_to_binary/1`) now charge reductions proportional to their input size
-//! via the cost DSL `len(argN) / D` instead of a flat constant. This pins the
-//! two *observable* properties the reduction-cost-model decided matter -- and
-//! does so by SHAPE (growth slope + yielding), not exact reduction integers,
-//! per `docs/design/reduction-cost-model.md` section 3.2:
+//! `list_to_binary/1`) charge reductions proportional to their input size via
+//! the cost DSL `len(argN) / D`. This pins the two *observable* properties the
+//! reduction-cost model decided matter -- and does so by SHAPE (growth slope +
+//! yielding), not exact reduction integers, per
+//! `docs/design/reduction-cost-model.md` section 3.2:
 //!
 //!   1. SLOPE -- the `process_info(reductions)` delta for a fixed loop of BIF
 //!      calls grows when the input size grows. Run over a 10x-larger input, the
@@ -133,6 +133,69 @@ fn proportional_bif_loop_yields_to_sibling() {
          monopolised the scheduler (pre-Gap-B flat-cost behaviour)",
         int(&e[1])
     );
+}
+
+/// Once the direct continuation contract has established that a large miss
+/// yields in-call, this real-bytecode probe verifies that the scheduler
+/// re-enqueues the process, resumes the retained key/tail state, and permits
+/// sibling progress before the caller continues past `lists:keyfind/3`.
+#[test]
+fn yielding_keyfind_interleaves_and_completes() {
+    let vm = build_vm();
+    let missing = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"missing_keyfind").expect("valid atom"),
+    );
+    let present = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"present_keyfind").expect("valid atom"),
+    );
+    let row = dreamvm_term::Term::tuple(vec![present, dreamvm_term::Term::int(1)]);
+    let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(row.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "keyfind_interleave", &[missing, list])
+        .expect("large keyfind/3 miss completes");
+    let values = tuple(&result);
+    assert!(!bool_atom(&values[0]));
+    assert!(
+        int(&values[1]) > 0,
+        "the installed keyfind continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
+    let vm = build_vm();
+    let target = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"keyfind_target").expect("valid atom"),
+    );
+    let ordinary =
+        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let target_row = dreamvm_term::Term::tuple(vec![target.clone(), dreamvm_term::Term::int(3)]);
+    let proper = (0..100_000).fold(
+        dreamvm_term::Term::cons(target_row, dreamvm_term::Term::nil()),
+        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "keyfind_tail",
+            &[target.clone(), proper],
+        )
+        .expect("late keyfind match completes through tail position");
+    let result_tuple = tuple(&result);
+    assert_eq!(result_tuple[0], target);
+
+    let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
+        dreamvm_term::Term::cons(ordinary.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "keyfind_catch", &[target, improper])
+        .expect("late improper-tail exception re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
 }
 
 /// Once the direct continuation contract has established that a large miss

@@ -38,6 +38,7 @@
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
+         keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
          member_interleave/1, member_tail/2, member_catch/2,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
@@ -144,6 +145,32 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% Exercise a large lists:keyfind/3 miss through the real scheduler while a
+%% sibling remains runnable. The direct Rust continuation test separately pins
+%% that keyfind/3 yields with an unvisited tail; this fixture proves the
+%% installed state resumes to completion and permits sibling progress.
+keyfind_interleave(Key, List) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:keyfind(Key, 1, List),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+%% Tail-position and late-error probes cross several keyfind continuation
+%% slices. They pin ordinary return and exception control flow at completion.
+keyfind_tail(Key, List) ->
+    lists:keyfind(Key, 1, List).
+
+keyfind_catch(Key, List) ->
+    try lists:keyfind(Key, 1, List) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
     end.
 
 %% Exercise a large lists:member/2 miss through the real scheduler while a

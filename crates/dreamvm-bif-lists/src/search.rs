@@ -165,39 +165,103 @@ impl YieldingBifContinuation for MemberContinuation {
 ///
 /// BEAM `bif.tab` line 438: `bif lists:keyfind/3`.
 ///
-/// Perf: streams the cons spine by *borrow* (`view()`) and tests each tuple
-/// in place, returning the first match. The earlier shape called
-/// `term_to_vec(&list)` which materialised a `Vec<Term>` (cloning every
-/// tuple head) before scanning -- an early match still paid the full O(n)
-/// head-clone + Vec push. The streaming scan pays only for the cells it
-/// visits before the match; a miss still walks N but never allocates a Vec
-/// or clones a head.
+/// OTP bounds each activation to `10 * CONTEXT_REDS` cells and traps with the
+/// key, position, and unvisited tail. DREAM mirrors that 40,000-cell bound with
+/// a process-owned continuation. It consumes one cons cell at a time without
+/// materializing an intermediate vector; only the key and remaining list are
+/// term roots, while the validated position is scalar state. OTP charges the
+/// full context only when that bound is exhausted, so completed partial slices
+/// retain the BIF's fixed cost.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keyfind", arity = 3, cost = 3)]
-pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
+pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
-    let mut cur: &Term = &list;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(false_term()),
-            ReprView::Cons(elem, tail) => {
-                match elem.view() {
-                    ReprView::Tuple(v) if v.len() >= n_int => {
-                        if v[n_int - 1].cmp_equiv_eq(&key) {
-                            // Match: clone the tuple on the way out. This is
-                            // the only allocation in the happy path; a miss
-                            // never pays it.
-                            return Ok(elem.clone());
-                        }
-                    }
-                    // Tuple shorter than N, or non-tuple element: skip silently.
-                    // OTP's C implementation only processes `is_tuple(term)`
-                    // elements and ignores everything else without raising.
-                    _ => {}
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+    Ok(start_keyfind(key, n_int, list))
+}
+
+const KEYFIND_REDUCTIONS_PER_SLICE: u32 = 4_000;
+const KEYFIND_CELLS_PER_SLICE: usize = 10 * KEYFIND_REDUCTIONS_PER_SLICE as usize;
+
+fn start_keyfind(key: Term, pos: usize, list: Term) -> NativeOutcome {
+    let mut continuation = Box::new(KeyfindContinuation { key, pos, list });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
         }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct KeyfindContinuation {
+    key: Term,
+    pos: usize,
+    list: Term,
+}
+
+impl YieldingBifContinuation for KeyfindContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        for _ in 0..KEYFIND_CELLS_PER_SLICE {
+            let current = std::mem::replace(&mut self.list, Term::nil());
+            match current.into_repr_owned() {
+                ReprOwned::Nil => {
+                    return YieldingBifStep::Complete {
+                        result: Ok(false_term()),
+                        reductions: 0,
+                    };
+                }
+                ReprOwned::Cons(elem, tail) => {
+                    self.list = tail;
+                    let matches = match elem.view() {
+                        ReprView::Tuple(values) if values.len() >= self.pos => {
+                            values[self.pos - 1].cmp_equiv_eq(&self.key)
+                        }
+                        _ => false,
+                    };
+                    if matches {
+                        return YieldingBifStep::Complete {
+                            result: Ok(elem),
+                            reductions: 0,
+                        };
+                    }
+                }
+                other => {
+                    self.list = Term::from_repr_owned(other);
+                    return YieldingBifStep::Complete {
+                        result: Err(Exception::badarg_no_interner()),
+                        reductions: 0,
+                    };
+                }
+            }
+        }
+
+        let result = match self.list.view() {
+            ReprView::Nil => Some(Ok(false_term())),
+            ReprView::Cons(_, _) => None,
+            _ => Some(Err(Exception::badarg_no_interner())),
+        };
+        match result {
+            Some(result) => YieldingBifStep::Complete {
+                result,
+                reductions: 0,
+            },
+            None => YieldingBifStep::Yielded {
+                reductions: KEYFIND_REDUCTIONS_PER_SLICE,
+            },
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.key, &mut self.list].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
     }
 }
 

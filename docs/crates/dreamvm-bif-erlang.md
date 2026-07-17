@@ -197,6 +197,22 @@ Confirmed parity defects are fixed immediately. Cross-cutting unfinished work
 belongs in the [backlog](../process/backlog.md), not in a per-release diary in
 this scope page.
 
+## Scheduler continuation boundary
+
+Linear BIFs charge work in proportion to the input they inspect, but
+`erlang:length/1` still completes one Rust activation atomically. OTP's
+`erts_trapping_length_1` retains the unvisited tail, count, and original
+argument while yielding after at most 16 cells per remaining reduction.
+
+DREAM cannot honestly return the existing `NativeOutcome::Yielding` from this
+BIF yet because compiled `length/1` uses `gc_bif1`, whose destination may be an
+arbitrary register and whose fail label must handle a late improper tail. The
+current continuation seam resumes only call-form BIFs into `X[0]`; every
+`gc_bif` path explicitly rejects a yielding result. Generalizing it must retain
+the destination, fail label, BIF identity, and original arguments (as GC roots)
+so both guard failure and raised `badarg` metadata remain correct. That generic
+`gc_bif` result context is the next prerequisite before bounding `length/1`.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:

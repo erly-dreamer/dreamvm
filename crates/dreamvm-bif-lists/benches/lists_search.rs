@@ -77,9 +77,10 @@ fn list_from_terms(elems: Vec<Term>) -> Term {
 
 /// Dispatch `lists:Name/Arity` and panic on anything but a normal return.
 ///
-/// The benchmark sizes top out at 1,000 cells, so `lists:member/2` completes
-/// within its first 64,000-cell scheduler slice. The other search BIFs are
-/// currently non-yielding, and none of these well-formed inputs raises.
+/// The benchmark sizes top out at 1,000 cells, so `lists:member/2` and
+/// `lists:keyfind/3` complete within their first 64,000- and 40,000-cell
+/// scheduler slices. The remaining search BIFs are currently non-yielding,
+/// and none of these well-formed inputs raises.
 fn dispatch(bif: &BifTable, name: &str, arity: u32, args: &[Term]) -> Term {
     let r = bif
         .lookup("lists", name, arity)

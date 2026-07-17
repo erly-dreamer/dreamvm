@@ -91,6 +91,9 @@ The verification layers answer different questions:
   16-cells-per-reduction slice bound, while
   `dreamvm/tests/bif_reduction_cost.rs` proves the resumed BIF preserves
   fairness, tail return, and a late `badarg` through real bytecode.
+- `dreamvm-bif-lists/tests/keyfind_continuation.rs` pins OTP's 40,000-cell
+  `keyfind/3` activation bound; the real-bytecode reduction-cost suite covers
+  scheduled resumption, a late match, and an improper-tail error.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are reference inputs; the full-VM tests
   own DREAM execution because adding the interpreter as this crate's dev
@@ -108,6 +111,10 @@ input in one scheduler turn. `member/2` likewise retains its element and
 unvisited tail in the process-owned CPU continuation, scanning at most 64,000
 cells per turn under OTP's 16-cells-per-reduction rule. An individual exact
 term comparison remains indivisible, as it is inside OTP's bounded loop.
+`keyfind/3` retains its key and unvisited tail and examines at most 40,000 list
+cells per activation, matching OTP's `10 * CONTEXT_REDS` bound. Completed
+partial slices keep OTP's fixed-cost behavior; exhausting a slice charges the
+full 4,000 reductions. One structural key comparison remains indivisible.
 
 `benches/lists_search.rs` measures search, delete, subtraction, and key
 mutation through `BifTable::dispatch` for representative list sizes. No-op

@@ -196,8 +196,11 @@ real-BEAM test observes sibling progress before the encode returns.
 `lists:member/2` uses the same seam with OTP's 16-cells-per-reduction rule: a
 turn scans at most 64,000 cons cells, retaining the searched term and unvisited
 tail as GC roots. One exact comparison remains indivisible, matching OTP's
-`eq()` call inside the bounded spine loop. New unbounded operations should use
-this protocol when their state can be made explicit and fully rooted.
+`eq()` call inside the bounded spine loop. `lists:keyfind/3` scans at most
+40,000 cells per activation, retaining its key and unvisited tail as GC roots;
+matching one structural key remains indivisible as in OTP. New unbounded
+operations should use this protocol when their state can be made explicit and
+fully rooted.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime
