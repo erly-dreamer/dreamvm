@@ -274,6 +274,22 @@ alone.
     semantics described in
     [`beam-observability-surface.md`](../design/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
+- Fix the JIT miscompile that breaks `dialyzer --build_plt` on DREAM.
+  `dream_built_plt_matches_otp_analysis` fails deterministically on
+  JIT-enabled builds: dialyzer's analysis dies with an
+  `erl_types:t_atom/1` function_clause fed `{c,atom,[alias],unknown}` -- an
+  already-built type rep where a raw atom belongs, i.e. a value corrupted by
+  exactly one extra wrap level. An interpreter-only build
+  (`--no-default-features` minus `unsafe-jit`) passes the full differential
+  byte-for-byte, so the divergence is JIT-side. Excluded by revert A/B:
+  the typed-recursion stack-check change and the contiguous-arena placement
+  fix (fails identically with either reverted). The cranelift 0.133 bump
+  predates v0.7.0, so if the v0.7.0 release validation ran the plt gate
+  green, the window is v0.7.0..HEAD; rank the heap-exit frame work first
+  (preserve-frames-across-heap-exits, fence-cross-module-heap-unwinds,
+  bulk-BIF-resume) -- a mis-restored X register on a heap-exit resume
+  matches the one-extra-wrap corruption shape. Repro: `just plt-check`
+  (~90 s to the crash on a warm build).
 - Measure the implemented `compile_pattern/1` Aho-Corasick path against the
   current bar.
 - Run `scripts/perf-dist-throughput.sh` against live C BEAM with
