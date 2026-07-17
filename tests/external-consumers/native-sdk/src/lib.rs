@@ -19,7 +19,7 @@ use sdk::embed::{
     VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
-use sdk::interception::register_nif_interception;
+use sdk::bif::register_nif_interception;
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig,

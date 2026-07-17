@@ -1,7 +1,7 @@
 //! DREAM-native implementation of the ported NIF example.
 
 use dreamvm_native::bif::bif;
-use dreamvm_native::interception::register_nif_interception;
+use dreamvm_native::bif::register_nif_interception;
 
 register_nif_interception! {
     package: "ported_nif",

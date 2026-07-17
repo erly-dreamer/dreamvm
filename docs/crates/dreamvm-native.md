@@ -129,7 +129,7 @@ consumer; it is not a requirement that every public item be glob-importable.
   bound to one VM and process.
 - `introspection` provides async typed process and memory summaries, with
   explicit `_blocking` twins for synchronous hosts.
-- `bif`, `env`, `imports`, `config`, and `interception` are available only with
+- `bif`, `env`, `imports`, and `config` are available only with
   `beam`.
 
 Synchronous `#[bif]` signatures use the same typed codec as the rest of the

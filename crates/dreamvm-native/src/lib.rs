@@ -96,8 +96,8 @@
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
 //! - [`introspection`] reads process and memory information.
 //!
-//! With the default `beam` feature, the `bif`, `env`, `imports`, `interception`,
-//! and `config` modules add the BEAM-facing authoring APIs.
+//! With the default `beam` feature, the `bif`, `env`, `imports`, and `config`
+//! modules add the BEAM-facing authoring APIs.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -230,18 +230,6 @@ mod fixed_atom {
     }
 }
 
-#[cfg(feature = "beam")]
-pub mod interception {
-    //! Link an unchanged NIF wrapper to native Rust implementations.
-    //!
-    //! **Stability: experimental.** Native functions use [`bif`](crate::bif::bif).
-    //! Pass their generated `*_BIF` constants to
-    //! [`register_nif_interception`]. The declaration is checked as an exact
-    //! function set when the VM starts, so a mistyped module or omitted native
-    //! function fails before the wrapper is loaded.
-    pub use dreamvm_code_server::register_nif_interception;
-}
-
 pub mod codec {
     //! Convert Rust values to and from BEAM terms.
     //!
@@ -324,9 +312,11 @@ pub mod bif {
     //!
     //! **Stability: experimental.** [`macro@bif`] generates registration,
     //! reduction accounting, panic isolation, and the runtime dispatch shim.
-    //! Add
-    //! [`register_nif_interception`](crate::interception::register_nif_interception)
-    //! when keeping an unchanged NIF wrapper module.
+    //!
+    //! When keeping an unchanged NIF wrapper module, pass the generated
+    //! `*_BIF` constants to [`register_nif_interception`]. The declaration is
+    //! checked as an exact function set when the VM starts, so a mistyped
+    //! module or omitted native function fails before the wrapper is loaded.
     //!
     //! A regular BIF names ordinary codec types in its signature. Owned
     //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
@@ -386,6 +376,7 @@ pub mod bif {
     //! intervals. Dropping or killing the waiting BEAM process flips the token;
     //! it cannot forcibly stop arbitrary Rust code.
     pub use dreamvm_bif_macro::bif;
+    pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_error::Exception;
     pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
@@ -943,7 +934,7 @@ pub mod introspection {
 /// running receive-loop processes, and embedding a VM. More specialized APIs
 /// remain available through [`embed`], [`process`], [`resources`], and the
 /// other named modules. BEAM-capable builds additionally provide `bif`,
-/// `imports`, `config`, and `interception`.
+/// `imports`, and `config`.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
     #[cfg(feature = "beam")]
