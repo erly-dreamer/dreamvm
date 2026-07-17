@@ -74,6 +74,7 @@ mod embed;
 mod epmd;
 mod epmd_dispatch;
 mod error;
+mod link_fault;
 mod listener;
 mod node;
 mod runtime;

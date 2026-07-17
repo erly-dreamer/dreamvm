@@ -462,6 +462,10 @@ pub struct DreamNode {
     /// fans `{nodeup, Node, Info}` to each subscriber after a successful
     /// dist link establishment.
     pending_nodeups: std::collections::VecDeque<NodeName>,
+    /// Per-source-peer inbound message faults (testing-experience pillar 2).
+    /// Empty in production and carries no cost there; entries are installed only
+    /// through the capability-gated test path.
+    link_faults: crate::link_fault::LinkFaultController,
     /// The supervised pg host handle, if this node hosts a pg scope.
     ///
     /// When set (via [`DreamNode::attach_pg_host`]), a peer joining the pool fires
@@ -682,6 +686,7 @@ impl DreamNode {
             registered_identity: None,
             tls: None,
             pending_nodeups: std::collections::VecDeque::new(),
+            link_faults: crate::link_fault::LinkFaultController::default(),
             pg_host: None,
             pg_outbound: None,
             dropped_peers: HashMap::new(),
@@ -3446,6 +3451,27 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
+    // Link fault injection (testing-experience pillar 2)
+    // -----------------------------------------------------------------------
+
+    /// Install an inbound message fault for messages arriving from `from`.
+    ///
+    /// Consulted by [`poll_all`](Self::poll_all) on the next drive. Only for the
+    /// capability-gated test path; a production node never calls this.
+    pub(crate) fn set_link_fault(
+        &mut self,
+        from: NodeName,
+        mode: crate::link_fault::LinkFaultMode,
+    ) {
+        self.link_faults.set(from, mode);
+    }
+
+    /// Remove any inbound message fault for messages arriving from `from`.
+    pub(crate) fn clear_link_fault(&mut self, from: &NodeName) {
+        self.link_faults.clear(from);
+    }
+
+    // -----------------------------------------------------------------------
     // Poll (drive receive loop)
     // -----------------------------------------------------------------------
 
@@ -3578,6 +3604,15 @@ impl DreamNode {
                     continue;
                 }
                 Err(e) => return Err(e.into()),
+            };
+
+            // Pillar-2 inbound fault injection: transform this peer's message
+            // events before routing. A no-op (and no per-peer lookup) unless a
+            // test installed a fault; control events always pass through.
+            let events = if self.link_faults.is_empty() {
+                events
+            } else {
+                self.link_faults.apply(&node, events)
             };
 
             if let Some(peer) = self.pool.get_mut(&node) {

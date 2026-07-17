@@ -183,16 +183,23 @@ whether they touch production public API:
   only new public surface is additive `LocalCluster` / `TestCluster` methods,
   same shape as the pillar-1 kill/restart primitive.
 
-- **Frame-level wire faults: drop (probabilistic loss), delay, reorder,
-  duplicate (near follow-up, additive to `dreamvm-node`, still test-gated).**
-  These keep the link nominally up but perturb individual frames, so they need a
-  per-directed-link policy consulted at the frame boundary in the `DreamNode`
-  drive loop (outbound send + inbound event drain), keyed by peer `NodeName`,
-  installed only through the same capability-gated seam. This is additive to
-  `dreamvm-node` (an optional interceptor field, `None` in production) and does
-  *not* change `DistTransport` or erly. It is deliberately out of the first
-  increment to keep it cohesive; the partition/heal verbs already satisfy the
-  `partition_heal` dogfood.
+- **Frame-level wire faults: drop, reorder, duplicate (LANDED, increment 2;
+  additive to `dreamvm-node`, still test-gated).** These keep the link nominally
+  up but perturb individual messages. A `LinkFaultController` on `DreamNode` is
+  consulted in the inbound drive loop (`poll_all`, between the concurrent
+  gather and the per-peer route), keyed by source peer `NodeName`; it is empty
+  in production and does *not* change `DistTransport` or erly. It faults only the
+  SEND family (`Send`/`RegSend`/`SendSender`/`AliasSend`/`AltactSigSend`) --
+  control frames always pass through in order, so the connection's bookkeeping is
+  never corrupted. Reordering and dropping decoded frames after the wire
+  delivered them never desynchronises the byte stream; it is a receiver-side
+  simulation of "what if b saw these messages dropped / doubled / out of order".
+  Verbs are deterministic (`drop_messages(count)`, `reorder_messages(window)`
+  releasing each full window reversed, `duplicate_messages(count)`), so tests do
+  not flake. Installed via a `SetLinkFault` distribution-control request and
+  surfaced as capability-gated `TestCluster` / `LocalCluster` verbs. Time-based
+  `delay` is deferred to the pillar-3 virtual clock (a wall-clock delay flakes; a
+  drive-count delay is a confusing unit).
 
 - **Byte-level corruption + a true in-memory transport (CROSS-CUTTING -- flag
   before building).** "Corrupt a frame's bytes" and "nothing touches real TCP"
@@ -217,15 +224,24 @@ transport-trait decision rather than smuggled in through a test seam.
 
 #### Status: connection-level partition / heal / sever landed (increment 1)
 
-`TestCluster` gains `sever(a, b)`, `partition(&[..], &[..])` (sever every
-cross-group link), and `heal()` (reconnect every severed link and re-verify the
-mesh); `LocalCluster` gains the same over its `NodeName` API plus
-`severed_links()`. All are capability-gated on `TestCluster`. Dogfood:
-`partition_heal` is re-expressed over `TestCluster` -- a single-link sever
-(`n3` stays connected to both sides), `nodedown` observed by the survivors, then
-`heal` and `nodeup` -- replacing the raw-`DreamNode` mutual-TLS mesh with
-hand-driven listener/accept/poll loops. The frame-level wire faults and the
-in-memory transport remain as described above.
+Increment 1 (connection-level): `TestCluster` gains `sever(a, b)`,
+`partition(&[..], &[..])` (sever every cross-group link), and `heal()`
+(reconnect every severed link and re-verify the mesh); `LocalCluster` gains the
+same over its `NodeName` API plus `severed_links()`. Dogfood: `partition_heal`
+is re-expressed over `TestCluster` -- a single-link sever (`n3` stays connected
+to both sides), `nodedown` observed by the survivors, then `heal` and `nodeup`.
+
+Increment 2 (frame-level): `TestCluster` / `LocalCluster` gain
+`drop_messages(from, to, count)`, `reorder_messages(from, to, window)`,
+`duplicate_messages(from, to, count)`, and `clear_link_fault(from, to)`, backed
+by the `DreamNode` `LinkFaultController` described above. Dogfood: over a
+committed `msg_probe` collector fixture, `a` sends a sequence to a collector on
+`b`; with two messages dropped `b` records `[3, 4, 5]`, and with a reorder window
+of three it records `[3, 2, 1]` -- while the link stays up. All verbs are
+capability-gated on `TestCluster`.
+
+The in-memory transport and byte-corruption remain the cross-cutting decision
+described above.
 
 ### 3. Virtual time
 

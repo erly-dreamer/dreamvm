@@ -158,6 +158,8 @@ static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe
 static REMOTE_CALL_PROBE_HELPER_BEAM: &[u8] =
     include_bytes!("../fixtures/remote_call_probe_helper.beam");
 static NAMED_BOOT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/named_boot_probe.beam");
+// Cross-node message-order collector for the pillar-2 link-fault dogfood.
+static MSG_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/msg_probe.beam");
 static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
 static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
 /// Zstandard differential driver (`zstd:compress`/`decompress` via bytecode).
@@ -1819,6 +1821,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
         "remote_call_probe_helper" => REMOTE_CALL_PROBE_HELPER_BEAM,
         "named_boot_probe" => NAMED_BOOT_PROBE_BEAM,
+        "msg_probe" => MSG_PROBE_BEAM,
         "node_import_probe" => NODE_IMPORT_PROBE_BEAM,
         "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,

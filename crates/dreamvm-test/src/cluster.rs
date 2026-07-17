@@ -391,6 +391,81 @@ impl TestCluster {
         self.inner.severed_links()
     }
 
+    /// Drop the next `count` application messages arriving at `to` from `from`.
+    ///
+    /// Only messages are dropped; the link stays healthy (control frames pass
+    /// through). This is the frame-level message-loss fault -- distinct from
+    /// [`Self::sever`], which removes the whole link.
+    ///
+    /// # Errors
+    ///
+    /// [`TestClusterError::CapabilityRequired`],
+    /// [`TestClusterError::InvalidName`], or a [`TestClusterError::Member`] when
+    /// `to` is down or its control lane fails.
+    pub async fn drop_messages(
+        &mut self,
+        from: &str,
+        to: &str,
+        count: usize,
+    ) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let from = resolve_name(from)?;
+        let to = resolve_name(to)?;
+        self.inner.drop_messages(&from, &to, count).await?;
+        Ok(())
+    }
+
+    /// Deliver the next `count` application messages arriving at `to` from `from`
+    /// twice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn duplicate_messages(
+        &mut self,
+        from: &str,
+        to: &str,
+        count: usize,
+    ) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let from = resolve_name(from)?;
+        let to = resolve_name(to)?;
+        self.inner.duplicate_messages(&from, &to, count).await?;
+        Ok(())
+    }
+
+    /// Reorder application messages arriving at `to` from `from`: hold each group
+    /// of `window` and release it reversed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn reorder_messages(
+        &mut self,
+        from: &str,
+        to: &str,
+        window: usize,
+    ) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let from = resolve_name(from)?;
+        let to = resolve_name(to)?;
+        self.inner.reorder_messages(&from, &to, window).await?;
+        Ok(())
+    }
+
+    /// Remove any inbound message fault installed on `to` for frames from `from`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn clear_link_fault(&mut self, from: &str, to: &str) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let from = resolve_name(from)?;
+        let to = resolve_name(to)?;
+        self.inner.clear_link_fault(&from, &to).await?;
+        Ok(())
+    }
+
     /// Gracefully stop every member and release the shared EPMD lease.
     ///
     /// Dropping the cluster also tears everything down; call this for a bounded,

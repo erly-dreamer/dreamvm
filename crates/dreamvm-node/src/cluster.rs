@@ -14,6 +14,7 @@ use dreamvm_host_runtime::{BootError, Node, ShutdownError, ShutdownOutcome, Vm, 
 use erly_symbols::NodeName;
 
 use crate::NamedNodeConfig;
+use crate::link_fault::LinkFaultMode;
 use crate::runtime::{DistributionControl, DistributionControlError};
 use crate::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy, VmConfigNodeExt};
 
@@ -731,6 +732,103 @@ impl LocalCluster {
         let mut links = self.severed.iter().cloned().collect::<Vec<_>>();
         links.sort();
         links
+    }
+
+    /// Drop the next `count` application messages arriving at `to` from `from`.
+    ///
+    /// Only messages are dropped; control frames pass through, so the link stays
+    /// healthy (unlike [`Self::sever`]). This is a receiver-side simulation of
+    /// message loss (testing-experience pillar 2, frame-level faults).
+    ///
+    /// # Errors
+    ///
+    /// [`LocalClusterMemberError::UnknownMember`] / `MemberDown` when `to` is not
+    /// running, or `LinkControl` when its control lane fails.
+    pub async fn drop_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        count: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        self.install_link_fault(from, to, Some(LinkFaultMode::Drop { remaining: count }))
+            .await
+    }
+
+    /// Deliver the next `count` application messages arriving at `to` from `from`
+    /// twice.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn duplicate_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        count: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        self.install_link_fault(
+            from,
+            to,
+            Some(LinkFaultMode::Duplicate { remaining: count }),
+        )
+        .await
+    }
+
+    /// Reorder application messages arriving at `to` from `from`: hold each group
+    /// of `window` messages and release it reversed.
+    ///
+    /// Clearing the fault (or cluster teardown) before a group fills discards the
+    /// partially buffered messages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn reorder_messages(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        window: usize,
+    ) -> Result<(), LocalClusterMemberError> {
+        self.install_link_fault(
+            from,
+            to,
+            Some(LinkFaultMode::Reorder {
+                window,
+                buffer: Vec::new(),
+            }),
+        )
+        .await
+    }
+
+    /// Remove any inbound message fault installed on `to` for frames from `from`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::drop_messages`].
+    pub async fn clear_link_fault(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+    ) -> Result<(), LocalClusterMemberError> {
+        self.install_link_fault(from, to, None).await
+    }
+
+    async fn install_link_fault(
+        &self,
+        from: &NodeName,
+        to: &NodeName,
+        mode: Option<LinkFaultMode>,
+    ) -> Result<(), LocalClusterMemberError> {
+        let control = self.running_control(to)?.clone();
+        let source = from.clone();
+        let receiver = to.clone();
+        tokio::task::spawn_blocking(move || {
+            control.set_link_fault(source, mode, TOPOLOGY_OPERATION_TIMEOUT)
+        })
+        .await
+        .map_err(classify_member_task_error)?
+        .map_err(|error| link_control_error(&receiver, error))?;
+        Ok(())
     }
 
     fn member_control(&self, name: &NodeName) -> Option<&DistributionControl> {

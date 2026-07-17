@@ -37,11 +37,13 @@ impl ProbeLibrary {
         let root = tempfile::tempdir().expect("create probe library");
         let ebin = root.path().join("named_boot_probe-1.0.0").join("ebin");
         std::fs::create_dir_all(&ebin).expect("create probe ebin");
-        std::fs::write(
-            ebin.join("named_boot_probe.beam"),
-            dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
-        )
-        .expect("write committed cluster probe");
+        for module in ["named_boot_probe", "msg_probe"] {
+            std::fs::write(
+                ebin.join(format!("{module}.beam")),
+                dreamvm_test_fixtures::fixture_bytes(module),
+            )
+            .expect("write committed cluster probe");
+        }
         Self { root }
     }
 
@@ -72,6 +74,56 @@ async fn connected(cluster: &TestCluster, node: &str) -> Vec<String> {
         .into_iter()
         .map(|peer| peer.as_str().to_owned())
         .collect()
+}
+
+/// Start the `msg_probe` collector on `node`.
+async fn start_collector(cluster: &TestCluster, node: &str) {
+    cluster
+        .on(node, |handle| async move {
+            handle
+                .eval::<Atom, i64>("msg_probe", "start", &[], OP_TIMEOUT)
+                .await
+        })
+        .await
+        .expect("on() reaches the collector node")
+        .expect("msg_probe:start/0 registers the collector");
+}
+
+/// Send integers `1..=n` from `node` to its peer's collector.
+async fn send_n(cluster: &TestCluster, node: &str, n: i64) {
+    cluster
+        .on(node, |handle| async move {
+            handle
+                .eval::<Atom, i64>("msg_probe", "send_n", &[n], OP_TIMEOUT)
+                .await
+        })
+        .await
+        .expect("on() reaches the sender node")
+        .expect("msg_probe:send_n/1 sends to the peer");
+}
+
+/// Poll `node`'s collector until the recorded receive order equals `expected`.
+async fn await_collected(cluster: &TestCluster, node: &str, expected: &[i64]) {
+    let deadline = std::time::Instant::now() + CONVERGE_DEADLINE;
+    loop {
+        let collected = cluster
+            .on(node, |handle| async move {
+                handle
+                    .eval::<Vec<i64>, i64>("msg_probe", "collected", &[], OP_TIMEOUT)
+                    .await
+            })
+            .await
+            .expect("on() reaches the collector node")
+            .expect("msg_probe:collected/0 returns the recorded order");
+        if collected == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{node} collector never reached {expected:?}, last saw {collected:?}"
+        );
+        tokio::time::sleep(CONVERGE_POLL).await;
+    }
 }
 
 /// Poll `node`'s peer view until it equals `expected` or the deadline elapses.
@@ -191,6 +243,57 @@ async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
     cluster.stop().await;
 }
 
+/// Pillar 2 dogfood: frame-level message drop. `a` sends five messages to a
+/// collector on `b`; with the first two dropped, `b` records only [3, 4, 5]. The
+/// link stays up throughout (control frames are never faulted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_messages_never_reach_the_collector() {
+    let probe = ProbeLibrary::stage();
+    let mut cluster = TestCluster::config()
+        .node_with("a", probe.member_config())
+        .node_with("b", probe.member_config())
+        .start()
+        .await
+        .expect("two-node cluster starts");
+
+    start_collector(&cluster, "b").await;
+    cluster
+        .drop_messages("a", "b", 2)
+        .await
+        .expect("install the drop fault on b for messages from a");
+    send_n(&cluster, "a", 5).await;
+    await_collected(&cluster, "b", &[3, 4, 5]).await;
+
+    // The link is still healthy: a and b still see each other.
+    await_view(&cluster, "a", &["b@127.0.0.1"]).await;
+
+    cluster.stop().await;
+}
+
+/// Pillar 2 dogfood: frame-level message reorder. `a` sends three messages to a
+/// collector on `b`; a reorder window of three makes `b` record them reversed,
+/// [3, 2, 1].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reordered_messages_arrive_in_reverse_window_order() {
+    let probe = ProbeLibrary::stage();
+    let mut cluster = TestCluster::config()
+        .node_with("a", probe.member_config())
+        .node_with("b", probe.member_config())
+        .start()
+        .await
+        .expect("two-node cluster starts");
+
+    start_collector(&cluster, "b").await;
+    cluster
+        .reorder_messages("a", "b", 3)
+        .await
+        .expect("install the reorder fault on b for messages from a");
+    send_n(&cluster, "a", 3).await;
+    await_collected(&cluster, "b", &[3, 2, 1]).await;
+
+    cluster.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capability_off_cluster_refuses_every_hook() {
     let mut cluster = TestCluster::config()
@@ -226,6 +329,18 @@ async fn a_capability_off_cluster_refuses_every_hook() {
 
     let heal_err = cluster.heal().await.expect_err("heal() is gated");
     assert!(matches!(heal_err, TestClusterError::CapabilityRequired));
+
+    let drop_err = cluster
+        .drop_messages("solo", "peer", 1)
+        .await
+        .expect_err("drop_messages() is gated");
+    assert!(matches!(drop_err, TestClusterError::CapabilityRequired));
+
+    let reorder_err = cluster
+        .reorder_messages("solo", "peer", 2)
+        .await
+        .expect_err("reorder_messages() is gated");
+    assert!(matches!(reorder_err, TestClusterError::CapabilityRequired));
 
     cluster.stop().await;
 }

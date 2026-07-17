@@ -57,6 +57,13 @@ enum DistributionControlRequest {
     ConnectedNodes {
         reply: std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>,
     },
+    /// Install (`Some`) or clear (`None`) an inbound message fault for frames
+    /// arriving from `from`. Testing-experience pillar 2.
+    SetLinkFault {
+        from: erly_symbols::NodeName,
+        mode: Option<crate::link_fault::LinkFaultMode>,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -92,6 +99,24 @@ impl DistributionControl {
                     DistributionControlError::Stopped
                 }
             })?
+    }
+
+    /// Install (`Some`) or clear (`None`) an inbound message fault on this node
+    /// for frames arriving from `from`.
+    pub(crate) fn set_link_fault(
+        &self,
+        from: erly_symbols::NodeName,
+        mode: Option<crate::link_fault::LinkFaultMode>,
+        timeout: Duration,
+    ) -> Result<(), DistributionControlError> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.sender
+            .send(DistributionControlRequest::SetLinkFault { from, mode, reply })
+            .map_err(|_| DistributionControlError::Stopped)?;
+        result.recv_timeout(timeout).map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => DistributionControlError::Timeout,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => DistributionControlError::Stopped,
+        })
     }
 
     pub(crate) fn connected_nodes(
@@ -403,6 +428,13 @@ impl DistributionRuntime {
                 }
                 DistributionControlRequest::ConnectedNodes { reply } => {
                     peer_queries.push(reply);
+                }
+                DistributionControlRequest::SetLinkFault { from, mode, reply } => {
+                    match mode {
+                        Some(mode) => self.node.set_link_fault(from, mode),
+                        None => self.node.clear_link_fault(&from),
+                    }
+                    let _ = reply.send(());
                 }
             }
         }

@@ -281,11 +281,21 @@ two groups. `heal` reconnects every severed link -- both ends observe `nodeup`
 -- and re-verifies the full mesh; `severed_links` reports the current set. The
 cluster runs no reconnect timer, so a severed link stays down until `heal`.
 
-This is a deterministic member stop plus connection-level partition/heal, built
-on `DreamNode::disconnect_and_fanout` and `connect`. It is not wire-level fault
-injection: dropping, delaying, reordering, or corrupting individual live frames
-belongs to the distribution transport hook (testing-experience.md pillar 2, the
-frame-level and in-memory-transport increments), not this facade.
+`LocalCluster` also exposes frame-level inbound message faults:
+`drop_messages(from, to, count)`, `reorder_messages(from, to, window)` (release
+each window reversed), `duplicate_messages(from, to, count)`, and
+`clear_link_fault(from, to)`. These install a `DreamNode`-side
+`LinkFaultController` (via the distribution-control lane) consulted in `poll_all`
+between the concurrent socket gather and the per-peer route. Only application
+sends are faulted; control frames pass through in order, so the connection's
+bookkeeping is never corrupted. The controller is empty in production and carries
+no cost there.
+
+Connection-level partition/heal is built on `DreamNode::disconnect_and_fanout`
+and `connect`; frame faults are a receiver-side simulation. Byte-level
+corruption, a time-based `delay`, and a TCP-free in-memory transport are not here
+-- they need the pluggable-transport trait (testing-experience.md pillar 2, the
+cross-cutting increment).
 
 ### Drive loop and routing
 

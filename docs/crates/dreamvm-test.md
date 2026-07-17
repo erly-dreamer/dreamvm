@@ -156,6 +156,13 @@ drop.
   and reconverges the mesh. This is the link-level partition fault. `peer`/
   iptables tests reach for it; here both nodes stay alive and only the link goes
   away.
+- `drop_messages(from, to, count)`, `reorder_messages(from, to, window)`,
+  `duplicate_messages(from, to, count)`, and `clear_link_fault(from, to)` are the
+  frame-level faults: they perturb individual application messages arriving at
+  `to` from `from` while the link stays up (drop the next `count`; hold each
+  `window` and release reversed; deliver the next `count` twice). Only messages
+  are faulted -- control frames pass through -- and the verbs are deterministic,
+  so tests do not flake. Time-based `delay` is deferred to the virtual clock.
 - `is_running(node)`, `members()`, `severed_links()`, and
   `has_test_capability()` inspect state.
 - Teardown is automatic on drop; `stop().await` is the bounded, deterministic
@@ -172,10 +179,11 @@ is absent on a production VM. See `docs/design/testing-experience.md`, pillar 1.
 
 Each cluster owns its own VMs and a private EPMD lease on an OS-assigned
 loopback port, so `async: true` tests never share ports. Connection-level
-partition/heal is available (above); frame-level wire faults (drop, delay,
-reorder, duplicate, corrupt) and a TCP-free in-memory transport are the
-remaining pillar-2 seams and are not part of this wrapper yet. TLS members are a
-`DreamNode` capability the `LocalCluster` facade does not expose.
+partition/heal and frame-level drop/reorder/duplicate are available (above); a
+time-based message `delay`, byte-level corruption, and a TCP-free in-memory
+transport are the remaining pillar-2 seams and are not part of this wrapper yet.
+TLS members are a `DreamNode` capability the `LocalCluster` facade does not
+expose.
 
 ## Typed protocols
 
