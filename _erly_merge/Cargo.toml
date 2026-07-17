@@ -172,7 +172,14 @@ members = [
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-publish = false
+# Publishable by default: consumer crates -- including the consumable
+# test-support libraries (`erly-otp-harness`, `erly-node-substrate-
+# conformance`), which downstream projects dev-depend on -- inherit
+# this via `publish.workspace = true`. Genuinely-internal tooling that
+# is never consumed as a library opts OUT explicitly with
+# `publish = false`: `xtask` (build-time task runner) and
+# `erly-test-epmd` (erly's own EPMD test coordinator).
+publish = true
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
 

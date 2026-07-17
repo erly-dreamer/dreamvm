@@ -4,6 +4,11 @@ Status: ready
 Layer: not in the layer map (test-only, like `xtask` and the
 planned `erly-fixtures`; excluded via the `cmd_check_layers`
 exclusion set)
+Publish: yes (consumable test-support library -- publishable, inherits
+the workspace default). Layer exclusion is orthogonal to
+publishability: this crate is layer-excluded *and* published, the same
+way `proptest` is a dev-dep that never appears in the runtime layer
+map. Downstream projects (e.g. dreamvm) dev-depend on it.
 
 ## What this crate is
 
@@ -1142,9 +1147,11 @@ logging. `Send`; not `Sync` (one fixture per test).
   `erly-erldist-blocking` would mean the harness's deps
   on `erly-epmd-blocking` and friends contaminate the
   feature graph of a production crate. Splitting into a
-  separate, never-published crate keeps the layer map
+  separate test-support crate keeps the layer map
   clean and the production graph free of test
-  scaffolding.
+  scaffolding. (Separate does not mean unpublished: the
+  crate is published so downstream projects can dev-depend
+  on it; layer exclusion is a distinct concern.)
 - **`port_please` over `names`.** Both work; `port_please`
   returns a typed `Found` / `NotFound` discriminant that
   maps directly onto "ready / not yet" without a substring

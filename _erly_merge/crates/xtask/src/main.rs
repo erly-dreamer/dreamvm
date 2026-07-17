@@ -1,4 +1,5 @@
-//! Repository maintenance commands for the erly workspace.
+//! Internal build-time task runner for the erly workspace -- never a
+//! published library.
 //!
 //! Run the CI gates, regenerate differential-test oracles and fixtures
 //! against the pinned OTP/Elixir/Gleam toolchain, and check internal

@@ -1,6 +1,12 @@
 //! Conformance battery and reference test double for the
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait.
 //!
+//! Consumable by any `NodeSubstrate` implementor to prove its
+//! implementation conforms to the OTP-faithful process semantics the
+//! battery pins -- dreamvm, for instance, runs it against its own
+//! substrate. It is a published crate (`publish = true`, inherited from
+//! the workspace); depend on it as a `[dev-dependencies]` entry.
+//!
 //! Run the same OTP process-semantics scenarios against every substrate
 //! implementation and the rules cannot drift silently. Each scenario
 //! pins the OTP-correct outcome, cited to OTP source where the rule is

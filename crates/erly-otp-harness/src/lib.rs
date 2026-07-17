@@ -1,5 +1,11 @@
-//! Test-only harness for spawning ephemeral EPMD and `erl` pairs in
-//! real-OTP integration tests.
+//! Test-support library for spawning ephemeral EPMD and `erl` pairs in
+//! real-OTP integration tests, plus a mock `Adapter` for unit tests.
+//!
+//! Internal to erly's own development, but consumable by downstream
+//! projects for their own testing -- dreamvm, for instance,
+//! dev-depends on it. It is a published crate (`publish = true`,
+//! inherited from the workspace); depend on it as a
+//! `[dev-dependencies]` entry.
 //!
 //! [`OtpFixture::start`] boots a fresh `erl` node pinned to a
 //! per-binary shared `epmd`, polls EPMD until the node has registered,

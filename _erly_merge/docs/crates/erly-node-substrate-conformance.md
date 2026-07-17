@@ -4,6 +4,12 @@ Status: ready
 Layer: not in the layer map (test-only, like `xtask` and
 `erly-otp-harness`; excluded via the `cmd_check_layers`
 exclusion set)
+Publish: yes (consumable test-support library -- publishable, inherits
+the workspace default). Any `NodeSubstrate` implementor can dev-depend
+on it to prove conformance (e.g. dreamvm against its own substrate).
+Layer exclusion is orthogonal to publishability: this crate is
+layer-excluded *and* published, the same way `proptest` is a dev-dep
+that never appears in the runtime layer map.
 
 ## What this crate is
 
@@ -342,9 +348,12 @@ a plain in-memory table.
   crate.** A feature on `erly-node-blocking` would contaminate
   its feature graph with the stub and battery; and the stub is
   consumed by *both* nodes plus the host crates, so it cannot
-  live in either node. A separate, never-published crate keeps
+  live in either node. A separate test-support crate keeps
   the layer map clean and the production graph free of test
   scaffolding -- the same rationale as `erly-otp-harness`.
+  (Separate does not mean unpublished: the crate is published
+  so any `NodeSubstrate` implementor can dev-depend on it;
+  layer exclusion is a distinct concern.)
 - **`observe` is an associated function, not a method.** Taking
   no `self` is what lets the battery keep the substrate borrowed
   across a whole scenario while draining the mailboxes it owns;
