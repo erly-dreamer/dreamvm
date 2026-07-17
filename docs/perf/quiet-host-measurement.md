@@ -30,6 +30,15 @@ the results land in one known place (`status.md`).
 3. **Commit numbers in their own commit**, separate from harness code, so a
    re-measure is a clean diff. The harness (this doc, the benches, the rig rows)
    is committed WITHOUT numbers.
+4. **Hybrid CPUs (separate P/E-core PMUs) change the counter rules.** On a
+   hybrid host, `perf stat` reports one row per PMU (`cpu_core/instructions/u`
+   and `cpu_atom/instructions/u`); the perf scripts sum the numeric rows, which
+   keeps `instructions:u` scheduling-independent. Cycles and wall time are NOT
+   core-type-independent: an unpinned workload may land on either core class
+   per run, so for a cycle or wall verdict pin both sides to one core class
+   (for example `taskset -c 0-7` for the P-cores) and say so in the run record.
+   Counter baselines from different hosts are never directly comparable;
+   re-measure both sides of a ratio on the same host and core class.
 
 The harness has three parts. A + B feed the compute-microbench table; C is the
 R6 serving scale-out gate.

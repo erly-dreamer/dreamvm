@@ -2,15 +2,17 @@
 # lane-nr: interleaved A/B perf stat instructions:u, min of N reps.
 # A = baseline binary, B = new binary. Prints min for each + delta.
 set -u
-A=${A:-/home/devuser/dream-slot-1-disk/dreamvm-baseline}
-B=${B:-/home/devuser/dream-slot-1-disk/release/dreamvm}
+A=${A:-$HOME/dream-slot-1-disk/dreamvm-baseline}
+B=${B:-$HOME/dream-slot-1-disk/release/dreamvm}
 REPS=${REPS:-5}
 D=crates/dreamvm-test-fixtures/fixtures
 
 run_ins() { # $1=binary, rest=args to `run`
   local bin=$1; shift
-  perf stat -e instructions:u -- "$bin" run "$@" >/dev/null 2>/tmp/lane-nr-perf.txt
-  grep -oE '[0-9,]+[[:space:]]+instructions:u' /tmp/lane-nr-perf.txt | head -1 | tr -d ', ' | grep -oE '^[0-9]+'
+  # CSV mode; hybrid CPUs emit one instructions row per PMU
+  # (cpu_core/cpu_atom) -- sum the numeric rows, skip "<not counted>".
+  perf stat -x, -e instructions:u -- "$bin" run "$@" >/dev/null 2>/tmp/lane-nr-perf.txt
+  awk -F, '$3 ~ /instructions/ && $1 ~ /^[0-9]/ { s += $1 } END { if (s > 0) printf "%.0f\n", s }' /tmp/lane-nr-perf.txt
 }
 
 row() { # $1=label, rest=run args

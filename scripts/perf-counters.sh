@@ -98,7 +98,16 @@ run_counters() {
 
 # counter <file> <event-prefix> -> raw value (task-clock is msec float; others int)
 counter() {
-    awk -F, -v ev="$2" '$3 ~ ev { print $1; exit }' "$1"
+    # Hybrid CPUs (separate cpu_core/cpu_atom PMUs) emit one row per PMU
+    # for the same logical event; sum the numeric rows and skip
+    # "<not counted>" so the total is scheduling-independent.
+    awk -F, -v ev="$2" '
+        $3 ~ ev && $1 ~ /^[0-9]/ { s += $1; found = 1 }
+        END {
+            if (!found) exit 1
+            if (s == int(s)) printf "%.0f\n", s
+            else printf "%.2f\n", s
+        }' "$1"
 }
 
 fail=0
