@@ -101,18 +101,6 @@ ADR 0029 owns the architecture. Task guides live in
   `RUN_ERL_LOG_ALIVE_FORMAT`, and `RUN_ERL_LOG_ALIVE_IN_UTC`) plus the
   `RUN_ERL_DISABLE_FLOWCNTRL` terminal-mode switch. Add these with focused
   differential coverage; until then, do not imply that DREAM honors them.
-- **Preflight load sensitivity.** The original two entries are fixed (the
-  UDP ancillary einval was a real setopts `try_lock` product bug, now
-  lock-free; the `os_mon` probe got a wall-clock deadline). The remaining
-  known case is `dream_port_exit_getifaddrs_diff
-  port_exit_and_getifaddrs_match_otp`: ~66s even focused (where it passes),
-  and under heavy parallel-agent load its DREAM/OTP outputs diverge —
-  suspect an internal probe timeout truncating one side's output rather
-  than a behavior difference. Apply the slot-1 method: reproduce under
-  load, find whether a subprocess deadline or a real ordering difference
-  is speaking, and harden without weakening the differential. The
-  truncation-aware differential-error helper the test-helper list wants
-  would make this class self-diagnosing.
 - **Testing experience program.** The design search for two-sided testing
   capabilities (hermetic in-process clusters, dist fault injection, virtual
   time, per-VM code overlays, cross-boundary test hooks, deterministic
