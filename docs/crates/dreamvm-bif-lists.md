@@ -97,6 +97,10 @@ The verification layers answer different questions:
 - `dreamvm-bif-lists/tests/reverse_continuation.rs` pins the 160,000-cell
   `reverse/2` bound and the `reverse/1` clause handoff; the real-bytecode suite
   covers scheduled resumption, tail return, and a late `badarg`.
+- `dreamvm-bif-lists/tests/subtract_continuation.rs` pins OTP's 128,000-element
+  length-stage boundary and checks every retained term is exposed as a root;
+  the real-bytecode suite covers multi-stage fairness, tail return, and a late
+  improper-RHS `badarg`.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are reference inputs; the full-VM tests
   own DREAM execution because adding the interpreter as this crate's dev
@@ -122,16 +126,19 @@ full 4,000 reductions. One structural key comparison remains indivisible.
 GC roots and build at most 160,000 result cells per activation, following OTP's
 40-cells-per-reduction allocation path. `reverse/1` preserves the stdlib's
 empty, singleton, and two-cell clause semantics before entering that state.
+`subtract/2` validates both spines and retains its RHS values, kept LHS prefix,
+and stage cursors as explicit GC roots. Its length, removal-set, and result
+sweep stages use OTP's 32-elements, 16-insertions, and 8-checks-per-reduction
+bounds; final cons construction is separately bounded at 40 cells per
+reduction. Structural term hashing and collision-bucket exact comparisons
+remain indivisible.
 
 `benches/lists_search.rs` measures search, delete, subtraction, and key
 mutation through `BifTable::dispatch` for representative list sizes. No-op
 paths for `delete/2`, `keydelete/3`, and `keyreplace/4` retain the original list
-when validation succeeds. `subtract/2` also retains the left list for an empty
-right side or a missing singleton.
-
-The multi-removal `subtract/2` path still materializes the left list. Revisit
-that path only with an OTP-shaped threshold or multiset design and benchmark
-evidence; the attempted borrowed drop plan made sparse removals slower.
+when validation succeeds. `subtract/2` retains the left list for an empty right
+side and shares the unvisited suffix once every requested removal is satisfied.
+Its indexed multiset avoids the eager path's repeated `Vec::remove` shifts.
 
 ## Dependencies
 

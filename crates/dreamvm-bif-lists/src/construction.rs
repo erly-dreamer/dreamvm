@@ -3,6 +3,11 @@
 //! `last/1`, `nth/2`, `nthtail/2`, `prefix/2`, `suffix/2`,
 //! `subtract/2`, `delete/2`, `droplast/1`, `duplicate/2`.
 
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+};
+
 use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
     extra_reductions::charge_extra_reductions,
@@ -34,36 +39,6 @@ pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
                 cur = tail;
             }
             _ => return None,
-        }
-    }
-}
-
-fn validate_proper_list_badarg(list: &Term) -> Result<(), Exception> {
-    let mut cur: &Term = list;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(_, tail) => cur = tail,
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
-fn scan_first_exact_match(elem: &Term, list: &Term) -> Result<Option<usize>, Exception> {
-    let mut cur: &Term = list;
-    let mut pos = 0;
-    let mut first_match = None;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(first_match),
-            ReprView::Cons(head, tail) => {
-                if first_match.is_none() && head == elem {
-                    first_match = Some(pos);
-                }
-                pos += 1;
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
         }
     }
 }
@@ -211,8 +186,8 @@ pub(crate) fn value_atom_term() -> Term {
 // ---------------------------------------------------------------------------
 //
 // The classically-*trapping* lists BIFs follow two scheduler shapes.
-// `reverse/1,2` and `member/2` retain process-owned continuation state and
-// charge completed slices. Other proportional operations still declare a
+// `reverse/1,2`, `subtract/2`, and `member/2` retain process-owned continuation
+// state and charge completed slices. Other proportional operations declare a
 // `#[bif(cost = "len(argN) / D")]` cost (K3 Gap B,
 // `docs/design/reduction-cost-model.md`) and carry post-return reduction debt.
 //
@@ -833,42 +808,383 @@ pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
 /// Each element in L2 removes the first matching occurrence in L1.
 /// Raises `badarg` on non-list arguments.
 ///
-/// Cost is size-proportional (K3 Gap B): OTP `subtract` (the same
-/// implementation `--`/2 traps through, `erl_bif_lists.c:574-595`) charges
-/// `ELEMENTS_PER_RED = 32` per reduction over the left-hand list's
-/// length-walk and traps when out of budget. `len(arg1)` is that LHS length,
-/// the dominant cost (matching the `++`/`append` n/32 shape).
-#[dreamvm_bif_macro::bif(
-    module = "lists",
-    name = "subtract",
-    arity = 2,
-    cost = "len(arg1) / 32"
-)]
-pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<Term, Exception> {
-    let removals = term_to_vec(&list2).ok_or_else(Exception::badarg_no_interner)?;
-    if removals.is_empty() {
-        validate_proper_list_badarg(&list1)?;
-        return Ok(list1);
+/// OTP splits subtraction into independently trapping list-length, removal-set
+/// build, and result-sweep stages (`erl_bif_lists.c:574-921`). DREAM follows
+/// those source-backed work divisors (32 elements, 16 insertions, and 8 sweep
+/// checks per reduction) in a process-owned continuation. Both input spines are
+/// fully validated before a result is exposed, and every retained term remains
+/// visible to process GC between scheduler turns.
+#[dreamvm_bif_macro::bif(module = "lists", name = "subtract", arity = 2, cost = 1)]
+pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<NativeOutcome, Exception> {
+    if !matches!(list1.view(), ReprView::Nil | ReprView::Cons(_, _))
+        || !matches!(list2.view(), ReprView::Nil | ReprView::Cons(_, _))
+    {
+        return Err(Exception::badarg_no_interner());
     }
-    if removals.len() == 1 {
-        let Some(pos) = scan_first_exact_match(&removals[0], &list1)? else {
-            return Ok(list1);
-        };
-        let (prefix, suffix) = split_drop_at_owned_badarg(list1, pos)?;
-        let mut rest = suffix;
-        for p in prefix.into_iter().rev() {
-            rest = Term::cons(p, rest);
+    Ok(start_subtract(list1, list2))
+}
+
+const SUBTRACT_REDUCTIONS_PER_SLICE: usize = 4_000;
+const SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION: usize = 32;
+const SUBTRACT_INSERTIONS_PER_REDUCTION: usize = 16;
+const SUBTRACT_SWEEP_CHECKS_PER_REDUCTION: usize = 8;
+// DREAM assembles the kept prefix after the sweep instead of mutating a heap
+// tail pointer in place. Bound that extra phase with OTP's conservative
+// allocation-path rate used by `lists_append_alloc`/`lists_reverse_alloc`.
+const SUBTRACT_RESULT_CELLS_PER_REDUCTION: usize = 40;
+
+#[derive(Clone, Copy)]
+enum SubtractStage {
+    ValidateLhs,
+    CollectRhs,
+    BuildRemovals,
+    SweepLhs,
+    BuildResult,
+}
+
+struct RemovalEntry {
+    rhs_index: usize,
+    remaining: usize,
+}
+
+struct SubtractContinuation {
+    stage: SubtractStage,
+    lhs_original: Term,
+    lhs_cursor: Term,
+    rhs_cursor: Term,
+    rhs_values: Vec<Term>,
+    removals: HashMap<u64, Vec<RemovalEntry>>,
+    build_index: usize,
+    removals_remaining: usize,
+    kept: Vec<Term>,
+    result: Term,
+}
+
+fn start_subtract(lhs: Term, rhs: Term) -> NativeOutcome {
+    let mut continuation = Box::new(SubtractContinuation {
+        stage: SubtractStage::ValidateLhs,
+        lhs_original: lhs.clone(),
+        lhs_cursor: lhs,
+        rhs_cursor: rhs,
+        rhs_values: Vec::new(),
+        removals: HashMap::new(),
+        build_index: 0,
+        removals_remaining: 0,
+        kept: Vec::new(),
+        result: Term::nil(),
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
         }
-        return Ok(rest);
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+fn subtract_term_hash(term: &Term) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    term.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl SubtractContinuation {
+    fn operation_limit(reductions: usize, operations_per_reduction: usize) -> usize {
+        (SUBTRACT_REDUCTIONS_PER_SLICE - reductions) * operations_per_reduction
     }
 
-    let mut elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
-    for r in removals {
-        if let Some(pos) = elems.iter().position(|e| *e == r) {
-            elems.remove(pos);
+    fn charge(reductions: &mut usize, operations: usize, operations_per_reduction: usize) {
+        *reductions += operations / operations_per_reduction;
+    }
+
+    fn yielded(reductions: usize) -> YieldingBifStep {
+        YieldingBifStep::Yielded {
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded to 4,000 reductions"),
         }
     }
-    Ok(vec_to_list(elems))
+
+    fn failed(reductions: usize) -> YieldingBifStep {
+        YieldingBifStep::Complete {
+            result: Err(Exception::badarg_no_interner()),
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded to 4,000 reductions"),
+        }
+    }
+
+    fn completed(&mut self, reductions: usize) -> YieldingBifStep {
+        YieldingBifStep::Complete {
+            result: Ok(std::mem::replace(&mut self.result, Term::nil())),
+            reductions: reductions
+                .try_into()
+                .expect("one subtract slice is bounded to 4,000 reductions"),
+        }
+    }
+}
+
+impl YieldingBifContinuation for SubtractContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let mut reductions = 0usize;
+
+        loop {
+            match self.stage {
+                SubtractStage::ValidateLhs => {
+                    if matches!(self.lhs_cursor.view(), ReprView::Nil) {
+                        self.stage = SubtractStage::CollectRhs;
+                        continue;
+                    }
+                    if !matches!(self.lhs_cursor.view(), ReprView::Cons(_, _)) {
+                        return Self::failed(reductions);
+                    }
+
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Self::yielded(reductions);
+                    }
+                    let mut scanned = 0usize;
+                    while scanned < limit {
+                        let current = std::mem::replace(&mut self.lhs_cursor, Term::nil());
+                        match current.into_repr_owned() {
+                            ReprOwned::Cons(_, tail) => {
+                                self.lhs_cursor = tail;
+                                scanned += 1;
+                            }
+                            ReprOwned::Nil => break,
+                            other => {
+                                self.lhs_cursor = Term::from_repr_owned(other);
+                                Self::charge(
+                                    &mut reductions,
+                                    scanned,
+                                    SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                                );
+                                return Self::failed(reductions);
+                            }
+                        }
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        scanned,
+                        SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                    );
+                    match self.lhs_cursor.view() {
+                        ReprView::Nil => self.stage = SubtractStage::CollectRhs,
+                        ReprView::Cons(_, _) => return Self::yielded(reductions),
+                        _ => return Self::failed(reductions),
+                    }
+                }
+                SubtractStage::CollectRhs => {
+                    if matches!(self.rhs_cursor.view(), ReprView::Nil) {
+                        if self.rhs_values.is_empty()
+                            || matches!(self.lhs_original.view(), ReprView::Nil)
+                        {
+                            self.result = self.lhs_original.clone();
+                            return self.completed(reductions);
+                        }
+                        self.removals_remaining = self.rhs_values.len();
+                        self.stage = SubtractStage::BuildRemovals;
+                        continue;
+                    }
+                    if !matches!(self.rhs_cursor.view(), ReprView::Cons(_, _)) {
+                        return Self::failed(reductions);
+                    }
+
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Self::yielded(reductions);
+                    }
+                    let mut scanned = 0usize;
+                    while scanned < limit {
+                        let current = std::mem::replace(&mut self.rhs_cursor, Term::nil());
+                        match current.into_repr_owned() {
+                            ReprOwned::Cons(head, tail) => {
+                                self.rhs_values.push(head);
+                                self.rhs_cursor = tail;
+                                scanned += 1;
+                            }
+                            ReprOwned::Nil => break,
+                            other => {
+                                self.rhs_cursor = Term::from_repr_owned(other);
+                                Self::charge(
+                                    &mut reductions,
+                                    scanned,
+                                    SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                                );
+                                return Self::failed(reductions);
+                            }
+                        }
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        scanned,
+                        SUBTRACT_LENGTH_ELEMENTS_PER_REDUCTION,
+                    );
+                    match self.rhs_cursor.view() {
+                        ReprView::Nil => {}
+                        ReprView::Cons(_, _) => return Self::yielded(reductions),
+                        _ => return Self::failed(reductions),
+                    }
+                }
+                SubtractStage::BuildRemovals => {
+                    if self.build_index == self.rhs_values.len() {
+                        self.lhs_cursor = self.lhs_original.clone();
+                        self.stage = SubtractStage::SweepLhs;
+                        continue;
+                    }
+
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_INSERTIONS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Self::yielded(reductions);
+                    }
+                    let end = self
+                        .build_index
+                        .saturating_add(limit)
+                        .min(self.rhs_values.len());
+                    let start = self.build_index;
+                    let rhs_values = &self.rhs_values;
+                    let removals = &mut self.removals;
+                    while self.build_index < end {
+                        let rhs_index = self.build_index;
+                        let value = &rhs_values[rhs_index];
+                        let bucket = removals.entry(subtract_term_hash(value)).or_default();
+                        if let Some(entry) = bucket
+                            .iter_mut()
+                            .find(|entry| rhs_values[entry.rhs_index] == *value)
+                        {
+                            entry.remaining += 1;
+                        } else {
+                            bucket.push(RemovalEntry {
+                                rhs_index,
+                                remaining: 1,
+                            });
+                        }
+                        self.build_index += 1;
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        self.build_index - start,
+                        SUBTRACT_INSERTIONS_PER_REDUCTION,
+                    );
+                    if self.build_index < self.rhs_values.len() {
+                        return Self::yielded(reductions);
+                    }
+                }
+                SubtractStage::SweepLhs => {
+                    if self.removals_remaining == 0 {
+                        self.result = std::mem::replace(&mut self.lhs_cursor, Term::nil());
+                        self.stage = SubtractStage::BuildResult;
+                        continue;
+                    }
+                    if matches!(self.lhs_cursor.view(), ReprView::Nil) {
+                        self.stage = SubtractStage::BuildResult;
+                        continue;
+                    }
+
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_SWEEP_CHECKS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Self::yielded(reductions);
+                    }
+                    let mut checked = 0usize;
+                    while checked < limit && self.removals_remaining > 0 {
+                        let current = std::mem::replace(&mut self.lhs_cursor, Term::nil());
+                        let (head, tail) = match current.into_repr_owned() {
+                            ReprOwned::Cons(head, tail) => (head, tail),
+                            ReprOwned::Nil => break,
+                            other => {
+                                self.lhs_cursor = Term::from_repr_owned(other);
+                                return Self::failed(reductions);
+                            }
+                        };
+                        self.lhs_cursor = tail;
+                        let hash = subtract_term_hash(&head);
+                        let mut removed = false;
+                        if let Some(bucket) = self.removals.get_mut(&hash) {
+                            for entry in bucket {
+                                if entry.remaining > 0 && self.rhs_values[entry.rhs_index] == head {
+                                    entry.remaining -= 1;
+                                    self.removals_remaining -= 1;
+                                    removed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !removed {
+                            self.kept.push(head);
+                        }
+                        checked += 1;
+                    }
+                    Self::charge(
+                        &mut reductions,
+                        checked,
+                        SUBTRACT_SWEEP_CHECKS_PER_REDUCTION,
+                    );
+                    if self.removals_remaining == 0 {
+                        self.result = std::mem::replace(&mut self.lhs_cursor, Term::nil());
+                        self.stage = SubtractStage::BuildResult;
+                    } else {
+                        match self.lhs_cursor.view() {
+                            ReprView::Nil => self.stage = SubtractStage::BuildResult,
+                            ReprView::Cons(_, _) => return Self::yielded(reductions),
+                            _ => return Self::failed(reductions),
+                        }
+                    }
+                }
+                SubtractStage::BuildResult => {
+                    if self.kept.is_empty() {
+                        return self.completed(reductions);
+                    }
+                    let limit =
+                        Self::operation_limit(reductions, SUBTRACT_RESULT_CELLS_PER_REDUCTION);
+                    if limit == 0 {
+                        return Self::yielded(reductions);
+                    }
+                    let built = limit.min(self.kept.len());
+                    for _ in 0..built {
+                        let head = self.kept.pop().expect("subtract kept prefix is non-empty");
+                        let tail = std::mem::replace(&mut self.result, Term::nil());
+                        self.result = Term::cons(head, tail);
+                    }
+                    Self::charge(&mut reductions, built, SUBTRACT_RESULT_CELLS_PER_REDUCTION);
+                    if !self.kept.is_empty() {
+                        return Self::yielded(reductions);
+                    }
+                }
+            }
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        let Self {
+            lhs_original,
+            lhs_cursor,
+            rhs_cursor,
+            rhs_values,
+            kept,
+            result,
+            ..
+        } = self;
+        Box::new(
+            [lhs_original, lhs_cursor, rhs_cursor, result]
+                .into_iter()
+                .chain(rhs_values.iter_mut())
+                .chain(kept.iter_mut()),
+        )
+    }
+
+    fn term_root_count(&self) -> usize {
+        4 + self.rhs_values.len() + self.kept.len()
+    }
 }
 
 // ---------------------------------------------------------------------------

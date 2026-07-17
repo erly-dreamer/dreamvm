@@ -62,15 +62,13 @@ the current crate:
 - `lists:delete/2` does a borrow-only full-list validation and first-match
   scan. A miss returns the original list. A hit rebuilds only the prefix
   before the matched cell and reuses the suffix after it.
-- `lists:subtract/2` avoids full left-list materialisation for the empty
-  right-hand side and for singleton right-hand lists. Singleton miss returns
-  the original left list after validation; singleton hit uses the same prefix
-  rebuild and suffix reuse as `delete/2`.
-- Multi-removal `subtract/2` keeps the materialised fallback. A broader
-  drop-plan prototype won empty, miss, and front removal, but regressed
-  sparse multi-removal in the first compare, so it was dropped. A full
-  multi-removal win wants an OTP-shaped multiset or thresholded path, not a
-  naive borrowed pass.
+- `lists:subtract/2` validates both spines incrementally, builds an indexed
+  exact-equality multiset for the removals, and sweeps the left list once. The
+  length, set-build, sweep, and result-build stages retain explicit GC roots
+  and yield between bounded slices. An empty right side returns the validated
+  left list unchanged; satisfying every removal shares the untouched suffix.
+  A miss rebuilds the result instead of performing repeated `Vec::remove`
+  shifts.
 
 Measurement commands, powersave governor:
 

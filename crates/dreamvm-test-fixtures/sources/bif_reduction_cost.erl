@@ -38,6 +38,7 @@
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
+         subtract_interleave/2, subtract_tail/2, subtract_catch/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
          member_interleave/1, member_tail/2, member_catch/2,
@@ -146,6 +147,31 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% Exercise a multi-stage lists:subtract/2 miss while a sibling remains
+%% runnable. The direct Rust test pins the first length-stage boundary and root
+%% enumeration; this fixture proves installed validation/set/sweep state resumes
+%% through real bytecode and permits sibling progress.
+subtract_interleave(Lhs, Rhs) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:subtract(Lhs, Rhs),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {hd(Result), drain_markers(0)}.
+
+%% Tail-position and late-error probes cross a subtract continuation boundary.
+subtract_tail(Lhs, Rhs) ->
+    lists:subtract(Lhs, Rhs).
+
+subtract_catch(Lhs, Rhs) ->
+    try lists:subtract(Lhs, Rhs) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
     end.
 
 %% Exercise a large lists:reverse/1 through the real scheduler while a sibling
@@ -298,7 +324,7 @@ jiffy_decode_spawn_catch(Json) ->
     end.
 
 %% slope_trapping/0 -- size-proportional costs for trapping BIFs
-%% (`lists:reverse/1`, `lists:member/2`, `--`/`lists:subtract/2`,
+%% (`lists:reverse/1`, `lists:member/2`, `--`/2,
 %% `maps:from_list/1`, `maps:keys/1`, `maps:values/1`). Same SLOPE contract as
 %% slope/0: each pair is the `process_info(reductions)` delta over a SMALL then
 %% a LARGE (10x) input. Each measurement runs in a fresh process so heap growth
@@ -307,7 +333,7 @@ jiffy_decode_spawn_catch(Json) ->
 %% OTP divisors (verified against OTP 29.0 source, cited at each DREAM BIF):
 %%   lists:reverse/1   -- n/40  (erl_bif_lists.c:1147, CELLS_PER_RED)
 %%   lists:member/2    -- n/16  (erl_bif_lists.c:1115, 16*reds_left)
-%%   '--'/2, subtract  -- n/32  (erl_bif_lists.c:574, ELEMENTS_PER_RED)
+%%   '--'/2            -- n/32  (erl_bif_lists.c:574, ELEMENTS_PER_RED)
 %%   maps:from_list/1  -- n/40  (erl_map.c:606, ycf iterations_per_red)
 %%   maps:keys/1       -- n/15  (erl_map.c:1242, ycf iterations_per_red)
 %%   maps:values/1     -- n/15  (erl_map.c:2299, ycf iterations_per_red)

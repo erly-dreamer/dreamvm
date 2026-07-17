@@ -150,6 +150,55 @@ fn proportional_bif_loop_yields_to_sibling() {
     );
 }
 
+/// Direct tests establish the stage boundary and exact root enumeration; this
+/// real-bytecode probe verifies resumption across validation, removal-set
+/// construction, and result sweep while a sibling remains runnable.
+#[test]
+fn yielding_subtract_interleaves_and_completes() {
+    let vm = build_vm();
+    let lhs = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
+    });
+    let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(2), dreamvm_term::Term::nil());
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "subtract_interleave", &[lhs, rhs])
+        .expect("multi-stage subtract completes");
+    let values = tuple(&result);
+    assert_eq!(int(&values[0]), 1);
+    assert!(
+        int(&values[1]) > 0,
+        "the installed subtract continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_subtract_preserves_tail_return_and_late_badarg() {
+    let vm = build_vm();
+    let lhs = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
+    });
+    let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(1), dreamvm_term::Term::nil());
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "subtract_tail", &[lhs, rhs])
+        .expect("multi-slice subtract completes through tail position");
+    assert_eq!(proper_list_len(&result), 199_999);
+
+    let improper_rhs = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
+        dreamvm_term::Term::cons(dreamvm_term::Term::int(2), tail)
+    });
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "subtract_catch",
+            &[dreamvm_term::Term::nil(), improper_rhs],
+        )
+        .expect("late improper-tail exception re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
+}
+
 /// The direct boundary test establishes that `lists:reverse/1` yields in-call;
 /// this real-bytecode probe verifies scheduler resumption of its retained input
 /// and accumulator while a sibling remains runnable.
@@ -469,7 +518,7 @@ fn yielding_jiffy_decode_preserves_tail_catch_and_spawn_control_flow() {
 }
 
 /// The same slope contract for classically trapping BIFs: `lists:reverse/1`,
-/// `lists:member/2`, `--`/`lists:subtract/2`, `maps:from_list/1`,
+/// `lists:member/2`, `--`/2, `maps:from_list/1`,
 /// `maps:keys/1`, and `maps:values/1`. OTP 29 charges these in proportion to
 /// input size and may trap (`erl_bif_lists.c` and `erl_map.c`). The fixture
 /// measures each size in a fresh process so one sample's heap growth cannot
