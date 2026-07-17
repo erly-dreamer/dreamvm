@@ -273,6 +273,12 @@ static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callex
 static JIT_SLOT_DRV_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_drv.beam");
 static JIT_SLOT_CALLER_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_caller.beam");
 static JIT_SLOT_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_callee.beam");
+// Heap-exit argument-preservation repro: a body-recursive builder calling a
+// small guarded same-module constructor must not re-enter the constructor
+// with its own result after a mid-region heap exit (the dialyzer erl_types
+// `t_atom` double-wrap miscompile). Source: sources/jit_heap_exit_call_args.erl.
+static JIT_HEAP_EXIT_CALL_ARGS_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_heap_exit_call_args.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -1854,6 +1860,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_slot_drv" => JIT_SLOT_DRV_BEAM,
         "jit_slot_caller" => JIT_SLOT_CALLER_BEAM,
         "jit_slot_callee" => JIT_SLOT_CALLEE_BEAM,
+        "jit_heap_exit_call_args" => JIT_HEAP_EXIT_CALL_ARGS_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.

@@ -7492,14 +7492,26 @@ fn emit_instrs(
                     // NON-MEMBER native call-out (e.g. sieve's list-comprehension
                     // helper). `plan_recursion_call_outs` guarantees the callee is
                     // SINGLE-SHOT: it returns `JITFRAME_OK` with its result in X0,
-                    // or a deopt having made NO observable progress. Both budget
-                    // exhaustion (the interpreter yields at the call boundary) and
-                    // a callee deopt UNWIND at THIS call's ip via the shadowed
-                    // per-instruction `deopt_block` (which spills THIS activation's
-                    // Y frame at `resume_ip = call_ip` + drains the continuation
-                    // stack), so the interpreter re-executes the whole call --
-                    // identical to any other recursion-mode guard-failure deopt,
-                    // hence reduction- and result-correct.
+                    // `JITFRAME_UNWIND` after spilling its own resume-inside
+                    // activation at a failed heap reservation, or a deopt having
+                    // made NO observable progress. Budget exhaustion (the
+                    // interpreter yields at the call boundary) and a callee deopt
+                    // UNWIND at THIS call's ip via the shadowed per-instruction
+                    // `deopt_block` (which spills THIS activation's Y frame at
+                    // `resume_ip = call_ip` + drains the continuation stack), so
+                    // the interpreter re-executes the whole call -- identical to
+                    // any other recursion-mode guard-failure deopt, hence
+                    // reduction- and result-correct.
+                    //
+                    // A callee `JITFRAME_UNWIND` is DIFFERENT: the callee already
+                    // spilled a frame that resumes INSIDE its body, so it WILL
+                    // complete via that frame and return its result to X0. This
+                    // activation must therefore continue PAST the call (the
+                    // member-call propagation pattern below). Re-executing the
+                    // call at its own ip would re-enter the callee with the
+                    // callee's RESULT already in X0 -- the dialyzer
+                    // `erl_types:t_atom/1` double-wrap miscompile
+                    // (`{c,atom,[alias],unknown}` fed back into `t_atom`).
                     if !rec.members.contains_key(&label.0) {
                         let callee_fid = *native_map.get(&label.0).expect(
                             "a non-member recursion call must be planned as a native call-out",
@@ -7519,11 +7531,37 @@ fn emit_instrs(
                         let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                         let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                         let status = builder.inst_results(call)[0];
+                        let non_ok = builder.create_block();
                         let cont_block = builder.create_block();
-                        // status != OK -> unwind (re-execute); OK -> continue.
+                        // status != OK -> classify below; OK -> continue.
+                        builder.ins().brif(status, non_ok, &[], cont_block, &[]);
+                        builder.seal_block(non_ok);
+                        builder.switch_to_block(non_ok);
+                        // UNWIND -> spill OUR frame continuing past the call
+                        // (the callee resumes and returns through its own
+                        // spilled frame); anything else -> no-progress deopt,
+                        // re-execute the call from the interpreter.
+                        let prop_blk = builder.create_block();
+                        let prop_ip = rec_source_ip_after(rec, idx, source_ips) as i64;
+                        let prop_len = y_depth
+                            .get(idx + 1)
+                            .copied()
+                            .unwrap_or_else(|| y_depth.get(idx).copied().unwrap_or(0))
+                            as i64;
+                        unwind_blocks.push(PendingUnwindBlock {
+                            block: prop_blk,
+                            resume_ip: prop_ip,
+                            y_len: prop_len,
+                            materialization: UnwindMaterialization::Boxed,
+                        });
+                        let is_unwind = builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            status,
+                            i64::from(JITFRAME_UNWIND),
+                        );
                         builder
                             .ins()
-                            .brif(status, deopt_block, &[], cont_block, &[]);
+                            .brif(is_unwind, prop_blk, &[], deopt_block, &[]);
                         builder.seal_block(cont_block);
                         builder.switch_to_block(cont_block);
                         block_terminated = false;

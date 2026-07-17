@@ -301,22 +301,29 @@ alone.
     semantics described in
     [`beam-observability-surface.md`](../design/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
-- Fix the JIT miscompile that breaks `dialyzer --build_plt` on DREAM.
-  `dream_built_plt_matches_otp_analysis` fails deterministically on
-  JIT-enabled builds: dialyzer's analysis dies with an
-  `erl_types:t_atom/1` function_clause fed `{c,atom,[alias],unknown}` -- an
-  already-built type rep where a raw atom belongs, i.e. a value corrupted by
-  exactly one extra wrap level. An interpreter-only build
-  (`--no-default-features` minus `unsafe-jit`) passes the full differential
-  byte-for-byte, so the divergence is JIT-side. Excluded by revert A/B:
-  the typed-recursion stack-check change and the contiguous-arena placement
-  fix (fails identically with either reverted). The cranelift 0.133 bump
-  predates v0.7.0, so if the v0.7.0 release validation ran the plt gate
-  green, the window is v0.7.0..HEAD; rank the heap-exit frame work first
-  (preserve-frames-across-heap-exits, fence-cross-module-heap-unwinds,
-  bulk-BIF-resume) -- a mis-restored X register on a heap-exit resume
-  matches the one-extra-wrap corruption shape. Repro: `just plt-check`
-  (~90 s to the crash on a warm build).
+- Fix the remaining JIT miscompile that breaks `dialyzer --build_plt` on
+  DREAM. The first corruption in this family (recursion-mode non-member
+  call-outs re-executing a completed callee with its own result in X0 after
+  a callee heap exit -- the `erl_types:t_atom/1` double-wrap) is FIXED and
+  pinned by `crates/dreamvm/tests/jit_heap_exit_call_args.rs` over a real
+  fixture. With that fix in, `dream_built_plt_matches_otp_analysis` gets
+  further and dies at a SECOND, distinct JIT corruption:
+  `case_clause {[],[],[],[]}` in `erl_types:sup_tuples_in_set/2`
+  (erl_types.erl:2526) -- a c-record 4-tuple built from all-nil registers,
+  reached via `t_sup1 -> sup_tuple_sets/3` during callback processing. An
+  interpreter-only build passes the full differential byte-for-byte, so this
+  is also JIT-side. Already DISPROVEN: (a) a synthetic tail-recursive
+  ordered-merge + foldl shape (native-activated via
+  `recursive_scc_lowerings`, no divergence); (b) a stale-unwind-frame leak
+  through the ext CallExt UNWIND->DEOPT conversion (the pooled
+  `JitScratch.unwind` buffer is defensively cleared at recycle,
+  `execute_jit`'s tail). Next candidates: the fused/typed recursion
+  continuation paths (`UnwindMaterialization::TypedCurrent`,
+  `native_yield_blocks`), and the burst-resume register writeback for
+  recursion SCCs under interleaved CallExt deopts. Oracle: `just plt-check`
+  (~80 s to the crash on a warm build); historical bisection is unreliable
+  here (erly is a live path dep -- old dreamvm + today's erly chimeras
+  crash on representation drift).
 - Measure the implemented `compile_pattern/1` Aho-Corasick path against the
   current bar.
 - Run `scripts/perf-dist-throughput.sh` against live C BEAM with
