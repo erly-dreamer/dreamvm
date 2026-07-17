@@ -292,6 +292,16 @@ package caches.
 The `erl` compatibility launcher also accepts OTP's `-env NAME VALUE` form.
 Like `--beam-env-set`, it updates the VM-owned environment without mutating the
 host process environment; options after `-extra` remain application arguments.
+Before classifying flags, both the `erl` compatibility entry and `dreamvm erl`
+merge the documented erlexec sources in OTP order: `ERL_AFLAGS`, the explicit
+command line, `ERL_FLAGS`, then `ERL_ZFLAGS`. Source separators keep a trailing
+flag from borrowing a value from the next source. `-args_file` works in any
+source, including nested files, and every source's `-extra` tail joins the final
+plain-argument list in encounter order. Only an explicit command-line `-S` is
+terminal; the same token in an environment source or args file remains an init
+flag because erlexec places a separator after it. Known unsupported options in
+an environment source go through the same loud compatibility check as
+command-line options.
 The launcher accepts the canonical `-emu_type opt -emu_flavor smp` selection
 for DREAM's sole optimized, SMP-capable emulator and consumes both flags before
 `init:get_arguments/0`. Requests for a debug, lock-counting, or other flavor

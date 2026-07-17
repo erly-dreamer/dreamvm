@@ -1562,11 +1562,15 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args, &bundle),
         Command::Erl(mut args) => {
+            args.erl_flags = match daemon_cmd::prepare_erlexec_args("erl", args.erl_flags) {
+                Ok(prepared) => prepared,
+                Err(exit) => return exit,
+            };
+            args.erlexec_prepared = true;
             // Apply erlexec modes before deriving shell and boot behavior. The
             // basename launcher performs the same normalization in
             // `run_as_erl_tool_with_bundle`; the namespaced command reaches the
             // daemon composition directly.
-            args.erl_flags = daemon_cmd::normalize_erlexec_mode_flags(args.erl_flags).0;
             // `dreamvm erl` is a discoverable alias for `dreamvm daemon --shell`,
             // but the shell decision must respect OTP's shell-suppressor flags.
             // Bare `dreamvm erl` opens the REPL (`erl_shim_wants_shell([]) == true`);

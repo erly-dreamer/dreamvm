@@ -206,6 +206,9 @@ Common runtime controls:
   -S MOD [FUN [ARGS...]]      Call one terminal MFA with all remaining
                               arguments as strings
 
+The launcher applies ERL_AFLAGS, the command line, ERL_FLAGS, and ERL_ZFLAGS
+in that order. -args_file and -extra keep OTP's source-order behavior.
+
 These controls use the OTP spellings but configure DREAM's runtime. The daemon
 command's help covers persistent configuration, releases, logging, and service
 lifecycle.

@@ -182,6 +182,13 @@ sources retain their command-line order, so the last value for an application
 key wins just as it does on OTP. This descriptor form is currently available
 on Unix.
 
+The launcher also reads Erlang's standard flag environment variables. Flags
+are applied as `ERL_AFLAGS`, the command line, `ERL_FLAGS`, then `ERL_ZFLAGS`.
+You can use `-args_file` in any of those sources. If more than one source uses
+`-extra`, their plain arguments keep that same order. Unsupported options still
+produce an error when they come from an environment variable; they are not
+silently skipped.
+
 On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
 external EPMD before the VM starts. This is useful for an OTP-compatible custom
 launcher or wrapper; most applications should use `--epmd-mode` instead. The
