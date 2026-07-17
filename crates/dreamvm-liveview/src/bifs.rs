@@ -8,7 +8,7 @@
 //! contract in `docs/design/rust-liveview.md`.
 
 use dreamvm_native::bif::{Exception, Term, bif};
-use dreamvm_native::codec::OwnedTerm;
+use dreamvm_native::codec::{Bytes, OwnedTerm};
 use dreamvm_native::env::EnvOps;
 
 use crate::registry::{ViewRegistration, lookup};
@@ -16,6 +16,22 @@ use crate::view::unknown_view;
 
 fn view(name: &str) -> Result<&'static ViewRegistration, Exception> {
     lookup(name).ok_or_else(|| unknown_view(name))
+}
+
+/// `dreamvm_liveview:adapter_beam()` -> the compiled
+/// `DreamVM.LiveView.Adapter` module as a binary, ready for
+/// `code:load_binary('Elixir.DreamVM.LiveView.Adapter',
+/// "dreamvm_liveview_adapter", Beam)`. This is how an application loads
+/// the DREAM-shipped adapter at boot without carrying the `.beam` on disk.
+/// stability: experimental
+#[bif(
+    module = "dreamvm_liveview",
+    name = "adapter_beam",
+    arity = 0,
+    cost = 10
+)]
+fn adapter_beam() -> Bytes {
+    Bytes::copy_from_slice(crate::ADAPTER_BEAM)
 }
 
 /// `dreamvm_liveview:template(ViewKey)` ->
