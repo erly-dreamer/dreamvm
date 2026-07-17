@@ -77,6 +77,17 @@ fail=0
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# Stage ONLY the subsystem fixtures into an isolated ebin. The flat fixtures
+# dir also holds kernel-colliding stubs (for example global.beam, a
+# fiber-resolver fixture); putting the whole dir on the code path shadows the
+# kernel's own module during boot. On OTP `-pz` (append) keeps the kernel ebin
+# ahead of appended dirs, but DREAM's `erl` consults `-pz` dirs before its
+# embedded kernel, so the stub wins and global_name_server fails to start.
+# Staging the subsys_*.beam alone keeps every VM's kernel intact.
+SUBSYS_EBIN="$tmp/ebin"
+mkdir -p "$SUBSYS_EBIN"
+cp "$FIXTURES"/subsys_*.beam "$SUBSYS_EBIN"/
+
 # A throwaway self-signed cert for the TLS row, minted once per rig run. Not
 # committed, removed with $tmp on exit. RSA-2048 loads on both OTP's ssl and
 # DREAM's rustls-backed listener.
@@ -105,11 +116,11 @@ counter() { # <file> <event-prefix>
 }
 
 dream_eval() { # <s> <expr>
-    timeout 120 "$DREAM_CLI_BIN" erl +S "$1" -noshell -pa "$FIXTURES" -eval "$2"
+    timeout 120 "$DREAM_CLI_BIN" erl +S "$1" -noshell -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
 otp_eval() { # <s> <expr>
-    timeout 120 "$ERL" +S "$1" +sbwt none -noshell -pa "$FIXTURES" -eval "$2"
+    timeout 120 "$ERL" +S "$1" +sbwt none -noshell -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
 # --- per-S boot baselines --------------------------------------------------
@@ -147,10 +158,10 @@ row() {
     fi
 
     run_counters "$d_out" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
-        -pa "$FIXTURES" -eval "$expr" \
+        -pz "$SUBSYS_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$ERL" +S "$s" +sbwt none -noshell \
-        -pa "$FIXTURES" -eval "$expr" \
+        -pz "$SUBSYS_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: otp perf run failed"; fail=1; return; }
 
     local d_i c_i d_c c_c
