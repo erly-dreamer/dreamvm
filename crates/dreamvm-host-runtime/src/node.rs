@@ -951,13 +951,18 @@ impl Encode for ProcessHandle {
 /// representation is private so enabling an additive Cargo feature cannot
 /// invalidate an application's exhaustive match.
 ///
+/// Equality and hashing follow the complete address. In particular, process
+/// destinations include the handle's private VM scope, so equal canonical pid
+/// values from independent VMs remain distinct keys. `global` and `via` names
+/// use [`OwnedTerm`]'s exact BEAM-term equality and hashing.
+///
 /// A raw canonical [`Pid`] and `dreamvm_messaging::Dest` deliberately do not
 /// convert into this type because neither carries the VM scope required for
 /// safe host-side routing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeDest(NodeDestRepr);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum NodeDestRepr {
     Process(ProcessHandle),
     LocalName(Atom),

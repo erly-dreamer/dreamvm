@@ -80,6 +80,20 @@ pub fn process_facade_contract(
     (atom("native_sdk_consumer"), error, monitor)
 }
 
+/// Host destinations are value keys, including the VM scope of process handles.
+pub fn index_node_destinations(
+    process: &ProcessHandle,
+    name: Atom,
+) -> std::collections::HashSet<NodeDest> {
+    [
+        NodeDest::process(process.clone()),
+        NodeDest::process(process.clone()),
+        NodeDest::local_name(name),
+    ]
+    .into_iter()
+    .collect()
+}
+
 /// Keep process-effect failures exhaustive in a one-dependency consumer.
 pub fn classify_process_effect_error(error: &ProcessEffectError) -> &'static str {
     match error {
@@ -1412,7 +1426,8 @@ mod tests {
 
     use crate::{
         ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
-        binary_wrapper_contract, borrow_open_envelope, is_first_row_value, unique_terms,
+        binary_wrapper_contract, borrow_open_envelope, index_node_destinations,
+        is_first_row_value, unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -1643,6 +1658,21 @@ mod tests {
         let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
 
         assert_eq!(crate::node_name(vm.node()).as_str(), "nonode@nohost");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn node_destinations_are_value_keys_through_the_renamed_facade() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+        let process = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(|_ctx| async { Ok(()) }))
+            .expect("start external consumer process");
+
+        let destinations = index_node_destinations(&process, Atom::known("destination_name"));
+        assert_eq!(destinations.len(), 2);
+        assert!(destinations.contains(&NodeDest::process(process)));
+        assert!(destinations.contains(&NodeDest::local_name(Atom::known("destination_name"))));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 

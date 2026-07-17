@@ -267,6 +267,12 @@ destination returned by `MultiCallOutcome` with `as_process` or
 `as_global`, and `as_via`. This keeps native Rust source valid when another
 dependency enables DREAM's additive `beam` feature in the same Cargo graph.
 
+`NodeDest` implements equality and hashing, which lets an application use the
+destinations returned by `MultiCallOutcome` as map or set keys. Equality uses
+the complete address. A process destination includes its VM scope, so two
+independent VMs cannot collide just because they minted the same pid value.
+`global` and `via` names use exact BEAM-term equality through `OwnedTerm`.
+
 A `ProcessHandle` combines a canonical BEAM pid with private VM scope. DREAM
 can run more than one independent local VM, and those VMs can mint equal pid
 values. Passing a handle to a different VM's `Node` therefore returns

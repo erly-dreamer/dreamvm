@@ -12,8 +12,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, Child, DetachedReplyError, HandleCall, IntoNodeDest, NoMessage, NodeDestError,
-    ProcessSpec, RestartType, SchedulerRuntime, ServiceSpec, SpawnError, SpecError,
+    CallError, Child, DetachedReplyError, HandleCall, IntoNodeDest, NoMessage, NodeDest,
+    NodeDestError, ProcessSpec, RestartType, SchedulerRuntime, ServiceSpec, SpawnError, SpecError,
     SupervisorChildStartError, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
     TypedCallReply, TypedGenServer, calls,
 };
@@ -161,6 +161,15 @@ fn colliding_pids_never_cross_vm_process_handles() {
     assert!(!handles.insert(process_a_clone));
     assert!(handles.insert(process_b.clone()));
     assert_eq!(handles.len(), 2);
+
+    let destination_a = NodeDest::process(process_a.clone());
+    let destination_a_clone = destination_a.clone();
+    let destination_b = NodeDest::process(process_b.clone());
+    assert_eq!(destination_a, destination_a_clone);
+    assert_ne!(destination_a, destination_b);
+    #[allow(clippy::mutable_key_type)]
+    let destinations = HashSet::from([destination_a, destination_a_clone, destination_b]);
+    assert_eq!(destinations.len(), 2);
 
     let encoded = dreamvm_nif::encode_to_term(&process_a);
     assert_eq!(

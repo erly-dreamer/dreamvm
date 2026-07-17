@@ -100,10 +100,13 @@ set and retain lookup failures as `CallError::Resolve`.
 `OwnedTerm` once. `NodeDest` keeps its representation private and exposes
 typed `as_*` accessors for process, local-name, named-node, global, and via
 forms. This lets Cargo add the BEAM destination forms without changing the
-shape native callers compile against. `CallError`, `SendError`, `ResolveError`,
-and `EvalError` remain definition-available in both feature modes for the same
-reason; a native-only runtime does not produce their resolution/evaluation
-arms and still avoids the BEAM dependency graph.
+shape native callers compile against. Destinations compare and hash by their
+complete address, so a multi-call result can be matched or indexed by its
+original input. Process destinations retain the handle's VM scope; equal raw
+pids from independent VMs are different keys. `CallError`, `SendError`,
+`ResolveError`, and `EvalError` remain definition-available in both feature
+modes for the same reason; a native-only runtime does not produce their
+resolution/evaluation arms and still avoids the BEAM dependency graph.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the

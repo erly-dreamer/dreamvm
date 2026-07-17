@@ -335,6 +335,8 @@ instead of translating them into a second set of startup variants.
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery. Equality and hashing include that private VM scope,
   so equal pid values from independent VMs remain distinct map and set keys.
+  `NodeDest` preserves the same identity when the handle is stored in a
+  multi-call destination or used as a map key.
 - A `Node` compares and hashes by that same private VM scope. Cloned handles are
   equal, while handles for independent VMs remain distinct even when their
   BEAM node names match. `Node::name` returns the live canonical name as an

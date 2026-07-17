@@ -502,10 +502,12 @@ pub mod process {
     //! decoded reply or its full [`CallError`], so partial failure does not
     //! discard the reason. Inspect the returned [`NodeDest`] with
     //! [`NodeDest::as_process`] or [`NodeDest::as_local_name`]; BEAM-capable
-    //! builds add accessors for named-node, `global`, and `via` addresses.
-    //! The destination representation is private, and the [`CallError`] and
-    //! [`SendError`] variant sets are feature-invariant, so another dependency
-    //! enabling `beam` cannot invalidate native application source.
+    //! builds add accessors for named-node, `global`, and `via` addresses. The
+    //! value implements equality and hashing over the complete address,
+    //! including a process handle's VM scope. The destination representation
+    //! is private, and the [`CallError`] and [`SendError`] variant sets are
+    //! feature-invariant, so another dependency enabling `beam` cannot
+    //! invalidate native application source.
     //!
     //! Lifecycle waits use BEAM monitor semantics. Async code chooses
     //! [`ProcessHandle::wait`] or [`ProcessHandle::wait_timeout`]; an ordinary
