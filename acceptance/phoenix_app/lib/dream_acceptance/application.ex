@@ -12,6 +12,10 @@ defmodule DreamAcceptance.Application do
 
   @impl true
   def start(_type, _args) do
+    # Load the DREAM-shipped LiveView adapter before the endpoint starts so
+    # the `/counter` route (the Rust counter view) can mount immediately.
+    load_dreamvm_liveview_adapter()
+
     children = [
       {Phoenix.PubSub, name: DreamAcceptance.PubSub},
       # Telemetry hit counter -- starts before the endpoint so its handler is
@@ -73,5 +77,26 @@ defmodule DreamAcceptance.Application do
       start: {:dreamvm, :spawn_native, [:doc_watcher, [], :doc_watcher]},
       restart: :permanent
     }
+  end
+
+  # `DreamVM.LiveView.Adapter` is BEAM code shipped inside the DREAM runtime
+  # (crates/dreamvm-liveview), not compiled into this app: the
+  # `dreamvm_liveview:adapter_beam/0` BIF hands back the compiled module and
+  # `:code.load_binary/3` installs it. Serving `/counter` requires a runtime
+  # that links a crate registering the `"counter"` view (the assembled
+  # Tokenboard executables do). Runtimes without the LiveView surface -- the
+  # plain `dreamvm` binary, the in-process dreamvm test harnesses, and the
+  # C-BEAM differential oracle -- have no `:dreamvm_liveview` module; the
+  # app must still boot there, so `undef` leaves `/counter` unroutable
+  # instead of failing application start.
+  defp load_dreamvm_liveview_adapter do
+    beam = :dreamvm_liveview.adapter_beam()
+
+    {:module, DreamVM.LiveView.Adapter} =
+      :code.load_binary(DreamVM.LiveView.Adapter, ~c"dreamvm_liveview_adapter", beam)
+
+    :ok
+  catch
+    :error, :undef -> :ok
   end
 end

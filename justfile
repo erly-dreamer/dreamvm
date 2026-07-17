@@ -285,6 +285,10 @@ _acceptance-suite:
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers -- --show-output --test-threads=1
     # Native, resource, and build information rendered through LiveView.
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --show-output --test-threads=1
+    # The Rust LiveView vertical: the dreamvm-tokenboard-liveview counter view
+    # mounted at /counter through the DREAM-shipped adapter (mount, heex! diff,
+    # client event, server-push tick).
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_rust_liveview -- --show-output --test-threads=1
     # Run fiber changes against a debug daemon at least once so hard scheduler
     # thread-affinity checks remain active:
     #
