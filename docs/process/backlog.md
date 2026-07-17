@@ -274,12 +274,6 @@ alone.
     semantics described in
     [`beam-observability-surface.md`](../design/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
-- Solve Cranelift PC-relative relocation overflow without trusting a compiler
-  after `finalize_definitions` panics. A near-host `JITMemoryProvider` is
-  blocked because Cranelift 0.131 exposes the trait but not `JITMemoryKind`;
-  recheck upstream before choosing a patched dependency, fork, or supported
-  arena strategy. Verify with three or more parallel runs of
-  `dream_built_plt_matches_otp_analysis` and no `FinalizePanicked` event.
 - Measure the implemented `compile_pattern/1` Aho-Corasick path against the
   current bar.
 - Run `scripts/perf-dist-throughput.sh` against live C BEAM with

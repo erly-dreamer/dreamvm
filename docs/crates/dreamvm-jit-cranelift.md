@@ -189,11 +189,16 @@ without that feature, `run_or_interpret` remains a safe interpreter path. The
 workspace's normal CLI feature set enables JIT execution, while an
 interpreter-only CLI build remains supported and tested.
 
-Cranelift construction and symbol registration use safe APIs, but module
-finalization can still panic after a relocation or host-placement failure. The
-crate catches that boundary, marks the compiler unusable, and falls back to the
-interpreter. A compiler is not reused after such a panic because Cranelift may
-have left its internal module in a partial state.
+Cranelift construction and symbol registration use safe APIs. Generated code
+is placed in one contiguous arena reservation per compiler, sized under
+PC-rel32 reach, so colocated JIT-to-JIT calls cannot produce the relocation
+overflow that cranelift's finalize pass turns into a panic; host shim and
+libcall targets are non-colocated indirect calls and were never
+distance-limited. Module finalization is still not panic-safe upstream, so the
+crate keeps its catch at that boundary as a backstop: a caught panic marks the
+compiler unusable and execution falls back to the interpreter. A compiler is
+not reused after such a panic because Cranelift may have left its internal
+module in a partial state.
 
 Generated code trusts validated IR and the runtime invariants represented by
 `JitFrame`. It is not a hostile-code sandbox. See the workspace

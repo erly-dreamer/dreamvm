@@ -59,7 +59,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
@@ -147,12 +147,28 @@ pub enum JitError {
     /// (correctness preserved; only the JIT acceleration is lost for the
     /// thread's lifetime).
     ///
-    /// This is the sound backstop while the root-cause memory-layout fix
-    /// (custom `JITMemoryProvider` that sites JIT'd code within PC-rel32
-    /// reach of host symbols) remains blocked on cranelift 0.131's private
-    /// `JITMemoryKind` re-export. Filed as a v0.7 JIT follow-up.
+    /// The historical panic source -- an x86_64 PC-rel32 overflow between two
+    /// JIT functions mmapped independently by cranelift's default
+    /// `SystemMemoryProvider` -- is closed by the contiguous
+    /// `ArenaMemoryProvider` reservation (`JIT_ARENA_RESERVE_BYTES`). The
+    /// poison remains as the defense-in-depth backstop for any other
+    /// non-panic-safe finalize failure.
     #[error("JIT compiler poisoned by an earlier mid-finalize panic")]
     CompilerPoisoned,
+
+    /// Reserving the contiguous JIT code arena failed at compiler
+    /// construction. The reservation is virtual `PROT_NONE` address space
+    /// (`JIT_ARENA_RESERVE_BYTES`), so this does not happen on a healthy
+    /// 64-bit host. Construction fails rather than silently falling back to
+    /// `SystemMemoryProvider`, whose independent per-mmap placement
+    /// reintroduces the PC-rel32 overflow panic; the hook factory already
+    /// treats failed construction as "no JIT on this thread"
+    /// (interpreter-only).
+    #[error("JIT code arena reservation failed: {message}")]
+    ArenaReservation {
+        /// The underlying reservation error.
+        message: String,
+    },
 
     /// The requested function was not found in the module.
     #[error("function not found: {name:?}/{arity}")]
@@ -172,23 +188,26 @@ pub enum JitError {
     #[error("cross-module CallExt target not yet compiled")]
     ExtCallerDeferred,
 
-    /// `JITModule::finalize_definitions` panicked. The cranelift-jit x86_64
-    /// backend panics via `unwrap()` when a PC-relative relocation cannot reach
-    /// its target (the JIT'd code and the host symbol land >2 GiB apart under
-    /// ASLR -- `SystemMemoryProvider` lets each function's mmap land anywhere
-    /// in the user address space). That is a runtime placement limitation
-    /// outside DREAM's control, not an invariant violation: the right action
-    /// is to degrade the affected function to interpreter-only and continue,
-    /// which the hook's existing `Err(_) => interpreter_only` arm already does.
-    /// The `message` preserves the original panic payload for diagnosis.
+    /// `JITModule::finalize_definitions` panicked. Cranelift's relocation
+    /// pass `unwrap()`s instead of returning an error when a relocation
+    /// cannot be applied. Historically that was an x86_64 PC-rel32 between
+    /// two JIT functions whose independent `SystemMemoryProvider` mmaps
+    /// landed >2 GiB apart under ASLR (colocated `Linkage::Local` JIT->JIT
+    /// calls emit direct rel32 `call`s; host shims and libcalls are
+    /// non-colocated and lower as absolute-address indirect calls, so host
+    /// distance was never the constraint). That overflow is structurally
+    /// closed by placing all generated code in one contiguous
+    /// `JIT_ARENA_RESERVE_BYTES` `ArenaMemoryProvider` reservation, but the
+    /// catch stays: a finalize panic is a placement or backend failure, not a
+    /// DREAM invariant violation, and the right action is to degrade the
+    /// affected function to interpreter-only and continue, which the hook's
+    /// existing `Err(_) => interpreter_only` arm already does. The `message`
+    /// preserves the original panic payload for diagnosis.
     ///
     /// Receiving this error also POISONS the `JitCompiler`: the shared
     /// `JITModule` cannot be trusted after a mid-finalize panic (cranelift is
     /// not panic-safe), so every subsequent compile returns
-    /// [`JitError::CompilerPoisoned`] (and degrades to interpreter). The
-    /// root-cause memory-layout fix (custom `JITMemoryProvider`) is filed as
-    /// a v0.7 JIT follow-up; it is currently blocked on cranelift 0.131's
-    /// private `JITMemoryKind` re-export.
+    /// [`JitError::CompilerPoisoned`] (and degrades to interpreter).
     #[error("JIT finalization panicked (degrading to interpreter): {message}")]
     FinalizePanicked {
         /// The original panic payload (typically a `String` from `unwrap()`).
@@ -536,6 +555,25 @@ impl Default for JitCache {
 // JitCompiler
 // ---------------------------------------------------------------------------
 
+/// Virtual address-space reservation, in bytes, for each `JitCompiler`'s code
+/// arena (one per scheduler-thread hook).
+///
+/// MUST stay <= 2 GiB: every function and data blob the module emits is
+/// placed inside this single contiguous `ArenaMemoryProvider` reservation,
+/// which keeps every module-internal x86_64 PC-rel32 relocation (colocated
+/// JIT->JIT `call`s and `return_call` tail calls) within +/-2 GiB reach and
+/// structurally eliminates the mid-finalize relocation-overflow panic
+/// ([`JitError::FinalizePanicked`]). Host shims and libcalls are
+/// non-colocated (absolute-address indirect calls), so they are never
+/// distance-limited.
+///
+/// 1 GiB is orders of magnitude above observed JIT code volume. The arena is
+/// reserved `PROT_NONE` and committed page-by-page as segments are opened, so
+/// the constant costs address space, not RSS. Exhausting it surfaces as a
+/// typed `ModuleError` from `define_function` (interpreter fallback for that
+/// function), not a panic.
+const JIT_ARENA_RESERVE_BYTES: usize = 1 << 30;
+
 /// The Cranelift-backed JIT compiler.
 pub struct JitCompiler {
     jit_module: JITModule,
@@ -569,6 +607,21 @@ impl JitCompiler {
             &[("preserve_frame_pointers", "true")],
             cranelift_module::default_libcall_names(),
         )?;
+
+        // Place ALL generated code in one contiguous up-front reservation.
+        // The default `SystemMemoryProvider` mmaps segments independently, so
+        // two JIT functions could land >2 GiB apart under ASLR and a
+        // colocated (`Linkage::Local`) JIT->JIT call's PC-rel32 relocation
+        // would overflow -- cranelift's relocation pass `unwrap()`s on that,
+        // the historical `FinalizePanicked` source. See
+        // `JIT_ARENA_RESERVE_BYTES` for the sizing contract.
+        let arena =
+            ArenaMemoryProvider::new_with_size(JIT_ARENA_RESERVE_BYTES).map_err(|error| {
+                JitError::ArenaReservation {
+                    message: error.to_string(),
+                }
+            })?;
+        jit_builder.memory_provider(Box::new(arena));
 
         // Register all shim symbols.
         jit_builder.symbol("shim_move_x_x", shim_move_x_x as *const u8);
@@ -731,8 +784,8 @@ impl JitCompiler {
     /// P1/P2); anything else takes the shipped recursion / inline / native / leaf
     /// path (which still rejects `CallExt`, keeping it interpreter_only).
     ///
-    /// POISON-ON-PANIC: if the underlying cranelift finalize step panics (the
-    /// x86_64 PC-rel32 overflow under ASLR -- see [`JitError::FinalizePanicked`]),
+    /// POISON-ON-PANIC: if the underlying cranelift finalize step panics
+    /// (see [`JitError::FinalizePanicked`]),
     /// the compiler marks itself poisoned and every subsequent compile returns
     /// [`JitError::CompilerPoisoned`] so the hook degrades ALL further compiles
     /// on this scheduler thread to interpreter-only. Cranelift is not
@@ -761,9 +814,10 @@ impl JitCompiler {
                 // The shared JITModule may now be in an inconsistent state.
                 // Poison the compiler so every subsequent compile degrades to
                 // interpreter (BEAM-compat: never emit potentially-corrupted
-                // JIT code). The root-cause memory-layout fix is filed as a
-                // v0.7 JIT follow-up; this is the sound backstop until it
-                // lands.
+                // JIT code). The historical panic source (PC-rel32 overflow)
+                // is closed by the arena reservation in `new`; this poison is
+                // the defense-in-depth backstop for any other non-panic-safe
+                // finalize failure.
                 self.poisoned = true;
                 Err(JitError::FinalizePanicked { message })
             }
@@ -2964,14 +3018,16 @@ fn emit_entry_label_wrapper(
 /// Run `JITModule::finalize_definitions`, converting any backend panic into a
 /// typed [`JitError::FinalizePanicked`].
 ///
-/// Cranelift's x86_64 backend panics via `unwrap()` when a PC-relative
-/// relocation cannot reach its target (the JIT'd code and the host symbol it
-/// calls land >2 GiB apart under ASLR). That is a runtime placement limitation
-/// outside DREAM's control, not an invariant violation: a typed error here
-/// lets the JIT hook degrade the affected function to interpreter-only (the
-/// existing `Err(_) => interpreter_only` arm), preserving correctness instead
-/// of crashing the VM. See `JitError::FinalizePanicked` and ADR 0008 (BEAM
-/// behaviour must match C BEAM on the same input).
+/// Cranelift's relocation pass panics via `unwrap()` instead of returning an
+/// error when a relocation cannot be applied. The known instance -- the
+/// x86_64 PC-rel32 overflow between independently-mmapped JIT functions --
+/// is structurally closed by the contiguous arena reservation in
+/// [`JitCompiler::new`], but a finalize panic remains a placement or backend
+/// failure outside DREAM's control, not an invariant violation: a typed error
+/// here lets the JIT hook degrade the affected function to interpreter-only
+/// (the existing `Err(_) => interpreter_only` arm), preserving correctness
+/// instead of crashing the VM. See `JitError::FinalizePanicked` and ADR 0008
+/// (BEAM behaviour must match C BEAM on the same input).
 ///
 /// The `CaughtDispatch` guard (P6) tells the daemon panic hook to stay quiet
 /// for a panic the JIT is about to isolate, the same contract the `#[bif]`
@@ -13881,8 +13937,23 @@ mod s3d_spike {
     use cranelift_codegen::ir::types::I64;
     use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlagsData, UserFuncName};
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
+    use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
+
+    /// A builder with the production contiguous-arena placement: the spike
+    /// tests pin cranelift behaviour DREAM relies on, so they must run under
+    /// the same memory provider `JitCompiler::new` installs (colocated
+    /// cross-batch rel32 calls are only guaranteed in-reach inside one
+    /// arena; the default `SystemMemoryProvider` mmaps batches
+    /// independently).
+    fn arena_builder() -> JITBuilder {
+        let mut builder =
+            JITBuilder::new(cranelift_module::default_libcall_names()).expect("jit builder");
+        let arena =
+            ArenaMemoryProvider::new_with_size(super::JIT_ARENA_RESERVE_BYTES).expect("jit arena");
+        builder.memory_provider(Box::new(arena));
+        builder
+    }
 
     /// A later-compiled `caller` natively calls an earlier-finalized `callee`
     /// (by `FuncId`) with the `(frame_ptr, ctx_ptr) -> status` ABI and returns
@@ -13892,9 +13963,7 @@ mod s3d_spike {
     /// resolve -> the design would need the raw-pointer `call_indirect` fallback.
     #[test]
     fn jitmodule_cross_batch_native_call_returns_callee_status() {
-        let mut m = JITModule::new(
-            JITBuilder::new(cranelift_module::default_libcall_names()).expect("jit builder"),
-        );
+        let mut m = JITModule::new(arena_builder());
         let mut sig = m.make_signature();
         sig.params.push(AbiParam::new(I64)); // frame_ptr
         sig.params.push(AbiParam::new(I64)); // ctx_ptr
@@ -13985,9 +14054,7 @@ mod s3d_spike {
     /// channel is real (not that S3d must use it).
     #[test]
     fn native_call_can_return_data_through_the_caller_provided_ctx_pointer() {
-        let mut m = JITModule::new(
-            JITBuilder::new(cranelift_module::default_libcall_names()).expect("jit builder"),
-        );
+        let mut m = JITModule::new(arena_builder());
         let mut sig = m.make_signature();
         sig.params.push(AbiParam::new(I64)); // frame_ptr (unused here)
         sig.params.push(AbiParam::new(I64)); // ctx_ptr (a *mut i64 side-channel)
