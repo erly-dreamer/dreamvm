@@ -18,10 +18,10 @@
 //! `std::net`/socket2 handle for *all three* socket kinds (a sync syscall, used
 //! directly per the resilience doc -- no `Handle::block_on` in a BIF body),
 //! models `buffer` per the inet driver (default 9216; `recbuf` bumps it when
-//! buffer was not set explicitly), wires `priority`/`tos` getopts+setopts, and
-//! validates the `setopts` name set against OTP's `type_opt` table so a genuinely
-//! unknown option rejects with `einval` while unmodelled-but-valid options
-//! (`tos`, `ipv6_v6only`, ...) still pass.
+//! buffer was not set explicitly), verifies `priority` and `tos` against the
+//! live host descriptor, and validates the `setopts` name set against OTP's
+//! `type_opt` table. A genuinely unknown option rejects with `einval` while
+//! unmodelled-but-valid options still pass.
 //!
 //! BEAM-compat (ADR 0008): both VMs run on the SAME kernel in this test, so the
 //! kernel-adjusted values (Linux doubles `SO_RCVBUF`/`SO_SNDBUF`) MUST match
@@ -51,8 +51,10 @@ main(_) ->
 tcp_connected() ->
     {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
     {ok, Port} = inet:port(L),
-    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}], 2000),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [binary, {active, false}, {priority, 3}], 2000),
     {ok, A} = gen_tcp:accept(L, 2000),
+    p("tcp_open_priority_raw", fun() -> raw_priority(C) end),
     %% buffer default (driver default 9216, independent of kernel)
     p("tcp_buffer_default", fun() -> inet:getopts(C, [buffer]) end),
     %% recbuf round-trip: set N, read back kernel-adjusted value + buffer tracking
@@ -66,8 +68,13 @@ tcp_connected() ->
     %% priority / tos round-trip (previously dropped)
     p("tcp_set_priority", fun() -> inet:setopts(C, [{priority, 6}]) end),
     p("tcp_get_priority", fun() -> inet:getopts(C, [priority]) end),
+    p("tcp_priority_raw", fun() -> raw_priority(C) end),
     p("tcp_set_tos", fun() -> inet:setopts(C, [{tos, 8}]) end),
     p("tcp_get_tos", fun() -> inet:getopts(C, [tos]) end),
+    p("tcp_priority_after_tos", fun() -> raw_priority(C) end),
+    p("tcp_reject_negative_priority", fun() -> inet:setopts(C, [{priority, -1}]) end),
+    p("tcp_priority_after_reject",
+      fun() -> {inet:getopts(C, [priority]), raw_priority(C)} end),
     %% accept/reject set: unknown name rejects; valid-but-unmodelled accepts
     p("tcp_set_bogus", fun() -> inet:setopts(C, [{some_bogus_opt, 1}]) end),
     p("tcp_set_reuseaddr", fun() -> inet:setopts(C, [{reuseaddr, true}]) end),
@@ -77,7 +84,8 @@ tcp_connected() ->
     ok.
 
 udp() ->
-    {ok, U} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, U} = gen_udp:open(0, [binary, {active, false}, {priority, 2}]),
+    p("udp_open_priority_raw", fun() -> raw_priority(U) end),
     p("udp_buffer_default", fun() -> inet:getopts(U, [buffer]) end),
     p("udp_set_recbuf", fun() -> inet:setopts(U, [{recbuf, 65536}]) end),
     p("udp_get_recbuf_buffer", fun() -> inet:getopts(U, [recbuf, buffer]) end),
@@ -85,8 +93,13 @@ udp() ->
     p("udp_get_sndbuf", fun() -> inet:getopts(U, [sndbuf]) end),
     p("udp_set_priority", fun() -> inet:setopts(U, [{priority, 3}]) end),
     p("udp_get_priority", fun() -> inet:getopts(U, [priority]) end),
+    p("udp_priority_raw", fun() -> raw_priority(U) end),
     p("udp_set_tos", fun() -> inet:setopts(U, [{tos, 4}]) end),
     p("udp_get_tos", fun() -> inet:getopts(U, [tos]) end),
+    p("udp_priority_after_tos", fun() -> raw_priority(U) end),
+    p("udp_reject_negative_priority", fun() -> inet:setopts(U, [{priority, -1}]) end),
+    p("udp_priority_after_reject",
+      fun() -> {inet:getopts(U, [priority]), raw_priority(U)} end),
     catch gen_udp:close(U),
     ok.
 
@@ -99,6 +112,7 @@ tcp_listen() ->
     p("listen_kernel_opts",
       fun() -> inet:getopts(L, [recbuf, sndbuf, buffer, nodelay, keepalive,
                                 reuseaddr, priority]) end),
+    p("listen_priority_raw", fun() -> raw_priority(L) end),
     p("listen_set_recbuf", fun() -> inet:setopts(L, [{recbuf, 131072}]) end),
     p("listen_get_recbuf", fun() -> inet:getopts(L, [recbuf]) end),
     {ok, Port} = inet:port(L),
@@ -107,10 +121,17 @@ tcp_listen() ->
     %% accepted socket inherits the listen-time kernel opts
     p("accepted_inherited",
       fun() -> inet:getopts(A, [nodelay, keepalive, reuseaddr, priority]) end),
+    p("accepted_priority_raw", fun() -> raw_priority(A) end),
     catch gen_tcp:close(C),
     catch gen_tcp:close(A),
     catch gen_tcp:close(L),
     ok.
+
+raw_priority(S) ->
+    case os:type() of
+        {unix, linux} -> inet:getopts(S, [{raw, 1, 12, 4}]);
+        _ -> not_linux
+    end.
 
 p(Tag, F) ->
     R = try F() catch C:E -> {caught, C, E} end,

@@ -167,8 +167,8 @@ pub struct UdpSocketState {
     /// Connected peer set by `gen_udp:connect/3`. When `Some`, `gen_udp:send/2`
     /// targets it. OTP stores this in the driver as the default send address.
     connected: Mutex<Option<SocketAddr>>,
-    /// The store-only inet-driver soft options (`buffer`, `priority`, the
-    /// recbuf-tracking flag, `{mode, _}`, ...). UDP sockets have no TCP
+    /// The mirrored inet options (`buffer`, `priority`, the recbuf-tracking
+    /// flag, `{mode, _}`, ...). UDP sockets have no TCP
     /// `SocketState`, so `inet:getopts` reads these from here. The `binary_mode`
     /// here mirrors the live `inner.binary_mode` atomic (the atomic stays
     /// authoritative for the reader task; this copy keeps `getopts` coherent
@@ -614,6 +614,7 @@ struct OpenOpts {
     inet6: bool,
     recbuf: Option<usize>,
     sndbuf: Option<usize>,
+    priority: Option<i32>,
     broadcast: bool,
     active: Option<ActiveMode>,
     active_notify_passive: bool,
@@ -631,6 +632,7 @@ impl Default for OpenOpts {
             inet6: false,
             recbuf: None,
             sndbuf: None,
+            priority: None,
             broadcast: false,
             // OTP `udp_opts` defaults to `[{active, true}]` (`inet_int.hrl`);
             // an open with no `{active, _}` opens an active-true socket.
@@ -702,6 +704,12 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                 "sndbuf" => {
                     o.sndbuf = Some(match elems[1].view() {
                         ReprView::Int(n) if n > 0 => n as usize,
+                        _ => return Err(badarg()),
+                    });
+                }
+                "priority" => {
+                    o.priority = Some(match elems[1].view() {
+                        ReprView::Int(n) => i32::try_from(n).map_err(|_| badarg())?,
                         _ => return Err(badarg()),
                     });
                 }
@@ -924,6 +932,11 @@ fn bind_and_register_udp_socket(
     if let Some(sndbuf) = o.sndbuf {
         let _ = socket2::SockRef::from(&std_socket).set_send_buffer_size(sndbuf);
     }
+    if let Some(priority) = o.priority
+        && crate::resource::socket_set_priority(&std_socket, priority).is_err()
+    {
+        return Ok(error_tuple(Term::atom(atom_einval())));
+    }
     if let Err(error) = apply_udp_receive_options(&std_socket, o.recvtos, o.recvttl, o.recvtclass) {
         return Ok(error_tuple(io_error_term(&error)));
     }
@@ -954,6 +967,12 @@ fn bind_and_register_udp_socket(
         o.binary_mode,
         dreamvm_resources::io_accounting::current_or_standalone(),
     );
+    if let Some(priority) = o.priority {
+        state.update_soft_opts(|soft| {
+            soft.priority = priority;
+            soft.priority_explicit = true;
+        });
+    }
     state
         .inner
         .receive_control
@@ -2231,6 +2250,13 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                 // parse + accept/reject machinery as the TCP path so the two
                 // socket kinds agree on the OTP `type_opt` boundary. The kernel
                 // SO_* + multicast writes happen in `apply_udp_setopts_opt`.
+                // Apply live descriptor options before updating the mirrored
+                // state. In particular, a rejected SO_PRIORITY must leave the
+                // prior named value intact, matching OTP.
+                if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
+                    return Ok(Some(err_term));
+                }
+
                 match crate::tcp::parse_setopts_entry(cell_h)? {
                     crate::tcp::SetoptsEntry::Reject => {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
@@ -2266,9 +2292,6 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                         }
                     }
                     _ => {}
-                }
-                if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
-                    return Ok(Some(err_term));
                 }
                 // `{mode, binary | list}` (and the bare `binary` / `list`
                 // aliases) switch the payload shape. Applied live via the
@@ -2482,6 +2505,30 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         && n >= 0
                     {
                         udp_apply_kernel(inner, |fd| crate::resource::socket_set_tos(fd, n as u32));
+                    }
+                    Ok(None)
+                }
+                "priority" => {
+                    let priority = match elems[1].view() {
+                        ReprView::Int(n) => match i32::try_from(n) {
+                            Ok(priority) => priority,
+                            Err(_) => {
+                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                            }
+                        },
+                        _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    let result = inner
+                        .socket
+                        .try_lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                        .ok_or(())
+                        .and_then(|socket| {
+                            crate::resource::socket_set_priority(&*socket, priority).map_err(|_| ())
+                        });
+                    if result.is_err() {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                     }
                     Ok(None)
                 }

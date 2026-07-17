@@ -148,7 +148,11 @@ path and the recorded peer instead.
 
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`
-options pass through to `setsockopt(2)` and `getsockopt(2)`.
+options pass through to `setsockopt(2)` and `getsockopt(2)`. On Linux,
+`priority` changes the live `SO_PRIORITY` value for TCP connections, listeners,
+accepted connections, and UDP sockets. Host-rejected values return
+`{error, einval}` without changing the prior value, and later `tos` changes
+retain the selected priority as they do in OTP's inet driver.
 
 ### Name, address, and interface operations
 
@@ -228,8 +232,7 @@ claims that the behavior is permanently out of scope.
   `{error, einval}`. IPv4 multicast operations are implemented.
 - Several accepted options are not behaviorally complete. `{deliver, port}`
   is reported by `getopts` but delivery keeps the term-message shape;
-  `priority` is stored rather than applied as
-  `SO_PRIORITY`; and `delay_send` and watermark options are not modeled.
+  `delay_send` and watermark options are not modeled.
 
 ### Resolution and host integration
 

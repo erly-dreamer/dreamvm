@@ -64,8 +64,9 @@ use crate::resource::{
     FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
     bytes_to_charlist, listener_accept, listener_close, socket_close, socket_local_addr,
     socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
-    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_recbuf,
-    socket_set_reuseaddr, socket_set_sndbuf, socket_set_tos, socket_shutdown, spawn_socket_reader,
+    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_priority,
+    socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf, socket_set_tos, socket_shutdown,
+    spawn_socket_reader,
 };
 use crate::trap::{trap_io, trap_io_build};
 
@@ -957,16 +958,18 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 
     match listener_result {
         Ok(listener) => {
-            // Apply the open-time KERNEL options (SO_RCVBUF/SO_SNDBUF, TCP_NODELAY,
-            // SO_KEEPALIVE, SO_REUSEADDR, SO_LINGER, IP_TOS) to the listener's own
-            // fd. Two reasons: `getopts` on the listen socket must read these back
-            // live (not a cached default), and Linux `accept(2)` copies them onto
-            // each accepted socket -- so this is how the accepted descriptor
-            // inherits the listen-time kernel options, matching OTP. `SockRef`
-            // borrows the `TcpListener` fd; the calls are synchronous setsockopt.
+            // Apply the open-time KERNEL options (SO_RCVBUF/SO_SNDBUF,
+            // TCP_NODELAY, SO_KEEPALIVE, SO_REUSEADDR, SO_LINGER, IP_TOS, and
+            // SO_PRIORITY) to the listener's own fd. `getopts` must read these
+            // back live. Linux `accept(2)` carries the ordinarily inherited
+            // options onto each accepted socket; SO_PRIORITY is the exception,
+            // so the accept paths explicitly reapply its stored value below.
+            // `SockRef` borrows the `TcpListener` fd; all calls are synchronous.
             let mut cur = &opts;
             while let ReprView::Cons(cell_h, cell_t) = cur.view() {
-                inet_apply_kernel_opt(cell_h, &listener);
+                if inet_apply_kernel_opt(cell_h, &listener).is_err() {
+                    return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                }
                 cur = cell_t;
             }
             // Record the owning pid (the process calling `listen/2`, captured
@@ -1054,6 +1057,11 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     trap_io(async move {
         match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
+                if soft_opts.priority_explicit
+                    && socket_set_priority(&stream, soft_opts.priority).is_err()
+                {
+                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+                }
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
                 // Accepted-socket active-mode inheritance: a listen
@@ -1132,6 +1140,11 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         };
         match result {
             Ok((stream, _peer)) => {
+                if soft_opts.priority_explicit
+                    && socket_set_priority(&stream, soft_opts.priority).is_err()
+                {
+                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+                }
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
                 // Accepted-socket active-mode inheritance: a listen
@@ -1352,11 +1365,17 @@ pub fn bif_prim_inet_async_accept_2(
         // Build the Result element: {ok, AcceptedSocket} | {error, Reason}.
         let result_elem = match accept_result {
             Ok((stream, _peer)) => {
-                let state = SocketState::new(stream, owner, io_accounting);
-                state.set_soft_opts(soft_opts);
-                let (_key, accepted_rref) =
-                    register_socket_on(&registry, Resource::new_unregistered(state));
-                ok_tuple(Term::resource(accepted_rref))
+                if soft_opts.priority_explicit
+                    && socket_set_priority(&stream, soft_opts.priority).is_err()
+                {
+                    error_tuple(Term::atom(crate::atoms::atom_einval()))
+                } else {
+                    let state = SocketState::new(stream, owner, io_accounting);
+                    state.set_soft_opts(soft_opts);
+                    let (_key, accepted_rref) =
+                        register_socket_on(&registry, Resource::new_unregistered(state));
+                    ok_tuple(Term::resource(accepted_rref))
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
@@ -1541,6 +1560,11 @@ pub fn bif_connect_3(
 
         match result {
             Ok(stream) => {
+                if open_soft_opts.priority_explicit
+                    && socket_set_priority(&stream, open_soft_opts.priority).is_err()
+                {
+                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+                }
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(&registry, state, owner, active_mode)
@@ -1659,6 +1683,11 @@ pub fn bif_connect_4(
 
         match result {
             Ok(stream) => {
+                if open_soft_opts.priority_explicit
+                    && socket_set_priority(&stream, open_soft_opts.priority).is_err()
+                {
+                    return error_tuple(Term::atom(crate::atoms::atom_einval()));
+                }
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(&registry, state, owner, active_mode)
@@ -2899,7 +2928,27 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         match current.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
-                match parse_setopts_entry(cell_h)? {
+                let parsed = parse_setopts_entry(cell_h)?;
+
+                // Apply named host options before updating the mirrored soft
+                // state. Most of these setters are intentionally best-effort,
+                // but SO_PRIORITY reports host rejection just like OTP. Doing
+                // the syscall first also leaves `getopts([priority])` unchanged
+                // after a failed set.
+                let kernel_result = if let Some(ref fd) = socket_fd_opt {
+                    inet_apply_kernel_opt(cell_h, fd.as_ref())
+                } else if let Some(ref listener) = listener_cell
+                    && let Some(l) = listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    inet_apply_kernel_opt(cell_h, &**l)
+                } else {
+                    Ok(())
+                };
+                if kernel_result.is_err() {
+                    return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                }
+
+                match parsed {
                     // A bad `{active, BadVal}` value returns `{error, einval}`
                     // as a value, matching OTP `prim_inet:setopts`
                     // (`enc_opt_val` -> `throw(einval)` ->
@@ -2955,19 +3004,6 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                             return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
                         }
                     }
-                }
-                // Apply the kernel `setsockopt` to whichever live fd this is: the
-                // connected socket, or the listen socket (its fd, so a later
-                // `accept(2)` inherits the change). The `RawSocket` variant
-                // already applied its own syscall above; `inet_apply_kernel_opt`
-                // handles the named (2-tuple) options only and is a no-op for the
-                // raw 4-tuple shape.
-                if let Some(ref fd) = socket_fd_opt {
-                    inet_apply_kernel_opt(cell_h, fd.as_ref());
-                } else if let Some(ref listener) = listener_cell
-                    && let Some(l) = listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                {
-                    inet_apply_kernel_opt(cell_h, &**l);
                 }
                 current = cell_t;
             }
@@ -3043,7 +3079,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 /// `AsFd` so it serves the connected socket's `OwnedFd`, a borrowed listener
 /// fd, and a borrowed UDP fd alike (a synchronous `setsockopt`, never
 /// `block_on`).
-fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) {
+fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), ()> {
     if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
         && let ReprView::Atom(key) = elems[0].view()
@@ -3105,9 +3141,20 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) {
                     socket_set_tos(fd, n as u32);
                 }
             }
+            // `{priority, N}` -> SO_PRIORITY. OTP propagates a failed host
+            // setsockopt as `{error, einval}` rather than retaining a requested
+            // value that never reached the descriptor.
+            "priority" => {
+                let ReprView::Int(n) = elems[1].view() else {
+                    return Err(());
+                };
+                let priority = i32::try_from(n).map_err(|_| ())?;
+                socket_set_priority(fd, priority).map_err(|_| ())?;
+            }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// The parsed active option value for `setopts`.
@@ -3208,8 +3255,8 @@ pub(crate) enum SoftOptSet {
     /// (`inet_drv.c:7325`). The kernel `SO_RCVBUF` write is applied separately in
     /// `inet_apply_kernel_opt`; this variant only carries the buffer-tracking.
     RecbufHint(u32),
-    /// `{priority, N}` -- `SO_PRIORITY` (store-modeled; see `SoftOpts::priority`).
-    Priority(u32),
+    /// `{priority, N}` -- `SO_PRIORITY`, applied to the live descriptor.
+    Priority(i32),
     /// `{delay_send, Bool}`.
     DelaySend(bool),
     /// `{packet_size, N}`.
@@ -3255,7 +3302,10 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
                 so.buffer = *n;
             }
         }
-        SoftOptSet::Priority(n) => so.priority = *n,
+        SoftOptSet::Priority(n) => {
+            so.priority = *n;
+            so.priority_explicit = true;
+        }
         SoftOptSet::DelaySend(b) => so.delay_send = *b,
         SoftOptSet::PacketSize(n) => so.packet_size = *n,
         SoftOptSet::Header(n) => so.header = *n,
@@ -3383,12 +3433,12 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                     }
                     _ => SetoptsEntry::Other,
                 }),
-                // `{priority, N}` -> SO_PRIORITY (store-modeled; see
-                // `SoftOpts::priority`). OTP: type_opt_1(priority) -> int
-                // (prim_inet.erl:1721).
+                // `{priority, N}` -> SO_PRIORITY. OTP's option encoder carries
+                // a signed 32-bit integer; host-invalid values are rejected by
+                // the live setsockopt path.
                 "priority" => Ok(match elems[1].view() {
-                    ReprView::Int(n) if n >= 0 => {
-                        SetoptsEntry::Soft(SoftOptSet::Priority(n as u32))
+                    ReprView::Int(n) if i32::try_from(n).is_ok() => {
+                        SetoptsEntry::Soft(SoftOptSet::Priority(n as i32))
                     }
                     _ => SetoptsEntry::Other,
                 }),
@@ -4142,9 +4192,12 @@ fn getopts_pair(
         },
         "packet_size" => Term::from(soft_opts.packet_size as i64),
         "buffer" => Term::from(soft_opts.buffer as i64),
-        // `{priority, N}` -- store-modeled SO_PRIORITY (socket2 0.5 has no
-        // getter; see `SoftOpts::priority`). Round-trips the set value; default 0.
-        "priority" => Term::from(soft_opts.priority as i64),
+        // `{priority, N}` -- read the live SO_PRIORITY value. This also makes a
+        // preceding raw setsockopt visible through the named option, as in OTP.
+        "priority" => match kernel.and_then(|k| k.priority) {
+            Some(priority) => Term::from(priority as i64),
+            None => Term::from(soft_opts.priority as i64),
+        },
         // `{tos, N}` -- IP_TOS read live (default 0).
         "tos" => Term::from(kernel.map(|k| k.tos).unwrap_or(0) as i64),
         "delay_send" => bool_term(soft_opts.delay_send),

@@ -646,16 +646,18 @@ pub struct SoftOpts {
     /// Whether `{buffer, N}` was set explicitly (mirrors `INET_FLG_BUFFER_SET`).
     /// While `false`, a `{recbuf, N}` set may auto-bump `buffer` to track it.
     pub buffer_explicit: bool,
-    /// `{priority, N}` -- `SO_PRIORITY`. socket2 0.5 does not surface
-    /// `SO_PRIORITY`, so DREAM store-models it rather than reaching for raw
-    /// libc / `unsafe` FFI for a low-yield option: the value round-trips through
-    /// `getopts` and is inherited by accepted sockets (via `SoftOpts`
-    /// inheritance), matching OTP's observable behaviour. ranch / cowboy pass
-    /// `{priority, _}` among their transport options, so `setopts` must accept
-    /// it. Default 0.
+    /// `{priority, N}` -- `SO_PRIORITY`. The value is applied to the live host
+    /// descriptor through the crate's existing raw-sockopt seam. Keeping the
+    /// requested value here lets connect-time and accepted-socket construction
+    /// carry the option before a descriptor is available. `getopts` reads the
+    /// live kernel value instead. Default 0.
     ///
     /// OTP: `prim_inet:type_opt_1(priority)` -> `int` (`prim_inet.erl:1721`).
-    pub priority: u32,
+    pub priority: i32,
+    /// Whether the user supplied `{priority, N}`. A connected socket should not
+    /// write the default zero merely because `SoftOpts` has a default value: a
+    /// host may assign a non-zero default that the caller did not request.
+    pub priority_explicit: bool,
     /// `{delay_send, Bool}` -- queue-then-send hint. A driver-local flag with no
     /// kernel syscall; store-only against a tokio stream. Default false.
     ///
@@ -724,6 +726,7 @@ impl Default for SoftOpts {
             buffer: 9216,
             buffer_explicit: false,
             priority: 0,
+            priority_explicit: false,
             delay_send: false,
             packet_size: 0,
             header: 0,
@@ -2464,7 +2467,39 @@ pub fn socket_set_reuseaddr(fd: impl AsFd, val: bool) {
 /// (`prim_inet.erl:1553`), type `int` (`prim_inet.erl:1722`), which the driver
 /// maps to `IPPROTO_IP / IP_TOS`. ranch / cowboy transports pass `{tos, _}`.
 pub fn socket_set_tos(fd: impl AsFd, tos: u32) {
+    // Linux may reset SO_PRIORITY while changing IP_TOS. OTP's inet driver
+    // explicitly snapshots and restores priority around this call
+    // (`setopt_prio_tos_trick` in inet_drv.c), so do the same.
+    let priority = read_priority_opt(&fd);
     let _ = socket2::SockRef::from(&fd).set_tos(tos);
+    if let Some(priority) = priority {
+        let _ = socket_set_priority(&fd, priority);
+    }
+}
+
+/// Apply `SO_PRIORITY` to the underlying classic inet socket.
+///
+/// `socket2` does not expose this Linux socket option. The crate already owns a
+/// narrow raw-sockopt seam for classic `{raw, ...}` options, so the named
+/// option uses that same audited syscall wrapper. Unlike the best-effort
+/// setters above, callers propagate this result: OTP returns `{error, einval}`
+/// when the host rejects a priority (for example an unprivileged value above
+/// the Linux limit).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn socket_set_priority(fd: impl AsFd, priority: i32) -> std::io::Result<()> {
+    crate::raw_sockopt::raw_setsockopt(
+        fd,
+        libc::SOL_SOCKET,
+        libc::SO_PRIORITY,
+        &priority.to_ne_bytes(),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn socket_set_priority(_fd: impl AsFd, _priority: i32) -> std::io::Result<()> {
+    // OTP's inet driver accepts and retains the option when the platform has no
+    // SO_PRIORITY definition (`inet_set_opts` skips the host call).
+    Ok(())
 }
 
 /// Apply `SO_LINGER` to the underlying socket.
@@ -2500,6 +2535,7 @@ pub struct KernelOptSnapshot {
     pub reuseaddr: bool,
     pub linger: (bool, u32),
     pub tos: u32,
+    pub priority: Option<i32>,
     // Recognised-by-OTP kernel options DREAM does not otherwise model, read live
     // so `getopts` returns the OTP value rather than `{error, einval}`. Each is
     // `None` when the kernel read is not applicable to this socket's family
@@ -2530,6 +2566,16 @@ fn read_int_opt(fd: &impl AsFd, level: i32, optname: i32) -> Option<i32> {
     Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_priority_opt(fd: &impl AsFd) -> Option<i32> {
+    read_int_opt(fd, libc::SOL_SOCKET, libc::SO_PRIORITY)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn read_priority_opt(_fd: &impl AsFd) -> Option<i32> {
+    None
+}
+
 /// Read the full live kernel-option set off one borrowed fd.
 pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
     let sock = socket2::SockRef::from(&fd);
@@ -2544,6 +2590,7 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
             _ => (false, 0),
         },
         tos: sock.tos().unwrap_or(0),
+        priority: read_priority_opt(&fd),
         reuseport: sock.reuse_port().ok(),
         broadcast: sock.broadcast().ok(),
         dontroute: read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0),
@@ -2563,6 +2610,22 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_priority_reaches_the_host_and_survives_tos_changes() {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind UDP priority probe");
+
+        socket_set_priority(&socket, 3).expect("set unprivileged SO_PRIORITY");
+        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+
+        socket_set_tos(&socket, 8);
+        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+
+        assert!(socket_set_priority(&socket, -1).is_err());
+        assert_eq!(read_kernel_opts(&socket).priority, Some(3));
+    }
 
     /// `binary_payload_with_header` reproduces OTP's `inet_drv.c` `hsz` split
     /// exactly (lines 2774 / 3182). The boundary is `hsz > len` (proper list)
