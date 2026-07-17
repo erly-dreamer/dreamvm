@@ -27,7 +27,10 @@ The audience is two-sided and the experience must feel native on both:
 
 One substrate, three doors. The BEAM-facing modules are thin verbs over the
 same scheduler-owned effects the Rust API uses; there is never a second
-implementation behind the Erlang names.
+implementation behind the Erlang names. How that BEAM-facing door is built --
+the `dreamvm_test` dispatch primitive, its capability-gated presence, and which
+pillar to veneer first -- is proposed in
+[beam-test-veneer.md](beam-test-veneer.md).
 
 ## Safety posture
 
@@ -605,7 +608,11 @@ Value against dependency order, not strict priority:
 
 The BEAM-facing `dreamvm_test` / `DreamVM.Test` veneer lands *last* in each
 pillar, after the Rust verbs have been dogfooded by our own suites — the
-Erlang-visible surface is the hardest to rename.
+Erlang-visible surface is the hardest to rename. Its build is proposed in
+[beam-test-veneer.md](beam-test-veneer.md): the dispatch primitive is
+[native-module-export.md](native-module-export.md) (already built for the
+LiveView adapter); the new work is capability-gating the module's *presence* so
+it is absent on production, and pillar 3 is the recommended first veneer.
 
 ## Guardrails
 
