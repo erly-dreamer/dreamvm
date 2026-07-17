@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{Node, SchedulerRuntime};
+use dreamvm_host_runtime::{ClockCapabilityError, Node, SchedulerRuntime, TestClock};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::SpawnOpts;
@@ -58,6 +58,10 @@ pub struct LiveVm {
     sink_name: Atom,
     sink_pid: Pid,
     host_op_tx: HostOpSender,
+    /// The pillar-3 clock handle, `Some` only when this VM was started
+    /// virtual-clock capable. Captured before the scheduler moves onto its
+    /// thread so [`Self::clock`] answers without touching the running scheduler.
+    test_clock: Option<TestClock>,
 }
 
 impl Default for LiveVm {
@@ -159,10 +163,34 @@ impl LiveVm {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(vm: crate::Vm) -> Self {
-        Self::start_scheduler(vm.into_inner().build_persistent_scheduler())
+        Self::start_scheduler(vm.into_inner().build_persistent_scheduler(), false)
     }
 
-    fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
+    /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
+    /// the pillar-3 virtual-clock test capability granted.
+    ///
+    /// [`Self::clock`] then returns a [`TestClock`] whose freeze/advance/unfreeze
+    /// verbs drive this VM's virtual time, so a `receive ... after` deadline (or
+    /// any `erlang:monotonic_time` / `os:system_time` read) advances only when
+    /// the test says so. A 30-second timeout can be tested in microseconds,
+    /// deterministically. The default [`Self::start`] and the plain constructors
+    /// leave the capability off, so production-shaped VMs read the real clock.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use dreamvm_test::{LiveVm, Vm};
+    ///
+    /// let live = LiveVm::start_with_virtual_clock(Vm::with_otp()?);
+    /// let clock = live.clock().expect("virtual-clock capable");
+    /// clock.freeze();
+    /// clock.advance(Duration::from_secs(30));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn start_with_virtual_clock(vm: crate::Vm) -> Self {
+        Self::start_scheduler(vm.into_inner().build_persistent_scheduler(), true)
+    }
+
+    fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler, virtual_clock: bool) -> Self {
         // Install the sink BEFORE the scheduler moves onto its thread: mint its
         // pid, register its name, and wire it to be driven each slot.
         let (sink_tx, sink_rx) = std::sync::mpsc::channel();
@@ -182,6 +210,10 @@ impl LiveVm {
         // host-operation channel.
         let host_op_tx = scheduler.host_op_sender();
 
+        // Pillar-3: grant the virtual-clock capability and capture its control
+        // handle before the scheduler moves onto its thread.
+        let test_clock = virtual_clock.then(|| scheduler.enable_virtual_clock());
+
         let vm = SchedulerRuntime::spawn(scheduler).expect("test scheduler runtime starts");
         Self {
             vm,
@@ -189,7 +221,23 @@ impl LiveVm {
             sink_name,
             sink_pid,
             host_op_tx,
+            test_clock,
         }
+    }
+
+    /// The pillar-3 [`TestClock`] for this VM.
+    ///
+    /// Freeze, advance, or unfreeze this VM's virtual time to test timeouts
+    /// deterministically. Available only when the VM was started with
+    /// [`Self::start_with_virtual_clock`]; the plain constructors leave the
+    /// capability off and this returns [`ClockCapabilityError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockCapabilityError`] when this VM lacks the virtual-clock
+    /// capability.
+    pub fn clock(&self) -> Result<TestClock, ClockCapabilityError> {
+        self.test_clock.clone().ok_or(ClockCapabilityError)
     }
 
     /// The [`Node`] handle into the running VM.
@@ -525,7 +573,7 @@ mod tests {
         .expect("test process capacity");
         scheduler.install_rust_host(Box::new(slow_host), "test_slow");
 
-        let vm = LiveVm::start_scheduler(scheduler);
+        let vm = LiveVm::start_scheduler(scheduler, false);
         let node = vm.node().clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -558,7 +606,7 @@ mod tests {
             BifTable::new(),
             Some("drain-race-test@localhost"),
         );
-        let vm = LiveVm::start_scheduler(scheduler);
+        let vm = LiveVm::start_scheduler(scheduler, false);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -594,7 +642,7 @@ mod tests {
             .process_table_mut()
             .arm_native_timer(&dest, 10_000, Term::int(1), false)
             .expect("future timer arms");
-        let vm = LiveVm::start_scheduler(scheduler);
+        let vm = LiveVm::start_scheduler(scheduler, false);
 
         let started = std::time::Instant::now();
         vm.drain();

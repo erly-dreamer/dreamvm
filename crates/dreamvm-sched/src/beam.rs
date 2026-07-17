@@ -97,6 +97,83 @@ use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
+// Pillar-3 virtual time: the test-side clock verbs
+// ---------------------------------------------------------------------------
+
+/// The test-side control surface over a VM's virtual clock (testing-experience
+/// pillar 3): the Rust analogue of `DreamVM.Test.Clock`.
+///
+/// Obtain one from [`Scheduler::enable_virtual_clock`] (which grants the
+/// capability at VM construction) or [`Scheduler::test_clock`] (which returns
+/// [`ClockCapabilityError`] on a VM that never enabled it). Cloning shares the
+/// same VM clock; every clone drives the one time source.
+///
+/// The verbs move the VM's single virtual monotonic value, which every
+/// monotonic reader in DREAM funnels through -- timer arming, timer firing, and
+/// `erlang:monotonic_time` -- so freezing holds a `receive ... after`
+/// deadline indefinitely and [`advance`](Self::advance) fires it deterministically.
+/// Each verb also pokes the scheduler's inbox notify so a timer-parked scheduler
+/// wakes and expires the now-due timers on its next slot instead of waiting out
+/// its park cap.
+#[derive(Clone, Debug)]
+pub struct TestClock {
+    clock: Arc<dreamvm_timer::VirtualClock>,
+    /// The scheduler-owned wake channel (`sched_inbox_notify`). Every clock
+    /// effect routes its wake through this rather than touching scheduler state
+    /// directly, so the scheduler stays the single owner of when it re-drives.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl TestClock {
+    /// Capture the current real monotonic time and hold it: subsequent time
+    /// reads on this VM return a constant until [`advance`](Self::advance) moves
+    /// it or [`unfreeze`](Self::unfreeze) restores real time.
+    pub fn freeze(&self) {
+        self.clock.freeze();
+        self.wake.notify_one();
+    }
+
+    /// Advance virtual time by `delta`, freezing first if the clock was running.
+    ///
+    /// A parked scheduler holding a `receive ... after` timer whose virtual
+    /// deadline this crosses wakes and fires it on its next slot.
+    pub fn advance(&self, delta: Duration) {
+        let delta_ns = i64::try_from(delta.as_nanos()).unwrap_or(i64::MAX);
+        self.clock.advance(delta_ns);
+        self.wake.notify_one();
+    }
+
+    /// Release the freeze: time reads resume from the real OS monotonic clock.
+    pub fn unfreeze(&self) {
+        self.clock.unfreeze();
+        self.wake.notify_one();
+    }
+
+    /// Whether virtual time is currently frozen (or advanced) on this VM.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.clock.is_enabled()
+    }
+}
+
+/// A [`TestClock`] was requested from a VM that was not constructed with the
+/// virtual-clock test capability. The capability is granted only at VM
+/// construction, so a production or pure-BEAM VM can never be frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockCapabilityError;
+
+impl std::fmt::Display for ClockCapabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this VM was not constructed with the virtual-clock test capability; \
+             enable it at VM construction to freeze or advance time",
+        )
+    }
+}
+
+impl std::error::Error for ClockCapabilityError {}
+
+// ---------------------------------------------------------------------------
 // GC root-scan extent helper (used by run_loop/mod.rs)
 // ---------------------------------------------------------------------------
 
@@ -2356,6 +2433,54 @@ impl Scheduler {
     /// independent of the async runtime.
     pub fn scheduler_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.io.sched_inbox_notify)
+    }
+
+    /// Enable this VM's pillar-3 virtual-clock test capability and hand back the
+    /// [`TestClock`] the freeze/advance/unfreeze verbs drive.
+    ///
+    /// Call this at VM construction, before the scheduler moves onto its thread.
+    /// It flips the [`VmRegistries::virtual_clock_capable`] gate the run loop
+    /// consults each slot: only then does the scheduler install the VM's
+    /// [`VirtualClock`](dreamvm_timer::VirtualClock) into the `dreamvm-timer`
+    /// thread-local, so a production VM that never calls this keeps its
+    /// unchanged real-clock fast path and the surface stays absent.
+    ///
+    /// See `docs/design/testing-experience.md` pillar 3.
+    pub fn enable_virtual_clock(&self) -> TestClock {
+        self.env
+            .vm_registries
+            .virtual_clock_capable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        TestClock {
+            clock: Arc::clone(&self.env.vm_registries.virtual_clock),
+            wake: Arc::clone(&self.io.sched_inbox_notify),
+        }
+    }
+
+    /// Return this VM's [`TestClock`] if it was constructed virtual-clock
+    /// capable, else a typed [`ClockCapabilityError`].
+    ///
+    /// Unlike [`Self::enable_virtual_clock`] this does not grant the capability:
+    /// a VM that never enabled it cannot be frozen after the fact, which keeps
+    /// the surface unreachable from a production or pure-BEAM VM.
+    ///
+    /// # Errors
+    ///
+    /// [`ClockCapabilityError`] when the VM lacks the virtual-clock capability.
+    pub fn test_clock(&self) -> Result<TestClock, ClockCapabilityError> {
+        if self
+            .env
+            .vm_registries
+            .virtual_clock_capable
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Ok(TestClock {
+                clock: Arc::clone(&self.env.vm_registries.virtual_clock),
+                wake: Arc::clone(&self.io.sched_inbox_notify),
+            })
+        } else {
+            Err(ClockCapabilityError)
+        }
     }
 
     /// Clone this scheduler's per-priority run-queue steal handles.

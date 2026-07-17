@@ -378,6 +378,10 @@ pub struct VmConfig {
     child_commands: Option<ChildCommandPolicy>,
     /// Native-import reload posture for this VM.
     strict_imports: bool,
+    /// Whether this VM is constructed with the pillar-3 virtual-clock test
+    /// capability. Default `false`: a production VM installs no virtual clock,
+    /// so every time read keeps its real-OS path and [`Vm::test_clock`] refuses.
+    virtual_clock_capable: bool,
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
@@ -407,6 +411,7 @@ impl VmConfig {
             beam_environment: BeamEnvironment::default(),
             child_commands: None,
             strict_imports: false,
+            virtual_clock_capable: false,
             shutdown_timeout: None,
             runtime_service_factories: Vec::new(),
         }
@@ -631,6 +636,21 @@ impl VmConfig {
         self
     }
 
+    /// Grant this VM the pillar-3 virtual-clock test capability.
+    ///
+    /// When enabled, [`Vm::test_clock`] returns a [`TestClock`](crate::TestClock) whose
+    /// freeze/advance/unfreeze verbs drive this VM's virtual monotonic time, so
+    /// a `receive ... after` deadline (and `erlang:monotonic_time`,
+    /// `os:system_time`, timer firing) observe virtual time instead of the OS
+    /// clock. The default is `false`: a production VM installs no virtual clock
+    /// and its time-read fast path is unchanged. Intended for tests; the surface
+    /// is invisible to pure-BEAM code either way.
+    #[must_use]
+    pub fn virtual_clock_capable(mut self, enabled: bool) -> Self {
+        self.virtual_clock_capable = enabled;
+        self
+    }
+
     /// Run DREAM's async work on the host's Tokio runtime instead of creating a
     /// separate runtime.
     ///
@@ -768,6 +788,10 @@ pub struct Vm {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
     _child_commands: Option<ChildCommandGuard>,
+    /// The pillar-3 clock handle, `Some` only when the config granted the
+    /// virtual-clock capability. Captured at construction so [`Self::test_clock`]
+    /// answers without reaching into the running scheduler.
+    test_clock: Option<crate::TestClock>,
 }
 
 impl Vm {
@@ -813,18 +837,29 @@ impl Vm {
     pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
         crate::blocking::run(|| {
             check_panic_strategy(cfg!(panic = "abort"))?;
-            let (runtime, child_commands) = Self::boot(&config)?;
+            let (runtime, child_commands, test_clock) = Self::boot(&config)?;
 
             Ok(Self {
                 runtime,
                 shutdown_timeout: config.shutdown_timeout,
                 _child_commands: child_commands,
+                test_clock,
             })
         })
     }
 
     /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
-    fn boot(config: &VmConfig) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
+    #[allow(clippy::type_complexity)]
+    fn boot(
+        config: &VmConfig,
+    ) -> Result<
+        (
+            SchedulerRuntime,
+            Option<ChildCommandGuard>,
+            Option<crate::TestClock>,
+        ),
+        BootError,
+    > {
         for factory in &config.runtime_service_factories {
             (factory.preflight)(config.scheduler_topology)
                 .map_err(|source| BootError::from(BeamBootError::from_runtime_service(source)))?;
@@ -888,6 +923,14 @@ impl Vm {
             )));
         }
 
+        // Pillar-3 virtual clock: grant the capability (and capture its control
+        // handle) before the scheduler moves onto its thread. The flag lives on
+        // the shared VmRegistries, so it covers every sibling worker. A
+        // production VM leaves this `None` and installs no virtual clock.
+        let test_clock = config
+            .virtual_clock_capable
+            .then(|| scheduler.enable_virtual_clock());
+
         let boot = move |scheduler: &mut dreamvm_sched::Scheduler,
                          handle: &tokio::runtime::Handle| {
             let mut service = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -944,13 +987,28 @@ impl Vm {
             SchedulerRuntimeStartError::Runtime(source) => BootError::Runtime { source },
             SchedulerRuntimeStartError::Service { source } => source,
         })?;
-        Ok((runtime, child_commands))
+        Ok((runtime, child_commands, test_clock))
     }
 
     /// The [`Node`] handle into the running VM. Cheap to clone.
     #[must_use]
     pub fn node(&self) -> &Node {
         self.runtime.node()
+    }
+
+    /// The pillar-3 [`TestClock`](crate::TestClock) for this VM.
+    ///
+    /// Freeze, advance, or unfreeze this VM's virtual time to test timeouts
+    /// deterministically. Available only when the VM was built with
+    /// [`VmConfig::virtual_clock_capable`]; a production VM returns
+    /// [`ClockCapabilityError`](crate::ClockCapabilityError).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockCapabilityError`](crate::ClockCapabilityError) when the VM
+    /// lacks the virtual-clock capability.
+    pub fn test_clock(&self) -> Result<crate::TestClock, crate::ClockCapabilityError> {
+        self.test_clock.clone().ok_or(crate::ClockCapabilityError)
     }
 
     /// Run a bounded graceful drain, join the scheduler thread, and release an

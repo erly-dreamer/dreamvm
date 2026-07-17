@@ -50,6 +50,15 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 
+/// Pillar-3 virtual clock (testing-experience.md): the timer-park cap applied
+/// only while an enabled virtual clock is installed on this scheduler thread.
+/// The park deadline is virtual time, so a real sleep toward it would burn
+/// wall-clock seconds waiting for time that only `advance` moves. Capping the
+/// nap lets an idle scheduler re-check virtual now within a couple ms of an
+/// `advance` and fire the now-due timer promptly. Production VMs install no
+/// virtual clock, so this cap never applies to them.
+const VIRTUAL_CLOCK_PARK_CAP_MS: u64 = 2;
+
 /// Whether a slot boundary must enter the collector.
 ///
 /// `allocation_pressure` is distinct from `young_full`: DREAM stores the Y
@@ -4179,7 +4188,17 @@ impl Scheduler {
             // Bounded sleep until the nearest deadline. Cap the per-iteration
             // sleep so a pathologically large deadline cannot wedge the thread
             // for an unbounded span; the loop re-checks after each nap.
-            let wait_ms = (deadline - now).min(60_000);
+            let mut wait_ms = (deadline - now).min(60_000);
+
+            // Pillar-3 virtual clock: under a frozen/advanced virtual clock the
+            // deadline is virtual time, so never real-sleep toward it. Cap the
+            // nap so this scheduler re-checks virtual now within a couple ms of
+            // an `advance` and expires the now-due timer promptly instead of
+            // waiting out wall-clock seconds for time that is frozen. Inert on a
+            // production VM (`virtual_clock_enabled()` is false there).
+            if dreamvm_timer::virtual_clock_enabled() {
+                wait_ms = wait_ms.min(VIRTUAL_CLOCK_PARK_CAP_MS);
+            }
 
             // Port idle-poll gap fix (#73): if there are open ports and a
             // tokio runtime is active, sleep in an async select so port-data

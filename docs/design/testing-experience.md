@@ -324,8 +324,9 @@ integration falls out of the chokepoint: an armed `receive ... after` reads
 virtual now, so under frozen time its deadline never passes until `advance`
 moves virtual now past it. The one scheduler change is the park path: under a
 virtual clock, `do_park_until_next_timer` must not real-sleep to a *virtual*
-deadline (that would wait wall-clock seconds for time that is frozen); it parks
-on `sched_inbox_notify` like the I/O path and lets `advance` wake it.
+deadline (that would wait wall-clock seconds for time that is frozen). It caps
+the nap so the scheduler re-checks virtual now shortly after an `advance` (see
+the status note below for how this and the daemon idle path each stay bounded).
 
 Timeout compression (parked timers fire immediately once every process is idle)
 is a **follow-up increment**: at the `Drained` + `park_until_next_timer` point,
@@ -337,6 +338,43 @@ Production VMs are unaffected: no virtual clock is installed, the thread-local i
 absent, every time read takes its current OS path, and the surface does not
 exist for pure-BEAM code. Capability-gated at VM construction, exactly like the
 other pillars.
+
+#### Status: clock seam + freeze/advance verbs + dogfood landed
+
+The `dreamvm-timer` clock seam (the injectable per-VM monotonic source wired
+through every time reader) landed first. On top of it:
+
+- **Capability.** `VmRegistries::virtual_clock_capable` gates the per-slot
+  install. It is granted at VM construction: the embedded `VmConfig` gains
+  `virtual_clock_capable(bool)` (default off; production VMs never install a
+  clock), and `Scheduler::enable_virtual_clock` flips it before the scheduler
+  moves onto its thread, returning the control handle. A VM that never enabled
+  it yields a typed `ClockCapabilityError` from `Vm::test_clock` /
+  `LiveVm::clock`, so the surface is unreachable from production or pure-BEAM.
+- **Verbs.** `TestClock` (the Rust analogue of `DreamVM.Test.Clock`) exposes
+  `freeze` / `advance(Duration)` / `unfreeze`; each routes its wake through the
+  scheduler-owned `sched_inbox_notify`.
+- **Park path.** The synchronous run-loop drive (`run` / `run_entry` ->
+  `do_park_until_next_timer`, used by `Vm::run_scheduled` and boot-eval) caps
+  its nap at a couple ms whenever an enabled virtual clock is installed, so it
+  re-checks virtual now shortly after an `advance` instead of real-sleeping to a
+  virtual deadline. The daemon/host-runtime drive already re-drives on its 1 ms
+  idle-park backstop, so it needs no separate cap. Production VMs
+  (`virtual_clock_enabled()` false) keep their exact real-deadline sleep.
+- **Dogfood.** `dreamvm-test/tests/virtual_clock.rs` freezes time, starts a
+  compiled monitor that parks on a 30-second `receive ... after`, proves the
+  timeout is held while frozen, then advances across the deadline and observes
+  it fire -- deterministically, in ~ms rather than 30 s.
+
+One footgun surfaced and is worth recording: only a *bytecode* `receive ...
+after` reads virtual now through the seam. An interpreted `erl_eval`
+receive-after (and any external call that yields between an announcement send
+and the arm, e.g. `timer:sleep`) does not park deterministically at a virtual
+deadline, so the dogfood uses a compiled fixture whose `Sink ! armed` and
+`receive ... after` sit in one uninterrupted slot. This keeps the handshake a
+message fence, not a wall-clock settle.
+
+Timeout compression (below) remains the open follow-up.
 
 ### 4. Determinism and seed replay
 

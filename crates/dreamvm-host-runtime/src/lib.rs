@@ -180,6 +180,10 @@ pub use dreamvm_process::{
 // Re-exported for `register_native_gen_server!`'s expansion (the macro names it
 // through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).
 pub use dreamvm_sched::ChildSpawnError;
+// The pillar-3 virtual-time test surface (freeze/advance/unfreeze). Capability
+// is granted at VM construction; a production VM never yields a `TestClock`.
+#[cfg(feature = "beam")]
+pub use dreamvm_sched::{ClockCapabilityError, TestClock};
 // Typed services use the codec while retaining the raw gen_server lifecycle and
 // wire protocol.
 #[doc(hidden)]
