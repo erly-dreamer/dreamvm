@@ -35,9 +35,9 @@ ADR 0029 owns the architecture. Task guides live in
 [`known-issues.md`](../rust-interop/known-issues.md).
 
 - **Language-launcher parity.** Close the remaining pinned-OTP and Elixir
-  launcher gaps without depending on host language binaries. Known gaps are
-  `erl`'s `-no_epmd`, plus Elixir and IEx detached
-  `--pipe-to` mode. Unsupported high-level options must fail clearly.
+  launcher gaps without depending on host language binaries. The known gap is
+  Elixir and IEx detached `--pipe-to` mode. Unsupported high-level options must
+  fail clearly.
 - **Network compatibility.** Close the standard-OTP successes recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
   `socket` registry and global-control behavior, open options, and options that

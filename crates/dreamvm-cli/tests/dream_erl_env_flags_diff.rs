@@ -149,30 +149,52 @@ fn environment_order_and_args_file_extra_match_pinned_otp() {
 }
 
 #[test]
-fn unsupported_environment_flag_is_not_silently_ignored() {
-    let directory = support::tempdir("erl-env-unsupported");
+fn no_epmd_environment_flag_matches_pinned_otp_when_distribution_stays_down() {
+    let Some((otp_erl, otp_root)) = pinned_erl() else {
+        return;
+    };
+    let directory = support::tempdir("erl-env-no-epmd");
     let run = |launcher: &Path, prefix: &[&str]| {
         Command::new(launcher)
             .args(prefix)
-            .args(["-noshell"])
+            .args([
+                "-noshell",
+                "-eval",
+                "io:format(\"~0tp~n\", [{init:get_argument(no_epmd),init:get_argument(proto_dist)}]),halt().",
+            ])
             .env("ERL_AFLAGS", "-no_epmd -proto_dist custom_dist")
             .env_remove("ERL_FLAGS")
             .env_remove("ERL_ZFLAGS")
             .env_remove("ERL_OTP17_FLAGS")
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
             .output()
-            .expect("run unsupported environment flag probe")
+            .expect("run EPMD-less environment flag probe")
     };
 
-    for output in [
+    let expected = run(&otp_erl, &[]);
+    assert!(
+        expected.status.success(),
+        "pinned OTP oracle failed: {:?}\n{}",
+        expected.status,
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&expected.stdout).trim(),
+        "{{ok,[[]]},{ok,[[\"custom_dist\"]]}}"
+    );
+
+    for actual in [
         run(&dream_erl(&directory), &[]),
         run(&dream_bin(), &["erl"]),
     ] {
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("flag '-no_epmd' not yet supported"),
-            "unsupported ERL_AFLAGS option must fail clearly: {stderr}"
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "launcher status"
         );
+        assert_eq!(actual.stdout, expected.stdout, "launcher stdout");
+        assert_eq!(actual.stderr, expected.stderr, "launcher stderr");
     }
 }

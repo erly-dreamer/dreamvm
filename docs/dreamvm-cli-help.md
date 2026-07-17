@@ -196,6 +196,15 @@ custom command runs only for a named node, and `-start_epmd false` suppresses
 it. If the command does not leave an EPMD listening, node startup fails rather
 than silently falling back to DREAM's embedded daemon.
 
+`dreamvm erl -no_epmd -proto_dist PROTOCOL` starts an unnamed VM without
+starting or contacting EPMD, and keeps both arguments available through
+`init:get_arguments/0`. This is useful for code that only conditionally starts
+distribution. DREAM's native distribution still relies on EPMD, so a later
+`net_kernel:start` returns `{error, nodistribution}` and a statically named node
+fails with a clear alternative-carrier diagnostic. DREAM will accept those
+distributed forms when it has a carrier that owns discovery and registration
+without EPMD.
+
 `dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
 child. During boot its local `file_server_2` and `user` processes relay file
 operations and I/O through `MASTER`, so the master must be reachable with the

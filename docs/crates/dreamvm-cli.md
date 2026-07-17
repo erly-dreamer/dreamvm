@@ -315,11 +315,13 @@ set to `false`; afterward DREAM requires the external daemon instead of hiding
 a failed command behind its embedded EPMD. The command is launcher state and
 does not appear in `init:get_arguments/0`. Because `-epmd` is itself a startup
 policy, combining it with DREAM's `--epmd-mode` is a usage error.
-The distinct `-no_epmd` mode stays a loud unsupported option until DREAM has an
-alternative distribution transport that owns discovery and registration; it
-is not treated as an alias for “use an existing EPMD.” A lone `-no_epmd`
-reports its OTP prerequisite, `-proto_dist PROTOCOL`, before reporting the
-missing alternative-carrier support.
+`-no_epmd` retains erlexec's `-proto_dist PROTOCOL` prerequisite and both flags
+remain visible through `init:get_arguments/0`. An unnamed VM starts normally,
+without contacting or starting EPMD. Starting distribution later returns
+`{error, nodistribution}` instead of silently selecting DREAM's EPMD-backed
+native transport. A statically named node or `-remsh` still needs an alternative
+carrier, which DREAM does not currently provide, so that combination fails
+clearly at the launcher boundary.
 
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution

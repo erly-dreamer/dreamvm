@@ -1533,7 +1533,7 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
     parse_epmd_start_command(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
-    validate_no_epmd_protocol(launcher_flags)
+    validate_no_epmd_mode(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
 
     let mut i = 0;
@@ -1565,15 +1565,21 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
     Ok(())
 }
 
-/// Preserve erlexec's prerequisite for the EPMD-less distribution mode.
+/// Preserve erlexec's contract for the EPMD-less launcher mode.
 ///
-/// DREAM does not yet implement an alternative carrier, so a valid pair still
-/// reaches the ordinary "not yet supported" classification below. Checking
-/// the prerequisite first keeps a lone `-no_epmd` from reporting the wrong
-/// missing capability.
-fn validate_no_epmd_protocol(tokens: &[String]) -> Result<(), String> {
+/// `-no_epmd` is meaningful to OTP even before distribution starts: erlexec
+/// requires an explicit `-proto_dist`, forwards both flags to init, and starts
+/// an otherwise unnamed VM normally. DREAM supports that path and keeps the
+/// flags visible through `init:get_arguments/0`.
+///
+/// A statically named node or `-remsh` client would make DREAM's EPMD-backed
+/// native transport authoritative. Accepting the flag there would silently do
+/// the opposite of what the operator requested, so that combination stays a
+/// clear error until DREAM has an alternative carrier.
+fn validate_no_epmd_mode(tokens: &[String]) -> Result<(), String> {
     let mut no_epmd = false;
     let mut proto_dist = false;
+    let mut starts_distribution = false;
     let mut i = 0;
 
     while i < tokens.len() {
@@ -1582,6 +1588,7 @@ fn validate_no_epmd_protocol(tokens: &[String]) -> Result<(), String> {
             break;
         }
         no_epmd |= token == "-no_epmd";
+        starts_distribution |= matches!(token, "-name" | "-sname" | "-remsh");
         if token == "-proto_dist" {
             if tokens.get(i + 1).is_none_or(|value| value == "--") {
                 return Err("flag '-proto_dist' requires a protocol".to_owned());
@@ -1591,11 +1598,20 @@ fn validate_no_epmd_protocol(tokens: &[String]) -> Result<(), String> {
         i += 1 + erlexec_value_skip(tokens, i);
     }
 
-    if no_epmd && !proto_dist {
-        Err("flag '-no_epmd' requires '-proto_dist PROTOCOL'".to_owned())
-    } else {
-        Ok(())
+    if !no_epmd {
+        return Ok(());
     }
+    if !proto_dist {
+        return Err("flag '-no_epmd' requires '-proto_dist PROTOCOL'".to_owned());
+    }
+    if starts_distribution {
+        return Err(
+            "flag '-no_epmd' for a named node requires an alternative distribution carrier; \
+             DREAM's native distribution currently uses EPMD"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn record_compat_flag_gap(tool: &str, flag: &str) {
@@ -1651,7 +1667,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
-        | "-compile" | "-S" | "-master"
+        | "-compile" | "-S" | "-master" | "-no_epmd"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -1682,7 +1698,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
         "-configfd"
         | "-epmd"
-        | "-no_epmd"
         | "-version"
         | "-emu_args"
         | "-emu_args_exit"
@@ -10864,6 +10879,15 @@ async fn bring_up_on_demand_dist(
     use dreamvm_host_runtime::install_net_kernel_host;
     use erly_symbols::Atom;
 
+    // `erl -no_epmd` deliberately omits OTP's EPMD client. The launcher
+    // accepts that mode while the VM remains unnamed, but a later
+    // `net_kernel:start` must not quietly activate DREAM's EPMD-backed native
+    // transport. An alternative carrier can replace this refusal when DREAM
+    // has one; until then `nodistribution` is the public failure atom.
+    if scheduler.init_args().get("no_epmd").is_some() {
+        return Err("nodistribution".to_owned());
+    }
+
     // Qualify a bare node name with the local hostname (OTP
     // `net_kernel:create_name/3`). An explicit `name@host` is used verbatim.
     let node_name = if req.name.contains('@') {
@@ -15226,11 +15250,11 @@ mod tests {
         );
     }
 
-    /// `-nohup` is an erlexec no-op DREAM can accept. `-no_epmd` requires an
-    /// alternative distribution protocol that owns discovery and registration;
-    /// accepting it without that mechanism would silently start or contact EPMD.
+    /// `-nohup` is an erlexec no-op DREAM can accept. `-no_epmd` is also valid
+    /// while the VM remains unnamed, but a named node still needs an alternative
+    /// carrier that owns discovery and registration.
     #[test]
-    fn compat_support_accepts_nohup_and_rejects_unimplemented_no_epmd() {
+    fn compat_support_accepts_unnamed_no_epmd_and_rejects_named_use() {
         check_compat_flag_support("erl", &flags(&["-nohup", "-noshell"]))
             .expect("-nohup is a recognised passthrough flag");
         let error = check_compat_flag_support("erl", &flags(&["-no_epmd", "-noshell"]))
@@ -15245,12 +15269,21 @@ mod tests {
             error.message,
             "dream: erl: flag '-proto_dist' requires a protocol"
         );
-        let error =
-            check_compat_flag_support("erl", &flags(&["-no_epmd", "-proto_dist", "custom_dist"]))
-                .expect_err("DREAM has no EPMD-less distribution transport yet");
+        check_compat_flag_support(
+            "erl",
+            &flags(&["-no_epmd", "-proto_dist", "custom_dist", "-noshell"]),
+        )
+        .expect("OTP accepts EPMD-less flags while the VM remains unnamed");
+
+        let error = check_compat_flag_support(
+            "erl",
+            &flags(&["-no_epmd", "-proto_dist", "custom_dist", "-sname", "named"]),
+        )
+        .expect_err("DREAM has no EPMD-less named distribution transport yet");
         assert_eq!(
             error.message,
-            "dream: erl: flag '-no_epmd' not yet supported"
+            "dream: erl: flag '-no_epmd' for a named node requires an alternative distribution \
+             carrier; DREAM's native distribution currently uses EPMD"
         );
     }
 

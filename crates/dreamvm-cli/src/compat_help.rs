@@ -196,6 +196,9 @@ Common runtime controls:
                                named node (Unix)
   -start_epmd true|false       Start EPMD when absent, or require an external
                                daemon
+  -no_epmd -proto_dist PROTOCOL
+                               Keep an unnamed VM entirely independent of EPMD;
+                               named use requires an alternative carrier
   -master NODE                 Relay child file and user services through NODE;
                                requires -name or -sname
   -man [MANOPT...] PAGE       Open an installed OTP manual page with the host
@@ -214,7 +217,7 @@ command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. This currently includes -no_epmd.
+2 instead of being ignored.
 Emulator selections other than the pair shown above fail
 with the available DREAM variant in the diagnostic.
 

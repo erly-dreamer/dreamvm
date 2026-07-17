@@ -1226,6 +1226,45 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
         .stderr(predicate::str::contains("EPMD registration failed"));
 }
 
+#[test]
+fn namespaced_erl_no_epmd_does_not_fall_back_to_native_distribution() {
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-no_epmd",
+            "-proto_dist",
+            "inet_tcp",
+            "-noshell",
+            "-eval",
+            "io:format(\"~p~n\", [net_kernel:start([dream_no_epmd_dynamic, shortnames])]), halt().",
+        ])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success()
+        .stdout("{error,nodistribution}\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn namespaced_erl_no_epmd_rejects_named_native_distribution_clearly() {
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-no_epmd",
+            "-proto_dist",
+            "custom_dist",
+            "-sname",
+            "dream_no_epmd_named",
+            "-noshell",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "requires an alternative distribution carrier; DREAM's native distribution currently uses EPMD",
+        ));
+}
+
 #[cfg(unix)]
 #[test]
 fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
@@ -1455,6 +1494,18 @@ fn compatibility_launchers_match_the_pinned_tools() {
                 "-noshell",
                 "-eval",
                 "io:format(\"start_epmd_ok~n\"), halt().",
+            ],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "erl",
+            args: &[
+                "-no_epmd",
+                "-proto_dist",
+                "custom_dist",
+                "-noshell",
+                "-eval",
+                "io:format(\"~0tp~n\", [{init:get_argument(no_epmd),init:get_argument(proto_dist)}]),halt().",
             ],
             toolchain: Toolchain::Otp,
         },
