@@ -67,7 +67,21 @@ ADR 0029 owns the architecture. Task guides live in
   producer overrides, pinned OTP/Elixir source acquisition, and a deliberate
   runtime-content manifest. Drive virtual-resource additions from real
   application behavior.
-- **Application-scale compilation.** Keep `Node::compile_and_load` small and
+- **Rust LiveView.** Ship a Phoenix LiveView application whose application
+  code is 100% Rust, with developer experience as the acceptance bar.
+  Phoenix's channels and diff engine keep running as BEAM code; the Rust
+  surface is a `LiveView` trait (mount/handle_event/handle_info/render), a
+  `heex!` template macro compiling to the `Phoenix.LiveView.Rendered`
+  static/dynamic split at Rust compile time with TYPED assigns (a struct,
+  not a map — unknown assigns fail at compile time), decoded event
+  payloads, and enum-dispatched events. A DREAM-shipped generic adapter
+  module proxies the behaviour callbacks to the registered Rust view, so
+  the app developer writes no Elixir. Prerequisite primitive worth
+  designing first because it generalizes (testing doubles, gen_event
+  handlers, Ecto types): an Erlang-visible module whose functions dispatch
+  to a Rust implementation — the inverse of typed imports. Scope the v0.8
+  slice to a demo-grade vertical: mount, render+diff, handle_event, server
+  push; components/uploads/live-navigation follow the demo's evidence.
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,
   resolve includes through the VM resource view, and load a coherent module
