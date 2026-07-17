@@ -44,18 +44,13 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Actionable backlog cleared -- residue is design-/infra-/
+**Actionable backlog cleared -- residue is infra-/
 trigger-gated.** The mutation-gap arc, the post-arc scope-doc-audit
 wave, and the follow-on tail-clearing wave are all complete and
 `just preflight`-green on `backlog-work` (branch not yet advanced
 toward `main` -- maintainer's call). Every remaining backlog item
-is now one of three kinds, none appropriate to force autonomously:
+is now one of two kinds, neither appropriate to force autonomously:
 
-- **Design-escalation:** `erly-node-blocking` `undef`-sentinel
-  (the reply is observable wire behaviour to other nodes; the
-  resolution is an rex-handler-hook API per ADR 0035 -- a
-  decision with cross-node consequences, filed honestly in the
-  crate's scope doc, not a fill).
 - **Infra needing iterative BEAM validation:** the `erly-test-epmd`
   workspace-coordinator (latent EPMD leak). Decided direction is
   in `backlog.md`; it rewrites the shared `SHARED_EPMD` harness
@@ -63,7 +58,11 @@ is now one of three kinds, none appropriate to force autonomously:
   fire-and-forget subagent.
 - **Trigger-gated:** `erly-cluster-fanout` `fan_out_to`
   (per-query peer filter -- needs the primitive design + dist
-  testing), `MockAdapter` modes 5/7/8, the per-crate deferrals
+  testing), the `erly-node-blocking` rex-handler hook (optional
+  consistency seam so consumers can answer additional rex MFAs;
+  `undef` stays the correct default -- see the crate scope doc's
+  "Unsupported MFAs" analysis, and ADR 0035 for the inbound-seam
+  precedent), `MockAdapter` modes 5/7/8, the per-crate deferrals
   below, multi-OTP fixtures, and the `-live`-tier host fleet.
 
 The tail wave shipped: `erly-cprof` pause + scoped stop/restart,

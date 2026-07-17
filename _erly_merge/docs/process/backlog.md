@@ -211,12 +211,9 @@ removed entirely; git log carries the history.
   - `erly-node-blocking`: outbound DFLAG_EXIT_PAYLOAD
     (`DOP_PAYLOAD_EXIT2` for exit/2) and DFLAG_SEND_SENDER
     (`DOP_SEND_SENDER`) -- **shipped** (flag-conditional). The
-    synthesised `undef` reply for unimplemented rex MFAs is a
-    by-design outcome-correct default (byte-faithful to the
-    `{badrpc,{'EXIT',{undef,[{M,F,A,[]}]}}}` a real node returns
-    when a module is unloaded; the only OTP-good-citizen answer).
-    The open item is a consistency rex-handler hook (with `undef`
-    as default), not a correctness fix.
+    synthesised `undef` reply for unimplemented rex MFAs is
+    **closed as by-design** (outcome-correct default; see the
+    trigger-gated rex-handler-hook note below).
   - `erly-cluster-mutate` (anticipated): `process_flag(error_handler)`
     deferred despite shipping exit/2, code:purge, application:stop.
 
@@ -229,8 +226,9 @@ removed entirely; git log carries the history.
   the cluster family (`code:which/1` shipped; `fan_out_to`
   confirmed a genuine gap -- no `Ok(skip)` path; mutate/read-only
   framing made consistent), node-blocking (deduped double-listed
-  global entry; exit-framing prose corrected; `undef`-sentinel and
-  direct-exit payload framing filed honestly as future chunks),
+  global entry; exit-framing prose corrected; direct-exit payload
+  framing since shipped; `undef`-sentinel since closed as
+  by-design),
   crashdump (reader-vs-writer framing), and childspec (multi-var
   `c_let` implemented). mnesia: `current_state` shipped; the
   FALLBACK.BUP and secondary-index deferrals were verified to
@@ -259,19 +257,19 @@ removed entirely; git log carries the history.
   - `pg` participation routes to ghost `erly-node-pg`.
   - DFLAG_EXIT_PAYLOAD / DFLAG_SEND_SENDER admit "no engineering
     blocker, low impact" (explicit non-blocker).
-  - `undef` reply for unimplemented rex MFAs: reframed (OTP-sourced)
-    as a by-design, outcome-correct default. It is byte-faithful in
-    shape to the term a real node synthesises via
-    `erpc:trim_stack/4` + `rpc:execute_call/3`, and `undef` is the
-    only good-citizen answer to an unmodified OTP `rpc`/`erpc`
-    caller. Residual gap is diagnostic (cannot distinguish
-    "unimplemented" from "undefined everywhere"), not
-    wire-correctness. Modern OTP 23+ routes `rpc:call`/`erpc:call`
-    through the consumer-owned erpc host, so this path is narrow
-    (block_call / direct rex / legacy). Open item: a
-    moderate-priority rex-handler hook for consistency with the
-    erpc/sys/global hooks -- NOT a bespoke sentinel term. Correct
-    under `Status: ready`.
+  - `undef` reply for unimplemented rex MFAs: **closed as
+    by-design** (OTP-sourced analysis in the crate scope doc's
+    "Unsupported MFAs"). The synthesised
+    `{badrpc,{'EXIT',{undef,[{M,F,A,[]}]}}}` is byte-faithful in
+    shape and outcome-correct -- the only good-citizen answer to an
+    unmodified OTP `rpc`/`erpc` caller; a bespoke sentinel term
+    would break callers matching `{undef,_}`. Residual is
+    diagnostic-only, and modern OTP 23+ routes through the
+    consumer-owned erpc host anyway. The one remaining thread is an
+    optional, trigger-gated rex-handler hook (consistency with the
+    erpc/sys/global seams; `undef` stays the default) -- filed in
+    the *Now* trigger-gated list in `plan.md`, not an open
+    correctness item.
   - Outbound SPAWN_REQUEST referenced as deferred but no matching
     Deferred entry exists (dangling pointer).
 
