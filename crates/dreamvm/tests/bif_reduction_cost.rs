@@ -135,12 +135,16 @@ fn proportional_bif_loop_yields_to_sibling() {
     );
 }
 
-/// One large `lists:member/2` miss must yield before it returns. Proportional
-/// post-return charging is insufficient: the sibling can place a marker in the
-/// mailbox only when the BIF retains the unvisited tail and resumes it on a
-/// later scheduler turn, as OTP's `BIF_TRAP2` implementation does.
+/// Once the direct continuation contract has established that a large miss
+/// yields in-call, this real-bytecode probe verifies that the scheduler
+/// re-enqueues the process, resumes the retained tail, and permits sibling
+/// progress before the caller continues past the BIF.
+///
+/// The marker observation alone would not distinguish an in-call continuation
+/// from post-return reduction debt; `member_continuation.rs` supplies that
+/// necessary bound regression.
 #[test]
-fn lists_member_slices_interleave_before_the_bif_returns() {
+fn yielding_lists_member_interleaves_and_completes() {
     let vm = build_vm();
     let element = dreamvm_term::Term::int(1);
     let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
@@ -153,8 +157,7 @@ fn lists_member_slices_interleave_before_the_bif_returns() {
     assert!(!bool_atom(&values[0]), "the absent member remains a miss");
     assert!(
         int(&values[1]) > 0,
-        "the sibling must run before one large lists:member/2 returns; \
-         post-return reduction charging alone leaves this at zero"
+        "the installed member continuation must permit sibling progress"
     );
 }
 

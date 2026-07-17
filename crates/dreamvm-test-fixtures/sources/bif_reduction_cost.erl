@@ -146,10 +146,10 @@ drain_markers(N) ->
         N
     end.
 
-%% A single lists:member/2 miss must itself surrender the scheduler. OTP scans
-%% at most 16 * reductions_left cells before trapping with the unvisited tail.
-%% The Rust test builds List before scheduling this process, so setup work
-%% cannot let the sibling run before the BIF starts.
+%% Exercise a large lists:member/2 miss through the real scheduler while a
+%% sibling remains runnable. The direct Rust continuation test separately pins
+%% that the BIF itself yields with an unvisited tail; this fixture proves that
+%% installed state resumes to completion and permits sibling progress.
 member_interleave(List) ->
     Parent = self(),
     Sib = spawn(fun() -> sib_loop(Parent) end),
