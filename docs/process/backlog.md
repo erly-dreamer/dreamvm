@@ -86,6 +86,11 @@ ADR 0029 owns the architecture. Task guides live in
   `RUN_ERL_LOG_ALIVE_FORMAT`, and `RUN_ERL_LOG_ALIVE_IN_UTC`) plus the
   `RUN_ERL_DISABLE_FLOWCNTRL` terminal-mode switch. Add these with focused
   differential coverage; until then, do not imply that DREAM honors them.
+- **Preflight load sensitivity.** The `os_mon` largest-process scheduler probe
+  and classic UDP ancillary active-mode toggle have each failed once under the
+  full parallel nextest load and passed immediately in isolation. Reproduce
+  them under load and make their resource and timing assumptions deterministic
+  without weakening the OTP differential assertions.
 - **Test-helper ergonomics.** Add helpers only when an external checked
   workflow demonstrates the need. Candidates are:
 
