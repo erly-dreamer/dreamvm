@@ -609,6 +609,17 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 ## Recurring maintenance and research
 
+- Bump the Elixir pin deliberately: 1.20.0 went final 2026-06-03 (1.20.2
+  current) while `mise.toml` pins 1.20.0-rc.6-otp-29. The release completes
+  type inference of all constructs including cross-dependency inference, so
+  compiler-throughput rows must be re-baselined at the bump —
+  `Kernel.ParallelCompiler` `profile: :time` now reports per-module
+  type-checking time, which splits the inference share out of our EEx-200
+  and Plug.Debugger rows for free. Also evaluate the new
+  `module_definition: :interpreted` compiler option for fixture compiles
+  and the assembly producer (faster high-core builds, weaker stacktraces,
+  anonymous-fun arity cap 20). Coordinate with erly's pin per the bump
+  procedure; regenerate fixtures.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
   `process_info`, `statistics`, `port_info`, and `system_info` keys.
