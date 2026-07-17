@@ -41,6 +41,7 @@
          subtract_interleave/2, subtract_tail/2, subtract_catch/2,
          reverse_interleave/1, reverse_tail/1, reverse_catch/1,
          keyfind_interleave/2, keyfind_tail/2, keyfind_catch/2,
+         keymember_interleave/2, keymember_tail/2, keymember_catch/2,
          member_interleave/1, member_tail/2, member_catch/2,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
@@ -220,6 +221,32 @@ keyfind_tail(Key, List) ->
 
 keyfind_catch(Key, List) ->
     try lists:keyfind(Key, 1, List) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
+    end.
+
+%% Exercise a large lists:keymember/3 miss through the real scheduler while a
+%% sibling remains runnable. The direct Rust continuation test separately pins
+%% that keymember/3 yields with an unvisited tail; this fixture proves the
+%% installed state resumes to completion and permits sibling progress.
+keymember_interleave(Key, List) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = lists:keymember(Key, 1, List),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {Result, drain_markers(0)}.
+
+%% Tail-position and late-error probes cross several keymember continuation
+%% slices. They pin first-match return and exception control flow at completion.
+keymember_tail(Key, List) ->
+    lists:keymember(Key, 1, List).
+
+keymember_catch(Key, List) ->
+    try lists:keymember(Key, 1, List) of
         _ -> unexpected_success
     catch
         error:badarg -> caught

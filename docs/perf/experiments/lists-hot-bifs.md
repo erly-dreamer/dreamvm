@@ -8,16 +8,16 @@ exercising `member/2` and the `keyfind` family across sizes 10/100/1000.
 
 The cleanest wins from this doc landed:
 
-- `lists:member/2` walks the spine by `view()` instead of
-  `into_repr_owned()`. On the pool path the two converge (both pair a
-  per-cell read with an eventual free); the win is on the arena path,
-  where `into_repr_owned` deep-clones each head and `view()` is a word
-  borrow.
+- `lists:member/2` avoids whole-list materialisation and now consumes the spine
+  through a process-owned continuation, retaining the element and unvisited
+  tail across OTP-shaped bounded slices.
 - `lists:keyfind/3`, `lists:keysearch/3`, `lists:keymember/3` no longer
   call `term_to_vec` (which materialised a `Vec<Term>` of every tuple
-  head before scanning). They stream the cons spine by borrow and test
-  each tuple in place; a hit now pays O(match_pos), a miss pays no
-  allocation at all.
+  head before scanning). They stream the cons spine and test each tuple in
+  place; a hit now pays O(match_pos), a miss pays no intermediate collection.
+  `keyfind/3` and `keymember/3` additionally use process-owned continuations
+  capped at the shared OTP key loop's 40,000 cells per activation;
+  `keysearch/3` remains an eager borrowed scan.
 - `lists:keytake/3` runs a two-pass scan: borrow-only to locate the
   match, then a bounded prefix-rebuild walk. On miss it allocates
   nothing (was N head-clones via `term_to_vec`).
@@ -119,28 +119,28 @@ conservative -- only immediates provably identical to the general `Term` eq;
 (3) pin improper-list error TIMING with differential tests; (4) acceptance
 signal is the qlc microbench re-run, not just an isolated member bench.
 
-## Status
+## Original research state (historical)
 
-Research candidate. The docs for `dreamvm-interp` already identify
+Before the implemented work above, the docs for `dreamvm-interp` identified
 `lists:member/2` as a large share of the qlc parse-transform profile, and
-the source has other list BIFs that materialize Rust vectors before
-scanning.
+the source had other list BIFs that materialized Rust vectors before scanning.
 
-## Current shape
+## Pre-experiment shape
 
-`lists:member/2` scans the Erlang list by repeatedly taking an owned term
-representation and comparing each head to the target.
+At the time of the experiment, `lists:member/2` scanned the Erlang list by
+repeatedly taking an owned term representation and comparing each head to the
+target.
 
-The key-search family is more expensive. `keyfind/3`, `keysearch/3`, and
-`keymember/3` call `term_to_vec(&list)` before scanning. That allocates a
-Rust vector for the whole list even though these functions can stop at the
-first match.
+The key-search family was more expensive. `keyfind/3`, `keysearch/3`, and
+`keymember/3` called `term_to_vec(&list)` before scanning. That allocated a
+Rust vector for the whole list even though these functions could stop at the
+first match. The status section above records the retained implementation.
 
 This is exactly the kind of overhead that can dominate Erlang library code:
 small functions, many calls, and simple linear scans where the interpreter
 must avoid adding much overhead per element.
 
-## Candidate experiments
+## Candidate experiments (historical plan)
 
 ### Borrowed cons iteration
 
