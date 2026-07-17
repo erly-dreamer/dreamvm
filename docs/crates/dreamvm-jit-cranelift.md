@@ -154,6 +154,24 @@ cannot jump through a stale native address. Retired callees stay alive until
 the cache is cleared because already-generated callers may still reference
 them.
 
+**Recursion call-out ownership (hazard).** A recursion SCC's non-member
+call-outs -- helper functions its native body reaches through a baked `FuncId`
+(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`) -- pin their
+own literals as raw `*const Term`. The SCC's machine code dereferences those
+pins directly, so a call-out's `CompiledFunction` must outlive the code that
+calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
+*members* (those in `scc_group`) into their own per-`(module, function, arity)`
+cache entries; non-member call-outs stay owned by the SCC entry's
+`_native_callees`. Draining a call-out into a per-MFA key is a use-after-free
+waiting to happen: two SCCs that share a call-out target (or a standalone leaf
+under the same key) each compile a distinct copy, and the second `insert` would
+drop the first copy's pinned literals while the first SCC's baked code still
+reads them -- surfacing as garbage `#c{}` records (dialyzer `case_clause
+{[],[],[],[]}`) or a `shim_put_tuple` SIGSEGV. This is the second occurrence in
+this family (the first was the `t_atom/1` heap-exit double-wrap). Pinned by
+`crates/dreamvm/tests/jit_shared_callout_literals.rs`; see
+`insert_compiled_with_siblings` for the enforcement.
+
 ## Correctness and fallback
 
 The interpreter is the correctness backstop. There are two important fallback
