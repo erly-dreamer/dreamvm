@@ -428,6 +428,17 @@ flake means the isolation is incomplete.
 - Keep `just gate`'s SDK-consumer and lint steps from mutating example
   `Cargo.lock` files in the worktree; agents currently have to restore the
   churn by hand to keep commits clean.
+- Have `cargo xtask check-preflight-prerequisites` verify a real, installed
+  UTF-8 locale (a generated `LC_CTYPE`, not just `LANG` naming an ungenerated
+  one) and fail fast with a clear message. On a host where `LANG` points to an
+  ungenerated locale (e.g. `en_US.UTF-8` present in the environment but not
+  built, so glibc falls back to latin1), the Elixir oracle emits a
+  native-name-encoding warning to stderr that DREAM does not, and stderr-diff
+  tests like
+  `dream_elixir_system_cmd_port_opts_diff::system_cmd_arg0_and_non_stdio_ports_match_elixir`
+  fail confusingly (they reproduce in isolation, so they read as a product bug).
+  Running under an installed UTF-8 locale (`LANG=C.UTF-8`) passes. A prerequisite
+  check turns that into an actionable setup error.
 - Continue moving CLI tests to `tests/support` when touching them; do not run a
   risky bulk rewrite. Replace its raw `PathBuf` temp-directory helper with a
   self-cleaning guard and migrate callers.

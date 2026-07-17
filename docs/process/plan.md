@@ -90,13 +90,28 @@ slots landed with a measured PROCEED verdict
 cherry-pick. The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
 acceptance demo over real Phoenix channels — with the reusable mapping
-decisions in [`rust-liveview.md`](../design/rust-liveview.md). The testing
-experience program has its design in
-[`testing-experience.md`](../design/testing-experience.md), and the 2026-07
-public API contract review is recorded with its resolutions in
+decisions in [`rust-liveview.md`](../design/rust-liveview.md). The
+testing-experience program is landing against
+[`testing-experience.md`](../design/testing-experience.md): Pillar 1 (hermetic
+in-process clusters — `TestCluster` over `LocalCluster` with stable-identity
+kill/restart failover) and Pillar 2 (distribution fault injection —
+connection-level partition/heal/sever plus frame-level drop/reorder/duplicate)
+are on main, test-capability-gated with zero production-transport cost, and
+Pillar 3's per-VM virtual-clock seam has landed with its freeze/advance verb
+surface as the next slice. The pluggable-transport shape the in-memory
+transport needs is proposed in
+[ADR 0035](../decisions/0035-pluggable-distribution-transport.md) (a cross-repo
+erly decision, not yet accepted). The 2026-07 public API contract review is in
 [`17-contract-review-2026-07.md`](../rust-interop/17-contract-review-2026-07.md).
-`just preflight` is certified green on the current development host; the
-strict acceptance suite remains the outstanding release evidence.
+On correctness: modern-socket IPv6 controls, `recvmsg`, and `sendmsg` ancillary
+now match OTP under differential test, and a JIT recursion-call-out
+use-after-free that broke `dialyzer --build_plt` is fixed. On performance, a
+receive-path O(n²) in the inbox exit predicates was fixed (timer workload ~21x);
+`socket_recv_list` GC-evacuation and the ring/gen_server ratio rises remain open
+in the [2026-07-17 rebaseline](../perf/runs/subsystem-rebaseline-2026-07-17.md).
+`just preflight` is certified green on the current development host (under a
+UTF-8 locale — see the acceptance/test-infra backlog); the strict acceptance
+suite remains the outstanding release evidence.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
