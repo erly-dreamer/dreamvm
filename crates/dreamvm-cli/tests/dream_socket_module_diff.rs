@@ -1062,6 +1062,55 @@ main(_) ->
     halt(0).
 "#;
 
+/// Modern IPv6 send-side ancillary controls: `socket:sendmsg` carries the
+/// `ctrl` list OUTBOUND, encoding tclass/hoplimit into cmsg on the sendmsg(2)
+/// call. The symmetric counterpart to the recvmsg decoder. The probe sends a
+/// datagram WITH ancillary (both the `value` and `data` ctrl forms) and
+/// receives it with the landed recvmsg path, asserting the delivered ctrl
+/// matches what was sent, plus the validation/error shapes (unknown protocol
+/// level, un-encodable value). `canon/1` sorts map keys AND recurses tuples so
+/// the map-bearing error terms compare independently of map print order.
+const IPV6_SENDMSG_ANCILLARY_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+canon(M) when is_map(M) -> lists:sort([{K, canon(V)} || {K, V} <- maps:to_list(M)]);
+canon(T) when is_tuple(T) -> list_to_tuple([canon(E) || E <- tuple_to_list(T)]);
+canon(L) when is_list(L) -> [canon(E) || E <- L];
+canon(X) -> X.
+
+main(_) ->
+    {ok, R} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    ok = socket:bind(R, #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(R),
+    ok = socket:setopt(R, {ipv6, recvtclass}, true),
+    ok = socket:setopt(R, {ipv6, recvhoplimit}, true),
+    {ok, S} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    Dest = #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => Port},
+    Ctrl = [#{level => ipv6, type => tclass, value => 96},
+            #{level => ipv6, type => hoplimit, value => 5}],
+    SendOk = socket:sendmsg(S, #{addr => Dest, ctrl => Ctrl, iov => [<<"ping">>]}),
+    BadLevel = socket:sendmsg(
+                 S, #{addr => Dest,
+                      ctrl => [#{level => bogus, type => tclass, value => 1}],
+                      iov => [<<"x">>]}),
+    BadValue = socket:sendmsg(
+                 S, #{addr => Dest,
+                      ctrl => [#{level => ipv6, type => tclass, value => bad}],
+                      iov => [<<"x">>]}),
+    DataForm = socket:sendmsg(
+                 S, #{addr => Dest,
+                      ctrl => [#{level => ipv6, type => tclass, data => <<96,0,0,0>>}],
+                      iov => [<<"d">>]}),
+    {ok, RMsg} = socket:recvmsg(R),
+    #{addr := A} = RMsg,
+    Norm = RMsg#{addr := A#{port := masked}},
+    ok = socket:close(S),
+    ok = socket:close(R),
+    io:format("sendmsg_ancillary=~0p~n",
+              [canon({SendOk, BadLevel, BadValue, DataForm, {ok, Norm}})]),
+    halt(0).
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -2088,6 +2137,48 @@ fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM IPv6 recvmsg ancillary delivery diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Modern IPv6 send-side ancillary: `socket:sendmsg` encodes the `ctrl` list
+/// into cmsg on the sendmsg(2) call, so a datagram carries its traffic class
+/// and hop limit outbound and the receiver's `recvmsg` sees them. Proves the
+/// live send-side encoding (both value and data ctrl forms) plus OTP's
+/// validation shapes, against pinned OTP 29.0.1.
+#[test]
+fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-ipv6-sendmsg-ancillary",
+        IPV6_SENDMSG_ANCILLARY_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "sendmsg_ancillary=");
+    let dream = dream_line(&script, "sendmsg_ancillary=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print IPv6 sendmsg ancillary contract");
+    assert!(
+        otp_line.starts_with("sendmsg_ancillary={ok,{error,{invalid,{protocol,bogus}}}"),
+        "sanity: OTP sendmsg success + unknown-protocol-level error changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains(
+            "{error,{invalid,{msg,ctrl,[{ctrl,[[{level,ipv6},{type,tclass},{value,bad}]]}]}}}"
+        ),
+        "sanity: OTP sendmsg un-encodable ctrl-value error shape changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{data,<<96,0,0,0>>},{level,ipv6},{type,tclass},{value,96}"),
+        "sanity: OTP sendmsg-encoded tclass did not arrive via recvmsg: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM IPv6 sendmsg ancillary encoding diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

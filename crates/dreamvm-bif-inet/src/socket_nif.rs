@@ -2352,6 +2352,340 @@ fn ps_sendto(
 }
 
 // ---------------------------------------------------------------------------
+// prim_socket:sendmsg/4,5  (UDP, select protocol + ancillary control messages)
+// ---------------------------------------------------------------------------
+
+/// An outbound control-message value, owned so the borrowed `nix`
+/// `ControlMessage` can reference it across the `sendmsg(2)` call.
+enum SendCmsg {
+    TClass(libc::c_int),
+    HopLimit(libc::c_int),
+    PktInfo(libc::in6_pktinfo),
+}
+
+/// Why a `sendmsg` control list could not be encoded, mapped to OTP's two
+/// distinct error shapes.
+enum CtrlError {
+    /// Unknown atom protocol level -> `{invalid, {protocol, Level}}`
+    /// (OTP `prim_socket.erl` `enc_cmsgs` throw).
+    Protocol(Term),
+    /// A control message DREAM cannot encode (unsupported level/type or an
+    /// undecodable value) -> `{invalid, {msg, ctrl, #{ctrl => Ctrl}}}`
+    /// (OTP `nif_sendmsg` -> `sendmsg_invalid` with cause `ctrl`).
+    Ctrl,
+}
+
+/// Collect a proper Erlang list into a vector of element terms; `None` for an
+/// improper list.
+fn list_elements(t: &Term) -> Option<Vec<Term>> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(head, tail) => {
+                out.push(head.clone());
+                cur = tail.clone();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Decode a control message's integer payload from its `value` (an integer)
+/// or `data` (native-endian bytes) field, mirroring OTP's acceptance of both
+/// forms for an integer cmsg.
+fn send_cmsg_int(entry: &Term) -> Option<libc::c_int> {
+    if let Some(value) = map_get(entry, "value") {
+        return socket_option_int(&value);
+    }
+    if let Some(data) = map_get(entry, "data")
+        && let ReprView::Binary(bytes) = data.view()
+    {
+        return read_c_int(bytes);
+    }
+    None
+}
+
+/// Build an `in6_pktinfo` from an IPv6 address and interface index.
+fn make_in6_pktinfo(addr: Ipv6Addr, ifindex: u32) -> libc::in6_pktinfo {
+    libc::in6_pktinfo {
+        ipi6_addr: libc::in6_addr {
+            s6_addr: addr.octets(),
+        },
+        ipi6_ifindex: ifindex,
+    }
+}
+
+/// Decode an IPv6 `pktinfo` control message from its `value`
+/// (`#{addr, ifindex}`) or `data` (a 20-byte `in6_pktinfo`) field.
+fn send_cmsg_pktinfo(entry: &Term) -> Option<libc::in6_pktinfo> {
+    if let Some(value) = map_get(entry, "value")
+        && matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_))
+    {
+        let addr_term = map_get(&value, "addr")?;
+        let addr = parse_v6(Some(&addr_term))?;
+        let ifindex = map_get(&value, "ifindex")
+            .as_ref()
+            .and_then(socket_option_uint)?;
+        return Some(make_in6_pktinfo(addr, ifindex));
+    }
+    if let Some(data) = map_get(entry, "data")
+        && let ReprView::Binary(bytes) = data.view()
+        && bytes.len() >= size_of::<libc::in6_pktinfo>()
+    {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&bytes[..16]);
+        let mut idx = [0u8; 4];
+        idx.copy_from_slice(&bytes[16..20]);
+        return Some(make_in6_pktinfo(
+            Ipv6Addr::from(octets),
+            u32::from_ne_bytes(idx),
+        ));
+    }
+    None
+}
+
+/// Parse a `sendmsg` `ctrl` list into owned cmsg values. Mirrors the IPv6 half
+/// of OTP's send-side cmsg decoding: an unknown atom protocol level is a
+/// `{protocol, Level}` error; a known level whose type/value DREAM cannot
+/// encode is a `ctrl` error. IP-level ancillary is a separate lane.
+fn parse_send_ctrl(ctrl: &Term) -> Result<Vec<SendCmsg>, CtrlError> {
+    let entries = list_elements(ctrl).ok_or(CtrlError::Ctrl)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        if !matches!(entry.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+            return Err(CtrlError::Ctrl);
+        }
+        let level = map_get(entry, "level");
+        match level.as_ref().and_then(atom_name) {
+            Some("ipv6") => {}
+            // Known protocol levels DREAM does not yet encode on the modern
+            // send path (IP-level ancillary is its own lane).
+            Some("ip" | "tcp" | "udp" | "socket") => return Err(CtrlError::Ctrl),
+            // Unknown atom level: OTP's `enc_cmsgs` throws `{protocol, Level}`.
+            Some(_) => return Err(CtrlError::Protocol(level.expect("atom_name matched"))),
+            None => return Err(CtrlError::Ctrl),
+        }
+        match map_get(entry, "type").as_ref().and_then(atom_name) {
+            Some("tclass") => out.push(SendCmsg::TClass(
+                send_cmsg_int(entry).ok_or(CtrlError::Ctrl)?,
+            )),
+            Some("hoplimit") => out.push(SendCmsg::HopLimit(
+                send_cmsg_int(entry).ok_or(CtrlError::Ctrl)?,
+            )),
+            Some("pktinfo") => out.push(SendCmsg::PktInfo(
+                send_cmsg_pktinfo(entry).ok_or(CtrlError::Ctrl)?,
+            )),
+            _ => return Err(CtrlError::Ctrl),
+        }
+    }
+    Ok(out)
+}
+
+/// `{error, {invalid, {msg, Cause, #{Cause => Value}}}}` -- OTP's
+/// `sendmsg_invalid` shape for an `addr` or `ctrl` message field.
+fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
+    err_invalid(Term::tuple(vec![
+        atom("msg"),
+        atom(cause),
+        Term::map_from_pairs(vec![(atom(cause), value)]),
+    ]))
+}
+
+/// One nonblocking datagram `sendmsg(2)` carrying the flattened payload, its
+/// destination, and its encoded control messages. `sendmsg` is packet-
+/// oriented, so a complete send returns `ok`.
+fn ps_sendmsg(
+    sref: &Term,
+    msg: &Term,
+    data: Vec<u8>,
+    sendref: &Term,
+    continuation: Term,
+) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
+    let slot = match get_slot(sref) {
+        Some(s) => s,
+        None => return returned(err_atom("closed")),
+    };
+    if !matches!(msg.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return returned(err_invalid(Term::tuple(vec![atom("msg"), msg.clone()])));
+    }
+    // OTP's `addr` is optional; a connected socket may omit it.
+    let dest = match map_get(msg, "addr") {
+        Some(addr_term) => match parse_sockaddr(&addr_term) {
+            Some(sa) => Some(sa),
+            None => return returned(sendmsg_field_invalid("addr", addr_term)),
+        },
+        None => None,
+    };
+    let ctrl_term = map_get(msg, "ctrl");
+    let cmsg_values = match &ctrl_term {
+        Some(ctrl) => match parse_send_ctrl(ctrl) {
+            Ok(values) => values,
+            Err(CtrlError::Protocol(level)) => {
+                return returned(err_invalid(Term::tuple(vec![atom("protocol"), level])));
+            }
+            Err(CtrlError::Ctrl) => {
+                return returned(sendmsg_field_invalid("ctrl", ctrl.clone()));
+            }
+        },
+        None => Vec::new(),
+    };
+    let Some(_handle) = select_handle(sendref) else {
+        return Err(Exception::badarg());
+    };
+    let udp = {
+        let mut state = slot.state.lock().expect("slot lock");
+        match &mut *state {
+            SockState::Udp(socket) => Arc::clone(socket),
+            SockState::Raw(socket) if slot.typ == SockType::Dgram => {
+                // Promote a fresh datagram socket to the reactor, like
+                // `ps_sendto`, so the first syscall is nonblocking.
+                if let Err(error) = socket.set_nonblocking(true) {
+                    return returned(io_err(&error));
+                }
+                let raw = std::mem::replace(&mut *state, SockState::Closed);
+                let SockState::Raw(raw) = raw else {
+                    unreachable!("checked Raw above")
+                };
+                let udp = match UdpSocket::from_std(raw.into()) {
+                    Ok(socket) => Arc::new(socket),
+                    Err(error) => return returned(io_err(&error)),
+                };
+                *state = SockState::Udp(Arc::clone(&udp));
+                udp
+            }
+            SockState::Closed => return returned(err_atom("closed")),
+            _ => return returned(err_atom("einval")),
+        }
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+
+    let cmsgs: Vec<nix::sys::socket::ControlMessage<'_>> = cmsg_values
+        .iter()
+        .map(|value| match value {
+            SendCmsg::TClass(tc) => nix::sys::socket::ControlMessage::Ipv6TClass(tc),
+            SendCmsg::HopLimit(hops) => nix::sys::socket::ControlMessage::Ipv6HopLimit(hops),
+            SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
+        })
+        .collect();
+    let dest_storage = dest.map(nix::sys::socket::SockaddrStorage::from);
+    let send_result = {
+        use std::io::IoSlice;
+        use std::os::fd::AsFd;
+        use std::os::unix::io::AsRawFd;
+        let iov = [IoSlice::new(&data)];
+        nix::sys::socket::sendmsg(
+            udp.as_fd().as_raw_fd(),
+            &iov,
+            &cmsgs,
+            nix::sys::socket::MsgFlags::empty(),
+            dest_storage.as_ref(),
+        )
+        .map_err(nix_io_error)
+    };
+    match send_result {
+        Ok(written) if written == data.len() => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            returned(ok())
+        }
+        Ok(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            returned(ok_tuple(Term::binary(data[written..].to_vec())))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let _ = udp.try_io(tokio::io::Interest::WRITABLE, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            if let Some(owner) = owner
+                && let Some(handle) = select_handle(sendref)
+            {
+                arm_sendto_ready(&slot, sref, &handle, owner, udp);
+            }
+            returned(Term::tuple(vec![atom("select"), continuation]))
+        }
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            returned(io_err(&error))
+        }
+    }
+}
+
+/// `prim_socket:sendmsg(SockRef, Msg, Flags, SendRef, IOV) ->`
+///     `ok | {ok, Rest} | {select, Cont} | {error, _}`
+///
+/// The send-side counterpart to `recvmsg/5`. `Msg` is `#{addr => _, ctrl =>
+/// _}` (the payload arrives separately as `IOV`); the `ctrl` list is encoded
+/// into cmsg on the `sendmsg(2)` call so a datagram carries its IPv6 traffic
+/// class, hop limit, or packet info outbound. DREAM intercepts the public
+/// `prim_socket:sendmsg/5`, so it produces the fully validated result rather
+/// than the raw NIF form that `prim_socket.erl` would post-process.
+///
+/// OTP: `prim_socket.erl` `sendmsg/5` -> `enc_msg` + `nif_sendmsg/5`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmsg", arity = 5, cost = 15)]
+pub fn bif_ps_sendmsg_5(
+    sref: Term,
+    msg: Term,
+    flags: Term,
+    sendref: Term,
+    iov: Term,
+) -> Result<NativeOutcome, Exception> {
+    if !matches!(flags.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let Some(data) = iodata_bytes(&iov) else {
+        return Ok(NativeOutcome::Return(sendmsg_field_invalid("iov", iov)));
+    };
+    // DREAM hosts the encoder, so it retains the original `Msg` (to re-parse
+    // addr/ctrl) and flags in the opaque continuation consumed by `sendmsg/4`.
+    let continuation = Term::tuple(vec![msg.clone(), msg.clone(), flags]);
+    ps_sendmsg(&sref, &msg, data, &sendref, continuation)
+}
+
+/// Continue a `sendmsg` after its writability select message. The three-element
+/// continuation mirrors `prim_socket.erl`'s `{Msg, EMsg, EFlags}`; DREAM stores
+/// the original `Msg` because it hosts the encoder itself.
+///
+/// OTP: `prim_socket.erl` `sendmsg/4` -> `nif_sendmsg/5`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmsg", arity = 4, cost = 15)]
+pub fn bif_ps_sendmsg_4(
+    sref: Term,
+    rest_data: Term,
+    continuation: Term,
+    sendref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let msg = match continuation.view() {
+        ReprView::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    let Some(data) = iodata_bytes(&rest_data) else {
+        return Ok(NativeOutcome::Return(sendmsg_field_invalid(
+            "iov", rest_data,
+        )));
+    };
+    ps_sendmsg(&sref, &msg, data, &sendref, continuation)
+}
+
+// ---------------------------------------------------------------------------
 // prim_socket:recvfrom/4  (UDP, select protocol)
 // ---------------------------------------------------------------------------
 
@@ -4047,7 +4381,9 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     let operation = atom_name(&op);
     if !matches!(
         operation,
-        Some("accept" | "connect" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto")
+        Some(
+            "accept" | "connect" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendmsg" | "sendto"
+        )
     ) {
         return Ok(ok());
     }
@@ -4062,6 +4398,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
         Some("recvmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
+        Some("sendmsg") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),
     };
