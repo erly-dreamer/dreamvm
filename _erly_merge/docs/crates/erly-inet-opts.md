@@ -65,6 +65,33 @@ typed sub-enums for the non-scalar value shapes:
 - `Deliver(Deliver)` -- `{deliver, port | term}`.
 - `ExitOnClose(bool)` -- `{exit_on_close, bool}`.
 
+IP-level and TCP keepalive tuning options (all `bool` / `u32` scalars
+matching `prim_inet.erl::type_opt_1/1`):
+
+- `DontRoute(bool)` -- `{dontroute, bool}` (SO_DONTROUTE).
+- `Broadcast(bool)` -- `{broadcast, bool}` (SO_BROADCAST).
+- `RecvTos(bool)` -- `{recvtos, bool}` (IP_RECVTOS).
+- `RecvTClass(bool)` -- `{recvtclass, bool}` (IPV6_RECVTCLASS).
+- `RecvTtl(bool)` -- `{recvttl, bool}` (IP_RECVTTL).
+- `NoPush(bool)` -- `{nopush, bool}` (TCP_NOPUSH).
+- `Ipv6V6Only(bool)` -- `{ipv6_v6only, bool}` (IPV6_V6ONLY).
+- `ShowEconnreset(bool)` -- `{show_econnreset, bool}`.
+- `ReadAhead(bool)` -- `{read_ahead, bool}`.
+- `Debug(bool)` -- `{debug, bool}`.
+- `Tos(u32)` -- `{tos, N}` (IP_TOS).
+- `TClass(u32)` -- `{tclass, N}` (IPV6_TCLASS).
+- `Ttl(u32)` -- `{ttl, N}` (IP_TTL).
+- `Priority(u32)` -- `{priority, N}` (SO_PRIORITY).
+- `LineDelimiter(u32)` -- `{line_delimiter, N}`.
+- `HighMsgqWatermark(u32)` -- `{high_msgq_watermark, N}`.
+- `LowMsgqWatermark(u32)` -- `{low_msgq_watermark, N}`.
+- `KeepCnt(u32)` -- `{keepcnt, N}` (TCP_KEEPCNT).
+- `KeepIdle(u32)` -- `{keepidle, N}` (TCP_KEEPIDLE).
+- `KeepIntvl(u32)` -- `{keepintvl, N}` (TCP_KEEPINTVL).
+- `Header(u32)` -- `{header, N}`.
+- `ReadPackets(u32)` -- `{read_packets, N}`.
+- `UserTimeout(u32)` -- `{user_timeout, N}` (TCP_USER_TIMEOUT).
+
 Entry points:
 
 - `InetOpt::to_term(&self) -> Term` -- encode one option as its
@@ -150,19 +177,6 @@ error variant that carries it can name the type without a direct
   controls set at socket-open time, not the runtime `setopts` tuning
   knobs this crate targets. Deferred until a namespace-aware caller
   surfaces.
-- **The remaining IP-level scalar flags** (`tos`, `tclass`, `ttl`,
-  `priority`, `recvtos`, `recvtclass`, `recvttl`, `dontroute`,
-  `broadcast`, `ipv6_v6only`, `nopush`, the TCP keepalive tuning
-  triple `keepcnt` / `keepidle` / `keepintvl`, `user_timeout`,
-  `read_packets`, `read_ahead`, `show_econnreset`, `line_delimiter`,
-  `high_msgq_watermark` / `low_msgq_watermark`, `header`, `debug`).
-  These are all `bool` / `int` / `uint` scalars that would slot into the
-  existing `InetOpt` pattern trivially, but they are not in the
-  `net_kernel:setopts` common set and none has an internal caller yet.
-  Deferred rather than out-of-domain: the engineering reason is "no
-  caller yet, and each is a one-line variant when one appears," not
-  "these do not belong here." Adding a batch is mechanical and does not
-  change the crate's shape.
 - **Bare-atom option shorthands (`list`, `binary`, `inet`, `inet6`).**
   In a gen_tcp options list, a bare `binary` atom is shorthand for
   `{mode, binary}`, and `inet` / `inet6` select the address family.
@@ -179,8 +193,9 @@ error variant that carries it can name the type without a direct
 ### v0.1
 
 - `InetOpt` enum + `Active` / `Packet` / `Mode` / `Deliver` /
-  `SendTimeout` / `Linger` sub-types + `InetOptError` landed per the
-  surface above. All types `Copy` (Linger included) except the error.
+  `SendTimeout` / `Linger` sub-types + the IP-level / TCP keepalive
+  scalar variants + `InetOptError` landed per the surface above. All
+  types `Copy` (Linger included) except the error.
 - `to_term` / `from_term` for a single option and `opts_to_term` /
   `opts_from_term` for a list. No `panic!` on decode input; no `unwrap`
   outside tests.

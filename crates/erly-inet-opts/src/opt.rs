@@ -122,8 +122,9 @@ pub struct Linger {
 /// [`InetOpt::from_term`]. Encode and decode round-trip: for every
 /// value `x`, `InetOpt::from_term(&x.to_term()) == Ok(x)`.
 ///
-/// The modeled set is the common gen_tcp / gen_udp option core. Exotic
-/// or rare options (raw socket opts, multicast membership, netns,
+/// The modeled set is the common gen_tcp / gen_udp option core plus the
+/// IP-level scalar flags from OTP's `prim_inet.erl::type_opt_1/1`.
+/// Exotic or rare options (raw socket opts, multicast membership, netns,
 /// bind-to-device, SCTP) are deferred -- see
 /// `docs/crates/erly-inet-opts.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,6 +166,62 @@ pub enum InetOpt {
     /// `{exit_on_close, bool}` -- whether to close the socket on peer
     /// close.
     ExitOnClose(bool),
+    /// `{dontroute, bool}` -- bypass routing, send directly to interface
+    /// (SO_DONTROUTE).
+    DontRoute(bool),
+    /// `{broadcast, bool}` -- permit sending of broadcast messages
+    /// (SO_BROADCAST).
+    Broadcast(bool),
+    /// `{recvtos, bool}` -- receive IP Type-of-Service value (IP_RECVTOS).
+    RecvTos(bool),
+    /// `{recvtclass, bool}` -- receive IPv6 Traffic Class value
+    /// (IPV6_RECVTCLASS).
+    RecvTClass(bool),
+    /// `{recvttl, bool}` -- receive IP Time-To-Live value (IP_RECVTTL).
+    RecvTtl(bool),
+    /// `{nopush, bool}` -- cork data until full segments (TCP_NOPUSH).
+    NoPush(bool),
+    /// `{ipv6_v6only, bool}` -- restrict AF_INET6 socket to IPv6 only
+    /// (IPV6_V6ONLY).
+    Ipv6V6Only(bool),
+    /// `{show_econnreset, bool}` -- report `econnreset` on send to a
+    /// reset peer.
+    ShowEconnreset(bool),
+    /// `{read_ahead, bool}` -- enable driver read-ahead buffering.
+    ReadAhead(bool),
+    /// `{debug, bool}` -- enable socket debugging output.
+    Debug(bool),
+    /// `{tos, N}` -- IP Type-of-Service (IP_TOS).
+    Tos(u32),
+    /// `{tclass, N}` -- IPv6 Traffic Class (IPV6_TCLASS).
+    TClass(u32),
+    /// `{ttl, N}` -- IP Time-To-Live (IP_TTL).
+    Ttl(u32),
+    /// `{priority, N}` -- socket priority (SO_PRIORITY).
+    Priority(u32),
+    /// `{line_delimiter, N}` -- ASCII character used as line delimiter.
+    LineDelimiter(u32),
+    /// `{high_msgq_watermark, N}` -- driver high-watermark for the
+    /// Erlang message queue.
+    HighMsgqWatermark(u32),
+    /// `{low_msgq_watermark, N}` -- driver low-watermark for the
+    /// Erlang message queue.
+    LowMsgqWatermark(u32),
+    /// `{keepcnt, N}` -- TCP keepalive probe count (TCP_KEEPCNT).
+    KeepCnt(u32),
+    /// `{keepidle, N}` -- TCP keepalive idle time in seconds
+    /// (TCP_KEEPIDLE).
+    KeepIdle(u32),
+    /// `{keepintvl, N}` -- TCP keepalive probe interval in seconds
+    /// (TCP_KEEPINTVL).
+    KeepIntvl(u32),
+    /// `{header, N}` -- extra header length for active packet mode.
+    Header(u32),
+    /// `{read_packets, N}` -- max packets to read per driver wakeup.
+    ReadPackets(u32),
+    /// `{user_timeout, N}` -- TCP user timeout in milliseconds
+    /// (TCP_USER_TIMEOUT).
+    UserTimeout(u32),
 }
 
 impl InetOpt {
@@ -189,6 +246,29 @@ impl InetOpt {
             InetOpt::Mode(m) => opt_tuple("mode", mode_value_term(*m)),
             InetOpt::Deliver(d) => opt_tuple("deliver", deliver_value_term(*d)),
             InetOpt::ExitOnClose(b) => opt_tuple("exit_on_close", bool_term(*b)),
+            InetOpt::DontRoute(b) => opt_tuple("dontroute", bool_term(*b)),
+            InetOpt::Broadcast(b) => opt_tuple("broadcast", bool_term(*b)),
+            InetOpt::RecvTos(b) => opt_tuple("recvtos", bool_term(*b)),
+            InetOpt::RecvTClass(b) => opt_tuple("recvtclass", bool_term(*b)),
+            InetOpt::RecvTtl(b) => opt_tuple("recvttl", bool_term(*b)),
+            InetOpt::NoPush(b) => opt_tuple("nopush", bool_term(*b)),
+            InetOpt::Ipv6V6Only(b) => opt_tuple("ipv6_v6only", bool_term(*b)),
+            InetOpt::ShowEconnreset(b) => opt_tuple("show_econnreset", bool_term(*b)),
+            InetOpt::ReadAhead(b) => opt_tuple("read_ahead", bool_term(*b)),
+            InetOpt::Debug(b) => opt_tuple("debug", bool_term(*b)),
+            InetOpt::Tos(n) => opt_tuple("tos", pos_int_term(*n)),
+            InetOpt::TClass(n) => opt_tuple("tclass", pos_int_term(*n)),
+            InetOpt::Ttl(n) => opt_tuple("ttl", pos_int_term(*n)),
+            InetOpt::Priority(n) => opt_tuple("priority", pos_int_term(*n)),
+            InetOpt::LineDelimiter(n) => opt_tuple("line_delimiter", pos_int_term(*n)),
+            InetOpt::HighMsgqWatermark(n) => opt_tuple("high_msgq_watermark", pos_int_term(*n)),
+            InetOpt::LowMsgqWatermark(n) => opt_tuple("low_msgq_watermark", pos_int_term(*n)),
+            InetOpt::KeepCnt(n) => opt_tuple("keepcnt", pos_int_term(*n)),
+            InetOpt::KeepIdle(n) => opt_tuple("keepidle", pos_int_term(*n)),
+            InetOpt::KeepIntvl(n) => opt_tuple("keepintvl", pos_int_term(*n)),
+            InetOpt::Header(n) => opt_tuple("header", pos_int_term(*n)),
+            InetOpt::ReadPackets(n) => opt_tuple("read_packets", pos_int_term(*n)),
+            InetOpt::UserTimeout(n) => opt_tuple("user_timeout", pos_int_term(*n)),
         }
     }
 
@@ -240,6 +320,38 @@ impl InetOpt {
             "mode" => Ok(InetOpt::Mode(decode_mode(value)?)),
             "deliver" => Ok(InetOpt::Deliver(decode_deliver(value)?)),
             "exit_on_close" => Ok(InetOpt::ExitOnClose(decode_bool("exit_on_close", value)?)),
+            "dontroute" => Ok(InetOpt::DontRoute(decode_bool("dontroute", value)?)),
+            "broadcast" => Ok(InetOpt::Broadcast(decode_bool("broadcast", value)?)),
+            "recvtos" => Ok(InetOpt::RecvTos(decode_bool("recvtos", value)?)),
+            "recvtclass" => Ok(InetOpt::RecvTClass(decode_bool("recvtclass", value)?)),
+            "recvttl" => Ok(InetOpt::RecvTtl(decode_bool("recvttl", value)?)),
+            "nopush" => Ok(InetOpt::NoPush(decode_bool("nopush", value)?)),
+            "ipv6_v6only" => Ok(InetOpt::Ipv6V6Only(decode_bool("ipv6_v6only", value)?)),
+            "show_econnreset" => Ok(InetOpt::ShowEconnreset(decode_bool(
+                "show_econnreset",
+                value,
+            )?)),
+            "read_ahead" => Ok(InetOpt::ReadAhead(decode_bool("read_ahead", value)?)),
+            "debug" => Ok(InetOpt::Debug(decode_bool("debug", value)?)),
+            "tos" => Ok(InetOpt::Tos(decode_u32("tos", value)?)),
+            "tclass" => Ok(InetOpt::TClass(decode_u32("tclass", value)?)),
+            "ttl" => Ok(InetOpt::Ttl(decode_u32("ttl", value)?)),
+            "priority" => Ok(InetOpt::Priority(decode_u32("priority", value)?)),
+            "line_delimiter" => Ok(InetOpt::LineDelimiter(decode_u32("line_delimiter", value)?)),
+            "high_msgq_watermark" => Ok(InetOpt::HighMsgqWatermark(decode_u32(
+                "high_msgq_watermark",
+                value,
+            )?)),
+            "low_msgq_watermark" => Ok(InetOpt::LowMsgqWatermark(decode_u32(
+                "low_msgq_watermark",
+                value,
+            )?)),
+            "keepcnt" => Ok(InetOpt::KeepCnt(decode_u32("keepcnt", value)?)),
+            "keepidle" => Ok(InetOpt::KeepIdle(decode_u32("keepidle", value)?)),
+            "keepintvl" => Ok(InetOpt::KeepIntvl(decode_u32("keepintvl", value)?)),
+            "header" => Ok(InetOpt::Header(decode_u32("header", value)?)),
+            "read_packets" => Ok(InetOpt::ReadPackets(decode_u32("read_packets", value)?)),
+            "user_timeout" => Ok(InetOpt::UserTimeout(decode_u32("user_timeout", value)?)),
             _ => Err(InetOptError::UnknownOption {
                 name: name.to_owned(),
             }),

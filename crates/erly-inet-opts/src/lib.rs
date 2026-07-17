@@ -44,13 +44,19 @@
 //!
 //! ## Scope
 //!
-//! The modeled set is the common gen_tcp / gen_udp option core and the
-//! options `net_kernel:setopts/2` accepts: `active`, `nodelay`,
-//! `keepalive`, `packet`, `packet_size`, `buffer`, `recbuf`, `sndbuf`,
-//! `reuseaddr`, `delay_send`, `send_timeout`, `send_timeout_close`,
-//! `high_watermark`, `low_watermark`, `linger`, `mode`, `deliver`, and
-//! `exit_on_close`. Exotic / rare options (raw socket opts, multicast
-//! membership, netns, bind-to-device, SCTP, IP-level flags) are
+//! The modeled set is the common gen_tcp / gen_udp option core, the
+//! options `net_kernel:setopts/2` accepts, and the IP-level / TCP
+//! keepalive tuning scalars from `prim_inet.erl::type_opt_1/1`:
+//! `active`, `nodelay`, `keepalive`, `packet`, `packet_size`, `buffer`,
+//! `recbuf`, `sndbuf`, `reuseaddr`, `delay_send`, `send_timeout`,
+//! `send_timeout_close`, `high_watermark`, `low_watermark`, `linger`,
+//! `mode`, `deliver`, `exit_on_close`, `dontroute`, `broadcast`,
+//! `recvtos`, `recvtclass`, `recvttl`, `nopush`, `ipv6_v6only`,
+//! `show_econnreset`, `read_ahead`, `debug`, `tos`, `tclass`, `ttl`,
+//! `priority`, `line_delimiter`, `high_msgq_watermark`,
+//! `low_msgq_watermark`, `keepcnt`, `keepidle`, `keepintvl`, `header`,
+//! `read_packets`, and `user_timeout`. Exotic / rare options (raw
+//! socket opts, multicast membership, netns, bind-to-device, SCTP) are
 //! deferred honestly -- see `docs/crates/erly-inet-opts.md`.
 //!
 //! Reference: OTP `erts/preloaded/src/prim_inet.erl::type_opt_1/1`
