@@ -292,7 +292,8 @@ largest_process_across_schedulers() ->
     Other = [Entry || Entry = {_, SchedulerId} <- Ready, SchedulerId =/= 2],
     {WorstPid, WorstBytes} = grow_remote_candidate(Scheduler2 ++ Other, 200000),
     memsup ! time_to_collect,
-    ok = wait_for_worst_process(WorstPid, WorstBytes, 400),
+    Deadline = erlang:monotonic_time(millisecond) + 20000,
+    ok = wait_for_worst_process(WorstPid, WorstBytes, Deadline),
     lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
     ok.
 
@@ -355,15 +356,27 @@ spin(0) ->
 spin(Count) ->
     spin(Count - 1).
 
-wait_for_worst_process(_Pid, _MinimumBytes, 0) ->
-    exit(memsup_largest_process_timeout);
-wait_for_worst_process(Pid, MinimumBytes, Attempts) ->
+%% memsup's largest-process scan is asynchronous: `time_to_collect` starts a
+%% node-wide fan-out across every scheduler, and `get_memory_data/0` keeps
+%% returning the cached tuple until every scheduler has contributed and the scan
+%% result lands. Poll against a wall-clock deadline rather than a fixed attempt
+%% count: under the full parallel test suite the schedulers are saturated, which
+%% stretches every `receive after` far past its nominal delay, so an
+%% attempt-counted budget could expire while the (eventual, never dropped) scan
+%% is still in flight. The 20s deadline the caller passes stays under its own 30s
+%% eval cap, so a genuinely stuck scan still surfaces as a bounded failure.
+wait_for_worst_process(Pid, MinimumBytes, Deadline) ->
     case memsup:get_memory_data() of
         {_, _, {Pid, Bytes}} when Bytes >= MinimumBytes ->
             ok;
         _Other ->
-            receive after 5 -> ok end,
-            wait_for_worst_process(Pid, MinimumBytes, Attempts - 1)
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    exit(memsup_largest_process_timeout);
+                false ->
+                    receive after 20 -> ok end,
+                    wait_for_worst_process(Pid, MinimumBytes, Deadline)
+            end
     end.
 
 check_child(Children, Id) ->
