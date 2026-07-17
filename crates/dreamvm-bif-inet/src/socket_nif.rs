@@ -2598,7 +2598,16 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
     "sndbuf",
     "type",
 ];
-const SUPPORTED_IPV6_OPTIONS: &[&str] = &["unicast_hops", "v6only"];
+const SUPPORTED_IPV6_OPTIONS: &[&str] = &[
+    "add_membership",
+    "drop_membership",
+    "multicast_hops",
+    "multicast_if",
+    "multicast_loop",
+    "tclass",
+    "unicast_hops",
+    "v6only",
+];
 const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
 
 fn supported_options() -> Term {
@@ -2949,6 +2958,49 @@ fn socket_option_uint(value: &Term) -> Option<u32> {
     }
 }
 
+/// Write a `c_int`-valued option to the live descriptor via `setsockopt(2)`.
+///
+/// Companion to socket2's typed setters for options socket2 0.5 does not
+/// expose (notably IPv6 `IPV6_TCLASS`). OTP applies the same options through
+/// `esock_setopt_int_opt` -> `setsockopt(2)` in `prim_socket_nif.c`.
+fn write_int_sockopt(
+    fd: impl std::os::fd::AsFd,
+    level: i32,
+    optname: i32,
+    val: i32,
+) -> io::Result<()> {
+    crate::raw_sockopt::raw_setsockopt(fd, level, optname, &(val as libc::c_int).to_ne_bytes())
+}
+
+/// Read a `c_int`-valued option from the live descriptor via `getsockopt(2)`.
+///
+/// Companion to [`write_int_sockopt`]; mirrors OTP's `esock_getopt_int_opt`.
+fn read_int_sockopt(fd: impl std::os::fd::AsFd, level: i32, optname: i32) -> io::Result<i32> {
+    let bytes = crate::raw_sockopt::raw_getsockopt(fd, level, optname, size_of::<libc::c_int>())?;
+    let mut buf = [0u8; size_of::<libc::c_int>()];
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    Ok(libc::c_int::from_ne_bytes(buf))
+}
+
+/// Decode an `ipv6_mreq()` map `#{multiaddr := ip6_address(), interface := N}`
+/// into a `(group, interface_index)` pair.
+///
+/// OTP: `esock_setopt_in6_update_membership` reads the `multiaddr` and
+/// `interface` map keys, decoding the first as an `in6_addr` and the second
+/// as an unsigned interface index (`prim_socket_nif.c`). A missing key, a
+/// non-map value, or a malformed member is `{invalid, value}`.
+fn socket_option_ipv6_mreq(value: &Term) -> Option<(Ipv6Addr, u32)> {
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+    let multiaddr_term = map_get(value, "multiaddr")?;
+    let multiaddr = parse_v6(Some(&multiaddr_term))?;
+    let interface_term = map_get(value, "interface")?;
+    let interface = socket_option_uint(&interface_term)?;
+    Some((multiaddr, interface))
+}
+
 const IP_TOS_DSCP_CODES: &[(&str, i32)] = &[
     ("cs0", 0),
     ("le", 1),
@@ -3277,6 +3329,74 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (Some("ipv6"), Some("tclass")) => {
+            let Some(value) = socket_option_int(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, value)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_hops")) => {
+            let Some(value) = socket_option_ipv6_hops(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_multicast_hops_v6(value));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_if")) => {
+            let Some(value) = socket_option_int(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result =
+                with_host_socket(&state, |socket| socket.set_multicast_if_v6(value as u32));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_loop")) => {
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return returned(invalid_value()),
+            };
+            let state = slot.state.lock().expect("slot");
+            let result =
+                with_host_socket(&state, |socket| socket.set_multicast_loop_v6(bool_value));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some(op @ ("add_membership" | "drop_membership"))) => {
+            let Some((group, interface)) = socket_option_ipv6_mreq(&value) else {
+                return returned(invalid_value());
+            };
+            let join = op == "add_membership";
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                if join {
+                    socket.join_multicast_v6(&group, interface)
+                } else {
+                    socket.leave_multicast_v6(&group, interface)
+                }
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some("socket"), Some("linger")) => {
             let Some(linger) = socket_option_linger(&value) else {
                 return returned(invalid_value());
@@ -3426,6 +3546,41 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 // pattern back so a host that retains the route-default -1
                 // produces OTP's signed integer rather than 4294967295.
                 Ok(value) => ok_tuple(Term::from(value as i32 as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("tclass")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_hops")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.multicast_hops_v6());
+            Ok(match result {
+                // Same signed-`int` bit-pattern round-trip as `unicast_hops`.
+                Ok(value) => ok_tuple(Term::from(value as i32 as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_if")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.multicast_if_v6());
+            Ok(match result {
+                Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("multicast_loop")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.multicast_loop_v6());
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
                 Err(e) => io_err(&e),
             })
         }

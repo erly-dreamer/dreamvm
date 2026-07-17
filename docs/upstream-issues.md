@@ -118,3 +118,24 @@ DREAM does not synthesize the corrupted result. Its compatibility differential
 uses the raw socket option for deterministic descriptor evidence and documents
 the named-getter limitation in the
 [`dreamvm-bif-inet` scope](crates/dreamvm-bif-inet.md#classic-inet-behavior).
+
+<a id="otp-socket-ipv6-tclass-doc-type"></a>
+
+### Modern `socket` documents `{ipv6, tclass}` as a boolean, but the NIF encodes an integer
+
+- **Project / module:** `erlang/otp`, `lib/kernel/src/socket.erl`
+- **Found while:** adding modern `socket` IPv6 traffic-class support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+The `socket:setopt/3` option reference lists `{ipv6, tclass}` with
+`Value = boolean()`. The NIF option table registers `IPV6_TCLASS` with
+`esock_setopt_int_opt` / `esock_getopt_int_opt`
+(`erts/emulator/nifs/common/prim_socket_nif.c`), so the value is an integer
+(the IPv6 traffic class, `0..255`), read back as an integer. A boolean value is
+rejected as an invalid socket-option value. The sibling `{ip, tos}` entry, which
+shares the same C encoder path, is correctly documented as an integer/atom
+form. The likely fix is a documentation correction naming the integer type,
+matching the neighboring `{ip, tos}` and `{ipv6, tclass}` runtime behavior.
+DREAM follows the runtime contract: IPv6 `tclass` accepts and returns an
+integer on the live descriptor.

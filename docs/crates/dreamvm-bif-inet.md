@@ -194,7 +194,9 @@ successful I/O counters. `socket:supports/0,1,2` and
 actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
-IPv4 packet lifetime and type of service, and the IPv6 unicast hop limit.
+IPv4 packet lifetime and type of service, the IPv6 unicast hop limit, the IPv6
+traffic class, and the IPv6 multicast controls (`multicast_hops`,
+`multicast_if`, `multicast_loop`, and `add_membership` / `drop_membership`).
 Setters and getters operate on the live descriptor, so buffer reads include
 host normalization, `reuseport` and `v6only` change real bind behavior, and
 accepted sockets inherit their listener's host options. Unsupported or
@@ -293,18 +295,28 @@ claims that the behavior is permanently out of scope.
   into that Linux network namespace.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
   `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, linger, IPv4
-  `ttl`, IPv4 `tos`, and IPv6 `unicast_hops`, plus `reuseport` where the target
+  `ttl`, IPv4 `tos`, IPv6 `unicast_hops`, IPv6 `tclass`, and the IPv6 multicast
+  controls (`multicast_hops`, `multicast_if`, `multicast_loop`, and the set-only
+  `add_membership` / `drop_membership`), plus `reuseport` where the target
   exposes the safe host option and the metadata reads needed by `socket.erl`.
   Capability queries follow that target-specific availability. Packet-lifetime
   options use the live descriptor, including the IPv6 `default` value and
   OTP's validation boundary. IPv4 TOS accepts OTP's native integer, legacy
   map/atom, and DSCP atom forms; reads return the live value's native, legacy,
   and DSCP views. As in OTP, Windows excludes only the top-level atom shorthand;
-  native integers and structured legacy maps remain valid there. The rest of
-  OTP's much larger option table is not implemented and returns the structured
-  `invalid` socket-option error. Remaining common gaps include IPv6
-  traffic-class controls, timeouts, multicast controls, and ancillary-data
-  controls.
+  native integers and structured legacy maps remain valid there. IPv6 `tclass`
+  is an integer written and read on the live descriptor; despite `socket.erl`'s
+  type doc naming a boolean, the NIF encodes it through `esock_setopt_int_opt`
+  ([noted for upstream](../upstream-issues.md#otp-socket-ipv6-tclass-doc-type)).
+  IPv6 multicast hops and interface reads return the live value; membership
+  joins reach `IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`, and the set-only
+  membership options report OTP's `invalid` socket-option error on a `getopt`.
+  The rest of OTP's much larger option table is not implemented and returns the
+  structured `invalid` socket-option error. Remaining common gaps include the
+  IPv6 receive/ancillary-data controls (`recvtclass`, `recvhoplimit`,
+  `hoplimit`, `pktinfo`, `flowinfo`), timeouts, and the remaining IPv6
+  protocol-level toggles (`addrform`, `mtu_discover`, `router_alert`, and the
+  extension-header options).
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other

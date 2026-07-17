@@ -947,6 +947,65 @@ main(_) ->
     halt(0).
 "#;
 
+/// Modern IPv6 traffic-class and multicast controls. Each ordinary option is
+/// written to and read back from the live descriptor; the set-only membership
+/// options reach `IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP` and share
+/// `socket`'s public validation and set-only readback shapes. The IPv6
+/// `tclass` value is an integer despite the `socket.erl` type doc naming a
+/// boolean; the NIF encodes it through `esock_setopt_int_opt`
+/// ([noted for upstream](../upstream-issues.md)).
+const IPV6_MODERN_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    case socket:open(inet6, dgram, udp, #{use_registry => false}) of
+        {ok, S} ->
+            Caps = {socket:is_supported(options, {ipv6, tclass}),
+                    socket:is_supported(options, {ipv6, multicast_hops}),
+                    socket:is_supported(options, {ipv6, multicast_if}),
+                    socket:is_supported(options, {ipv6, multicast_loop}),
+                    socket:is_supported(options, {ipv6, add_membership}),
+                    socket:is_supported(options, {ipv6, drop_membership})},
+            TClass = {socket:getopt(S, {ipv6, tclass}),
+                      socket:setopt(S, {ipv6, tclass}, 96),
+                      socket:getopt(S, {ipv6, tclass}),
+                      socket:setopt(S, {ipv6, tclass}, 0),
+                      socket:getopt(S, {ipv6, tclass}),
+                      socket:setopt(S, {ipv6, tclass}, 256),
+                      socket:setopt(S, {ipv6, tclass}, bad)},
+            MHops = {socket:getopt(S, {ipv6, multicast_hops}),
+                     socket:setopt(S, {ipv6, multicast_hops}, 5),
+                     socket:getopt(S, {ipv6, multicast_hops}),
+                     socket:setopt(S, {ipv6, multicast_hops}, default),
+                     socket:getopt(S, {ipv6, multicast_hops}),
+                     socket:setopt(S, {ipv6, multicast_hops}, 256),
+                     socket:setopt(S, {ipv6, multicast_hops}, bad)},
+            MIf = {socket:getopt(S, {ipv6, multicast_if}),
+                   socket:setopt(S, {ipv6, multicast_if}, 0),
+                   socket:getopt(S, {ipv6, multicast_if}),
+                   socket:setopt(S, {ipv6, multicast_if}, bad)},
+            MLoop = {socket:getopt(S, {ipv6, multicast_loop}),
+                     socket:setopt(S, {ipv6, multicast_loop}, false),
+                     socket:getopt(S, {ipv6, multicast_loop}),
+                     socket:setopt(S, {ipv6, multicast_loop}, true),
+                     socket:getopt(S, {ipv6, multicast_loop}),
+                     socket:setopt(S, {ipv6, multicast_loop}, bad)},
+            Group = #{multiaddr => {65282,0,0,0,0,0,0,1}, interface => 0},
+            Member = {socket:setopt(S, {ipv6, add_membership}, Group),
+                      socket:getopt(S, {ipv6, add_membership}),
+                      socket:setopt(S, {ipv6, drop_membership}, Group),
+                      socket:setopt(S, {ipv6, add_membership},
+                                    #{multiaddr => {65282,0,0,0,0,0,0,1}}),
+                      socket:setopt(S, {ipv6, add_membership}, bad)},
+            ok = socket:close(S),
+            io:format("ipv6_modern_options=~0p~n",
+                      [{Caps, TClass, MHops, MIf, MLoop, Member}]),
+            halt(0);
+        Error ->
+            io:format("ipv6_modern_options=~0p~n", [{skip, Error}]),
+            halt(0)
+    end.
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -1890,6 +1949,49 @@ fn dream_socket_traffic_class_options_match_otp() {
     );
 }
 
+/// Modern IPv6 traffic-class and multicast controls are descriptor-backed:
+/// ordinary options round-trip through the live socket, membership joins reach
+/// the kernel, and every value form keeps `socket`'s public validation and
+/// set-only readback shapes.
+#[test]
+fn dream_socket_ipv6_modern_options_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-ipv6-modern-options",
+        IPV6_MODERN_OPTIONS_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "ipv6_modern_options=");
+    let dream = dream_line(&script, "ipv6_modern_options=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print IPv6 modern-socket option contract");
+    assert!(
+        otp_line.starts_with("ipv6_modern_options={{true,true,true,true,true,true}"),
+        "sanity: OTP IPv6 modern-option capability set changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{{ok,0},ok,{ok,96},ok,{ok,0},{error,einval}"),
+        "sanity: OTP IPv6 tclass live round-trip changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{{ok,true},ok,{ok,false},ok,{ok,true}"),
+        "sanity: OTP IPv6 multicast_loop live round-trip changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{ok,{error,{invalid,{socket_option,{ipv6,add_membership}}}},ok,"),
+        "sanity: OTP IPv6 membership set/set-only-readback changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM IPv6 modern-socket options diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// Listener topology options must change the host's binding behavior, remain
 /// available to non-owners, and carry the same descriptor state through
 /// accept as the pinned OTP implementation.
@@ -2071,16 +2173,16 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     ));
     let option_pairs = match (reuseport, tos) {
         (true, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (true, false) => {
-            "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, false) => {
-            "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
     };
     let socket_options = if reuseport {
@@ -2090,7 +2192,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     };
     let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[unicast_hops,v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,multicast_hops,multicast_if,multicast_loop,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
     );
     assert_eq!(
         dream_contract.as_deref(),
