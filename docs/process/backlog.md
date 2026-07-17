@@ -225,6 +225,15 @@ alone.
   `bs_get_binary2` admission; cover never-returning call-outs and the remaining
   `is_tuple`/`test_arity` Y-source cases. Use the current admission design and
   corpus evidence rather than old task numbers.
+- Root-cause the `socket_recv_list` GC-evacuation regression. It regressed
+  ~15.8x since the v0.7 cut (21.128B -> 334.674B DREAM instructions on the
+  retained COUNT=50 row) on top of the known list-delivery residual; a flat
+  profile puts ~29.5% in `dreamvm_gc::collector::evacuate_word` and ~6.6% in
+  the arena `Region::bump`, i.e. the growing charlist is evacuated repeatedly.
+  Likely a v0.8 GC-frequency or arena-accounting interaction (ADR-0028).
+  Measured 2026-07-17
+  ([run record](../perf/runs/subsystem-rebaseline-2026-07-17.md)); this is a
+  regression, not just the standing residual below.
 - Elide the redundant second charlist build when socket-list trap results resume,
   but only with a proof that the cross-process copy can be skipped safely.
 - Reduce large jiffy-decode term-construction and ownership cost. The ordered
@@ -266,6 +275,15 @@ alone.
 - Reconfirm the process inbox hot path with
   `dreamvm-process/benches/inbox_recv.rs`; add real-BEAM arrival-order fixtures
   only where the existing signal-order coverage is insufficient.
+- Give the inbox a signal-only secondary index so the exit predicates
+  (`pending_fatal_exit`, `has_pending_observable_exit`,
+  `has_pending_trap_interrupt_exit`) are O(#signals), not O(#entries). They now
+  short-circuit on `signal_count == 0` (the fix for the timer/socket-list
+  O(n^2) receive-hot-path regression), but a mailbox that is large *and* holds
+  a few non-exit signals still walks the whole message-dominated `entries`
+  deque through `signal_iter()`. The ADR-0022 co-residency deque keeps messages
+  and signals interleaved for fold order; a positions index or a separate
+  signal deque would close the residual without breaking that order.
 - Re-measure newly spawned process latency on a quiet host before changing the
   bounded park and migration handoff design.
 - Treat `system_information:load_report/0`, compat-tool startup, and short-lived

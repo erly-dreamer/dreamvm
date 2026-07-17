@@ -1832,21 +1832,43 @@ impl Inbox {
             }))
     }
 
+    // These three exit predicates run on the receive/await readiness hot path
+    // and each only ever answers `true` upon encountering an `Exit`/`PortExit`
+    // in `signal_iter()`. But `signal_iter()` walks the whole arrival-ordered
+    // `entries` deque -- which is message-dominated (ADR-0022 co-residency) --
+    // to filter out the signals. On a process with a large mailbox and no
+    // queued signals (the common case: a busy `receive` loop) that turns each
+    // readiness check into an O(mailbox) scan, and the per-receive check makes
+    // the whole loop O(n^2). The `signal_count == 0` gate short-circuits that
+    // to O(1): no signals means no exit signal, so the answer is always
+    // `false`. (Residual: a mailbox that is large *and* holds a few non-exit
+    // signals still pays O(entries) here; a signal-only secondary index would
+    // close that, tracked in the backlog.)
+
     /// Whether a queued exit signal would terminate the owner at its next
     /// drain, given `trap_exit`. See
     /// `signal_queue::pending_fatal_exit_over` for the decision table.
     pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
+        if self.signal_count == 0 {
+            return false;
+        }
         pending_fatal_exit_over(self.signal_iter(), trap_exit)
     }
 
     /// Whether a queued exit signal would be *observed* by the owner at its
     /// next drain (terminate, or with `trap_exit` become a message).
     pub fn has_pending_observable_exit(&self, trap_exit: bool) -> bool {
+        if self.signal_count == 0 {
+            return false;
+        }
         has_pending_observable_exit_over(self.signal_iter(), trap_exit)
     }
 
     /// Whether a queued exit should interrupt an ordinary I/O trap.
     pub fn has_pending_trap_interrupt_exit(&self, trap_exit: bool) -> bool {
+        if self.signal_count == 0 {
+            return false;
+        }
         has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit)
     }
 
@@ -1964,6 +1986,35 @@ mod tests {
         // The unrelated leading message is left in place.
         assert_eq!(ib.message_len(), 1);
         assert!(ib.peek_all().contains(&int(1)));
+    }
+
+    #[test]
+    fn exit_predicates_are_signal_gated_and_never_fabricate_an_exit() {
+        // The three exit predicates run on the per-receive readiness hot path
+        // and short-circuit on `signal_count == 0` so a busy `receive` loop
+        // with a large mailbox does not re-scan the message-dominated deque on
+        // every check. This locks the two halves of that gate's correctness.
+        //
+        // Half 1: a large signal-free message backlog never reports a pending
+        // exit, for either `trap_exit`.
+        let mut ib = Inbox::new();
+        for n in 0..1_000 {
+            ib.push_message(int(n), MsgToken::Undefined);
+        }
+        assert_eq!(ib.signal_len(), 0);
+        for trap in [false, true] {
+            assert!(!ib.pending_fatal_exit(trap));
+            assert!(!ib.has_pending_observable_exit(trap));
+            assert!(!ib.has_pending_trap_interrupt_exit(trap));
+        }
+
+        // Half 2: the gate must not hide a real exit sitting behind that
+        // backlog -- once a signal is queued, `signal_count > 0` and the scan
+        // runs and observes it.
+        ib.push_signal(exit_sig(ExitReason::Abnormal(int(1)), true));
+        assert!(ib.pending_fatal_exit(false));
+        assert!(ib.has_pending_observable_exit(false));
+        assert!(ib.has_pending_trap_interrupt_exit(false));
     }
 
     #[test]

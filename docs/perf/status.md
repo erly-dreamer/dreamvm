@@ -74,6 +74,16 @@ The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
 making a TLS throughput decision.
 
+A 2026-07-17 rebaseline on a different host (instruction ratios only; see
+[subsystem-rebaseline-2026-07-17.md](runs/subsystem-rebaseline-2026-07-17.md))
+surfaced two v0.8 regressions on rows that were never re-measured after the
+stack-accounting change. `timer_churn` had regressed to a 57x ratio from an
+O(n^2) per-receive signal-queue scan and is **fixed** (back to a 3.29 ratio).
+`socket_recv_list` regressed ~15.8x (now a 44x ratio) from repeated GC
+evacuation of the growing charlist and is **open** -- a distinct cause tracked
+in the backlog. ring and gen_server instruction ratios also rose from the v0.7
+figures above and are pending root-cause.
+
 ## Memory and startup
 
 - `scripts/perf-spawn-rss.sh` measured about 4.0 KiB of resident memory per
