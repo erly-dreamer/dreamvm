@@ -288,7 +288,9 @@ pub mod messaging {
     //!
     //! [`classify`] turns an owned mailbox term into a [`Delivery`] such as a
     //! call, cast, info message, lifecycle event, topology event, or foreign
-    //! term. [`Request`] and its `#[reply(T)]` derive associate a call shape
+    //! term; its [`KernelMask`] argument names the kernel-event sources the
+    //! receiver subscribed to, and [`KernelMask::EMPTY`] classifies protocol
+    //! traffic only. [`Request`] and its `#[reply(T)]` derive associate a call shape
     //! with its reply. [`ReplyTo`] is the capability answered through the
     //! receiving process context or a VM-scoped [`Node`](crate::process::Node).
     //! Its `reply_in_env` method is only for a raw envelope classified inside
@@ -299,7 +301,7 @@ pub mod messaging {
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
         Delivery, Dest, DestError, IntoDest, KernelMask, NodeDownReason, NodeInfo, NodeType,
-        ReplyError, ReplyScopeError, ReplyTo, Sig, classify, classify_with_kernel,
+        ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }

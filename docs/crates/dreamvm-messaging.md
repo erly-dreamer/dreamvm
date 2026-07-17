@@ -99,7 +99,7 @@ It rejects the VM-scoped capabilities returned by process-home receive APIs.
 
 ## Kernel events
 
-`classify_with_kernel` recognizes signals, node topology changes, and `pg`
+`classify` recognizes signals, node topology changes, and `pg`
 membership events only when their `KernelMask` bit is enabled. `PgJoin` and
 `PgLeave` retain the subscription ref from the wire, so a process with several
 monitors can route each delta to the right subscription. A protocol may use a

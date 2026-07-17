@@ -4,7 +4,7 @@
 //! The scheduler's `monitor_nodes` fan-out, driven with the full-info
 //! subscription the native `Env::monitor_nodes` verb installs
 //! (`MonitorNodesOpts::NATIVE_FULL`), emits a `{nodeup, Node, Info}` term into a
-//! subscriber's mailbox. `dreamvm-messaging`'s `classify_with_kernel` -- given
+//! subscriber's mailbox. `dreamvm-messaging`'s `classify` -- given
 //! the process's `KernelMask` -- decodes that exact term into a typed
 //! `Delivery::NodeUp` carrying a fully-populated `NodeInfo`. A real
 //! `DistEvent::NodeUp` drives the whole path, so the PRODUCER (fan-out) and
@@ -17,13 +17,13 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_messaging::{Delivery, KernelMask, NodeType, classify_with_kernel};
+use dreamvm_messaging::{Delivery, KernelMask, NodeType, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::Scheduler;
 
-/// A stand-in protocol type: it exists only to give `classify_with_kernel` a
+/// A stand-in protocol type: it exists only to give `classify` a
 /// `T`. The NODES kernel arm fires before any `T` decode, so its shape is
 /// irrelevant to the assertion -- it just proves the generic still resolves.
 #[derive(Encode, Decode, PartialEq, Debug)]
@@ -62,7 +62,7 @@ fn nodeup_fanout_classifies_as_a_typed_nodeup() {
     let raw = proc.inbox.peek_all()[0].clone();
     let mask = proc.flags.kernel_mask;
 
-    match classify_with_kernel::<Irrelevant>(OwnedTerm::from_raw(&raw), mask) {
+    match classify::<Irrelevant>(OwnedTerm::from_raw(&raw), mask) {
         Delivery::NodeUp { node, info } => {
             assert_eq!(node.as_str(), "peer@host", "the node atom round-trips");
             assert_eq!(

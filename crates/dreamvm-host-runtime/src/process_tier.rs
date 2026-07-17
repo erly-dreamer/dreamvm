@@ -33,7 +33,7 @@ use crate::node::{ProcessHandle, SpawnError, VmScopeId, registered_name_collisio
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Sig,
-    classify_with_kernel_scoped,
+    classify_scoped,
 };
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
@@ -1353,7 +1353,7 @@ impl AsyncCtx {
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?.into_inner();
-        Some(classify_with_kernel_scoped::<T>(
+        Some(classify_scoped::<T>(
             OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
             self.host_op_tx.reply_scope(),
@@ -1370,7 +1370,7 @@ impl AsyncCtx {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
         match tokio::time::timeout(timeout, self.inbound.recv()).await {
-            Ok(Some(raw)) => Ok(classify_with_kernel_scoped::<T>(
+            Ok(Some(raw)) => Ok(classify_scoped::<T>(
                 OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
@@ -1389,7 +1389,7 @@ impl AsyncCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+            Ok(raw) => Ok(classify_scoped::<T>(
                 OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
@@ -1793,7 +1793,7 @@ impl ThreadCtx {
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?.into_inner();
-        Some(classify_with_kernel_scoped::<T>(
+        Some(classify_scoped::<T>(
             OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
             self.host_op_tx.reply_scope(),
@@ -1809,7 +1809,7 @@ impl ThreadCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+            Ok(raw) => Ok(classify_scoped::<T>(
                 OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
@@ -1827,7 +1827,7 @@ impl ThreadCtx {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
-            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+            Ok(raw) => Ok(classify_scoped::<T>(
                 OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),

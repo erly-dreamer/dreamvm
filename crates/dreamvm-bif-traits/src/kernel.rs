@@ -5,7 +5,7 @@
 //! higher-layer `dreamvm-messaging` because both the `Env` verbs
 //! (`trap_signal` / `monitor_nodes` / `pg_monitor`, this crate) that SET a
 //! subscription and `dreamvm-process`'s `ProcessFlags` (layer 6) that STORE the
-//! mask must name them, while `dreamvm-messaging`'s `classify_with_kernel`
+//! mask must name them, while `dreamvm-messaging`'s `classify`
 //! (layer 9) that READS them re-exports them. The same "shared type lives at
 //! the lowest common layer" rule the [`ExportLookup`](crate::ExportLookup)
 //! trait follows.
@@ -97,7 +97,7 @@ impl Sig {
 
 /// A bitmask of the kernel-event sources a native process has opted into.
 ///
-/// One bit per source. `dreamvm-messaging`'s `classify_with_kernel` recognises
+/// One bit per source. `dreamvm-messaging`'s `classify` recognises
 /// a source's wire shape ONLY when its bit is set; plain `classify` is exactly
 /// the empty-mask case. The mask lives on the process (`ProcessFlags`), set by
 /// the arming `Env` verbs and read by the receive machinery when it classifies.

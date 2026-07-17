@@ -15,7 +15,7 @@ use dreamvm_fiber::{
     FiberOutcome, Timeout, normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_messaging::{Delivery, ProcessEffectError, Request, Sig, classify};
+use dreamvm_messaging::{Delivery, KernelMask, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
@@ -330,7 +330,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     // The server unwraps the request with the REAL classify and answers through
     // the REAL ReplyTo wire (plain form -> the caller pid).
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope)) {
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 }, "classify decodes the typed request");
             from
@@ -473,7 +473,7 @@ fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
         .first()
         .cloned()
         .expect("trapping target receives EXIT");
-    match classify::<i64>(OwnedTerm::from_raw(&message)) {
+    match classify::<i64>(OwnedTerm::from_raw(&message), KernelMask::EMPTY) {
         Delivery::Exit { pid, reason } => {
             assert_eq!(pid, fiber_pid);
             assert_eq!(reason.decode::<i64>().expect("decode exit reason"), 42);
@@ -1730,7 +1730,7 @@ fn answer_at<T: Encode + ?Sized>(
         .get(server)
         .and_then(|p| p.inbox.peek_all().get(mailbox_index).cloned())
         .expect("the server received a $gen_call envelope");
-    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope)) {
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 });
             from

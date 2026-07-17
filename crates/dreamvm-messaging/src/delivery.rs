@@ -15,9 +15,9 @@ use crate::reply::{ReplyScope, ReplyTo};
 /// process heap. [`Foreign`](Delivery::Foreign) preserves any message that did
 /// not decode as `T`, so protocol enums do not need their own catch-all variant.
 ///
-/// [`classify`] produces the call, cast, info, down, exit, and foreign variants.
-/// [`classify_with_kernel`] can also produce signal, node, and pg variants when
-/// their source is enabled in [`KernelMask`].
+/// [`classify`] produces the call, cast, info, down, exit, and foreign
+/// variants, plus the signal, node, and pg variants for each source enabled in
+/// its [`KernelMask`].
 #[derive(Debug)]
 pub enum Delivery<T> {
     /// A `{'$gen_call', {FromPid, Tag}, Msg}` -- a synchronous request. `msg`
@@ -110,7 +110,8 @@ impl<T> Delivery<T> {
     }
 }
 
-/// Classify one owned mailbox term.
+/// Classify one owned mailbox term, recognizing the kernel sources enabled by
+/// `mask`.
 ///
 /// Recognised envelopes:
 ///
@@ -124,21 +125,6 @@ impl<T> Delivery<T> {
 /// - `{'EXIT', Pid, Reason}` -> [`Exit`](Delivery::Exit).
 /// - anything else: `Msg` decodes as `T` -> [`Info`](Delivery::Info); a decode
 ///   miss -> [`Foreign`](Delivery::Foreign) with the complete original term.
-pub fn classify<T: Decode>(msg: OwnedTerm) -> Delivery<T> {
-    // Decide from a borrow, but produce only owned values. That lets the
-    // `Foreign` arm retain `msg` without a borrow conflict.
-    match decide::<T>(msg.borrow().raw()) {
-        Decision::Call { msg: m, from } => Delivery::Call { msg: m, from },
-        Decision::Cast(m) => Delivery::Cast(m),
-        Decision::Info(m) => Delivery::Info(m),
-        Decision::Down { mref, pid, reason } => Delivery::Down { mref, pid, reason },
-        Decision::Exit { pid, reason } => Delivery::Exit { pid, reason },
-        Decision::Foreign => Delivery::Foreign(msg),
-    }
-}
-
-/// Classify one mailbox term and recognize the kernel sources enabled by
-/// `mask`.
 ///
 /// When a source's [`KernelMask`] bit is set, the matching wire shape is
 /// recognised BEFORE the protocol decode and yields its kernel arm:
@@ -151,11 +137,13 @@ pub fn classify<T: Decode>(msg: OwnedTerm) -> Delivery<T> {
 ///   [`PgJoin`](Delivery::PgJoin) / [`PgLeave`](Delivery::PgLeave)
 ///   (`pg.erl` `notify/5`).
 ///
-/// A shape whose source bit is not set falls through to [`classify`] unchanged.
-/// A user protocol may therefore use a kernel-like tuple without it becoming a
-/// kernel event unless the process subscribed to that source. Calling
-/// `classify(msg)` is equivalent to using an empty mask.
-pub fn classify_with_kernel<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> Delivery<T> {
+/// A shape whose source bit is not set falls through to the protocol decode
+/// unchanged. A user protocol may therefore use a kernel-like tuple without it
+/// becoming a kernel event unless the process subscribed to that source. Pass
+/// [`KernelMask::EMPTY`] when the receiver subscribed to no kernel source; the
+/// mask is an explicit parameter so a receive path cannot silently drop the
+/// kernel events its process subscribed to.
+pub fn classify<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> Delivery<T> {
     // Kernel decisions carry only owned values. A miss leaves `msg` untouched
     // for the ordinary classifier.
     if !mask.is_empty()
@@ -163,20 +151,29 @@ pub fn classify_with_kernel<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> Deli
     {
         return kernel;
     }
-    classify(msg)
+    // Decide from a borrow, but produce only owned values. That lets the
+    // `Foreign` arm retain `msg` without a borrow conflict.
+    match decide::<T>(msg.borrow().raw()) {
+        Decision::Call { msg: m, from } => Delivery::Call { msg: m, from },
+        Decision::Cast(m) => Delivery::Cast(m),
+        Decision::Info(m) => Delivery::Info(m),
+        Decision::Down { mref, pid, reason } => Delivery::Down { mref, pid, reason },
+        Decision::Exit { pid, reason } => Delivery::Exit { pid, reason },
+        Decision::Foreign => Delivery::Foreign(msg),
+    }
 }
 
 /// Classify a process-home delivery and bind any reply capability to its VM.
 ///
 /// Runtime process contexts use this form. Raw protocol inspection should use
-/// [`classify`] or [`classify_with_kernel`] instead.
+/// [`classify`] instead.
 #[doc(hidden)]
-pub fn classify_with_kernel_scoped<T: Decode>(
+pub fn classify_scoped<T: Decode>(
     msg: OwnedTerm,
     mask: KernelMask,
     scope: &ReplyScope,
 ) -> Delivery<T> {
-    match classify_with_kernel(msg, mask) {
+    match classify(msg, mask) {
         Delivery::Call { msg, from } => Delivery::Call {
             msg,
             from: from.bind_scope(scope),
@@ -186,7 +183,7 @@ pub fn classify_with_kernel_scoped<T: Decode>(
 }
 
 /// Recognise a kernel-event wire shape gated by `mask`, or `None` to fall
-/// through to [`classify`]. Borrow-only: produces owned/detached values.
+/// through to the protocol decode. Borrow-only: produces owned/detached values.
 fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
     let ReprView::Tuple(elems) = term.view() else {
         return None;

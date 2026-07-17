@@ -39,7 +39,7 @@ use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
-    Sig, classify_with_kernel, classify_with_kernel_scoped,
+    Sig, classify, classify_scoped,
 };
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
@@ -309,8 +309,8 @@ impl<'y> Fiber<'y> {
     fn classify<T: Decode>(&self, term: Term) -> Delivery<T> {
         let term = OwnedTerm::from_raw(&term);
         match channel::reply_scope() {
-            Some(scope) => classify_with_kernel_scoped(term, self.kernel_mask, &scope),
-            None => classify_with_kernel(term, self.kernel_mask),
+            Some(scope) => classify_scoped(term, self.kernel_mask, &scope),
+            None => classify(term, self.kernel_mask),
         }
     }
 

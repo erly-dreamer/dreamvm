@@ -4235,7 +4235,7 @@ mod detached_reply_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_with_kernel_scoped};
+    use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_scoped};
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, QueryHandle};
 
     fn fixture() -> (
@@ -4280,12 +4280,13 @@ mod detached_reply_tests {
         );
         let envelope = Term::tuple3(Term::atom(Atom::known("$gen_call")), from, Term::int(0));
         let delivery = match scope {
-            Some(scope) => classify_with_kernel_scoped::<i64>(
+            Some(scope) => {
+                classify_scoped::<i64>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY, scope)
+            }
+            None => dreamvm_messaging::classify::<i64>(
                 OwnedTerm::from_raw(&envelope),
                 KernelMask::EMPTY,
-                scope,
             ),
-            None => dreamvm_messaging::classify::<i64>(OwnedTerm::from_raw(&envelope)),
         };
         let Delivery::Call { from, .. } = delivery else {
             panic!("valid gen-call envelope must classify as a call");

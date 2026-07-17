@@ -16,7 +16,7 @@ use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::{
     Delivery, Dest, DestError, GenCallError, IntoDest, KernelMask, NodeDownReason, NodeType,
-    Request, Sig, classify, classify_with_kernel, classify_with_kernel_scoped, gen_call_send,
+    Request, Sig, classify, classify_scoped, gen_call_send,
 };
 
 // ---------------------------------------------------------------------------
@@ -133,7 +133,7 @@ fn detach(t: &Term) -> OwnedTerm {
 #[test]
 fn classify_plain_ref_gen_call_is_a_call() {
     let term = gen_call_term(5, 7, 42, false);
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Call { msg, from: _ } => assert_eq!(msg, Ping { seq: 42 }),
         _ => panic!("plain-ref $gen_call must classify as Call"),
     }
@@ -143,7 +143,7 @@ fn classify_plain_ref_gen_call_is_a_call() {
 fn classify_alias_ref_gen_call_is_a_call() {
     // The OTP-24+ `[alias|Ref]` From shape (what modern GenServer.call emits).
     let term = gen_call_term(5, 7, 99, true);
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Call { msg, from: _ } => assert_eq!(msg, Ping { seq: 99 }),
         _ => panic!("alias-form $gen_call must classify as Call"),
     }
@@ -160,7 +160,7 @@ fn classify_multi_call_alias_tag_is_a_call() {
     Ping { seq: 99 }.encode(&mut builder);
     let term = Term::tuple3(atom_term("$gen_call"), from, builder.finish());
 
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Call { msg, .. } => assert_eq!(msg, Ping { seq: 99 }),
         _ => panic!("multi-call alias tag must classify as Call"),
     }
@@ -171,7 +171,7 @@ fn classify_gen_cast_is_a_cast() {
     let mut b = dreamvm_nif::TermBuilder::new();
     Ping { seq: 1 }.encode(&mut b);
     let term = Term::tuple2(atom_term("$gen_cast"), b.finish());
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Cast(msg) => assert_eq!(msg, Ping { seq: 1 }),
         _ => panic!("$gen_cast must classify as Cast"),
     }
@@ -187,7 +187,7 @@ fn classify_down_carries_ref_pid_reason() {
         pid_term(9),
         atom_term("boom"),
     ]);
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Down { mref, pid, reason } => {
             assert_eq!(mref, erl_ref(11));
             assert_eq!(pid, erl_pid(9));
@@ -203,7 +203,7 @@ fn classify_down_carries_ref_pid_reason() {
 fn classify_exit_carries_pid_reason() {
     // {'EXIT', Pid, Reason}
     let term = Term::tuple3(atom_term("EXIT"), pid_term(3), atom_term("shutdown"));
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Exit { pid, reason } => {
             assert_eq!(pid, erl_pid(3));
             assert!(
@@ -219,7 +219,7 @@ fn classify_plain_message_that_decodes_is_info() {
     // A bare `{ping, Seq}` (no envelope) that decodes as the protocol.
     let mut b = dreamvm_nif::TermBuilder::new();
     Ping { seq: 8 }.encode(&mut b);
-    match classify::<Ping>(detach(&b.finish())) {
+    match classify::<Ping>(detach(&b.finish()), KernelMask::EMPTY) {
         Delivery::Info(msg) => assert_eq!(msg, Ping { seq: 8 }),
         _ => panic!("a decodable non-envelope message must classify as Info"),
     }
@@ -229,7 +229,7 @@ fn classify_plain_message_that_decodes_is_info() {
 fn classify_undecodable_message_preserves_the_foreign_term() {
     // An atom cannot decode as Ping (a tuple): preserve the open-world value.
     let term = atom_term("surprise");
-    match classify::<Ping>(detach(&term)) {
+    match classify::<Ping>(detach(&term), KernelMask::EMPTY) {
         Delivery::Foreign(raw) => {
             assert!(
                 matches!(raw.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "surprise")
@@ -246,7 +246,10 @@ fn classify_gen_call_with_undecodable_inner_is_foreign_reply_not_extracted() {
     let from = Term::tuple2(pid_term(5), ref_term(7));
     let term = Term::tuple3(atom_term("$gen_call"), from, atom_term("not_a_ping"));
     assert!(
-        matches!(classify::<Ping>(detach(&term)), Delivery::Foreign(_)),
+        matches!(
+            classify::<Ping>(detach(&term), KernelMask::EMPTY),
+            Delivery::Foreign(_)
+        ),
         "a $gen_call with an undecodable inner Msg must be Foreign"
     );
 }
@@ -257,13 +260,13 @@ fn classify_gen_call_with_undecodable_inner_is_foreign_reply_not_extracted() {
 
 #[test]
 fn as_foreign_term_is_some_only_for_foreign() {
-    let foreign = classify::<Ping>(detach(&atom_term("x")));
+    let foreign = classify::<Ping>(detach(&atom_term("x")), KernelMask::EMPTY);
     assert!(
         foreign.as_foreign_term().is_some(),
         "Foreign carries a raw backing"
     );
 
-    let call = classify::<Ping>(detach(&gen_call_term(5, 7, 1, false)));
+    let call = classify::<Ping>(detach(&gen_call_term(5, 7, 1, false)), KernelMask::EMPTY);
     assert!(
         call.as_foreign_term().is_none(),
         "a decoded Call carries no raw backing"
@@ -276,7 +279,7 @@ fn as_foreign_term_is_some_only_for_foreign() {
 
 /// Extract the `from` ReplyTo out of a classified plain/alias `$gen_call`.
 fn reply_to(alias: bool) -> crate::ReplyTo {
-    match classify::<Ping>(detach(&gen_call_term(5, 7, 1, alias))) {
+    match classify::<Ping>(detach(&gen_call_term(5, 7, 1, alias)), KernelMask::EMPTY) {
         Delivery::Call { from, .. } => from,
         _ => unreachable!("gen_call classifies as Call"),
     }
@@ -339,7 +342,7 @@ fn reply_multi_call_form_preserves_the_complete_tag() {
     let mut builder = dreamvm_nif::TermBuilder::new();
     Ping { seq: 1 }.encode(&mut builder);
     let call = Term::tuple3(atom_term("$gen_call"), from_term, builder.finish());
-    let Delivery::Call { from, .. } = classify::<Ping>(detach(&call)) else {
+    let Delivery::Call { from, .. } = classify::<Ping>(detach(&call), KernelMask::EMPTY) else {
         panic!("multi-call alias tag must classify as Call");
     };
 
@@ -392,7 +395,7 @@ fn scoped_classifier_binds_calls_without_exposing_runtime_storage() {
     let scope = crate::ReplyScope::new();
     let call = gen_call_term(5, 7, 1, false);
     let Delivery::Call { from, .. } =
-        classify_with_kernel_scoped::<Ping>(OwnedTerm::from_raw(&call), KernelMask::EMPTY, &scope)
+        classify_scoped::<Ping>(OwnedTerm::from_raw(&call), KernelMask::EMPTY, &scope)
     else {
         panic!("well-formed gen_call must classify as a call");
     };
@@ -563,7 +566,7 @@ fn _request_assoc_type_is_pong(p: <Ping as Request>::Reply) -> Pong {
 }
 
 // ---------------------------------------------------------------------------
-// classify_with_kernel -- kernel events as Delivery. Each source is recognised
+// classify -- kernel events as Delivery. Each source is recognised
 // only when its KernelMask bit is set; an unsubscribed process sees
 // the same shape as ordinary Info/Foreign ("nothing arrives unrequested").
 // ---------------------------------------------------------------------------
@@ -580,7 +583,7 @@ fn proplist(pairs: Vec<(&str, Term)>) -> Term {
 #[test]
 fn signal_notify_classifies_as_signal_when_armed() {
     let term = Term::tuple2(atom_term("notify"), atom_term("sigterm"));
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::SIGNALS) {
+    match classify::<Ping>(detach(&term), KernelMask::SIGNALS) {
         Delivery::Signal(sig) => assert_eq!(sig, Sig::Term),
         _ => panic!("expected Signal(Term)"),
     }
@@ -593,12 +596,12 @@ fn signal_shape_is_foreign_when_not_armed() {
     // Signal, because the process never opted in.
     let term = Term::tuple2(atom_term("notify"), atom_term("sigterm"));
     assert!(matches!(
-        classify_with_kernel::<Ping>(detach(&term), KernelMask::EMPTY),
+        classify::<Ping>(detach(&term), KernelMask::EMPTY),
         Delivery::Foreign(_)
     ));
     // classify() is exactly the empty-mask form.
     assert!(matches!(
-        classify::<Ping>(detach(&term)),
+        classify::<Ping>(detach(&term), KernelMask::EMPTY),
         Delivery::Foreign(_)
     ));
 }
@@ -608,7 +611,7 @@ fn unknown_signal_atom_falls_through() {
     // `{notify, sigfoo}` under SIGNALS is not a recognised signal -> Foreign.
     let term = Term::tuple2(atom_term("notify"), atom_term("sigfoo"));
     assert!(matches!(
-        classify_with_kernel::<Ping>(detach(&term), KernelMask::SIGNALS),
+        classify::<Ping>(detach(&term), KernelMask::SIGNALS),
         Delivery::Foreign(_)
     ));
 }
@@ -620,7 +623,7 @@ fn nodeup_with_info_decodes_connection_id_and_type() {
         ("node_type", atom_term("visible")),
     ]);
     let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+    match classify::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeUp { node, info } => {
             assert_eq!(node.as_str(), "worker@h");
             assert_eq!(info.connection_id, Some(7));
@@ -643,7 +646,7 @@ fn malformed_node_info_falls_through_to_the_open_world() {
     ] {
         let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
         assert!(matches!(
-            classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES),
+            classify::<Ping>(detach(&term), KernelMask::NODES),
             Delivery::Foreign(_)
         ));
     }
@@ -654,7 +657,7 @@ fn malformed_node_name_atom_falls_through_to_the_open_world() {
     for node in ["missing-host", "@host", "name@", "two@ats@host"] {
         let term = Term::tuple2(atom_term("nodeup"), atom_term(node));
         assert!(matches!(
-            classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES),
+            classify::<Ping>(detach(&term), KernelMask::NODES),
             Delivery::Foreign(_)
         ));
     }
@@ -664,7 +667,7 @@ fn malformed_node_name_atom_falls_through_to_the_open_world() {
 fn negative_connection_id_is_not_reinterpreted_as_u64() {
     let info = proplist(vec![("connection_id", Term::from(-1_i64))]);
     let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+    match classify::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeUp { info, .. } => assert_eq!(info.connection_id, None),
         _ => panic!("a structurally valid info list remains a NodeUp"),
     }
@@ -673,7 +676,7 @@ fn negative_connection_id_is_not_reinterpreted_as_u64() {
 #[test]
 fn bare_nodeup_decodes_to_default_info() {
     let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+    match classify::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeUp { node, info } => {
             assert_eq!(node.as_str(), "worker@h");
             assert!(info.connection_id.is_none());
@@ -690,7 +693,7 @@ fn nodedown_carries_typed_reason() {
         ("nodedown_reason", atom_term("connection_closed")),
     ]);
     let term = Term::tuple(vec![atom_term("nodedown"), atom_term("worker@h"), info]);
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+    match classify::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeDown { node, info } => {
             assert_eq!(node.as_str(), "worker@h");
             assert!(matches!(info.node_type, Some(NodeType::Hidden)));
@@ -707,7 +710,7 @@ fn nodedown_carries_typed_reason() {
 fn unknown_nodedown_reason_is_foreign_reason() {
     let info = proplist(vec![("nodedown_reason", atom_term("something_new"))]);
     let term = Term::tuple(vec![atom_term("nodedown"), atom_term("worker@h"), info]);
-    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+    match classify::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeDown { info, .. } => {
             let Some(NodeDownReason::Foreign(reason)) = info.reason else {
                 panic!("unknown reason must retain its original term");
@@ -724,7 +727,7 @@ fn nodeup_shape_is_foreign_when_not_armed() {
     // not a NodeUp.
     let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
     assert!(matches!(
-        classify_with_kernel::<Ping>(detach(&term), KernelMask::EMPTY),
+        classify::<Ping>(detach(&term), KernelMask::EMPTY),
         Delivery::Foreign(_)
     ));
 }
@@ -738,7 +741,7 @@ fn pg_join_and_leave_classify_when_armed() {
         atom_term("workers"),
         pids.clone(),
     ]);
-    match classify_with_kernel::<Ping>(detach(&join), KernelMask::PG) {
+    match classify::<Ping>(detach(&join), KernelMask::PG) {
         Delivery::PgJoin {
             subscription,
             group,
@@ -760,7 +763,7 @@ fn pg_join_and_leave_classify_when_armed() {
         atom_term("workers"),
         Term::cons(pid_term(1), Term::nil()),
     ]);
-    match classify_with_kernel::<Ping>(detach(&leave), KernelMask::PG) {
+    match classify::<Ping>(detach(&leave), KernelMask::PG) {
         Delivery::PgLeave {
             subscription, pids, ..
         } => {
@@ -780,7 +783,7 @@ fn pg_shape_is_foreign_when_not_armed() {
         Term::cons(pid_term(1), Term::nil()),
     ]);
     assert!(matches!(
-        classify_with_kernel::<Ping>(detach(&join), KernelMask::EMPTY),
+        classify::<Ping>(detach(&join), KernelMask::EMPTY),
         Delivery::Foreign(_)
     ));
 }
@@ -790,7 +793,7 @@ fn gen_call_still_classifies_under_a_kernel_mask() {
     // A kernel mask does not shadow the ordinary envelopes: an armed process
     // still sees its $gen_call as a Call.
     let mask = KernelMask::SIGNALS | KernelMask::NODES | KernelMask::PG;
-    match classify_with_kernel::<Ping>(detach(&gen_call_term(1, 2, 42, false)), mask) {
+    match classify::<Ping>(detach(&gen_call_term(1, 2, 42, false)), mask) {
         Delivery::Call { msg, .. } => assert_eq!(msg, Ping { seq: 42 }),
         _ => panic!("expected Call"),
     }

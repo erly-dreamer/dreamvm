@@ -15,7 +15,7 @@ next phase and classify them later:
 
 ```rust,ignore
 use std::collections::VecDeque;
-use dreamvm_native::messaging::classify;
+use dreamvm_native::messaging::{KernelMask, classify};
 
 let mut later = VecDeque::<OwnedTerm>::new();
 
@@ -31,7 +31,7 @@ while let Some(delivery) = ctx.recv::<Handshake>().await {
 }
 
 while let Some(term) = later.pop_front() {
-    handle_running_message(classify::<Command>(term));
+    handle_running_message(classify::<Command>(term, KernelMask::EMPTY));
 }
 ```
 

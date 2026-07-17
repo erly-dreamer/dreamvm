@@ -21,10 +21,10 @@
 //! ```
 //!
 //! [`classify`] decodes ordinary messages, gen_call and gen_cast envelopes,
-//! monitor downs, and trapped exits into [`Delivery`]. A message that does not
-//! match the chosen protocol remains available as [`Delivery::Foreign`] with
-//! its original detached term intact. [`classify_with_kernel`] additionally
-//! recognizes node, signal, and pg notifications selected by a [`KernelMask`].
+//! monitor downs, and trapped exits into [`Delivery`], plus the node, signal,
+//! and pg notifications selected by its [`KernelMask`] argument. A message
+//! that does not match the chosen protocol remains available as
+//! [`Delivery::Foreign`] with its original detached term intact.
 //!
 //! [`ReplyTo`] answers a received call through its native process context or
 //! the VM-scoped host facade. A capability parsed from a raw envelope inside
@@ -59,7 +59,7 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub use delivery::{Delivery, classify, classify_with_kernel, classify_with_kernel_scoped};
+pub use delivery::{Delivery, classify, classify_scoped};
 pub use dest::{Dest, DestError, IntoDest};
 pub use env_import::EnvImportHost;
 pub use gen_call::{GenCallError, GenCallRef, gen_call_send};

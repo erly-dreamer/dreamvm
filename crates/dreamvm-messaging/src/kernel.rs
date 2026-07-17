@@ -1,5 +1,5 @@
 //! Node-topology values produced by
-//! [`classify_with_kernel`](crate::classify_with_kernel).
+//! [`classify`](crate::classify).
 //!
 //! The verb-argument + process-stored types ([`Sig`](crate::Sig) /
 //! [`KernelMask`](crate::KernelMask)) live in `dreamvm-bif-traits` -- the
