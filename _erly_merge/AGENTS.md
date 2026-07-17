@@ -362,20 +362,38 @@ expensive mistakes.
   completeness" and the "BIF codec mutation gap" entry in
   `docs/process/backlog.md`.
 
-## Surfacing new ecosystem footguns
+## Surfacing new ecosystem footguns and upstream issues
 
 When OTP or ecosystem behaviour genuinely surprises you -- the
 kind of "wait, that's not how it works" that would surprise the
-next person too -- add an entry to `docs/upstream-footguns.md`.
-That doc is an inward-facing audit checklist, scanned by
-reviewer / auditor agents periodically rather than per-commit.
-Bar for inclusion: "really unintuitive," not "every little
-thing." The point is to keep the list signal-rich.
+next person too -- record it *as you find it*, in the same pass,
+not "after." Parity audits are the usual source; when one turns
+up a divergence, write the entry before moving on. Two sibling
+docs, two directions:
 
-`docs/upstream-issues.md` is the sibling: outward-facing list of
-things we'd file (or have filed) with upstream projects. Some
-findings warrant entries in both -- the footgun was real on our
-side AND upstream should clarify the contract.
+- `docs/upstream-footguns.md` -- *inward-facing* audit checklist:
+  behaviour that bit us and how we mitigated it, scanned by
+  reviewer / auditor agents periodically rather than per-commit.
+  Bar for inclusion: "really unintuitive," not "every little
+  thing." Keep it signal-rich.
+- `docs/upstream-issues.md` -- *outward-facing* list of genuine
+  upstream defects (a real OTP / rebar3 / etc. bug or wrong spec,
+  not merely surprising-but-correct behaviour) worth filing.
+
+Some findings warrant entries in both -- the footgun was real on
+our side AND upstream should fix or clarify the contract.
+
+**You record; you do not file.** Adding an entry to
+`upstream-issues.md` records a *candidate*: its status stays
+`noted` (`noted` = not yet filed, `filed: <url>` = an issue is
+open upstream, `fixed: <release>` = merged and shipped). Actually
+opening an issue with an upstream project -- and advancing an
+entry to `filed: <url>` -- is a maintainer action, never
+something an agent does autonomously. Do not open upstream
+issues, and never phrase anything that implies an upstream issue
+exists when it does not. (The footgun-doc `Real upstream bug?`
+field flags genuine defects for that list; it does not track
+filing status.)
 
 ## Build and test
 

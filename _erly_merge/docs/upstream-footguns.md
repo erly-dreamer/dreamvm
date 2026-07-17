@@ -23,6 +23,12 @@ historical "this surprised us" entry.
 Each entry: title, audit question, what bit us, where the mitigation
 lives in our code (or "N/A: documented only").
 
+Some entries also carry a **Real upstream bug?** line: `No -- <reason>`
+when the behaviour is by-design / documented / harmless, or
+`Yes -- recorded in docs/upstream-issues.md` when it is a genuine
+defect. We record candidates there; filing with the project is a
+maintainer action, never an agent one.
+
 ---
 
 ## Trace events and tracing
@@ -91,7 +97,7 @@ lives in our code (or "N/A: documented only").
   you need the same `bootstrap_default_gleader` step in your
   `connect`. See `EprofClient::bootstrap_default_gleader` for the
   canonical idiom.
-- **Filed upstream?** No -- this is by-design OTP behaviour
+- **Real upstream bug?** No -- this is by-design OTP behaviour
   (`set_group_leader` is the documented contract of `rpc:call`'s
   `Gleader` slot, and `spawn`-GL-inheritance is canonical Erlang
   semantics). The footgun is the synthesised-self_pid default in
@@ -123,7 +129,7 @@ lives in our code (or "N/A: documented only").
   IO routed to a real process, pass that pid (and see the dead-pid footgun
   above). `erly-rpc` consumers are insulated: `Rpc` only ever puts a pid or
   the bootstrapped `user` pid in the slot, never a bare atom like `none`.
-- **Filed upstream?** No -- `set_group_leader/1`'s narrow contract is
+- **Real upstream bug?** No -- `set_group_leader/1`'s narrow contract is
   by-design. The genuinely surprising part worth recording is that a wrong
   value does not surface as a clean call error: the worker-crash-to-`badrpc`
   path means a malformed `Gleader` looks like a working call to any caller
@@ -178,7 +184,7 @@ lives in our code (or "N/A: documented only").
   the `MonitorPExit` encoder at
   `erly-erldist::connection.rs:1228-1244`. Unit pin:
   `erly-rpc::monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc`.
-- **Filed upstream?** No -- the runtime behaviour is documented and
+- **Real upstream bug?** No -- the runtime behaviour is documented and
   correct. The footgun is on our side: assuming the peer's monitor
   has no consequence for a sans-io tier that exposes a pid identity
   on the wire.
@@ -201,7 +207,7 @@ lives in our code (or "N/A: documented only").
   cover the pid-tracee/port-target combination; the existing `Link` / `Unlink` /
   `GettingLinked` / `GettingUnlinked` cover pid-tracee/pid-target; `PortLink` etc.
   cover port-tracee/pid-target (ports never link to other ports).
-- **Filed upstream?** No -- OTP docs for `erlang:link/1` do document that ports are
+- **Real upstream bug?** No -- OTP docs for `erlang:link/1` do document that ports are
   accepted; the surprise is that the same trace tag fires and that naively dispatching
   on the tag alone loses the target type.
 
@@ -221,8 +227,8 @@ lives in our code (or "N/A: documented only").
   (`[{['$1','_','_'],[],[{message,'$1'}]}]`) at trace-flag-enable
   time so the decoder can classify on
   `Node == clock_service AND Msg == atom("timeout")`.
-- **Filed upstream?** Yes -- `docs/upstream-issues.md` (OTP doc
-  clarification candidate).
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`
+  (status `noted`; OTP doc clarification).
 
 ### Receive match-spec head is `[Node, Sender, Msg]`, not the obvious shapes
 
@@ -280,8 +286,9 @@ lives in our code (or "N/A: documented only").
   `EpmdError::NameLengthExceeded { kind: Chars, len: 255, max: 254 }`
   before any bytes are written. See
   `crates/erly-epmd/src/encode.rs::validate_name_port_please`.
-- **Filed upstream?** Yes -- `docs/upstream-issues.md` (EPMD
-  `verify_utf8` off-by-one in `PORT2_REQ` handler).
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`
+  (status `noted`; EPMD `verify_utf8` off-by-one in `PORT2_REQ`
+  handler).
 
 ---
 
@@ -565,7 +572,7 @@ lives in our code (or "N/A: documented only").
   that keeps the type alive through compilation. N/A in production erly
   code (the parser consumes whatever is in the Dbgi; it cannot observe
   compiler-dropped types).
-- **Filed upstream?** No -- the behaviour is intentional; the compiler
+- **Real upstream bug?** No -- the behaviour is intentional; the compiler
   gives a warning. The footgun is assuming source-level `@typep`
   declarations map 1-to-1 to debug-info entries.
 
@@ -674,7 +681,7 @@ lives in our code (or "N/A: documented only").
   asymmetry; the matching unit tests construct the control tuple
   in spec-correct order. Cite `erl_dist_protocol.md` lines 941 and
   949 when extending these paths.
-- **Filed upstream?** No -- the OTP doc is unambiguous about the
+- **Real upstream bug?** No -- the OTP doc is unambiguous about the
   wire shape; the surprise is just that two of the eight `_TT`
   opcodes break the otherwise-universal append pattern.
 
@@ -710,7 +717,7 @@ lives in our code (or "N/A: documented only").
   `erpc_call_options_include_only_monitor_on_the_wire` and
   `erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire`
   pin both shapes negatively.
-- **Filed upstream?** No -- the source-vs-wire-options split is
+- **Real upstream bug?** No -- the source-vs-wire-options split is
   an erts implementation detail, not a documentation gap. The
   Erlang programmer never sees the difference; only differential
   oracles (or a tool builder reading the dist wire bytes) hits it.
@@ -743,7 +750,7 @@ lives in our code (or "N/A: documented only").
   differential oracle, since `ei`'s degenerate bytes are not a
   single term). Pinned by `crates/erly-ei-term/tests/unit.rs`
   (`list_spaced_bar_folds_to_proper`, `list_eager_bar_is_improper_cons`).
-- **Filed upstream?** No -- `erl_call` users do not write improper
+- **Real upstream bug?** No -- `erl_call` users do not write improper
   lists in practice; the behaviour is an artifact of a hand-rolled
   scanner and erl_call's "one term, rest ignored" contract.
 
@@ -768,7 +775,7 @@ lives in our code (or "N/A: documented only").
   for the 128+ band is documented as a deferred divergence in
   `docs/crates/erly-ei-term.md` (the value is correct; only `ei`'s
   tag choice differs, and `erl_call` atoms are short).
-- **Filed upstream?** No -- a pre-existing `ei` quirk; harmless at
+- **Real upstream bug?** No -- a pre-existing `ei` quirk; harmless at
   the term level (both tags decode to the same atom).
 
 ### `ei_print_term` renders high bytes in a string as `\xffffffNN`
@@ -791,7 +798,7 @@ lives in our code (or "N/A: documented only").
   `0x20..=0x7F` print verbatim, `0x80..=0xFF` print `\xffffffNN`.
   Pinned by the `string_high_bytes_sign_extend` unit test and the
   oracle.
-- **Filed upstream?** No -- effectively an `ei` signed-char bug, but
+- **Real upstream bug?** No -- effectively an `ei` signed-char bug, but
   `erl_call` fidelity means reproducing it; `erl_call` users seeing a
   binary-ish charlist result already get this output today.
 
@@ -882,7 +889,7 @@ lives in our code (or "N/A: documented only").
   erly-cluster helpers, any future companion-loaded process).
   Review any `is_process_alive` followed by `!` -- the pair is the
   signature.
-- **Filed upstream?** No -- `is_process_alive/1`'s docs are correct
+- **Real upstream bug?** No -- `is_process_alive/1`'s docs are correct
   about its semantics. The footgun is reaching for it as a send-time
   guard rather than monitoring; Erlang's idiomatic answer is
   `monitor`, but the racy shape is what reaches for it first.
@@ -904,10 +911,10 @@ lives in our code (or "N/A: documented only").
   the bare atom before falling through to `decode_mfa`. See
   `crates/erly-process-info/src/types.rs` (`LastCall`) and
   `crates/erly-process-info/src/decoding.rs` (`decode_last_calls`).
-- **Filed upstream?** Yes -- `docs/upstream-issues.md` (OTP
-  `process_info/2` `last_calls` spec omits the `send` /
-  `receive` / `timeout` pseudo-op atoms). Sibling of the
-  `time_offset` monitor-tag spec entry filed there.
+- **Real upstream bug?** Yes -- recorded in `docs/upstream-issues.md`
+  (status `noted`; `process_info/2` `last_calls` spec omits the
+  `send` / `receive` / `timeout` pseudo-op atoms). Sibling of the
+  `time_offset` monitor-tag spec entry there.
 
 ---
 
@@ -943,7 +950,7 @@ lives in our code (or "N/A: documented only").
   understanding in. Future codecs that wrap a behaviour-introspection
   BIF should run a similar realotp validation pass over the decoded
   fields before declaring the codec's claims correct.
-- **Filed upstream?** No -- the OTP behaviour is correct; the docs are
+- **Real upstream bug?** No -- the OTP behaviour is correct; the docs are
   clear if you read the spec. The footgun is for tool builders who
   read the field name (`module`) and assume "callback module."
 
@@ -976,7 +983,7 @@ lives in our code (or "N/A: documented only").
   on the peer side (none yet, but the future
   `erly-cluster-mutate::application:start/1` family will) needs
   the same awareness.
-- **Filed upstream?** No -- the behaviour is documented; the
+- **Real upstream bug?** No -- the behaviour is documented; the
   asymmetry between gen_server (doesn't trap) and supervisor
   (traps) is by design.
 
@@ -1001,7 +1008,7 @@ lives in our code (or "N/A: documented only").
   programmatically (the `erly-supervisor::start_child/2` work
   blocked on typed `ChildSpec`) should validate the MFA's return
   shape contract at construction time, not at start_link time.
-- **Filed upstream?** No -- the contract is in the docs; reaching
+- **Real upstream bug?** No -- the contract is in the docs; reaching
   for `timer:sleep` is the operator-error shape, not an upstream
   ambiguity.
 
@@ -1030,7 +1037,7 @@ lives in our code (or "N/A: documented only").
   whether to retry. Future client-side retry helpers in
   `erly-rpc` should classify the wrapped BIF and refuse retry on
   registering verbs by default.
-- **Filed upstream?** No -- this is a general distributed-systems
+- **Real upstream bug?** No -- this is a general distributed-systems
   shape, not an OTP-specific bug.
 
 ## Wire-format ref encoding

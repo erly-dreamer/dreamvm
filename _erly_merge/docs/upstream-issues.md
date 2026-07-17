@@ -10,6 +10,12 @@ Each entry: title, project / module, found while, status, body.
 Status is `noted` (not yet filed), `filed: <url>` (open upstream),
 or `fixed: <release>` (merged + shipped).
 
+Recording an entry here does **not** file it. New entries land at
+`noted`, and an agent's job is to record the candidate -- not to
+open an issue with the upstream project. Advancing an entry from
+`noted` to `filed: <url>` (i.e. actually filing) is a maintainer
+action, never an autonomous agent one.
+
 ---
 
 ## OTP `pg`: `which_groups` non-empty-groups invariant is local-only
