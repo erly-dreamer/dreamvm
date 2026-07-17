@@ -859,6 +859,45 @@ main(_) ->
     halt(0).
 "#;
 
+/// IPv4 packet lifetime and IPv6 unicast hop-limit controls are ordinary
+/// descriptor-backed options. Reads expose the host-normalized value and
+/// invalid values retain `socket`'s public error shape.
+const PACKET_LIFETIME_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, V4} = socket:open(
+                 inet, dgram, udp, #{use_registry => false}),
+    V4Result =
+        {socket:is_supported(options, {ip, ttl}),
+         socket:getopt(V4, {ip, ttl}),
+         socket:setopt(V4, {ip, ttl}, 42),
+         socket:getopt(V4, {ip, ttl}),
+         socket:setopt(V4, {ip, ttl}, 0),
+         socket:getopt(V4, {ip, ttl}),
+         socket:setopt(V4, {ip, ttl}, bad)},
+    ok = socket:close(V4),
+
+    V6Result =
+        case socket:open(
+               inet6, dgram, udp, #{use_registry => false}) of
+            {ok, V6} ->
+                Result =
+                    {socket:is_supported(
+                       options, {ipv6, unicast_hops}),
+                     socket:getopt(V6, {ipv6, unicast_hops}),
+                     socket:setopt(V6, {ipv6, unicast_hops}, 37),
+                     socket:getopt(V6, {ipv6, unicast_hops}),
+                     socket:setopt(V6, {ipv6, unicast_hops}, default),
+                     socket:getopt(V6, {ipv6, unicast_hops}),
+                     socket:setopt(V6, {ipv6, unicast_hops}, 256)},
+                ok = socket:close(V6),
+                Result;
+            Error -> Error
+        end,
+    io:format("packet_lifetime_options=~0p~n", [{V4Result, V6Result}]),
+    halt(0).
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -1176,6 +1215,7 @@ main(_) ->
          True(socket:supports(protocols)),
          True(socket:supports(options)),
          True(socket:supports(options, socket)),
+         True(socket:supports(options, ip)),
          True(socket:supports(options, ipv6)),
          socket:supports(msg_flags),
          socket:supports(ioctl_requests),
@@ -1722,6 +1762,39 @@ fn dream_socket_host_options_match_otp() {
     );
 }
 
+/// Packet lifetime options must reach the live host descriptor, advertise the
+/// capability, and preserve OTP's validation and readback behavior.
+#[test]
+fn dream_socket_packet_lifetime_options_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-packet-lifetime-options",
+        PACKET_LIFETIME_OPTIONS_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "packet_lifetime_options=");
+    let dream = dream_line(&script, "packet_lifetime_options=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print packet-lifetime option contract");
+    assert!(
+        otp_line.contains("{true,{ok,64},ok,{ok,42},{error,einval},{ok,42}"),
+        "sanity: OTP IPv4 TTL contract changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{true,{ok,64},ok,{ok,37},ok,{ok,64}"),
+        "sanity: OTP IPv6 hop-limit contract changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM packet-lifetime socket options diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// Listener topology options must change the host's binding behavior, remain
 /// available to non-owners, and carry the same descriptor state through
 /// accept as the pinned OTP implementation.
@@ -1858,9 +1931,9 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         ))
     ));
     let option_pairs = if reuseport {
-        "[{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
     } else {
-        "[{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
     };
     let socket_options = if reuseport {
         "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
@@ -1868,7 +1941,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
     };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},[v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},[ttl],[unicast_hops,v6only],[],[],[],false,true,false,false}}"
     );
     assert_eq!(
         dream_contract.as_deref(),

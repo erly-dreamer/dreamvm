@@ -2516,6 +2516,7 @@ fn socket_option(level: &str, name: &str) -> Term {
 }
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
+const SUPPORTED_IP_OPTIONS: &[&str] = &["ttl"];
 #[cfg(all(
     unix,
     not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
@@ -2545,7 +2546,7 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
     "sndbuf",
     "type",
 ];
-const SUPPORTED_IPV6_OPTIONS: &[&str] = &["v6only"];
+const SUPPORTED_IPV6_OPTIONS: &[&str] = &["unicast_hops", "v6only"];
 const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
 
 fn supported_options() -> Term {
@@ -2555,6 +2556,10 @@ fn supported_options() -> Term {
                 .iter()
                 .map(|name| capability(socket_option("socket", name), true))
                 .collect::<Vec<_>>(),
+            SUPPORTED_IP_OPTIONS
+                .iter()
+                .map(|name| capability(socket_option("ip", name), true))
+                .collect(),
             SUPPORTED_IPV6_OPTIONS
                 .iter()
                 .map(|name| capability(socket_option("ipv6", name), true))
@@ -2606,6 +2611,7 @@ pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
 pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
     Ok(match (atom_name(&key), atom_name(&level)) {
         (Some("options"), Some("socket")) => named_capabilities(SUPPORTED_SOCKET_OPTIONS),
+        (Some("options"), Some("ip")) => named_capabilities(SUPPORTED_IP_OPTIONS),
         (Some("options"), Some("ipv6")) => named_capabilities(SUPPORTED_IPV6_OPTIONS),
         (Some("options"), Some("tcp")) => named_capabilities(SUPPORTED_TCP_OPTIONS),
         _ => Term::nil(),
@@ -2640,6 +2646,7 @@ fn is_supported_option(option: &Term) -> bool {
             let name = atom_name(&elements[1]);
             match level {
                 Some("socket") => name.is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name)),
+                Some("ip") => name.is_some_and(|name| SUPPORTED_IP_OPTIONS.contains(&name)),
                 Some("ipv6") => name.is_some_and(|name| SUPPORTED_IPV6_OPTIONS.contains(&name)),
                 Some("tcp") => name.is_some_and(|name| SUPPORTED_TCP_OPTIONS.contains(&name)),
                 _ => false,
@@ -2891,6 +2898,18 @@ fn socket_option_buffer_size(value: i32) -> usize {
     value as u32 as usize
 }
 
+fn socket_option_ipv6_hops(value: &Term) -> Option<u32> {
+    if atom_name(value) == Some("default") {
+        // `IPV6_UNICAST_HOPS` uses the signed C value -1 for the route
+        // default. socket2 accepts a `u32` and casts it back to `c_int` at the
+        // syscall boundary, so preserve that bit pattern here.
+        return Some(u32::MAX);
+    }
+    socket_option_int(value)
+        .filter(|hops| (0..=255).contains(hops))
+        .map(|hops| hops as u32)
+}
+
 fn socket_option_linger(value: &Term) -> Option<Option<Duration>> {
     if atom_name(value) == Some("abort") {
         return Some(Some(Duration::ZERO));
@@ -3033,6 +3052,28 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (Some("ip"), Some("ttl")) => {
+            let Some(value) = socket_option_int(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_ttl(value as u32));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("unicast_hops")) => {
+            let Some(value) = socket_option_ipv6_hops(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_unicast_hops_v6(value));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some("socket"), Some("linger")) => {
             let Some(linger) = socket_option_linger(&value) else {
                 return returned(invalid_value());
@@ -3148,6 +3189,25 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             });
             Ok(match result {
                 Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ip"), Some("ttl")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.ttl());
+            Ok(match result {
+                Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("ipv6"), Some("unicast_hops")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.unicast_hops_v6());
+            Ok(match result {
+                // socket2 exposes the C `int` through `u32`; convert the bit
+                // pattern back so a host that retains the route-default -1
+                // produces OTP's signed integer rather than 4294967295.
+                Ok(value) => ok_tuple(Term::from(value as i32 as i64)),
                 Err(e) => io_err(&e),
             })
         }
@@ -4949,6 +5009,92 @@ mod tests {
     }
 
     #[test]
+    fn modern_socket_packet_lifetime_options_reach_the_host_descriptor() {
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+
+        let ipv4 = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("dgram"),
+                atom("udp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open IPv4 UDP socket"),
+        );
+        let ttl = socket_option("ip", "ttl");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv4.clone(),
+                ttl.clone(),
+                Term::from(42i64),
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(ipv4.clone(), ttl.clone()).expect("get IPv4 TTL"),
+            ok_tuple(Term::from(42i64))
+        );
+        let bad_ttl = atom("bad");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv4.clone(),
+                ttl.clone(),
+                bad_ttl.clone(),
+            )),
+            err_invalid(Term::tuple(vec![atom("socket_option"), ttl, bad_ttl,]))
+        );
+
+        let ipv6 = opened_ref(
+            &open_for_test(
+                atom("inet6"),
+                atom("dgram"),
+                atom("udp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open IPv6 UDP socket"),
+        );
+        let hops = socket_option("ipv6", "unicast_hops");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv6.clone(),
+                hops.clone(),
+                Term::from(37i64),
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(ipv6.clone(), hops.clone()).expect("get IPv6 hops"),
+            ok_tuple(Term::from(37i64))
+        );
+        let out_of_range = Term::from(256i64);
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv6.clone(),
+                hops.clone(),
+                out_of_range.clone(),
+            )),
+            err_invalid(Term::tuple(vec![
+                atom("socket_option"),
+                hops.clone(),
+                out_of_range,
+            ]))
+        );
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv6.clone(),
+                hops.clone(),
+                atom("default"),
+            )),
+            ok()
+        );
+
+        let _ = bif_ps_close_1_inner(ipv4);
+        let _ = bif_ps_close_1_inner(ipv6);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
     fn modern_socket_options_stay_in_their_vm_registry() {
         let first = Arc::new(PrimSocketRegistry::new());
         let second = Arc::new(PrimSocketRegistry::new());
@@ -5087,6 +5233,8 @@ mod tests {
             socket_option("socket", "linger"),
             socket_option("socket", "rcvbuf"),
             socket_option("socket", "sndbuf"),
+            socket_option("ip", "ttl"),
+            socket_option("ipv6", "unicast_hops"),
             socket_option("ipv6", "v6only"),
             socket_option("tcp", "nodelay"),
             socket_option("socket", "type"),
@@ -5107,6 +5255,10 @@ mod tests {
             bif_ps_is_supported_2_inner(atom("options"), socket_option("socket", "dream_bogus"),)
                 .expect("unsupported capability query"),
             atom("false")
+        );
+        assert_eq!(
+            bif_ps_supports_2_inner(atom("options"), atom("ip")).expect("IP option list"),
+            named_capabilities(SUPPORTED_IP_OPTIONS)
         );
         assert_eq!(
             bif_ps_supports_2_inner(atom("options"), atom("ipv6")).expect("IPv6 option list"),
