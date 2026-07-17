@@ -38,10 +38,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    fs::copy(
-        "beam/embedded_rules.app",
-        ebin.join("embedded_rules.app"),
-    )?;
+    fs::copy("beam/embedded_rules.app", ebin.join("embedded_rules.app"))?;
     let archive = dreamvm_build::pack_application(APPLICATION, VERSION, &application_root)?;
     fs::write(output.join("embedded_rules.zip"), archive)?;
     Ok(())

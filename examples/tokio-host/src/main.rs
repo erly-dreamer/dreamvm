@@ -45,10 +45,7 @@ struct RunReport {
 }
 
 async fn run() -> Result<RunReport, Error> {
-    let vm = Vm::start(
-        VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
-    )
-    .await?;
+    let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current())).await?;
     let multiplier = vm
         .node()
         .spawn_service(ServiceSpec::typed(|| Multiplier))

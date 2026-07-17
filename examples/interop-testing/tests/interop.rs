@@ -23,14 +23,8 @@ fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error:
     // Keep larger application fixtures as committed .beam files instead.
     vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
 
-    let approved = vm.eval_erl(
-        "checkout_guard:decision(100, 0).",
-        Duration::from_secs(2),
-    )?;
-    let reviewed = vm.eval_erl(
-        "checkout_guard:decision(600, 1).",
-        Duration::from_secs(2),
-    )?;
+    let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
+    let reviewed = vm.eval_erl("checkout_guard:decision(600, 1).", Duration::from_secs(2))?;
 
     assert_eq!(approved, Term::atom(atom("approve")));
     assert_eq!(reviewed, Term::atom(atom("review")));

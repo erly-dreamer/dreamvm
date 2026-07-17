@@ -1,11 +1,11 @@
 use std::io;
 use std::time::Duration;
 
-use dreamvm_native::prelude::*;
 use dreamvm_native::embed::{
     ApplicationBundle, ApplicationBundleError, EmbeddedApplication, RuntimeBundle,
 };
 use dreamvm_native::imports::beam_module;
+use dreamvm_native::prelude::*;
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
@@ -73,8 +73,8 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
     let name = atom("discount_rules");
-    let _rules = node
-        .spawn_service_blocking(ServiceSpec::typed(|| DiscountRules).registered(name))?;
+    let _rules =
+        node.spawn_service_blocking(ServiceSpec::typed(|| DiscountRules).registered(name))?;
 
     // build.rs compiled and packed the Erlang application. The generated
     // import turns the module, function, and arity into an ordinary Rust

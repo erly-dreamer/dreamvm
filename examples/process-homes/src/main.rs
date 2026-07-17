@@ -38,20 +38,19 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // kernel. The fiber parks while the async process handles the request; no
     // BEAM interpreter is linked into this example.
     let echo = node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-            loop {
-                match ctx.recv::<JobProtocol>().await {
-                    Some(Delivery::Call {
-                        msg: JobProtocol::Run(input),
-                        from,
-                    }) => {
-                        let _ = ctx.reply(from, JobResult { value: input + 1 });
-                    }
-                    Some(_) => {}
-                    None => return Ok(()),
+        loop {
+            match ctx.recv::<JobProtocol>().await {
+                Some(Delivery::Call {
+                    msg: JobProtocol::Run(input),
+                    from,
+                }) => {
+                    let _ = ctx.reply(from, JobResult { value: input + 1 });
                 }
+                Some(_) => {}
+                None => return Ok(()),
             }
-        },
-    ))?;
+        }
+    }))?;
     let echo_pid = echo.pid().clone();
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
     let fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
@@ -141,7 +140,8 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                     None => return Ok(()),
                 }
             }
-        }).registered(atom("blocking_worker"))
+        })
+        .registered(atom("blocking_worker"))
         .link_to_parent(result_board_parent)
         .init_timeout(Duration::from_secs(1))
     })

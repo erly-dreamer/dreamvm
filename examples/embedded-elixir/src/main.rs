@@ -164,10 +164,9 @@ fn run_owned() -> Result<RunReport, Error> {
 
     // Elixir sees the Rust service as an ordinary registered GenServer. The
     // enum codecs keep its request and reply protocol typed in Rust.
-    let _engine = node
-        .spawn_service_blocking(
-            ServiceSpec::typed(|| PriceEngine { factor: 2 }).registered(atom("price_engine")),
-        )?;
+    let _engine = node.spawn_service_blocking(
+        ServiceSpec::typed(|| PriceEngine { factor: 2 }).registered(atom("price_engine")),
+    )?;
 
     compile_elixir_blocking(node, FIRST_PRICING_MODULE)?;
     let before_reload = quote_blocking(node)?;
@@ -185,8 +184,7 @@ fn run_owned() -> Result<RunReport, Error> {
 }
 
 async fn run_lent() -> Result<RunReport, Error> {
-    let vm =
-        Vm::start(elixir_config()?.tokio_handle(tokio::runtime::Handle::current())).await?;
+    let vm = Vm::start(elixir_config()?.tokio_handle(tokio::runtime::Handle::current())).await?;
     let node = vm.node();
 
     let _engine = node

@@ -71,7 +71,8 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
                     None => return Ok(()),
                 }
             }
-        }).registered(atom("job_worker"))
+        })
+        .registered(atom("job_worker"))
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient)
