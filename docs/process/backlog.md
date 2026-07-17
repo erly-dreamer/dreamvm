@@ -211,11 +211,6 @@ alone.
   embedder-facing policy selection is API-contract-review work — per-VM at
   the Rust boundary, with pure-BEAM code on a default VM keeping BEAM
   preemption semantics unchanged.
-- Resolve the pinned OTP path in `scripts/perf-counters.sh` and
-  `scripts/perf-subsystems.sh` through `mise where erlang` (or the
-  `mise.toml` pin) instead of the hardcoded
-  `~/.local/share/mise/installs/erlang/29.0.1`; today an OTP bump silently
-  requires hand-editing both scripts.
 - Extend [`subsystem-measurements.md`](../perf/subsystem-measurements.md) with
   distribution round trips, process-exit fanout, active tracing, cold
   file/code paths, and QLC before optimizing those areas. Recheck
