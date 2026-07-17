@@ -295,8 +295,8 @@ pub fn make_link(existing: &Path, new: &Path) -> Result<(), PosixError> {
 /// Each step follows OTP's `throw_on_error`, which treats `{error, enotsup}` as
 /// success (skip) and surfaces the first other error. Time-shape / range
 /// validation and the record-shape `badarg` are handled earlier in
-/// [`crate::request::decode_request`]; this function only produces filesystem
-/// (`PosixError`) outcomes.
+/// `request::decode_request` (crate-private); this function only produces
+/// filesystem (`PosixError`) outcomes.
 ///
 /// On non-Unix targets there is no portable `chown`/`chmod`/`utime`, so this
 /// returns `Enotsup` (the primary supported target is Linux).

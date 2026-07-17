@@ -92,7 +92,7 @@
 //! `bytes`, `bitstring`, `bits`, `utf8`, `utf16`, and `utf32` types;
 //! `signed` / `unsigned` signedness; `big` / `little` / `native`
 //! endianness; `unit:N`; and non-byte-aligned sizes (which produce a
-//! [`Term::BitBinary`](erly_etf::Term::BitBinary)). The one deferred
+//! [`erly_etf::Term::BitBinary`]). The one deferred
 //! corner is `little` / `native` endianness combined with a size that
 //! is greater than eight bits and not a multiple of eight; it surfaces
 //! [`ParseErrorKind::BadBinarySegment`].
