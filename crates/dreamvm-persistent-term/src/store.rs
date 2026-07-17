@@ -1,4 +1,4 @@
-//! Per-VM persistent-term store (Chain S Phase 1).
+//! Per-VM storage and memory accounting for `persistent_term`.
 
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};

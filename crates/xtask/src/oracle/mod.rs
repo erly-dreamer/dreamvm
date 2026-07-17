@@ -96,8 +96,7 @@
 //!     regenerator via the `otp_expr` harness. Entries with `otp_expr` are
 //!     driven through `erl -noshell` and `expected_value` is authored from OTP.
 //!     Curated carve-outs: `get0_*` / `info0_*` (depend on the running OTP
-//!     node's global persistent_term store -- not isolatable per-entry),
-//!     `erase0` (DREAM extension, not in OTP's public API), exception entries
+//!     node's global persistent_term store -- not isolatable per-entry), exception entries
 //!     (`put_new_existing_different_value_raises_badarg`,
 //!     `get1_absent_key_raises_badarg` -- the harness is value-only). The
 //!     aggregate sweep runs `verify_persistent_term_oracle` in verify-only mode.

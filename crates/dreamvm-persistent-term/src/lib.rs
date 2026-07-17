@@ -1,6 +1,7 @@
-//! `dreamvm-persistent-term`: `persistent_term:` module BIFs (Chain S Phase 1).
+//! Per-VM implementation of OTP's `persistent_term` BIFs.
 //!
-//! Per-VM store. No process-wide global singleton.
+//! Each VM owns its table. Application code sees OTP's seven-function surface;
+//! test and diagnostic helpers remain Rust-only.
 
 mod bifs;
 pub mod dispatch;

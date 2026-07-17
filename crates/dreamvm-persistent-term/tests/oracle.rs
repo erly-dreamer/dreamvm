@@ -1,4 +1,4 @@
-//! Differential oracle test for `dreamvm-persistent-term` (Chain S Phase 1).
+//! Differential oracle for the per-VM `persistent_term` implementation.
 //!
 //! Each test creates its own `PersistentTermTable` instance for isolation.
 //! No global store access; no race between parallel tests.
@@ -112,10 +112,6 @@ fn dispatch_by_tag(
         "erase1_absent" => {
             let _ = call(table, "erase", 1, &[atom("oracle_absent_erase1_xyz")]);
             call(table, m, a, &[atom("oracle_absent_erase1_xyz")])
-        }
-        "erase0" => {
-            let _ = call(table, "put", 2, &[atom("oracle_erase0_marker"), int(1)]);
-            call(table, "erase", 1, &[atom("oracle_erase0_marker")])
         }
         "get0_empty" => {
             let r = call(table, m, a, &[]);
@@ -394,7 +390,7 @@ fn enumeration_reports_the_entries_it_visited() {
 }
 
 #[test]
-fn bif_table_has_all_persistent_term_mfas() {
+fn bif_table_matches_the_pinned_otp_surface() {
     let table = BifTable::new();
     let mfas = [
         ("persistent_term", "put", 2),
@@ -402,7 +398,6 @@ fn bif_table_has_all_persistent_term_mfas() {
         ("persistent_term", "get", 0),
         ("persistent_term", "get", 1),
         ("persistent_term", "get", 2),
-        ("persistent_term", "erase", 0),
         ("persistent_term", "erase", 1),
         ("persistent_term", "info", 0),
     ];
@@ -412,6 +407,10 @@ fn bif_table_has_all_persistent_term_mfas() {
             "persistent_term:{f}/{a} must be registered"
         );
     }
+    assert!(
+        table.lookup("persistent_term", "erase", 0).is_none(),
+        "DREAM must not add persistent_term:erase/0 to OTP's module"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -533,14 +532,6 @@ fn no_ctx_get_2_returns_default() {
     let default = int(42);
     let r = no_ctx_dispatch(&t, "get", 2, &[atom("any_key"), default.clone()]).unwrap();
     assert_eq!(expect_term(r), default);
-}
-
-#[test]
-fn no_ctx_erase_0_returns_true() {
-    // erase/0 on empty store -> true (nothing to erase, already clear).
-    let t = BifTable::new();
-    let r = no_ctx_dispatch(&t, "erase", 0, &[]).unwrap();
-    assert_eq!(expect_term(r), atom("true"));
 }
 
 #[test]

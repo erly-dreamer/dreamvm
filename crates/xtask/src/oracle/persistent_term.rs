@@ -29,9 +29,6 @@
 //!   `get1_absent_key_raises_badarg`): the `otp_expr` harness is value-only;
 //!   entries that raise must be curated with `expected_exception`.
 //!
-//! - **DREAM extension** (`erase0`): `persistent_term:erase/0` is not in OTP's
-//!   public API; driving it through the pinned OTP would fail.
-//!
 //! # What is preserved vs authored
 //!
 //! - **Authored from OTP**: every non-curated `expected_value` string, rendered

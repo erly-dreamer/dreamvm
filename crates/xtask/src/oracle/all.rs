@@ -88,8 +88,8 @@
 //!                             PARTIAL regenerator -- drives each entry's otp_expr (isolated
 //!                             put/get/erase calls using unique tuple keys) and authors
 //!                             expected_value from OTP. Curated: get0/info0 (global OTP node
-//!                             state), erase0 (DREAM extension), exception entries (harness
-//!                             is value-only). The aggregate sweep runs it in verify-only mode)
+//!                             state) and exception entries (the harness is value-only). The
+//!                             aggregate sweep runs it in verify-only mode)
 //!   dreamvm-code-server    -- gen-code-server-oracle (code_server_oracle.toml;
 //!                             PARTIAL regenerator -- drives the 3 driveable
 //!                             code: BIF entries' otp_expr (which/is_loaded
@@ -268,8 +268,8 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // using unique tuple keys) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-persistent-term-
         // oracle` remains the real (writing) regenerator. Curated entries (get0/
-        // info0 global-state-dependent, erase0 DREAM extension, exception entries)
-        // are read through verbatim.
+        // info0 global-state-dependent and exception entries) are read through
+        // verbatim.
         (
             "gen-persistent-term-oracle",
             "dreamvm-persistent-term",

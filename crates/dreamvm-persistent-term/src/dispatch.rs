@@ -1,4 +1,4 @@
-//! Per-VM dispatch for `persistent_term:*` BIFs (Chain S Phase 1).
+//! Per-VM dispatch for `persistent_term` BIFs.
 //!
 //! ## Two-path design
 //!
@@ -20,7 +20,6 @@
 //! | `get/0`            | `[]` (empty list)               | `erl_bif_persistent.c` `get_0`          |
 //! | `get/1`            | `error:badarg`                  | `erl_bif_persistent.c` `get_1`, BADARG  |
 //! | `get/2`            | `Default` (second arg)          | `erl_bif_persistent.c` `get_2`          |
-//! | `erase/0`          | `true`                          | nothing to erase from empty store        |
 //! | `erase/1`          | `false`                         | `erl_bif_persistent.c` `erase_1`, line 548 |
 //! | `info/0`           | `#{count => 0, memory => 0}`    | `erl_bif_persistent.c` `do_info`, MAP2  |
 //! | `put/2`            | `error:badarg`                  | can't persist without a table            |
@@ -37,9 +36,9 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::bifs::{
-    persistent_term_erase_0_inner, persistent_term_erase_1_inner, persistent_term_get_0_inner,
-    persistent_term_get_1_inner, persistent_term_get_2_inner, persistent_term_info_0_inner,
-    persistent_term_put_inner, persistent_term_put_new_2_inner,
+    persistent_term_erase_1_inner, persistent_term_get_0_inner, persistent_term_get_1_inner,
+    persistent_term_get_2_inner, persistent_term_info_0_inner, persistent_term_put_inner,
+    persistent_term_put_new_2_inner,
 };
 use crate::helpers::{atom_term, badarg};
 use crate::store::PersistentTermTable;
@@ -81,16 +80,6 @@ fn fallback_get_1(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 fn fallback_get_2(args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Key absent -> return Default (args[1]).
     dreamvm_error::NativeOutcome::Return(args[1].clone())
-}
-
-fn fallback_erase_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {
-    // Nothing to erase from an empty store -> true.
-    static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
-    dreamvm_error::NativeOutcome::Return(Term::atom(
-        TRUE_ATOM
-            .get_or_init(|| Atom::from_utf8(b"true").expect("atom"))
-            .clone(),
-    ))
 }
 
 fn fallback_erase_1(_args: &[Term]) -> dreamvm_error::NativeOutcome {
@@ -151,7 +140,6 @@ pub fn dispatch(
         ("get", 0) => persistent_term_get_0_inner(table),
         ("get", 1) => persistent_term_get_1_inner(args[0].clone(), table),
         ("get", 2) => persistent_term_get_2_inner(args[0].clone(), args[1].clone(), table),
-        ("erase", 0) => persistent_term_erase_0_inner(table),
         ("erase", 1) => persistent_term_erase_1_inner(args[0].clone(), table),
         ("info", 0) => persistent_term_info_0_inner(table),
         _ => return None,
@@ -189,7 +177,7 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-/// Static `persistent_term:` BIF registry (8 entries).
+/// Static `persistent_term` BIF registry (seven entries).
 ///
 /// Each `func` is an honest empty-table fallback -- no panics. The registry
 /// exists for:
@@ -197,13 +185,6 @@ pub struct BifEntry {
 /// - `BifTable::extend` in `dreamvm::build_bif_table` and test helpers.
 /// - Path 2 dispatch (proc_ctx absent) via `BifTable::dispatch`.
 pub static BIF_REGISTRY: &[BifEntry] = &[
-    BifEntry {
-        module: "persistent_term",
-        function: "erase",
-        arity: 0,
-        cost: 2,
-        func: fallback_erase_0,
-    },
     BifEntry {
         module: "persistent_term",
         function: "erase",
@@ -246,7 +227,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 2,
         func: fallback_put_2,
     },
-    // --- put_new/2 (OTP 28.4+) -- atomic put-if-absent ---
     BifEntry {
         module: "persistent_term",
         function: "put_new",

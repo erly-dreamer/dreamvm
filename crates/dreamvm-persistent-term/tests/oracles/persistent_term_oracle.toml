@@ -15,19 +15,16 @@
 # expression through the pinned OTP and authors `expected_value` from OTP's
 # actual output via `dream_oracle_fmt:fmt/1`. Entries without `otp_expr` are
 # CURATED (read through verbatim) -- either because they depend on global OTP
-# node state (get/0, info/0), or because they are DREAM extensions (erase/0),
-# or because they raise exceptions (the otp_expr harness is value-only).
+# node state (get/0, info/0), or because they raise exceptions (the otp_expr
+# harness is value-only).
 #
 # oracle_tag values are consumed by the Rust oracle test's dispatch_by_tag
 # and MUST remain stable; they are independent of the otp_expr regeneration
 # routing used by the xtask generator.
 #
-# NOTE ON HEAP-SCAN DEFERRAL (v0.3):
-# OTP's `persistent_term` uses zero-copy reads (processes hold refs into
-# the literal area). DREAM v0.3 uses deep-copy on get. This oracle tests
-# the functional contract (correct values returned, correct exceptions),
-# NOT the zero-copy property. The heap-scan coordination required for the
-# literal-area sharing model defers to v0.5+.
+# DREAM currently copies values on read instead of sharing OTP literal areas.
+# This oracle covers observable values and exceptions, not that representation
+# or its performance characteristics.
 
 [provenance]
 otp_version = "29.0.1"
@@ -183,21 +180,6 @@ expected_value = "false"
 oracle_tag = "erase1_absent"
 # Isolated: key guaranteed absent (unique tuple + erase); erase/1 returns false.
 otp_expr = "(fun() -> K={oracle,pt,e1a,absent_xyz_456}, persistent_term:erase(K), persistent_term:erase(K) end)()"
-
-# ---------------------------------------------------------------------------
-# persistent_term:erase/0 -- erase all (DREAM extension)
-#
-# Not in OTP's public API. Verified as correct DREAM behaviour:
-# always returns `true`.
-# ---------------------------------------------------------------------------
-
-[[entries]]
-name = "erase0_returns_true"
-function = "erase"
-arity = 0
-args = []
-expected_value = "true"
-oracle_tag = "erase0"
 
 # ---------------------------------------------------------------------------
 # persistent_term:get/0 -- return all [{K, V}] pairs

@@ -1,4 +1,4 @@
-//! `persistent_term:*` BIF bodies (Chain S Phase 1 -- per-VM table).
+//! `persistent_term` BIF bodies backed by a per-VM table.
 
 use std::sync::OnceLock;
 
@@ -61,21 +61,6 @@ pub fn persistent_term_erase_1_inner(
             .clone()
     };
     Ok((Term::atom(atom), 0))
-}
-
-pub fn persistent_term_erase_0_inner(
-    table: &PersistentTermTable,
-) -> Result<(Term, u32), Exception> {
-    table.erase_all();
-    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    Ok((
-        Term::atom(
-            TRUE_ATOM
-                .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
-                .clone(),
-        ),
-        0,
-    ))
 }
 
 pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<(Term, u32), Exception> {
