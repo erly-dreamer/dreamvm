@@ -95,3 +95,27 @@ trigger is a GC-frequency or arena-accounting interaction (ADR-0028). Needs its
 own investigation -- root-cause the repeated evacuation of the surviving
 charlist. binary_parse (1.8x up) and the ring/gen_server compute-row rises are
 adjacent open items.
+
+## Quiet-box profiling follow-up
+
+Re-profiled both open regressions on a genuinely quiet box (load 0.20, no other
+builds) to characterize them before assigning fixes.
+
+- **socket_recv_list**: confirmed GC-evacuation-bound -- `evacuate_word` 28.8%
+  self, arena `Region::bump` 7%. The frame-pointer call graph does not expand
+  into the optimized collector, so the exact caller chain is not yet pinned;
+  root-causing the repeated evacuation of the growing charlist needs either a
+  v0.7-tag A/B on this host (with erly checked out to its v0.7 commit -- old
+  dreamvm + today's erly is a representation-drift chimera, so pin both) or a
+  minor-GC-frequency trace. A real, distinct regression, not a quick fix.
+- **ring**: the cost is DIFFUSE, not a single hotspot --
+  `run_one_with_same_process_continuation` 21.5%, interpreter `run_slot` 13.5%,
+  the send/receive machinery (`op_send`, `consume_current_message`,
+  `op_remove_message`, `ingest_by_local_key_and_check`), and term copying
+  (`Term::clone` + `deep_copy_word` ~7%). DREAM's ring instructions rose ~31%
+  since v0.7 (7.031B -> 9.188B) while OTP held flat, but there is no timer-style
+  O(n^2) to excise -- the rise is spread across the process/message machinery
+  and the message copy. This belongs to the process-row structural program
+  ([`process-row-endstate.md`](../../design/process-row-endstate.md)) and the
+  term-copy/arena work, not a point fix. Do not chase a single ring symbol;
+  measure the structural round trip.
