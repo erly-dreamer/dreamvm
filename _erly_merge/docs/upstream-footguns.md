@@ -904,8 +904,10 @@ lives in our code (or "N/A: documented only").
   the bare atom before falling through to `decode_mfa`. See
   `crates/erly-process-info/src/types.rs` (`LastCall`) and
   `crates/erly-process-info/src/decoding.rs` (`decode_last_calls`).
-- **Filed upstream?** The `erlang.erl` type spec is wrong; worth
-  filing an OTP doc clarification.
+- **Filed upstream?** Yes -- `docs/upstream-issues.md` (OTP
+  `process_info/2` `last_calls` spec omits the `send` /
+  `receive` / `timeout` pseudo-op atoms). Sibling of the
+  `time_offset` monitor-tag spec entry filed there.
 
 ---
 

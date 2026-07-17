@@ -284,3 +284,99 @@ Surfaced while porting `erl_lint:is_guard_test/1` for
 therefore carries the same phantom entry (documented inward in
 `docs/upstream-footguns.md`). A one-line OTP fix would remove or correct
 the entry; we keep ours byte-faithful until upstream changes it.
+
+## OTP `f32_to_f16`: overflow-edge off-by-one encodes large finite floats as f16 NaN instead of Inf
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/beam/erl_bits.c` (`f32_to_f16`)
+- **Found while:** a parity audit of `erly-erl-term`'s
+  `<<V:16/float>>` (binary16) encoding against live OTP.
+- **Status:** noted
+- **Body:**
+
+  OTP encodes a 16-bit float binary segment via the
+  `FP16_FROM_FP64` macro, which is selected at **compile time**
+  (`erl_bits.c:44-52`): when the toolchain's `_Float16` is
+  usable (`FLOAT16_IS_CONVERTIBLE`, configure-detected at
+  `configure.ac:2076`) it is a native `(_Float16) x` cast;
+  otherwise it falls back to the software `f32_to_f16(float)`
+  helper. Both the interpreter and *both* BeamAsm JIT backends
+  route bit-syntax float puts through the same C helper
+  (`erts_bs_put_float`, called at `jit/x86/instr_bs.cpp:2268`
+  and `jit/arm/instr_bs.cpp:2104`), so this is a build-level
+  divergence between toolchains, **not** an interpreter-vs-JIT
+  one within a single build.
+
+  The software `f32_to_f16` has an off-by-one at the overflow
+  edge. After rebiasing the exponent to f16, the guard is
+  `else if (exp > 0x1f)` (`erl_bits.c:465`); it should be
+  `>= 0x1f`. A finite f32 whose rebiased exponent is *exactly*
+  `0x1f` (true exponent 16, i.e. any value in
+  `[65536, 131072)`) fails the `> 0x1f` test and falls into the
+  **normal-number** path, which writes the all-ones exponent
+  field (`0x1f << 10`) together with a nonzero mantissa -- an
+  f16 **NaN** bit pattern. f16's largest finite is 65504, so
+  every such value should overflow to `+Inf` instead. Only an
+  exact power of two in that range (`65536`, mantissa zero)
+  accidentally lands on `Inf`; `<<100000:16/float>>` is the
+  representative failure, emitting a NaN pattern.
+
+  A build with native `_Float16` support (the common case on
+  modern x86-64/aarch64 toolchains) uses the hardware cast and
+  is correct; a build without it silently produces NaN for
+  these values. Two OTP builds can therefore disagree
+  byte-for-byte on the same `<<V:16/float>>` expression.
+
+  Verified by reading the source and empirically against a live
+  `erl` (native-`_Float16` build) across a 58-value boundary +
+  random sweep. `erly-erl-term` matches the correct IEEE 754
+  round-to-nearest-ties-to-even result (finite at/above ~65520
+  -> `Inf`), i.e. the native-cast behaviour, so the crate is
+  not affected.
+
+  **Recommended upstream patch:** change the overflow guard in
+  `f32_to_f16` from `exp > 0x1f` to `exp >= 0x1f` (both the
+  outer test at `erl_bits.c:465` and the post-rounding
+  mantissa-carry test at `erl_bits.c:482`). One-line fix on the
+  software-fallback path; the native path is already correct.
+
+## OTP `erlang:process_info/2` type spec omits the `last_calls` pseudo-op atoms
+
+- **Project / module:** `erlang/otp`,
+  `erts/preloaded/src/erlang.erl`
+- **Found while:** building `erly-process-info`'s `last_calls`
+  decoder. (Sibling of the `time_offset` monitor-tag spec gap
+  above; same "runtime emits a shape the spec forbids" pattern.)
+- **Status:** noted
+- **Body:**
+
+  The type spec for `process_info(Pid, last_calls)`
+  (`erlang.erl:8412`) declares the value as:
+
+  ```erlang
+  {last_calls, false | (Calls :: [mfa()])}
+  ```
+
+  i.e. every list element is an `mfa()` 3-tuple. The runtime,
+  however, also emits three **bare atoms**. The saved-call
+  buffer walk in `erl_bif_info.c:2216-2226` switches on each
+  entry: the sentinels `&exp_send` / `&exp_receive` /
+  `&exp_timeout` produce the atoms `send` / `receive` /
+  `timeout` respectively (`:2217`, `:2219`, `:2221`), and only
+  the default branch produces the `{Module, Function, Arity}`
+  tuple (`:2222-2226`). Any process with call saving enabled
+  (`process_flag(save_calls, N)`) that has done a send, a
+  receive, or hit a receive timeout since the flag was set
+  yields a `last_calls` list that mixes those bare atoms with
+  the MFA tuples.
+
+  A consumer that decodes the list expecting only 3-tuples (as
+  the spec licenses) fails on the whole reply the first time a
+  pseudo-op atom appears. `erly-process-info` models each
+  element as a union (`LastCall::{Mfa, Send, Receive, Timeout}`)
+  and matches the bare atom before falling through to the MFA
+  decode.
+
+  The spec should widen `[mfa()]` to admit the three atoms, e.g.
+  `[mfa() | send | 'receive' | timeout]`. Documentation-level
+  fix; no behaviour change.
