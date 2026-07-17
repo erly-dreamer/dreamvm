@@ -91,8 +91,20 @@ ADR 0029 owns the architecture. Task guides live in
   full parallel nextest load and passed immediately in isolation. Reproduce
   them under load and make their resource and timing assumptions deterministic
   without weakening the OTP differential assertions.
+- **Testing experience program.** The design search for two-sided testing
+  capabilities (hermetic in-process clusters, dist fault injection, virtual
+  time, per-VM code overlays, cross-boundary test hooks, deterministic
+  simulation seams) is
+  [`testing-experience.md`](../design/testing-experience.md). First
+  increments per its sequencing: the per-link fault-injection hook on the
+  distribution transport (co-designed with the API contract review's
+  transport trait), a per-test cluster wrapper over `LocalClusterConfig`,
+  and the failure-forensics helpers that absorb the test-helper candidates
+  below. The `dreamvm_test` / `DreamVM.Test` BEAM-facing veneer lands last
+  in each pillar, capability-gated at VM construction.
 - **Test-helper ergonomics.** Add helpers only when an external checked
-  workflow demonstrates the need. Candidates are:
+  workflow demonstrates the need; these candidates fold into the testing
+  experience program's forensics pillar when it starts. Candidates are:
 
   - a `#[dreamvm_test::differential]` attribute;
   - codec property strategies;
@@ -141,6 +153,18 @@ alone.
 
 #### Measured lanes
 
+- Run a bounded checkpoint/restore spike for the fast-scaling story: CRIU on
+  a booted `dreamvm` daemon (and a Firecracker snapshot if the host allows),
+  measuring restore-to-first-request and cataloguing the sharp edges
+  (listening sockets, EPMD registration, time rebase, entropy). The output
+  feeds the boot-snapshot design's resume-hook contract in triggered work;
+  do not build a test-only or VM-native snapshot mechanism from this spike.
+- Measure the reduction-accounting tax once the current control surface is
+  inventoried: an instructions-counter A/B of representative compute rows
+  with accounting on versus off, so compute-heavy embedders can see what the
+  preemption contract costs. Frame any disable knob as a per-VM embedder
+  policy at the Rust boundary; pure-BEAM code on a default VM keeps BEAM
+  preemption semantics.
 - Extend [`subsystem-measurements.md`](../perf/subsystem-measurements.md) with
   distribution round trips, process-exit fanout, active tracing, cold
   file/code paths, and QLC before optimizing those areas. Recheck
