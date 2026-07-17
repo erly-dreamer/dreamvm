@@ -216,7 +216,7 @@ sites `.map_err` to their own error type. Helpers:
 - `compare_terms(&Term, &Term) -> core::cmp::Ordering` -- the canonical
   Erlang standard term order (the order used by `erlang:'<'/2`,
   `lists:sort/1`, and `ordered_set` ETS / Mnesia tables). This is the
-  workspace comparator: consumers needing Erlang-order sorting
+  workspace comparator: callers needing Erlang-order sorting
   (`erly-io-lib`'s `~k` map printing --- `~K`, the custom-ordering-fun
   form, is out of scope there and is not backed by this comparator;
   `erly-mnesia`'s `ordered_set` key order) call it rather than
@@ -225,7 +225,7 @@ sites `.map_err` to their own error type. Helpers:
   an `f64`, so committing `Term: Ord` is a pre-1.0 public-API decision
   (ADR 0007) reserved for the 1.0 review; the free function gives the
   order without freezing a blanket `Ord` whose NaN / int-float-equality
-  semantics would surprise a general `Ord` consumer. Cross-type order
+  semantics would surprise a general `Ord` caller. Cross-type order
   (ascending): `number < atom < reference < fun < port < pid < tuple <
   record < map < nil < list < bitstring`, matching OTP
   `erts/emulator/beam/utils.c` `erts_cmp_compound` and the `*_DEF`

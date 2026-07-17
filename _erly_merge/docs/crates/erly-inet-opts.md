@@ -102,7 +102,7 @@ fabrication):
   neither `Nil` nor a proper list.
 
 `TermDescription` is re-exported from `erly-etf` at the crate root
-(`pub use erly_etf::TermDescription;`) so consumers pattern-matching an
+(`pub use erly_etf::TermDescription;`) so callers pattern-matching an
 error variant that carries it can name the type without a direct
 `erly-etf` dependency.
 
@@ -158,9 +158,9 @@ error variant that carries it can name the type without a direct
   `high_msgq_watermark` / `low_msgq_watermark`, `header`, `debug`).
   These are all `bool` / `int` / `uint` scalars that would slot into the
   existing `InetOpt` pattern trivially, but they are not in the
-  `net_kernel:setopts` common set and none has an internal consumer yet.
+  `net_kernel:setopts` common set and none has an internal caller yet.
   Deferred rather than out-of-domain: the engineering reason is "no
-  consumer yet, and each is a one-line variant when one appears," not
+  caller yet, and each is a one-line variant when one appears," not
   "these do not belong here." Adding a batch is mechanical and does not
   change the crate's shape.
 - **Bare-atom option shorthands (`list`, `binary`, `inet`, `inet6`).**

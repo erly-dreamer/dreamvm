@@ -646,6 +646,8 @@ when the crate actually lands. Scope docs at
 | `erly-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
 | `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-sys-tokio`                 | 5    | 4     | ready (v0.1) |
+| `erly-inet-opts`                 | 3    | 4     | ready (v0.1) |
 | `erly-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code-tokio`                 | 5    | 4     | ready (v0.1) |
@@ -659,6 +661,7 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-mutate`         | 6    | --    | ready (v0.1) |
 | `erly-authorization`          | 6    | --    | anticipated |
 | `erly-rollout`                | 9    | 11    | anticipated |
+| `erly-test-epmd` (internal)    | --   | --    | ready (v0.1, `publish = false`) |
 
 Pair rows (`+ -blocking`) are ADR-0017 sans-io / `-blocking`
 pairs (broadened by ADR 0029 to triplets when a `-tokio` sibling

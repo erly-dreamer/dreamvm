@@ -161,7 +161,7 @@ per ADR 0012.
 flight. Not present in the blocking sibling's error type.
 
 `TermDescription` is re-exported at the crate root (via `error.rs`) so
-consumers pattern-matching `DecodeStatus` / `DecodeStatistics` can name the
+callers pattern-matching `DecodeStatus` / `DecodeStatistics` can name the
 type without adding `erly-etf` as a direct dep.
 
 `From<DriveError<A::Error>>` and `From<SysError>` are both implemented.
@@ -315,7 +315,7 @@ reply is discarded on the driver side.
    driving cluster-style queries across multiple BIF families currently
    builds one client per family. A shared-connection abstraction is
    speculative ergonomics: no caller has surfaced multi-wrapper composition.
-   Waits for a consumer per `simplicity.md`.
+   Waits for a caller per `simplicity.md`.
 2. **Process-walk composition.** Given a `which_children` result from
    `erly-supervisor-tokio`, walking each child pid through
    `SysTokioClient::get_status` is a natural composition. A helper that takes

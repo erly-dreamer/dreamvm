@@ -141,7 +141,7 @@ negotiate the version in `PortResponse::Found(NodeRegistration)`.
   intern unless a caller asks. The bytes are validated UTF-8
   on decode and surfaced as `String`. An `Atom`-typed
   convenience accessor is speculative ergonomics; per
-  `simplicity.md` it waits for a consumer to justify the shape.
+  `simplicity.md` it waits for a caller to justify the shape.
 
 ### `RegisterRequest` shape
 
@@ -342,7 +342,7 @@ registration; `accepted()` must be checked.
   `NamesEntry::name_atom()`) are speculative ergonomics layered
   on that complete surface; per `simplicity.md`'s
   "zero-user abstraction is worse" rule they wait for a
-  consumer to justify the shape. See Open question 5.
+  caller to justify the shape. See Open question 5.
 - **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The wire
   field is exercised by the unit tests but no oracle entry pins
   OTP-emitted `extra` bytes. The oracle xtask's pre-register
@@ -412,7 +412,7 @@ registration; `accepted()` must be checked.
   name length (max 1020 bytes / 255 code points per
   `epmd_srv.c:1378-1380`).
 - Benchmarks: none. Cold-path per ADR 0015 shape 1; no
-  consumer presses a latency budget on a one-shot startup or
+  caller presses a latency budget on a one-shot startup or
   interactive operation. A measured workload (e.g. an
   observability tool polling `NAMES_RESP` at high rate against
   a wide cluster) would force the issue; the measurement
@@ -520,7 +520,7 @@ choices.
    (`EPMD_STOP_REQ` is out of domain; see Out of scope / Out of
    domain.)
 5. **`erly-symbols` types in the surface.** Speculative
-   ergonomics on a complete surface; waits for a consumer to
+   ergonomics on a complete surface; waits for a caller to
    justify the shape. See Out of scope / Deferred section.
 6. **EPMD address override.** Resolved in the
    `erly-epmd-blocking` scope doc:

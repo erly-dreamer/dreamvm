@@ -188,7 +188,7 @@ re-surfaces these five variants and adds the five blocking-only variants
 
 `TermDescription` (the `got` field of `DecodeKey`) is re-exported from
 `erly-etf` via `pub use erly_etf::TermDescription;` in `error.rs`, so
-consumers pattern-matching `DecodeKey` can name the type without a
+callers pattern-matching `DecodeKey` can name the type without a
 direct `erly-etf` dependency.
 
 ### Behavioural guarantees

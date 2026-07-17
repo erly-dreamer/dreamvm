@@ -164,7 +164,7 @@ the pattern every mailbox-owning substrate-generic host must use; see
 - **Async IoSink.** `IoSink::handle` is synchronous to avoid
   executor coupling. *Speculative ergonomics:* a future
   `AsyncIoSink` variant (`async fn handle`) is sugar on the
-  complete synchronous trait; waits for a consumer with a slow
+  complete synchronous trait; waits for a caller with a slow
   async sink that would otherwise block the host task.
 - **Parameterising the registered name.** The host registers as
   `group_leader`; a caller wanting an alternative registration
@@ -172,7 +172,7 @@ the pattern every mailbox-owning substrate-generic host must use; see
   *Speculative ergonomics:* the name is a discovery convenience
   only (I/O routing is via the per-process `group_leader()` BIF,
   not the registered name); parameterising `with_substrate` is a
-  small API change that waits for a consumer running multiple
+  small API change that waits for a caller running multiple
   named hosts.
 
 ---

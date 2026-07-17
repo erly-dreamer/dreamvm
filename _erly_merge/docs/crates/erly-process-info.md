@@ -301,7 +301,7 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
   `process_flag/2` call therefore sets a flag on a process that
   is torn down microseconds later -- the mutation is discarded
   before the caller can observe or rely on it. This is not "no
-  consumer yet"; it is a structural mismatch between the BIF's
+  caller yet"; it is a structural mismatch between the BIF's
   contract (mutate `self()`) and the RPC execution model (no
   caller-stable `self()` to mutate). Contrast with
   `process_flag/3` (shipped, below), whose signature takes an

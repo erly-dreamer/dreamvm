@@ -409,7 +409,7 @@ clock-skew correction (TTB does not do it either).
   presentation sugar layered on top. *Speculative ergonomics:*
   callers wanting formatted-text rendering compose their own
   handler over the typed iterator. A built-in projection earns
-  its place when a consumer anchors the output shape.
+  its place when a caller anchors the output shape.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 - **Hex-comparison oracle upgrade.** The oracle currently

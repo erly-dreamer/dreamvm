@@ -221,7 +221,7 @@ observed in the same poll batch.
   budget per call by setting the timeout before the call and
   resetting after. Per-call overrides on each method
   (`process_list_with_timeout(...)`) are mechanical but double the
-  method count; a consumer pattern justifying the surface earns it.
+  method count; a caller pattern justifying the surface earns it.
 
 ## Definition of done for v0.1
 

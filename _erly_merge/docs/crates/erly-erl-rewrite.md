@@ -728,7 +728,7 @@ deferred for a concrete engineering reason.
   case / try / receive clause bumps the *outer* line *after*
   the inner expression evaluates. Engineering reason: the two
   attributions produce different counter-to-line maps, and
-  which is correct depends on the consumer's coverage model
+  which is correct depends on the caller's coverage model
   (`erly-cover-blocking`'s form-patch path uses `EveryLine`
   dedup; a caller expecting byte-for-byte OTP-cover
   compatibility needs the `fix_last_expr` shape). The

@@ -254,7 +254,7 @@ deltas:
   timeout via `set_rpc_timeout` (5s default, matching the
   blocking sibling). *Speculative ergonomics:* per-method-call
   timeout override is sugar on the per-client knob -- a caller
-  can set, call, reset. Waits for a consumer to justify the
+  can set, call, reset. Waits for a caller to justify the
   signature widening.
 
 ## ADR-0008 oracle posture

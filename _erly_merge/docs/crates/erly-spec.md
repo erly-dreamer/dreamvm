@@ -298,7 +298,7 @@ diagnostic sugar); the current surface returns the set only.
   module exercises the same `Vec<Form>` code path as an Erlang
   fixture. The existing OTP fixture corpus already covers the
   surface; an Elixir fixture is additional breadth, not a
-  missing code path. Waits for a consumer that specifically
+  missing code path. Waits for a caller that specifically
   needs cross-toolchain fixture coverage.
 
 ## Definition of done for v0.1
@@ -413,7 +413,7 @@ no panics on user input.
    and is test-covered, but couples erly-spec to erly-erl-ast's
    `print_form` output format. If a future caller (erly-spec-
    diff, erly-types) wants direct access to those printers, the
-   extraction is justified by a second consumer. Until then,
+   extraction is justified by a second caller. Until then,
    the synthetic-wrap approach is fine.
 1. **`FunctionRef` and `TypeRef` arity width.** v0.1 uses `u8`
    per OTP's documented 255 max. If a caller later wants to

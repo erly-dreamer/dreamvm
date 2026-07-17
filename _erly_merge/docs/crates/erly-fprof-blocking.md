@@ -316,7 +316,7 @@ completeness asymmetry with the `erly-eprof-blocking` sibling's
   `stop(Reason)` sets a custom exit reason (`fprof.erl` lines 1507-1520);
   neither adds capability a tool builder needs over the graceful `stop/0`,
   and modelling an arbitrary caller-supplied reason term widens the
-  surface without a consumer. Revisit if a caller needs a hard kill of a
+  surface without a caller. Revisit if a caller needs a hard kill of a
   wedged server.
 - **`{cpu_time, false}` / `{verbose, _}` tuple option forms.** The
   encoder emits the bare `cpu_time` atom (fprof's documented alias for

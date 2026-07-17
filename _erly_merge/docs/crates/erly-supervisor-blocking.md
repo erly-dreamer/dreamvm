@@ -245,7 +245,7 @@ the rest of the live-node blocking family.
    builder driving cluster-style queries across multiple BIF families
    currently builds one client per family. A shared-connection
    abstraction is speculative ergonomics: no caller has surfaced
-   multi-wrapper composition. Waits for a consumer per
+   multi-wrapper composition. Waits for a caller per
    `simplicity.md`.
 2. **Supervision tree walk at the live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse)

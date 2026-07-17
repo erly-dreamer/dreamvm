@@ -248,7 +248,7 @@ Errors carry no `Anno` -- relup terms have no source positions.
   preservation.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
   A salsa adapter would be a focused sibling crate; no
-  consumer has surfaced the need for incremental
+  caller has surfaced the need for incremental
   recomputation over a relup term.
 
 ### Deferred (with engineering reason)

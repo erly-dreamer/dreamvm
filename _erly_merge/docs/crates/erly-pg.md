@@ -260,7 +260,7 @@ so the encode path cannot fail.
   scope is started by the kernel app; starting a scope on a peer via
   RPC is a node-provisioning operation, not a process-groups query or
   membership mutation. A provisioning-oriented crate is the right home
-  if a consumer profile surfaces; out of domain for this codec.
+  if a caller profile surfaces; out of domain for this codec.
 - **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
   These return a `reference()` and start sending
   `{Ref, join|leave, Group, Pids}` messages to the calling

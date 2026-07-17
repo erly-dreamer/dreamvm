@@ -444,10 +444,10 @@ this is; a future release of this crate does not pick them up.
   This crate stays sans-io and `Send + Sync + 'static`. A
   salsa adapter is speculative ergonomics layered on the
   complete parse surface; per `simplicity.md` it waits for a
-  consumer to justify the shape.
+  caller to justify the shape.
 - **`serde` impls.** The AST is a domain shape, not a wire
   shape. A serde bridge is speculative ergonomics; per
-  `simplicity.md` it waits for a consumer whose persistence
+  `simplicity.md` it waits for a caller whose persistence
   or IPC workflow justifies the shape.
 - **`probe(bytes: &[u8]) -> bool`.** ADR 0018 mandates `probe()`
   on every *file-reading* crate. This crate is not file-reading:
@@ -470,7 +470,7 @@ deferred for a concrete engineering reason.
   AST surface: every `Form` / `Expr` / `TypeExpr` variant has
   public fields, so code-gen callers construct via struct
   literal today. Per `simplicity.md`'s "zero-user abstraction
-  is worse" rule a builder waits for a consumer whose workflow
+  is worse" rule a builder waits for a caller whose workflow
   justifies the shape. See also open question 1 (the borrowed
   AST shape, itself speculative ergonomics): if that ever
   ships, the builder shape composes with it additively.

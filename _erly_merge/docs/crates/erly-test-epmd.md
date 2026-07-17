@@ -9,7 +9,7 @@ Publish: no (`publish = false`)
 ## What this crate is
 
 INTERNAL test infrastructure -- the workspace EPMD coordinator. It
-is NOT a consumer-facing crate: it has no runtime consumers, is
+is NOT a caller-facing crate: it has no runtime callers, is
 never published, and is excluded from the layer map. Its only
 callers are `xtask` (the `test-epmd start` / `stop` subcommands and
 the `preflight` bracket) and `erly-otp-harness` (the `SHARED_EPMD`
@@ -61,7 +61,7 @@ daemon is also right. Both, for opposite reasons.)
 /// target directory.
 pub const PORT_FILE_NAME: &str;
 
-/// Operational failure of the coordinator. Consumers log or
+/// Operational failure of the coordinator. Callers log or
 /// downgrade these; the `io::Error` source is preserved (not
 /// stringified). Variants: `Spawn` (`mise exec -- epmd` could not
 /// spawn), `NoBind` (spawned but never bound within the probe

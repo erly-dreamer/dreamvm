@@ -401,7 +401,7 @@ no benchmark gate at v0.1.
   *Speculative ergonomics:* the current shape is correct (calling
   `register_stdlib_types` is documented in the crate docs and quick
   start); the handle-based shape is sugar that earns its place when a
-  consumer anchors the ergonomics.
+  caller anchors the ergonomics.
 - **Union/intersection/map member emission is canonically sorted.**
   The emitter sorts union and intersection member strings, and required /
   optional map entry strings, before joining. This makes regeneration diffs

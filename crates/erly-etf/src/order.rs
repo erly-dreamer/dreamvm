@@ -2,7 +2,7 @@
 //!
 //! [`compare_terms`] implements the total order that `erlang:'<'/2`,
 //! `lists:sort/1`, and `ordered_set` ETS / Mnesia tables use. It is the
-//! canonical comparator for the workspace: consumers that need
+//! canonical comparator for the workspace: callers that need
 //! Erlang-order sorting (`erly-io-lib`'s `~k` map printing --- `~K`,
 //! the custom-ordering-fun form, is out of scope there and is not
 //! backed by this comparator; `erly-mnesia`'s `ordered_set` key
@@ -146,7 +146,7 @@ use crate::term::{BigInt, Export, NativeRecord, NewFun, Sign, Term};
 /// reproducible choice for a table-less, data-model comparator, so it
 /// is deliberate --- but it is exactly the corner the differential
 /// oracle (`tests/order_oracle.rs`) cannot cover, because the atom
-/// index is not expressible in Erlang source. Consumers that need
+/// index is not expressible in Erlang source. Callers that need
 /// byte-identical agreement with a specific node on atom-keyed-map
 /// order cannot get it from a term-only comparator.
 pub fn compare_terms(a: &Term, b: &Term) -> Ordering {

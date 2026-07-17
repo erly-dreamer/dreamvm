@@ -375,7 +375,7 @@ pub enum InstrumentClientError {
   matching erly-trace-blocking). *Speculative ergonomics:*
   per-method-call timeout override (`allocations(&mut self,
   opts, timeout)`) is sugar on the per-client knob -- a
-  caller can set, call, reset. Waits for a consumer to
+  caller can set, call, reset. Waits for a caller to
   justify the signature widening.
 - **Validating options before sending.** OTP's BIF guards
   reject out-of-range histogram parameters; we forward and
@@ -384,7 +384,7 @@ pub enum InstrumentClientError {
   the BIF reply *is* the validation oracle. *Speculative
   ergonomics:* a `validate(&self) -> Result<(), _>` struct
   method would save a round-trip, but the drift risk
-  outweighs the convenience until a consumer anchors the
+  outweighs the convenience until a caller anchors the
   guard set.
 
 ## Definition of done for v0.1

@@ -2846,7 +2846,7 @@ fn cmd_check_layers() -> Result<(), String> {
     // crate (the StubSubstrate conformance test-double) consumed only as
     // a `[dev-dependencies]` entry of the host-crate test suites;
     // `erly-test-epmd` is the workspace EPMD coordinator, test-infra with
-    // no runtime consumers (only `xtask` and `erly-otp-harness` call it).
+    // no runtime callers (only `xtask` and `erly-otp-harness` call it).
     let excluded: HashSet<&str> = [
         "xtask",
         "erly-otp-harness",

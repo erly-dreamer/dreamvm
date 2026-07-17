@@ -239,21 +239,21 @@ the crate does not arm).
   complete surface. Generation would require a build.rs walking
   each grammar's `node-types.json`, adding workspace build
   complexity for a convenience layer with no domain-completeness
-  basis. Waits for a consumer per `simplicity.md`.
+  basis. Waits for a caller per `simplicity.md`.
 - **Incremental re-parse helper.** `parse_with_options` accepts
   a previous tree, providing the incremental re-parse capability.
   A higher-level "apply edit to source and re-parse" helper is
   sugar on that surface. The edit-application model varies per
   caller (LSP textDocument/didChange, rope buffer, raw byte
   offsets); picking one shape would constrain the others without
-  a domain-completeness basis. Waits for a consumer per
+  a domain-completeness basis. Waits for a caller per
   `simplicity.md`.
 - **Span queries by node-name.** A `find_first_node(syntax: &SyntaxNode,
   name: &str)` helper would reduce boilerplate for callers
   walking the tree to find named productions. Rowan's standard
   traversal API (`descendants_with`, `children_with`) already
   covers the capability; the helper is sugar. Waits for a
-  consumer per `simplicity.md`.
+  caller per `simplicity.md`.
 
 ## Definition of done for v0.1
 

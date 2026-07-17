@@ -318,7 +318,7 @@ the tokio sibling and as a config axis for a future follow-up.
   The existing `with_liveness_probe` runs on connect; the
   interval variant is an enhancement whose API shape (deadline
   vs interval, probe-in-poll vs separate thread) has no
-  consumer to anchor it. The worker-thread model can absorb
+  caller to anchor it. The worker-thread model can absorb
   this inside the poll loop once the shape is picked.
 - `PoolConfig::connect_timeout` -- pool-level connector
   deadline. Connectors receive `&NodeName` and can enforce

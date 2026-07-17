@@ -183,7 +183,7 @@ pub enum TracerError {
   loop without loss of correctness. The wrapper would
   duplicate per-deployment policy (cap, jitter, give-up) that
   has no OTP-faithful default; the right shape is not obvious
-  without a concrete consumer.
+  without a concrete caller.
 - **Direct async-`Read` adapter (no `spawn_blocking`).** The
   tokio-side wrapper `erly-trace-tokio` already drives this
   crate inside `tokio::task::spawn_blocking`, satisfying the

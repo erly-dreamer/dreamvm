@@ -246,7 +246,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - **Per-call timeout overrides.** Speculative ergonomics: v0.1 carries
   a client-wide default plus `set_timeout`, so a caller can already
   vary the budget per call. Per-call overrides on each method are
-  mechanical but double the method count; a consumer pattern justifying
+  mechanical but double the method count; a caller pattern justifying
   the surface earns it.
 - **Differential oracle.** Not applicable per ADR 0016 (adapter-crate
   carve-out); the wire-format oracle lives in `erly-cluster`, `erly-etf`,

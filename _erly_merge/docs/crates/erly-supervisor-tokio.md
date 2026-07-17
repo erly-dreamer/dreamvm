@@ -294,7 +294,7 @@ driver side.
    driving cluster-style queries across multiple BIF families currently
    builds one client per family. A shared-connection abstraction is
    speculative ergonomics: no caller has surfaced multi-wrapper
-   composition. Waits for a consumer per `simplicity.md`.
+   composition. Waits for a caller per `simplicity.md`.
 2. **Supervision tree walk at the async live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse) is a
    live-tier composition that tool builders often want. A typed

@@ -428,7 +428,7 @@ crate does not pick these up.
     milliseconds.
   - Kill: two-byte read; trivial.
 - Benchmarks: none. Cold-path per ADR 0015 shape 1; no
-  consumer presses a latency budget on a one-shot startup or
+  caller presses a latency budget on a one-shot startup or
   interactive operation. A measured workload would force the
   issue.
 
@@ -505,7 +505,7 @@ rather than kept for history.
    A `register(node_name: &NodeName, ...)` overload (or
    trait) would let callers carrying `NodeName` skip the
    `.name()` extraction. Per `simplicity.md` it waits for a
-   consumer to justify the shape.
+   caller to justify the shape.
 4. **Streaming names reader.** Speculative ergonomics. v0.1
    reads the `NAMES_RESP` to EOF before parsing and returns
    the full `Vec<NamesEntry>`. A streaming

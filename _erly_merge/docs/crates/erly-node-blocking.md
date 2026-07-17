@@ -1987,7 +1987,7 @@ placeholder awaiting a fix.
 
 The path is also narrower than it first appears. On modern OTP
 (23+), `rpc:call` / `erpc:call` route through `spawn_request`,
-which lands on erly's **already-consumer-owned** erpc host
+which lands on erly's **already-caller-owned** erpc host
 (`erly-erpc-host-*` `handler_fn`), NOT the hardcoded
 `dispatch_rex`. The synthesised `undef` fires only for
 `rpc:block_call`, a direct `gen_server:call({rex, Node}, ...)`,
@@ -1998,9 +1998,9 @@ The open item is therefore a **consistency / completeness**
 improvement, not a correctness fix: a **caller-supplied rex / RPC
 handler hook** (analogous to the event-driven inbound
 `SPAWN_REQUEST` seam per ADR 0035, and to the erpc / sys / global
-hooks the crate already ships) that lets a consumer answer
+hooks the crate already ships) that lets a caller answer
 additional MFAs while `process_info` stays the built-in and
-**`undef` stays the default** for anything the consumer does not
+**`undef` stays the default** for anything the caller does not
 handle. This is explicitly NOT a bespoke `unimplemented` sentinel
 term -- that would break OTP callers. It is moderate priority:
 the value is closing the last hole in the rex path's hook set so

@@ -246,7 +246,7 @@ is added in a future release (to match the format-crate pattern), an
 - **`parse_bytes(&[u8])` entry point.** The `&str` entry
   point is complete; a bytes-accepting variant with
   `ExdocError::NotUtf8` is a convenience layer with no
-  domain-completeness basis. Waits for a consumer per
+  domain-completeness basis. Waits for a caller per
   `simplicity.md` (zero-user abstraction is worse than no
   abstraction).
 

@@ -1,5 +1,5 @@
-//! `erly-test-epmd` -- INTERNAL test infrastructure, NOT a consumer-facing
-//! crate. It has no runtime consumers, is `publish = false`, and is
+//! `erly-test-epmd` -- INTERNAL test infrastructure, NOT a caller-facing
+//! crate. It has no runtime callers, is `publish = false`, and is
 //! excluded from the layer map. Its only callers are `xtask` (the
 //! `test-epmd start` / `stop` subcommands and the `preflight` bracket) and
 //! `erly-otp-harness` (the `SHARED_EPMD` port-file handshake).
@@ -51,7 +51,7 @@ pub const PORT_FILE_NAME: &str = "erly-test-epmd.port";
 /// `EPMD_START_RETRIES`: a fresh ephemeral port each attempt.
 const EPMD_START_RETRIES: u32 = 5;
 
-/// Operational failure of the coordinator. Consumers log or downgrade
+/// Operational failure of the coordinator. Callers log or downgrade
 /// these; the `io::Error` source is preserved (not stringified) so the
 /// chain survives.
 #[derive(Debug)]

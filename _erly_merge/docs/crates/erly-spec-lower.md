@@ -214,7 +214,7 @@ as a fresh `Param`, so the linkage survives just like a
   handling, but no concrete caller has surfaced a type shape that the
   shared absform path lowers incorrectly. Erlang is the canonical
   reference (AGENTS.md); asymmetric depth is by design. Waits for a
-  consumer that hits a real lowering gap.
+  caller that hits a real lowering gap.
 
 ## Definition of done for v0.1
 

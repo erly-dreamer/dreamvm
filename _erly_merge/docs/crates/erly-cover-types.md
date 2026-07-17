@@ -68,7 +68,7 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
   per the scope-and-completeness framework: a serde feature on a pure
   data-model crate is sugar layered on an already-complete surface, not
   a domain-completeness gap. The current live producers and test
-  consumers work with the model in-process. An optional `serde` feature
+  callers work with the model in-process. An optional `serde` feature
   per ADR 0014 lands when a renderer or analyzer needs to persist or
   transmit the model across a process boundary.
 
