@@ -79,6 +79,8 @@ use dreamvm_term::fixnum::{
 };
 use dreamvm_term::{AtomIndex, Term};
 
+use crate::dispatch::{DISPATCH_SLOT_ENTRY_OFFSET, DispatchSlot, DispatchTable};
+
 use crate::frame::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
     JITFRAME_YIELD,
@@ -365,6 +367,11 @@ pub struct ExtTargetView {
     /// Whether the callee is safe to call from another module's native body.
     pub ext_callable: bool,
     raw_fixnum: Option<ExtRawFixnumOp>,
+    /// Finalized native entry for the callee, when the view's builder has one
+    /// (the hook's cache does; `ExtTargetView::new` leaves it null). Used in
+    /// slot dispatch mode to seed an already-compiled `ext_callable` callee
+    /// into its dispatch slot at caller-compile time.
+    code_ptr: *const u8,
 }
 
 impl ExtTargetView {
@@ -374,8 +381,34 @@ impl ExtTargetView {
             func_id,
             ext_callable,
             raw_fixnum: None,
+            code_ptr: std::ptr::null(),
         }
     }
+
+    /// Attach the callee's finalized native entry (slot-mode seeding).
+    pub fn with_code_ptr(mut self, code_ptr: *const u8) -> Self {
+        self.code_ptr = code_ptr;
+        self
+    }
+}
+
+/// How a compiled caller resolves a plain cross-module `CallExt` target.
+///
+/// `Slot` (the default) is the Gate-2 A0 versioned-dispatch-slot scheme: the
+/// call site loads the callee's persistent [`DispatchSlot`] entry and calls
+/// through it (`call_indirect`); a not-yet-compiled callee routes through the
+/// interpreter trampoline. `Baked` is the pre-A0 scheme kept for the A0
+/// interleaved measurement: the callee's `FuncId` is baked as a direct call,
+/// which requires the callee to be co-resident + `ext_callable` at
+/// caller-compile time (otherwise the caller defers or stays interpreted).
+/// The A0 measurement gate decides which scheme survives; do not build new
+/// behaviour on `Baked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtDispatchMode {
+    /// Resolve plain ext targets through versioned per-MFA dispatch slots.
+    Slot,
+    /// Bake co-resident `ext_callable` callees' `FuncId`s as direct calls.
+    Baked,
 }
 
 /// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
@@ -461,6 +494,12 @@ pub struct JitCache {
     /// the rest of the cache on an epoch bump, when every caller is dropped too --
     /// so no baked reference can outlive the graveyard.
     retired: Vec<CompiledFunction>,
+    /// Versioned per-MFA dispatch slots (Gate-2 A0). PERSISTENT across cache
+    /// clears: a clear resets every slot to the interpreter trampoline but the
+    /// slot allocations survive, because compiled callers bake slot ADDRESSES
+    /// as immediates and the `JITModule`'s machine code outlives every logical
+    /// invalidation. See `crate::dispatch` for the lifetime invariant.
+    pub dispatch: DispatchTable,
 }
 
 enum JitCacheLookup<'a> {
@@ -476,6 +515,7 @@ impl JitCache {
             compiled: HashMap::new(),
             interpreter_only: HashMap::new(),
             retired: Vec::new(),
+            dispatch: DispatchTable::default(),
         }
     }
 
@@ -483,7 +523,12 @@ impl JitCache {
     /// cross-module reference to its `FuncId` / literals stays valid until the
     /// next epoch clear. Used by the deopt backstop instead of a bare
     /// `compiled.remove(..)` drop. A no-op if the key is not compiled.
+    ///
+    /// The key's dispatch slot (if any caller referenced it) returns to the
+    /// interpreter trampoline in the same step, so a demoted callee is never
+    /// entered natively through a slot again this generation.
     pub fn retire(&mut self, key: &CacheKey) {
+        self.dispatch.clear_entry(key);
         if let Some(c) = self.compiled.remove(key) {
             self.retired.push(c);
         }
@@ -536,6 +581,13 @@ impl JitCache {
     /// a function marked `interpreter_only` under the OLD code (it could not
     /// compile then) is re-evaluated against the NEW code on its next call.
     pub fn clear(&mut self) {
+        // Slots FIRST: every dispatch slot returns to the interpreter
+        // trampoline before the compiled entries (and their pinned literals)
+        // it may point at are dropped. The slot allocations themselves
+        // persist (generations are advanced by the epoch-owning caller --
+        // `sync_epoch` -- which knows the new epoch value); see
+        // `crate::dispatch`.
+        self.dispatch.clear_all_entries();
         self.compiled.clear();
         self.interpreter_only.clear();
         // Safe to drop the graveyard here: an epoch bump drops every caller too
@@ -764,7 +816,18 @@ impl JitCompiler {
         if self.poisoned {
             return Err(JitError::CompilerPoisoned);
         }
-        match self.compile_function_with_ext_inner(module, name, arity, &ExtView::new(), None) {
+        // No epoch -> the ext-caller path is never taken, so the scratch
+        // dispatch table is never populated.
+        let mut scratch_dispatch = DispatchTable::default();
+        match self.compile_function_with_ext_inner(
+            module,
+            name,
+            arity,
+            &ExtView::new(),
+            None,
+            &mut scratch_dispatch,
+            ExtDispatchMode::Slot,
+        ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
@@ -798,6 +861,8 @@ impl JitCompiler {
         arity: u32,
         ext_view: &ExtView,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+        dispatch: &mut DispatchTable,
+        mode: ExtDispatchMode,
     ) -> Result<CompiledFunction, JitError> {
         if self.poisoned {
             return Err(JitError::CompilerPoisoned);
@@ -808,6 +873,8 @@ impl JitCompiler {
             arity,
             ext_view,
             Some(code_load_epoch),
+            dispatch,
+            mode,
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -883,6 +950,8 @@ impl JitCompiler {
         arity: u32,
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
+        dispatch: &mut DispatchTable,
+        mode: ExtDispatchMode,
     ) -> Result<CompiledFunction, JitError> {
         let func_ir = module
             .functions
@@ -928,7 +997,14 @@ impl JitCompiler {
                 && !is_never_returning_error_call(i)
         });
         if head_has_ext && let Some(code_load_epoch) = code_load_epoch {
-            match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref(), code_load_epoch) {
+            match plan_ext_caller(
+                instrs,
+                ext_view,
+                self.bif_table.as_ref(),
+                code_load_epoch,
+                dispatch,
+                mode,
+            ) {
                 ExtPlan::Reject => {} // fall through to the normal (rejecting) path
                 ExtPlan::Defer => return Err(JitError::ExtCallerDeferred),
                 ExtPlan::Admitted(ext) => {
@@ -1142,12 +1218,19 @@ impl JitCompiler {
                 let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
                 })?;
+                // Local same-module callee trees are ext-FREE by admission, so
+                // the ext-caller path (and with it the dispatch mode) is
+                // unreachable in this compile; pass the pre-A0 baked mode with
+                // a scratch table to keep that explicit.
+                let mut local_scratch_dispatch = DispatchTable::default();
                 let compiled = self.compile_function_with_ext_inner(
                     module,
                     callee.name.clone(),
                     callee.arity,
                     ext_view,
                     code_load_epoch,
+                    &mut local_scratch_dispatch,
+                    ExtDispatchMode::Baked,
                 )?;
                 native_map.insert(*label_n, compiled.func_id);
                 owned_callees.push(compiled);
@@ -1200,12 +1283,22 @@ impl JitCompiler {
             let Some(callee) = label_map.get(&label_n).copied() else {
                 return Ok(None); // unresolved local target -> no recursion mode
             };
+            // A0 scope control: recursion-mode call-outs keep the pre-A0
+            // BAKED resolution exactly (co-resident + ext_callable, else fall
+            // back). Slot dispatch is head-level only until the A0
+            // measurement gate adjudicates; extending it under a recursion
+            // body is A1 work (the callee's deopt would surface inside the
+            // recursion machinery's status handling, which A0 does not
+            // touch). The scratch table is never populated in baked mode.
+            let mut callout_scratch_dispatch = DispatchTable::default();
             let compiled = match self.compile_function_with_ext_inner(
                 module,
                 callee.name.clone(),
                 callee.arity,
                 ext_view,
                 code_load_epoch,
+                &mut callout_scratch_dispatch,
+                ExtDispatchMode::Baked,
             ) {
                 Ok(c) => c,
                 Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
@@ -1670,6 +1763,12 @@ enum ProcessExitStep {
 struct ExtCallCtx {
     fids: HashMap<CacheKey, FuncId>,
     raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp>,
+    /// Slot-mode (A0) resolution: a plain ext target's persistent dispatch
+    /// slot. The `Arc` keeps each slot nameable during emission; the slot's
+    /// LIFETIME guarantee comes from the `DispatchTable`, which never removes
+    /// slots (see `crate::dispatch`). Populated iff the caller compiled under
+    /// [`ExtDispatchMode::Slot`]; `fids` is populated iff under `Baked`.
+    slots: HashMap<CacheKey, Arc<DispatchSlot>>,
     epoch0: u64,
     epoch_addr: usize,
     epoch_owner: Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -3661,7 +3760,7 @@ fn compile_one_ext(
         recursive: false,
         process_aware: false,
         scc_group: Vec::new(),
-        has_ext_calls: !ext.fids.is_empty(),
+        has_ext_calls: !ext.fids.is_empty() || !ext.slots.is_empty(),
         ext_callable: false,
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
@@ -8091,12 +8190,6 @@ fn emit_instrs(
                     continue;
                 }
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
-                let Some(&callee_fid) = ext.fids.get(&key) else {
-                    // Admission guarantees membership; the `None` arm is defensive.
-                    builder.ins().jump(deopt_block, &[]);
-                    block_terminated = true;
-                    continue;
-                };
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
                     emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                     if charge {
@@ -8119,9 +8212,37 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
-                let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                let call = if let Some(slot) = ext.slots.get(&key) {
+                    // A0 SLOT DISPATCH: load the callee's persistent dispatch
+                    // slot entry and call through it. The entry is either a
+                    // compiled native body or the interpreter trampoline
+                    // (which returns JITFRAME_DEOPT, taking the same fail path
+                    // as any callee deopt). The epoch guard stays per-site: it
+                    // is what bounds a cross-thread reload's observation
+                    // window, and the hook's sync/clear keeps slot contents at
+                    // the caller's generation whenever the guard passes.
+                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    let sig_ref = builder.import_signature(main_sig(jit_module, None));
+                    let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
+                    let entry = builder.ins().load(
+                        I64,
+                        MemFlagsData::trusted(),
+                        slot_addr,
+                        DISPATCH_SLOT_ENTRY_OFFSET,
+                    );
+                    builder
+                        .ins()
+                        .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
+                } else if let Some(&callee_fid) = ext.fids.get(&key) {
+                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                    builder.ins().call(fref, &[frame_ptr, ctx_ptr])
+                } else {
+                    // Admission guarantees membership; the `None` arm is defensive.
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                };
                 let status = builder.inst_results(call)[0];
                 emit_ext_unwind_deopt_guard(builder, status);
                 let fail = builder.create_block();
@@ -8154,14 +8275,29 @@ fn emit_instrs(
                     continue;
                 }
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
-                let Some(&callee_fid) = ext.fids.get(&key) else {
+                let call = if let Some(slot) = ext.slots.get(&key) {
+                    // A0 SLOT DISPATCH (tail form) -- see the `CallExt` arm.
+                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    let sig_ref = builder.import_signature(main_sig(jit_module, None));
+                    let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
+                    let entry = builder.ins().load(
+                        I64,
+                        MemFlagsData::trusted(),
+                        slot_addr,
+                        DISPATCH_SLOT_ENTRY_OFFSET,
+                    );
+                    builder
+                        .ins()
+                        .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
+                } else if let Some(&callee_fid) = ext.fids.get(&key) {
+                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                    builder.ins().call(fref, &[frame_ptr, ctx_ptr])
+                } else {
                     builder.ins().jump(deopt_block, &[]);
                     block_terminated = true;
                     continue;
                 };
-                emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
-                let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
                 emit_ext_unwind_deopt_guard(builder, status);
                 builder.ins().return_(&[status]);
@@ -8832,11 +8968,19 @@ enum ExtPlan {
 ///
 /// [`ExtPlan::Admitted`] iff every instruction is (a) a supported leaf op
 /// (`unsupported_name == None`), (b) a local same-module `Call`/`CallOnly`
-/// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly` whose
-/// target resolves in `ext_view` to an ALREADY-COMPILED, `ext_callable` callee.
-/// [`ExtPlan::Reject`] on an unsupported leaf op, or a target that IS cached but
-/// NOT `ext_callable` (a permanent non-target). [`ExtPlan::Defer`] when the ONLY
-/// thing missing is a target not yet in the cache (transient). `epoch0` is
+/// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly` the
+/// dispatch mode can resolve. Resolution depends on the mode:
+///
+/// - [`ExtDispatchMode::Slot`] (A0, the default): EVERY plain ext target
+///   resolves -- each gets its persistent dispatch slot (created here if this
+///   is the first reference), so callee compile state never defers or rejects
+///   the caller. An already-compiled `ext_callable` callee is seeded into its
+///   slot; anything else routes through the interpreter trampoline at runtime.
+/// - [`ExtDispatchMode::Baked`] (pre-A0, kept for the A0 measurement):
+///   [`ExtPlan::Reject`] on a target that IS cached but NOT `ext_callable`,
+///   [`ExtPlan::Defer`] when a target is not yet in the cache.
+///
+/// [`ExtPlan::Reject`] on an unsupported leaf op in either mode. `epoch0` is
 /// snapshotted from the live `code_load_epoch` (the value the hook synced its
 /// cache to before this compile), so the emitted guard deopts on any code load
 /// after compile time.
@@ -8845,26 +8989,58 @@ fn plan_ext_caller(
     ext_view: &ExtView,
     bif_table: &BifTable,
     code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+    dispatch: &mut DispatchTable,
+    mode: ExtDispatchMode,
 ) -> ExtPlan {
     let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
     let mut raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp> = HashMap::new();
+    let mut slots: HashMap<CacheKey, Arc<DispatchSlot>> = HashMap::new();
     let mut deferred = false;
+    let generation = code_load_epoch.load();
     for instr in instrs {
         match instr {
             instr if is_static_append_call_ext(instr) => {}
+            // A never-returning erlang:error/1 / nif_error/1 call-out lowers to
+            // an unconditional deopt jump (W3b) -- it needs no resolution here.
+            // Skipped in slot mode only; the baked arm keeps its shipped
+            // behaviour unchanged for the A0 A/B.
+            instr if mode == ExtDispatchMode::Slot && is_never_returning_error_call(instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
-                match ext_view.get(&key) {
-                    Some(target) if target.ext_callable => {
-                        fids.insert(key.clone(), target.func_id);
-                        if let Some(raw) = target.raw_fixnum {
-                            raw_fixnum.insert(key, raw);
+                match mode {
+                    // A0 SLOT MODE: every plain ext target resolves through its
+                    // persistent dispatch slot -- admission no longer depends
+                    // on the callee's compile state (an uncompiled or
+                    // non-ext_callable callee routes through the interpreter
+                    // trampoline at runtime). An already-compiled ext_callable
+                    // callee is seeded into the slot now, and its raw-fixnum
+                    // density fast path (CallExt only) is kept when available.
+                    ExtDispatchMode::Slot => {
+                        if let Some(target) = ext_view.get(&key)
+                            && target.ext_callable
+                        {
+                            if let Some(raw) = target.raw_fixnum {
+                                raw_fixnum.insert(key.clone(), raw);
+                            }
+                            if !target.code_ptr.is_null() {
+                                dispatch.install(&key, target.code_ptr, generation);
+                            }
                         }
+                        let slot = dispatch.slot(&key, generation);
+                        slots.insert(key, slot);
                     }
-                    // Cached but not ext_callable -> a permanent non-target.
-                    Some(_) => return ExtPlan::Reject,
-                    // Not in the cache yet -> transient; may warm up later.
-                    None => deferred = true,
+                    ExtDispatchMode::Baked => match ext_view.get(&key) {
+                        Some(target) if target.ext_callable => {
+                            fids.insert(key.clone(), target.func_id);
+                            if let Some(raw) = target.raw_fixnum {
+                                raw_fixnum.insert(key, raw);
+                            }
+                        }
+                        // Cached but not ext_callable -> a permanent non-target.
+                        Some(_) => return ExtPlan::Reject,
+                        // Not in the cache yet -> transient; may warm up later.
+                        None => deferred = true,
+                    },
                 }
             }
             // A local same-module `Call`/`CallOnly` is NOT rejected here: the
@@ -8890,7 +9066,8 @@ fn plan_ext_caller(
     ExtPlan::Admitted(ExtCallCtx {
         fids,
         raw_fixnum,
-        epoch0: code_load_epoch.load(),
+        slots,
+        epoch0: generation,
         epoch_addr: code_load_epoch.atomic_addr(),
         epoch_owner: Arc::clone(code_load_epoch),
     })
@@ -12628,6 +12805,24 @@ fn process_jit_ops_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("DREAM_JIT_PROCESS_OPS").is_some())
 }
 
+/// The hook's cross-module dispatch mode: A0 slot dispatch by default;
+/// `DREAM_JIT_EXT_DISPATCH=baked` selects the pre-A0 baked-`FuncId` scheme.
+/// A MEASUREMENT control for the A0 interleaved A/B (see
+/// `docs/design/gate2-jit-program.md`), not an application configuration API.
+/// Tests that need a specific mode pass it to `compile_function_with_ext`
+/// explicitly instead of mutating the environment.
+#[cfg(feature = "unsafe-jit")]
+fn ext_dispatch_mode() -> ExtDispatchMode {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<ExtDispatchMode> = OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var_os("DREAM_JIT_EXT_DISPATCH").as_deref() {
+            Some(v) if v == "baked" => ExtDispatchMode::Baked,
+            _ => ExtDispatchMode::Slot,
+        },
+    )
+}
+
 #[cfg(feature = "unsafe-jit")]
 thread_local! {
     /// Set by [`execute_jit`] to signal whether the just-completed run RE-RAN in
@@ -12688,7 +12883,12 @@ impl CraneliftLeafJit {
             .as_ref()
             .is_some_and(|(owner, observed)| Arc::ptr_eq(owner, epoch) && *observed == current);
         if !synced {
-            self.cache.borrow_mut().clear();
+            let mut cache = self.cache.borrow_mut();
+            cache.clear();
+            // Advance every (persistent) dispatch slot to the new code
+            // generation; `clear` already returned them to the trampoline.
+            cache.dispatch.reset_all(current);
+            drop(cache);
             self.call_counts.borrow_mut().clear();
             self.deopt_counts.borrow_mut().clear();
             *self.epoch.borrow_mut() = Some((Arc::clone(epoch), current));
@@ -12830,10 +13030,19 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                                     func_id: c.func_id,
                                     ext_callable: c.ext_callable,
                                     raw_fixnum: c.raw_ext_fixnum,
+                                    code_ptr: c.code_ptr,
                                 },
                             )
                         })
                         .collect();
+                    // The generation this compile is FOR: the epoch value the
+                    // cache was just synced to (`sync_epoch` at the top).
+                    let generation = self
+                        .epoch
+                        .borrow()
+                        .as_ref()
+                        .map(|(_, observed)| *observed)
+                        .unwrap_or_else(|| code_load_epoch.load());
                     let mut compiler = self.compiler.borrow_mut();
                     match compiler.compile_function_with_ext(
                         module,
@@ -12841,6 +13050,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         arity,
                         &ext_view,
                         code_load_epoch,
+                        &mut cache.dispatch,
+                        ext_dispatch_mode(),
                     ) {
                         Ok(compiled) => {
                             // A mutual-recursion compile also registers the SCC
@@ -12853,6 +13064,21 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                                 arity,
                                 compiled,
                             );
+                            // A0: publish an `ext_callable` compile into its
+                            // dispatch slot so already-compiled callers
+                            // (routing through the trampoline until now) go
+                            // native-to-native on their next run. A no-op when
+                            // no caller has referenced the slot yet ONLY in
+                            // the sense that it creates the slot eagerly;
+                            // either way the entry is ready before any caller
+                            // can observe it.
+                            if let Some((ptr, true)) = cache
+                                .compiled
+                                .get(&key)
+                                .map(|c| (c.code_ptr, c.ext_callable))
+                            {
+                                cache.dispatch.install(&key, ptr, generation);
+                            }
                         }
                         Err(JitError::ExtCallerDeferred) => {
                             // A cross-module `CallExt` caller whose callee is not yet

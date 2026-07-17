@@ -4820,7 +4820,9 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
 mod callext_native {
     use super::{AtomTable, BifTable, Label, Operand, Register, Term, offsets_by_scan};
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction};
-    use dreamvm_jit_cranelift::{ExtTargetView, ExtView, JitCompiler, execute_jit};
+    use dreamvm_jit_cranelift::{
+        DispatchTable, ExtDispatchMode, ExtTargetView, ExtView, JitCompiler, execute_jit,
+    };
     use dreamvm_term::BifRef;
     use std::sync::Arc;
 
@@ -4929,9 +4931,10 @@ mod callext_native {
         assert!(b_compiled.ext_callable, "b:inc/1 must be ext_callable");
 
         let mut ext_view = ExtView::new();
+        let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), inc.clone(), 1),
-            ExtTargetView::new(b_compiled.func_id, true),
+            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
         );
 
         // The cross-module caller: a:hot(X) -> b:inc(X) + 1000.
@@ -4962,7 +4965,15 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
+            .compile_function_with_ext(
+                &amod,
+                hot.clone(),
+                1,
+                &ext_view,
+                &epoch,
+                &mut dispatch,
+                ExtDispatchMode::Slot,
+            )
             .expect("compile caller a:hot/1 with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5076,9 +5087,10 @@ mod callext_native {
         assert!(b_compiled.ext_callable);
 
         let mut ext_view = ExtView::new();
+        let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), double.clone(), 1),
-            ExtTargetView::new(b_compiled.func_id, true),
+            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
         );
 
         let (amod, _a_name, hot) = leaf_module(
@@ -5097,7 +5109,15 @@ mod callext_native {
             }],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
+            .compile_function_with_ext(
+                &amod,
+                hot.clone(),
+                1,
+                &ext_view,
+                &epoch,
+                &mut dispatch,
+                ExtDispatchMode::Slot,
+            )
             .expect("compile caller a:hot/1 (tail CallExtOnly) with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5201,9 +5221,10 @@ mod callext_native {
         assert!(b_compiled.ext_callable);
 
         let mut ext_view = ExtView::new();
+        let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), add.clone(), 2),
-            ExtTargetView::new(b_compiled.func_id, true),
+            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
         );
 
         let dest = || ExtFunc {
@@ -5241,7 +5262,15 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
+            .compile_function_with_ext(
+                &amod,
+                hot.clone(),
+                1,
+                &ext_view,
+                &epoch,
+                &mut dispatch,
+                ExtDispatchMode::Slot,
+            )
             .expect("compile caller a:hot/1 with multiple ext sites");
         assert!(
             a_compiled.has_ext_calls,
