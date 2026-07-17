@@ -12,7 +12,7 @@
 //! additionally DEGRADES a stray `Trap` to a deopt-to-interpreter rather than
 //! panicking -- defense in depth; this test pins the primary compile-time guard.)
 //!
-//! `dreamvm_dist:connect_node/1` is a concrete, source-verified trapping BIF: it
+//! `dreamvm_internal:connect_node/1` is a concrete, source-verified trapping BIF: it
 //! enqueues a dial request and traps until the daemon answers.
 
 use std::sync::Arc;
@@ -73,8 +73,8 @@ fn trapping_bif_is_rejected_and_stays_interpreter_only() {
     let bif = BifTable::new();
 
     let connect = bif
-        .lookup("dreamvm_dist", "connect_node", 1)
-        .expect("dreamvm_dist:connect_node/1 must be registered");
+        .lookup("dreamvm_internal", "connect_node", 1)
+        .expect("dreamvm_internal:connect_node/1 must be registered");
     assert!(
         bif.bif_may_trap(connect),
         "connect_node/1 must be classified as trapping"

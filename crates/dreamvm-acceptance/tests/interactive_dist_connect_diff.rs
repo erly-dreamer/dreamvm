@@ -15,7 +15,7 @@
 //!
 //! The native host now parks the dial on the shared connect queue
 //! (`dreamvm_resources::connect_queue`, the same queue the
-//! `dreamvm_dist:connect_node/1` BIF trap uses) and replies `true`/`false`
+//! `dreamvm_internal:connect_node/1` BIF trap uses) and replies `true`/`false`
 //! async once the daemon serve loop resolves it.
 //!
 //! # What this proves (when green)

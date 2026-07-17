@@ -341,7 +341,7 @@ async fn drive(
             // transport outside this gen_server, so this cannot be answered from
             // our snapshot: park an outbound dial on this VM's connect queue and
             // reply `true`/`false` once the daemon serve loop resolves it
-            // (mirrors the `dreamvm_dist:connect_node/1` BIF trap). The read-only
+            // (mirrors the `dreamvm_internal:connect_node/1` BIF trap). The read-only
             // state queries below still answer synchronously.
             if let Some(node) = connect_request_node(&envelope.request) {
                 spawn_connect_reply(
@@ -393,7 +393,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
 ///
 /// DREAM owns the dist transport outside this gen_server, so `connect_node/1`
 /// cannot be served synchronously here. It parks a [`ConnectReq`] (mirroring the
-/// `dreamvm_dist:connect_node/1` BIF trap) carrying a callback that forwards the
+/// `dreamvm_internal:connect_node/1` BIF trap) carrying a callback that forwards the
 /// outcome onto a `tokio::oneshot`; the spawned task awaits that and replies the
 /// gen_call via a fresh [`DreamSubstrateTx`] (the drive loop's own `tx` is
 /// borrowed across the `recv().await`, so the reply path uses cloned channel

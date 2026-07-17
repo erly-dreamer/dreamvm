@@ -8,7 +8,7 @@
 //! dial here:
 //!
 //!   * the BIF surface (`dreamvm-bif-erlang`, layer 6) -- the
-//!     `dreamvm_dist:connect_node/1` BIF trap + the monitor auto-connect hook;
+//!     `dreamvm_internal:connect_node/1` BIF trap + the monitor auto-connect hook;
 //!   * the native `net_kernel` host (`dreamvm-host-runtime`, layer 8) -- the
 //!     `{connect, _, Node}` `'$gen_call'` it serves when the scripted-boot path
 //!     gives it the registered `net_kernel` name.

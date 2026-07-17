@@ -33,7 +33,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm:spawn_native/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
+| `dreamvm_internal:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_liveview:handle_event/4` | `experimental` | `dreamvm-liveview` |
 | `dreamvm_liveview:handle_info/3` | `experimental` | `dreamvm-liveview` |

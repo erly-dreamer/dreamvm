@@ -1091,7 +1091,7 @@ pub fn drain_disconnect_requests_on(
 // ---------------------------------------------------------------------------
 
 // The connect-state TYPE lives in `dreamvm-resources` (layer 5) so BOTH this
-// BIF surface (the `dreamvm_dist:connect_node/1` trap + the auto-connect hook)
+// BIF surface (the `dreamvm_internal:connect_node/1` trap + the auto-connect hook)
 // AND the native `net_kernel` host (`dreamvm-host-runtime`, layer 8) reach it
 // without a new upward dep edge. The functions below stay here as the
 // liveness-gated front doors (`is_alive_override` is this crate's state) and as
@@ -1101,7 +1101,7 @@ pub fn drain_disconnect_requests_on(
 pub use dreamvm_resources::connect_queue::ConnectReq;
 
 /// Queue a `net_kernel:connect_node/1` request and return the receiver the
-/// caller (the `dreamvm_dist:connect_node` BIF trap) awaits for the `true`/
+/// caller (the `dreamvm_internal:connect_node` BIF trap) awaits for the `true`/
 /// `false` result.
 ///
 /// Returns `None` only when distribution is not running (the BIF then resolves
@@ -1181,7 +1181,7 @@ pub fn drain_connect_requests_on(
     state.drain()
 }
 
-/// `dreamvm_dist:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound
+/// `dreamvm_internal:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound
 /// connect primitive the `net_kernel` surrogate (`dreamvm_net_kernel.erl`) and
 /// the native `net_kernel` host route `net_kernel:connect_node/1` through.
 ///
@@ -1202,8 +1202,13 @@ pub fn drain_connect_requests_on(
 ///
 /// stability: internal -- VM plumbing behind the `net_kernel:connect_node/1`
 /// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
-#[bif(module = "dreamvm_dist", name = "connect_node", arity = 1, cost = 2)]
-pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Exception> {
+#[bif(
+    module = "dreamvm_internal",
+    name = "connect_node",
+    arity = 1,
+    cost = 2
+)]
+pub fn bif_dreamvm_internal_connect_node(node: Term) -> Result<NativeOutcome, Exception> {
     let ReprView::Atom(a) = node.view() else {
         return Err(Exception::badarg_no_interner());
     };

@@ -80,7 +80,7 @@ handle_call({is_auth, _Node}, _From, State) ->
 %% `request/1` calls `gen_server:call(net_kernel, {connect, normal, Node})`, so
 %% the connect lands here. OTP's `net_kernel` runs `setup/5` (the dist
 %% handshake) and replies `true`/`false`. DREAM owns the dist transport outside
-%% this gen_server, so we bridge to `dreamvm_dist:connect_node/1` -- a BIF that
+%% this gen_server, so we bridge to `dreamvm_internal:connect_node/1` -- a BIF that
 %% enqueues the dial for the daemon serve loop and TRAPS until it resolves,
 %% returning the same boolean. This makes `net_kernel:connect_node/1` and
 %% `net_adm:ping/1`'s explicit-connect callers DIAL a peer from inside the VM.
@@ -88,7 +88,7 @@ handle_call({is_auth, _Node}, _From, State) ->
 %% OTP reference: `lib/kernel/src/net_kernel.erl` `connect_node/1` ->
 %% `handle_call({connect, _, Node}, ...)` -> `setup/5`.
 handle_call({connect, _Type, Node}, _From, State) when is_atom(Node) ->
-    {reply, dreamvm_dist:connect_node(Node), State};
+    {reply, dreamvm_internal:connect_node(Node), State};
 %% `net_kernel:get_net_ticktime()` (OTP `lib/kernel/src/net_kernel.erl:465`):
 %%
 %%   get_net_ticktime() -> ticktime_res(request(ticktime)).

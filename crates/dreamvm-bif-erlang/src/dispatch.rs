@@ -475,14 +475,14 @@ impl BifTable {
         let Some(view) = self.entry_view(bif) else {
             return false;
         };
-        // Verified trapping BIFs registered in the inventory. `dreamvm_dist`'s
+        // Verified trapping BIFs registered in the inventory. `dreamvm_internal`'s
         // `connect_node/1` enqueues a `ConnectReq` and traps until the daemon
         // serve loop resolves the dial (`lifecycle.rs`). The `suspend_process` /
         // `resume_process` BIFs trap on a sibling-owning scheduler's ack when the
         // target is owned by another scheduler at N>1 (`process.rs`).
         matches!(
             (view.module, view.function, view.arity),
-            ("dreamvm_dist", "connect_node", 1)
+            ("dreamvm_internal", "connect_node", 1)
                 | ("erlang", "suspend_process", 1)
                 | ("erlang", "resume_process", 1)
                 | ("erts_internal", "suspend_process", 2)
@@ -1324,8 +1324,8 @@ mod tests {
         // never traps. The JIT keys its trapping-BIF reject on this predicate.
         let table = BifTable::new();
         let connect = table
-            .lookup("dreamvm_dist", "connect_node", 1)
-            .expect("dreamvm_dist:connect_node/1 must be registered");
+            .lookup("dreamvm_internal", "connect_node", 1)
+            .expect("dreamvm_internal:connect_node/1 must be registered");
         assert!(
             table.bif_may_trap(connect),
             "bif_may_trap must be true for the trapping connect_node/1"

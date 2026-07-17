@@ -30,9 +30,10 @@
 //! appear in the source scan. This catches registered BIFs that the attribute
 //! scan missed or that lack a tier.
 //!
-//! `dreamvm-logging` is not linked into xtask, so `dreamvm_internal:*` is
-//! covered by the source scan only. `dreamvm:*` and `dreamvm_dist:*` live in
-//! the linked `dreamvm-bif-erlang` registry.
+//! `dreamvm-logging` is not linked into xtask, so its `dreamvm_internal`
+//! verb is covered by the source scan only. `dreamvm:*` and
+//! `dreamvm-bif-erlang`'s `dreamvm_internal:connect_node/1` live in the
+//! linked registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
