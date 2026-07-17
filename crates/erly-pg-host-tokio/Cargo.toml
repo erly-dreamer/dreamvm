@@ -1,8 +1,9 @@
 [package]
 name = "erly-pg-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Tokio-runtime bridge for the substrate-generic pg scope host."
 
@@ -11,11 +12,11 @@ description = "Tokio-runtime bridge for the substrate-generic pg scope host."
 # docs/crates/erly-pg-host-tokio.md.
 
 [dependencies]
-erly-pg-host-core = { path = "../erly-pg-host-core" }
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-pg-host-core = { path = "../erly-pg-host-core", version = "0.1.0" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 
 [dev-dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

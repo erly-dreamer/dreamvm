@@ -1,25 +1,26 @@
 [package]
 name = "erly-erpc-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "erpc spawn-request host for erly-node-tokio."
 
 # Layer 8: depends on erly-node-tokio (layer 7). See docs/crates/erly-erpc-host-tokio.md.
 
 [dependencies]
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
-erly-otp-harness = { path = "../erly-otp-harness" }
-erly-rpc = { path = "../erly-rpc" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

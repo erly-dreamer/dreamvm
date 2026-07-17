@@ -1,8 +1,9 @@
 [package]
 name = "erly-net-kernel-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio client over the net_kernel query surface"
 
@@ -12,16 +13,16 @@ description = "Async tokio client over the net_kernel query surface"
 # See docs/crates/erly-net-kernel-tokio.md for scope and open questions.
 
 [dependencies]
-erly-net-kernel = { path = "../erly-net-kernel" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+erly-net-kernel = { path = "../erly-net-kernel", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

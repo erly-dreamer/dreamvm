@@ -1,8 +1,9 @@
 [package]
 name = "erly-ei-print"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Faithful port of OTP's ei_print_term -- formats an erly_etf::Term to the exact text erl_call prints for an RPC result."
 
@@ -12,8 +13,8 @@ description = "Faithful port of OTP's ei_print_term -- formats an erly_etf::Term
 # Public surface declared in docs/crates/erly-ei-print.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

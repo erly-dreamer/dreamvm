@@ -1,8 +1,9 @@
 [package]
 name = "erly-supervisor-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Blocking client over the supervisor query surface"
 
@@ -13,15 +14,15 @@ description = "Blocking client over the supervisor query surface"
 # guarantees, and open questions.
 
 [dependencies]
-erly-supervisor = { path = "../erly-supervisor" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-supervisor = { path = "../erly-supervisor", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }

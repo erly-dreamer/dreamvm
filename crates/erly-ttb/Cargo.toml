@@ -1,8 +1,9 @@
 [package]
 name = "erly-ttb"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Reader for OTP Trace Tool Builder (TTB) sessions: .ti files and per-node binary traces."
 
@@ -11,9 +12,9 @@ description = "Reader for OTP Trace Tool Builder (TTB) sessions: .ti files and p
 # Public surface declared in docs/crates/erly-ttb.md.
 
 [dependencies]
-erly-trace-events = { path = "../erly-trace-events" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
+erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

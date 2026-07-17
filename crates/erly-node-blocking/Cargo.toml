@@ -1,8 +1,9 @@
 [package]
 name = "erly-node-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Rust-side BEAM node (Mode B/C): listener, peer registry, mailboxes, dist acceptor."
 
@@ -13,44 +14,44 @@ description = "Rust-side BEAM node (Mode B/C): listener, peer registry, mailboxe
 # sequential drive loop at v0.1.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 # The NodeSubstrate seam (ADR 0034): the canonical home for the SendTarget /
 # LinkTarget / GenCallEnvelope / GenCallTag value types this crate re-exports,
 # and the trait this crate implements (`impl NodeSubstrate for Node`).
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 # Node-bound RPC client construction (`Node::start_rpc` returns `erly_rpc::Rpc`
 # bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
-erly-rpc = { path = "../erly-rpc" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 # Node-hosted `-blocking` families (`Node::start_X_blocking`, ADR 0025).
 # Layer 5, downward. Each `start_X_blocking` adds its family's dep here.
-erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking" }
-erly-code-blocking = { path = "../erly-code-blocking" }
-erly-cprof-blocking = { path = "../erly-cprof-blocking" }
-erly-eprof-blocking = { path = "../erly-eprof-blocking" }
-erly-file-blocking = { path = "../erly-file-blocking" }
-erly-fprof-blocking = { path = "../erly-fprof-blocking" }
-erly-global-blocking = { path = "../erly-global-blocking" }
-erly-instrument-blocking = { path = "../erly-instrument-blocking" }
-erly-msacc-blocking = { path = "../erly-msacc-blocking" }
-erly-net-kernel-blocking = { path = "../erly-net-kernel-blocking" }
-erly-pg-blocking = { path = "../erly-pg-blocking" }
-erly-port-info-blocking = { path = "../erly-port-info-blocking" }
-erly-process-info-blocking = { path = "../erly-process-info-blocking" }
-erly-supervisor-blocking = { path = "../erly-supervisor-blocking" }
-erly-sys-blocking = { path = "../erly-sys-blocking" }
-erly-system-info-blocking = { path = "../erly-system-info-blocking" }
-erly-trace-blocking = { path = "../erly-trace-blocking" }
+erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking", version = "0.1.0" }
+erly-code-blocking = { path = "../erly-code-blocking", version = "0.1.0" }
+erly-cprof-blocking = { path = "../erly-cprof-blocking", version = "0.1.0" }
+erly-eprof-blocking = { path = "../erly-eprof-blocking", version = "0.1.0" }
+erly-file-blocking = { path = "../erly-file-blocking", version = "0.1.0" }
+erly-fprof-blocking = { path = "../erly-fprof-blocking", version = "0.1.0" }
+erly-global-blocking = { path = "../erly-global-blocking", version = "0.1.0" }
+erly-instrument-blocking = { path = "../erly-instrument-blocking", version = "0.1.0" }
+erly-msacc-blocking = { path = "../erly-msacc-blocking", version = "0.1.0" }
+erly-net-kernel-blocking = { path = "../erly-net-kernel-blocking", version = "0.1.0" }
+erly-pg-blocking = { path = "../erly-pg-blocking", version = "0.1.0" }
+erly-port-info-blocking = { path = "../erly-port-info-blocking", version = "0.1.0" }
+erly-process-info-blocking = { path = "../erly-process-info-blocking", version = "0.1.0" }
+erly-supervisor-blocking = { path = "../erly-supervisor-blocking", version = "0.1.0" }
+erly-sys-blocking = { path = "../erly-sys-blocking", version = "0.1.0" }
+erly-system-info-blocking = { path = "../erly-system-info-blocking", version = "0.1.0" }
+erly-trace-blocking = { path = "../erly-trace-blocking", version = "0.1.0" }
 thiserror.workspace = true
 
 [dev-dependencies]
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
-erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-helpers"] }
+erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }

@@ -1,8 +1,9 @@
 [package]
 name = "erly-genserver-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "gen_server callback model for tokio async Rust-side BEAM processes hosted by erly-node-tokio."
 
@@ -13,11 +14,11 @@ description = "gen_server callback model for tokio async Rust-side BEAM processe
 # Surface declared in `docs/crates/erly-genserver-tokio.md`.
 
 [dependencies]
-erly-genserver-core = { path = "../erly-genserver-core" }
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-genserver-core = { path = "../erly-genserver-core", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]

@@ -1,8 +1,9 @@
 [package]
 name = "erly-rpc"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "OTP rpc:call / rpc:cast sans-io state machine for the erly toolbox."
 
@@ -11,9 +12,9 @@ description = "OTP rpc:call / rpc:cast sans-io state machine for the erly toolbo
 # and erly-erldist (DistMessage / DistEvent).
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-erldist = { path = "../erly-erldist" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"

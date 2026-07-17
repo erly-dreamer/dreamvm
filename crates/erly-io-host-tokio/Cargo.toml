@@ -1,8 +1,9 @@
 [package]
 name = "erly-io-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "io_protocol group-leader host for erly-node-tokio."
 
@@ -11,15 +12,15 @@ description = "io_protocol group-leader host for erly-node-tokio."
 # docs/crates/erly-io-host-tokio.md.
 
 [dependencies]
-erly-io-host-core = { path = "../erly-io-host-core" }
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-io-host-core = { path = "../erly-io-host-core", version = "0.1.0" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-etf = { path = "../erly-etf" }
-erly-otp-harness = { path = "../erly-otp-harness" }
-erly-rpc = { path = "../erly-rpc" }
-erly-symbols = { path = "../erly-symbols" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

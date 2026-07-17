@@ -1,8 +1,9 @@
 [package]
 name = "erly-anchor-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio client over the peer-side cleanup-on-disconnect primitive (erly-anchor)."
 
@@ -17,18 +18,18 @@ description = "Async tokio client over the peer-side cleanup-on-disconnect primi
 # and design notes.
 
 [dependencies]
-erly-anchor = { path = "../erly-anchor" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
-erly-companion-beams = { path = "../erly-companion-beams" }
+erly-anchor = { path = "../erly-anchor", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

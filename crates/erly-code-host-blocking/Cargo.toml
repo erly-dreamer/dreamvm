@@ -1,8 +1,9 @@
 [package]
 name = "erly-code-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "code_server host for erly-node-blocking: responds to peer code:get_object_code queries against a consumer-supplied module table."
 
@@ -10,11 +11,11 @@ description = "code_server host for erly-node-blocking: responds to peer code:ge
 # and erly-node-blocking (7). See docs/crates/erly-code-host-blocking.md.
 
 [dependencies]
-erly-code-host-core = { path = "../erly-code-host-core" }
-erly-node-blocking = { path = "../erly-node-blocking" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-code-host-core = { path = "../erly-code-host-core", version = "0.1.0" }
+erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }

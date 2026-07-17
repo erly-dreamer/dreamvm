@@ -1,8 +1,9 @@
 [package]
 name = "erly-etf"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Erlang external term format encode and decode for the erly toolbox."
 
@@ -21,7 +22,7 @@ description = "Erlang external term format encode and decode for the erly toolbo
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # Default features give us the miniz_oxide backend -- pure-Rust, no system
 # libz. Compressed-wrapper decoding is enabled by default per the scope
 # doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).

@@ -1,8 +1,9 @@
 [package]
 name = "erly-ets-snapshot"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Read-only parser for OTP ets:tab2file/2,3 snapshot files: typed header, object sequence, and optional trailer."
 
@@ -12,9 +13,9 @@ description = "Read-only parser for OTP ets:tab2file/2,3 snapshot files: typed h
 # docs/crates/erly-ets-snapshot.md.
 
 [dependencies]
-erly-disk-log = { path = "../erly-disk-log" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
+erly-disk-log = { path = "../erly-disk-log", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 thiserror = { workspace = true }
 # MD5 trailer verification per ADR 0013 (workspace hash-crate policy).
 md-5 = { workspace = true }

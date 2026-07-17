@@ -1,8 +1,9 @@
 [package]
 name = "erly-node-substrate-conformance"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "NodeSubstrate conformance suite and StubSubstrate test double."
 
@@ -12,10 +13,10 @@ description = "NodeSubstrate conformance suite and StubSubstrate test double."
 # `[dev-dependencies]` only.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 
 [dev-dependencies]
-erly-node-blocking = { path = "../erly-node-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }

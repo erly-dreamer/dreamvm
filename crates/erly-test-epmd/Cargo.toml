@@ -6,6 +6,7 @@ edition.workspace = true
 # docs and docs/crates/erly-test-epmd.md.
 publish = false
 license.workspace = true
+repository.workspace = true
 description = "Internal test infra: workspace EPMD coordinator (one epmd -daemon per preflight run)"
 
 # Deliberately dependency-free (std only). The coordinator spawns `epmd`

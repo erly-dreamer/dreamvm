@@ -1,8 +1,9 @@
 [package]
 name = "erly-io-lib"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Sans-io port of OTP io_lib output-formatting: format/fwrite (control sequences), write, and the ~p pretty path over erly_etf::Term."
 
@@ -13,8 +14,8 @@ description = "Sans-io port of OTP io_lib output-formatting: format/fwrite (cont
 # OTP io_lib:format/2 + io_lib:write/1 per ADR 0008.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

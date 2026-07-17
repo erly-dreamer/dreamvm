@@ -1,8 +1,9 @@
 [package]
 name = "erly-project-probe"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Subprocess adapter for erly-project: shells out to mix/rebar3/gleam for authoritative dependency trees."
 
@@ -11,5 +12,5 @@ description = "Subprocess adapter for erly-project: shells out to mix/rebar3/gle
 # Public surface declared in docs/crates/erly-project-probe.md.
 
 [dependencies]
-erly-project = { path = "../erly-project" }
+erly-project = { path = "../erly-project", version = "0.1.0" }
 thiserror = { workspace = true }

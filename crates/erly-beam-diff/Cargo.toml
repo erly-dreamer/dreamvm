@@ -1,8 +1,9 @@
 [package]
 name = "erly-beam-diff"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Structural diff over two compiled BEAM modules."
 
@@ -15,10 +16,10 @@ description = "Structural diff over two compiled BEAM modules."
 # docs/crates/erly-beam-diff.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-beam-format = { path = "../erly-beam-format" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"

@@ -1,8 +1,9 @@
 [package]
 name = "erly-erldist-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Synchronous TCP adapter for the erly-erldist distribution state machine (std-only, no async)."
 
@@ -12,13 +13,13 @@ description = "Synchronous TCP adapter for the erly-erldist distribution state m
 # See docs/crates/erly-erldist-blocking.md for scope, lifecycle, and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-erldist = { path = "../erly-erldist" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 # erly-rpc (same-layer DAG, layer 4, per ADR 0009) supplies the canonical
 # `is_badrpc` envelope detector used by the rex-probe health check.
-erly-rpc = { path = "../erly-rpc" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 md-5 = "0.10"
 if-addrs = { workspace = true }
 # nix provides POSIX eventfd / socketpair / select for the PipeWaker

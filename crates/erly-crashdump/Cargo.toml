@@ -1,8 +1,9 @@
 [package]
 name = "erly-crashdump"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "OTP erl_crash.dump reader for the erly toolbox."
 
@@ -20,7 +21,7 @@ description = "OTP erl_crash.dump reader for the erly toolbox."
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # base64 is used by the term decoder for heap binaries (`Yh<size>:<b64>`)
 # and the distributed-external term encoding (`E<size>:<b64>`).
 base64 = { workspace = true }

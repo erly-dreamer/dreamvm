@@ -1,8 +1,9 @@
 [package]
 name = "erly-trace-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio client for the OTP dbg tracer: recipe-driven, async-shaped TraceClient and TraceSession."
 
@@ -14,18 +15,18 @@ description = "Async tokio client for the OTP dbg tracer: recipe-driven, async-s
 # See docs/crates/erly-trace-tokio.md for scope and design notes.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-trace-events = { path = "../erly-trace-events" }
-erly-tracer-client = { path = "../erly-tracer-client" }
-erly-trace-blocking = { path = "../erly-trace-blocking" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
+erly-tracer-client = { path = "../erly-tracer-client", version = "0.1.0" }
+erly-trace-blocking = { path = "../erly-trace-blocking", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

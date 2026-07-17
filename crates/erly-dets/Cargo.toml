@@ -1,8 +1,9 @@
 [package]
 name = "erly-dets"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Read-only parser for OTP DETS v9 on-disk files (and mnesia disc_copies .DCD files)."
 
@@ -13,7 +14,7 @@ description = "Read-only parser for OTP DETS v9 on-disk files (and mnesia disc_c
 # erly-etf transitively brings erly-symbols (atoms, pids, etc.); we
 # do not depend on erly-symbols directly because no erly-dets type
 # names a erly-symbols identity type at the public surface.
-erly-etf = { path = "../erly-etf" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 md-5 = { workspace = true }
 
@@ -21,7 +22,7 @@ md-5 = { workspace = true }
 # erly-symbols is dev-only: the lookup tests construct Atom keys to
 # query fixtures. It is not a public-surface dependency (see the note
 # on [dependencies] above); nothing in erly-dets's API names it.
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }

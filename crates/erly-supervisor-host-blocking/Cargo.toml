@@ -1,8 +1,9 @@
 [package]
 name = "erly-supervisor-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Blocking-runtime bridge for the substrate-generic supervisor host."
 
@@ -13,11 +14,11 @@ description = "Blocking-runtime bridge for the substrate-generic supervisor host
 # Surface declared in `docs/crates/erly-supervisor-host-blocking.md`.
 
 [dependencies]
-erly-supervisor-host-core = { path = "../erly-supervisor-host-core" }
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-node-blocking = { path = "../erly-node-blocking" }
-erly-symbols = { path = "../erly-symbols" }
+erly-supervisor-host-core = { path = "../erly-supervisor-host-core", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }

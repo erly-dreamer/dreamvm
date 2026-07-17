@@ -1,8 +1,9 @@
 [package]
 name = "erly-disk-log"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Read-only parser for OTP disk_log internal-format halt-logs and wrap-logs (and mnesia .DCL transaction-log files)."
 
@@ -12,7 +13,7 @@ description = "Read-only parser for OTP disk_log internal-format halt-logs and w
 [dependencies]
 # erly-etf transitively brings erly-symbols (atoms etc. inside terms);
 # we depend only on erly-etf at the public surface.
-erly-etf = { path = "../erly-etf" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 # MD5 verification for large entries (>= MIN_MD5_TERM = 65528 bytes),
 # per ADR 0013 (workspace hash-crate policy).

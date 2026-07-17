@@ -1,8 +1,9 @@
 [package]
 name = "erly-tracer-client"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Live streaming adapter over erly-trace-events for dbg:trace_client(ip,...) sources."
 
@@ -11,5 +12,5 @@ description = "Live streaming adapter over erly-trace-events for dbg:trace_clien
 # Public surface declared in docs/crates/erly-tracer-client.md.
 
 [dependencies]
-erly-trace-events = { path = "../erly-trace-events" }
+erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
 thiserror = { workspace = true }

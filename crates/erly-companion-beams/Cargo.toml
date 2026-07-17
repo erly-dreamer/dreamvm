@@ -1,8 +1,9 @@
 [package]
 name = "erly-companion-beams"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Bundled erly_companion .beam matrix (one per supported peer-OTP major) for the erly toolbox."
 
@@ -15,6 +16,6 @@ description = "Bundled erly_companion .beam matrix (one per supported peer-OTP m
 # Surface declared in `docs/crates/erly-companion-beams.md`.
 
 [dependencies]
-erly-beam-format = { path = "../erly-beam-format" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

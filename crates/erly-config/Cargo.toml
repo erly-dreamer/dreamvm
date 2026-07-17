@@ -1,8 +1,9 @@
 [package]
 name = "erly-config"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Typed parser and structural validator for OTP sys.config / app.config / vm.args files."
 
@@ -10,9 +11,9 @@ description = "Typed parser and structural validator for OTP sys.config / app.co
 # Public surface declared in docs/crates/erly-config.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-erl-term = { path = "../erly-erl-term" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

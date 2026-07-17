@@ -1,8 +1,9 @@
 [package]
 name = "erly-pg-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "pg scope host for erly-node-blocking: join/leave/members with peer-broadcast."
 
@@ -10,11 +11,11 @@ description = "pg scope host for erly-node-blocking: join/leave/members with pee
 # and erly-node-blocking (7). See docs/crates/erly-pg-host-blocking.md.
 
 [dependencies]
-erly-pg-host-core = { path = "../erly-pg-host-core" }
-erly-node-blocking = { path = "../erly-node-blocking" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-pg-host-core = { path = "../erly-pg-host-core", version = "0.1.0" }
+erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 
 [dev-dependencies]
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

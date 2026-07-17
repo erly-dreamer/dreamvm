@@ -1,8 +1,9 @@
 [package]
 name = "erly-relup"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "View over Erlang .relup release-upgrade script term shapes."
 
@@ -13,10 +14,10 @@ description = "View over Erlang .relup release-upgrade script term shapes."
 # Public surface declared in docs/crates/erly-relup.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-appup = { path = "../erly-appup" }
-erly-erl-term = { path = "../erly-erl-term" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-appup = { path = "../erly-appup", version = "0.1.0" }
+erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

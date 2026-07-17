@@ -1,8 +1,9 @@
 [package]
 name = "erly-spec-lower"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Bridge lowering Erlang type syntax into the erly-types lattice."
 
@@ -15,18 +16,18 @@ description = "Bridge lowering Erlang type syntax into the erly-types lattice."
 # Public surface declared in docs/crates/erly-spec-lower.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # erly-etf carries the `BigInt` / `Sign` types embedded in
 # `erly_erl_ast::TypeExpr::BigInteger`; matching that variant faithfully
 # requires naming them. Tier 1, below every other dependency here.
-erly-etf = { path = "../erly-etf" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-spec = { path = "../erly-spec" }
-erly-types = { path = "../erly-types" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-spec = { path = "../erly-spec", version = "0.1.0" }
+erly-types = { path = "../erly-types", version = "0.1.0" }
 
 [dev-dependencies]
 # Real-fixture end-to-end test only: parse a committed OTP `.beam`'s Dbgi
 # chunk to abstract code so the lowering can run against forms from the
 # real compiler, not constructed input. Test-only; does not affect the
 # crate's layer (the public surface still starts from already-parsed AST).
-erly-beam-format = { path = "../erly-beam-format" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }

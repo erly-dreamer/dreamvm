@@ -1,8 +1,9 @@
 [package]
 name = "erly-trace-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Safe, recipe-driven blocking tracer for BEAM nodes (wraps the OTP `dbg` API)."
 
@@ -12,15 +13,15 @@ description = "Safe, recipe-driven blocking tracer for BEAM nodes (wraps the OTP
 # See docs/crates/erly-trace-blocking.md for scope, lifecycle, and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-trace-events = { path = "../erly-trace-events" }
-erly-tracer-client = { path = "../erly-tracer-client" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-trace-events = { path = "../erly-trace-events", version = "0.1.0" }
+erly-tracer-client = { path = "../erly-tracer-client", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }

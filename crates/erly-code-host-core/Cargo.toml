@@ -1,8 +1,9 @@
 [package]
 name = "erly-code-host-core"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Substrate-generic code_server host: serves get_object_code queries against a consumer-supplied module table via any NodeSubstrate."
 
@@ -11,12 +12,12 @@ description = "Substrate-generic code_server host: serves get_object_code querie
 # on a concrete Node. See docs/crates/erly-code-host-core.md.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }

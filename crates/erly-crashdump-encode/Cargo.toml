@@ -1,8 +1,9 @@
 [package]
 name = "erly-crashdump-encode"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "OTP erl_crash.dump text-format encoder for the erly toolbox (the inverse of erly-crashdump's reader)."
 
@@ -20,8 +21,8 @@ description = "OTP erl_crash.dump text-format encoder for the erly toolbox (the 
 serde = ["dep:serde", "erly-crashdump/serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-crashdump = { path = "../erly-crashdump" }
-erly-symbols = { path = "../erly-symbols" }
+erly-crashdump = { path = "../erly-crashdump", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # base64 mirrors the reader's term-text encoding for heap binaries
 # (`Yh<size>:<b64>`) and external-format payloads (`E<size>:<b64>`).
 base64 = { workspace = true }
@@ -31,4 +32,4 @@ serde = { workspace = true, optional = true }
 [dev-dependencies]
 # The round-trip tests parse fixtures via the reader, re-encode, and
 # re-parse to assert section/field fidelity.
-erly-crashdump = { path = "../erly-crashdump" }
+erly-crashdump = { path = "../erly-crashdump", version = "0.1.0" }

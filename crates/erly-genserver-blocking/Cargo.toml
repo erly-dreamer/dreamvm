@@ -1,8 +1,9 @@
 [package]
 name = "erly-genserver-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Thin blocking bridge over erly-genserver-core: adds run_drive_loop against erly-node-blocking's concrete Node."
 
@@ -13,15 +14,15 @@ description = "Thin blocking bridge over erly-genserver-core: adds run_drive_loo
 # Surface declared in `docs/crates/erly-genserver-blocking.md`.
 
 [dependencies]
-erly-genserver-core = { path = "../erly-genserver-core" }
-erly-node-blocking = { path = "../erly-node-blocking" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-genserver-core = { path = "../erly-genserver-core", version = "0.1.0" }
+erly-node-blocking = { path = "../erly-node-blocking", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 # The receive-timeout leg names `Pid` (the arm/cancel owner) in
 # `run_drive_loop`'s signature. Layer 1, below this crate's layer 8.
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 
 [dev-dependencies]
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-etf = { path = "../erly-etf" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }

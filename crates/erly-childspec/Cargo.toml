@@ -1,8 +1,9 @@
 [package]
 name = "erly-childspec"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Static extractor of supervisor child specs from Core Erlang Module values."
 
@@ -12,6 +13,6 @@ description = "Static extractor of supervisor child specs from Core Erlang Modul
 # docs/crates/erly-childspec.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-core-erlang = { path = "../erly-core-erlang" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-core-erlang = { path = "../erly-core-erlang", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }

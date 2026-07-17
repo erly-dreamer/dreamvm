@@ -1,8 +1,9 @@
 [package]
 name = "erly-erldist-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Tokio async adapter for the erly-erldist distribution state machine."
 
@@ -13,16 +14,16 @@ description = "Tokio async adapter for the erly-erldist distribution state machi
 # See docs/crates/erly-erldist-tokio.md for scope, lifecycle, and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-erldist = { path = "../erly-erldist" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf" }
-erly-otp-harness = { path = "../erly-otp-harness" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-rpc = { path = "../erly-rpc" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

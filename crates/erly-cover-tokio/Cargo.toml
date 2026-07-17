@@ -1,8 +1,9 @@
 [package]
 name = "erly-cover-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio client for BEAM native-path coverage (OTP 27+ JIT-level instrumentation via code:set_coverage_mode/1 et al)."
 
@@ -18,16 +19,16 @@ description = "Async tokio client for BEAM native-path coverage (OTP 27+ JIT-lev
 # and design notes.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-cover-blocking = { path = "../erly-cover-blocking" }
-erly-erldist = { path = "../erly-erldist" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-cover-blocking = { path = "../erly-cover-blocking", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

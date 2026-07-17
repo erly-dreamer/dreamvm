@@ -1,8 +1,9 @@
 [package]
 name = "erly-otp-harness"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Test-only harness for spawning ephemeral epmd + erl pairs in erly's real-OTP integration tests."
 
@@ -24,19 +25,19 @@ mock = []
 mock-tokio = ["mock", "dep:tokio"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking" }
-erly-companion-beams = { path = "../erly-companion-beams" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
 # Workspace EPMD coordinator (internal test infra): the `SHARED_EPMD`
 # init reads its port file to reuse one preflight-owned `epmd -daemon`
 # instead of spawning (and leaking) one per test binary.
-erly-test-epmd = { path = "../erly-test-epmd" }
+erly-test-epmd = { path = "../erly-test-epmd", version = "0.1.0" }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }
 
@@ -44,8 +45,8 @@ tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"],
 # Required by the with_tls realotp integration test (tests/with_tls.rs).
 # Dev-deps only: the layer rule applies to non-dev deps; erly-otp-harness
 # is excluded from the layer map, so check-layers does not fire on these.
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-erl-term = { path = "../erly-erl-term" }
+erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
+erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }

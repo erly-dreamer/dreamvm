@@ -1,8 +1,9 @@
 [package]
 name = "erly-cover-blocking"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ path + form-patch path)."
 
@@ -16,21 +17,21 @@ description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ 
 # path selection logic, and design notes.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-cover-types = { path = "../erly-cover-types" }
-erly-erldist = { path = "../erly-erldist" }
-erly-rpc = { path = "../erly-rpc" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking" }
-erly-cluster-fanout = { path = "../erly-cluster-fanout" }
-erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking" }
-erly-anchor = { path = "../erly-anchor" }
-erly-beam-format = { path = "../erly-beam-format" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-erl-rewrite = { path = "../erly-erl-rewrite" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-cover-types = { path = "../erly-cover-types", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
+erly-cluster-fanout = { path = "../erly-cluster-fanout", version = "0.1.0" }
+erly-dist-pool-blocking = { path = "../erly-dist-pool-blocking", version = "0.1.0" }
+erly-anchor = { path = "../erly-anchor", version = "0.1.0" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-erl-rewrite = { path = "../erly-erl-rewrite", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-companion-beams = { path = "../erly-companion-beams" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }

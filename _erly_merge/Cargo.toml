@@ -170,7 +170,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # Publishable by default: consumer crates -- including the consumable
 # test-support libraries (`erly-otp-harness`, `erly-node-substrate-
@@ -181,6 +181,7 @@ edition = "2024"
 # `erly-test-epmd` (erly's own EPMD test coordinator).
 publish = true
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/dreamvm/erly"
 rust-version = "1.88"
 
 [workspace.dependencies]

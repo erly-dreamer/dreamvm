@@ -1,8 +1,9 @@
 [package]
 name = "erly-cookie"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Erlang authentication-cookie reader for the erly toolbox."
 
@@ -14,7 +15,7 @@ description = "Erlang authentication-cookie reader for the erly toolbox."
 
 [dependencies]
 rand = { workspace = true }
-erly-symbols = { path = "../erly-symbols" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 
 [dev-dependencies]
 tempfile = "3"

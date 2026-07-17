@@ -1,8 +1,9 @@
 [package]
 name = "erly-types-stdlib"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "OTP stdlib type-signature corpus over the erly-types lattice."
 
@@ -18,5 +19,5 @@ description = "OTP stdlib type-signature corpus over the erly-types lattice."
 # docs/crates/erly-types-stdlib.md).
 
 [dependencies]
-erly-types = { path = "../erly-types" }
-erly-symbols = { path = "../erly-symbols" }
+erly-types = { path = "../erly-types", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

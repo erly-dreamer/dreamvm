@@ -1,8 +1,9 @@
 [package]
 name = "erly-elixir-spec"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Typed view over Elixir @spec / @type / @callback declarations."
 
@@ -12,15 +13,15 @@ description = "Typed view over Elixir @spec / @type / @callback declarations."
 # (TermDescription). See docs/crates/erly-elixir-spec.md.
 
 [dependencies]
-erly-elixir-dbgi = { path = "../erly-elixir-dbgi" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-spec = { path = "../erly-spec" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-elixir-dbgi = { path = "../erly-elixir-dbgi", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-spec = { path = "../erly-spec", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-beam-format = { path = "../erly-beam-format" }
-erly-elixir-dbgi = { path = "../erly-elixir-dbgi" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-symbols = { path = "../erly-symbols" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-elixir-dbgi = { path = "../erly-elixir-dbgi", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }

@@ -1,8 +1,9 @@
 [package]
 name = "erly-supervisor-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Tokio-runtime bridge for the substrate-generic supervisor host."
 
@@ -13,12 +14,12 @@ description = "Tokio-runtime bridge for the substrate-generic supervisor host."
 # `docs/crates/erly-supervisor-host-tokio.md`.
 
 [dependencies]
-erly-supervisor-host-core = { path = "../erly-supervisor-host-core" }
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-symbols = { path = "../erly-symbols" }
+erly-supervisor-host-core = { path = "../erly-supervisor-host-core", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
 [dev-dependencies]
-erly-etf = { path = "../erly-etf" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

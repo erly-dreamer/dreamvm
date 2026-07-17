@@ -1,8 +1,9 @@
 [package]
 name = "erly-erldist-tls-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "TLS adapter for the erly-erldist distribution state machine (tokio async, rustls transport)."
 
@@ -15,11 +16,11 @@ description = "TLS adapter for the erly-erldist distribution state machine (toki
 # See docs/crates/erly-erldist-tls-tokio.md for scope, lifecycle, open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
 # Pure-Rust TLS. `ring` feature chosen over the default `aws-lc-rs` to avoid
 # the C compile step; simpler and sufficient for the distribution use case.
 # Must match the rustls version used by tokio-rustls.
@@ -31,10 +32,10 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness" }
-erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0" }
+erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 if-addrs = { workspace = true }
 # rcgen for in-memory cert generation in unit tests.

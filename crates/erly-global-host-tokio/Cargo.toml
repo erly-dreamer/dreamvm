@@ -1,8 +1,9 @@
 [package]
 name = "erly-global-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Tokio-runtime bridge for the substrate-generic global name registry."
 
@@ -13,10 +14,10 @@ description = "Tokio-runtime bridge for the substrate-generic global name regist
 # `docs/crates/erly-global-host-tokio.md`.
 
 [dependencies]
-erly-global-host-core = { path = "../erly-global-host-core" }
-erly-node-tokio = { path = "../erly-node-tokio" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-global-host-core = { path = "../erly-global-host-core", version = "0.1.0" }
+erly-node-tokio = { path = "../erly-node-tokio", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

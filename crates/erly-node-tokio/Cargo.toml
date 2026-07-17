@@ -1,8 +1,9 @@
 [package]
 name = "erly-node-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio BEAM node: peer registry, async mailboxes, dist connections, per-peer tasks."
 
@@ -14,17 +15,17 @@ description = "Async tokio BEAM node: peer registry, async mailboxes, dist conne
 # Surface declared in docs/crates/erly-node-tokio.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
-erly-rpc = { path = "../erly-rpc" }
+erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance", version = "0.1.0" }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

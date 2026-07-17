@@ -5,6 +5,7 @@ edition.workspace = true
 # INTERNAL build-time task runner -- never a published library.
 publish = false
 license.workspace = true
+repository.workspace = true
 description = "Repository maintenance commands for the erly workspace"
 
 [dependencies]
@@ -31,17 +32,17 @@ base64 = { workspace = true }
 # in-process (beam -> abstract code -> SpecDb -> lattice types) and emits
 # the resulting types as builder source. Build-time only; xtask is not in
 # the runtime layer DAG (check-layers validates runtime crates only).
-erly-beam-format = { path = "../erly-beam-format" }
-erly-erl-ast = { path = "../erly-erl-ast" }
-erly-spec = { path = "../erly-spec" }
-erly-spec-lower = { path = "../erly-spec-lower" }
-erly-types = { path = "../erly-types" }
-erly-symbols = { path = "../erly-symbols" }
+erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
+erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
+erly-spec = { path = "../erly-spec", version = "0.1.0" }
+erly-spec-lower = { path = "../erly-spec-lower", version = "0.1.0" }
+erly-types = { path = "../erly-types", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # The gen-ei-print-oracle generator builds a curated Term corpus and
 # encodes each term to ETF hex (the bytes fed to the real ei_print_term
 # via the C probe). Build-time only.
-erly-etf = { path = "../erly-etf" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 # The `test-epmd start`/`stop` subcommands and the `preflight` bracket
 # wrap this internal test-infra coordinator crate (one `epmd -daemon` per
 # preflight run). Build-time only.
-erly-test-epmd = { path = "../erly-test-epmd" }
+erly-test-epmd = { path = "../erly-test-epmd", version = "0.1.0" }

@@ -1,8 +1,9 @@
 [package]
 name = "erly-mnesia"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Read-only reader for an offline mnesia data directory (schema.DAT, .DCD, .DCL, disc_only_copies .DAT)."
 
@@ -11,10 +12,10 @@ description = "Read-only reader for an offline mnesia data directory (schema.DAT
 # Public surface declared in docs/crates/erly-mnesia.md.
 
 [dependencies]
-erly-dets = { path = "../erly-dets" }
-erly-disk-log = { path = "../erly-disk-log" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
+erly-dets = { path = "../erly-dets", version = "0.1.0" }
+erly-disk-log = { path = "../erly-disk-log", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

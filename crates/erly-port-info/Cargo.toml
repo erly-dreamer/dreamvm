@@ -1,8 +1,9 @@
 [package]
 name = "erly-port-info"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Sans-io codec for erlang:ports/0, erlang:port_info/1,2"
 
@@ -13,13 +14,13 @@ description = "Sans-io codec for erlang:ports/0, erlang:port_info/1,2"
 # and open questions.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-rpc = { path = "../erly-rpc" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 # The differential oracle (tests/oracle.rs) deserializes the committed
 # oracle TOML and decodes captured BIF replies via erly-etf. See ADR 0008.
 serde = { workspace = true, features = ["derive"] }

@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "erly-anchor"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-companion-beams",
  "erly-epmd-blocking",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "erly-anchor-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-anchor",
  "erly-companion-beams",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "erly-app-resource"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-term",
  "erly-etf",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "erly-app-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "erly-app-runtime-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-runtime",
  "erly-epmd-blocking",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "erly-app-runtime-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-runtime",
  "erly-erldist",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "erly-appup"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-term",
  "erly-etf",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "erly-beam-diff"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-erl-ast",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "erly-beam-disasm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-etf",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "erly-beam-format"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "erly-behaviours"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-erl-ast",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "erly-boot-script"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "erly-childspec"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-core-erlang",
  "erly-etf",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-runtime",
  "erly-code",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-erldist",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster-fanout"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-dist-pool-blocking",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster-mutate"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-code",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster-strategy"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd",
  "erly-epmd-blocking",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cluster-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cluster",
  "erly-erldist",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-code",
  "erly-epmd-blocking",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-code-host-core",
  "erly-epmd-blocking",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-code-host-core",
  "erly-etf",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-server-model"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "proptest",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "erly-code-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-code",
  "erly-erldist",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "erly-companion-beams"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-etf",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "erly-config"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-term",
  "erly-etf",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cookie"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "rand 0.9.4",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "erly-core-erlang"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cover"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cover-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-anchor",
  "erly-beam-format",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cover-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cover-blocking",
  "erly-erldist",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cover-types"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-rewrite",
  "erly-symbols",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cprof"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cprof-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cprof",
  "erly-erldist",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "erly-cprof-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-cprof",
  "erly-cprof-blocking",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "erly-crashdump"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "criterion 0.8.2",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "erly-crashdump-encode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "erly-crashdump",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dets"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dialect"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "erly-disk-log"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "md-5",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dist-pool-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "erly-dist-pool-types",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dist-pool-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "console-subscriber",
  "erly-dist-pool-types",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dist-pool-types"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "thiserror",
@@ -1167,11 +1167,11 @@ dependencies = [
 
 [[package]]
 name = "erly-edoc"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "erly-ei-print"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "erly-ei-term"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "erly-elixir-dbgi"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-etf",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "erly-elixir-quoted"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-source",
  "tree-sitter",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "erly-elixir-spec"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-elixir-dbgi",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "erly-epmd"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1233,21 +1233,21 @@ dependencies = [
 
 [[package]]
 name = "erly-epmd-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd",
 ]
 
 [[package]]
 name = "erly-epmd-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd",
 ]
 
 [[package]]
 name = "erly-epmd-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd",
  "erly-epmd-host-core",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "erly-epmd-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd",
  "nix",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "erly-eprof"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "proptest",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "erly-eprof-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-eprof",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "erly-eprof-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-eprof",
  "erly-eprof-blocking",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erl-ast"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-etf",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erl-rewrite"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-erl-ast",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erl-term"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-tls-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-tls-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "erly-epmd-tokio",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "erly-epmd-tokio",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erpc-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "erly-epmd-blocking",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erpc-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist-blocking",
  "erly-etf",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "erly-etf"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
  "erly-symbols",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "erly-ets-snapshot"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-disk-log",
  "erly-etf",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "erly-exdoc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-source",
  "tree-sitter",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "erly-file"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "erly-file-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "erly-file-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "erly-file-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-file",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "erly-file-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-file",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "erly-fprof"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "erly-fprof-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "erly-fprof-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "erly-genserver-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "erly-genserver-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "erly-genserver-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-genserver-core",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "erly-gleam-cache"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "capnp",
  "proptest",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-global-host-core",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "erly-global-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "erly-inet-opts"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "erly-instrument"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "erly-instrument-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "erly-instrument-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "erly-io-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "erly-io-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-io-lib",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "erly-io-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist-blocking",
  "erly-etf",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "erly-io-lib"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "erly-mnesia"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-dets",
  "erly-disk-log",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "erly-msacc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "erly-msacc-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "erly-msacc-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "erly-net-kernel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-inet-opts",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "erly-net-kernel-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "erly-net-kernel-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "erly-node-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-runtime-blocking",
  "erly-code-blocking",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "erly-node-substrate"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "erly-node-substrate-conformance"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "erly-node-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "erly-otp-harness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-runtime-blocking",
  "erly-companion-beams",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "erly-persistent-term"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "erly-persistent-term-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "erly-persistent-term-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "erly-pg-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "erly-port-info"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "erly-port-info-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "erly-process-info"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "erly-process-info-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "erly-process-info-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "erly-project"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "erly-project-lock"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-term",
  "erly-etf",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "erly-project-probe"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-project",
  "thiserror",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "erly-release"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-app-resource",
  "erly-appup",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "erly-relup"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-appup",
  "erly-erl-term",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "erly-rpc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "erly-rpc-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "erly-rpc-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "erly-source"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rowan",
  "tree-sitter",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "erly-spec"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erl-ast",
  "erly-etf",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "erly-spec-lower"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-beam-format",
  "erly-erl-ast",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor-host-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor-host-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "erly-supervisor-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion 0.8.2",
  "proptest",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "erly-sys"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "erly-sys-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "erly-sys-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "erly-system-info"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-otp-harness",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "erly-system-info-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "erly-system-info-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2568,11 +2568,11 @@ dependencies = [
 
 [[package]]
 name = "erly-test-epmd"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "erly-trace-blocking"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "erly-trace-events"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "erly-trace-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
@@ -2617,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "erly-tracer-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-trace-events",
  "thiserror",
@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "erly-ttb"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -2639,7 +2639,7 @@ dependencies = [
 
 [[package]]
 name = "erly-types"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
  "erly-symbols",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "erly-types-stdlib"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "erly-types",
@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "cargo_metadata",

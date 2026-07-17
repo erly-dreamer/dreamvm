@@ -1,8 +1,9 @@
 [package]
 name = "erly-cluster-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Async tokio client over erly-cluster::Session for BEAM cluster introspection. Pairs with erly-cluster-blocking."
 
@@ -16,17 +17,17 @@ description = "Async tokio client over erly-cluster::Session for BEAM cluster in
 # See docs/crates/erly-cluster-tokio.md for scope and open questions.
 
 [dependencies]
-erly-cluster = { path = "../erly-cluster" }
-erly-erldist = { path = "../erly-erldist" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio" }
-erly-rpc = { path = "../erly-rpc" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
-erly-net-kernel = { path = "../erly-net-kernel" }
-erly-global = { path = "../erly-global" }
+erly-cluster = { path = "../erly-cluster", version = "0.1.0" }
+erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
+erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-net-kernel = { path = "../erly-net-kernel", version = "0.1.0" }
+erly-global = { path = "../erly-global", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock-tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

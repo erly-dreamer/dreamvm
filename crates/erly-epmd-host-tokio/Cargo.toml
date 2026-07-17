@@ -1,8 +1,9 @@
 [package]
 name = "erly-epmd-host-tokio"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Tokio TCP listener driving the EPMD host daemon."
 
@@ -10,11 +11,11 @@ description = "Tokio TCP listener driving the EPMD host daemon."
 # sibling of erly-epmd-tokio. See docs/crates/erly-epmd-host-tokio.md.
 
 [dependencies]
-erly-epmd-host-core = { path = "../erly-epmd-host-core" }
+erly-epmd-host-core = { path = "../erly-epmd-host-core", version = "0.1.0" }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-epmd = { path = "../erly-epmd" }
-erly-epmd-tokio = { path = "../erly-epmd-tokio" }
+erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
+erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

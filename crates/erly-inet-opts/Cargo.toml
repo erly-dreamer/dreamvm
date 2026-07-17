@@ -1,8 +1,9 @@
 [package]
 name = "erly-inet-opts"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Typed sans-io model of Erlang inet socket options for the erly toolbox."
 
@@ -17,8 +18,8 @@ description = "Typed sans-io model of Erlang inet socket options for the erly to
 # `docs/crates/erly-inet-opts.md`.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -1,8 +1,9 @@
 [package]
 name = "erly-erl-term"
-version = "0.0.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Parser for the file:consult/1-acceptable subset of Erlang source text into erly_etf::Term values."
 
@@ -11,8 +12,8 @@ description = "Parser for the file:consult/1-acceptable subset of Erlang source 
 # erly-etf (Term). Public surface declared in docs/crates/erly-erl-term.md.
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 num-bigint = { workspace = true }
 thiserror = { workspace = true }
 
