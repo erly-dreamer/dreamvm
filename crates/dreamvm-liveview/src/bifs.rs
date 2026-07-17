@@ -7,8 +7,9 @@
 //! (`sources/dreamvm_liveview_adapter.erl`) and by the verified wire
 //! contract in `docs/design/rust-liveview.md`.
 
-use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
+use dreamvm_native::bif::{Exception, Term, bif};
 use dreamvm_native::codec::OwnedTerm;
+use dreamvm_native::env::EnvOps;
 
 use crate::registry::{ViewRegistration, lookup};
 use crate::view::unknown_view;

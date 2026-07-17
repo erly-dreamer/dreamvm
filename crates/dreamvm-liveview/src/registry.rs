@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use dreamvm_native::bif::{EnvOps, Term};
+use dreamvm_native::bif::Term;
 use dreamvm_native::codec::{OwnedTerm, TermRef};
+use dreamvm_native::env::EnvOps;
 use dreamvm_native::prelude::Decode;
 
 use crate::event::{LiveEvent, Payload};

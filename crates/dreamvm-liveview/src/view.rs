@@ -3,8 +3,9 @@
 
 use std::time::Duration;
 
-use dreamvm_native::bif::{EnvOps, Exception, Term};
+use dreamvm_native::bif::{Exception, Term};
 use dreamvm_native::codec::{ConvError, OwnedTerm};
+use dreamvm_native::env::EnvOps;
 use dreamvm_native::prelude::{Decode, Encode};
 use dreamvm_native::process::atom;
 
