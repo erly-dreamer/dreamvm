@@ -1580,17 +1580,27 @@ fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exceptio
 /// OTP: `lib/kernel/src/gen_udp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
 pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
-    // Validate length argument shape (must be non-negative integer), then
-    // discard it (UDP recv always returns a full datagram regardless).
-    match length_term.view() {
-        ReprView::Int(n) if n >= 0 => {}
-        _ => return Err(badarg()),
-    }
-
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        // The public gen_udp clause is guarded by is_port(Socket).
+        _ => return Err(Exception::function_clause_no_interner()),
     };
+
+    // Length is retained only for API compatibility, but prim_inet still
+    // validates the driver command's unsigned 32-bit field. The public recv/2
+    // clause separately requires an integer, so a non-integer is
+    // function_clause while an out-of-range integer reaches the driver as
+    // {error, einval}.
+    let valid_length = match length_term.view() {
+        ReprView::Int(n) => (0..=i64::from(u32::MAX)).contains(&n),
+        ReprView::BigInt(_) => false,
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    if !valid_length {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
@@ -1657,20 +1667,33 @@ pub fn bif_udp_recv_3(
     length_term: Term,
     timeout_term: Term,
 ) -> Result<NativeOutcome, Exception> {
-    match length_term.view() {
-        ReprView::Int(n) if n >= 0 => {}
-        _ => return Err(badarg()),
-    }
-
-    let timeout_ms: Option<u64> = match timeout_term.view() {
-        ReprView::Int(n) if n >= 0 => Some(n as u64),
-        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
-        _ => return Err(badarg()),
-    };
-
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+        // Unlike recv/2, the public recv/3 clause guards only Socket. Length
+        // and Timeout are validated by prim_inet and therefore answer einval.
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+
+    let valid_length = matches!(
+        length_term.view(),
+        ReprView::Int(n) if (0..=i64::from(u32::MAX)).contains(&n)
+    );
+    if !valid_length {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
+
+    // prim_inet accepts finite timeouts in 0..16#ffffffff (exclusive upper
+    // bound), plus infinity. Invalid terms are driver-level einval values.
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if (0..i64::from(u32::MAX)).contains(&n) => Some(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
+        }
     };
 
     let res = match lookup_udp(&rref) {
@@ -4549,6 +4572,50 @@ mod tests {
             "einval",
             "recv/3 on an active socket is einval: {r3:?}"
         );
+
+        let _ = bif_udp_close_1_inner(sock);
+    }
+
+    /// `recv/2` has an integer guard in `gen_udp`, while `recv/3` leaves
+    /// Length and Timeout validation to `prim_inet`. Out-of-range driver
+    /// fields are `{error, einval}`; only the public `recv/2` type guard raises
+    /// `function_clause`.
+    #[test]
+    fn udp_recv_argument_errors_match_public_and_driver_boundaries() {
+        let rt = rt();
+        let _g = rt.enter();
+        let sock = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open passive socket"),
+        );
+
+        for length in [int(-1), int(i64::from(u32::MAX) + 1)] {
+            let result = term_of(
+                bif_udp_recv_2_inner(sock.clone(), length).expect("invalid integer is a value"),
+            );
+            assert_eq!(error_reason_atom(&result), "einval");
+        }
+
+        let exception = bif_udp_recv_2_inner(sock.clone(), atom_term("nope"))
+            .expect_err("non-integer recv/2 length must function-clause");
+        assert!(
+            matches!(exception.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "function_clause")
+        );
+
+        for (length, timeout) in [
+            (int(-1), int(0)),
+            (atom_term("nope"), int(0)),
+            (int(i64::from(u32::MAX) + 1), int(0)),
+            (int(0), int(-1)),
+            (int(0), atom_term("nope")),
+            (int(0), int(i64::from(u32::MAX))),
+        ] {
+            let result = term_of(
+                bif_udp_recv_3_inner(sock.clone(), length, timeout)
+                    .expect("invalid recv/3 fields are values"),
+            );
+            assert_eq!(error_reason_atom(&result), "einval");
+        }
 
         let _ = bif_udp_close_1_inner(sock);
     }

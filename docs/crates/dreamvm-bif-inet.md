@@ -133,6 +133,13 @@ Other targets reject enabled ancillary receive options and non-empty
 `gen_udp:send/5` control lists with `{error, einval}`; they do not accept an
 option whose receive path cannot deliver the requested values.
 
+`gen_udp:connect/3` connects the host datagram socket as well as recording the
+default peer for `send/2`. The host therefore discards datagrams from other
+peers in both passive and active modes, as OTP specifies. UDP receive lengths
+do not truncate datagrams, but the inet-driver argument boundary still accepts
+only its unsigned 32-bit length field. `recv/2` retains its public integer
+guard; `recv/3` reports invalid lengths and timeouts as `{error, einval}`.
+
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`
 options pass through to `setsockopt(2)` and `getsockopt(2)`.
