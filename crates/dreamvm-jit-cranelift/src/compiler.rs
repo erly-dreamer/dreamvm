@@ -14897,10 +14897,11 @@ mod tests {
     /// could silently corrupt the next compile, so the only sound choice is
     /// to degrade every subsequent compile on this thread to interpreter.
     ///
-    /// Production code poisons the compiler by triggering a real
-    /// `JITModule::finalize_definitions` panic (the x86_64 PC-rel32 overflow
-    /// under ASLR + parallel load). That panic is a runtime placement
-    /// limitation we cannot reproduce deterministically in a unit test, so
+    /// Production code poisons the compiler on a real
+    /// `JITModule::finalize_definitions` panic. The historical trigger (the
+    /// x86_64 PC-rel32 overflow under ASLR + parallel load) is closed by the
+    /// contiguous arena reservation, and no remaining trigger can be
+    /// reproduced deterministically in a unit test, so
     /// [`JitCompiler::poison_for_test`] flips the flag directly -- the flag
     /// is private and the transition is otherwise only set inside
     /// [`JitCompiler::compile_function_with_ext`] when
