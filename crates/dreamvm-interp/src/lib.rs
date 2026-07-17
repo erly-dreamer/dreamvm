@@ -21301,7 +21301,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let step = match result {
                     NativeOutcome::Return(value) => {
                         self.process.x_regs[0] = value;
-                        // HOP 14 MINT-SITE tag: when `erlang:monitor/3` just
+                        // Mint-site trace: when `erlang:monitor/3` just
                         // returned a ref that got registered as a demonitor-class
                         // alias (`alias_monitors_out`), name the gen.erl CALLER
                         // function (`function_at_ip` at the call site) so the
@@ -24948,7 +24948,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         if let Some(msg) = peeked {
-            // HOP 12 loop_rec-grain: when an alias-holder scans a message that IS
+            // When an alias-holder scans a message that is
             // an alias-reply tuple, log the scan floor + whether the peeked ref is
             // one it holds. This distinguishes a save_ptr-skip (the scan never
             // peeks the reply's slot) from a match-fail (peeks it but the pattern
@@ -24975,7 +24975,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
             }
-            // HOP 15 loop_rec trajectory: for an alias-holder, log the scan floor,
+            // For an alias-holder, log the scan floor,
             // the physical slot peeked, the dst register loop_rec stores into, and
             // the peeked shape. Correlated with the MIS-REMOVE line this pins the
             // save_ptr trajectory across the mint->pre-park window: whether the
@@ -25059,7 +25059,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // refcount bump+drop per consumed message.
             let caller_erl_pid = self.process.pid.inner();
 
-            // HOP 11 alias-reply timeline CONSUME: X[0] holds the matched message
+            // Alias-reply timeline consume: X[0] holds the matched message
             // (LoopRec stored it there). If it is a `{[alias|Ref], _}` gen:call
             // reply, record the consume against its ref -- the save_ptr here is
             // the matched index (the scan floor the receive resolved to). A
@@ -25080,7 +25080,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
-            // HOP 12 DOWN-branch test: when an alias-holder consumes a
+            // When an alias-holder consumes a
             // `{'DOWN', Ref, ...}` message for an alias it still holds in
             // `alias_monitors_out`, log it. If the orphaned ref's owner leaves its
             // gen:call via this branch (consuming the DOWN as a MESSAGE), the
@@ -25100,7 +25100,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
 
-            // HOP 12 exit-path pin: log EVERY consume by a process that still holds
+            // Log every consume by a process that still holds
             // gen:call aliases, tagged with the consumed message's shape. This
             // exposes what a leaking gen:call actually matched-out when it left its
             // receive (a wrong alias reply? a DOWN? a non-alias message?), keyed on
@@ -25136,7 +25136,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
-            // HOP 15 mis-removal detector: `remove_message` consumes the message
+            // Mis-removal detector: `remove_message` consumes the message
             // at the SAVE POINTER (`consume_current_msg_token` ->
             // `first_message_index_from(save_ptr)`), trusting that `save_ptr`
             // still addresses the message `LoopRec` matched into X[0]. If the term
@@ -25282,18 +25282,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Returns WaitingForMessage so the scheduler can park the self.process.
     /// The `start` label is the LoopRec instruction to resume at.
     /// Opcode helper for [`Instruction::Wait`] (extracted iter 42 Stage 2).
-    /// HOP 12 receive-resume seam instrument. When the running process parks in
+    /// Receive-resume trace. When the running process parks in
     /// (or times out of) a `receive` while it still holds one or more ACTIVE
     /// gen:call aliases (`alias_monitors_out` non-empty -> mid-`gen:call`), emit a
     /// standalone, pruning-immune line naming the held ref(s), the pid, the event
-    /// `tag`, and an ip. This is the datum HOP 11's 5-event instrument could not
-    /// surface: whether a gen:call OWNER parks holding the orphaned ref and by
+    /// `tag`, and an ip. This reveals whether a gen:call owner parks holding the
+    /// orphaned ref and by
     /// what path it leaves the receive. A receive-timeout logs `rcv-timeout`; a
     /// re-park (non-matching wake) logs `rcv-park`; the eventual demonitor logs
     /// `demon`; a match logs the timeline consume. Correlate by ref in the sink.
     /// Zero-cost when the alias trace is off (one relaxed load, early return).
     /// Resolve a `module:function/arity` label for an ip in `self.cur_module`,
-    /// for the HOP 14 receive/consume instruments (names ip 388/450/1476 so the
+    /// for the receive/consume instruments (names the instruction so the
     /// abandoned-do_call receive is identified). Only called under the trace gate.
     fn alias_trace_mfa_at(cur_module: &DreamModule, ip: usize) -> String {
         match cur_module.function_at_ip(ip) {
@@ -28083,13 +28083,13 @@ enum DrainOutcome {
 ///
 /// OTP source: `handle_exit_signal` / `convert_prepared_down_message` and the
 /// link/monitor signal handlers in `erl_proc_sig_queue.c`.
-/// HOP 11 alias-reply timeline: recognise the OTP `gen:call` reply tag
+/// Recognise the OTP `gen:call` reply tag
 /// `{[alias|Ref], _}` in a matched-out message and return its `Ref`. The reply a
 /// `gen_server:call` waits on is a 2-tuple whose first element is the improper
 /// cons `[alias | Mref]` (`gen.erl` sends `Tag ! {Tag, Reply}` with
 /// `Tag = [alias | Mref]`). Any other shape returns `None`. Only called while the
 /// `alias_trace` gate is on.
-/// HOP 12: recognise a `{'DOWN', Ref, Type, Object, Reason}` monitor-DOWN mailbox
+/// Recognise a `{'DOWN', Ref, Type, Object, Reason}` monitor-DOWN mailbox
 /// message and return its `Ref`. Used to test whether a gen:call owner leaves its
 /// receive via the DOWN branch (consuming the DOWN as a message) without the
 /// `{alias,demonitor}` auto-deactivation running. Only called under the trace gate.
@@ -28112,7 +28112,7 @@ fn extract_down_ref(term: &Term) -> Option<erly_symbols::Ref> {
     }
 }
 
-/// HOP 14: a compact one-token shape of a consumed message, so the trace names
+/// A compact one-token shape of a consumed message, so the trace names
 /// WHAT a leaking `gen:do_call/4` receive actually matched out (a clause-A
 /// `{Mref, Reply}` plain-monitor reply vs some other tuple) without dumping the
 /// whole term. Only called under the alias trace gate on the non-alias arm.
@@ -28219,7 +28219,7 @@ fn drain_signals(
             Some(item) => item,
         };
 
-        // HOP 11 alias-reply timeline capture: stash the alias ref of an
+        // Alias-reply timeline capture: stash the alias ref of an
         // `AliasMsg` we are about to convert/drop so we can record the
         // receiver-side event AFTER the slot settles (with the post-fold
         // save_ptr / mailbox length). `(ref, converted)`; only built while the
@@ -28413,7 +28413,7 @@ fn drain_signals(
                 object,
                 reason,
             } => {
-                // HOP 11: record a DOWN drained for this monitor/alias ref, so a
+                // Record a DOWN drained for this monitor/alias ref, so a
                 // captured orphan timeline shows whether the caller's gen:call
                 // took the DOWN branch (which OTP deactivates the alias on).
                 if dreamvm_resources::alias_trace::enabled() {
@@ -28860,7 +28860,7 @@ fn drain_signals(
             return Err(InterpError::DeferredMessageBuildYielded { reductions });
         }
 
-        // HOP 11: record the receiver-side alias event now that the slot has
+        // Record the receiver-side alias event now that the slot has
         // settled -- the post-fold save_ptr and mailbox length are the state the
         // parked selective receive will scan against on resume.
         if let Some((alias, converted)) = alias_trace_capture {

@@ -1,15 +1,4 @@
-//! Nested selective-receive save-pointer fidelity (serving-flip HOP 9).
-//!
-//! # The candidate this guards
-//!
-//! The serving core-scale flip (`serving_steal_enabled()`) has been blocked for
-//! eight hops by a ~1/36k `{timeout,{gen_server,call,...}}` orphan under `+S N`
-//! work-stealing. Hops 1-8 exhausted the scheduler / inbox-primitive / cross-
-//! scheduler-delivery space (alias routing #161/#172/#173, receive-scan/wakeup
-//! loom G/H, the save_ptr-after-fold tail theorem, the producer stale-home-wake
-//! path, and a 320k-migration real-thread rig). The last concrete modeled
-//! candidate is a DIFFERENT layer: the interpreter's NESTED selective-receive
-//! save-pointer save/restore.
+//! Nested selective-receive save-pointer fidelity.
 //!
 //! # The nested gen:call shape
 //!
@@ -17,9 +6,7 @@
 //! gen:call, which parks in an INNER selective receive. A message that matches
 //! the OUTER pattern but arrives -- and is SKIPPED -- while the process is in the
 //! inner receive must be matched by the OUTER receive when it resumes, never
-//! orphaned to a later receive. That is the exact live symptom: a gen:call reply
-//! delivered correctly, then skipped by the resumed outer scan and mis-routed to
-//! `handle_info` ~27ms late.
+//! orphaned to a later receive.
 //!
 //! # OTP semantics being matched (erl_message.c)
 //!

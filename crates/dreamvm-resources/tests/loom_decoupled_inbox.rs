@@ -615,24 +615,20 @@ fn coresidency_flip_mixed_message_then_signal_stays_ordered() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario G: the LOST-WAKEUP / scan-re-arm race (#168). A receiver PARKED in a
-// selective receive (save_ptr at the mailbox tail) whose ONLY re-scan trigger is
-// a cross-scheduler WAKE, racing a concurrent producer stage + wake.
+// Scenario G: a parked receiver races a concurrent producer stage + wake. Its
+// only re-scan trigger is the cross-scheduler wake, so the test must not finish
+// with an unconditional ingest that would hide a lost notification.
 //
 // Scenarios A-F prove the fold's ORDER (FIFO / no-loss / arrival position). None
 // of them model the receive-WAKEUP interleaving: they always finish with an
 // UNCONDITIONAL final `ingest()` + scan, which masks a lost wakeup (the message
 // is found because the harness rescans regardless, not because a wake drove it).
 //
-// The #168 defect surfaced under +S4 steal-on serving as a `gen_server:call`
-// reply correctly delivered to the owner's mailbox (at `save_ptr == tail`, once)
-// yet SKIPPED by the owner's selective-receive scan and only seen ~27ms later in
-// `handle_info` (`docs/perf/experiments/serving-multisched-stall.md`
-// "ROOT-CAUSE CORRECTION"). The hypothesised mechanism is an INGEST-vs-WAKE
-// ordering hole: a parked receiver re-scans ONLY when a wake re-enters its
-// scheduler slot, so if a staged message's wake is dropped (or published before
-// the stage is visible), the parked scan never re-runs and the message is
-// orphaned until an unrelated later wake.
+// This model was added while investigating the multi-scheduler serving stall.
+// That incident ultimately came from an incorrect monitor-liveness decision,
+// not a lost wake, but the ordering property remains required independently:
+// if a staged message's wake is dropped or published before the stage is
+// visible, a parked scan has no reason to run again.
 //
 // This models that path faithfully against the REAL delivery ordering DREAM uses:
 //
@@ -693,8 +689,7 @@ fn parked_receive_always_rescans_staged_message_on_wake() {
         // A parked receiver is re-run EXACTLY when a wake was posted for it (the
         // wake_eligible + pending_wakeups path). GATED on a pending wake: if the
         // sender's wake was lost, the parked scan never re-runs and `found` stays
-        // false -- which is precisely the #168 orphaned-reply failure this asserts
-        // against. Staging-before-wake guarantees the wake is still pending here.
+        // false. Staging-before-wake guarantees the wake is still pending here.
         if !found && wake.swap(false, Ordering::AcqRel) {
             inbox.ingest();
             if inbox.try_receive(matches).is_some() {
@@ -705,8 +700,7 @@ fn parked_receive_always_rescans_staged_message_on_wake() {
         assert!(
             found,
             "a staged + woken message must be found by the parked receiver's next \
-             wake-driven scan -- never skipped to a later receive (the #168 \
-             lost-wakeup / scan-re-arm defect)",
+             wake-driven scan -- never skipped to a later receive",
         );
     });
 }
@@ -717,7 +711,7 @@ fn parked_receive_always_rescans_staged_message_on_wake() {
 // staged -- with no surviving wake to re-run the parked scan. The message is
 // stranded and the assertion fires. This documents that the stage-before-wake
 // ordering (`post_wake` posting the wake AFTER the producer stage) is load-
-// bearing, not incidental -- exactly the property the #168 fix must preserve.
+// bearing, not incidental.
 //
 // `#[should_panic]`: loom explores the losing interleaving and the same
 // `found` assertion inside fails, so the model panics as expected.

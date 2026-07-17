@@ -1,29 +1,6 @@
-//! Reference reply-tag term-equality under the live cross-process copy path
-//! (serving-flip HOP 10).
+//! Reference reply-tag equality through the real cross-process copy path.
 //!
-//! # The candidate this guards
-//!
-//! The serving core-scale flip (`serving_steal_enabled()`) has been blocked for
-//! nine hops by a ~1/36k `{timeout,{gen_server,call,...}}` orphan under `+S N`
-//! work-stealing. Hops 1-9 proved -- with deterministic strand tests, loom
-//! scenarios G/H, a 320k-migration real-thread fault-injection rig, and a real
-//! `.beam` nested-receive fixture -- that the orphaned reply is DELIVERED,
-//! correctly ROUTED to the right owner, SCANNABLE at the save pointer, and that
-//! the migration WAKEUP fires. Every one of those slices modelled or asserted
-//! the delivery/routing/scan/wakeup machinery.
-//!
-//! NONE of them tested the one remaining, logically-primary link: does the
-//! delivered `[alias|Ref]` reply tag actually term-EQUAL (`=:=`) the parked
-//! `receive` pattern's `Ref` after that reference has travelled through the live
-//! copy path? Loom scenario G modelled a generic "staged message" and ASSUMED
-//! the pattern match; the real-thread rig used a synthetic receiver, not a real
-//! `receive`-clause ref match. If the reference's internal representation
-//! diverged across ANY copy -- a re-stamped creation, a re-packed id array, a
-//! normalised-vs-expanded repr -- the `=:=` in the caller's `receive` would fail
-//! and the reply would be orphaned to the `after` clause: the EXACT symptom
-//! (delivered + scannable + woken, but not consumed = not matched).
-//!
-//! # The gen:call reply-tag round trip, reproduced
+//! # The gen:call reply-tag round trip
 //!
 //! A `gen_server:call` reference makes a round trip between process heaps: the
 //! caller mints it, sends it in the request (one cross-process `copy_into` deep
@@ -58,9 +35,9 @@
 //!   ref_reply_match:probe_plain/0     -> ok
 //!   ref_reply_match:probe_alias_tag/0 -> done
 //!
-//! A reference-representation divergence under copy would leave the caller's
+//! A reference-representation divergence under copy leaves the caller's
 //! `receive` scanning past the reply: the fixture's `after 2000 -> orphaned`
-//! clause fires and the probe returns `orphaned` (the RED symptom).
+//! clause fires and the probe returns `orphaned`.
 
 use dreamvm_term::Term;
 use dreamvm_test_harness::Harness;
@@ -97,8 +74,7 @@ fn bare_ref_reply_tag_matches_the_parked_receive_pattern_after_copy() {
 
 /// The EXACT live gen:call reply-tag shape `[alias|Ref]` matches the caller's
 /// `receive {[alias|Ref], R}` pattern after the reference made the round trip:
-/// the reply is consumed (`done`), not orphaned. This is the term shape the nine
-/// prior hops assumed matched but never exercised through a real ref pattern.
+/// the reply is consumed (`done`), not orphaned.
 #[test]
 fn alias_tagged_reply_matches_the_parked_receive_pattern_after_copy() {
     assert_eq!(

@@ -3677,8 +3677,8 @@ pub(crate) fn monitor_setup(
                 // (authoritative post-migration) has a live entry for it. Without
                 // this branch the `is_alive`/`monitor` fall-through below fires a
                 // SPURIOUS `noproc` DOWN for a live process: under serving steal-on
-                // this is the `gen:do_call/4` alias-leak orphan
-                // (`serving-multisched-stall.md` HOP 15) -- the do_call's freshly
+                // this caused the `gen:do_call/4` alias-leak orphan described in
+                // `serving-multisched-stall.md` -- the do_call's freshly
                 // minted `{alias,demonitor}` alias is abandoned to the bogus DOWN,
                 // never demonitored, and the target's real reply orphans to
                 // `handle_info`. The routed `Monitor` records `monitors_in` on the
@@ -4234,12 +4234,11 @@ pub fn demonitor_impl(
         false
     };
 
-    // HOP 12 receive-resume seam: log the gen:call-exit demonitor for THIS ref
+    // Log the gen:call-exit demonitor for this ref
     // BEFORE remove_alias fires, standalone (pruning-immune). `was_active`
     // reports whether the caller still held the monitor; the resolve below
     // reports whether the alias was still registered at demonitor time -- the
-    // datum that resolves whether the orphan's gen:call ever exited via
-    // demonitor for its ref (HOP 11's open contradiction).
+    // datum that reveals whether the orphan's gen:call exited via demonitor.
     if dreamvm_resources::alias_trace::enabled() {
         let alias_in_table = table.resolve_alias(&erl_ref).is_some();
         dreamvm_resources::alias_trace::record_exit_event(
@@ -9237,7 +9236,7 @@ fn shim_unalias_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Nati
         if let Some(owner) = table.resolve_alias(&erl_ref)
             && &owner == caller_erl
         {
-            // HOP 12: standalone, pruning-immune unalias exit event.
+            // Standalone, pruning-immune unalias exit event.
             if dreamvm_resources::alias_trace::enabled() {
                 dreamvm_resources::alias_trace::record_exit_event(
                     "unalias",

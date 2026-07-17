@@ -1485,8 +1485,7 @@ fn initialize_runtime_support() {
         }
     });
 
-    // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply
-    // timeline capture when requested.
+    // Arm the optional per-ref alias-reply timeline capture.
     dreamvm_resources::alias_trace::init_from_env();
 
     // Composition root for the optional S7 Cranelift leaf JIT (ADR 0009).

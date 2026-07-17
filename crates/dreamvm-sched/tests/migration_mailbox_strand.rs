@@ -117,8 +117,8 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
 /// A CONSUMING receiver: a bare `receive` that removes the matched message and
 /// returns it (exiting the process). Unlike [`recv_loop_module`] (which peeks and
 /// re-parks forever), this proves the parked scan was RE-ARMED and actually
-/// consumed the delivered reply -- the observable the #168 candidate-(a)
-/// transit-window question hinges on. (The `cross_sched_bare_receive_wakeup.rs`
+/// consumed the delivered reply -- the observable the migration-transit
+/// question hinges on. (The `cross_sched_bare_receive_wakeup.rs`
 /// `receive_return` shape.)
 fn recv_consume_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atoms
@@ -404,11 +404,11 @@ fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
     );
 }
 
-/// #168 serving-stall candidate (a) -- the transit window must RE-ARM the parked
-/// receive scan, not merely land the reply in the mailbox.
+/// The migration transit window must re-arm the parked receive scan, not merely
+/// land the reply in the mailbox.
 ///
 /// The existing strand tests prove the racing reply REACHES `P`'s mailbox. But the
-/// #168 orphan symptom is a reply that is delivered correctly yet the parked
+/// failure of interest is a reply that is delivered correctly yet the parked
 /// selective `receive` never consumes it (it surfaces late in `handle_info`). So a
 /// mailbox-presence assertion is necessary-but-not-sufficient: the load-bearing
 /// question is whether `install_migration`'s re-ingest + `pending_wakeups.push`
@@ -487,8 +487,8 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
                 .collect();
             panic!(
                 "the parked receive scan was NOT re-armed across the migration transit \
-                 window: receiver still {:?} with mailbox {stranded:?} (the #168 orphaned \
-                 reply -- delivered but never consumed)",
+                 window: receiver still {:?} with mailbox {stranded:?} (reply delivered \
+                 but never consumed)",
                 proc.status,
             );
         }
@@ -496,7 +496,7 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
 }
 
 /// Assert a consuming receiver `p` woke, consumed its reply, and exited off `sched`
-/// -- the #168 re-arm observable. A still-resident `p` is RED: the wakeup was lost
+/// -- the re-arm observable. A still-resident `p` is a failure: the wakeup was lost
 /// and the reply is stranded in its mailbox.
 fn assert_consumed_and_exited(sched: &Scheduler, p: &ErlPid, ctx: &str) {
     match sched.process_table().get(p) {
@@ -513,16 +513,15 @@ fn assert_consumed_and_exited(sched: &Scheduler, p: &ErlPid, ctx: &str) {
                 .collect();
             panic!(
                 "{ctx}: the parked receive scan was NOT re-armed -- receiver still {:?} \
-                 with mailbox {stranded:?} (the #168 orphaned reply: delivered but never \
-                 consumed)",
+                 with mailbox {stranded:?} (reply delivered but never consumed)",
                 proc.status,
             );
         }
     }
 }
 
-/// #168 serving-stall HOP 6 -- the DECOUPLED-PRODUCER stale-home-wake path the
-/// per-scheduler-inbox strand tests above do NOT exercise.
+/// The decoupled-producer stale-home-wake path that the per-scheduler-inbox
+/// strand tests above do not exercise.
 ///
 /// Production N>1 delivery does not route a `CrossSchedSignal::Send` onto the
 /// owner's inbox; it STAGES the message into the owner's migration-stable
@@ -1026,8 +1025,8 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     assert_eq!(demonitors[0].ref_, request_ref);
 }
 
-/// #168 HOP 6 -- the stale-home wake targets a home the owner has since LEFT
-/// ENTIRELY (a mid-hop of a two-step migration), the strongest mis-target the
+/// The stale-home wake targets a home the owner has since left entirely (a
+/// mid-point of a two-step migration), the strongest mis-target the
 /// two-scheduler harness can drive.
 ///
 /// The owner lives on THIEF, then migrates THIEF -> VICTIM (back toward the origin).
@@ -1038,7 +1037,7 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
 /// VICTIM) and re-route the wake there, so the receiver still wakes and consumes. A
 /// stale-home wake that is dropped (applied locally against the absent pid) or
 /// mis-buffered as an inbound migration arrival would strand the reply -- RED, the
-/// #168 orphan shape.
+/// orphaned-reply shape.
 #[test]
 fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
     let (mut scheds, placement) = two_schedulers();

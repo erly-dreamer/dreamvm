@@ -307,8 +307,8 @@ impl EtsRegistry {
         // `ets:whereis`/`all`/`info` (`tid_term_for`). Under the `unsafe-arena`
         // flip a plain `Term::reference` boxes it non-atomic `Rc`, so two
         // schedulers concurrently clone/drop it and race the refcount -> a
-        // premature free + heap-use-after-free (ASan-confirmed 2026-07-03,
-        // `docs/perf/experiments/serving-multisched-stall.md`; the freed box
+        // premature free + heap-use-after-free (ASan-confirmed; see the
+        // off-heap ownership section in `serving-multisched-stall.md`; the freed box
         // reused with a garbage length manifested as a ~3PB alloc abort). Mint
         // Detach it before either shared store sees it so the box is ATOMIC
         // (`Arc`) and its complete closure is heap-independent. The detached

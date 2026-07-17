@@ -1,11 +1,11 @@
-//! R6 serving steal-ON saturation correctness gate / repro (#153).
+//! Serving steal-on saturation correctness gate.
 //!
 //! The +S4 saturation gate that decides whether the serving path can flip to
 //! steal-on-idle. Boots a dist-less serving daemon at `+S4` with
 //! `DREAM_SERVING_STEAL=on` (the opt-in the daemon exposes for exactly this
 //! measurement) and drives 32 concurrent pipelined-saturation WebSocket clients.
 //!
-//! ## Status: ACTIVE gate -- serving steal-on FLIPPED (2026-07-05, HOP 15)
+//! ## Status
 //!
 //! This gate now PASSES and is no longer `#[ignore]`d: the ADR 0022 alias
 //! cross-scheduler reply-routing seam is repaired. The residual misroute was a
@@ -18,9 +18,9 @@
 //! authoritative inbox directory, not the pure resolver) makes monitoring a
 //! live-but-migrated pid route cross-scheduler instead of noproc-ing. On a quiet
 //! box this gate is deterministically clean (0 misroutes, ~15-17k cross-scheduler
-//! migrations/run, 5/5), so `serving_steal_enabled()` now defaults ON. Root-cause
-//! trail: `docs/perf/experiments/serving-multisched-stall.md` HOP 15. Run it
-//! with:
+//! migrations/run, 5/5), so `serving_steal_enabled()` now defaults ON. The
+//! [root-cause note](../../../docs/perf/experiments/serving-multisched-stall.md)
+//! explains the routing invariant. Run the gate with:
 //!
 //! ```text
 //! just acceptance-fixtures   # once
@@ -49,7 +49,7 @@
 //! `#![cfg(acceptance)]`. Built via `just acceptance` (sets `RUSTFLAGS=--cfg
 //! acceptance` + provisions the release binary + ebins); a plain `cargo test`
 //! compiles this to an empty binary. It runs in the default acceptance sweep now
-//! that the serving steal-on flip has landed (HOP 15). The starter returns a
+//! that migrated-monitor routing is directory-authoritative. The starter returns a
 //! clean SKIP when the acceptance ebins or release binary are absent.
 #![cfg(acceptance)]
 
@@ -80,7 +80,7 @@ const MISROUTE_SIGNATURE: &str = "received unexpected message in handle_info";
 
 /// The downstream cascade of a misrouted `gen_server:call` reply: a stray reply
 /// lands on the default `logger` handler, which crashes and is removed. A SECOND,
-/// independent witness of the same #168 defect -- it can surface even in the rare
+/// independent witness of the same routing defect -- it can surface even in the rare
 /// run where the `handle_info` warning is filtered, so the gate treats a nonzero
 /// count of EITHER signature as a hard failure (belt-and-suspenders against a
 /// vacuous pass on a partially-captured log).
@@ -178,9 +178,8 @@ fn serving_saturation_steal_on_no_stall_and_migrates() {
         0,
         "gate (a) NO misroute: the daemon log shows {misroutes} misrouted gen_call \
          reply(ies) (`{MISROUTE_SIGNATURE} ...`) and {removed_handlers} \
-         `{REMOVED_HANDLER_SIGNATURE}` logger crash(es) -- the #168 selective-receive \
-         / cross-scheduler-wakeup seam is orphaning a delivered reply under steal-on \
-         serving. This is the flip blocker. Log tail:\n{}",
+         `{REMOVED_HANDLER_SIGNATURE}` logger crash(es) -- a gen_call reply was \
+         orphaned under steal-on serving. Log tail:\n{}",
         log_tail(&log, 30)
     );
 

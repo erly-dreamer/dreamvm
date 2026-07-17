@@ -2,20 +2,12 @@
 //!
 //! # Why this exists
 //!
-//! The serving steal-flip orphan (`docs/perf/experiments/serving-multisched-stall.md`)
-//! is a ~1/36k migration-gated lost-wakeup that seven prior investigation "hops"
-//! could not reproduce in any single-stepped strand test or exhaustive `loom`
-//! model. HOP 7's decisive lesson was that `loom`'s memory model *abstracts away
-//! the real timing* -- a bare-`AtomicBool` cut went falsely RED, and the real
-//! `Mutex`-backed channel was green. So a race that lives in genuine real-thread
-//! timing is invisible to those tools.
-//!
-//! This module is the instrument HOP 8 uses to hunt it: named injection points at
-//! the exact seams the prior hops flagged (cross-scheduler stage-vs-wake,
-//! migration transit, the status-flip-vs-wake TOCTOU). A real-thread stress rig
-//! turns each point's "intensity" up to force the losing interleaving frequently
-//! (turn 1/36k into ~1/10), so a real orphan surfaces deterministically enough to
-//! root-cause.
+//! The multi-scheduler serving-stall investigation needed to distinguish a real
+//! timing race from behavior already ruled out by strand tests and `loom`
+//! models. This module names the cross-scheduler stage/wake, migration-transit,
+//! and status/wake seams so a real-thread stress test can widen them without
+//! changing control flow. The serving incident ultimately came from monitor
+//! routing, but these hooks remain useful guards for the nearby ordering rules.
 //!
 //! # Zero-cost when off
 //!
@@ -37,8 +29,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// The seams a real-thread race can hide in, each corresponding to a suspect
-/// point the prior hops named. The `usize` discriminant indexes [`INTENSITY`].
+/// Scheduler seams where a real-thread race can hide. The `usize` discriminant
+/// indexes [`INTENSITY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Point {
@@ -46,20 +38,19 @@ pub enum Point {
     /// receiver's migration-stable producer but BEFORE the payload-free `Wake` is
     /// posted to the receiver's resolved home. Widening this lets the receiver
     /// migrate (its directory home change) in the gap, so the `Wake` targets a
-    /// stale home -- HOP 6's stale-home-wake window, at real-thread scale.
+    /// stale home.
     AfterStageBeforeWake = 0,
     /// In the migration handoff, AFTER the victim packed the process out of its
     /// tables (removed from V) but BEFORE the thief installs it (install on T).
     /// Widening this stretches the transit window during which the process is
     /// resident in NEITHER table, so a racing reply + wake must be buffered /
-    /// forwarded correctly -- HOP 5's transit candidate, at real-thread scale.
+    /// forwarded correctly.
     MigrationTransit = 1,
     /// In `drain_table_signal_wakeups`, AFTER a parked target's status is flipped
     /// `Waiting -> Runnable` but BEFORE `pool.wake` enqueues it. Widening this
     /// exposes any window where a concurrent thread observes the `Runnable` status
     /// yet the pid is not on the run queue (the wedge class), or re-packs / re-homes
-    /// the target between the flip and the enqueue -- HOP 7's status-vs-wake TOCTOU,
-    /// at real-thread scale.
+    /// the target between the flip and the enqueue.
     AfterStatusFlipBeforeWake = 2,
     /// In the `Wake`-drain arm, BEFORE `ingest` folds the producer into the mailbox.
     /// Widening this lets a stage land (or a migration complete) between the wake
@@ -83,7 +74,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// negative-control test can prove the real-thread rig has TEETH: if arming this
 /// makes orphans appear, the rig genuinely detects the class; a green rig with a
 /// swallowing control that still finds nothing would be vacuous. It is the
-/// real-thread analogue of HOP 7's loom `#[should_panic]` swallowed-flip control.
+/// real-thread analogue of the loom `#[should_panic]` swallowed-wake control.
 static SWALLOW_MIGRATION_WAKES: AtomicBool = AtomicBool::new(false);
 
 /// Per-point spin intensity. `INTENSITY[p]` spin-iterations (each a `spin_loop` +

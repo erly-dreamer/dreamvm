@@ -59,7 +59,7 @@ mod on {
 
     /// Whether the gate is on. One relaxed load; call BEFORE building any key/event.
     ///
-    /// Feature-gated (HOP 15): with `alias-trace` OFF (the shipped default) this is a
+    /// With `alias-trace` OFF (the shipped default) this is a
     /// compile-time `false`, so `#[inline(always)]` folds every `if enabled()` call
     /// site to `if false` and LLVM eliminates the whole block at -O -- the record
     /// hooks are then unreferenced and stripped at link (nm-verified hook-free on the
@@ -300,16 +300,16 @@ mod on {
         }
     }
 
-    /// HOP 12 receive-resume seam: standalone, PRUNING-IMMUNE line for a
-    /// gen:call-exit event (demonitor / unalias) or a send-side alias resolve.
+    /// Standalone, pruning-immune line for a gen:call-exit event (demonitor /
+    /// unalias) or a send-side alias resolve.
     ///
     /// Unlike [`record_deactivate`] / [`record_down`] (which append to an in-flight
     /// ref's timeline ONLY, and so are invisible once a consume prunes the entry),
     /// this writes a standalone `# <tag> <ref> ...` line straight to the sink,
     /// tagged with the canonical [`fmt_ref`] so the orphaned ref can be
     /// cross-referenced across the WHOLE run -- including events that happen AFTER
-    /// the timeline entry was consumed/pruned. This is exactly the datum the HOP 11
-    /// 5-event instrument could not surface: whether the owner's gen:call demonitored
+    /// the timeline entry was consumed/pruned. This reveals whether the owner's
+    /// gen:call demonitored
     /// (or unaliased) THIS ref at all, and if so whether the alias was still in the
     /// table at that moment. Correlate by grepping the ref id in the sink.
     pub fn record_exit_event(tag: &str, alias: &ErlRef, detail: &str) {
@@ -322,7 +322,7 @@ mod on {
         ));
     }
 
-    /// HOP 14 MINT-SITE tag: an `erlang:monitor(_, _, [{alias, demonitor}])` alias
+    /// Mint-site tag: an `erlang:monitor(_, _, [{alias, demonitor}])` alias
     /// was just minted, naming the gen.erl CALLER function so the orphaned ref's
     /// mint API is confirmed from real-daemon data (not inferred). The `mfa` is the
     /// caller's `{Module, Function, Arity}` string resolved via `function_at_ip` at
@@ -330,8 +330,7 @@ mod on {
     /// vs `gen:do_send_request/3` (asynchronous, returns the ReqId and runs on).
     /// Standalone, pruning-immune line keyed on the ref (like [`record_exit_event`])
     /// so the mint survives the consume-prune and can be grepped for the orphaned
-    /// ref across the whole run. This is the datum that names the FIFTH abandon path
-    /// (HOP 12/13 left the mint API as the only live lead).
+    /// ref across the whole run.
     pub fn record_mint(alias: &ErlRef, by: &str, mfa: &str) {
         emit_line(&format!(
             "# {:<8} {} at={}us by={by} mint_site={mfa}",
@@ -341,7 +340,7 @@ mod on {
         ));
     }
 
-    /// HOP 15 MIS-REMOVAL detector: `remove_message` consumes the message at the
+    /// Mis-removal detector: `remove_message` consumes the message at the
     /// SAVE POINTER, relying on the invariant that `save_ptr` still addresses the
     /// message `LoopRec` matched into `X[0]`. When the term that WILL be removed does
     /// not match the term `X[0]` holds, `save_ptr` moved between the match and the
@@ -507,7 +506,7 @@ mod on {
                 "  * NO monitor DOWN drained for this ref -- the caller did NOT leave gen:call via the DOWN branch."
             );
         }
-        // Alias deactivation timing relative to convert -- the HOP 3 candidate (b) test.
+        // Alias deactivation timing relative to conversion.
         let deactiv = events.iter().find(|e| e.kind == "deactiv");
         match (deactiv, convert) {
             (None, _) => {

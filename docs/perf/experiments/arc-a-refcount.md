@@ -31,9 +31,10 @@ because atoms/literals stay atomic. VALIDATE any change with `mscheduler_stress`
 `ets_stress` under ASan. A FIFTH, permanent slice covers the process-independent
 STATIC stores that the stress rigs never reach: `trace_config_uaf` (cpu_topology /
 error_logger / system_logger / system_monitor / system_profile) -- three of those
-were shipped raw-box UB found via this rig (2026-07-03, the third strike of the
-stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
-("THIRD STRIKE") for the recipe + before/after; the rig is
+were shipped raw-box UB found via this rig (2026-07-03, the third confirmed
+stored-term-outlives-arena defect). See
+[Off-heap ownership findings](serving-multisched-stall.md#off-heap-ownership-findings)
+for the rule and recipe; the rig is
 `docs/perf/rigs/trace_config_uaf.escript`.
 - **FOURTH source (2026-07-09, JIT-shim static cache):** `shim_store_bool`
   (`dreamvm-jit-cranelift`) cached its `true`/`false` result terms in
@@ -41,7 +42,7 @@ stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
   NON-atomic `Rc` box), then handed `.clone()`s to every scheduler thread that
   JIT-ran a boolean guard. Concurrent `store_register` clone/drop across
   schedulers raced the non-atomic refcount -> premature free -> UAF. This is the
-  static-store class again, but a JIT path the `trace_config_uaf` rig (BIF/config
+static-store class again, but a JIT path the `trace_config_uaf` rig (BIF/config
   stores) never reaches; it surfaced only under a JIT-heavy multi-scheduler
   macro-workload (`dreamvm mix compile`, ~1-in-5 aborts: `malloc(): unaligned
   tcache chunk` / SIGSEGV / wrong-value compiler crashes). Fix: build the cached

@@ -2436,7 +2436,7 @@ mod tests {
 
     #[test]
     fn convert_behind_a_parked_save_pointer_stays_scannable() {
-        // #168 serving-stall candidate (b): an in-place signal->message fold whose
+        // An in-place signal->message fold whose
         // slot the suspended selective `receive` has ALREADY parked past must pull
         // the save pointer back to the converted message, exactly as an EEP-76
         // priority insert does (`priority_insert_resets_a_parked_save_pointer`).
@@ -2532,8 +2532,8 @@ mod tests {
 
     #[test]
     fn convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr() {
-        // The tail theorem (why candidate (b) is not the LIVE #168 orphan): in the
-        // real interp every scan point (`op_loop_rec`/`op_wait`) drains signals
+        // In the live interpreter flow, every scan point
+        // (`op_loop_rec`/`op_wait`) drains signals
         // BEFORE it peeks, and `ingest` folds a cross-scheduler arrival at the TAIL
         // (an ordinary message via `push_message`, a signal via `push_signal`;
         // a priority message folds to the front but self-corrects the pointer).
@@ -2543,7 +2543,7 @@ mod tests {
         // This models that live ordering: a selective receive parks (no signals
         // present), THEN the reply is staged into the producer and ingested (tail),
         // THEN drained + converted. The converted reply sits at save_ptr and is
-        // found -- byte-identical whether or not the candidate-(b) fold correction
+        // found -- byte-identical whether or not the defensive fold correction
         // fires (it does not, index == save_ptr).
         let mut ib = Inbox::new();
         ib.push_message(int(1), MsgToken::Undefined);

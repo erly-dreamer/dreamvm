@@ -112,7 +112,8 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 **DONE.** The gate passed and `serving_steal_enabled()` now defaults ON. The last
 correctness bug was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
 monitor target (monitor routing trusted the pure `id%N` resolver over the inbox
-directory -- `experiments/serving-multisched-stall.md` HOP 15); fixed by
+directory; see the
+[root-cause note](experiments/serving-multisched-stall.md#root-cause)); fixed by
 directory-authoritative monitor routing. `crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`
 is un-`#[ignore]`d and is now a permanent regression guard (5/5 deterministic).
 Measured scale-out (steal-on default, powersave-locked box): +S1 1584 -> +S4 7562
@@ -174,8 +175,8 @@ validation set, and the serve-loop `disable_steal()` can be dropped ON MAIN.
 
 **Arena-UAF completeness slice (run alongside, the periodic arc-A check):** the
 serving + ETS + monitor/profile ASan matrix -- see
-`experiments/serving-multisched-stall.md` "completeness" sections and
-`rigs/trace_config_uaf.escript`. The cross-node dist ASan slice remains
+[Off-heap ownership findings](experiments/serving-multisched-stall.md#off-heap-ownership-findings)
+and `rigs/trace_config_uaf.escript`. The cross-node dist ASan slice remains
 cluster-gated.
 
 ---

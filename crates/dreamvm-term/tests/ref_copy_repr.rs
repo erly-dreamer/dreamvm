@@ -1,13 +1,8 @@
-//! Reference representation faithfulness under `copy_into` (serving-flip HOP 10).
+//! Reference representation faithfulness under `copy_into`.
 //!
 //! # What this pins
 //!
-//! The serving core-scale flip has been blocked for nine hops by a ~1/36k
-//! gen_server:call reply orphan under `+S N` work-stealing. Every hop proved the
-//! delivery / routing / scan / wakeup machinery robust; NONE tested whether the
-//! delivered `[alias|Ref]` reply tag still term-EQUALS (`=:=`) the parked
-//! `receive` pattern's `Ref` after the reference travelled through the live copy
-//! path. The gen:call reference is copied on every cross-process hop (request in,
+//! A gen:call reference is copied on every cross-process hop (request in,
 //! reply out) via `Term::copy_into` -- a deep clone of the boxed reference. If any
 //! copy re-stamped the creation, re-packed the id-word array, or produced a
 //! normalised-vs-expanded representation, the `=:=` match would fail and the
