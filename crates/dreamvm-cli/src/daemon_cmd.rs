@@ -1838,11 +1838,10 @@ fn is_supported_filename_encoding_flag(tok: &str) -> bool {
 ///   (ADR 0012), which interprets it unchanged (`-e`, `-r`, `--no-halt`,
 ///   `--rpc-eval`, `+iex`, ...). The `--logger-*` switches translate to an erl
 ///   `-logger ...` pair forwarded to `init`.
-/// - `supported`: translates to an `erl` flag DREAM honours directly
+/// - `supported`: translates to an `erl` flag DREAM honours directly or is
+///   consumed by launcher composition before this classifier
 ///   (`--name`/`--sname`/`--cookie`/`--erl`/`--hidden`/`--erl-config`/
-///   `--vm-args`/`--boot`/`--boot-var`).
-/// - `raise-not-yet`: a recognised Elixir flag whose OTP behaviour DREAM does
-///   not implement (`--pipe-to` -> `run_erl`; DREAM has no `run_erl`).
+///   `--vm-args`/`--boot`/`--boot-var`/`--pipe-to`).
 ///
 /// An unrecognised token ends the scan (the `*)` break) -- it is the script /
 /// `-S` tail, never a gap, exactly as `bin/elixir` treats it.
@@ -1875,7 +1874,7 @@ fn check_elixir_cli_flag_support(tool: &str, user_args: &[String]) -> Result<(),
 /// `C`/`S` counts from `bin/elixir`'s argument scanner; see
 /// [`check_elixir_cli_flag_support`] for the full table and citations.
 fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usize)> {
-    use CompatFlagSupport::{Passthrough, RaiseNotYet, Supported};
+    use CompatFlagSupport::{Passthrough, Supported};
 
     let entry = match tok {
         // C=1: copied verbatim into the Elixir CLI arg stream.
@@ -1896,9 +1895,10 @@ fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usize)> {
         }
         // S=3: `--boot-var VAR VALUE` -> `erl -boot_var VAR VALUE`.
         "--boot-var" => (Supported, 3),
-        // S=3: `--pipe-to PIPEDIR LOGDIR` is the `run_erl` detached wrapper; DREAM
-        // has no `run_erl`, so this is a recognised gap, not a silent accept.
-        "--pipe-to" => (RaiseNotYet, 3),
+        // S=3: consumed by the Unix detached supervisor before VM assembly.
+        // Keeping it supported here makes the classifier honest if a caller
+        // presents the original launcher stream directly.
+        "--pipe-to" => (Supported, 3),
         _ => return None,
     };
     Some(entry)
@@ -15365,29 +15365,12 @@ mod tests {
         .expect("Elixir flags that translate to honoured erl flags are supported");
     }
 
-    /// `--pipe-to PIPEDIR LOGDIR` is the `run_erl` detached wrapper; DREAM has no
-    /// `run_erl`, so it is a recognised gap -- raise the uniform error + record,
-    /// named for the calling tool.
+    /// `--pipe-to PIPEDIR LOGDIR` is consumed by the launcher supervisor and
+    /// remains a supported shift-class option in the defensive classifier.
     #[test]
-    fn elixir_cli_raises_pipe_to() {
-        let err = check_elixir_cli_flag_support("elixir", &flags(&["--pipe-to", "/p", "/l"]))
-            .expect_err("--pipe-to (run_erl) is a recognised Elixir flag DREAM lacks");
-        assert_eq!(err.code, EXIT_USAGE);
-        assert_eq!(
-            err.message,
-            "dream: elixir: flag '--pipe-to' not yet supported"
-        );
-    }
-
-    /// The raise names the invoking tool, mirroring the erlexec classifier.
-    #[test]
-    fn elixir_cli_raise_names_the_tool() {
-        let err = check_elixir_cli_flag_support("iex", &flags(&["--pipe-to", "/p", "/l"]))
-            .expect_err("--pipe-to is unimplemented for iex too");
-        assert_eq!(
-            err.message,
-            "dream: iex: flag '--pipe-to' not yet supported"
-        );
+    fn elixir_cli_accepts_pipe_to() {
+        check_elixir_cli_flag_support("elixir", &flags(&["--pipe-to", "/p", "/l"]))
+            .expect("the launcher consumes --pipe-to before VM assembly");
     }
 
     /// `-S SCRIPT` is not in `bin/elixir`'s case list -- it falls to the `*)`

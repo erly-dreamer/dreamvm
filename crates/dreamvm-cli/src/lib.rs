@@ -544,11 +544,10 @@ struct ElixirLauncherArgs {
 /// `elixir foo.exs --name x` leaves `--name x` as script arguments -- matching
 /// OTP exactly.
 ///
-/// `--pipe-to` (detached `run_erl` daemon mode) is deliberately left out of this
-/// table: DREAM has no `run_erl`, so it falls through the default case to the
-/// post-`-extra` stream where `check_elixir_cli_flag_support` (in `daemon_cmd`)
-/// raises a clean "not yet supported" gap report instead of silently
-/// mis-running.
+/// `--pipe-to` is consumed, validated, and removed by [`extract_pipe_to`]
+/// before this parser runs. Seeing it here therefore means a caller bypassed
+/// the public launcher path; leaving it to the ordinary post-`-extra` stream is
+/// safer than silently applying detachment at the wrong layer.
 fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
     let mut erl_passthrough: Vec<String> = Vec::new(); // $ERL bucket
     let mut erl_set: Vec<String> = Vec::new(); // translated erl flags
@@ -621,14 +620,6 @@ fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
             "--boot-var" => {
                 push_erl_set(&user_args, &mut i, &mut erl_set, "-boot_var", 2);
             }
-            // `--pipe-to PIPEDIR LOGDIR` (detached `run_erl` daemon mode) is NOT
-            // translated here: DREAM has no `run_erl`, and the post-`-extra`
-            // Elixir-CLI classifier (`check_elixir_cli_flag_support`) already
-            // raises a clean "not yet supported" for it. Letting it fall through
-            // to the default case below routes it past `-extra` where that
-            // classifier sees and rejects it -- preserving the established gap
-            // report rather than silently mis-running.
-            //
             // First unrecognised token: copy it and everything after it past
             // `-extra` and stop parsing (the launcher's `*` default case).
             //
@@ -729,6 +720,110 @@ fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -
     flags.push("-extra".to_string());
     flags.extend(parsed.elixir_post);
     flags
+}
+
+/// Start the Unix `run_erl`-style supervisor requested by Elixir's
+/// `--pipe-to PIPEDIR LOGDIR` launcher option.
+///
+/// The option is launcher syntax only while it appears in `bin/elixir`'s
+/// leading option scan. A `--pipe-to` after a script, `-S`, or `--` remains an
+/// argument for that program and must not detach the VM.
+fn maybe_launch_pipe_to(tool: &str, user_args: &[String]) -> Option<ExitCode> {
+    let request = match extract_pipe_to(user_args) {
+        Ok(request) => request?,
+        Err(message) => {
+            eprintln!("dream: {tool}: {message}");
+            return Some(ExitCode::from(EXIT_USAGE));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        Some(pipe_to::launch(
+            tool,
+            request.pipe_dir,
+            request.log_dir,
+            request.child_args,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        eprintln!("dream: {tool}: --pipe-to is only supported on Unix");
+        Some(ExitCode::from(EXIT_USAGE))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PipeToRequest {
+    pipe_dir: PathBuf,
+    log_dir: PathBuf,
+    child_args: Vec<String>,
+}
+
+/// Extract the last `--pipe-to` request from the launcher prefix and remove
+/// each occurrence from the argv passed to the detached VM. Elixir's shell
+/// launcher assigns the option on every occurrence, so the last one wins.
+fn extract_pipe_to(user_args: &[String]) -> Result<Option<PipeToRequest>, &'static str> {
+    let mut child_args = Vec::with_capacity(user_args.len());
+    let mut pipe_dirs = None;
+    let mut i = 0;
+
+    while i < user_args.len() {
+        let arg = user_args[i].as_str();
+        let arity = match arg {
+            "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" | "--hidden" => 1,
+            "-e"
+            | "-r"
+            | "-pr"
+            | "-pa"
+            | "-pz"
+            | "--eval"
+            | "--remsh"
+            | "--dot-iex"
+            | "--dbg"
+            | "--logger-otp-reports"
+            | "--logger-sasl-reports"
+            | "--erl"
+            | "--cookie"
+            | "--sname"
+            | "--name"
+            | "--erl-config"
+            | "--vm-args"
+            | "--boot" => 2,
+            "--rpc-eval" | "--boot-var" | "--pipe-to" => 3,
+            _ => {
+                child_args.extend_from_slice(&user_args[i..]);
+                break;
+            }
+        };
+
+        if arg == "--pipe-to" {
+            let Some(pipe_dir) = user_args.get(i + 1) else {
+                return Err("--pipe-to requires PIPEDIR and LOGDIR");
+            };
+            let Some(log_dir) = user_args.get(i + 2) else {
+                return Err("--pipe-to requires PIPEDIR and LOGDIR");
+            };
+            if pipe_dir.starts_with('-') {
+                return Err("--pipe-to PIPEDIR cannot be a switch");
+            }
+            if log_dir.starts_with('-') {
+                return Err("--pipe-to LOGDIR cannot be a switch");
+            }
+            pipe_dirs = Some((PathBuf::from(pipe_dir), PathBuf::from(log_dir)));
+        } else {
+            let end = (i + arity).min(user_args.len());
+            child_args.extend_from_slice(&user_args[i..end]);
+        }
+        i = (i + arity).min(user_args.len());
+    }
+
+    Ok(pipe_dirs.map(|(pipe_dir, log_dir)| PipeToRequest {
+        pipe_dir,
+        log_dir,
+        child_args,
+    }))
 }
 
 /// The `$ELIXIR_ERL_OPTIONS` env var, whitespace-split into erl flag tokens (the
@@ -1148,6 +1243,8 @@ pub(crate) mod lint_cmd;
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;
 mod compat_help;
+#[cfg(unix)]
+mod pipe_to;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
 // spawns x3 to form a cluster.
 mod daemon_cmd;
@@ -1403,6 +1500,14 @@ pub fn compiled_runtime_bundle(
 /// `ChildCommandPolicy::with_current_executable` remain the application's
 /// responsibility.
 pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
+    // A custom Rust application may expose compatibility entries by calling
+    // this helper without using `run_with_bundle`. Its re-executed pipe
+    // supervisor must therefore be recognized here, before argv[0] dispatch.
+    #[cfg(unix)]
+    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
+        return Some(exit);
+    }
+
     let argv0 = std::env::args().next()?;
     let tool = argv0_basename(&argv0);
     if !link_cmd::COMPAT_BASENAMES.contains(&tool) {
@@ -1415,6 +1520,11 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
 
     initialize_runtime_support();
     let user_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(tool, "elixir" | "elixirc" | "iex")
+        && let Some(exit) = maybe_launch_pipe_to(tool, &user_args)
+    {
+        return Some(exit);
+    }
     let exit = match tool {
         tool if OTP_SHIM_NAMES.contains(&tool) => {
             // Discovery uses the public `erl` name. Refuse to recurse if the
@@ -1652,21 +1762,36 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
         Command::Typer { args } => {
             daemon_cmd::run_as_erl_tool_with_bundle("typer", typer_erl_flags(args), bundle.clone())
         }
-        Command::Elixir { args } => daemon_cmd::run_as_erl_tool_with_bundle(
-            "elixir",
-            elixir_erl_flags_for_bundle(args, &bundle),
-            bundle.clone(),
-        ),
-        Command::Elixirc { args } => daemon_cmd::run_as_erl_tool_with_bundle(
-            "elixirc",
-            elixirc_erl_flags_for_bundle(args, &bundle),
-            bundle.clone(),
-        ),
-        Command::Iex { args } => daemon_cmd::run_as_erl_tool_with_bundle(
-            "iex",
-            iex_erl_flags_for_bundle(args, &bundle),
-            bundle.clone(),
-        ),
+        Command::Elixir { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
+                return exit;
+            }
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixir",
+                elixir_erl_flags_for_bundle(args, &bundle),
+                bundle.clone(),
+            )
+        }
+        Command::Elixirc { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
+                return exit;
+            }
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "elixirc",
+                elixirc_erl_flags_for_bundle(args, &bundle),
+                bundle.clone(),
+            )
+        }
+        Command::Iex { args } => {
+            if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
+                return exit;
+            }
+            daemon_cmd::run_as_erl_tool_with_bundle(
+                "iex",
+                iex_erl_flags_for_bundle(args, &bundle),
+                bundle.clone(),
+            )
+        }
         Command::Mix { args } => daemon_cmd::run_as_erl_tool_with_bundle(
             "mix",
             mix_erl_flags_for_bundle(args, &bundle),
@@ -3172,6 +3297,61 @@ mod unit_tests {
         let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
         assert_eq!(&flags[extra + 1..], &["-e", "IO.puts(:ok)"]);
+    }
+
+    #[test]
+    fn pipe_to_is_extracted_only_from_the_elixir_launcher_prefix() {
+        let args = v(&[
+            "--name",
+            "node@host",
+            "--pipe-to",
+            "/pipes",
+            "/logs",
+            "-e",
+            "IO.puts(:ok)",
+        ]);
+        assert_eq!(
+            extract_pipe_to(&args).unwrap(),
+            Some(PipeToRequest {
+                pipe_dir: PathBuf::from("/pipes"),
+                log_dir: PathBuf::from("/logs"),
+                child_args: v(&["--name", "node@host", "-e", "IO.puts(:ok)"]),
+            })
+        );
+
+        let script_args = v(&["script.exs", "--pipe-to", "/pipes", "/logs"]);
+        assert_eq!(extract_pipe_to(&script_args).unwrap(), None);
+        let task_args = v(&["-S", "mix", "--pipe-to", "/pipes", "/logs"]);
+        assert_eq!(extract_pipe_to(&task_args).unwrap(), None);
+    }
+
+    #[test]
+    fn last_pipe_to_request_wins_and_all_launcher_occurrences_are_removed() {
+        let args = v(&[
+            "--pipe-to",
+            "/old-pipes",
+            "/old-logs",
+            "--pipe-to",
+            "/pipes",
+            "/logs",
+            "--no-halt",
+        ]);
+        let request = extract_pipe_to(&args).unwrap().unwrap();
+        assert_eq!(request.pipe_dir, Path::new("/pipes"));
+        assert_eq!(request.log_dir, Path::new("/logs"));
+        assert_eq!(request.child_args, v(&["--no-halt"]));
+    }
+
+    #[test]
+    fn pipe_to_directory_operands_cannot_be_switches() {
+        assert_eq!(
+            extract_pipe_to(&v(&["--pipe-to", "--bad", "/logs"])),
+            Err("--pipe-to PIPEDIR cannot be a switch")
+        );
+        assert_eq!(
+            extract_pipe_to(&v(&["--pipe-to", "/pipes", "--bad"])),
+            Err("--pipe-to LOGDIR cannot be a switch")
+        );
     }
 
     #[test]

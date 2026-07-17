@@ -782,9 +782,7 @@ fn namespaced_elixir_help_is_self_contained() {
         .success()
         .stdout(predicate::str::contains("Usage: dreamvm elixir [options]"))
         .stdout(predicate::str::contains("--rpc-eval NODE"))
-        .stdout(predicate::str::contains(
-            "--pipe-to launcher mode is unavailable",
-        ))
+        .stdout(predicate::str::contains("erlang.log.1 are ready"))
         .stdout(predicate::str::contains("run_erl").not())
         .stdout(predicate::str::contains("to_erl").not())
         .stdout(predicate::str::contains("-extra").not())
@@ -3724,47 +3722,189 @@ fn erl_symlink_env_flag_is_visible_to_beam() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "from-erl-flag\n");
 }
 
-/// CB-4f (Elixir follow-up): a recognised-but-unimplemented Elixir CLI flag
-/// (`--pipe-to`, the `run_erl` detached wrapper DREAM has no analogue for) fails
-/// loud through the `elixir` symlink, names the tool, and records the gap to
-/// `DREAM_COMPAT_REPORT`. The flag lives PAST `-extra` in the assembled flags --
-/// the erlexec-arity classifier stops there, so this exercises the dedicated
-/// Elixir-CLI classifier. Authority: `bin/elixir`'s `--pipe-to` case (S=3).
+/// Both public launcher forms implement Elixir's detached `run_erl` contract
+/// without invoking host Elixir or OTP executables. This speaks the small
+/// `to_erl` wire protocol directly: attach, negotiate version 1, evaluate one
+/// IEx expression, and halt the VM. The output must be visible both live and in
+/// `erlang.log.1`, and VM exit removes the FIFO pair.
 #[cfg(unix)]
 #[test]
-fn elixir_symlink_unsupported_cli_flag_raises_and_records() {
+fn iex_pipe_to_works_for_namespaced_and_basename_launchers() {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::symlink;
-    use std::process::Command;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
-    let tmp = TempDir::new().expect("create tempdir");
-    let elixir_path = tmp.path().join("elixir");
-    let report = tmp.path().join("compat.report");
+    fn write_all(fd: &OwnedFd, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match rustix::io::write(fd, bytes) {
+                Ok(count) => bytes = &bytes[count..],
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => panic!("write detached IEx pipe: {error}"),
+            }
+        }
+    }
+
+    fn read_until(fd: &OwnedFd, needle: &[u8]) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut received = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match rustix::io::read(fd, &mut buffer) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+                Ok(count) => {
+                    received.extend_from_slice(&buffer[..count]);
+                    if received
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                    {
+                        return received;
+                    }
+                }
+                Err(error) => panic!("read detached IEx pipe: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached IEx output did not contain {:?}:\n{}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&received)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for(path: &std::path::Path, exists: bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while path.exists() != exists {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {} to {}",
+                path.display(),
+                if exists { "exist" } else { "be removed" }
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct ShutdownGuard {
+        input: Option<OwnedFd>,
+    }
+
+    impl ShutdownGuard {
+        fn input(&self) -> &OwnedFd {
+            self.input.as_ref().unwrap()
+        }
+
+        fn halt(&mut self) {
+            if let Some(input) = self.input.take() {
+                write_all(&input, b"System.halt(0)\n");
+            }
+        }
+    }
+
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            self.halt();
+        }
+    }
+
+    let tmp = TempDir::new().expect("create pipe-to tempdir");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
-    symlink(&bin, &elixir_path).expect("create elixir symlink");
+    let iex_path = tmp.path().join("iex");
+    symlink(&bin, &iex_path).expect("create iex symlink");
 
-    let out = Command::new(&elixir_path)
-        .args(["--pipe-to", "/tmp/pipe", "/tmp/log"])
-        .env("DREAM_COMPAT_REPORT", &report)
-        .output()
-        .expect("spawn elixir");
+    for (case, namespaced) in [("namespaced", true), ("basename", false)] {
+        let root = tmp.path().join(case);
+        let pipe_dir = root.join("pipe");
+        let log_dir = root.join("log");
+        let dot_iex = root.join("empty.exs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&dot_iex, "").unwrap();
 
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "unsupported Elixir CLI flag is a usage error"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("dream: elixir: flag '--pipe-to' not yet supported"),
-        "stderr must name the unsupported Elixir CLI flag, got:\n{stderr}"
-    );
+        let mut command = if namespaced {
+            let mut command = std::process::Command::new(&bin);
+            command.arg("iex");
+            command
+        } else {
+            std::process::Command::new(&iex_path)
+        };
+        let launch = command
+            .arg("--pipe-to")
+            .arg(&pipe_dir)
+            .arg(&log_dir)
+            .arg("--dot-iex")
+            .arg(&dot_iex)
+            .env("HOME", &root)
+            .output()
+            .expect("launch detached IEx");
+        assert!(
+            launch.status.success(),
+            "{case} --pipe-to failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&launch.stdout),
+            String::from_utf8_lossy(&launch.stderr)
+        );
 
-    let report_text = std::fs::read_to_string(&report).expect("compat report must be written");
-    assert!(
-        report_text.contains("tool=elixir\tflag=--pipe-to\tsupport=raise-not-yet"),
-        "compat report must record the missing Elixir flag, got:\n{report_text}"
-    );
+        let output_pipe = pipe_dir.join("erlang.pipe.1.r");
+        let input_pipe = pipe_dir.join("erlang.pipe.1.w");
+        wait_for(&output_pipe, true);
+        wait_for(&input_pipe, true);
+
+        // `to_erl` opens the server-output side first, then its input side.
+        let output = open(
+            &output_pipe,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open detached IEx output pipe");
+        let input = open(
+            &input_pipe,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open detached IEx input pipe");
+        let mut shutdown = ShutdownGuard { input: Some(input) };
+        write_all(shutdown.input(), b"\x1bl");
+        assert_eq!(
+            read_until(&output, b"[run_erl v1-0]\n"),
+            b"[run_erl v1-0]\n"
+        );
+        write_all(shutdown.input(), b"\x1b_version=1\x1b\\");
+
+        let marker = format!("DREAM_PIPE_TO_{case}");
+        write_all(
+            shutdown.input(),
+            format!("IO.puts(\"{marker}\")\n").as_bytes(),
+        );
+        let live = read_until(&output, marker.as_bytes());
+        assert!(
+            live.windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        );
+        shutdown.halt();
+        drop(output);
+
+        wait_for(&output_pipe, false);
+        wait_for(&input_pipe, false);
+        let log = std::fs::read(log_dir.join("erlang.log.1")).expect("read detached IEx log");
+        assert!(
+            log.windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "{case} detached log did not contain marker:\n{}",
+            String::from_utf8_lossy(&log)
+        );
+    }
+}
+
+#[test]
+fn pipe_to_requires_both_directories() {
+    dreamvm_cli()
+        .args(["iex", "--pipe-to", "only-one"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "--pipe-to requires PIPEDIR and LOGDIR",
+        ));
 }
 
 /// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must

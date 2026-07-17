@@ -323,6 +323,16 @@ native transport. A statically named node or `-remsh` still needs an alternative
 carrier, which DREAM does not currently provide, so that combination fails
 clearly at the launcher boundary.
 
+On Unix, the Elixir and IEx launchers accept
+`--pipe-to PIPEDIR LOGDIR`. The launcher returns after a detached supervisor
+has created an OTP-compatible FIFO pair, `erlang.log.1`, a PTY, and the VM
+child. Pipe clients negotiate the standard version-1 session handshake;
+terminal input, window-size updates, live output, logging, and child shutdown
+then remain owned by the supervisor. The FIFO pair is removed when the VM
+exits. This path re-executes the same assembled application binary and does not
+look for host `elixir`, `iex`, or `run_erl` programs. Other platforms reject
+the option rather than pretending to detach.
+
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution
 transport and connects to `MASTER` before the OTP boot script starts

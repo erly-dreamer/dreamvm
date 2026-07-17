@@ -250,6 +250,20 @@ $ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
     --remsh api@127.0.0.1
 ```
 
+On Unix, Elixir and IEx can also run behind an OTP-compatible detached pipe:
+
+```console
+$ dreamvm iex --pipe-to ./run/pipe ./run/log
+```
+
+The command returns after the VM, FIFO pair, and `erlang.log.1` are ready.
+Clients that speak OTP's pipe protocol can attach to the FIFO directory; input
+and terminal-size changes reach the PTY, while output is streamed to the client
+and appended to the log. The FIFO entries disappear when the VM exits. The
+assembled executable supervises itself, so this mode does not require host
+Erlang or Elixir programs. Other platforms report the unsupported launcher
+option clearly.
+
 ### Compatibility command names
 
 `dreamvm link` creates entries such as `erl` and `mix` for scripts and build

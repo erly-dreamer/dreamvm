@@ -457,9 +457,11 @@ Release options:
 Arguments after the script or `--` are passed to the executed code.
 ELIXIR_ERL_OPTIONS supplies additional runtime switches."#;
 
-const ELIXIR_LIMITATIONS: &str = r#"DREAM limitation:
-  The --pipe-to launcher mode is unavailable and exits with status 2. Use the
-  host service manager to supervise a detached single-binary application."#;
+const ELIXIR_LIMITATIONS: &str = r#"Detached mode:
+  On Unix, --pipe-to starts the VM in a new session and returns after its FIFO
+  pair and erlang.log.1 are ready. The FIFOs use the standard OTP pipe-client
+  protocol and are removed when the VM exits. Other platforms reject the
+  option clearly."#;
 
 const ELIXIRC_HELP: &str = r#"Compiler options:
   -h, --help                Print this help
@@ -481,8 +483,8 @@ const IEX_HELP: &str = r#"IEx options:
                       Defaults to .iex.exs or ~/.iex.exs when FILE is omitted
   --remsh NAME        Connect to NAME with a remote shell"#;
 
-const IEX_LIMITATIONS: &str = r#"DREAM limitation:
-  The --pipe-to launcher mode is unavailable and exits with status 2."#;
+const IEX_LIMITATIONS: &str = r#"Detached IEx uses the same --pipe-to lifecycle
+and FIFO protocol described above."#;
 
 #[cfg(test)]
 mod tests {
@@ -529,10 +531,11 @@ mod tests {
     }
 
     #[test]
-    fn namespaced_elixir_help_can_state_dream_specific_limits() {
+    fn namespaced_elixir_help_explains_dream_detached_mode() {
         assert!(ELIXIR_SHARED_HELP.contains("--pipe-to"));
-        assert!(ELIXIR_LIMITATIONS.contains("unavailable"));
+        assert!(ELIXIR_LIMITATIONS.contains("erlang.log.1"));
+        assert!(ELIXIR_LIMITATIONS.contains("standard OTP pipe-client"));
         assert!(IEX_HELP.contains("--remsh"));
-        assert!(IEX_LIMITATIONS.contains("unavailable"));
+        assert!(IEX_LIMITATIONS.contains("same --pipe-to lifecycle"));
     }
 }
