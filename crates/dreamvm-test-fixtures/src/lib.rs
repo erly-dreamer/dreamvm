@@ -281,6 +281,12 @@ static JIT_SLOT_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_callee
 // `t_atom` double-wrap miscompile). Source: sources/jit_heap_exit_call_args.erl.
 static JIT_HEAP_EXIT_CALL_ARGS_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_heap_exit_call_args.beam");
+// Two recursion SCCs that share one literal-building call-out: the buggy cache
+// drained both native call-out copies under the same key, dropping one while its
+// SCC's baked code still referenced its pinned literals (use-after-free in
+// `shim_put_tuple`). Source: sources/jit_shared_callout_literals.erl.
+static JIT_SHARED_CALLOUT_LITERALS_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_shared_callout_literals.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -1864,6 +1870,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_slot_caller" => JIT_SLOT_CALLER_BEAM,
         "jit_slot_callee" => JIT_SLOT_CALLEE_BEAM,
         "jit_heap_exit_call_args" => JIT_HEAP_EXIT_CALL_ARGS_BEAM,
+        "jit_shared_callout_literals" => JIT_SHARED_CALLOUT_LITERALS_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.

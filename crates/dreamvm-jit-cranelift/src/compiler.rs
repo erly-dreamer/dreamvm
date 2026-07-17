@@ -12433,6 +12433,20 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
 /// atomically on demotion. A non-recursion S3d entry keeps owning its native
 /// callees (they are inline helpers, not independently-dispatched functions), so
 /// the drain is gated on `recursive`.
+///
+/// CRITICAL: a recursion entry's `_native_callees` mixes TWO kinds of owned
+/// callee -- the SCC SIBLINGS (drained above) AND the non-member CALL-OUTS
+/// (`plan_recursion_call_outs`: e.g. `t_atom`/`t_integer`, appended in
+/// `compile_function_with_ext_inner`). A call-out is reached ONLY via a baked
+/// `FuncId` from this SCC's body, never by cache lookup, so it must NOT be
+/// drained under its `(module, name, arity)` key: a DIFFERENT SCC that shares the
+/// same call-out target compiles its OWN copy (distinct code + pinned literals)
+/// under that same key, and the later `insert` would DROP the earlier copy while
+/// the earlier SCC's native code is still dereferencing its pinned literals via
+/// the baked pointer -- a use-after-free (a dangling `*const Term` in
+/// `shim_put_tuple`, observed as the dialyzer `erl_types` `#c{}` corruption). So
+/// drain only true SCC members and keep the call-outs owned by the entry, which
+/// the cache retains for exactly as long as this SCC's code can run.
 fn insert_compiled_with_siblings(
     cache: &mut JitCache,
     module: &AtomIndex,
@@ -12441,10 +12455,19 @@ fn insert_compiled_with_siblings(
     mut compiled: CompiledFunction,
 ) {
     if compiled.recursive {
-        for sib in std::mem::take(&mut compiled._native_callees) {
-            let k = cache_key(module, &sib.name, sib.arity);
-            cache.compiled.insert(k, sib);
+        let members = compiled.scc_group.clone();
+        let is_member =
+            |name: &AtomIndex, ar: u32| members.iter().any(|(mn, ma)| mn == name && *ma == ar);
+        let mut retained_callouts = Vec::new();
+        for callee in std::mem::take(&mut compiled._native_callees) {
+            if is_member(&callee.name, callee.arity) {
+                let k = cache_key(module, &callee.name, callee.arity);
+                cache.compiled.insert(k, callee);
+            } else {
+                retained_callouts.push(callee);
+            }
         }
+        compiled._native_callees = retained_callouts;
     }
     cache
         .compiled
