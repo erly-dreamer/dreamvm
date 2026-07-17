@@ -159,4 +159,6 @@ Every example above uses the public SDK and has automated coverage.
 
 The [SDK surface inventory](16-surface-inventory.md) lists the public facade.
 Crate rustdoc is the authority for an item's current signature, errors, and
-cancellation behavior.
+cancellation behavior. The
+[2026-07 contract review](17-contract-review-2026-07.md) records the open
+surface decisions and the shapes reviewed as deliberate.
