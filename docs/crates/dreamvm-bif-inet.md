@@ -133,6 +133,17 @@ Other targets reject enabled ancillary receive options and non-empty
 `gen_udp:send/5` control lists with `{error, einval}`; they do not accept an
 option whose receive path cannot deliver the requested values.
 
+Classic UDP multicast membership reaches the live descriptor for both address
+families. IPv4 uses `{GroupAddress, InterfaceAddress}`; IPv6 uses
+`{GroupAddress, InterfaceIndex}`, as `prim_inet` specifies. IPv6
+`multicast_if` likewise accepts an integer interface index and rejects the
+IPv4 address form. The pinned inet driver byte-swaps that IPv6 index before
+the host call and does not propagate a rejected write. DREAM preserves this
+observable behavior: a well-shaped set returns `ok`, while raw descriptor
+readback can remain at interface `0` on little-endian hosts. Membership host
+errors are suppressed by the classic driver as well; malformed values and
+socket-family mismatches still return `{error, einval}`.
+
 `gen_udp:connect/3` connects the host datagram socket as well as recording the
 default peer for `send/2`. The host therefore discards datagrams from other
 peers in both passive and active modes, as OTP specifies. UDP receive lengths
@@ -229,8 +240,11 @@ claims that the behavior is permanently out of scope.
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
   figures.
-- IPv6 multicast membership and interface selection return
-  `{error, einval}`. IPv4 multicast operations are implemented.
+- Pinned OTP's classic IPv6 `inet:getopts(Socket, [multicast_if])` path returns
+  bytes from an uninitialized output slot and is nondeterministic. DREAM does
+  not fabricate that value or claim an exact differential for the named
+  getter; raw `IPV6_MULTICAST_IF` reads are deterministic and cover the actual
+  descriptor state.
 - Several accepted options are not behaviorally complete. `{deliver, port}`
   is reported by `getopts` but delivery keeps the term-message shape;
   `delay_send` and watermark options are not modeled.

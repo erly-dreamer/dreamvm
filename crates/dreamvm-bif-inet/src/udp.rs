@@ -21,10 +21,11 @@
 //! ## Multicast
 //!
 //! `inet:setopts` on a UDP socket now handles:
-//! `{add_membership, {GroupIP, IfaceIP}}`, `{drop_membership, {GroupIP, IfaceIP}}`,
-//! `{multicast_ttl, N}`, `{multicast_loop, Bool}`, `{multicast_if, IfaceIP}`.
-//! These call `tokio::net::UdpSocket::join_multicast_v4` et al. synchronously
-//! (the kernel calls are not async).
+//! `{add_membership, Membership}`, `{drop_membership, Membership}`, multicast
+//! lifetime/loop options, and outbound-interface selection. Membership is
+//! `{GroupV4, InterfaceV4}` for IPv4 and `{GroupV6, InterfaceIndex}` for IPv6,
+//! matching `prim_inet`'s public value shapes. These call the socket's
+//! synchronous `setsockopt` helpers (the kernel calls are not async).
 //!
 //! ## `inet:gethostbyname/{1,2,3}` and timer form
 //!
@@ -2406,15 +2407,9 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
             };
             match key_str.as_str() {
                 "add_membership" | "drop_membership" => {
-                    let (group, iface) = parse_membership(&elems[1])?;
-                    let (group_v4, iface_v4) = match (group, iface) {
-                        (IpAddr::V4(g), IpAddr::V4(i)) => (g, i),
-                        _ => {
-                            // IPv6 multicast not yet wired (requires if_index,
-                            // which is platform-specific). Return einval, matching
-                            // OTP's error on unsupported option shapes.
-                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                        }
+                    let membership = match parse_membership(&elems[1]) {
+                        Ok(membership) => membership,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
                     // Acquire the async lock briefly for the sync setsockopt call.
                     // We use block_in_place only if we are on a tokio thread; on
@@ -2429,13 +2424,37 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         }
                     };
                     if let Some(sock) = &*guard {
-                        let result = if key_str == "add_membership" {
-                            sock.join_multicast_v4(group_v4, iface_v4)
-                        } else {
-                            sock.leave_multicast_v4(group_v4, iface_v4)
-                        };
-                        if let Err(e) = result {
-                            return Ok(Some(error_tuple(io_error_term(&e))));
+                        let socket_is_v6 = sock.local_addr().is_ok_and(|addr| addr.is_ipv6());
+                        match membership {
+                            UdpMembership::V4 { group, interface } if !socket_is_v6 => {
+                                let result = if key_str == "add_membership" {
+                                    sock.join_multicast_v4(group, interface)
+                                } else {
+                                    sock.leave_multicast_v4(group, interface)
+                                };
+                                if let Err(error) = result {
+                                    return Ok(Some(error_tuple(io_error_term(&error))));
+                                }
+                            }
+                            UdpMembership::V6 { group, interface } if socket_is_v6 => {
+                                #[cfg(not(target_os = "nto"))]
+                                let result = if key_str == "add_membership" {
+                                    sock.join_multicast_v6(&group, interface)
+                                } else {
+                                    sock.leave_multicast_v6(&group, interface)
+                                };
+                                // `inet_drv` does not propagate host errors for
+                                // membership writes. A value with the right
+                                // public shape therefore returns `ok` even when
+                                // the kernel declines it.
+                                #[cfg(not(target_os = "nto"))]
+                                let _ = result;
+                                #[cfg(target_os = "nto")]
+                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                            }
+                            _ => {
+                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                            }
                         }
                     }
                     Ok(None)
@@ -2565,34 +2584,30 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     Ok(None)
                 }
                 "multicast_if" => {
-                    // `IP_MULTICAST_IF`: set the outbound interface for multicast
-                    // datagrams. tokio 1.x does not expose this setter; we go
-                    // through `socket2::SockRef::set_multicast_if_v4`.
-                    //
-                    // The option value is an IP address (either a binary string,
-                    // atom, or 4-tuple) identifying the outbound interface.
-                    // OTP: `inet_drv.c` `inet_set_opts` case `INET_OPT_MULTICAST_IF`.
-                    let iface_ip = parse_ip_addr(&elems[1])?;
-                    let iface_v4 = match iface_ip {
-                        IpAddr::V4(v4) => v4,
-                        IpAddr::V6(_) => {
-                            // IPv6 multicast interface selection requires an
-                            // interface index, which the 2-tuple address form does
-                            // not carry. Return einval matching OTP on unsupported
-                            // option shapes.
-                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                        }
-                    };
                     let guard = match inner.socket.try_lock() {
                         Ok(g) => g,
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
                     if let Some(sock) = &*guard {
-                        use std::os::unix::io::AsFd;
-                        let borrowed = sock.as_fd();
-                        let sock_ref = socket2::SockRef::from(&borrowed);
-                        if let Err(e) = sock_ref.set_multicast_if_v4(&iface_v4) {
-                            return Ok(Some(error_tuple(io_error_term(&e))));
+                        let sock_ref = socket2::SockRef::from(&**sock);
+                        if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+                            let ReprView::Int(index) = elems[1].view() else {
+                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                            };
+                            // Pinned inet_drv applies `htonl` to this index and
+                            // suppresses a host rejection. Preserve both details
+                            // so raw descriptor readback stays differential.
+                            let _ = sock_ref.set_multicast_if_v6((index as u32).to_be());
+                        } else {
+                            let iface_v4 = match parse_ip_addr(&elems[1]) {
+                                Ok(IpAddr::V4(iface)) => iface,
+                                _ => {
+                                    return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                                }
+                            };
+                            if let Err(error) = sock_ref.set_multicast_if_v4(&iface_v4) {
+                                return Ok(Some(error_tuple(io_error_term(&error))));
+                            }
                         }
                     }
                     Ok(None)
@@ -2605,17 +2620,60 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
     }
 }
 
-/// Parse an `{add_membership, {GroupIP, IfaceIP}}` or
-/// `{drop_membership, {GroupIP, IfaceIP}}` value.
-///
-/// OTP membership tuple: `{MultiAddress, Interface}` where both are
-/// IP address tuples. IPv4: `{Ipv4Addr, Ipv4Addr}`.
-fn parse_membership(t: &Term) -> Result<(IpAddr, IpAddr), Exception> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpMembership {
+    V4 {
+        group: Ipv4Addr,
+        interface: Ipv4Addr,
+    },
+    V6 {
+        group: Ipv6Addr,
+        interface: u32,
+    },
+}
+
+/// Parse `prim_inet`'s public membership value. IPv4 identifies the interface
+/// by address; IPv6 identifies it by the host interface index.
+fn parse_membership(t: &Term) -> Result<UdpMembership, Exception> {
     match t.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
-            let group = parse_ip_addr(&elems[0])?;
-            let iface = parse_ip_addr(&elems[1])?;
-            Ok((group, iface))
+            let ReprView::Tuple(group_parts) = elems[0].view() else {
+                return Err(badarg());
+            };
+            match group_parts.len() {
+                4 => {
+                    let IpAddr::V4(group) = parse_ip_tuple(group_parts)? else {
+                        unreachable!("four-part IP parsed as IPv6")
+                    };
+                    let interface = if matches!(
+                        elems[1].view(),
+                        ReprView::Atom(atom) if atom.atom().as_str() == "any"
+                    ) {
+                        Ipv4Addr::UNSPECIFIED
+                    } else if let ReprView::Tuple(interface_parts) = elems[1].view() {
+                        let IpAddr::V4(interface) = parse_ip_tuple(interface_parts)? else {
+                            return Err(badarg());
+                        };
+                        interface
+                    } else {
+                        return Err(badarg());
+                    };
+                    Ok(UdpMembership::V4 { group, interface })
+                }
+                8 => {
+                    let IpAddr::V6(group) = parse_ip_tuple(group_parts)? else {
+                        unreachable!("eight-part IP parsed as IPv4")
+                    };
+                    let ReprView::Int(interface) = elems[1].view() else {
+                        return Err(badarg());
+                    };
+                    Ok(UdpMembership::V6 {
+                        group,
+                        interface: interface as u32,
+                    })
+                }
+                _ => Err(badarg()),
+            }
         }
         _ => Err(badarg()),
     }
@@ -3740,8 +3798,114 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // #if-3: multicast_if via socket2 (smoke -- no real interface required)
+    // Classic multicast descriptor behavior
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn ipv6_membership_uses_an_interface_index() {
+        let group = tuple(vec![
+            int(0xff02),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0x114),
+        ]);
+
+        assert_eq!(
+            parse_membership(&tuple(vec![group.clone(), int(7)])).expect("IPv6 membership"),
+            UdpMembership::V6 {
+                group: "ff02::114".parse().expect("IPv6 group"),
+                interface: 7,
+            }
+        );
+        assert!(
+            parse_membership(&tuple(vec![group.clone(), atom_term("any")])).is_err(),
+            "IPv6 membership does not accept the IPv4 `any` interface form"
+        );
+        assert!(
+            parse_membership(&tuple(vec![
+                group,
+                tuple(vec![
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(1)
+                ]),
+            ]))
+            .is_err(),
+            "IPv6 membership identifies the interface by index, not address"
+        );
+        assert!(
+            parse_membership(&tuple(vec![binary(b"ff02::114"), int(7)])).is_err(),
+            "prim_inet membership accepts an IPv6 tuple, not a text literal"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    fn ipv6_multicast_writes_match_the_classic_descriptor_contract() {
+        let rt = rt();
+        let _g = rt.enter();
+        let index: i64 = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+            .expect("read loopback interface index")
+            .trim()
+            .parse()
+            .expect("numeric loopback interface index");
+        let group = tuple(vec![
+            int(0xff02),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0),
+            int(0x114),
+        ]);
+        let open_result =
+            bif_udp_open_2_inner(int(0), list(vec![atom_term("inet6"), bin_false_active()]))
+                .expect("open IPv6 UDP socket");
+        let socket_term = rref_of(&open_result);
+        let resource = match socket_term.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("expected UDP resource"),
+        };
+
+        for name in ["add_membership", "drop_membership"] {
+            let options = list(vec![tuple(vec![
+                atom_term(name),
+                tuple(vec![group.clone(), int(index)]),
+            ])]);
+            assert!(
+                is_ok(
+                    &try_udp_setopts(&socket_term, &options)
+                        .expect("multicast BIF result")
+                        .expect("UDP option result")
+                ),
+                "{name} must use the live IPv6 descriptor"
+            );
+        }
+
+        let set_interface = list(vec![tuple(vec![atom_term("multicast_if"), int(index)])]);
+        assert!(is_ok(
+            &try_udp_setopts(&socket_term, &set_interface)
+                .expect("interface BIF result")
+                .expect("UDP option result")
+        ));
+        assert_eq!(
+            try_raw_getsockopt(&resource, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, 4,),
+            Some(vec![0, 0, 0, 0]),
+            "pinned inet_drv byte-swaps the classic interface index and suppresses the host error"
+        );
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
 
     #[test]
     fn multicast_if_loopback_succeeds_or_returns_error() {
