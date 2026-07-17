@@ -3787,6 +3787,22 @@ fn iex_pipe_to_works_for_namespaced_and_basename_launchers() {
         }
     }
 
+    fn wait_for_text(path: &std::path::Path, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let contents = std::fs::read_to_string(path).unwrap_or_default();
+            if contents.contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {} to contain {needle:?}:\n{contents}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     struct ShutdownGuard {
         input: Option<OwnedFd>,
     }
@@ -3851,7 +3867,7 @@ fn iex_pipe_to_works_for_namespaced_and_basename_launchers() {
         wait_for(&input_pipe, true);
 
         // `to_erl` opens the server-output side first, then its input side.
-        let output = open(
+        let mut output = open(
             &output_pipe,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -3881,6 +3897,32 @@ fn iex_pipe_to_works_for_namespaced_and_basename_launchers() {
             live.windows(marker.len())
                 .any(|window| window == marker.as_bytes())
         );
+
+        // A client can otherwise retain arbitrary memory by beginning an APC
+        // control frame and never terminating it. Exercise the hard bound on
+        // one launcher form, including the diagnostic, detach, and fresh
+        // handshake required before any later bytes may reach the PTY.
+        if namespaced {
+            let mut malformed = b"\x1b_".to_vec();
+            malformed.resize(9000, b'x');
+            write_all(shutdown.input(), &malformed);
+            wait_for_text(
+                &log_dir.join("run_erl.log"),
+                "detaching pipe client: control frame exceeded 8192 bytes",
+            );
+            drop(output);
+            output = open(
+                &output_pipe,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("reopen detached IEx output pipe");
+            write_all(shutdown.input(), b"discarded shell input\n\x1bl");
+            assert_eq!(
+                read_until(&output, b"[run_erl v1-0]\n"),
+                b"[run_erl v1-0]\n"
+            );
+        }
         shutdown.halt();
         drop(output);
 
@@ -3905,6 +3947,27 @@ fn pipe_to_requires_both_directories() {
         .stderr(predicate::str::contains(
             "--pipe-to requires PIPEDIR and LOGDIR",
         ));
+}
+
+#[cfg(unix)]
+#[test]
+fn pipe_to_rejects_invalid_log_rotation_bounds_before_starting_the_vm() {
+    let temp = tempfile::tempdir().unwrap();
+    let pipe_dir = temp.path().join("pipe");
+    let log_dir = temp.path().join("log");
+    dreamvm_cli()
+        .arg("iex")
+        .arg("--pipe-to")
+        .arg(&pipe_dir)
+        .arg(&log_dir)
+        .env("RUN_ERL_LOG_MAXSIZE", "999")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "RUN_ERL_LOG_MAXSIZE must be between 1000 and 1073741824",
+        ));
+    assert!(!pipe_dir.join("erlang.pipe.1.r").exists());
+    assert!(!pipe_dir.join("erlang.pipe.1.w").exists());
 }
 
 /// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must

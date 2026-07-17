@@ -19,6 +19,13 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
 const INTERNAL_MODE: &str = "__dreamvm_pipe_to_supervisor";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIENT_BACKLOG: usize = 1024 * 1024;
+const MAX_CONTROL_FRAME: usize = 8192;
+const DEFAULT_LOG_GENERATIONS: usize = 5;
+const MIN_LOG_GENERATIONS: usize = 2;
+const MAX_LOG_GENERATIONS: usize = 1000;
+const DEFAULT_LOG_MAX_SIZE: usize = 100_000;
+const MIN_LOG_MAX_SIZE: usize = 1000;
+const MAX_LOG_MAX_SIZE: usize = 1 << 30;
 const POLL_INTERVAL: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 100_000_000,
@@ -225,6 +232,289 @@ fn report_ready(path: &Path, status: Result<(), String>) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ControlEvent {
+    Attach,
+    Frame(Vec<u8>),
+    Input(Vec<u8>),
+    Overflow,
+}
+
+/// Incremental parser for the small application-program-command stream used
+/// by `to_erl`. An unterminated frame is retained across FIFO reads, but never
+/// beyond [`MAX_CONTROL_FRAME`]. After an overflow, bytes are discarded until
+/// a fresh attach handshake arrives so attacker-controlled residue cannot
+/// reach the PTY as shell input.
+struct PipeControl {
+    pending: Vec<u8>,
+    require_handshake: bool,
+}
+
+impl PipeControl {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            require_handshake: false,
+        }
+    }
+
+    fn detach(&mut self) {
+        self.pending.clear();
+        self.require_handshake = true;
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<ControlEvent> {
+        self.pending.extend_from_slice(bytes);
+        let mut events = Vec::new();
+
+        if self.require_handshake {
+            let attach = self
+                .pending
+                .windows(2)
+                .position(|window| window == b"\x1bl");
+            let Some(attach) = attach else {
+                let split_escape = self.pending.last() == Some(&0x1b);
+                self.pending.clear();
+                if split_escape {
+                    self.pending.push(0x1b);
+                }
+                return events;
+            };
+            self.pending.drain(..attach);
+            self.require_handshake = false;
+        }
+
+        loop {
+            if self.pending.starts_with(b"\x1bl") {
+                self.pending.drain(..2);
+                events.push(ControlEvent::Attach);
+                continue;
+            }
+
+            if self.pending.starts_with(b"\x1b_") {
+                let end = self
+                    .pending
+                    .windows(2)
+                    .position(|window| window == b"\x1b\\");
+                if let Some(end) = end {
+                    let payload = self.pending[2..end].to_vec();
+                    self.pending.drain(..end + 2);
+                    events.push(ControlEvent::Frame(payload));
+                    continue;
+                }
+                if self.pending.len() > MAX_CONTROL_FRAME {
+                    self.detach();
+                    events.push(ControlEvent::Overflow);
+                }
+                return events;
+            }
+
+            if self.pending.is_empty() || self.pending == b"\x1b" {
+                return events;
+            }
+            let stop = self
+                .pending
+                .iter()
+                .position(|byte| *byte == 0x1b)
+                .unwrap_or(self.pending.len());
+            let plain = self.pending.drain(..stop.max(1)).collect();
+            events.push(ControlEvent::Input(plain));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LogConfig {
+    generations: usize,
+    max_size: usize,
+}
+
+impl LogConfig {
+    fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Result<Self, String> {
+        let generations = parse_log_setting(
+            "RUN_ERL_LOG_GENERATIONS",
+            lookup("RUN_ERL_LOG_GENERATIONS"),
+            DEFAULT_LOG_GENERATIONS,
+            MIN_LOG_GENERATIONS,
+            MAX_LOG_GENERATIONS,
+        )?;
+        let max_size = parse_log_setting(
+            "RUN_ERL_LOG_MAXSIZE",
+            lookup("RUN_ERL_LOG_MAXSIZE"),
+            DEFAULT_LOG_MAX_SIZE,
+            MIN_LOG_MAX_SIZE,
+            MAX_LOG_MAX_SIZE,
+        )?;
+        Ok(Self {
+            generations,
+            max_size,
+        })
+    }
+}
+
+fn parse_log_setting(
+    name: &str,
+    value: Option<String>,
+    default: usize,
+    minimum: usize,
+    maximum: usize,
+) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let parsed = value.parse::<usize>().map_err(|_| {
+        format!("{name} must be an integer between {minimum} and {maximum}, got {value:?}")
+    })?;
+    if !(minimum..=maximum).contains(&parsed) {
+        return Err(format!(
+            "{name} must be between {minimum} and {maximum}, got {parsed}"
+        ));
+    }
+    Ok(parsed)
+}
+
+struct RotatingLog {
+    dir: PathBuf,
+    config: LogConfig,
+    generation: usize,
+    size: usize,
+    file: File,
+}
+
+impl RotatingLog {
+    fn from_env(dir: &Path) -> Result<Self, String> {
+        Self::open(dir, LogConfig::from_env()?)
+    }
+
+    fn open(dir: &Path, config: LogConfig) -> Result<Self, String> {
+        let generation = find_current_log_generation(dir, config.generations)?;
+        let (file, size) = open_log_generation(dir, config.generations, generation, true)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            generation,
+            size,
+            file,
+        })
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.size.saturating_add(bytes.len()) > self.config.max_size {
+            self.generation = next_generation(self.generation, self.config.generations);
+            (self.file, self.size) =
+                open_log_generation(&self.dir, self.config.generations, self.generation, false)?;
+        }
+        self.file
+            .write_all(bytes)
+            .and_then(|()| self.file.flush())
+            .map_err(|error| format!("cannot write detached VM log: {error}"))?;
+        self.size = self.size.saturating_add(bytes.len());
+        Ok(())
+    }
+}
+
+fn find_current_log_generation(dir: &Path, generations: usize) -> Result<usize, String> {
+    let mut exists = vec![false; generations + 1];
+    for entry in std::fs::read_dir(dir)
+        .map_err(|error| format!("cannot inspect log directory {}: {error}", dir.display()))?
+    {
+        let entry = entry
+            .map_err(|error| format!("cannot inspect log directory {}: {error}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = name.strip_prefix("erlang.log.") else {
+            continue;
+        };
+        if let Ok(number) = number.parse::<usize>()
+            && (1..=generations).contains(&number)
+        {
+            exists[number] = true;
+        }
+    }
+
+    // Match run_erl's hole convention: the file before the first hole after a
+    // contiguous run is current. The zero sentinel makes an empty directory
+    // start at generation 1.
+    let mut next = 0;
+    for number in (0..=generations).rev() {
+        let present = number != 0 && exists[number];
+        if present {
+            if next != 0 {
+                break;
+            }
+        } else {
+            next = number;
+        }
+    }
+    Ok(if next == 0 {
+        1
+    } else {
+        previous_generation(next, generations)
+    })
+}
+
+fn open_log_generation(
+    dir: &Path,
+    generations: usize,
+    generation: usize,
+    append: bool,
+) -> Result<(File, usize), String> {
+    let hole = dir.join(format!(
+        "erlang.log.{}",
+        next_generation(generation, generations)
+    ));
+    let _ = std::fs::remove_file(hole);
+
+    let path = dir.join(format!("erlang.log.{generation}"));
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).mode(0o664);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut size = if append {
+        file.metadata()
+            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+            .len()
+            .try_into()
+            .unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    const HEADER: &[u8] = b"\n=====\n===== LOGGING STARTED by DREAM\n=====\n";
+    file.write_all(HEADER)
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("cannot initialize {}: {error}", path.display()))?;
+    size = size.saturating_add(HEADER.len());
+    Ok((file, size))
+}
+
+fn next_generation(current: usize, generations: usize) -> usize {
+    if current >= generations {
+        1
+    } else {
+        current + 1
+    }
+}
+
+fn previous_generation(current: usize, generations: usize) -> usize {
+    if current <= 1 {
+        generations
+    } else {
+        current - 1
+    }
+}
+
 struct Supervisor {
     child: Child,
     child_pid: Pid,
@@ -233,9 +523,9 @@ struct Supervisor {
     output: Option<OwnedFd>,
     pipe_read_path: PathBuf,
     pipe_write_path: PathBuf,
-    log: File,
+    log: RotatingLog,
     status_log: File,
-    control: Vec<u8>,
+    control: PipeControl,
     attached: bool,
     output_pending: Vec<u8>,
     output_offset: usize,
@@ -247,6 +537,11 @@ impl Supervisor {
             .map_err(|error| format!("cannot create {}: {error}", args.pipe_dir.display()))?;
         std::fs::create_dir_all(&args.log_dir)
             .map_err(|error| format!("cannot create {}: {error}", args.log_dir.display()))?;
+
+        // Validate and open logging before acquiring a controlling terminal.
+        // Otherwise an early startup error can close the PTY and deliver
+        // SIGHUP before the supervisor reports the useful diagnostic.
+        let log = RotatingLog::from_env(&args.log_dir)?;
 
         let (pipe_read_path, pipe_write_path) = create_pipe_pair(&args.pipe_dir)?;
         let mut cleanup = PipeCleanup::new(pipe_read_path.clone(), pipe_write_path.clone());
@@ -274,10 +569,6 @@ impl Supervisor {
             )
         })?;
 
-        let log_path = args.log_dir.join("erlang.log.1");
-        let mut log = append_log(&log_path)?;
-        writeln!(log, "\n=====\n===== LOGGING STARTED by DREAM\n=====")
-            .map_err(|error| format!("cannot initialize {}: {error}", log_path.display()))?;
         let status_path = args.log_dir.join("run_erl.log");
         let mut status_log = append_log(&status_path)?;
         writeln!(
@@ -324,7 +615,7 @@ impl Supervisor {
             pipe_write_path,
             log,
             status_log,
-            control: Vec::new(),
+            control: PipeControl::new(),
             attached: false,
             output_pending: Vec::new(),
             output_offset: 0,
@@ -401,10 +692,7 @@ impl Supervisor {
     }
 
     fn forward_output(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.log
-            .write_all(bytes)
-            .and_then(|()| self.log.flush())
-            .map_err(|error| format!("cannot write detached VM log: {error}"))?;
+        self.log.write_chunk(bytes)?;
         if self.attached {
             if self.output_offset > 0 {
                 self.output_pending.drain(..self.output_offset);
@@ -452,66 +740,48 @@ impl Supervisor {
         self.attached = false;
         self.output_pending.clear();
         self.output_offset = 0;
+        self.control.detach();
     }
 
     fn accept_input(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.control.extend_from_slice(bytes);
-        loop {
-            if self.control.starts_with(b"\x1bl") {
-                self.control.drain(..2);
-                self.attached = true;
-                if self.output.is_none() {
-                    self.output = open(
-                        &self.pipe_read_path,
-                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .ok();
-                }
-                if self.output.is_some() {
+        for event in self.control.push(bytes) {
+            match event {
+                ControlEvent::Attach => self.attach_client()?,
+                ControlEvent::Frame(payload) => self.apply_control(&payload),
+                ControlEvent::Input(plain) => self.forward_input(&plain)?,
+                ControlEvent::Overflow => {
+                    let _ = writeln!(
+                        self.status_log,
+                        "detaching pipe client: control frame exceeded {MAX_CONTROL_FRAME} bytes"
+                    );
+                    self.output = None;
+                    self.attached = false;
                     self.output_pending.clear();
                     self.output_offset = 0;
-                    self.output_pending.extend_from_slice(b"[run_erl v1-0]\n");
-                    self.flush_output();
-                } else {
-                    return Err("to_erl requested a session without opening its output pipe".into());
                 }
-                continue;
-            }
-
-            if self.control.starts_with(b"\x1b_") {
-                let Some(end) = self
-                    .control
-                    .windows(2)
-                    .position(|window| window == b"\x1b\\")
-                else {
-                    return Ok(());
-                };
-                let payload = self.control[2..end].to_vec();
-                self.control.drain(..end + 2);
-                self.apply_control(&payload);
-                continue;
-            }
-
-            if self.control.is_empty() {
-                return Ok(());
-            }
-
-            // Keep a possible split escape sequence until the next read.
-            if self.control == b"\x1b" {
-                return Ok(());
-            }
-            let stop = self
-                .control
-                .iter()
-                .position(|byte| *byte == 0x1b)
-                .unwrap_or(self.control.len());
-            let plain = self.control.drain(..stop.max(1)).collect::<Vec<_>>();
-            self.forward_input(&plain)?;
-            if self.control.is_empty() {
-                return Ok(());
             }
         }
+        Ok(())
+    }
+
+    fn attach_client(&mut self) -> Result<(), String> {
+        self.attached = true;
+        if self.output.is_none() {
+            self.output = open(
+                &self.pipe_read_path,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok();
+        }
+        if self.output.is_none() {
+            return Err("to_erl requested a session without opening its output pipe".into());
+        }
+        self.output_pending.clear();
+        self.output_offset = 0;
+        self.output_pending.extend_from_slice(b"[run_erl v1-0]\n");
+        self.flush_output();
+        Ok(())
     }
 
     fn apply_control(&self, payload: &[u8]) {
@@ -639,4 +909,103 @@ fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn control_parser_bounds_unterminated_frames_and_requires_reattach() {
+        let mut control = PipeControl::new();
+        let mut frame = b"\x1b_".to_vec();
+        frame.resize(MAX_CONTROL_FRAME, b'x');
+
+        assert!(control.push(&frame).is_empty());
+        assert_eq!(control.pending.len(), MAX_CONTROL_FRAME);
+        assert_eq!(control.push(b"x"), vec![ControlEvent::Overflow]);
+        assert!(control.pending.is_empty());
+
+        assert!(control.push(b"System.halt(0)\n").is_empty());
+        assert_eq!(control.push(b"\x1b"), Vec::<ControlEvent>::new());
+        assert_eq!(control.push(b"l"), vec![ControlEvent::Attach]);
+    }
+
+    #[test]
+    fn control_parser_accepts_fragmented_frames_within_the_bound() {
+        let mut control = PipeControl::new();
+
+        assert!(control.push(b"\x1b_winsize=80,").is_empty());
+        assert_eq!(
+            control.push(b"24\x1b\\hello"),
+            vec![
+                ControlEvent::Frame(b"winsize=80,24".to_vec()),
+                ControlEvent::Input(b"hello".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn log_configuration_matches_otp_defaults_and_bounds() {
+        assert_eq!(
+            LogConfig::from_lookup(|_| None).unwrap(),
+            LogConfig {
+                generations: DEFAULT_LOG_GENERATIONS,
+                max_size: DEFAULT_LOG_MAX_SIZE,
+            }
+        );
+
+        let values = HashMap::from([
+            ("RUN_ERL_LOG_GENERATIONS", "17".to_string()),
+            ("RUN_ERL_LOG_MAXSIZE", "4096".to_string()),
+        ]);
+        assert_eq!(
+            LogConfig::from_lookup(|name| values.get(name).cloned()).unwrap(),
+            LogConfig {
+                generations: 17,
+                max_size: 4096,
+            }
+        );
+
+        for (name, value) in [
+            ("RUN_ERL_LOG_GENERATIONS", "1"),
+            ("RUN_ERL_LOG_GENERATIONS", "1001"),
+            ("RUN_ERL_LOG_MAXSIZE", "999"),
+            ("RUN_ERL_LOG_MAXSIZE", "1073741825"),
+            ("RUN_ERL_LOG_MAXSIZE", "many"),
+        ] {
+            let error =
+                LogConfig::from_lookup(|candidate| (candidate == name).then(|| value.to_string()))
+                    .unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn detached_output_rotates_through_a_bounded_generation_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut log = RotatingLog::open(
+            temp.path(),
+            LogConfig {
+                generations: 3,
+                max_size: 1000,
+            },
+        )
+        .unwrap();
+
+        log.write_chunk(&vec![b'a'; 800]).unwrap();
+        log.write_chunk(&vec![b'b'; 300]).unwrap();
+        log.write_chunk(&vec![b'c'; 800]).unwrap();
+        log.write_chunk(&vec![b'd'; 800]).unwrap();
+        drop(log);
+
+        assert!(!temp.path().join("erlang.log.2").exists());
+        let first = std::fs::read(temp.path().join("erlang.log.1")).unwrap();
+        let third = std::fs::read(temp.path().join("erlang.log.3")).unwrap();
+        assert!(first.ends_with(&vec![b'd'; 800]));
+        assert!(third.ends_with(&vec![b'c'; 800]));
+        assert!(first.len() <= 1000);
+        assert!(third.len() <= 1000);
+    }
 }

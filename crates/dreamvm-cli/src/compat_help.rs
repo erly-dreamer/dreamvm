@@ -459,9 +459,10 @@ ELIXIR_ERL_OPTIONS supplies additional runtime switches."#;
 
 const ELIXIR_LIMITATIONS: &str = r#"Detached mode:
   On Unix, --pipe-to starts the VM in a new session and returns after its FIFO
-  pair and erlang.log.1 are ready. The FIFOs use the standard OTP pipe-client
-  protocol and are removed when the VM exits. Other platforms reject the
-  option clearly."#;
+  pair and first rotating log are ready. RUN_ERL_LOG_MAXSIZE and
+  RUN_ERL_LOG_GENERATIONS configure bounded output logs. The FIFOs use the
+  standard OTP pipe-client protocol and are removed when the VM exits. Other
+  platforms reject the option clearly."#;
 
 const ELIXIRC_HELP: &str = r#"Compiler options:
   -h, --help                Print this help

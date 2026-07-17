@@ -256,13 +256,15 @@ On Unix, Elixir and IEx can also run behind an OTP-compatible detached pipe:
 $ dreamvm iex --pipe-to ./run/pipe ./run/log
 ```
 
-The command returns after the VM, FIFO pair, and `erlang.log.1` are ready.
-Clients that speak OTP's pipe protocol can attach to the FIFO directory; input
-and terminal-size changes reach the PTY, while output is streamed to the client
-and appended to the log. The FIFO entries disappear when the VM exits. The
-assembled executable supervises itself, so this mode does not require host
-Erlang or Elixir programs. Other platforms report the unsupported launcher
-option clearly.
+The command returns after the VM, FIFO pair, and first rotating
+`erlang.log.N` file are ready. Clients that speak OTP's pipe protocol can
+attach to the FIFO directory; input and terminal-size changes reach the PTY,
+while output is streamed to the client and written to the logs. Logs default
+to five generations and 100,000 bytes each. Set `RUN_ERL_LOG_GENERATIONS` or
+`RUN_ERL_LOG_MAXSIZE` to change those bounds. The FIFO entries disappear when
+the VM exits. The assembled executable supervises itself, so this mode does
+not require host Erlang or Elixir programs. Other platforms report the
+unsupported launcher option clearly.
 
 ### Compatibility command names
 

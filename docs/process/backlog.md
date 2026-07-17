@@ -79,6 +79,13 @@ ADR 0029 owns the architecture. Task guides live in
   let embedders allow, deny, redirect, package, delegate, or clearly reject
   named commands. DREAM language entry points should resolve to the supplied
   runtime. Platforms without processes need explicit in-process providers.
+- **Detached-launcher long tail.** `--pipe-to` owns the FIFO, PTY, client
+  handshake, child lifecycle, and bounded log rotation without host launcher
+  tools. Remaining OTP parity is alive and activity timestamps
+  (`RUN_ERL_LOG_ALIVE_MINUTES`, `RUN_ERL_LOG_ACTIVITY_MINUTES`,
+  `RUN_ERL_LOG_ALIVE_FORMAT`, and `RUN_ERL_LOG_ALIVE_IN_UTC`) plus the
+  `RUN_ERL_DISABLE_FLOWCNTRL` terminal-mode switch. Add these with focused
+  differential coverage; until then, do not imply that DREAM honors them.
 - **Test-helper ergonomics.** Add helpers only when an external checked
   workflow demonstrates the need. Candidates are:
 

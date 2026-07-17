@@ -325,13 +325,16 @@ clearly at the launcher boundary.
 
 On Unix, the Elixir and IEx launchers accept
 `--pipe-to PIPEDIR LOGDIR`. The launcher returns after a detached supervisor
-has created an OTP-compatible FIFO pair, `erlang.log.1`, a PTY, and the VM
-child. Pipe clients negotiate the standard version-1 session handshake;
-terminal input, window-size updates, live output, logging, and child shutdown
-then remain owned by the supervisor. The FIFO pair is removed when the VM
-exits. This path re-executes the same assembled application binary and does not
-look for host `elixir`, `iex`, or `run_erl` programs. Other platforms reject
-the option rather than pretending to detach.
+has created an OTP-compatible FIFO pair, the first rotating `erlang.log.N`
+file, a PTY, and the VM child. Pipe clients negotiate the standard version-1
+session handshake; terminal input, window-size updates, live output, logging,
+and child shutdown then remain owned by the supervisor. Output logs default to
+five generations and 100,000 bytes per generation;
+`RUN_ERL_LOG_GENERATIONS` (2 through 1,000) and `RUN_ERL_LOG_MAXSIZE` (1,000
+through 1,073,741,824 bytes) override those bounds. The FIFO pair is removed
+when the VM exits. This path re-executes the same assembled application binary
+and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
+platforms reject the option rather than pretending to detach.
 
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution
