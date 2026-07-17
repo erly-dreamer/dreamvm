@@ -26,6 +26,24 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
+- **`erly-erldist-tls-tokio` API parity fills (from the dreamvm
+  audit).** Two additive helpers the plaintext dist tier already
+  has but the TLS tier lacks, forcing dreamvm to hand-roll around
+  the gap. Neither is an erly bug -- both are missing convenience
+  surface on an existing crate. (a) A server-side
+  mutual-auth-from-PEM config helper (`erly-erldist-tls-tokio`
+  ships the *client*-side PEM helpers as public API already; the
+  server-side one is missing -- dreamvm's `tls_config.rs` comment
+  calling the client helpers "private/unreachable" is stale). (b)
+  Native `poll_with_timeout` / `accept_with_timeout` on the
+  TLS-dist types, matching the methods the plaintext types already
+  expose (dreamvm races erly's poll against a tokio timeout only
+  because these are absent). Additive public surface -> each needs
+  scope-doc sync + tests in the same chunk; sequence with the
+  `erly-erldist-tls-blocking` analogue where it applies. New-crate
+  extraction candidates from the same audit are in the roadmap's
+  *dreamvm-convergence candidates* subsection.
+
 - **BIF codec mutation gap.** Several codec crates defer in-domain
   mutation BIFs to hypothetical `-control` sibling crates that do
   not exist, are not in the roadmap, and have no scope docs. The

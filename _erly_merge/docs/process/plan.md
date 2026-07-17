@@ -203,3 +203,18 @@ questions* section.
   its place when the boundary is settled; add to the roadmap once the scope is
   named. Genuinely-undecided shape (which formats in one crate vs split
   per source); not yet routable to a scope doc because no scope doc exists.
+  The dreamvm audit surfaced seed evidence: `dreamvm-logging`'s `level.rs`
+  (an OTP-faithful, cleanly sans-io severity/threshold model) plus its
+  `msg()` variant taxonomy (`{Format,Args}` / `{report,Report}` /
+  `{string,Chardata}` over the `#{level,msg,meta}` map). Not a lift-and-shift
+  -- dreamvm's version eagerly renders to `String` over the VM term -- but it
+  is domain knowledge for the typed `LogEvent` decoder this crate would be,
+  in the same forensics-tier pattern as `erly-trace-events` / `erly-crashdump`.
+- **`erly-etf-derive` trait-layer shape.** The dreamvm audit flagged
+  dreamvm-nif-derive's term<->struct derive engine as erly's highest-leverage
+  extraction (a rustler-style `#[derive(Encode/Decode)]` -- erly's first
+  proc-macro), but it presupposes an Encode/Decode *trait layer* over owned
+  `erly_etf::Term` that does not exist yet. Undecided: the trait surface
+  (owned-only, or a borrow variant like dreamvm's `DecodeRef` that the owned
+  model likely drops), and whether the derive + traits are one crate or two.
+  Blocks the roadmap `erly-etf-derive` entry until the shape is chosen.

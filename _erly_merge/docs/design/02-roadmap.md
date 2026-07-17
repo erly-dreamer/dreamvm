@@ -258,6 +258,97 @@ exists) carries the design contract.
   doc-comments in `erly-sys-blocking`, `erly-supervisor-blocking`,
   `erly-code-blocking`.
 
+### dreamvm-convergence candidates
+
+Surfaced by a read-only audit of `~/projects/dreamvm/` (a full
+BEAM VM in Rust that already consumes ~39 erly crates via
+path-deps) for foundation-level logic dreamvm still carries
+locally that erly should own. dreamvm being a real, named
+consumer is itself the forcing function several of these
+previously lacked -- the tool-builder test is satisfied where an
+entry names a concrete dreamvm consumer. None is a bug in erly;
+all are new foundation surface. Detail lives in the audit; entries
+here are ranked by value. The two clean erly-side API fills these
+turned up (a server-side mutual-auth-from-PEM helper and
+`poll`/`accept_with_timeout` methods on the TLS-dist types, both
+already present on the plaintext tier) are tracked in
+`docs/process/backlog.md` under *Cross-cutting work*, being
+additions to existing crates rather than new ones.
+
+- **`erly-decode-packet`** -- sans-io `erlang:decode_packet/3`
+  grammar (`&[u8]` -> typed decoded-packet enum, all OTP packet
+  types incl. the HTTP modes). Highest value: **two** independent
+  dreamvm consumers need it (`dreamvm-bif-erlang/decode_packet.rs`
+  and `dreamvm-bif-inet/http_parser.rs`), and erly has no packet
+  decoder at all. OTP-differential-testable (ADR 0008). **Trigger:
+  satisfied** (two consumers); needs a Term-construction seam so
+  the parser yields a neutral enum the BIF glue maps.
+- **TLS-dist default node-name-pin verifier** -- a default
+  CN/SAN -> node-name verifier for the hook slot
+  `erly-erldist-tls-{blocking,tokio}` already ships without a
+  default impl. Named consumer: dreamvm's `cn_san_verifier.rs`
+  (pure, x509-parser-based, plugs straight into the existing
+  trait). Security-relevant; near-drop-in. **Trigger: satisfied**;
+  only new dep is x509-parser. Lives in the existing TLS-dist
+  crates (shared sans-io core), not a new crate.
+- **`erly-etf-derive` + an Encode/Decode trait layer** -- erly's
+  first proc-macro: the rustler-style term<->struct derive
+  (`#[derive(Encode/Decode)]` + a `#[term(...)]` attribute
+  grammar) over a codec-trait layer on owned `erly_etf::Term`.
+  Named consumer: dreamvm-nif-derive (whose derive engine is the
+  extraction source). Highest ecosystem leverage, but real
+  decoupling work -- it needs the trait layer designed first and
+  re-targeting off dreamvm's zero-copy heap sink. **Trigger:** the
+  trait-layer *shape* is a genuinely-undecided design question
+  (see *Open questions* in `plan.md`); greenlight the shape, then
+  build.
+- **`erly-phash2`** (or a module in `erly-etf`) -- portable,
+  spec-stable `erlang:phash2/1,2` term hash; pure mixer core,
+  oracle-testable against OTP. Consumer: dreamvm-bif-erlang; also
+  anyone hashing terms for ETS/routing. **Trigger:** near-satisfied
+  (dreamvm) -- decide crate-vs-erly-etf-module.
+- **`erly-rand`** -- OTP-sequence-exact PRNGs (exsss/exrop/exsplus/
+  exs64/exs1024/exro928 + jump polynomials), sequence-compatibility
+  differential-testable. Consumer: dreamvm-bif-erlang's `rand`
+  BIFs. **Trigger:** near-satisfied; clean split from the Term/
+  pdict state layer.
+- **`erly-ez`** -- sans-io reader for OTP `.ez` application ZIP
+  archives (`erl_prim_loader:archive_split/3` semantics). erly has
+  zero ZIP handling today (erly-release does only `.tar.gz`).
+  Consumer: dreamvm's `ez_archive.rs`. **Trigger:** a consumer
+  needing `.ez` reading; caveat -- introduces a `zip` dep erly
+  currently avoids.
+- **epmd_module callback codec** (in `erly-epmd` or a new
+  `erly-epmd-module`) -- sans-io ETF arg-builders + result-decoders
+  for OTP's `epmd_module` custom-distribution callback contract
+  (`register_node/3`, `address_please/3`, `port_please/2`,
+  `listen_port_please/2`). Distinct layer from erly-epmd's ALIVE2
+  daemon wire; erly has nothing here. Consumer: dreamvm-node's
+  `epmd_dispatch.rs`. **Trigger:** a consumer implementing a custom
+  epmd_module; only the codec lifts (a VM applies the MFAs).
+- **Further extractable kernels (module-sized, lower priority):**
+  ASN.1 PER bit-packer + a `BerTlv` model (dreamvm-bif-asn1); the
+  unicode UTF codec kernel and `time`/`calendar` civil<->days<->posix
+  kernel (dreamvm-bif-erlang). Each is pure but small; land as
+  modules (likely in `erly-etf` or a small util crate) when a
+  consumer forces one, not speculatively.
+- **`dist_link_table`** -- connection-scoped link/monitor
+  bookkeeping (keyed on `Pid`/`Ref`, emitting `DistMessage`
+  exit/down signals), a node-support crate *above* erly-erldist's
+  no-sockets codec scope. Consumer: dreamvm-distribution.
+  **Trigger:** roadmap candidate -- needs a caveat review first
+  (it currently sources `DistMessage` from the `-tokio` re-export,
+  and may carry dreamvm-specific monitor variants).
+
+Two known convergences are **blocked by runtime-Term coupling**,
+not lack of will: `dreamvm-etf`'s in-place codec over the VM's
+tagged term duplicates `erly-etf`'s wire codec, and
+`dreamvm-term`'s `Ord`/`cmp_equiv_eq` duplicates
+`erly_etf::compare_terms`. Both operate on dreamvm's runtime term
+(narrow-Term boxing, off-heap regions, GC roots), so neither is a
+mechanical switch; revisit only if a Term-abstraction seam that
+avoids the conversion cost emerges.
+
 ### Application-tier candidates
 
 - **`erly-rollout`** -- safe staged deployment orchestration.
