@@ -35,10 +35,12 @@ below is a real code change, not a host artifact.
 
 ring (v0.7 3.33) and gen_server (v0.7 8.71) instruction ratios rose. Those two
 rows were never re-measured after the v0.8 stack-accounting change (only the
-three compute rows were). Not yet root-caused; tracked for the process-row
-program. Likely a mix of the general per-`Allocate` capacity check on the
-call-heavy loop and the same signal-queue cost fixed below (both rows send and
-receive per hop).
+three compute rows were). Re-measured after the signal-queue fix below they are
+unchanged (ring 4.36, gen_server 11.80), so the O(mailbox) scan was NOT their
+cause -- both keep small mailboxes (ring passes one token, gen_server drains
+promptly). Their rise is a distinct, still-open regression, most likely the
+general per-`Allocate` capacity check on the call-heavy loop or the gen_call
+monitor/reference lifecycle; tracked for the process-row program.
 
 ## Subsystem rows (perf-subsystems), pre- and post-fix
 
