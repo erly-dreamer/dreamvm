@@ -534,7 +534,8 @@ mod tests {
     #[test]
     fn namespaced_elixir_help_explains_dream_detached_mode() {
         assert!(ELIXIR_SHARED_HELP.contains("--pipe-to"));
-        assert!(ELIXIR_LIMITATIONS.contains("erlang.log.1"));
+        assert!(ELIXIR_LIMITATIONS.contains("first rotating log"));
+        assert!(ELIXIR_LIMITATIONS.contains("RUN_ERL_LOG_GENERATIONS"));
         assert!(ELIXIR_LIMITATIONS.contains("standard OTP pipe-client"));
         assert!(IEX_HELP.contains("--remsh"));
         assert!(IEX_LIMITATIONS.contains("same --pipe-to lifecycle"));
