@@ -50,7 +50,6 @@ enum DistributionControlRequest {
         timeout: Duration,
         reply: std::sync::mpsc::SyncSender<Result<(), DistributionControlError>>,
     },
-    #[cfg(test)]
     Disconnect {
         peer: erly_symbols::NodeName,
         reply: std::sync::mpsc::SyncSender<()>,
@@ -109,7 +108,6 @@ impl DistributionControl {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn disconnect(
         &self,
         peer: &erly_symbols::NodeName,
@@ -397,7 +395,6 @@ impl DistributionRuntime {
                     };
                     let _ = reply.send(result);
                 }
-                #[cfg(test)]
                 DistributionControlRequest::Disconnect { peer, reply } => {
                     self.node
                         .disconnect_and_fanout(&peer, &scheduler.dist_inbox_sender())

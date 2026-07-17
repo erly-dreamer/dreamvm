@@ -300,6 +300,27 @@ pub enum LocalClusterMemberError {
         #[source]
         source: LocalClusterStartError,
     },
+    /// A link operation named a member that is currently down.
+    #[error("cluster member {node:?} is currently down")]
+    MemberDown {
+        /// The down member named by a `sever` / `partition`.
+        node: NodeName,
+    },
+    /// A `sever` could not reach a member's distribution-control lane.
+    #[error("cluster member {node:?} distribution control {operation} during a link operation")]
+    LinkControl {
+        /// The member whose control lane failed.
+        node: NodeName,
+        /// What the lane did (`"timed out"` / `"stopped"`).
+        operation: &'static str,
+    },
+    /// A `heal` could not reconnect a severed link or reconverge the mesh.
+    #[error("cluster links could not be healed: {source}")]
+    Heal {
+        /// The connection or convergence failure from the heal.
+        #[source]
+        source: LocalClusterStartError,
+    },
     /// Tokio cancelled the blocking member-lifecycle task.
     #[error("Tokio cancelled DREAM's cluster member task")]
     TaskCancelled {
@@ -326,6 +347,10 @@ pub enum LocalClusterMemberError {
 pub struct LocalCluster {
     cookie: String,
     members: Vec<Member>,
+    /// Links currently severed by [`LocalCluster::sever`] / `partition`, keyed
+    /// as an ordered `(low, high)` node-name pair so direction does not matter.
+    /// [`LocalCluster::heal`] reconnects exactly these.
+    severed: HashSet<(NodeName, NodeName)>,
     epmd: Option<EpmdLease>,
     runtime_handle: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
@@ -412,6 +437,7 @@ impl LocalCluster {
         let mut cluster = Self {
             cookie: config.cookie,
             members: Vec::with_capacity(config.members.len()),
+            severed: HashSet::new(),
             epmd: Some(epmd),
             runtime_handle,
             owned_runtime,
@@ -610,6 +636,128 @@ impl LocalCluster {
             control,
         };
         Ok(())
+    }
+
+    /// Sever the link between two running members without stopping either.
+    ///
+    /// One side disconnects and fanouts `nodedown`; the other observes the
+    /// closed link on its next drive. Other links are untouched, so a third
+    /// member bridging the two stays connected to both. The severed link stays
+    /// down (the cluster runs no reconnect timer) until [`Self::heal`]. This is
+    /// the link-level fault OTP models with iptables or `erlang:disconnect_node/1`.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalClusterMemberError::UnknownMember`] / `MemberDown` when an
+    /// endpoint is not a running member, and `LinkControl` when the
+    /// distribution-control lane times out or has stopped.
+    pub async fn sever(
+        &mut self,
+        a: &NodeName,
+        b: &NodeName,
+    ) -> Result<(), LocalClusterMemberError> {
+        let control = self.running_control(a)?.clone();
+        self.require_running(b)?;
+        let target = b.clone();
+        let dialer = a.clone();
+        tokio::task::spawn_blocking(move || {
+            control.disconnect(&target, TOPOLOGY_OPERATION_TIMEOUT)
+        })
+        .await
+        .map_err(classify_member_task_error)?
+        .map_err(|error| link_control_error(&dialer, error))?;
+        self.severed.insert(link_key(a, b));
+        Ok(())
+    }
+
+    /// Sever every link that crosses between `group_a` and `group_b`.
+    ///
+    /// Intra-group links are untouched. This is `sever` applied to every
+    /// cross-group pair, so it produces a clean two-way network partition when
+    /// the two groups together cover the cluster.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sever`], for the first pair that fails.
+    pub async fn partition(
+        &mut self,
+        group_a: &[NodeName],
+        group_b: &[NodeName],
+    ) -> Result<(), LocalClusterMemberError> {
+        for a in group_a {
+            for b in group_b {
+                self.sever(a, b).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconnect every severed link and wait for the full mesh to reconverge.
+    ///
+    /// Each severed pair whose endpoints are both running is redialled; both
+    /// ends then observe `nodeup`. A pair with a downed endpoint (later killed)
+    /// is dropped from the severed set without a redial. After a successful heal
+    /// the cluster is a full mesh among its running members again.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalClusterMemberError::Heal`] for a connection or convergence
+    /// failure. The severed set is left intact on failure so a retry is precise.
+    pub async fn heal(&mut self) -> Result<(), LocalClusterMemberError> {
+        let mut reconnects = Vec::new();
+        for (a, b) in &self.severed {
+            if let (Some(from), true) = (self.member_control(a), self.is_member_running(b)) {
+                reconnects.push(((a.clone(), from.clone()), b.clone()));
+            }
+        }
+        let snapshot = self.running_snapshot();
+        tokio::task::spawn_blocking(move || {
+            for (from, to) in &reconnects {
+                connect_edge(from, to)?;
+            }
+            await_full_mesh(&snapshot)
+        })
+        .await
+        .map_err(classify_member_task_error)?
+        .map_err(|source| LocalClusterMemberError::Heal { source })?;
+        self.severed.clear();
+        Ok(())
+    }
+
+    /// The links currently severed by [`Self::sever`] / [`Self::partition`], as
+    /// ordered `(low, high)` node-name pairs.
+    #[must_use]
+    pub fn severed_links(&self) -> Vec<(NodeName, NodeName)> {
+        let mut links = self.severed.iter().cloned().collect::<Vec<_>>();
+        links.sort();
+        links
+    }
+
+    fn member_control(&self, name: &NodeName) -> Option<&DistributionControl> {
+        self.members
+            .iter()
+            .find(|member| &member.name == name)
+            .and_then(|member| member.running())
+            .map(|(_, control)| control)
+    }
+
+    fn running_control(
+        &self,
+        name: &NodeName,
+    ) -> Result<&DistributionControl, LocalClusterMemberError> {
+        let member = self
+            .members
+            .iter()
+            .find(|member| &member.name == name)
+            .ok_or_else(|| LocalClusterMemberError::UnknownMember { node: name.clone() })?;
+        member
+            .running()
+            .map(|(_, control)| control)
+            .ok_or_else(|| LocalClusterMemberError::MemberDown { node: name.clone() })
+    }
+
+    fn require_running(&self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
+        self.running_control(name).map(|_| ())
     }
 
     /// Gracefully stop every member and then release shared EPMD ownership.
@@ -934,6 +1082,29 @@ fn classify_member_task_error(source: tokio::task::JoinError) -> LocalClusterMem
         LocalClusterMemberError::TaskCancelled { source }
     } else {
         LocalClusterMemberError::TaskPanicked { source }
+    }
+}
+
+/// Order a link's endpoints so a severed link is keyed the same regardless of
+/// which side `sever` was called from.
+fn link_key(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
+    if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    }
+}
+
+fn link_control_error(node: &NodeName, error: DistributionControlError) -> LocalClusterMemberError {
+    let operation = match error {
+        DistributionControlError::Timeout => "timed out",
+        // Disconnect never surfaces a Node transport error; treat a stopped or
+        // otherwise-unavailable lane uniformly.
+        DistributionControlError::Stopped | DistributionControlError::Node(_) => "stopped",
+    };
+    LocalClusterMemberError::LinkControl {
+        node: node.clone(),
+        operation,
     }
 }
 

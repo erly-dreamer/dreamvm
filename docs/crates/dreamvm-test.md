@@ -150,7 +150,14 @@ drop.
 - `kill(node)` gracefully stops a member (peers observe an ordinary `nodedown`,
   the node name is released) and `restart(node)` re-boots it under the same node
   name and waits for the mesh to reconverge. This is the failover primitive.
-- `is_running(node)`, `members()`, and `has_test_capability()` inspect state.
+- `sever(a, b)` severs one distribution link without stopping either node (a
+  third member bridging the two stays connected to both); `partition(&[..],
+  &[..])` severs every cross-group link; `heal()` reconnects every severed link
+  and reconverges the mesh. This is the link-level partition fault. `peer`/
+  iptables tests reach for it; here both nodes stay alive and only the link goes
+  away.
+- `is_running(node)`, `members()`, `severed_links()`, and
+  `has_test_capability()` inspect state.
 - Teardown is automatic on drop; `stop().await` is the bounded, deterministic
   variant.
 
@@ -164,9 +171,11 @@ capability is a property of the `TestCluster`; when the BEAM-facing
 is absent on a production VM. See `docs/design/testing-experience.md`, pillar 1.
 
 Each cluster owns its own VMs and a private EPMD lease on an OS-assigned
-loopback port, so `async: true` tests never share ports. TLS members, in-memory
-transport, and link-level fault injection (pillar 2) are not part of this
-wrapper.
+loopback port, so `async: true` tests never share ports. Connection-level
+partition/heal is available (above); frame-level wire faults (drop, delay,
+reorder, duplicate, corrupt) and a TCP-free in-memory transport are the
+remaining pillar-2 seams and are not part of this wrapper yet. TLS members are a
+`DreamNode` capability the `LocalCluster` facade does not expose.
 
 ## Typed protocols
 

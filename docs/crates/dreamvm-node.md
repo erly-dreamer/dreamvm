@@ -269,10 +269,23 @@ every currently-running member, and returns only after the full mesh is visible
 to every member again. `node` returns `None` for a downed member and
 `is_member_running` distinguishes down members from unknown names.
 `LocalClusterMemberError` reports an unknown member, an already-down kill, an
-already-running restart, a restart boot/connect/convergence failure, or a
-cancelled or panicked blocking task. This is a deterministic in-process member
-stop, not wire-level fault injection; corrupting or delaying live links belongs
-to the distribution transport hook, not this facade.
+already-running restart, a restart boot/connect/convergence failure, a link
+operation on a down member or a failed control lane, a heal failure, or a
+cancelled or panicked blocking task.
+
+`LocalCluster` also exposes link-level partition/heal. `sever` disconnects one
+member from another (one side fanouts `nodedown`; the peer observes the closed
+link on its next drive) without stopping either VM, so a third member bridging
+the two stays connected to both. `partition` severs every link crossing between
+two groups. `heal` reconnects every severed link -- both ends observe `nodeup`
+-- and re-verifies the full mesh; `severed_links` reports the current set. The
+cluster runs no reconnect timer, so a severed link stays down until `heal`.
+
+This is a deterministic member stop plus connection-level partition/heal, built
+on `DreamNode::disconnect_and_fanout` and `connect`. It is not wire-level fault
+injection: dropping, delaying, reordering, or corrupting individual live frames
+belongs to the distribution transport hook (testing-experience.md pillar 2, the
+frame-level and in-memory-transport increments), not this facade.
 
 ### Drive loop and routing
 

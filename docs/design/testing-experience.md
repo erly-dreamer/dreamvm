@@ -152,6 +152,81 @@ transports (TLS, mTLS, in-memory), so design them together. Dogfood
 immediately: our own `partition_heal` and `global_converge` acceptance tests
 become first consumers.
 
+#### Design (recorded before wiring): three altitudes, two of them cross-cutting
+
+The transport is a *closed enum* today: `dreamvm_distribution::DistTransport`
+(`Plain` / `Tls`), publicly re-exported from `dreamvm-distribution`. The raw
+socket lives one layer down in erly's `erly-erldist-tokio` /
+`erly-erldist-tls-tokio`, hard-wired to a concrete `tokio::net::TcpStream` /
+`TlsStream<TcpStream>`. erly's post-handshake `Connection` and `Handshake` are
+sans-IO (bytes in, events/bytes out), but the actual socket read/write is
+inlined in erly's tokio adapter. There is no transport *trait* anywhere yet, and
+the landed contract review (`docs/rust-interop/17-contract-review-2026-07.md`)
+does not reserve one. This seam is greenfield.
+
+The fault verbs split by the altitude they need, which maps directly onto
+whether they touch production public API:
+
+- **Connection-level partition / heal / sever (this increment, fully
+  test-gated, zero production-transport or erly change).** OTP and iptables
+  model a partition as *the link goes away*; `partition_heal` itself proves it
+  by disconnecting one side and observing `nodedown`, then redialling and
+  observing `nodeup`. DREAM already owns those primitives:
+  `DreamNode::disconnect_and_fanout` closes a link and fanouts `nodedown`; the
+  peer detects the close on its next drive and fanouts its own `nodedown`;
+  `DreamNode::connect` redials and both ends see `nodeup`. `LocalCluster`
+  orchestrates them over the existing distribution-control lane (the previously
+  `#[cfg(test)]` `Disconnect` request is promoted to always-compiled), tracking
+  the set of severed links so `heal` reconnects exactly them and re-verifies the
+  full mesh. `TestCluster` adds `sever` / `partition` / `heal`, capability-gated
+  exactly like its pillar-1 hooks. `DistTransport` and erly are untouched; the
+  only new public surface is additive `LocalCluster` / `TestCluster` methods,
+  same shape as the pillar-1 kill/restart primitive.
+
+- **Frame-level wire faults: drop (probabilistic loss), delay, reorder,
+  duplicate (near follow-up, additive to `dreamvm-node`, still test-gated).**
+  These keep the link nominally up but perturb individual frames, so they need a
+  per-directed-link policy consulted at the frame boundary in the `DreamNode`
+  drive loop (outbound send + inbound event drain), keyed by peer `NodeName`,
+  installed only through the same capability-gated seam. This is additive to
+  `dreamvm-node` (an optional interceptor field, `None` in production) and does
+  *not* change `DistTransport` or erly. It is deliberately out of the first
+  increment to keep it cohesive; the partition/heal verbs already satisfy the
+  `partition_heal` dogfood.
+
+- **Byte-level corruption + a true in-memory transport (CROSS-CUTTING -- flag
+  before building).** "Corrupt a frame's bytes" and "nothing touches real TCP"
+  both require raw bytes with no socket. The only ways to get there are (a) a new
+  public `DistTransport` arm in the production `dreamvm-distribution` crate that
+  owns a `tokio::io::DuplexStream` and drives erly's sans-IO
+  `Connection`/`Handshake` directly, or (b) generalising erly's `DistConnection`
+  from concrete `TcpStream` to `AsyncRead + AsyncWrite`. Both change a public
+  production transport surface (DREAM's `DistTransport` enum, or erly's transport
+  types), which is exactly the pluggable-transport (TLS/mTLS/in-memory) trait the
+  contract review is supposed to reserve. Per the workspace escalation rule this
+  shape is not committed unilaterally: it is co-designed with the transport-trait
+  reservation as its own increment. Until then the fault verbs run over the
+  existing loopback transport, which is hermetic and per-cluster-isolated (each
+  cluster owns a private EPMD lease on an OS-assigned port) even though it is real
+  TCP.
+
+Judgment: partition/heal is the highest-value verb pair and the one the
+`partition_heal` dogfood needs, and it lands with no cross-cutting change.
+Byte-corruption and the TCP-free in-memory transport are bundled into the
+transport-trait decision rather than smuggled in through a test seam.
+
+#### Status: connection-level partition / heal / sever landed (increment 1)
+
+`TestCluster` gains `sever(a, b)`, `partition(&[..], &[..])` (sever every
+cross-group link), and `heal()` (reconnect every severed link and re-verify the
+mesh); `LocalCluster` gains the same over its `NodeName` API plus
+`severed_links()`. All are capability-gated on `TestCluster`. Dogfood:
+`partition_heal` is re-expressed over `TestCluster` -- a single-link sever
+(`n3` stays connected to both sides), `nodedown` observed by the survivors, then
+`heal` and `nodeup` -- replacing the raw-`DreamNode` mutual-TLS mesh with
+hand-driven listener/accept/poll loops. The frame-level wire faults and the
+in-memory transport remain as described above.
+
 ### 3. Virtual time
 
 Status quo: `timer:sleep`-laden tests, `assert_receive` timeouts tuned to CI

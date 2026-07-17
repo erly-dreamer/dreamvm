@@ -146,11 +146,57 @@ async fn kill_and_restart_reforms_the_mesh_under_a_stable_identity() {
     cluster.stop().await;
 }
 
+/// Pillar 2 dogfood: `partition_heal`'s proof shape via link-level fault
+/// injection. `crates/dreamvm-acceptance/tests/partition_heal.rs` proves, over a
+/// raw-`DreamNode` mutual-TLS mesh with hand-driven accept/poll loops, that
+/// severing one link (n1-n2) delivers `nodedown` to the survivors while a third
+/// node stays connected to both, and that healing delivers `nodeup`. This proves
+/// the same shape through `TestCluster::sever`/`heal` -- both nodes stay alive,
+/// only the link goes away -- with none of the ceremony.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sever_and_heal_partitions_one_link_leaving_the_bridge() {
+    let probe = ProbeLibrary::stage();
+    let mut cluster = TestCluster::config()
+        .node_with("a", probe.member_config())
+        .node_with("b", probe.member_config())
+        .node_with("c", probe.member_config())
+        .start()
+        .await
+        .expect("three-node cluster starts as a full mesh");
+
+    await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
+
+    // Sever a<->b. c bridges: it stays connected to both. Both a and b remain
+    // alive; only the link is gone (partition_heal proofs #1/#5/#6).
+    cluster.sever("a", "b").await.expect("a-b link severs");
+    let severed = cluster.severed_links();
+    assert_eq!(severed.len(), 1);
+    assert_eq!(
+        (severed[0].0.as_str(), severed[0].1.as_str()),
+        ("a@127.0.0.1", "b@127.0.0.1")
+    );
+    assert!(cluster.is_running("a") && cluster.is_running("b"));
+    await_view(&cluster, "a", &["c@127.0.0.1"]).await;
+    await_view(&cluster, "b", &["c@127.0.0.1"]).await;
+    await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
+
+    // Heal reconnects the severed link; both ends observe nodeup and the full
+    // mesh is restored (partition_heal proofs #8/#9).
+    cluster.heal().await.expect("the partition heals");
+    assert!(cluster.severed_links().is_empty());
+    await_view(&cluster, "a", &["b@127.0.0.1", "c@127.0.0.1"]).await;
+    await_view(&cluster, "b", &["a@127.0.0.1", "c@127.0.0.1"]).await;
+    await_view(&cluster, "c", &["a@127.0.0.1", "b@127.0.0.1"]).await;
+
+    cluster.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capability_off_cluster_refuses_every_hook() {
     let mut cluster = TestCluster::config()
         .test_capability(false)
         .node("solo")
+        .node("peer")
         .start()
         .await
         .expect("a capability-off cluster still boots");
@@ -171,6 +217,15 @@ async fn a_capability_off_cluster_refuses_every_hook() {
         .await
         .expect_err("restart() is gated");
     assert!(matches!(restart_err, TestClusterError::CapabilityRequired));
+
+    let sever_err = cluster
+        .sever("solo", "peer")
+        .await
+        .expect_err("sever() is gated");
+    assert!(matches!(sever_err, TestClusterError::CapabilityRequired));
+
+    let heal_err = cluster.heal().await.expect_err("heal() is gated");
+    assert!(matches!(heal_err, TestClusterError::CapabilityRequired));
 
     cluster.stop().await;
 }

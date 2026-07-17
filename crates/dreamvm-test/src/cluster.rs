@@ -78,12 +78,15 @@ pub enum TestClusterError {
     /// A cluster must declare at least one member.
     #[error("a test cluster requires at least one member")]
     NoMembers,
-    /// The whole-cluster startup failed.
+    /// The whole-cluster startup failed. Boxed: the underlying error carries a
+    /// `BootError`, which is large enough to bloat every `Result` in this module
+    /// (`clippy::result_large_err`).
     #[error("test cluster could not start: {0}")]
-    Start(#[from] LocalClusterStartError),
-    /// A single-member kill or restart failed.
+    Start(#[source] Box<LocalClusterStartError>),
+    /// A single-member kill, restart, or link operation failed. Boxed for the
+    /// same reason as [`Self::Start`].
     #[error("test cluster member operation failed: {0}")]
-    Member(#[from] LocalClusterMemberError),
+    Member(#[source] Box<LocalClusterMemberError>),
     /// A hook named a node that is not a declared member of this cluster.
     #[error("{node:?} is not a member of this cluster")]
     UnknownMember {
@@ -100,6 +103,18 @@ pub enum TestClusterError {
     /// injection hooks are refused.
     #[error("this cluster was not constructed with the test capability")]
     CapabilityRequired,
+}
+
+impl From<LocalClusterStartError> for TestClusterError {
+    fn from(error: LocalClusterStartError) -> Self {
+        Self::Start(Box::new(error))
+    }
+}
+
+impl From<LocalClusterMemberError> for TestClusterError {
+    fn from(error: LocalClusterMemberError) -> Self {
+        Self::Member(Box::new(error))
+    }
 }
 
 /// A declarative configuration for a [`TestCluster`].
@@ -319,6 +334,63 @@ impl TestCluster {
         Ok(())
     }
 
+    /// Sever the distribution link between two members without stopping either.
+    ///
+    /// One side observes `nodedown`, then the other; a third member bridging the
+    /// two stays connected to both. The link stays down until [`Self::heal`].
+    /// This is the link-level partition fault -- the thing `peer`/iptables tests
+    /// reach for -- with both nodes still alive.
+    ///
+    /// # Errors
+    ///
+    /// [`TestClusterError::CapabilityRequired`],
+    /// [`TestClusterError::InvalidName`], or a [`TestClusterError::Member`] for a
+    /// down endpoint or a control-lane failure.
+    pub async fn sever(&mut self, a: &str, b: &str) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let a = resolve_name(a)?;
+        let b = resolve_name(b)?;
+        self.inner.sever(&a, &b).await?;
+        Ok(())
+    }
+
+    /// Partition the cluster: sever every link crossing between `group_a` and
+    /// `group_b`, leaving intra-group links up.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sever`], for the first cross-group pair that fails.
+    pub async fn partition(
+        &mut self,
+        group_a: &[&str],
+        group_b: &[&str],
+    ) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        let group_a = resolve_names(group_a)?;
+        let group_b = resolve_names(group_b)?;
+        self.inner.partition(&group_a, &group_b).await?;
+        Ok(())
+    }
+
+    /// Reconnect every severed link and wait for the mesh to reconverge; the
+    /// healed links observe `nodeup`.
+    ///
+    /// # Errors
+    ///
+    /// [`TestClusterError::CapabilityRequired`] or a [`TestClusterError::Member`]
+    /// for a reconnect or convergence failure.
+    pub async fn heal(&mut self) -> Result<(), TestClusterError> {
+        self.require_capability()?;
+        self.inner.heal().await?;
+        Ok(())
+    }
+
+    /// The links currently severed, as ordered `(low, high)` node-name pairs.
+    #[must_use]
+    pub fn severed_links(&self) -> Vec<(NodeName, NodeName)> {
+        self.inner.severed_links()
+    }
+
     /// Gracefully stop every member and release the shared EPMD lease.
     ///
     /// Dropping the cluster also tears everything down; call this for a bounded,
@@ -363,6 +435,11 @@ fn resolve_name(given: &str) -> Result<NodeName, TestClusterError> {
     NodeName::parse(&candidate).map_err(|_| TestClusterError::InvalidName {
         name: given.to_owned(),
     })
+}
+
+/// Resolve a slice of given member names.
+fn resolve_names(given: &[&str]) -> Result<Vec<NodeName>, TestClusterError> {
+    given.iter().map(|name| resolve_name(name)).collect()
 }
 
 #[cfg(test)]

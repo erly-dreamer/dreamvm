@@ -328,6 +328,63 @@ fn killing_and_restarting_a_member_reforms_the_mesh_under_a_stable_identity() {
     let _ = cluster.stop_blocking();
 }
 
+#[test]
+fn severing_a_link_partitions_it_while_a_bridge_survives_then_heal_reconnects() {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    // Async cluster over a borrowed runtime; the blocking `connected_nodes`
+    // reads run on this test thread, never inside `block_on`.
+    let mut cluster = runtime
+        .block_on(LocalCluster::start(
+            LocalClusterConfig::new(COOKIE)
+                .tokio_handle(runtime.handle().clone())
+                .node(node_name("sev_a@127.0.0.1"), member_config(&fixture))
+                .node(node_name("sev_b@127.0.0.1"), member_config(&fixture))
+                .node(node_name("sev_c@127.0.0.1"), member_config(&fixture)),
+        ))
+        .expect("three-node cluster boots as a full mesh");
+
+    // Sever a<->b. c bridges and stays connected to both; a and b lose only
+    // each other.
+    runtime
+        .block_on(cluster.sever(&node_name("sev_a@127.0.0.1"), &node_name("sev_b@127.0.0.1")))
+        .expect("a-b link severs");
+    assert_eq!(
+        cluster.severed_links(),
+        vec![(node_name("sev_a@127.0.0.1"), node_name("sev_b@127.0.0.1"))]
+    );
+    await_connected(&cluster, "sev_a@127.0.0.1", &["sev_c@127.0.0.1"]);
+    await_connected(&cluster, "sev_b@127.0.0.1", &["sev_c@127.0.0.1"]);
+    await_connected(
+        &cluster,
+        "sev_c@127.0.0.1",
+        &["sev_a@127.0.0.1", "sev_b@127.0.0.1"],
+    );
+
+    // Heal reconnects the severed link and reforms the full mesh.
+    runtime
+        .block_on(cluster.heal())
+        .expect("the partition heals");
+    assert!(cluster.severed_links().is_empty());
+    await_connected(
+        &cluster,
+        "sev_a@127.0.0.1",
+        &["sev_b@127.0.0.1", "sev_c@127.0.0.1"],
+    );
+    await_connected(
+        &cluster,
+        "sev_b@127.0.0.1",
+        &["sev_a@127.0.0.1", "sev_c@127.0.0.1"],
+    );
+
+    let _ = runtime.block_on(cluster.stop());
+}
+
 struct FixtureLibrary {
     root: tempfile::TempDir,
 }
