@@ -108,7 +108,8 @@ fn poll_for_reply(node: &mut Node, peer_conn: &mut DistConnection, max_ms: u64) 
         if let Ok(events) = peer_conn.poll(Duration::from_millis(5)) {
             for ev in events {
                 if let DistEvent::Message(msg) = ev
-                    && let DistMessage::Send { message, .. } = *msg
+                    && let DistMessage::Send { message, .. }
+                    | DistMessage::SendSender { message, .. } = *msg
                     && let Term::Tuple(els) = &message
                     && els.len() == 2
                 {

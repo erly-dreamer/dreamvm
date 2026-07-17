@@ -1242,7 +1242,8 @@ fn system_message_suspend_replies_bare_ok() {
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
             if let DistEvent::Message(boxed) = ev
-                && let DistMessage::Send { message, .. } = *boxed
+                && let DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } =
+                    *boxed
                 && let Term::Tuple(parts) = &message
                 && parts.len() == 2
                 && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
@@ -5121,7 +5122,8 @@ fn net_kernel_get_state_reply_shape_shortnames() {
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
             if let erly_erldist::DistEvent::Message(boxed) = ev
-                && let DistMessage::Send { message, .. } = *boxed
+                && let DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } =
+                    *boxed
                 && let Term::Tuple(parts) = &message
                 && parts.len() == 2
                 && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
@@ -5209,7 +5211,8 @@ fn net_kernel_get_state_reply_shape_longnames() {
         let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
         for ev in peer_events {
             if let erly_erldist::DistEvent::Message(boxed) = ev
-                && let DistMessage::Send { message, .. } = *boxed
+                && let DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } =
+                    *boxed
                 && let Term::Tuple(parts) = &message
                 && parts.len() == 2
                 && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
