@@ -423,7 +423,7 @@ designed with them in view.
    fixed constraint on B1/B2 codegen and check it against the interop B1 bench when
    BIF lowering changes.
 
-## Report-back handle for the next agent
+## Next implementation checkpoint
 
 - **End-goal:** the dispatch-table coverage model -- every reachable BEAM
   function native, fragments calling through a code-index per-MFA dispatch slot,
@@ -436,6 +436,6 @@ designed with them in view.
   keeps the continuation stack (deferred fork).
 - **Cheap lever:** `sadd_overflow`/`ssub_overflow` (B1 sub-lever, days-scale);
   the study found no unpulled cheap STRUCTURAL BeamAsm trick.
-- **This supersedes** the crate doc's "Current state -> Gate-2" step list
-  (capability map section 4); when A0 lands, replace that crate-doc section with a
-  pointer here rather than re-editing the stale seven steps.
+- **Documentation owner:** this supersedes the crate scope's old
+  "Current state -> Gate-2" step list. When A0 lands, keep the detailed
+  sequence here and replace any duplicate crate-level checklist with a link.

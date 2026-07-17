@@ -474,8 +474,8 @@ systemd-run --user --scope \
 
 - **`MemoryMax`** -- the hard memory backstop. If a run breaches it the
   cgroup OOM-kills the scope, not the box. Pick a cap that fits the box
-  with headroom for parallel agents (the worktree target dirs alone are
-  ~40-60G of disk; memory is the scarce axis). 4G per VM is a starting
+  with headroom for concurrent builds (a workspace build can already consume
+  substantial memory). 4G per VM is a starting
   point; the impl tunes it against the box and documents the chosen value
   in the script header.
 - **`MemorySwapMax=0`** -- no swap; a memory runaway dies fast instead of
@@ -514,14 +514,13 @@ Independent of the OS caps, baked into the rig logic:
   readiness walk (like `perf-throughput.sh`), never in the default gate,
   so a heavy run is always an explicit, supervised invocation.
 
-### 4.4 Parallel-agent awareness
+### 4.4 Concurrent-workload safety
 
-Per the orchestration lessons: `/tmp` is RAM-backed tmpfs -- never route
-rig output or daemon working dirs there under load; use the on-disk home
-fs. A `MemoryMax`-capped rig is also what makes it safe to run while
-sibling agents build; without the cap, one saturation run starves every
-other agent's build. The cap is the cooperation mechanism, not just a
-self-protection.
+`/tmp` is RAM-backed tmpfs on the development host, so loaded rigs must keep
+their output and daemon working directories on the home filesystem. A
+`MemoryMax`-capped rig can run alongside another workspace build without one
+saturation process consuming the machine's remaining memory. The cap protects
+other work as well as the rig itself.
 
 ---
 
