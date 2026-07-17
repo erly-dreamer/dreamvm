@@ -655,11 +655,24 @@ impl CodePath {
     /// Append a directory to the path (lowest precedence).
     ///
     /// OTP: `code:add_pathz/1` (`code.erl:1082`) -- `-pz` and the default
-    /// `code:add_path/1` map here. De-duplicates as `add_patha`.
+    /// `code:add_path/1` map here.
+    ///
+    /// De-duplication is NOT symmetric with [`Self::add_patha`]. OTP's
+    /// `code_server:do_add(last, Dir, Path)` (`lib/kernel/src/code_server.erl`
+    /// 758-767) does `keyfind`: if `Dir` is already on the path it is left
+    /// **in place** (only its cache metadata is refreshed), and it is appended
+    /// only when absent. `do_add(first, ...)` instead `keytake`s the old copy
+    /// and moves it to the front. So `add_patha` re-prioritises an existing dir
+    /// to the front; `add_pathz` must NOT move one to the back. Moving it back
+    /// would let a boot-script `{path,...}` re-add of a kernel/stdlib ebin
+    /// (`apply_path_directives`) jump that ebin behind a `-pz` dir already on
+    /// the tail -- re-shadowing the real `global`/kernel module and wedging
+    /// kernel boot.
     pub fn add_pathz(&mut self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
-        self.dirs.retain(|d| d != &dir);
-        self.dirs.push(dir);
+        if !self.dirs.iter().any(|d| d == &dir) {
+            self.dirs.push(dir);
+        }
     }
 
     /// Append several directories, in order (OTP `code:add_paths/1`).
@@ -1214,6 +1227,33 @@ mod tests {
                 PathBuf::from("/a"),
                 PathBuf::from("/b"),
                 PathBuf::from("/c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn add_pathz_keeps_existing_dir_in_place() {
+        // OTP `code_server:do_add(last, ...)` (code_server.erl 758-767) leaves an
+        // already-present dir where it is (only refreshing its cache metadata);
+        // unlike `first`, it does NOT move it to the tail. A boot-script
+        // `{path,...}` re-add of a kernel ebin must not jump it behind a `-pz`
+        // dir already on the tail -- that re-shadows the real kernel module.
+        let mut path =
+            CodePath::from_dirs([PathBuf::from("/kernel/ebin"), PathBuf::from("/pz-stub")]);
+        path.add_pathz("/kernel/ebin");
+        assert_eq!(
+            path.get_path(),
+            &[PathBuf::from("/kernel/ebin"), PathBuf::from("/pz-stub")],
+            "add_pathz must keep an existing dir in place, not move it to the tail"
+        );
+        // A genuinely new dir still appends.
+        path.add_pathz("/new");
+        assert_eq!(
+            path.get_path(),
+            &[
+                PathBuf::from("/kernel/ebin"),
+                PathBuf::from("/pz-stub"),
+                PathBuf::from("/new"),
             ]
         );
     }

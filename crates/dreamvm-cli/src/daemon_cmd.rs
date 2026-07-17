@@ -5435,7 +5435,16 @@ fn configure_code_path(
 
     let sources = CodePathSources {
         pa,
-        pz,
+        // `-pz` is held out of the source assembly and appended strictly last
+        // below, AFTER the discovered/embedded OTP kernel/stdlib ebins and `.`.
+        // OTP's `code_server:add_pa_pz/3` (`lib/kernel/src/code_server.erl`
+        // 608-616) appends `-pz` onto the tail of the fully-built path, so a
+        // `-pz` dir can never shadow a kernel/stdlib module. Feeding `-pz`
+        // through `from_sources` here would place it ahead of the OTP ebins
+        // that are pushed onto `entries` further down -- letting a `-pz`
+        // `global.beam` stub shadow the real `kernel` `global` and wedge
+        // kernel boot (`undef` on `global:start_link/0`).
+        pz: Vec::new(),
         library_dirs: Vec::new(),
         erl_libs: std::env::var_os("ERL_LIBS"),
         dream_toml_paths: config.code_paths.clone(),
@@ -5549,6 +5558,18 @@ fn configure_code_path(
     // resolved against the live cwd at lookup time, never canonicalized.
     if !entries.iter().any(|p| p.as_os_str() == ".") {
         entries.push(PathBuf::from("."));
+    }
+
+    // `-pz` is appended strictly LAST, after every boot/lib ebin and `.`,
+    // matching OTP's `code_server:add_pa_pz/3` (`lib/kernel/src/code_server.erl`
+    // 608-616): `get_path()` == `[-pa] ++ [kernel/stdlib ebins, lib ebins, "."]
+    // ++ [-pz]`. A dir already present (e.g. also given via `-pa`) keeps its
+    // earlier, higher-precedence position -- OTP's `do_add(last, ...)`
+    // (code_server.erl 758-767) leaves an existing entry in place.
+    for dir in pz {
+        if !entries.contains(&dir) {
+            entries.push(dir);
+        }
     }
 
     if !entries.is_empty() {

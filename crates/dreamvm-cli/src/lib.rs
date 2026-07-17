@@ -2025,15 +2025,23 @@ fn parse_tuple(
 /// owns the `dream.toml` parse + precedence; the CLI just forwards the parsed
 /// path list into the one code-server resolver, so every source lands in the
 /// ADR-0010 order.
+/// Assemble the `run` code path's non-`-pz` portion: `-pa`, `ERL_LIBS`, and
+/// `dream.toml` `[code] paths`.
+///
+/// `-pz` is deliberately NOT included here. The caller appends the OTP
+/// kernel/stdlib ebins (`augment_run_code_path_with_otp_libs`) after this
+/// returns, then appends `-pz` strictly last -- matching OTP's
+/// `code_server:add_pa_pz/3` (`lib/kernel/src/code_server.erl` 608-616), where
+/// `-pz` lands after every boot/lib ebin so a `-pz` dir cannot shadow a
+/// kernel/stdlib module. Folding `-pz` in here would place it ahead of the
+/// later-appended OTP ebins and let a `-pz` stub shadow the real module.
 fn build_code_path(
     pa: Vec<PathBuf>,
-    pz: Vec<PathBuf>,
     dream_toml_paths: Vec<PathBuf>,
 ) -> dreamvm_code_server::CodePath {
     use dreamvm_code_server::{CodePath, CodePathSources};
     let sources = CodePathSources {
         pa,
-        pz,
         erl_libs: std::env::var_os("ERL_LIBS"),
         dream_toml_paths,
         ..Default::default()
@@ -2199,11 +2207,10 @@ fn cmd_run(
     // 4. Resolve the target to a concrete .beam file: an explicit path if it
     //    exists, otherwise a module name looked up on the code search path
     //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
-    let mut code_path = build_code_path(
-        code_sources.pa,
-        code_sources.pz,
-        vm_config.code_paths.clone(),
-    );
+    let mut code_path = build_code_path(code_sources.pa, vm_config.code_paths.clone());
+    // `-pz` is appended strictly last (after the OTP boot ebins added by
+    // `augment_run_code_path_with_otp_libs`), matching OTP's `add_pa_pz/3`.
+    let pz = code_sources.pz;
 
     // Explicit user paths retain precedence. Bundled application ebins follow
     // them and precede the embedded OTP runtime appended below.
@@ -2221,6 +2228,11 @@ fn cmd_run(
     // higher-order BIFs (`lists:sort/2` &c.) already dispatched without a
     // `.beam`; the rest of stdlib needs its `.beam` on the path.
     daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path, &code_sources.bundle);
+    // `-pz` appended strictly last, after the OTP kernel/stdlib ebins, so a
+    // `-pz` dir cannot shadow a kernel/stdlib module (OTP `add_pa_pz/3`).
+    // `add_paths` is OTP's `add_pathz` (append-last, keep-existing-position),
+    // so a dir also given via `-pa` retains its earlier position.
+    code_path.add_paths(pz);
     code_sources.bundle.register_archives(&mut code_path);
 
     let resolved = match resolve_run_target(&beam_file, &code_path) {
