@@ -356,7 +356,7 @@ Reuse, do not rebuild:
   `tls_client.rs` has `ws_connect` / `open_tls`, a `WsClient` with
   `send_text` / `send_frame` / `read_frame(timeout)` (auto Ping/Pong),
   and `https_get` -- enough to drive the LiveView phx_join + phx_event
-  protocol directly. The existing G1b tests
+  protocol directly. The existing cluster tests
   (`channels.rs`, `cluster.rs`) already drive this protocol; the load
   rig fans it out concurrently.
 - The C-BEAM oracle is the SAME `acceptance/phoenix_app/` ebins run under
@@ -396,7 +396,7 @@ Four sub-workloads matching the four bar bullets, all bounded:
    the HAMT-large-map-trigger workload.
 4. **`rolling_reload`** -- drive steady event traffic, fire the
    `reload_sentinel` rolling-reload path mid-traffic (the existing
-   `g1b_rolling_reload_keeps_sessions` mechanism), assert zero dropped
+   `rolling_reload_keeps_sessions` mechanism), assert zero dropped
    sessions + bounded latency-variance spike. Correctness-plus-latency,
    matches OTP.
 

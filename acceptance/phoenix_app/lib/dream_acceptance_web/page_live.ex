@@ -57,7 +57,7 @@ defmodule DreamAcceptanceWeb.PageLive do
     {:noreply, socket}
   end
 
-  # G1b rolling-reload assertion (`g1b_rolling_reload_keeps_sessions`).
+  # Exercised by `rolling_reload_keeps_sessions` in the cluster suite.
   # The harness sends this phx_event on each daemon's WS in turn, forcing
   # the local node to `code:load_file/1` a sentinel module while the LV
   # session is open. Surviving WS + a subsequent "increment" round-trip

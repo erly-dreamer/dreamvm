@@ -1,8 +1,8 @@
 //! Phoenix Channel raw-WS acceptance test.
 //!
 //! Exercises the bandit/cowboy HTTP-1.1 -> WebSocket upgrade path and the
-//! `Phoenix.Channel` dispatch substrate -- independent of the LiveView
-//! session machinery that `g1b_liveview_mounts_over_https` targets.
+//! `Phoenix.Channel` dispatch path, independent of the LiveView session
+//! machinery that `liveview_mounts_over_https` targets.
 //!
 //! ## What is proven
 //!

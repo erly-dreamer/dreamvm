@@ -43,7 +43,7 @@
 #   modules proven byte-correct by tests/cluster.rs + tests/channels.rs. The
 #   fan-out + presence modes measure single-node throughput of the SAME
 #   broadcast->N-subscriber + Presence.track->presence_diff paths that
-#   g1b_pubsub_broadcast_crosses_nodes / g1b_presence_diff_crosses_nodes prove
+#   pubsub_broadcast_crosses_nodes / presence_diff_crosses_nodes prove
 #   correct cross-node (the inter-node hop is elided; the amplification work is
 #   identical -- labelled honestly as single-node).
 #   DOES NOT MEASURE: browser render time, LiveView diff computation in a real

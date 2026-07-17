@@ -73,8 +73,8 @@
 //!   never as basket co-load.
 //!
 //! All three drive the SAME acceptance Phoenix app, the same `.beam` modules
-//! proven byte-correct by `tests/cluster.rs` (`g1b_pubsub_broadcast_crosses_nodes`,
-//! `g1b_presence_diff_crosses_nodes`); they add load + timing on top of the
+//! proven byte-correct by `tests/cluster.rs` (`pubsub_broadcast_crosses_nodes`,
+//! `presence_diff_crosses_nodes`); they add load + timing on top of the
 //! proven correctness path, they do not change app semantics.
 //!
 //! ## What the fan-out / presence modes drive (single-node)
@@ -578,7 +578,7 @@ impl FanoutResult {
 ///
 /// This is the message-amplification path the v0.6 bar names ("cross-node
 /// PubSub broadcast, messages/sec") measured single-node. The same broadcast ->
-/// N-subscriber-re-render path `g1b_pubsub_broadcast_crosses_nodes` proves
+/// N-subscriber-re-render path `pubsub_broadcast_crosses_nodes` proves
 /// correct; this measures its throughput.
 pub async fn run_fanout(cfg: LoadConfig, bumps: u64) -> FanoutResult {
     let subscribers = cfg.clients;
@@ -816,7 +816,7 @@ impl PresenceResult {
 /// untrack), one at a time, each generating a `presence_diff` the observer
 /// sees. Times each join -> observer-diff round and counts the observed diffs.
 ///
-/// Single-node analogue of `g1b_presence_diff_crosses_nodes` (which proves the
+/// Single-node analogue of `presence_diff_crosses_nodes` (which proves the
 /// presence_diff CROSSES nodes); here we measure churn throughput on one node.
 pub async fn run_presence_churn(cfg: LoadConfig, churns: u64) -> PresenceResult {
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
