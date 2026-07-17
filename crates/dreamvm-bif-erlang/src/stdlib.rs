@@ -28,7 +28,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_error::Exception;
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE` -- the largest arity any tuple may have.
@@ -4751,49 +4754,129 @@ pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
 
 /// `erlang:binary_to_list/1` -- convert a binary to a list of its bytes.
 ///
-/// OTP source: `erts/emulator/beam/binary.c:306` (`binary_to_list_1`):
-/// `if (!is_bitstring(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then walks the
-/// bytes and conses them into a list.
+/// OTP source: `erts/emulator/beam/binary.c:202-252,306-346`. The continuation
+/// consumes bytes from the end so its retained partial list is the tail for the
+/// next earlier chunk. Each activation receives `(reds_left + 1) * 256` bytes,
+/// charges `ceil(bytes / 256)`, and traps with the partial result plus remaining
+/// source. With `CONTEXT_REDS = 4000`, a full activation therefore processes
+/// 1,024,256 bytes and charges 4,001 reductions.
 ///
-/// K3 Gap B: OTP charges `bump_reds = (size - 1) / ERTS_B2L_BYTES_PER_REDUCTION
-/// + 1` with the per-red constant `256` (`binary.c:182,218`), trapping when
-/// the budget is exhausted. The cost DSL `len(arg1) / 256` reproduces that
-/// growth -- `len(arg1)` counts binary bytes. Proportional-without-trap per
-/// Gap C.
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "binary_to_list",
-    arity = 1,
-    cost = "len(arg1) / 256"
-)]
-pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
-    let bytes: Vec<u8> = match binary.view() {
-        ReprView::Binary(b) => b.to_vec(),
+/// DREAM mirrors that boundary with a process-owned continuation. The source
+/// binary and partial list are its two exact GC roots; the remaining byte count
+/// is scalar state. Invalid input and non-byte-aligned match contexts fail
+/// before any continuation is installed, matching OTP's up-front bitstring
+/// validation.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 0)]
+pub fn bif_binary_to_list(binary: Term) -> Result<NativeOutcome, Exception> {
+    let binary = match binary.view() {
+        ReprView::Binary(_) => binary,
         // Sub-binary / match-context: convert remaining bytes to list.
         // Same alignment requirement as byte_size: non-byte-aligned = badarg.
-        // OTP source: erts/emulator/beam/erl_bif_binary.c binary_to_list_1 --
-        // handles sub-binaries and match contexts via erts_get_binary_bytes.
+        // `get_tail` produces a canonical binary for a whole-byte remainder.
         ReprView::MatchContext(ctx) => {
             let bits = ctx.bits_remaining();
             if bits % 8 != 0 {
                 return Err(Exception::badarg_no_interner());
             }
             let mut cloned = (*ctx).clone();
-            let term = cloned
+            cloned
                 .get_tail()
-                .expect("byte-aligned context tail always succeeds");
-            match term.view() {
-                ReprView::Binary(b) => b.to_vec(),
-                _ => return Err(Exception::badarg_no_interner()),
-            }
+                .expect("byte-aligned context tail always succeeds")
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut acc = Term::nil();
-    for &b in bytes.iter().rev() {
-        acc = Term::cons(Term::int(b as i64), acc);
+
+    let remaining = match binary.view() {
+        ReprView::Binary(bytes) => bytes.len(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if remaining == 0 {
+        return Ok(NativeOutcome::Return(Term::nil()));
     }
-    Ok(acc)
+
+    Ok(start_binary_to_list(binary, remaining))
+}
+
+const BINARY_TO_LIST_BYTES_PER_REDUCTION: usize = 256;
+const BINARY_TO_LIST_REDUCTIONS_PER_SLICE: usize = 4_000;
+const BINARY_TO_LIST_BYTES_PER_SLICE: usize =
+    (BINARY_TO_LIST_REDUCTIONS_PER_SLICE + 1) * BINARY_TO_LIST_BYTES_PER_REDUCTION;
+
+fn start_binary_to_list(binary: Term, remaining: usize) -> NativeOutcome {
+    let mut continuation = Box::new(BinaryToListContinuation {
+        binary,
+        acc: Term::nil(),
+        remaining,
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct BinaryToListContinuation {
+    binary: Term,
+    acc: Term,
+    remaining: usize,
+}
+
+impl BinaryToListContinuation {
+    fn reductions_for(bytes: usize) -> u32 {
+        bytes
+            .div_ceil(BINARY_TO_LIST_BYTES_PER_REDUCTION)
+            .try_into()
+            .expect("one binary_to_list slice is bounded to 4,001 reductions")
+    }
+}
+
+impl YieldingBifContinuation for BinaryToListContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let chunk_size = self.remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
+        let chunk_start = self.remaining - chunk_size;
+        let mut acc = std::mem::replace(&mut self.acc, Term::nil());
+        match self.binary.view() {
+            ReprView::Binary(bytes) => {
+                for &byte in bytes[chunk_start..self.remaining].iter().rev() {
+                    acc = Term::cons(Term::int(byte as i64), acc);
+                }
+            }
+            _ => {
+                return YieldingBifStep::Complete {
+                    result: Err(Exception::badarg_no_interner()),
+                    reductions: 0,
+                };
+            }
+        }
+        self.acc = acc;
+        self.remaining = chunk_start;
+
+        let reductions = Self::reductions_for(chunk_size);
+        if self.remaining == 0 {
+            YieldingBifStep::Complete {
+                result: Ok(std::mem::replace(&mut self.acc, Term::nil())),
+                reductions,
+            }
+        } else {
+            YieldingBifStep::Yielded { reductions }
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.binary, &mut self.acc].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
+    }
 }
 
 /// `erlang:binary_to_list/3` -- extract a sub-range of bytes as a list.
@@ -7320,14 +7403,18 @@ mod phase4_iter_tests {
 
     #[test]
     fn binary_to_list_basic() {
-        let r = bif_binary_to_list_inner(bin("abc")).unwrap();
+        let NativeOutcome::Return(r) = bif_binary_to_list_inner(bin("abc")).unwrap() else {
+            panic!("small binary_to_list must return synchronously");
+        };
         let expected = list_of_ints(&[97, 98, 99]);
         assert_eq!(r, expected);
     }
 
     #[test]
     fn binary_to_list_empty() {
-        let r = bif_binary_to_list_inner(bin("")).unwrap();
+        let NativeOutcome::Return(r) = bif_binary_to_list_inner(bin("")).unwrap() else {
+            panic!("empty binary_to_list must return synchronously");
+        };
         assert_eq!(r, Term::nil());
     }
 

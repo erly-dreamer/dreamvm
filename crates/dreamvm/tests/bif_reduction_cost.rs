@@ -87,6 +87,32 @@ fn proper_list_len(term: &dreamvm_term::Term) -> usize {
     }
 }
 
+fn byte_list_edges(term: &dreamvm_term::Term) -> (usize, i64, i64) {
+    let mut current = term;
+    let mut count = 0usize;
+    let mut first = None;
+    let mut last = None;
+    loop {
+        match current.view() {
+            ReprView::Nil => {
+                return (
+                    count,
+                    first.expect("byte list must be non-empty"),
+                    last.expect("byte list must be non-empty"),
+                );
+            }
+            ReprView::Cons(head, tail) => {
+                let value = int(head);
+                first.get_or_insert(value);
+                last = Some(value);
+                count += 1;
+                current = tail;
+            }
+            other => panic!("expected proper byte list, got {other:?}"),
+        }
+    }
+}
+
 /// The reduction-count delta over a 10x-larger input must grow by a clear
 /// margin for every converted BIF. A flat cost would make the deltas roughly
 /// equal (the loop's own baseline reductions are identical); the proportional
@@ -148,6 +174,49 @@ fn proportional_bif_loop_yields_to_sibling() {
          monopolised the scheduler (pre-Gap-B flat-cost behaviour)",
         int(&e[1])
     );
+}
+
+/// The direct continuation contract pins OTP's exact 1,024,256-byte first
+/// chunk. This real-bytecode probe verifies scheduler resumption and sibling
+/// progress before `binary_to_list/1` returns to its BEAM caller.
+#[test]
+fn yielding_binary_to_list_interleaves_and_completes() {
+    const SIZE: usize = (4_000 + 1) * 256 + 17;
+    let vm = build_vm();
+    let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "binary_to_list_interleave", &[binary])
+        .expect("multi-slice binary_to_list completes");
+    let values = tuple(&result);
+    assert_eq!(int(&values[0]), 0);
+    assert_eq!(int(&values[1]), (SIZE - 1) as u8 as i64);
+    assert!(
+        int(&values[2]) > 0,
+        "the installed binary_to_list continuation must permit sibling progress"
+    );
+}
+
+#[test]
+fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
+    const SIZE: usize = (4_000 + 1) * 256 + 17;
+    let vm = build_vm();
+    let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "binary_to_list_tail", &[binary])
+        .expect("multi-slice binary_to_list completes through tail position");
+    assert_eq!(byte_list_edges(&result), (SIZE, 0, (SIZE - 1) as u8 as i64));
+
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "binary_to_list_catch",
+            &[dreamvm_term::Term::int(9)],
+        )
+        .expect("non-bitstring badarg re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
 }
 
 /// Direct tests establish the stage boundary and exact root enumeration; this

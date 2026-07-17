@@ -89,7 +89,6 @@ Current source-backed dynamic charges include:
 | `erlang:++/2`, `lists:append/1,2` | `len(arg1) / 32` |
 | `erlang:--/2` | `len(arg1) / 32` |
 | `erlang:list_to_binary/1` | `len(arg1) / 8` |
-| `erlang:binary_to_list/1` | `len(arg1) / 256` |
 | `maps:from_list/1` | `len(arg1) / 40` |
 | `maps:keys/1`, `maps:values/1` | `len(arg1) / 15` |
 
@@ -111,6 +110,11 @@ This path covers, among other operations:
 - `binary_to_term/1,2`, using the bytes decoded;
 - message-send work that depends on the destination or payload path; and
 - persistent-term enumeration, using the entries visited.
+
+Resumable CPU BIFs report each completed slice through the same channel before
+returning a yielding outcome. `erlang:binary_to_list/1` charges exactly
+`ceil(bytes / 256)` for each chunk it builds rather than pre-walking or cloning
+its complete input to evaluate a descriptor.
 
 The channel is thread-local because one synchronous BIF body runs on a
 scheduler thread at a time. Every accounted exit drains it, including error
@@ -206,6 +210,11 @@ stage cursors, collected RHS values, kept LHS values, and its partial result as
 roots while its OTP-shaped length, multiset-build, and sweep stages yield at
 their respective 32/16/8 work divisors. New unbounded operations should use
 this protocol when their state can be made explicit and fully rooted.
+`erlang:binary_to_list/1` retains its source binary and partial output list as
+two roots, consumes from the end, and mirrors OTP's `(reds_left + 1) * 256`
+chunk rule. Under the 4,000-reduction context that is 1,024,256 bytes and 4,001
+charged reductions per exhausted activation; the next activation resumes with
+the earlier bytes.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime

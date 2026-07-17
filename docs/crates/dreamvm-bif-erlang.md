@@ -199,7 +199,17 @@ this scope page.
 
 ## Scheduler continuation boundary
 
-Linear BIFs charge work in proportion to the input they inspect, but
+`erlang:binary_to_list/1` follows OTP's explicit C continuation. It retains the
+source binary and partial list as its two GC roots, builds from the end, and
+processes at most `(reds_left + 1) * 256` bytes per activation. A full
+4,000-reduction context therefore processes 1,024,256 bytes and charges 4,001
+reductions before yielding. Direct tests pin that exact boundary, root count,
+per-slice charge, and byte order; the real `.beam` fixture pins sibling
+interleaving, tail-position completion, and the up-front `badarg` shape.
+Binary contents have no content-dependent late-error path: OTP rejects a
+non-bitstring or non-byte-aligned bitstring before continuation state exists.
+
+Other linear BIFs charge work in proportion to the input they inspect, but
 `erlang:length/1` still completes one Rust activation atomically. OTP's
 `erts_trapping_length_1` retains the unvisited tail, count, and original
 argument while yielding after at most 16 cells per remaining reduction.
@@ -234,6 +244,9 @@ The most useful focused suites are:
 
 - `dispatch_table`, `process_bifs`, and `per_vm_isolation` for registration,
   process context, and VM ownership;
+- `binary_to_list_continuation` for the exact OTP chunk, retained-root, charge,
+  and result-order contract; `dreamvm/tests/bif_reduction_cost.rs` exercises
+  the same continuation through real bytecode and scheduler resumption;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
 - `zlib_oracle`, `zlib_edge_gaps`, and `zlib_deflate_params_oracle` for stream

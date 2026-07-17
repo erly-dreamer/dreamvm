@@ -44,6 +44,8 @@
          keymember_interleave/2, keymember_tail/2, keymember_catch/2,
          keysearch_interleave/2, keysearch_tail/2, keysearch_catch/2,
          member_interleave/1, member_tail/2, member_catch/2,
+         binary_to_list_interleave/1, binary_to_list_tail/1,
+         binary_to_list_catch/1,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
          jiffy_decode_interleave/1, jiffy_decode_tail/1,
@@ -149,6 +151,30 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% Exercise erlang:binary_to_list/1 beyond OTP's first continuation chunk while
+%% a sibling remains runnable. Binary contents cannot cause a late error: OTP
+%% validates byte alignment before allocating continuation state, so catch/1
+%% pins that up-front badarg shape separately.
+binary_to_list_interleave(Bin) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Result = binary_to_list(Bin),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {hd(Result), lists:last(Result), drain_markers(0)}.
+
+binary_to_list_tail(Bin) ->
+    binary_to_list(Bin).
+
+binary_to_list_catch(Arg) ->
+    try binary_to_list(Arg) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
     end.
 
 %% Exercise a multi-stage lists:subtract/2 miss while a sibling remains
