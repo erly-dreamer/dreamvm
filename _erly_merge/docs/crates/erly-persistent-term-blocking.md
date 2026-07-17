@@ -36,10 +36,10 @@ codec, layer 4); this crate owns the connection-driving wrapper:
   the Node's `ProcessRegistry`, wires this client to the Node-owned
   adapter, and returns `(PersistentTermClient, Pid)` so the caller
   can `recv` on the mailbox. See *Identity sources* below.
-- Four typed methods, one per BIF (`get_all`, `get`, `get_with_default`,
-  `info`), each of which encodes its arguments via the sans-io sibling's
-  encoder, drives the RPC round trip, and decodes the reply via the
-  sibling's decoder.
+- Six typed methods, one per BIF (`get_all`, `get`, `get_with_default`,
+  `info`, `put`, `erase`), each of which encodes its arguments via the
+  sans-io sibling's encoder, drives the RPC round trip, and decodes the
+  reply via the sibling's decoder.
 - `PersistentTermClientError` -- the blocking error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<PersistentTermError>`) and blocking-only failures (`Connect`, `Adapter`,
@@ -110,7 +110,7 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The four blocking methods that drive each BIF round trip through an `Adapter`.
+- The six blocking methods that drive each BIF round trip through an `Adapter`.
 - The five blocking-only `PersistentTermClientError` variants (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc` lifted from the codec
   for top-level visibility.
@@ -124,10 +124,6 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `erly-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **Mutation BIFs.** `put/2`, `erase/1` are not yet implemented
-  in the codec (`erly-persistent-term`). See that crate's Known
-  gaps section. This wrapper will inherit them when the codec
-  adds them.
 - **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
   Same OTP-version blocker as `erly-supervisor`'s `which_child/2`.
 - **Wire-format hardening / DoS resistance.** Per the trust model: this crate
@@ -138,14 +134,15 @@ What this crate adds on top of the codec:
 
 ### Deferred (with engineering reason)
 
-- **`erly-persistent-term-tokio`.** Async sibling. Planned Wave 4
-  work per ADR 0028 / ADR 0029 (the capability triplet); not
-  deferred.
+None open. The async sibling (`erly-persistent-term-tokio`) shipped
+Status: ready per ADR 0028 / ADR 0029.
 
 ## Definition of done for v0.1
 
-- All four methods (`get_all`, `get`, `get_with_default`, `info`) work
-  end-to-end against a real OTP node (realotp integration test).
+- All six methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
+  `erase`) work end-to-end against a real OTP node (realotp integration
+  test). The realotp test exercises the mutation round trip
+  (`put` -> `get` -> `erase` returns `true` then `false`).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a decoder error,
   `MockAdapter::dropping_after_send` surfaces as `NodeDown`.
@@ -180,12 +177,14 @@ loop (this crate) -- is microseconds. Benchmarks not earned
   the codec in `erly-persistent-term::tests::decoding`; this crate covers
   the live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, skips gracefully when
-  the OTP toolchain is absent): runs the four BIFs end-to-end against an ephemeral `erl` node from
+  the OTP toolchain is absent): runs the six BIFs end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. The realotp test uses a freshly-started
   peer with no pre-populated persistent terms. Assertions: `info()` returns
   count >= 0 and memory > 0; `get_all()` returns a Vec; `get_with_default`
   for an absent key returns the default; `get/1` for an absent key returns
-  `None`. Per ADR 0016 (adapter-crate oracle carve-out), no separate
+  `None`; the mutation round trip `put(k, v)` -> `get(k)` returns
+  `Some(v)`, then `erase(k)` returns `true` (just-put) and `false`
+  (now-absent). Per ADR 0016 (adapter-crate oracle carve-out), no separate
   oracle file; the wire-format oracle lives in `erly-persistent-term`
   and `erly-etf`.
 
@@ -213,11 +212,12 @@ Matches the rest of the live-node live family.
   codec's `PersistentTermError` rather than carrying a
   `Codec(PersistentTermError)` wrapper. `From<PersistentTermError>` flattens
   at the boundary so call sites use `?` naturally.
-- **realotp test asserts absent-key behaviour only.** Setting a persistent
-  term for a round-trip present-value test would require calling the mutating
-  `put/2` BIF, which is out of domain. The absent-key path (`get/1` -> `None`,
-  `get/2` -> default) is the strongest end-to-end assertion available within
-  the read-only scope.
+- **realotp test exercises both absent-key and present-value paths.** The
+  mutation BIFs (`put/2`, `erase/1`) let the realotp test round-trip a
+  known key/value pair: `put(k, v)` -> `get(k)` returns `Some(v)`, then
+  `erase(k)` returns `true` (present) and `false` (now-absent). Combined
+  with the absent-key `get/1` -> `None` and `get/2` -> default paths,
+  this covers all four query outcomes end-to-end.
 
 ## Cross-references
 
@@ -241,8 +241,11 @@ Foundation primitives this live crate composes with:
   reacting to disconnect / reconnect.
 - **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
   sender suspension when the dist port is busy.
-- **Cleanup (note).** The read-only BIFs in this crate install no
-  peer-side state, so `erly-anchor` is not needed. If a future
-  caller surfaces a mutating wrapper (`put/2`, `erase/0,1`), pair the
-  mutation with `erly-anchor` so the persistent-term store does not
-  retain operator-installed entries past caller disconnect.
+- **Cleanup (note).** The query BIFs (`get_all`, `get`, `get_with_default`,
+  `info`) install no peer-side state, so `erly-anchor` is not needed for
+  read-only callers. The mutation BIFs (`put/2`, `erase/1`) do install
+  peer-side state (a persistent-term entry that survives the RPC round
+  trip). Callers that leave an installed entry behind on disconnect should
+  pair the mutation with `erly-anchor`'s linked-anchor pattern so the
+  persistent-term store does not retain operator-installed entries past
+  caller disconnect.
