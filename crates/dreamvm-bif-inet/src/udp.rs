@@ -471,6 +471,10 @@ fn io_error_term(e: &std::io::Error) -> Term {
         ErrorKind::TimedOut => crate::atoms::atom_etimedout(),
         ErrorKind::NotConnected => crate::atoms::atom_enotconn(),
         ErrorKind::PermissionDenied => crate::atoms::atom_eacces(),
+        // The ancillary fallback uses `Unsupported` when this target has no
+        // truthful `sendmsg` / `recvmsg` host. The inet option boundary reports
+        // that the same way as a host `ENOPROTOOPT`, not as a closed socket.
+        ErrorKind::Unsupported => atom_einval(),
         ErrorKind::UnexpectedEof => atom_closed(),
         _ => {
             // POSIX EMFILE = 24. See tcp.rs `io_error_term` for rationale.
@@ -926,6 +930,7 @@ fn bind_and_register_udp_socket(
     Ok(ok_tuple(socket_term))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn apply_udp_receive_options(
     socket: &impl std::os::fd::AsFd,
     recvtos: Option<bool>,
@@ -942,6 +947,25 @@ fn apply_udp_receive_options(
     }
     if let Some(enabled) = recvtclass {
         socket_ref.set_recv_tclass_v6(enabled)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn apply_udp_receive_options(
+    _socket: &impl std::os::fd::AsFd,
+    recvtos: Option<bool>,
+    recvttl: Option<bool>,
+    recvtclass: Option<bool>,
+) -> std::io::Result<()> {
+    if [recvtos, recvttl, recvtclass]
+        .into_iter()
+        .any(|enabled| enabled == Some(true))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "UDP ancillary receive is not hosted on this platform",
+        ));
     }
     Ok(())
 }
@@ -1688,12 +1712,10 @@ async fn udp_recv(
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
-            // We must drop the guard before awaiting -- holding a tokio Mutex
-            // across an await is fine, but recv_from needs the socket while we
-            // hold the lock. This is acceptable: the lock gates the single recv
-            // at a time in passive mode (only one process calls recv; the
-            // active-mode reader has its own path via spawn_udp_reader and
-            // does not share the lock with passive recv).
+            // Retain the outer guard across the receive so concurrent passive
+            // callers cannot consume the same socket at once. The active-mode
+            // reader clones the socket before entering its loop and does not
+            // use this mutex while reading.
             let (peer, ancillary, data) = udp_recv_datagram(sock).await?;
             inner.stats.record_recv(data.len());
             Ok((peer, ancillary, data))
@@ -1968,11 +1990,12 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
 ///
 /// Send a datagram to `Host:Port` with ancillary data. OTP equates
 /// `send(S, Host, Port, [], Packet)` with `send/4` (`gen_udp.erl:497-510`).
-/// `AncData` accepts `{tos, Byte}`, `{ttl, Byte}`, and `{tclass, Byte}`. The
-/// applicable IPv4 or IPv6 values are passed to `sendmsg(2)` for this datagram
-/// without changing the socket defaults. A non-list `AncData` is a `badarg`
-/// (OTP's `is_list(AncData)` guard fails the clause); malformed items return
-/// `{error, einval}` from the inet-driver boundary.
+/// On Linux and Android, `AncData` accepts `{tos, Byte}`, `{ttl, Byte}`, and
+/// `{tclass, Byte}`. The applicable IPv4 or IPv6 values are passed to
+/// `sendmsg(2)` for this datagram without changing the socket defaults. Other
+/// targets reject non-empty ancillary data with `{error, einval}`. A non-list
+/// `AncData` is a `badarg` (OTP's `is_list(AncData)` guard fails the clause);
+/// malformed items return `{error, einval}` from the inet-driver boundary.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:485-512`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 5, cost = 15)]
@@ -2240,19 +2263,17 @@ fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&UdpSocket)) {
 /// Returns `Some(error_term)` if the option application failed.
 /// Returns `None` if the option was handled or ignored.
 fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, Exception> {
-    // We need the raw UdpSocket for multicast operations, accessed inside an
-    // async-lock context. The multicast calls are sync (`setsockopt`-backed)
-    // so we use a brief block_on (or try_lock) to access the socket.
+    // We need the raw UdpSocket for multicast operations, stored behind the
+    // outer async mutex. The multicast calls are synchronous
+    // (`setsockopt`-backed), so `try_lock` is enough here.
     // Tokio's `UdpSocket` exposes `join_multicast_v4` etc. as sync methods
     // via `tokio::net::UdpSocket::{join,leave}_multicast_v4` -- they call
     // `setsockopt` directly, no await needed.
     //
     // We can use `try_lock` here because we are on the scheduler thread, not
-    // inside a tokio task. If the lock is held by the active-mode reader (which
-    // holds it only briefly across `recv_from`), we do a best-effort: the
-    // `try_lock` will retry in practice since setopts is called when the
-    // socket is newly opened or being configured (not concurrently with active
-    // recv). Worst case: return `{error, einval}`.
+    // inside a tokio task. A passive receive retains this mutex until its I/O
+    // completes; active mode does not. Contention returns `{error, einval}`
+    // rather than blocking the scheduler.
 
     match opt.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -3898,6 +3919,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unsupported_socket_operations_map_to_einval() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ancillary I/O is unavailable",
+        );
+        assert!(
+            matches!(io_error_term(&error).view(), ReprView::Atom(atom) if atom.atom().as_str() == "einval")
+        );
+    }
+
     /// A closed UDP socket reports its inspection BIFs as `{error, einval}` and
     /// its data-path BIFs as `{error, closed}` -- never a raised `badarg`. OTP
     /// keeps the closed term valid (`is_port/1`-true) and the wrappers surface an
@@ -4436,6 +4468,55 @@ mod tests {
 
         let _ = bif_udp_close_1_inner(a);
         let _ = bif_udp_close_1_inner(b);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn unsupported_target_rejects_ancillary_configuration_and_send() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let enabled_open = bif_udp_open_2_inner(
+            int(0),
+            list(vec![
+                bin_false_active(),
+                tuple(vec![atom_term("recvtos"), atom_term("true")]),
+            ]),
+        )
+        .expect("unsupported receive option returns a value");
+        assert_eq!(error_reason_atom(&enabled_open), "einval");
+
+        let socket = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![bin_false_active()]))
+                .expect("ordinary UDP remains available"),
+        );
+        let enabled_setopts = crate::tcp::bif_setopts_2_inner(
+            socket.clone(),
+            list(vec![tuple(vec![atom_term("recvttl"), atom_term("true")])]),
+        )
+        .expect("unsupported live receive option returns a value");
+        assert_eq!(error_reason_atom(&enabled_setopts), "einval");
+
+        let disabled_setopts = crate::tcp::bif_setopts_2_inner(
+            socket.clone(),
+            list(vec![tuple(vec![atom_term("recvttl"), atom_term("false")])]),
+        )
+        .expect("disabling unavailable collection remains harmless");
+        assert!(is_ok(&disabled_setopts));
+
+        let send = term_of(
+            bif_udp_send_5_inner(
+                socket.clone(),
+                tuple(vec![int(127), int(0), int(0), int(1)]),
+                int(1),
+                list(vec![tuple(vec![atom_term("ttl"), int(42)])]),
+                binary(b"x"),
+            )
+            .expect("unsupported ancillary send returns a value"),
+        );
+        assert_eq!(error_reason_atom(&send), "einval");
+
+        let _ = bif_udp_close_1_inner(socket);
     }
 
     /// A passive `recv` on a socket armed in an active mode is `{error, einval}`

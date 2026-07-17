@@ -129,6 +129,9 @@ sockets. A datagram with control values uses OTP's
 applies `tos`, `ttl`, and `tclass` through `sendmsg` without changing the
 socket defaults. The pinned-OTP differential covers IPv4 passive and active
 delivery, live option changes, IPv6 traffic class, and validation errors.
+Other targets reject enabled ancillary receive options and non-empty
+`gen_udp:send/5` control lists with `{error, einval}`; they do not accept an
+option whose receive path cannot deliver the requested values.
 
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`
@@ -225,8 +228,13 @@ claims that the behavior is permanently out of scope.
 - Timer-bearing classic resolution calls do not apply the supplied BEAM
   deadline to the host lookup.
 - `net:getifaddrs(Extra)` ignores the Linux network-namespace selector accepted
-  by OTP. The native interface and service implementations are POSIX-oriented;
-  portability beyond their currently tested Unix targets is not established.
+  by OTP. The native interface and service implementations are POSIX-oriented.
+  A FreeBSD cross-check currently stops in `getifaddrs` and `prim_net` because
+  those modules use Linux errno accessors, `AF_PACKET` address layouts, and
+  Linux interface flags. Android reaches the same modules but lacks the glibc
+  errno accessor and several packet-class constants. Those hosts need
+  target-specific implementations before the crate as a whole is portable
+  beyond Linux.
 
 ### Modern `socket`
 

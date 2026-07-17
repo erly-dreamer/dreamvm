@@ -4217,8 +4217,10 @@ fn getopts_pair(
         "keepcnt" => return opt_int(name, kernel.and_then(|k| k.keepcnt)),
         "tclass" => return opt_int(name, kernel.and_then(|k| k.tclass)),
         // OTP reports `pktoptions` as the (usually empty) list of received
-        // ancillary control messages; DREAM does not collect cmsgs, so it is the
-        // empty list -- matching OTP 29.0.1 on a socket with no queued pktoptions.
+        // packet options. DREAM does not retain that separate snapshot. UDP
+        // control messages are delivered with their datagram instead, so they
+        // do not populate this value. The empty list matches OTP 29.0.1 when no
+        // packet options are queued.
         "pktoptions" => Term::nil(),
         _ => return GetoptOutcome::Unknown,
     };
