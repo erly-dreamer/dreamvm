@@ -1725,7 +1725,8 @@ impl Term {
     /// The arithmetic flag is AMBIENT: OTP threads `exact==0` recursively
     /// through tuples, list spines, and map values, so a numerically-equal
     /// integer and float nested inside a compound term also compare `Equal`.
-    /// Only map KEYS are forced to exact. See [`Term::cmp_with_exact`].
+    /// Only map KEYS are forced to exact; the private `cmp_with_exact`
+    /// comparator threads the flag through the recursion.
     #[inline]
     pub fn cmp_arith(&self, other: &Self) -> Ordering {
         self.cmp_with_exact(other, false)
