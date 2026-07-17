@@ -83,6 +83,21 @@ proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the
 workspace's OTP-, Elixir-, and PTY-backed tests use it instead of naming one
 developer's installation paths.
 
+The Gate-2 JIT coverage program is active: A0's versioned per-MFA dispatch
+slots landed with a measured PROCEED verdict
+([the A0 run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)), and A1
+(general cross-module calls) is complete on its integration branch pending
+cherry-pick. The Rust LiveView foundation is landed — the `dreamvm-liveview`
+crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
+acceptance demo over real Phoenix channels — with the reusable mapping
+decisions in [`rust-liveview.md`](../design/rust-liveview.md). The testing
+experience program has its design in
+[`testing-experience.md`](../design/testing-experience.md), and the 2026-07
+public API contract review is recorded with its resolutions in
+[`17-contract-review-2026-07.md`](../rust-interop/17-contract-review-2026-07.md).
+`just preflight` is certified green on the current development host; the
+strict acceptance suite remains the outstanding release evidence.
+
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
 [backlog.md](backlog.md).
