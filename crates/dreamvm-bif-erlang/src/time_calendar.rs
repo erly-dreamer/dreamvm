@@ -188,8 +188,15 @@ pub fn calendar_to_posix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64
 // POSIX seconds <-> Erlang microsecond tuple
 // ---------------------------------------------------------------------------
 
-/// Current OS wall-clock time in microseconds since Unix epoch.
+/// Current OS wall-clock time in microseconds since Unix epoch, virtualised on a
+/// test VM. Under a virtual clock this derives from `virtual monotonic +
+/// time_offset` (matching `erlang:system_time`), so `os:timestamp`,
+/// `erlang:timestamp`, and `erlang:now` all follow frozen/advanced time; on a
+/// production VM it reads the OS wall clock unchanged.
 pub(crate) fn os_system_time_us() -> i64 {
+    if dreamvm_timer::virtual_clock_enabled() {
+        return dreamvm_timer::now_ns().saturating_add(crate::stdlib::time_offset_ns()) / 1_000;
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

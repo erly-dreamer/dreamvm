@@ -2182,10 +2182,21 @@ fn time_epoch() -> &'static TimeEpoch {
         // `erts_get_monotonic_time` source). Order is immaterial: any skew
         // between the two reads is sub-microsecond and folds into the fixed
         // offset, exactly as OTP's boot capture does.
-        let mono_ns = dreamvm_timer::now_ns();
-        let offset_ns = os_system_time_ns() - mono_ns;
+        // Capture from the REAL clocks so the offset is a stable wall-vs-monotonic
+        // anchor even if a test VM has already frozen time: the virtual-aware
+        // wall reader reports `virtual monotonic + this offset`, so this offset
+        // must never itself be virtual.
+        let mono_ns = dreamvm_timer::real_now_ns();
+        let offset_ns = real_os_system_time_ns() - mono_ns;
         TimeEpoch { offset_ns }
     })
+}
+
+/// The fixed `system_time - monotonic` offset in nanoseconds (OTP's
+/// single-time-warp offset). Shared with the wall-clock BIFs in
+/// `time_calendar` so a virtual clock's system time stays coherent.
+pub(crate) fn time_offset_ns() -> i64 {
+    time_epoch().offset_ns
 }
 
 /// Current monotonic time in nanoseconds: nanoseconds elapsed since the VM
@@ -2382,12 +2393,25 @@ fn time_bigint_arg(t: &Term) -> Result<num_bigint::BigInt, Exception> {
 /// `system_time` must return real OS time (OTP: `erts_os_system_time()`); a
 /// BIF body in ordinary crate code may call `std::time::SystemTime` (the
 /// no-wall-clock rule applies to workflow scripts, not VM crate code).
-fn os_system_time_ns() -> i64 {
+/// The real OS wall clock in nanoseconds. Used both for the fixed time offset
+/// and as the production path of [`os_system_time_ns`].
+fn real_os_system_time_ns() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+/// Wall-clock nanoseconds, virtualised on a test VM. Under a frozen/advanced
+/// virtual clock this is `virtual monotonic + time_offset` (the OTP identity
+/// `system_time == monotonic_time + time_offset`), so it never reads the OS
+/// wall clock; on a production VM it is exactly `real_os_system_time_ns()`.
+fn os_system_time_ns() -> i64 {
+    if dreamvm_timer::virtual_clock_enabled() {
+        return dreamvm_timer::now_ns().saturating_add(time_offset_ns());
+    }
+    real_os_system_time_ns()
 }
 
 /// `erlang:system_time/0` -- OS system time in native units (nanoseconds).

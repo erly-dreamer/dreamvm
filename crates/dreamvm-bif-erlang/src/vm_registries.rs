@@ -176,6 +176,18 @@ pub struct VmRegistries {
     /// by `erlang:is_alive/0` and by the disconnect-queue gate inside
     /// `erlang:disconnect_node/1`.
     pub is_alive: std::sync::atomic::AtomicBool,
+    /// This VM's virtual clock (testing-experience pillar 3). Disabled by
+    /// default, so time reads fall through to the real OS clock. A
+    /// test-capability VM freezes/advances it; the scheduler installs it into
+    /// the `dreamvm-timer` thread-local each slot so `erlang:monotonic_time`,
+    /// the wall-clock BIFs, and timer firing all observe virtual time.
+    pub virtual_clock: std::sync::Arc<dreamvm_timer::VirtualClock>,
+    /// Whether this VM was constructed with the virtual-clock test capability.
+    /// Set once at construction; when false (every production VM) the scheduler
+    /// installs no virtual clock, so the time-read fast path is unchanged and the
+    /// surface is absent. Gating the install here keeps `now_ns()` free of an
+    /// enabled-check on production threads.
+    pub virtual_clock_capable: std::sync::atomic::AtomicBool,
     /// Whether this VM's node name was assigned by a remote peer.
     ///
     /// This is distinct from [`Self::is_alive`]: ordinary statically named
@@ -664,6 +676,8 @@ impl VmRegistries {
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
+            virtual_clock: std::sync::Arc::new(dreamvm_timer::VirtualClock::new()),
+            virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
             dynamic_node_name: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
             trace: RwLock::new(SessionMap::default()),

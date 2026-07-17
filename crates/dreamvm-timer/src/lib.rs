@@ -427,24 +427,262 @@ fn mono_epoch() -> std::time::Instant {
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
-/// Milliseconds elapsed since DREAM's process-wide monotonic epoch.
+/// Milliseconds elapsed since DREAM's process-wide monotonic epoch, or the
+/// virtual monotonic time when a [`VirtualClock`] is installed and enabled on
+/// this thread (testing-experience pillar 3).
 ///
 /// The timer BIFs and scheduler share this clock. The wheel itself remains
 /// clock-independent and accepts explicit timestamps.
 pub fn now_ms() -> u64 {
+    if let Some(mono_ns) = virtual_mono_ns() {
+        return u64::try_from(mono_ns / 1_000_000).unwrap_or(u64::MAX);
+    }
     u64::try_from(mono_epoch().elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Nanoseconds elapsed since the same monotonic epoch as [`now_ms`].
+/// Nanoseconds elapsed since the same monotonic epoch as [`now_ms`], or the
+/// virtual monotonic time when a [`VirtualClock`] is installed and enabled on
+/// this thread.
 ///
 /// Values saturate at `i64::MAX` instead of wrapping if the process remains up
 /// longer than the representable range.
 pub fn now_ns() -> i64 {
+    if let Some(mono_ns) = virtual_mono_ns() {
+        return mono_ns;
+    }
     elapsed_ns_i64(mono_epoch().elapsed())
 }
 
 fn elapsed_ns_i64(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// The real monotonic epoch nanoseconds, ignoring any installed virtual clock.
+///
+/// Used to capture a stable `system_time - monotonic` offset that must not shift
+/// when a test VM freezes time: the wall-clock BIFs report `virtual monotonic +
+/// this offset`, so the offset itself is always a real-clock anchor.
+#[must_use]
+pub fn real_now_ns() -> i64 {
+    elapsed_ns_i64(mono_epoch().elapsed())
+}
+
+// ---------------------------------------------------------------------------
+// Virtual clock (testing-experience pillar 3)
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+/// A per-VM injectable monotonic time source for test-capability VMs.
+///
+/// The monotonic value is the single source of truth: `erlang:monotonic_time`,
+/// timer arming, and timer firing all read it through [`now_ns`] / [`now_ms`],
+/// and the wall-clock BIFs derive `system_time = monotonic + time_offset` from
+/// it. Production VMs never construct one, so [`now_ns`] / [`now_ms`] keep their
+/// `Instant`-epoch path behind a single thread-local check.
+///
+/// All fields are atomics so [`freeze`](Self::freeze) / [`advance`](Self::advance)
+/// can run from a control thread while schedulers read on their own threads; the
+/// read happens at slot boundaries where VM state is coherent.
+#[derive(Debug)]
+pub struct VirtualClock {
+    enabled: AtomicBool,
+    mono_ns: AtomicI64,
+}
+
+impl Default for VirtualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualClock {
+    /// A disabled virtual clock. Until [`freeze`](Self::freeze), reads fall
+    /// through to the real monotonic epoch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            mono_ns: AtomicI64::new(0),
+        }
+    }
+
+    /// Whether this clock is currently overriding real time.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// The current virtual monotonic nanoseconds (meaningful only while
+    /// enabled).
+    #[must_use]
+    pub fn mono_ns(&self) -> i64 {
+        self.mono_ns.load(Ordering::Acquire)
+    }
+
+    /// Freeze time at the current real monotonic instant. Subsequent reads
+    /// return this value until [`advance`](Self::advance) moves it or
+    /// [`unfreeze`](Self::unfreeze) restores real time.
+    pub fn freeze(&self) {
+        // Read the real epoch (never the virtual value) so freezing pins the
+        // clock to wall-time-now regardless of prior state.
+        let now = elapsed_ns_i64(mono_epoch().elapsed());
+        self.mono_ns.store(now, Ordering::Release);
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Advance virtual time by `delta_ns`. Enables the clock if it was not
+    /// already frozen, pinning the base at the current real instant first so a
+    /// bare `advance` behaves as freeze-then-advance.
+    pub fn advance(&self, delta_ns: i64) {
+        if !self.is_enabled() {
+            self.freeze();
+        }
+        self.mono_ns.fetch_add(delta_ns, Ordering::AcqRel);
+    }
+
+    /// Restore real time: subsequent reads fall through to the monotonic epoch.
+    pub fn unfreeze(&self) {
+        self.enabled.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    /// The virtual clock the scheduler installed for the VM running on this
+    /// thread this slot, if that VM is a test-capability VM. `None` on every
+    /// production thread, which is why the production time path pays only one
+    /// thread-local read.
+    static VIRTUAL_CLOCK: std::cell::RefCell<Option<Arc<VirtualClock>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install `clock` as this thread's virtual clock for the current slot. The
+/// scheduler calls this alongside its other per-slot VM globals; a production VM
+/// passes nothing here.
+pub fn set_virtual_clock(clock: Arc<VirtualClock>) {
+    VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock));
+}
+
+/// Clear this thread's virtual clock at slot end.
+pub fn clear_virtual_clock() {
+    VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// The current virtual monotonic ns, or `None` when no enabled virtual clock is
+/// installed on this thread (the production fast path).
+fn virtual_mono_ns() -> Option<i64> {
+    VIRTUAL_CLOCK.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|clock| clock.is_enabled())
+            .map(|clock| clock.mono_ns())
+    })
+}
+
+/// Whether an enabled virtual clock is installed on this thread. The wall-clock
+/// BIFs consult this to decide between `monotonic + time_offset` and the real
+/// OS wall clock.
+#[must_use]
+pub fn virtual_clock_enabled() -> bool {
+    VIRTUAL_CLOCK.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|clock| clock.is_enabled())
+    })
+}
+
+#[cfg(test)]
+mod virtual_clock_tests {
+    use std::sync::Arc;
+
+    use super::{
+        VirtualClock, clear_virtual_clock, now_ms, now_ns, set_virtual_clock, virtual_clock_enabled,
+    };
+
+    /// Each test runs on its own harness thread, but clear defensively so an
+    /// installed clock never leaks into another test sharing the thread.
+    struct Installed;
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            clear_virtual_clock();
+        }
+    }
+
+    #[test]
+    fn no_installed_clock_reads_real_time() {
+        let _guard = Installed;
+        assert!(!virtual_clock_enabled());
+        // Two reads of the real monotonic clock are non-decreasing.
+        let a = now_ns();
+        let b = now_ns();
+        assert!(b >= a);
+    }
+
+    #[test]
+    fn a_disabled_installed_clock_still_reads_real_time() {
+        let _guard = Installed;
+        set_virtual_clock(Arc::new(VirtualClock::new()));
+        assert!(!virtual_clock_enabled());
+        let a = now_ns();
+        let b = now_ns();
+        assert!(b >= a);
+    }
+
+    #[test]
+    fn freeze_pins_monotonic_time() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.freeze();
+        assert!(virtual_clock_enabled());
+        let frozen = now_ns();
+        // Repeated reads return the same frozen value.
+        assert_eq!(now_ns(), frozen);
+        assert_eq!(now_ns(), frozen);
+        assert_eq!(now_ms(), u64::try_from(frozen / 1_000_000).unwrap());
+    }
+
+    #[test]
+    fn advance_moves_monotonic_time_by_exactly_the_delta() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.freeze();
+        let base = now_ns();
+        clock.advance(5_000_000_000); // 5 s
+        assert_eq!(now_ns(), base + 5_000_000_000);
+        assert_eq!(
+            now_ms(),
+            u64::try_from((base + 5_000_000_000) / 1_000_000).unwrap()
+        );
+    }
+
+    #[test]
+    fn advance_without_freeze_behaves_as_freeze_then_advance() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.advance(1_000_000_000);
+        assert!(virtual_clock_enabled());
+        // Time is now frozen at (real base + 1s); it does not keep ticking.
+        let pinned = now_ns();
+        assert_eq!(now_ns(), pinned);
+    }
+
+    #[test]
+    fn unfreeze_restores_real_time() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.freeze();
+        clock.advance(1_000_000_000);
+        clock.unfreeze();
+        assert!(!virtual_clock_enabled());
+        let a = now_ns();
+        let b = now_ns();
+        assert!(b >= a);
+    }
 }
 
 #[cfg(test)]

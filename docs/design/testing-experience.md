@@ -272,6 +272,72 @@ through the same source on test VMs, and a documented contract for what
 value-per-difficulty pillar: the seam is narrow and the payoff is every
 timeout test in every user's suite.
 
+#### Design (recorded before wiring): one chokepoint, zero production cost
+
+Every monotonic reader in DREAM already funnels through two free functions in
+`dreamvm-timer` (layer 5): `now_ms()` / `now_ns()`. The timer wheel is
+deliberately clock-free (it takes an explicit `now`), so *timer arming, timer
+firing, and `erlang:monotonic_time` all read those two functions* -- roughly
+twenty call sites across `dreamvm-sched` and `dreamvm-process` plus the BIF.
+That single chokepoint is the seam.
+
+The clock service is a `VirtualClock` (an `AtomicBool enabled` + `AtomicI64
+mono_ns`, layer 5, no new deps) installed into a `dreamvm-timer` **thread-local**
+by the scheduler at slot start, exactly where it already installs the current-VM
+globals. `now_ns()` becomes: if a virtual clock is installed on this thread and
+enabled, return its `mono_ns`; else the unchanged `Instant`-epoch read. A
+production VM installs no virtual clock, so its path is one thread-local check
+plus the identical OS read -- the perf-sacrosanct constraint is met without an
+`Arc` clone or a lock on the hot path (the borrow-free thread-local read is
+cheaper than the existing `current_or_fallback()` Arc RMW). The twenty monotonic
+call sites are **not touched**: virtualising `now_ns()` virtualises all of them.
+
+The wall-clock BIFs (`erlang:system_time`, `os:system_time`, `os:timestamp`,
+`erlang:timestamp`, `erlang:now`) read `SystemTime::now()` in
+`dreamvm-bif-erlang`, separately. Under a virtual clock they instead compute
+`monotonic + time_offset` -- the OTP identity `system_time == monotonic_time +
+time_offset` that `time_epoch()` already captures once at boot. So freezing or
+advancing the single virtual monotonic value moves system time coherently, and
+`time_offset/0` stays the fixed boot snapshot (single-time-warp semantics, which
+DREAM already reports). On a production VM these BIFs keep their exact current
+`SystemTime::now()` path behind the same thread-local check.
+
+Clock contract under a test VM (recorded here):
+- `erlang:monotonic_time` returns the virtual monotonic value; frozen means
+  constant, `advance(D)` adds `D`.
+- `erlang:system_time` / `os:system_time` / `os:timestamp` / `erlang:timestamp`
+  return `virtual monotonic + time_offset` -- they do **not** read the OS
+  wall clock. Under frozen time they are constant; `advance` moves them.
+- `erlang:now/0` stays strictly increasing (its microsecond spin still bumps a
+  counter), so repeated calls under frozen time each advance by 1 us -- the same
+  behaviour OTP's `now/0` has against a stuck clock.
+- `erlang:time_offset/0` is the fixed boot offset, unchanged by freeze/advance.
+- Ownership: `VmRegistries` (layer 6) holds the `Arc<VirtualClock>`; the
+  scheduler installs it into the `dreamvm-timer` thread-local per slot and clears
+  it at slot end, alongside `set_current_vm`.
+
+Verbs (capability-gated, scheduler-owned effects): `freeze` (capture the real
+monotonic now, then hold), `advance(duration)` (bump `mono_ns`, then poke every
+scheduler's `sched_inbox_notify` so a timer-parked scheduler wakes and its next
+slot's `expire_timers` fires the now-due timers), and `unfreeze`. Timer
+integration falls out of the chokepoint: an armed `receive ... after` reads
+virtual now, so under frozen time its deadline never passes until `advance`
+moves virtual now past it. The one scheduler change is the park path: under a
+virtual clock, `do_park_until_next_timer` must not real-sleep to a *virtual*
+deadline (that would wait wall-clock seconds for time that is frozen); it parks
+on `sched_inbox_notify` like the I/O path and lets `advance` wake it.
+
+Timeout compression (parked timers fire immediately once every process is idle)
+is a **follow-up increment**: at the `Drained` + `park_until_next_timer` point,
+a compression-mode virtual clock advances `mono_ns` straight to the next
+deadline instead of parking. It is deferred only to keep the first increment
+cohesive; freeze/advance already deliver the deterministic-timeout dogfood.
+
+Production VMs are unaffected: no virtual clock is installed, the thread-local is
+absent, every time read takes its current OS path, and the surface does not
+exist for pure-BEAM code. Capability-gated at VM construction, exactly like the
+other pillars.
+
 ### 4. Determinism and seed replay
 
 Status quo: concurrency bugs reproduce by luck. Concuerror does systematic

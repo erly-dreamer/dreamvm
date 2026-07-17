@@ -126,6 +126,7 @@ impl Drop for VmGlobalGuard {
         dreamvm_bif_inet::clear_current_prim_socket_registry();
         dreamvm_bif_ssl::clear_current_tls_registry();
         dreamvm_bif_erlang::clear_current_vm();
+        dreamvm_timer::clear_virtual_clock();
         resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
     }
@@ -772,6 +773,17 @@ impl Scheduler {
             fast_resume_scheduler_quiet_erased,
         ));
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+        // Pillar-3 virtual clock: only a test-capability VM installs one, so a
+        // production VM's `dreamvm_timer::now_ns()` keeps its unchanged real-clock
+        // path (the thread-local stays absent).
+        if self
+            .env
+            .vm_registries
+            .virtual_clock_capable
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            dreamvm_timer::set_virtual_clock(Arc::clone(&self.env.vm_registries.virtual_clock));
+        }
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
         native_message_inbox::set_current_inbox(Arc::clone(&self.env.native_message_inbox));
