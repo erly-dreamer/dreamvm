@@ -163,6 +163,20 @@ alone.
   ([run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)); the next
   increment is A1, whose first act is deleting the baked measurement-control
   mode (`DREAM_JIT_EXT_DISPATCH`).
+- **Socket differential baselines vs the rebuilt pinned OTP.** The mise
+  Erlang installs on the dev host were rebuilt 2026-07-16; the fresh 29.0.1
+  `socket` NIF was built WITH SCTP extension support, so live
+  `socket:info/0` / `socket:supports/*` now report sctp capability where
+  the committed OTP-side sanity literals in
+  `crates/dreamvm-cli/tests/dream_socket_module_diff.rs`
+  (`dream_socket_global_info_tracks_live_descriptors_like_otp`,
+  `dream_socket_support_queries_are_shaped_like_otp_and_truthful`) expect
+  `undefined`/absent. Both tests fail deterministically on EVERY branch on
+  that host -- the failure fires on the OTP-side sanity assert, before any
+  DREAM comparison. Pinning the OTP VERSION does not pin the NIF's
+  build-time capability detection; decide whether the baselines should
+  tolerate both capability shapes or the differential should snapshot the
+  oracle's capabilities at runtime.
 - **`jit_call_paths` bench `jit_callext/jit` leg panics.** Pre-existing on
   main (reproduced with main's JIT crate and bench, both dispatch modes):
   `Vm::call` surfaces `CallError(Yielded { resume_ip: 19 })` when the
