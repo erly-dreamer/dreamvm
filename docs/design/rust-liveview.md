@@ -348,11 +348,13 @@ stronger harvest than static artifact walking:
   set-theoretic inference across all constructs — guards, whole-body
   inference, cross-clause occurrence typing, row-typed map key tracking
   with `Map.put/delete/replace` transformers, inference across
-  dependencies — but ships **no persistence and no public API** for the
-  inferred types: no beam chunk, no `Code`/`Module` accessor. Hosting the
-  compiler is therefore effectively the *only* path to that type
-  information, which is the strongest single argument for the observatory
-  over artifact walking.
+  dependencies. *Correction, measured by the spike
+  ([compiler-observatory.md](compiler-observatory.md)):* exported-def
+  signatures **are** persisted, in the internal version-gated `ExCk`
+  beam chunk (`elixir_checker_v8`) that cross-app inference itself
+  reads; there is still no public API, and nothing below the export
+  surface (private functions, per-call-site and local-variable types)
+  is persisted or observable without patching the compiler.
 - **Per-instantiation macro signatures**: capturing the type system's
   verdict on expanded code and lifting it back to the un-expanded call
   site gives each macro invocation an empirical, monomorphization-style
@@ -388,7 +390,8 @@ stronger harvest than static artifact walking:
   This LiveView program *is* the idiomatic layer for one behaviour, built
   first so the generator has a target to hit.
 
-**Bounded spike shape** (when scheduled; not in this lane): host the
+**Bounded spike shape** (executed; findings and go/no-go in
+[compiler-observatory.md](compiler-observatory.md)): host the
 compiler over `phoenix_live_view` plus one sample app with tracers and
 inference capture on; harvest (a) the LiveView behaviour callbacks fused
 with inferred types and (b) the counter template's assign set from the
