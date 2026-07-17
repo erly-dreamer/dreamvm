@@ -32,10 +32,25 @@ the per-run spawn count from `O(M binaries)` to `O(1)` and never
 leaks, because the lifecycle is explicit rather than
 RAII-through-a-static.
 
-The alternatives were declined: a system EPMD on 4369 is hostile to
-CI sandboxing and to hosts where 4369 is already bound; an
-in-process Rust EPMD is a separate, heavier effort (dreamvm's
-approach) out of scope here.
+The alternatives were declined. A system EPMD on 4369 is hostile to
+CI sandboxing and to hosts where 4369 is already bound.
+
+An in-process Rust EPMD was declined for a specific, load-bearing
+reason -- **not** because it is heavier. The workspace already ships
+one: `erly-epmd-host-{core,tokio}` (`EpmdHost`), and dreamvm's
+`dreamvm-test-epmd` wraps exactly that in-process instead of
+spawning a daemon. That is correct *for dreamvm* -- it controls both
+ends of its own distribution tests and is not the OTP oracle. It is
+deliberately WRONG here: erly's realotp suite is the differential
+oracle against real OTP, whose entire discipline is "test against
+the genuine thing, do not trust your own model." Routing the realotp
+path through erly's own `EpmdHost` would have erly partly grading its
+own homework on the EPMD component. So this coordinator manages the
+lifecycle of the **real** `epmd -daemon` rather than substituting
+erly's own server. **Do not "simplify" this crate by swapping in
+`EpmdHost`** -- that quietly weakens the oracle. (dreamvm consuming
+`EpmdHost` is the right direction; erly's *oracle* using the real
+daemon is also right. Both, for opposite reasons.)
 
 ## Scope
 
