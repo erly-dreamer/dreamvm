@@ -117,12 +117,19 @@ ViewRegistry (inventory) ── the registered `impl LiveView` + its Template
 
 ### The adapter module
 
-One generic, DREAM-shipped Erlang module with an Elixir-shaped name
-(`-module('Elixir.DreamVM.LiveView.Adapter').`), committed as source plus a
-pinned-OTP `.beam` fixture (the `crates/dreamvm-sched/sources/` pattern). It
-is the only BEAM code in the system that the LiveView behaviour sees, and it
-exists because DREAM has no native closures — `Rendered.dynamic` must be a
-real BEAM fun, so BEAM code must mint it.
+One generic, DREAM-shipped Elixir module (`DreamVM.LiveView.Adapter`),
+committed as source plus a pinned-toolchain `.beam` fixture (the
+`crates/dreamvm-sched/sources/` pattern, compiled with `elixirc` instead of
+`erlc`). It is the only BEAM code in the system that the LiveView behaviour
+sees, and it exists because DREAM has no native closures —
+`Rendered.dynamic` must be a real BEAM fun, so BEAM code must mint it.
+
+It is Elixir for its audience (LiveView users reading the mechanism) and
+for native module naming, but deliberately **not** `use Phoenix.LiveView`:
+every Phoenix call in it is a plain runtime remote call, so the fixture
+compiles with the pinned `elixirc` alone — no Hex dependency tree at
+regeneration time — and stays decoupled from the pinned phoenix_live_view
+version.
 
 - `'__live__'() -> 'Elixir.Phoenix.LiveView':'__live__'([]).` —
   version-proof delegation.

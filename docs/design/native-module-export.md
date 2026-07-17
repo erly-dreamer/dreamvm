@@ -139,10 +139,11 @@ following `crates/dreamvm-sched/sources/` — whose only jobs are:
   terms, and
 - perform behaviour-glue calls that must originate from BEAM code.
 
-An `.erl` source can declare an Elixir-shaped name
-(`-module('Elixir.DreamVM.LiveView.Adapter').`), so the companion module can
-present wherever a framework expects an Elixir module atom. The companion is
-part of the exporting crate, not of the app.
+The companion may be Erlang or Elixir; write it in the language its readers
+live in, and keep its framework calls runtime-only so the fixture compiles
+with the pinned toolchain alone (no dependency tree at regeneration time).
+The LiveView adapter is Elixir without `use Phoenix.LiveView` for exactly
+that reason. The companion is part of the exporting crate, not of the app.
 
 ## Rejected alternative: generated stub modules
 

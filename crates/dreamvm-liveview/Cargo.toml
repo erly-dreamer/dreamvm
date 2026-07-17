@@ -1,0 +1,12 @@
+[package]
+name = "dreamvm-liveview"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Rust surface for Phoenix LiveView: typed views, compile-time heex! templates, and the dreamvm_liveview dispatch module"
+
+[dependencies]
+dreamvm-native = { path = "../dreamvm-native" }
+dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro" }
+inventory = { workspace = true }

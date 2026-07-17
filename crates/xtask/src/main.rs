@@ -2417,6 +2417,13 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // runtime crate so the one-dependency author surface can name any of
         // them without a same-layer cycle; nothing sits above it.
         ("dreamvm-native", 10),
+        // Rust LiveView surface (v0.8). Modelled on a third-party library
+        // crate: it consumes ONLY the dreamvm-native facade (plus its own
+        // proc-macro crate, layer-exempt), exactly like an out-of-tree
+        // native crate would, so the whole surface stays copyable. Same
+        // layer as dreamvm-native with an acyclic same-layer edge
+        // (liveview -> native; nothing depends back).
+        ("dreamvm-liveview", 10),
     ];
     entries.iter().copied().collect()
 }
@@ -2446,6 +2453,7 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-test-macro",
         "dreamvm-bif-macro",
         "dreamvm-nif-derive",
+        "dreamvm-liveview-macro",
         "dreamvm-acceptance",
     ]
     .iter()
