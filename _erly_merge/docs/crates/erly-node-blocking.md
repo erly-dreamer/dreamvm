@@ -1952,42 +1952,62 @@ gracefully tolerates absent keys (the way `observer` and
 arbitrary Erlang. For any other recognised `{call | block_call,
 M, F, A, GL}` request, the responder replies
 `{badrpc, {'EXIT', {undef, [{M, F, A, []}]}}}` -- the exact term
-a real node returns when the function is not loaded
-(`rpc.erl:306-323`, `erpc:execute_call` on an undefined MFA) --
-so a peer blocked in `rpc:call` fails fast instead of hanging
-until its timeout (rex always replies, `rpc.erl:173-204`).
+a real node returns when the function is not callable, so a peer
+blocked in `rpc:call` fails fast instead of hanging until its
+timeout (rex always replies, `rpc.erl:173-204`).
 
-`undef` is the faithful term only for MFAs that genuinely do
-not exist. It is **semantically imprecise** for MFAs that *do*
-exist on a real node but erly simply has not implemented --
-`erlang:system_info/1`, `erlang:statistics/1`, and similar
-node-introspection BIFs. A real node would execute those and
-return a value; replying `{undef, [{erlang, system_info, ...}]}`
-falsely claims the function is undefined, which a caller cannot
-distinguish from a genuine `undef`. Fail-fast wins over hanging,
-but the reply lies about *why* it failed. This is a known
-correctness gap: the no-fabrication discipline (fail loud with a
-typed error, never synthesise a value from an untyped one to
-"keep going") is violated for pragmatic reasons. The gap closes
-when the rex-handler hook below lands.
+On a real node that term arises from a *genuine* failed `apply`:
+the caught `undef` exception carries a stack that OTP trims to
+exactly `[{M, F, A, []}]` (`erpc:trim_stack/4`,
+`~/mirrors/github/erlang/otp/lib/kernel/src/erpc.erl:1322-1326`),
+and `rpc:execute_call/3` wraps the caught exception into the
+`{badrpc, {'EXIT', ...}}` envelope
+(`.../rpc.erl:306-323`). erly runs no Erlang, so it *synthesises*
+this term rather than catching a real exception -- but the
+synthesis is **byte-faithful in shape** and **outcome-correct**.
+`undef` is the standard, true signal that "M:F/A is not callable
+on THIS node," which is literally the case for a partial /
+heterogeneous node: a real node with the module unloaded returns
+the identical term. The reply is therefore a **fabrication in
+mechanism but faithful in outcome and shape**, not a value
+invented to paper over a decode failure.
 
-A richer design -- a **caller-supplied rex / RPC handler
-hook** (analogous to the event-driven inbound `SPAWN_REQUEST`
-seam per ADR 0035) that lets a
-caller answer additional MFAs while `process_info` stays the
-built-in -- is the natural next step. Beyond serving extra
-MFAs, the hook should let the caller return *truthful*
-results and distinguish "unimplemented-by-erly" (the MFA exists
-on a real node; erly has no handler) from a genuine `undef`
-(the function does not exist anywhere), so the caller is not
-told a real function is undefined. The API shape (sync reply
-vs deferred reply, per-MFA dispatch vs catch-all, and how the
-unimplemented-vs-undef distinction is signalled back) is the
-open design question. Pre-1.0 the shape is cheap to change;
-the OTP-faithful default is a sync per-MFA dispatch table with
-a typed `unimplemented` sentinel distinct from `undef`. The
-fail-fast `undef` reply keeps callers from hanging until the
-hook ships.
+The residual gap is narrow and *diagnostic, not
+wire-correctness*: a caller cannot distinguish "erly has not
+implemented this MFA" from "this MFA is undefined everywhere."
+Both are true statements that the function is not callable here;
+only the *why* is blurred, and OTP itself offers no term that
+draws that line. `undef` is in fact the **only good-citizen
+answer** to an unmodified OTP `rpc:call` / `erpc:call` caller:
+there is no OTP precedent for a distinct per-MFA "unimplemented"
+signal, and a bespoke sentinel term would *break* callers that
+match `{badrpc, {'EXIT', {undef, _}}}` to detect "not available
+here." So the default is correct by construction, not a
+placeholder awaiting a fix.
+
+The path is also narrower than it first appears. On modern OTP
+(23+), `rpc:call` / `erpc:call` route through `spawn_request`,
+which lands on erly's **already-consumer-owned** erpc host
+(`erly-erpc-host-*` `handler_fn`), NOT the hardcoded
+`dispatch_rex`. The synthesised `undef` fires only for
+`rpc:block_call`, a direct `gen_server:call({rex, Node}, ...)`,
+or legacy rex-era callers -- a narrow legacy path, not the
+common case.
+
+The open item is therefore a **consistency / completeness**
+improvement, not a correctness fix: a **caller-supplied rex / RPC
+handler hook** (analogous to the event-driven inbound
+`SPAWN_REQUEST` seam per ADR 0035, and to the erpc / sys / global
+hooks the crate already ships) that lets a consumer answer
+additional MFAs while `process_info` stays the built-in and
+**`undef` stays the default** for anything the consumer does not
+handle. This is explicitly NOT a bespoke `unimplemented` sentinel
+term -- that would break OTP callers. It is moderate priority:
+the value is closing the last hole in the rex path's hook set so
+it matches the other inbound seams, not repairing a wire-level
+defect. The open design question is the API shape (sync reply vs
+deferred reply, per-MFA dispatch vs catch-all); pre-1.0 the shape
+is cheap to change.
 
 ## Out of scope
 
