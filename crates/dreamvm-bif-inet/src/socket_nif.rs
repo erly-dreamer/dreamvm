@@ -353,6 +353,8 @@ struct Slot {
     pending_recv: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// UDP `recvfrom` readiness registrations keyed by their select handle.
     pending_recvfrom: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    /// UDP `recvmsg` readiness registrations keyed by their select handle.
+    pending_recvmsg: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream and datagram send writability registrations by select handle.
     pending_send: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
 }
@@ -379,6 +381,7 @@ impl Slot {
             pending_connect: Mutex::new(HashMap::new()),
             pending_recv: Mutex::new(HashMap::new()),
             pending_recvfrom: Mutex::new(HashMap::new()),
+            pending_recvmsg: Mutex::new(HashMap::new()),
             pending_send: Mutex::new(HashMap::new()),
         }
     }
@@ -528,6 +531,11 @@ impl PrimSocketRegistry {
                 );
                 stop_all_select(
                     &slot.pending_recvfrom,
+                    slot.registry.socket_ref.as_term(),
+                    false,
+                );
+                stop_all_select(
+                    &slot.pending_recvmsg,
                     slot.registry.socket_ref.as_term(),
                     false,
                 );
@@ -1022,6 +1030,48 @@ fn arm_recvfrom_ready(
         return;
     };
     let Some(registration) = insert_select_registration(&slot.pending_recvfrom, handle, owner)
+    else {
+        return;
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let message = match udp.readable().await {
+            Ok(()) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => socket_async_msg(
+                socket_ref.as_term(),
+                "abort",
+                Term::tuple(vec![
+                    registration_task.handle.as_term().clone(),
+                    atom(io_reason(&error)),
+                ]),
+            ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
+/// Arm a readability watcher for a pending `recvmsg`, mirroring
+/// [`arm_recvfrom_ready`]. Datagram readability is the same edge for
+/// `recvfrom` and `recvmsg`; only the registration map differs so that
+/// `cancel/3` and close route to the correct waiter.
+fn arm_recvmsg_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    udp: Arc<UdpSocket>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_recvmsg, handle, owner)
     else {
         return;
     };
@@ -2400,6 +2450,317 @@ pub fn bif_ps_recvfrom_4(
 }
 
 // ---------------------------------------------------------------------------
+// prim_socket:recvmsg/5  (UDP, select protocol + ancillary control messages)
+// ---------------------------------------------------------------------------
+
+/// Convert a `nix` errno into a `std::io::Error` (companion to `udp.rs`'s
+/// helper of the same purpose; kept local to avoid a cross-module export).
+fn nix_io_error(error: nix::errno::Errno) -> io::Error {
+    io::Error::from_raw_os_error(error as i32)
+}
+
+/// Map a numeric protocol level to OTP's `esock_encode_level` atom, falling
+/// back to the integer for levels DREAM does not name.
+fn encode_cmsg_level(level: i32) -> Term {
+    match level {
+        libc::IPPROTO_IP => atom("ip"),
+        libc::IPPROTO_IPV6 => atom("ipv6"),
+        libc::IPPROTO_TCP => atom("tcp"),
+        libc::IPPROTO_UDP => atom("udp"),
+        libc::SOL_SOCKET => atom("socket"),
+        other => Term::from(other as i64),
+    }
+}
+
+/// One received control message in OTP's decoded `#{level, type, data,
+/// value}` shape. `data` is the raw native-endian cmsg payload (always
+/// present); `value` is the decoded form OTP produces for the types it knows
+/// how to encode (`esock_encode_cmsg`), omitted otherwise.
+struct CtrlEntry {
+    level: Term,
+    typ: Term,
+    data: Vec<u8>,
+    value: Option<Term>,
+}
+
+impl CtrlEntry {
+    fn into_map(self) -> Term {
+        let mut pairs = vec![
+            (atom("level"), self.level),
+            (atom("type"), self.typ),
+            (atom("data"), Term::binary(self.data)),
+        ];
+        if let Some(value) = self.value {
+            pairs.push((atom("value"), value));
+        }
+        Term::map_from_pairs(pairs)
+    }
+}
+
+/// Read a native `c_int` from the front of a cmsg payload, mirroring OTP's
+/// `esock_cmsg_encode_int` (`value = *(int *) data`).
+fn read_c_int(data: &[u8]) -> Option<i32> {
+    let width = size_of::<libc::c_int>();
+    (data.len() >= width).then(|| {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(&data[..width]);
+        i32::from_ne_bytes(buf)
+    })
+}
+
+/// Decode one `nix` control message into OTP's ctrl entry. Mirrors the IPv6
+/// half of `esock_encode_cmsg`: integer-valued controls (tclass, hoplimit,
+/// flowinfo) carry a signed-int `value`; `pktinfo` carries the `in6_pktinfo`
+/// map. Types without an OTP encoder keep `data` only. IP-level ancillary is
+/// out of scope for the modern host's supported receive options.
+fn cmsg_entry(control: nix::sys::socket::ControlMessageOwned) -> Option<CtrlEntry> {
+    use nix::sys::socket::ControlMessageOwned as C;
+    match control {
+        C::Ipv6TClass(tc) => Some(CtrlEntry {
+            level: atom("ipv6"),
+            typ: atom("tclass"),
+            data: (tc as libc::c_int).to_ne_bytes().to_vec(),
+            value: Some(Term::from(tc as i64)),
+        }),
+        C::Ipv6HopLimit(hops) => Some(CtrlEntry {
+            level: atom("ipv6"),
+            typ: atom("hoplimit"),
+            data: (hops as libc::c_int).to_ne_bytes().to_vec(),
+            value: Some(Term::from(hops as i64)),
+        }),
+        C::Ipv6PacketInfo(info) => {
+            let mut data = Vec::with_capacity(size_of::<libc::in6_pktinfo>());
+            data.extend_from_slice(&info.ipi6_addr.s6_addr);
+            data.extend_from_slice(&info.ipi6_ifindex.to_ne_bytes());
+            let addr = Ipv6Addr::from(info.ipi6_addr.s6_addr);
+            let value = Term::map_from_pairs(vec![
+                (
+                    atom("addr"),
+                    Term::tuple(
+                        addr.segments()
+                            .iter()
+                            .map(|w| Term::from(*w as i64))
+                            .collect(),
+                    ),
+                ),
+                (atom("ifindex"), Term::from(info.ipi6_ifindex as i64)),
+            ]);
+            Some(CtrlEntry {
+                level: atom("ipv6"),
+                typ: atom("pktinfo"),
+                data,
+                value: Some(value),
+            })
+        }
+        // `flowinfo` is an integer control OTP decodes but `nix` surfaces as an
+        // unknown cmsg; decode it here to keep the enabled option observable.
+        C::Unknown(unknown)
+            if unknown.cmsg_header.cmsg_level == libc::IPPROTO_IPV6
+                && unknown.cmsg_header.cmsg_type == libc::IPV6_FLOWINFO =>
+        {
+            Some(CtrlEntry {
+                level: atom("ipv6"),
+                typ: atom("flowinfo"),
+                value: read_c_int(&unknown.data_bytes).map(|v| Term::from(v as i64)),
+                data: unknown.data_bytes,
+            })
+        }
+        C::Unknown(unknown) => Some(CtrlEntry {
+            level: encode_cmsg_level(unknown.cmsg_header.cmsg_level),
+            typ: Term::from(unknown.cmsg_header.cmsg_type as i64),
+            data: unknown.data_bytes,
+            value: None,
+        }),
+        // Other typed controls (IP-level, error queue) are not reachable
+        // through the modern host's supported receive options.
+        _ => None,
+    }
+}
+
+/// Encode returned `recvmsg` message flags into OTP's `[msg_flag() |
+/// integer()]` list. An empty flag set is `[]`.
+fn encode_msg_flags(flags: nix::sys::socket::MsgFlags) -> Term {
+    let mut remaining = flags.bits();
+    if remaining == 0 {
+        return Term::nil();
+    }
+    let mut out = Vec::new();
+    for (bit, name) in [
+        (libc::MSG_OOB, "oob"),
+        (libc::MSG_EOR, "eor"),
+        (libc::MSG_TRUNC, "trunc"),
+        (libc::MSG_CTRUNC, "ctrunc"),
+    ] {
+        if bit != 0 && remaining & bit == bit {
+            remaining &= !bit;
+            out.push(atom(name));
+        }
+    }
+    if remaining != 0 {
+        out.push(Term::from(remaining as i64));
+    }
+    term_list(out)
+}
+
+/// A completed `recvmsg(2)`: the optional source address (absent on a
+/// connected socket), the decoded control messages, the datagram payload, and
+/// the encoded message-flags list.
+type RecvMsgParts = (Option<SocketAddr>, Vec<CtrlEntry>, Vec<u8>, Term);
+
+/// One non-blocking `recvmsg(2)` collecting the datagram, its source address,
+/// its control messages, and the returned message flags.
+fn udp_recvmsg_once(
+    fd: std::os::fd::BorrowedFd<'_>,
+    bufsz: usize,
+    ctrlsz: usize,
+) -> io::Result<RecvMsgParts> {
+    use nix::sys::socket::{MsgFlags, SockaddrStorage, recvmsg};
+    use std::io::IoSliceMut;
+    use std::os::fd::AsRawFd;
+
+    let mut buffer = vec![0u8; bufsz];
+    let mut cmsg_buffer = vec![0u8; ctrlsz];
+    // Scope the iovec so the mutable borrow of `buffer` ends before the
+    // `truncate` below; `message` borrows `iov`, so both are dropped here.
+    let (peer, entries, flags, bytes) = {
+        let mut iov = [IoSliceMut::new(&mut buffer)];
+        let message = recvmsg::<SockaddrStorage>(
+            fd.as_raw_fd(),
+            &mut iov,
+            Some(&mut cmsg_buffer),
+            MsgFlags::empty(),
+        )
+        .map_err(nix_io_error)?;
+
+        // OTP's `addr` is optional: a connected datagram socket omits the
+        // source address. Present it only when the kernel filled `msg_name`.
+        let peer = match message.address {
+            Some(address) => address
+                .as_sockaddr_in()
+                .map(|v4| SocketAddr::from(v4.to_owned()))
+                .or_else(|| {
+                    address
+                        .as_sockaddr_in6()
+                        .map(|v6| SocketAddr::from(v6.to_owned()))
+                }),
+            None => None,
+        };
+
+        let mut entries = Vec::new();
+        for control in message.cmsgs().map_err(nix_io_error)? {
+            if let Some(entry) = cmsg_entry(control) {
+                entries.push(entry);
+            }
+        }
+        (
+            peer,
+            entries,
+            encode_msg_flags(message.flags),
+            message.bytes,
+        )
+    };
+    buffer.truncate(bytes);
+    Ok((peer, entries, buffer, flags))
+}
+
+/// `prim_socket:recvmsg(SockRef, BufSz, CtrlSz, Flags, RecvRef) ->
+///      {ok, msg_recv()} | select | timeout | {error, _}`
+///
+/// DREAM intercepts the public `prim_socket:recvmsg/5`, so it returns the
+/// fully decoded message map -- `#{iov, ctrl, addr, flags}` with each control
+/// message already in OTP's `#{level, type, data, value}` shape -- rather than
+/// the raw NIF form that `prim_socket.erl` would post-process. The select
+/// protocol matches `recvfrom/4`: a zero handle reports `timeout`, a reference
+/// handle arms a non-consuming readability watcher and reports `select`, and
+/// `socket.erl` owns the deadline receive loop.
+///
+/// OTP: `prim_socket.erl` `recvmsg/5` -> `nif_recvmsg/5` +
+/// `decode_control_messages/1`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvmsg", arity = 5, cost = 20)]
+pub fn bif_ps_recvmsg_5(
+    sref: Term,
+    bufsz: Term,
+    ctrlsz: Term,
+    _flags: Term,
+    recvref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let slot = match get_slot(&sref) {
+        Some(s) => s,
+        None => return Ok(NativeOutcome::Return(err_atom("closed"))),
+    };
+    let udp = {
+        let st = slot.state.lock().expect("slot lock");
+        match &*st {
+            SockState::Udp(u) => u.clone(),
+            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
+        }
+    };
+    let want = match bufsz.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
+        _ => 65536,
+    };
+    let ctrl_want = match ctrlsz.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
+        _ => 8192,
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_recvmsg, owner.as_ref());
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+
+    // Issue the recvmsg(2) directly on the socket fd, like `recvfrom/4`'s
+    // direct receive: a real syscall bypasses Tokio's cached-readiness edge,
+    // and the nonblocking status flag returns `WouldBlock` when empty. `nix`
+    // borrows the fd for the call; it never closes it.
+    let direct = {
+        use std::os::fd::AsFd;
+        udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1))
+    };
+    match direct {
+        Ok((peer, entries, data, flags)) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(data.len());
+            let ctrl = term_list(entries.into_iter().map(CtrlEntry::into_map));
+            let mut pairs = vec![
+                (atom("iov"), term_list([Term::binary(data)])),
+                (atom("ctrl"), ctrl),
+                (atom("flags"), flags),
+            ];
+            if let Some(peer) = peer {
+                pairs.push((atom("addr"), sockaddr_term(&peer)));
+            }
+            Ok(NativeOutcome::Return(ok_tuple(Term::map_from_pairs(pairs))))
+        }
+        Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
+            if let Some(handle) = select_handle(&recvref) {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_waits += 1;
+                if let Some(owner) = owner {
+                    arm_recvmsg_ready(&slot, &sref, &handle, owner, udp);
+                }
+                Ok(NativeOutcome::Return(atom("select")))
+            } else {
+                Ok(NativeOutcome::Return(atom("timeout")))
+            }
+        }
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&error)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // prim_socket:close/1, finalize_close/1, shutdown/2
 // ---------------------------------------------------------------------------
 
@@ -2420,6 +2781,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         stop_all_select(&slot.pending_connect, &sref, true);
         stop_all_select(&slot.pending_recv, &sref, true);
         stop_all_select(&slot.pending_recvfrom, &sref, true);
+        stop_all_select(&slot.pending_recvmsg, &sref, true);
         stop_all_select(&slot.pending_send, &sref, true);
         *slot.state.lock().expect("slot") = SockState::Closed;
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
@@ -2601,9 +2963,14 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
 const SUPPORTED_IPV6_OPTIONS: &[&str] = &[
     "add_membership",
     "drop_membership",
+    "flowinfo",
+    "hoplimit",
     "multicast_hops",
     "multicast_if",
     "multicast_loop",
+    "recvhoplimit",
+    "recvpktinfo",
+    "recvtclass",
     "tclass",
     "unicast_hops",
     "v6only",
@@ -2981,6 +3348,20 @@ fn read_int_sockopt(fd: impl std::os::fd::AsFd, level: i32, optname: i32) -> io:
     let n = bytes.len().min(buf.len());
     buf[..n].copy_from_slice(&bytes[..n]);
     Ok(libc::c_int::from_ne_bytes(buf))
+}
+
+/// The `IPPROTO_IPV6` option number for a receive-enable boolean option.
+///
+/// OTP: `prim_socket_nif.c` IPv6 setopt table (`esock_setopt_bool_opt`).
+fn ipv6_recv_optname(name: &str) -> i32 {
+    match name {
+        "recvtclass" => libc::IPV6_RECVTCLASS,
+        "recvhoplimit" => libc::IPV6_RECVHOPLIMIT,
+        "hoplimit" => libc::IPV6_HOPLIMIT,
+        "recvpktinfo" => libc::IPV6_RECVPKTINFO,
+        "flowinfo" => libc::IPV6_FLOWINFO,
+        _ => unreachable!("guarded by the setopt/getopt match arms"),
+    }
 }
 
 /// Decode an `ipv6_mreq()` map `#{multiaddr := ip6_address(), interface := N}`
@@ -3397,6 +3778,32 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (
+            Some("ipv6"),
+            Some(
+                recv_opt
+                @ ("recvtclass" | "recvhoplimit" | "hoplimit" | "recvpktinfo" | "flowinfo"),
+            ),
+        ) => {
+            // Receive-enable booleans. OTP's `bool_opt` accepts only the atoms
+            // `true`/`false` (an integer is `{invalid, value}`) and writes a
+            // `c_int` 0/1 to the descriptor; a host that rejects the option
+            // (e.g. `hoplimit` is not settable on Linux) surfaces its errno.
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return returned(invalid_value()),
+            };
+            let optname = ipv6_recv_optname(recv_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, bool_value as i32)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some("socket"), Some("linger")) => {
             let Some(linger) = socket_option_linger(&value) else {
                 return returned(invalid_value());
@@ -3584,6 +3991,23 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 Err(e) => io_err(&e),
             })
         }
+        (
+            Some("ipv6"),
+            Some(
+                recv_opt
+                @ ("recvtclass" | "recvhoplimit" | "hoplimit" | "recvpktinfo" | "flowinfo"),
+            ),
+        ) => {
+            let optname = ipv6_recv_optname(recv_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some("socket"), Some("linger")) => {
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| socket.linger());
@@ -3623,7 +4047,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     let operation = atom_name(&op);
     if !matches!(
         operation,
-        Some("accept" | "connect" | "recv" | "recvfrom" | "send" | "sendto")
+        Some("accept" | "connect" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto")
     ) {
         return Ok(ok());
     }
@@ -3636,6 +4060,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         Some("connect") => take_owned_select(&slot.pending_connect, &key, owner.as_ref()),
         Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
+        Some("recvmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),

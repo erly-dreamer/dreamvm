@@ -1006,6 +1006,62 @@ main(_) ->
     end.
 "#;
 
+/// Modern IPv6 receive/ancillary controls. The receive-enable options are
+/// live boolean setopts; enabling them makes `socket:recvmsg` return the
+/// kernel's control messages in OTP's `#{level, type, data, value}` shape.
+/// The probe proves real ancillary delivery (traffic class, hop limit, and
+/// packet info reach the `ctrl` list from a live datagram), not a round-trip.
+/// The sender's ephemeral port is masked so the source address stays
+/// deterministic; the flow label is intentionally not enabled for delivery
+/// because the kernel randomizes it per five-tuple.
+const IPV6_RECVMSG_ANCILLARY_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+%% Canonicalize maps to sorted key/value lists so the comparison does not
+%% depend on map key *print* order (OTP orders flatmap keys by atom index;
+%% DREAM sorts them), while preserving every key and value at full fidelity.
+canon(M) when is_map(M) -> lists:sort([{K, canon(V)} || {K, V} <- maps:to_list(M)]);
+canon(L) when is_list(L) -> [canon(E) || E <- L];
+canon(X) -> X.
+
+main(_) ->
+    Caps = {socket:is_supported(options, {ipv6, recvtclass}),
+            socket:is_supported(options, {ipv6, recvhoplimit}),
+            socket:is_supported(options, {ipv6, hoplimit}),
+            socket:is_supported(options, {ipv6, recvpktinfo}),
+            socket:is_supported(options, {ipv6, flowinfo})},
+    {ok, O} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    Opt = {socket:getopt(O, {ipv6, recvtclass}),
+           socket:setopt(O, {ipv6, recvtclass}, true),
+           socket:getopt(O, {ipv6, recvtclass}),
+           socket:setopt(O, {ipv6, recvtclass}, false),
+           socket:getopt(O, {ipv6, recvtclass}),
+           socket:setopt(O, {ipv6, recvhoplimit}, true),
+           socket:setopt(O, {ipv6, hoplimit}, true),
+           socket:setopt(O, {ipv6, flowinfo}, true),
+           socket:setopt(O, {ipv6, recvtclass}, bad),
+           socket:setopt(O, {ipv6, recvtclass}, 1)},
+    ok = socket:close(O),
+    {ok, R} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    ok = socket:bind(R, #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(R),
+    ok = socket:setopt(R, {ipv6, recvtclass}, true),
+    ok = socket:setopt(R, {ipv6, recvhoplimit}, true),
+    ok = socket:setopt(R, {ipv6, recvpktinfo}, true),
+    {ok, S} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    ok = socket:setopt(S, {ipv6, tclass}, 96),
+    ok = socket:setopt(S, {ipv6, unicast_hops}, 5),
+    Dest = #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => Port},
+    ok = socket:sendto(S, <<"ping">>, Dest),
+    {ok, Msg} = socket:recvmsg(R),
+    #{addr := Addr} = Msg,
+    NormMsg = Msg#{addr := Addr#{port := masked}},
+    ok = socket:close(S),
+    ok = socket:close(R),
+    io:format("recvmsg_ancillary=~0p~n", [{Caps, Opt, {ok, canon(NormMsg)}}]),
+    halt(0).
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -1992,6 +2048,50 @@ fn dream_socket_ipv6_modern_options_match_otp() {
     );
 }
 
+/// Modern IPv6 receive/ancillary controls: the receive-enable setopts are live,
+/// and enabling them makes `socket:recvmsg` deliver the kernel's control
+/// messages in OTP's `#{level, type, data, value}` shape. This proves real
+/// ancillary delivery, not a descriptor round-trip, and pins `recvmsg`'s
+/// message-map, `ctrl`-list, and `addr`/`flags` shapes to pinned OTP 29.0.1.
+#[test]
+fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-ipv6-recvmsg-ancillary",
+        IPV6_RECVMSG_ANCILLARY_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "recvmsg_ancillary=");
+    let dream = dream_line(&script, "recvmsg_ancillary=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print IPv6 recvmsg ancillary contract");
+    assert!(
+        otp_line.starts_with("recvmsg_ancillary={{true,true,true,true,true}"),
+        "sanity: OTP IPv6 recv-ancillary capability set changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{{ok,false},ok,{ok,true},ok,{ok,false},ok,{error,enoprotoopt},ok,"),
+        "sanity: OTP recv-enable setopt/getopt + hoplimit-enoprotoopt contract changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{data,<<96,0,0,0>>},{level,ipv6},{type,tclass},{value,96}"),
+        "sanity: OTP recvmsg tclass ancillary delivery changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{type,pktinfo},{value,[{addr,{0,0,0,0,0,0,0,1}},{ifindex,1}]}"),
+        "sanity: OTP recvmsg pktinfo ancillary delivery changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM IPv6 recvmsg ancillary delivery diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// Listener topology options must change the host's binding behavior, remain
 /// available to non-owners, and carry the same descriptor state through
 /// accept as the pinned OTP implementation.
@@ -2173,16 +2273,16 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     ));
     let option_pairs = match (reuseport, tos) {
         (true, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (true, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
     };
     let socket_options = if reuseport {
@@ -2192,7 +2292,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     };
     let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,multicast_hops,multicast_if,multicast_loop,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
     );
     assert_eq!(
         dream_contract.as_deref(),

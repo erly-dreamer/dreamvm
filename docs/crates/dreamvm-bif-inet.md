@@ -195,16 +195,24 @@ actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
 IPv4 packet lifetime and type of service, the IPv6 unicast hop limit, the IPv6
-traffic class, and the IPv6 multicast controls (`multicast_hops`,
-`multicast_if`, `multicast_loop`, and `add_membership` / `drop_membership`).
+traffic class, the IPv6 multicast controls (`multicast_hops`,
+`multicast_if`, `multicast_loop`, and `add_membership` / `drop_membership`),
+and the IPv6 receive-ancillary enables (`recvtclass`, `recvhoplimit`,
+`hoplimit`, `recvpktinfo`, and `flowinfo`).
 Setters and getters operate on the live descriptor, so buffer reads include
 host normalization, `reuseport` and `v6only` change real bind behavior, and
 accepted sockets inherit their listener's host options. Unsupported or
 read-only setters return OTP's structured `invalid` error instead of reporting
 a no-effect success. `shutdown` applies `read`, `write`, and `read_write`
 half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
-`sendto`, `recv`, and `recvfrom` implement the select-handle protocol needed by
-blocking, deadline, and `nowait` calls in `socket.erl`. Stream sends preserve
+`sendto`, `recv`, `recvfrom`, and datagram `recvmsg` implement the select-handle
+protocol needed by blocking, deadline, and `nowait` calls in `socket.erl`.
+`recvmsg` returns OTP's `#{iov, ctrl, addr, flags}` message map with each
+control message decoded to `#{level, type, data, value}`; enabling the IPv6
+receive-ancillary options makes the live datagram's traffic class, hop limit,
+and packet info arrive in the `ctrl` list exactly as the pinned OTP host
+delivers them, rather than being accepted and silently dropped. Stream sends
+preserve
 the unsent binary after a partial write and retry only after writability;
 cancellation does not write abandoned data. Datagram sends remain atomic and
 use the opaque continuation shape expected by `prim_socket:sendto/4`. A first
@@ -311,12 +319,17 @@ claims that the behavior is permanently out of scope.
   IPv6 multicast hops and interface reads return the live value; membership
   joins reach `IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`, and the set-only
   membership options report OTP's `invalid` socket-option error on a `getopt`.
-  The rest of OTP's much larger option table is not implemented and returns the
+  The IPv6 receive-ancillary enables (`recvtclass`, `recvhoplimit`, `hoplimit`,
+  `recvpktinfo`, `flowinfo`) are live boolean setopts backed by a real delivery
+  path: `recvmsg` returns their control messages in OTP's `#{level, type, data,
+  value}` shape (see below). As in OTP, a host that rejects an enable surfaces
+  its errno unchanged (`hoplimit` is not settable on Linux and returns
+  `{error, enoprotoopt}`), and a non-atom value is `{invalid, value}`. The rest
+  of OTP's much larger option table is not implemented and returns the
   structured `invalid` socket-option error. Remaining common gaps include the
-  IPv6 receive/ancillary-data controls (`recvtclass`, `recvhoplimit`,
-  `hoplimit`, `pktinfo`, `flowinfo`), timeouts, and the remaining IPv6
-  protocol-level toggles (`addrform`, `mtu_discover`, `router_alert`, and the
-  extension-header options).
+  IPv4 receive-ancillary controls on the modern host, timeouts, and the
+  remaining IPv6 protocol-level toggles (`addrform`, `mtu_discover`,
+  `router_alert`, and the extension-header options).
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other
@@ -325,10 +338,13 @@ claims that the behavior is permanently out of scope.
   receive readiness notifications and race when they retry.
 - Receive failures can be collapsed to `closed`, losing a more precise error
   reason or partial-data result.
-- `recvmsg`, `recvmmsg`, `sendmsg`, `sendmmsg`, `sendv`, socket sendfile,
-  ioctl, SCTP peeloff, local-domain sockets, raw and seqpacket sockets, and
-  opening an existing host descriptor are not implemented. These operations
-  succeed in applicable configurations of standard OTP.
+- `recvmsg` is implemented for datagram sockets, including the IPv6
+  ancillary-control delivery above, the `#{iov, ctrl, addr, flags}` message
+  map, and the same select-handle protocol as `recvfrom`. Stream `recvmsg`,
+  `recvmmsg`, `sendmsg`, `sendmmsg`, `sendv`, socket sendfile, ioctl, SCTP
+  peeloff, local-domain sockets, raw and seqpacket sockets, and opening an
+  existing host descriptor are not implemented. These operations succeed in
+  applicable configurations of standard OTP.
 
 ## Unsafe code
 
