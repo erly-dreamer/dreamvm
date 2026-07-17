@@ -12,8 +12,9 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_native::bif::{EnvOps, Term, bif};
+use dreamvm_native::bif::{Term, bif};
 use dreamvm_native::config::{AppEnvError, app_env};
+use dreamvm_native::env::EnvOps;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,

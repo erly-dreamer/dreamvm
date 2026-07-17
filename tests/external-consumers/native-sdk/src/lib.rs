@@ -3,7 +3,8 @@ use sdk::process::ServiceContext as SvcCtx;
 use sdk::process::raw::Context as Ctx;
 
 use sdk::prelude::*;
-use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
+use sdk::bif::{CancelToken, Exception, Term, bif};
+use sdk::env::EnvOps;
 use sdk::codec::{
     BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder, TermRef,
 };
@@ -261,8 +262,8 @@ fn list_size(_env: &mut dyn EnvOps, values: Vec<u64>) -> u64 {
     values.len() as u64
 }
 
-/// The named facade exposes the same usable BIF context as the prelude without
-/// requiring an application-facing suspension marker.
+/// `env` is the single facade home of the BIF call context; the fully
+/// qualified path proves it resolves without a second `bif` alias.
 pub fn current_process_from_named_env(env: &mut dyn sdk::env::EnvOps) -> Pid {
     env.self_pid()
 }

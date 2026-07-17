@@ -338,14 +338,13 @@ pub mod bif {
     //! needs the raw representation. [`decode_arg`] and [`encode_return`] remain
     //! available for dynamic conversions inside that escape hatch.
     //!
-    //! Set `wants_env = true` and take `&mut dyn `[`EnvOps`] as the first
-    //! argument when the body needs non-suspending VM effects such as send,
-    //! monitor, or timers. Long blocking work uses `schedule = "dirty_cpu"` or
-    //! `"dirty_io"`; dirty arguments must be owned and the function takes a
-    //! trailing [`CancelToken`].
-    //! [`EnvOps`] is also available from its canonical context module,
-    //! [`env`](crate::env); the alias here keeps a complete BIF definition in
-    //! one import.
+    //! Set `wants_env = true` and take
+    //! `&mut dyn `[`EnvOps`](crate::env::EnvOps) as the first argument when the
+    //! body needs non-suspending VM effects such as send, monitor, or timers.
+    //! The call-context trait lives in its own module, [`env`](crate::env),
+    //! which carries its stability tier. Long blocking work uses
+    //! `schedule = "dirty_cpu"` or `"dirty_io"`; dirty arguments must be owned
+    //! and the function takes a trailing [`CancelToken`].
     //!
     //! ```
     //! use dreamvm_native::bif::{CancelToken, Term, bif};
@@ -387,7 +386,6 @@ pub mod bif {
     //! intervals. Dropping or killing the waiting BEAM process flips the token;
     //! it cannot forcibly stop arbitrary Rust code.
     pub use dreamvm_bif_macro::bif;
-    pub use dreamvm_bif_traits::EnvOps;
     pub use dreamvm_error::Exception;
     pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
@@ -836,8 +834,9 @@ pub mod config {
     //! environment; it does not cache values.
     //!
     //! ```
-    //! use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
+    //! use dreamvm_native::bif::{Exception, Term, bif};
     //! use dreamvm_native::config::{AppEnvError, app_env};
+    //! use dreamvm_native::env::EnvOps;
     //! use dreamvm_native::process::atom;
     //!
     //! #[app_env("my_app")]
