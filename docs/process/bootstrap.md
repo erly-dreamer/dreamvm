@@ -62,6 +62,17 @@ session log in the plan.
 - Verify that Cargo's target and temporary directories are on disk rather than
   the RAM-backed `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree
   isolation. The `just` recipes set `TMPDIR` automatically.
+- Performance measurement needs Linux `perf` (the `scripts/perf-*.sh` harness
+  counts `task-clock:u`/`cycles:u`/`instructions:u` on child processes, which
+  works at the default `kernel.perf_event_paranoid=2`; `perf record -g`
+  profiling needs `1` or `CAP_PERFMON`). On hybrid P/E-core CPUs read the
+  counter rules in
+  [quiet-host-measurement.md](../perf/quiet-host-measurement.md) before
+  trusting any number. `just release-pgo` additionally needs
+  `rustup component add llvm-tools`.
+- Elixir and Gleam compiler sources for compatibility research live at
+  `~/github/elixir-lang/elixir/` and `~/github/gleam-lang/gleam/`; like the
+  OTP checkout, cite them instead of memory.
 
 ## Find the right documentation
 
