@@ -24,10 +24,10 @@ sans-io codec, layer 4). This crate owns the async connection-driving wrapper:
   ADR-0024 constructor for sharing an adapter across BIF families or
   wiring a non-default transport (TLS, bespoke); also backs
   `MockAsyncAdapter` unit tests.
-- Four async methods, one per BIF (`get_all`, `get`, `get_with_default`,
-  `info`), each encoding via the sans-io sibling's encoders, awaiting the RPC
-  round trip via `AsyncClient`, and decoding the reply via the sibling's
-  decoders.
+- Six async methods, one per BIF (`get_all`, `get`, `get_with_default`,
+  `info`, `put`, `erase`), each encoding via the sans-io sibling's encoders,
+  awaiting the RPC round trip via `AsyncClient`, and decoding the reply via
+  the sibling's decoders.
 - `PersistentTermTokioClientError` -- the async error type, mirroring the
   blocking sibling's variants with `DistTokioError` in place of
   `DistBlockingError` and `DriverGone` added for async driver-task failure.
@@ -87,7 +87,7 @@ What this crate adds on top of the codec:
   `close`.
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
-- The four async methods that drive each BIF round trip through an
+- The six async methods that drive each BIF round trip through an
   `AsyncAdapter`.
 - `PersistentTermTokioClientError` with nine variants: `Connect`, `Adapter`,
   `BadRpc`, `UnexpectedReply`, `MissingInfoKey`, `RpcTimeout`, `NodeDown`,
@@ -107,10 +107,6 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `erly-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **Mutation BIFs.** `put/2`, `erase/1` are not yet implemented
-  in the codec (`erly-persistent-term`). See that crate's Known
-  gaps section. This wrapper will inherit them when the codec
-  adds them.
 - **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
   Same OTP-version blocker as `erly-supervisor`'s `which_child/2`.
 - **Wire-format hardening / DoS resistance.** This crate trusts its peer is
@@ -129,8 +125,9 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- All four methods (`get_all`, `get`, `get_with_default`, `info`) implemented
-  and wiring encode -> `AsyncClient::run_rpc` -> decode end-to-end.
+- All six methods (`get_all`, `get`, `get_with_default`, `info`, `put`,
+  `erase`) implemented and wiring encode -> `AsyncClient::run_rpc` -> decode
+  end-to-end.
 - `MockAsyncAdapter`-backed reply-unwrapping tests (`tests/reply_unwrapping.rs`)
   cover:
   - Happy path for each BIF.
