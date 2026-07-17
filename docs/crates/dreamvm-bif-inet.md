@@ -138,7 +138,13 @@ default peer for `send/2`. The host therefore discards datagrams from other
 peers in both passive and active modes, as OTP specifies. UDP receive lengths
 do not truncate datagrams, but the inet-driver argument boundary still accepts
 only its unsigned 32-bit length field. `recv/2` retains its public integer
-guard; `recv/3` reports invalid lengths and timeouts as `{error, einval}`.
+guard; `recv/3` reports invalid lengths and timeouts as `{error, einval}`. A
+connected receive also preserves asynchronous host errors such as
+`econnrefused` instead of replacing them with the receive deadline's `timeout`.
+Unconnected sockets use the ancillary `recvmsg` path only while an IP control
+value is enabled; live option changes wake an active reader before its next
+datagram. Like OTP's inet driver, a connected socket uses its ordinary receive
+path and the recorded peer instead.
 
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`

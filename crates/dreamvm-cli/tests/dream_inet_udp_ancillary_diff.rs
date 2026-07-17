@@ -13,6 +13,7 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
     io:format("v4_passive=~0p~n", [v4_passive()]),
     io:format("v4_active=~0p~n", [v4_active()]),
+    io:format("v4_active_toggle=~0p~n", [v4_active_toggle()]),
     io:format("v4_toggle=~0p~n", [v4_toggle()]),
     io:format("v6_passive=~0p~n", [v6_passive()]),
     io:format("errors=~0p~n", [errors()]),
@@ -43,6 +44,22 @@ v4_active() ->
     {ok, S} = gen_udp:open(0, [inet, binary, {active, false}]),
     ok = gen_udp:send(S, {127,0,0,1}, P,
                       [{tos, 32}, {ttl, 41}], <<4>>),
+    Result = receive
+        {udp, R, IP, _Port, Ancillary, Data} -> {IP, Ancillary, Data}
+    after 2000 -> timeout
+    end,
+    gen_udp:close(S),
+    gen_udp:close(R),
+    Result.
+
+v4_active_toggle() ->
+    {ok, R} = gen_udp:open(
+        0, [inet, binary, {active, true}, {ip, {127,0,0,1}}]),
+    {ok, P} = inet:port(R),
+    {ok, S} = gen_udp:open(0, [inet, binary, {active, false}]),
+    ok = inet:setopts(R, [{recvtos, true}, {recvttl, true}]),
+    ok = gen_udp:send(S, {127,0,0,1}, P,
+                      [{tos, 24}, {ttl, 40}], <<6>>),
     Result = receive
         {udp, R, IP, _Port, Ancillary, Data} -> {IP, Ancillary, Data}
     after 2000 -> timeout
@@ -124,6 +141,7 @@ fn classic_udp_ancillary_data_matches_otp() {
     let expected = [
         "v4_passive={ok,{ok,{127,0,0,1},[{ttl,42},{tos,40}],<<1,2,3>>},{ok,[{recvtos,true},{recvttl,true}]}}",
         "v4_active={{127,0,0,1},[{ttl,41},{tos,32}],<<4>>}",
+        "v4_active_toggle={{127,0,0,1},[{ttl,40},{tos,24}],<<6>>}",
         "v4_toggle={ok,ok,{ok,[{recvtos,false},{recvttl,true}]}}",
         "v6_passive={ok,{ok,{0,0,0,0,0,0,0,1},[{tclass,44}],<<5>>},{ok,[{recvtclass,true}]}}",
         "errors={{error,einval},{error,einval},{error,einval}}",

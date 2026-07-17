@@ -108,6 +108,36 @@ pub(crate) struct UdpInner {
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
     /// Per-socket wire counters shared by passive and active I/O paths.
     pub(crate) stats: Arc<crate::resource::SocketStats>,
+    /// Enabled per-datagram receive controls. A zero mask uses Tokio's normal
+    /// `recv_from` path; non-zero selects `recvmsg` so control messages remain
+    /// available to the BEAM result.
+    receive_control: Arc<std::sync::atomic::AtomicU8>,
+    /// Wakes an active reader so a live receive-control option change takes
+    /// effect before the next datagram is consumed.
+    receive_control_changed: Arc<tokio::sync::Notify>,
+}
+
+const RECV_CONTROL_TOS: u8 = 1 << 0;
+const RECV_CONTROL_TTL: u8 = 1 << 1;
+const RECV_CONTROL_TCLASS: u8 = 1 << 2;
+
+impl UdpInner {
+    fn receives_control(&self) -> bool {
+        self.receive_control
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
+    fn set_receive_control(&self, bit: u8, enabled: bool) {
+        if enabled {
+            self.receive_control
+                .fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.receive_control
+                .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.receive_control_changed.notify_one();
+    }
 }
 
 /// Per-datagram IP options accepted by `gen_udp:send/5`.
@@ -168,6 +198,8 @@ impl UdpSocketState {
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
                 stats,
+                receive_control: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                receive_control_changed: Arc::new(tokio::sync::Notify::new()),
             },
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
@@ -780,10 +812,12 @@ fn spawn_udp_reader(
         };
 
         loop {
+            let receive_control = inner.receives_control();
             let recv_result = tokio::select! {
                 biased;
                 _ = shutdown.notified() => break,
-                r = udp_recv_datagram(&socket_arc) => r,
+                _ = inner.receive_control_changed.notified() => continue,
+                r = udp_recv_datagram(&socket_arc, receive_control) => r,
             };
             match recv_result {
                 Ok((peer, ancillary, data)) => {
@@ -900,16 +934,31 @@ fn bind_and_register_udp_socket(
     let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
         .map_err(|e| Exception::error(io_error_term(&e)))?;
 
+    let mut receive_control = 0;
+    if o.recvtos == Some(true) {
+        receive_control |= RECV_CONTROL_TOS;
+    }
+    if o.recvttl == Some(true) {
+        receive_control |= RECV_CONTROL_TTL;
+    }
+    if o.recvtclass == Some(true) {
+        receive_control |= RECV_CONTROL_TCLASS;
+    }
     let owner = async_bif::owning_pid_attribution();
     // Clone before moving into UdpSocketState, so we still have it for the
     // active-mode arm below.
     let owner_clone = owner.clone();
-    let state = Resource::new_unregistered(UdpSocketState::with_mode(
+    let state = UdpSocketState::with_mode(
         tokio_socket,
         owner,
         o.binary_mode,
         dreamvm_resources::io_accounting::current_or_standalone(),
-    ));
+    );
+    state
+        .inner
+        .receive_control
+        .store(receive_control, std::sync::atomic::Ordering::Release);
+    let state = Resource::new_unregistered(state);
     let (_key, rref) = register_udp(state);
     let socket_term = Term::resource(rref);
 
@@ -1341,7 +1390,27 @@ fn nix_io_error(error: nix::errno::Errno) -> std::io::Error {
 /// syscall wrapper; Tokio's `async_io` keeps its readiness state coherent with
 /// the rest of the socket implementation.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-async fn udp_recv_datagram(socket: &UdpSocket) -> std::io::Result<ReceivedDatagram> {
+async fn udp_recv_datagram(
+    socket: &UdpSocket,
+    receive_control: bool,
+) -> std::io::Result<ReceivedDatagram> {
+    // OTP's inet driver uses recv(2), not recvmsg(2), for a connected datagram
+    // socket (`packet_inet_input`). Besides avoiding an unnecessary source
+    // address lookup, that path preserves asynchronous errors such as
+    // ECONNREFUSED. Match it even when receive-control options are set; the
+    // connected driver path does not return ancillary values.
+    if let Ok(peer) = socket.peer_addr() {
+        let mut buffer = vec![0u8; 65536];
+        let bytes = socket.recv(&mut buffer).await?;
+        buffer.truncate(bytes);
+        return Ok((peer, Vec::new(), buffer));
+    }
+    if !receive_control {
+        let mut buffer = vec![0u8; 65536];
+        let (bytes, peer) = socket.recv_from(&mut buffer).await?;
+        buffer.truncate(bytes);
+        return Ok((peer, Vec::new(), buffer));
+    }
     socket
         .async_io(Interest::READABLE, || {
             use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
@@ -1407,8 +1476,16 @@ async fn udp_recv_datagram(socket: &UdpSocket) -> std::io::Result<ReceivedDatagr
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-async fn udp_recv_datagram(socket: &UdpSocket) -> std::io::Result<ReceivedDatagram> {
+async fn udp_recv_datagram(
+    socket: &UdpSocket,
+    _receive_control: bool,
+) -> std::io::Result<ReceivedDatagram> {
     let mut buffer = vec![0u8; 65536];
+    if let Ok(peer) = socket.peer_addr() {
+        let bytes = socket.recv(&mut buffer).await?;
+        buffer.truncate(bytes);
+        return Ok((peer, Vec::new(), buffer));
+    }
     let (bytes, peer) = socket.recv_from(&mut buffer).await?;
     buffer.truncate(bytes);
     Ok((peer, Vec::new(), buffer))
@@ -1739,7 +1816,7 @@ async fn udp_recv(
             // callers cannot consume the same socket at once. The active-mode
             // reader clones the socket before entering its loop and does not
             // use this mutex while reading.
-            let (peer, ancillary, data) = udp_recv_datagram(sock).await?;
+            let (peer, ancillary, data) = udp_recv_datagram(sock, inner.receives_control()).await?;
             inner.stats.record_recv(data.len());
             Ok((peer, ancillary, data))
         }
@@ -2418,21 +2495,25 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
                     if let Some(socket) = &*guard {
-                        let result = match key_str.as_str() {
-                            "recvtos" => {
-                                apply_udp_receive_options(&**socket, Some(enabled), None, None)
-                            }
-                            "recvttl" => {
-                                apply_udp_receive_options(&**socket, None, Some(enabled), None)
-                            }
-                            "recvtclass" => {
-                                apply_udp_receive_options(&**socket, None, None, Some(enabled))
-                            }
+                        let (bit, result) = match key_str.as_str() {
+                            "recvtos" => (
+                                RECV_CONTROL_TOS,
+                                apply_udp_receive_options(&**socket, Some(enabled), None, None),
+                            ),
+                            "recvttl" => (
+                                RECV_CONTROL_TTL,
+                                apply_udp_receive_options(&**socket, None, Some(enabled), None),
+                            ),
+                            "recvtclass" => (
+                                RECV_CONTROL_TCLASS,
+                                apply_udp_receive_options(&**socket, None, None, Some(enabled)),
+                            ),
                             _ => unreachable!(),
                         };
                         if let Err(error) = result {
                             return Ok(Some(error_tuple(io_error_term(&error))));
                         }
+                        inner.set_receive_control(bit, enabled);
                     }
                     Ok(None)
                 }
@@ -4328,6 +4409,46 @@ mod tests {
 
         let _ = bif_udp_close_1_inner(a);
         let _ = bif_udp_close_1_inner(b);
+    }
+
+    /// A connected UDP socket receives the host's asynchronous refusal instead
+    /// of waiting until the BEAM receive deadline. `inet_res` relies on this to
+    /// return `{error, econnrefused}` for a dead local nameserver.
+    #[test]
+    fn udp_connected_receive_preserves_connection_refused() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let closed = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve a local UDP port");
+        let closed_port = closed.local_addr().expect("reserved address").port();
+        drop(closed);
+
+        let socket = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open passive UDP socket"),
+        );
+        let loopback = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let connected = term_of(
+            bif_udp_connect_3_inner(socket.clone(), loopback, int(i64::from(closed_port)))
+                .expect("connect is a value"),
+        );
+        assert!(is_ok(&connected), "UDP connect must succeed: {connected:?}");
+        let sent = term_of(
+            bif_udp_send_2_inner(socket.clone(), binary(b"query")).expect("send is a value"),
+        );
+        assert!(is_ok(&sent), "UDP send must succeed: {sent:?}");
+
+        let received = term_of(
+            bif_udp_recv_3_inner(socket.clone(), int(0), int(500)).expect("recv is a value"),
+        );
+        assert_eq!(
+            error_reason_atom(&received),
+            "econnrefused",
+            "host refusal must win over the receive deadline: {received:?}"
+        );
+
+        let _ = bif_udp_close_1_inner(socket);
     }
 
     /// `gen_udp:send/2` on an unconnected socket is `{error, enotconn}`. OTP's
