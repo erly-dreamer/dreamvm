@@ -2516,6 +2516,21 @@ fn socket_option(level: &str, name: &str) -> Term {
 }
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
+#[cfg(not(any(
+    target_os = "fuchsia",
+    target_os = "redox",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "haiku"
+)))]
+const SUPPORTED_IP_OPTIONS: &[&str] = &["tos", "ttl"];
+#[cfg(any(
+    target_os = "fuchsia",
+    target_os = "redox",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "haiku"
+))]
 const SUPPORTED_IP_OPTIONS: &[&str] = &["ttl"];
 #[cfg(all(
     unix,
@@ -2890,6 +2905,139 @@ fn socket_option_int(value: &Term) -> Option<i32> {
     }
 }
 
+fn socket_option_uint(value: &Term) -> Option<u32> {
+    match value.view() {
+        ReprView::Int(value) => u32::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+const IP_TOS_DSCP_CODES: &[(&str, i32)] = &[
+    ("cs0", 0),
+    ("le", 1),
+    ("cs1", 8),
+    ("af11", 10),
+    ("af12", 12),
+    ("af13", 14),
+    ("cs2", 16),
+    ("af21", 18),
+    ("af22", 20),
+    ("af23", 22),
+    ("cs3", 24),
+    ("af31", 26),
+    ("af32", 28),
+    ("af33", 30),
+    ("cs4", 32),
+    ("af41", 34),
+    ("af42", 36),
+    ("af43", 38),
+    ("cs5", 40),
+    ("voice_admit", 44),
+    ("nqb", 45),
+    ("ef", 46),
+    ("cs6", 48),
+    ("cs7", 56),
+];
+const IP_TOS_LEGACY_CODES: &[(&str, i32)] = &[
+    ("default", 0),
+    ("mincost", 1),
+    ("reliability", 2),
+    ("throughput", 4),
+    ("lowdelay", 8),
+];
+const IP_TOS_PRECEDENCE_CODES: &[(&str, i32)] = &[
+    ("routine", 0),
+    ("priority", 8),
+    ("immediate", 16),
+    ("flash", 24),
+    ("flashoverride", 32),
+    ("critical_ecp", 40),
+    ("internetcontrol", 48),
+    ("netcontrol", 56),
+];
+
+fn ip_tos_code(codes: &[(&str, i32)], name: &str) -> Option<i32> {
+    codes
+        .iter()
+        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))
+}
+
+fn ip_tos_name(codes: &'static [(&'static str, i32)], value: i32) -> Option<&'static str> {
+    codes
+        .iter()
+        .find_map(|(name, candidate)| (*candidate == value).then_some(*name))
+}
+
+fn socket_option_ip_tos_with_atom_shorthand(
+    value: &Term,
+    accept_atom_shorthand: bool,
+) -> Option<i32> {
+    if let Some(value) = socket_option_int(value) {
+        return Some(value);
+    }
+    if let Some(name) = atom_name(value) {
+        if !accept_atom_shorthand {
+            return None;
+        }
+        return ip_tos_code(IP_TOS_LEGACY_CODES, name)
+            .filter(|_| name != "default")
+            .map(|value| value << 1)
+            .or_else(|| ip_tos_code(IP_TOS_DSCP_CODES, name).map(|value| value << 2));
+    }
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+
+    let precedence = map_get(value, "precedence")?;
+    let precedence = socket_option_uint(&precedence)
+        .map(|value| value as u8 as i32)
+        .or_else(|| {
+            atom_name(&precedence).and_then(|name| ip_tos_code(IP_TOS_PRECEDENCE_CODES, name))
+        })?;
+    let tos = map_get(value, "tos")?;
+    let tos = socket_option_uint(&tos)
+        .map(|value| value as u8 as i32)
+        .or_else(|| atom_name(&tos).and_then(|name| ip_tos_code(IP_TOS_LEGACY_CODES, name)))?;
+
+    // This deliberately follows OTP's pinned `decode_iptos_tos_value`: both
+    // fields are shifted and masked after integer/atom decoding. In
+    // particular, named precedence constants use the values defined by OTP,
+    // even where the mask normalizes them back to `routine` on readback.
+    Some(((precedence << 5) & 0xe0) | ((tos << 1) & 0x1e))
+}
+
+fn socket_option_ip_tos(value: &Term) -> Option<i32> {
+    // Pinned OTP excludes only the top-level legacy/DSCP atom branch on
+    // Windows. Native integers and the structured legacy map remain valid.
+    socket_option_ip_tos_with_atom_shorthand(value, cfg!(not(windows)))
+}
+
+fn ip_tos_dscp_term(value: i32) -> Term {
+    ip_tos_name(IP_TOS_DSCP_CODES, value)
+        .map(atom)
+        .unwrap_or_else(|| Term::from(value as i64))
+}
+
+fn socket_option_ip_tos_term(value: i32) -> Term {
+    let legacy_value = (value & 0x1e) >> 1;
+    let legacy = ip_tos_name(IP_TOS_LEGACY_CODES, legacy_value)
+        .map(atom)
+        .unwrap_or_else(|| Term::from(legacy_value as i64));
+    let precedence_value = (value & 0xe0) >> 5;
+    let precedence = ip_tos_name(IP_TOS_PRECEDENCE_CODES, precedence_value)
+        .map(atom)
+        .unwrap_or_else(|| Term::from(precedence_value as i64));
+    let tos = Term::map_from_pairs(vec![
+        (atom("precedence"), precedence),
+        (atom("tos"), legacy),
+    ]);
+    Term::map_from_pairs(vec![
+        (atom("native"), Term::from(value as i64)),
+        (atom("tos"), tos),
+        (atom("dscp"), ip_tos_dscp_term((value & 0xfc) >> 2)),
+    ])
+}
+
 fn socket_option_buffer_size(value: i32) -> usize {
     // OTP passes an Erlang integer through a C `int` to setsockopt. Preserve
     // that two's-complement bit pattern when socket2's safe API asks for a
@@ -3063,6 +3211,24 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        #[cfg(not(any(
+            target_os = "fuchsia",
+            target_os = "redox",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "haiku"
+        )))]
+        (Some("ip"), Some("tos")) => {
+            let Some(value) = socket_option_ip_tos(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_tos(value as u32));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some("ipv6"), Some("unicast_hops")) => {
             let Some(value) = socket_option_ipv6_hops(&value) else {
                 return returned(invalid_value());
@@ -3197,6 +3363,21 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             let result = with_host_socket(&state, |socket| socket.ttl());
             Ok(match result {
                 Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        #[cfg(not(any(
+            target_os = "fuchsia",
+            target_os = "redox",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "haiku"
+        )))]
+        (Some("ip"), Some("tos")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.tos());
+            Ok(match result {
+                Ok(value) => ok_tuple(socket_option_ip_tos_term(value as i32)),
                 Err(e) => io_err(&e),
             })
         }
@@ -5094,6 +5275,91 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
+    #[cfg(not(any(
+        target_os = "fuchsia",
+        target_os = "redox",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku"
+    )))]
+    #[test]
+    fn modern_socket_ip_tos_forms_reach_the_host_descriptor() {
+        assert_eq!(socket_option_ip_tos(&Term::from(184i64)), Some(184));
+        for (name, code) in IP_TOS_DSCP_CODES {
+            if cfg!(not(windows)) {
+                assert_eq!(socket_option_ip_tos(&atom(name)), Some(*code << 2));
+            }
+            assert_eq!(ip_tos_dscp_term(*code), atom(name));
+        }
+        for (name, code) in IP_TOS_LEGACY_CODES {
+            if cfg!(not(windows)) && *name != "default" {
+                assert_eq!(socket_option_ip_tos(&atom(name)), Some(*code << 1));
+            }
+        }
+        assert_eq!(socket_option_ip_tos(&atom("default")), None);
+        assert_eq!(
+            socket_option_ip_tos(&Term::map_from_pairs(vec![
+                (atom("precedence"), atom("priority")),
+                (atom("tos"), atom("throughput")),
+            ])),
+            Some(8)
+        );
+        assert_eq!(socket_option_ip_tos(&atom("bad")), None);
+
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+        let socket = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("dgram"),
+                atom("udp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open IPv4 UDP socket"),
+        );
+        let tos = socket_option("ip", "tos");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                tos.clone(),
+                Term::from(184i64),
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), tos).expect("get IPv4 TOS"),
+            ok_tuple(socket_option_ip_tos_term(184))
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn ip_tos_codec_preserves_windows_atom_boundary() {
+        let structured = Term::map_from_pairs(vec![
+            (atom("precedence"), atom("priority")),
+            (atom("tos"), atom("throughput")),
+        ]);
+
+        assert_eq!(
+            socket_option_ip_tos_with_atom_shorthand(&Term::from(184i64), false),
+            Some(184)
+        );
+        assert_eq!(
+            socket_option_ip_tos_with_atom_shorthand(&structured, false),
+            Some(8)
+        );
+        assert_eq!(
+            socket_option_ip_tos_with_atom_shorthand(&atom("ef"), false),
+            None
+        );
+        assert_eq!(
+            socket_option_ip_tos_with_atom_shorthand(&atom("ef"), true),
+            Some(184)
+        );
+    }
+
     #[test]
     fn modern_socket_options_stay_in_their_vm_registry() {
         let first = Arc::new(PrimSocketRegistry::new());
@@ -5245,6 +5511,14 @@ mod tests {
             not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
         ))]
         options.push(socket_option("socket", "reuseport"));
+        #[cfg(not(any(
+            target_os = "fuchsia",
+            target_os = "redox",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "haiku"
+        )))]
+        options.push(socket_option("ip", "tos"));
         for option in options {
             assert_eq!(
                 bif_ps_is_supported_2_inner(atom("options"), option).expect("capability query"),

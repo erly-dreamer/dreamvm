@@ -898,6 +898,55 @@ main(_) ->
     halt(0).
 "#;
 
+/// IPv4 type-of-service accepts OTP's native integer, legacy TOS, DSCP, and
+/// structured legacy forms. Every successful write is read from the live
+/// descriptor in OTP's three-view map.
+const TRAFFIC_CLASS_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, Socket} = socket:open(
+                     inet, dgram, udp, #{use_registry => false}),
+    Read = fun() ->
+        case socket:getopt(Socket, {ip, tos}) of
+            {ok, #{native := Native,
+                   tos := #{precedence := Precedence, tos := Tos},
+                   dscp := Dscp}} ->
+                {ok, Native, Precedence, Tos, Dscp};
+            Error -> Error
+        end
+    end,
+    Initial = Read(),
+    Native =
+        {socket:setopt(Socket, {ip, tos}, 184),
+         Read()},
+    Legacy =
+        {socket:setopt(Socket, {ip, tos}, lowdelay),
+         Read()},
+    Dscp =
+        {socket:setopt(Socket, {ip, tos}, ef),
+         Read()},
+    Structured =
+        {socket:setopt(
+           Socket, {ip, tos}, #{precedence => priority, tos => throughput}),
+         Read()},
+    ok = socket:setopt(Socket, {ip, tos}, af21),
+    Preserve =
+        {socket:setopt(Socket, {ip, ttl}, 37),
+         Read()},
+    Invalid =
+        {socket:setopt(Socket, {ip, tos}, bad),
+         socket:setopt(Socket, {ip, tos}, default),
+         socket:setopt(Socket, {ip, tos}, #{}),
+         Read()},
+    Supported = socket:is_supported(options, {ip, tos}),
+    ok = socket:close(Socket),
+    io:format(
+      "traffic_class_options=~0p~n",
+      [{Supported, Initial, Native, Legacy, Dscp, Structured,
+        Preserve, Invalid}]),
+    halt(0).
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -1795,6 +1844,39 @@ fn dream_socket_packet_lifetime_options_match_otp() {
     );
 }
 
+/// IPv4 traffic-class controls must support every public OTP value form,
+/// report the live host value, and retain it across other option writes.
+#[test]
+fn dream_socket_traffic_class_options_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-traffic-class-options",
+        TRAFFIC_CLASS_OPTIONS_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "traffic_class_options=");
+    let dream = dream_line(&script, "traffic_class_options=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print traffic-class option contract");
+    assert!(
+        otp_line.starts_with("traffic_class_options={true,{ok,0,routine,default,cs0}"),
+        "sanity: OTP traffic-class default/capability changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{ok,184,5,12,ef}"),
+        "sanity: OTP DSCP encoding changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM traffic-class socket options diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// Listener topology options must change the host's binding behavior, remain
 /// available to non-owners, and carry the same descriptor state through
 /// accept as the pinned OTP implementation.
@@ -1930,18 +2012,35 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
             target_os = "cygwin"
         ))
     ));
-    let option_pairs = if reuseport {
-        "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
-    } else {
-        "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+    let tos = !cfg!(any(
+        target_os = "fuchsia",
+        target_os = "redox",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku"
+    ));
+    let option_pairs = match (reuseport, tos) {
+        (true, true) => {
+            "[{ip,tos},{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        }
+        (true, false) => {
+            "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        }
+        (false, true) => {
+            "[{ip,tos},{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        }
+        (false, false) => {
+            "[{ip,ttl},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+        }
     };
     let socket_options = if reuseport {
         "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
     } else {
         "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
     };
+    let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},[ttl],[unicast_hops,v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[unicast_hops,v6only],[],[],[],false,true,false,false}}"
     );
     assert_eq!(
         dream_contract.as_deref(),

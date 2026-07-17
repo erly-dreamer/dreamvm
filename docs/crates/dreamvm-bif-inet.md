@@ -181,7 +181,7 @@ successful I/O counters. `socket:supports/0,1,2` and
 actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
-IPv4 packet lifetime, and the IPv6 unicast hop limit.
+IPv4 packet lifetime and type of service, and the IPv6 unicast hop limit.
 Setters and getters operate on the live descriptor, so buffer reads include
 host normalization, `reuseport` and `v6only` change real bind behavior, and
 accepted sockets inherit their listener's host options. Unsupported or
@@ -276,14 +276,18 @@ claims that the behavior is permanently out of scope.
   into that Linux network namespace.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
   `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, linger, IPv4
-  `ttl`, and IPv6 `unicast_hops`, plus `reuseport` where the target exposes the
-  safe host option and the metadata reads needed by `socket.erl`. Capability
-  queries follow that target-specific availability. Packet-lifetime options
-  use the live descriptor, including the IPv6 `default` value and OTP's
-  validation boundary. The rest of OTP's much larger option table is not
-  implemented and returns the structured `invalid` socket-option error.
-  Remaining common gaps include traffic-class controls, timeouts, multicast
-  controls, and ancillary-data controls.
+  `ttl`, IPv4 `tos`, and IPv6 `unicast_hops`, plus `reuseport` where the target
+  exposes the safe host option and the metadata reads needed by `socket.erl`.
+  Capability queries follow that target-specific availability. Packet-lifetime
+  options use the live descriptor, including the IPv6 `default` value and
+  OTP's validation boundary. IPv4 TOS accepts OTP's native integer, legacy
+  map/atom, and DSCP atom forms; reads return the live value's native, legacy,
+  and DSCP views. As in OTP, Windows excludes only the top-level atom shorthand;
+  native integers and structured legacy maps remain valid there. The rest of
+  OTP's much larger option table is not implemented and returns the structured
+  `invalid` socket-option error. Remaining common gaps include IPv6
+  traffic-class controls, timeouts, multicast controls, and ancillary-data
+  controls.
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other
