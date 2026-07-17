@@ -108,6 +108,15 @@ builds) to characterize them before assigning fixes.
   v0.7-tag A/B on this host (with erly checked out to its v0.7 commit -- old
   dreamvm + today's erly is a representation-drift chimera, so pin both) or a
   minor-GC-frequency trace. A real, distinct regression, not a quick fix.
+  - **Scaling confirms O(n^2)** (no v0.7 build needed): holding COUNT=10 and
+    doubling the per-packet charlist size, DREAM's workload instructions grow
+    x1.94 -> x2.45 -> x3.10 per doubling (pure O(n) would hold at x2.0), and
+    ins/byte climbs 1260 -> 2312. The rising multiplier is O(n^2) engaging once
+    the charlist outgrows the young heap and is re-evacuated on every minor GC.
+    Fix direction: stop re-evacuating the growing survivor -- tenure/promote it,
+    build the charlist off-heap, or size the young heap so the build completes
+    in fewer minor collections. The v0.8 regression is that more of the build
+    now falls in the repeated-evacuation regime than at the v0.7 cut.
 - **ring**: the cost is DIFFUSE, not a single hotspot --
   `run_one_with_same_process_continuation` 21.5%, interpreter `run_slot` 13.5%,
   the send/receive machinery (`op_send`, `consume_current_message`,
