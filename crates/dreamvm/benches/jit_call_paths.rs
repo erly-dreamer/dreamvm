@@ -44,6 +44,15 @@
 //        invocation native cross-module dispatch cost. Activation (the caller
 //        actually native-lowered its CallExt sites) is pinned end-to-end by
 //        `crates/dreamvm/tests/jit_callext_reload.rs`.
+//   5. `slotcall` -- `jit_slot_drv:run/1`, the Gate-2 A0 dispatch-slot
+//        workload: the same driver shape as `callext_native`, but the callee
+//        (`jit_slot_callee:mix/2`) is a REAL multi-op leaf past the
+//        `ExtRawFixnumOp` summary, so each of hot/1's K=4 sites is a genuine
+//        own-frame call -- epoch guard + slot load + `call_indirect` by
+//        default, or the pre-A0 baked direct call under
+//        `DREAM_JIT_EXT_DISPATCH=baked` (the A0 interleaved A/B on identical
+//        work). Activation is pinned by
+//        `crates/dreamvm/tests/jit_slot_dispatch_activation.rs`.
 //
 // HOW THE A/B WORKS (the `live_jit` precedent)
 //   The leaf-JIT factory is process-wide + permanent (a `OnceLock`), so both
@@ -125,6 +134,30 @@ fn build_callext_native_vm() -> Vm {
         .expect("jit_callext_native_a.beam must load");
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
         .expect("jit_callext_b.beam must load");
+    vm
+}
+
+fn build_slotcall_vm() -> Vm {
+    let mut vm = Vm::new();
+    // The Gate-2 A0 dispatch-slot workload: a self-tail driver calling
+    // `jit_slot_caller:hot/1` cross-module each iteration; hot makes K=4
+    // cross-module calls into `jit_slot_callee:mix/2` -- a REAL, non-inlinable,
+    // non-raw-fixnum leaf entered through its own native frame. Under the
+    // default slot mode each site is an epoch guard + slot-entry load +
+    // `call_indirect`; with `DREAM_JIT_EXT_DISPATCH=baked` (set BEFORE the
+    // first JIT use -- the mode is read once) the same fixture measures the
+    // pre-A0 baked direct call, giving the slot-vs-baked interleaved A/B on
+    // identical work. The interp phase is the caller-stays-interpreted
+    // baseline (what the pre-A0 scheme produces whenever a callee cannot
+    // lower -- the whole-region-deoptimization comparison arm of the A0
+    // checkpoint). Activation is pinned by
+    // `crates/dreamvm/tests/jit_slot_dispatch_activation.rs`.
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_slot_drv"))
+        .expect("jit_slot_drv.beam must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_slot_caller"))
+        .expect("jit_slot_caller.beam must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_slot_callee"))
+        .expect("jit_slot_callee.beam must load");
     vm
 }
 
@@ -273,6 +306,35 @@ fn bench_callext_native(c: &mut Criterion, mode: &str, vm: &Vm) {
     group.finish();
 }
 
+fn bench_slotcall(c: &mut Criterion, mode: &str, vm: &Vm) {
+    let mut group = c.benchmark_group(format!("jit_slotcall/{mode}"));
+
+    // run(N) loops N times; each iteration cross-module-calls hot/1, which
+    // makes K=4 slot-resolved (or baked, on the comparison leg) calls into
+    // the real leaf mix/2. N sweeps the per-invocation dispatch cost.
+    for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
+        let arg = Term::from(n);
+        group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
+            b.iter_batched(
+                || (),
+                |_| {
+                    let r = vm
+                        .call(
+                            black_box("jit_slot_drv"),
+                            black_box("run"),
+                            black_box(slice(&arg)),
+                        )
+                        .expect("jit_slot_drv:run/1 must not fail");
+                    black_box(r);
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
     let mut group = c.benchmark_group(format!("jit_callext_bif/{mode}"));
 
@@ -318,6 +380,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     let tailchain_vm = build_tailchain_vm();
     let callext_vm = build_callext_vm();
     let callext_native_vm = build_callext_native_vm();
+    let slotcall_vm = build_slotcall_vm();
     let callext_bif_vm = build_callext_bif_vm();
 
     // ---- Phase 1: interpreter (no JIT factory registered) --------------------
@@ -325,6 +388,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_tailchain(c, "interp", &tailchain_vm);
     bench_callext(c, "interp", &callext_vm);
     bench_callext_native(c, "interp", &callext_native_vm);
+    bench_slotcall(c, "interp", &slotcall_vm);
     bench_callext_bif(c, "interp", &callext_bif_vm);
 
     // ---- Register the process-wide Cranelift leaf-JIT (permanent) ------------
@@ -339,6 +403,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_tailchain(c, "jit", &tailchain_vm);
     bench_callext(c, "jit", &callext_vm);
     bench_callext_native(c, "jit", &callext_native_vm);
+    bench_slotcall(c, "jit", &slotcall_vm);
     bench_callext_bif(c, "jit", &callext_bif_vm);
 }
 

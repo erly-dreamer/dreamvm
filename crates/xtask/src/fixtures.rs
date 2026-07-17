@@ -867,7 +867,7 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
 /// module while retaining distinct fixture names on disk.
 fn compile_erl_with_mismatched_module(
     source_path: &Path,
-    _sources_dir: &Path,
+    sources_dir: &Path,
     out_dir: &Path,
 ) -> Result<(), String> {
     // Extract the module name from the source by scanning for `-module(Name).`.
@@ -897,6 +897,12 @@ fn compile_erl_with_mismatched_module(
     std::fs::copy(source_path, &tmp_src)
         .map_err(|e| format!("copying {source_path:?} -> {tmp_src:?}: {e}"))?;
 
+    // Run from SOURCES_DIR (inside the workspace), not the tempdir: `mise
+    // exec` resolves the pinned OTP from the mise config it discovers by
+    // walking up from the working directory, and the tempdir (TMPDIR -- e.g.
+    // a per-worktree scratch outside the repo) has no mise config above it,
+    // so erlc would be unresolvable there. The temp source/output paths are
+    // absolute, so the working directory is only mise-config discovery.
     let mut cmd = Command::new("mise");
     cmd.arg("exec")
         .arg("--")
@@ -904,8 +910,8 @@ fn compile_erl_with_mismatched_module(
         .args(ERLC_FIXTURE_OPTS)
         .arg("-o")
         .arg(tmp.path())
-        .arg(format!("{module_name}.erl"))
-        .current_dir(tmp.path());
+        .arg(&tmp_src)
+        .current_dir(sources_dir);
     for var in ERLC_SCRUBBED_ENV {
         cmd.env_remove(var);
     }

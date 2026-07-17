@@ -1,0 +1,21 @@
+%% Gate-2 A0 dispatch-slot bench: the driver loop.
+%%
+%% Mirrors `jit_callext_native_drv.erl`: `run/1` is a self-tail loop making
+%% one cross-module `call_ext` into `jit_slot_caller:hot/1` per iteration.
+%% The driver itself stays on the interpreter (its body mixes a self-tail
+%% `call_only` with a `call_ext`, which recursion mode does not admit) -- by
+%% design: the load-bearing measurement is INSIDE hot, where each
+%% `op_call_ext` routes through `try_jit_ext_leaf` and, once warm, hot runs
+%% natively with its 4 slot-resolved (or baked, on the comparison leg) calls
+%% into `jit_slot_callee:mix/2`.
+%%
+%% run(N) = sum(hot(k) for k in 1..N); every value stays fixnum (hot's result
+%% is masked to 14 bits by the callee).
+-module(jit_slot_drv).
+-export([run/1]).
+
+run(N) -> loop(N, 0).
+
+loop(0, Acc) -> Acc;
+loop(N, Acc) when is_integer(N), N > 0 ->
+    loop(N - 1, jit_slot_caller:hot(N) + Acc).

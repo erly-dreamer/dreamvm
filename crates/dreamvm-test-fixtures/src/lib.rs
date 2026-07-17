@@ -266,6 +266,13 @@ static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.bea
 static JIT_CALLEXT_NATIVE_DRV_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_callext_native_drv.beam");
 static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_native_a.beam");
+// Gate-2 A0 dispatch-slot workload: driver loop -> jit_slot_caller:hot/1
+// (K=4 slot-resolved cross-module calls) -> jit_slot_callee:mix/2 (a real,
+// non-inlinable, non-raw-fixnum leaf entered through its own frame). See each
+// source for the A0 measurement rationale.
+static JIT_SLOT_DRV_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_drv.beam");
+static JIT_SLOT_CALLER_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_caller.beam");
+static JIT_SLOT_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/jit_slot_callee.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -1844,6 +1851,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
         "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,
         "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
+        "jit_slot_drv" => JIT_SLOT_DRV_BEAM,
+        "jit_slot_caller" => JIT_SLOT_CALLER_BEAM,
+        "jit_slot_callee" => JIT_SLOT_CALLEE_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.
