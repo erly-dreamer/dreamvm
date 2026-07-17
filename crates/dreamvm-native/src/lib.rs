@@ -455,11 +455,11 @@ pub mod embed {
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
-        BeamEnvironmentError, BootExecError, BootScriptError, ChildCommandInstallError,
-        ChildCommandPolicy, ChildCommandPolicyError, DistributedSpawnCleanupLimit,
-        DistributedSpawnCleanupLimitError, EmbeddedApplication, MAX_SCHEDULERS,
-        NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, SchedulerTopology, SchedulerTopologyError,
+        BeamEnvironmentError, BootExecError, ChildCommandInstallError, ChildCommandPolicy,
+        ChildCommandPolicyError, DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,
+        EmbeddedApplication, MAX_SCHEDULERS, NativeImportTargets, RuntimeArchiveError,
+        RuntimeBundle, RuntimeBundleError, RuntimeProfile, SchedulerTopology,
+        SchedulerTopologyError,
     };
     pub use dreamvm_host_runtime::{
         AtomLimit, AtomLimitError, BeamBootError, BeamBootStage, BootError, SchedulerRuntimeError,
@@ -467,9 +467,9 @@ pub mod embed {
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
-        EpmdOwnership, EpmdStartError, EpmdStrategy, LocalCluster, LocalClusterConfig,
-        LocalClusterStartError, NamedNodeBootError, NamedNodeConfig, NodeCoordError,
-        VmConfigNodeExt,
+        BeamBootErrorNodeExt, EpmdOwnership, EpmdStartError, EpmdStrategy, LocalCluster,
+        LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
+        NodeCoordError, VmConfigNodeExt,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_process::SpawnLimitError;

@@ -158,12 +158,12 @@ The named modules below remain the complete facade.
 | `AtomLimit` | `dreamvm-host-runtime` |
 | `AtomLimitError` | `dreamvm-host-runtime` |
 | `BeamBootError` | `dreamvm-host-runtime` |
+| `BeamBootErrorNodeExt` | `dreamvm-node` |
 | `BeamBootStage` | `dreamvm-host-runtime` |
 | `BeamEnvironment` | `dreamvm-host-runtime` |
 | `BeamEnvironmentError` | `dreamvm-host-runtime` |
 | `BootError` | `dreamvm-host-runtime` |
 | `BootExecError` | `dreamvm-host-runtime` |
-| `BootScriptError` | `dreamvm-host-runtime` |
 | `ChildCommandInstallError` | `dreamvm-host-runtime` |
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |

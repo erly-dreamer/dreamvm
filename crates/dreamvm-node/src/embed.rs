@@ -151,6 +151,31 @@ impl VmConfigNodeExt for VmConfig {
     }
 }
 
+/// Typed projection of a named-node boot failure out of [`BeamBootError`].
+///
+/// The runtime-service seam is generic, so `Vm::start` retains a service's
+/// failure as `dyn Error` behind [`BeamBootStage::RuntimeService`]. For the
+/// DREAM-shipped named-node service this trait recovers the concrete
+/// [`NamedNodeBootError`] without asking applications to downcast. The
+/// pattern is the one to follow for future DREAM-shipped runtime services:
+/// the extension trait lives beside the service's error type, in the crate
+/// that owns it, because the boot-error crate sits below the service in the
+/// layer graph and cannot name it.
+///
+/// [`BeamBootError`]: dreamvm_host_runtime::BeamBootError
+/// [`BeamBootStage::RuntimeService`]: dreamvm_host_runtime::BeamBootStage::RuntimeService
+pub trait BeamBootErrorNodeExt {
+    /// Return the named-node boot failure, when this is that service.
+    fn as_named_node_source(&self) -> Option<&NamedNodeBootError>;
+}
+
+impl BeamBootErrorNodeExt for dreamvm_host_runtime::BeamBootError {
+    fn as_named_node_source(&self) -> Option<&NamedNodeBootError> {
+        self.as_runtime_service_source()?
+            .downcast_ref::<NamedNodeBootError>()
+    }
+}
+
 /// Why a configured named node could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum NamedNodeBootError {

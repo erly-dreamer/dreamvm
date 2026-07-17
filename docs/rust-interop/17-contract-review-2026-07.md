@@ -9,7 +9,20 @@ consumers (`tests/external-consumers/`) and examples because they are the
 
 ## Open decisions, ranked
 
-### 1. `NamedNodeBootError` is typed but unreachable by type
+Decisions 1 and 2 were researched and resolved after the review landed; the
+resolutions are recorded inline below. Decision 3 stands as written.
+
+### 1. `NamedNodeBootError` is typed but unreachable by type — RESOLVED: Option A, amended
+
+Adopted with one correction the review missed: the accessor cannot live on
+`BeamBootError` itself because `dreamvm-host-runtime` sits below
+`dreamvm-node` in the layer graph and cannot name `NamedNodeBootError`. The
+landed shape is the extension trait `BeamBootErrorNodeExt` in `dreamvm-node`
+(the `VmConfigNodeExt` precedent), whose `as_named_node_source()` performs
+the downcast once, beside the type it projects. Its rustdoc records the
+pattern for future DREAM-shipped runtime services: the typed projection
+lives in the crate that owns the service's error type. The external
+consumer proves reachability by type with no caller-side downcast.
 
 `VmConfigNodeExt::named_node` registers a runtime service; its failure
 (`NamedNodeBootError`: empty cookie, invalid ticktime, `net_kernel` name
@@ -32,7 +45,15 @@ does not deliver on the boot path.
   "match the enum, never parse text" rule stated in
   [Failures and cancellation](05-lifecycle.md).
 
-### 2. `BootExecError` and `BootScriptError` leak executor layering
+### 2. `BootExecError` and `BootScriptError` leak executor layering — RESOLVED: Option A
+
+`BootScriptError` is no longer re-exported from `embed`. The verified basis:
+the external consumer's only uses were an `Error`-trait assertion and a
+source extractor — no variant was ever matched for a distinct action.
+`BootExecError::Script(_)` remains matchable and its payload reachable
+through `Error::source`; `BootExecError` itself stays, as recommended
+(`HaltRequested(i32)` and the detached `OwnedTerm` reasons are matched
+today).
 
 Neither is ever a standalone facade return. `BootExecError` exists publicly
 only behind `BeamBootError::as_application_boot_source`; `BootScriptError`

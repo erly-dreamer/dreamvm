@@ -11,12 +11,12 @@ use sdk::codec::{
 use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
-    BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
-    ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
-    LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
-    NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, SpawnLimitError,
-    VmConfigNodeExt,
+    BeamBootErrorNodeExt, BeamEnvironmentError, BootError, BootExecError,
+    ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership,
+    EpmdStartError, EpmdStrategy, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError,
+    NamedNodeConfig, NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle,
+    RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError,
+    SpawnLimitError, VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::bif::register_nif_interception;
@@ -1041,7 +1041,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<BeamException>();
     assert_error::<BootError>();
     assert_error::<BootExecError>();
-    assert_error::<BootScriptError>();
     assert_error::<CallError>();
     assert_error::<ChildCommandInstallError>();
     assert_error::<ChildCommandPolicyError>();
@@ -1284,11 +1283,22 @@ pub fn shutdown_task_source(error: &ShutdownError) -> &(dyn std::error::Error + 
     }
 }
 
-pub fn boot_script_source(error: &BootExecError) -> Option<&BootScriptError> {
+/// The boot-script packaging failure stays reachable as a source chain; its
+/// concrete type is deliberately not part of the facade (2026-07 contract
+/// review, decision 2).
+pub fn boot_script_source(error: &BootExecError) -> Option<&(dyn std::error::Error + 'static)> {
     match error {
         BootExecError::Script(source) => Some(source),
         _ => None,
     }
+}
+
+/// Prove a named-node boot failure is reachable by type from `Vm::start`'s
+/// error without a caller-side downcast (2026-07 contract review, decision 1).
+pub fn named_node_boot_source(
+    error: &sdk::embed::BeamBootError,
+) -> Option<&NamedNodeBootError> {
+    error.as_named_node_source()
 }
 
 /// Prove the facade exposes the matchable embedded-shutdown outcome.
