@@ -143,7 +143,7 @@ async fn saw_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef) -> bool {
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let DistEvent::Message(msg) = event
-                    && let DistMessage::MonitorPExit { from, ref_: r, .. } = *msg
+                    && let DistMessage::PayloadMonitorPExit { from, ref_: r, .. } = *msg
                     && &r == ref_
                 {
                     assert!(

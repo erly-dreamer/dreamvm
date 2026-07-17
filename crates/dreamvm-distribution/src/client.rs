@@ -40,6 +40,7 @@ use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::dist_link_table::{
     DistLinkTable, DistLocalMonitorRecipient, DistLocalMonitorTable, DistMonitorTable, exit_signal,
+    monitor_exit_signal,
 };
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
@@ -166,6 +167,84 @@ fn resolve_local_from(msg: DistMessage, local_id: Option<&LocalNodeIdentity>) ->
             reason,
         } => DistMessage::MonitorPExit {
             from: MonitorTarget::Pid(id.resolve_pid(from)),
+            to,
+            ref_,
+            reason,
+        },
+        // The DFLAG_EXIT_PAYLOAD variants carry the same locally-minted
+        // `from` pid as their legacy counterparts and need the same wire
+        // resolution; an unresolved internal pid cannot be correlated with
+        // any link or monitor on the peer.
+        DistMessage::PayloadExit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => DistMessage::PayloadExit {
+            from: id.resolve_pid(from),
+            to,
+            reason,
+            trace_token,
+        },
+        DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Pid(from),
+            to,
+            ref_,
+            reason,
+        } => DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Pid(id.resolve_pid(from)),
+            to,
+            ref_,
+            reason,
+        },
+        other => other,
+    }
+}
+
+/// Upgrade a synthesized legacy exit reply to its `DFLAG_EXIT_PAYLOAD` wire
+/// variant at the connection flush boundary.
+///
+/// Replies synthesized while applying inbound events (`apply_events_to_table`
+/// and the `route_message` fallback) are built in the legacy shape because no
+/// connection is in scope there. The sender picks the negotiated variant at
+/// flush, mirroring OTP's `erts_dsig_send_exit` / `erts_dsig_send_exit2` /
+/// `erts_dsig_send_m_exit`, which consult dflags at the connection
+/// (`dist.c:1776`, `dist.c:1794`, `dist.c:1510`). With the flag clear (or for
+/// any non-exit reply) the message passes through unchanged.
+fn select_exit_payload_variants(msg: DistMessage, exit_payload: bool) -> DistMessage {
+    if !exit_payload {
+        return msg;
+    }
+    match msg {
+        DistMessage::Exit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => DistMessage::PayloadExit {
+            from,
+            to,
+            reason,
+            trace_token,
+        },
+        DistMessage::Exit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => DistMessage::PayloadExit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        },
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => DistMessage::PayloadMonitorPExit {
+            from,
             to,
             ref_,
             reason,
@@ -861,6 +940,7 @@ impl PeerConnection {
                         // from/to, the MONITOR_P_EXIT from = the to the peer
                         // monitored), which already carry DREAM's registered node as
                         // the peer observed them on the inbound frame.
+                        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
                         for reply in outcome.replies {
                             if let DistMessage::MonitorPExit { ref_, .. }
                             | DistMessage::PayloadMonitorPExit { ref_, .. } = &reply
@@ -869,7 +949,9 @@ impl PeerConnection {
                                 // finished by an immediate noproc reply.
                                 self.dist_monitors.remove(ref_);
                             }
-                            self.conn.send(reply).await?;
+                            self.conn
+                                .send(select_exit_payload_variants(reply, exit_payload))
+                                .await?;
                         }
                     } else {
                         // Message was skipped (deferred op / conversion error).
@@ -884,7 +966,11 @@ impl PeerConnection {
                         match outcome {
                             RouteOutcome::SignalPushedWithReply { reply, .. }
                             | RouteOutcome::ReplyOnly { reply } => {
-                                self.conn.send(*reply).await?;
+                                let exit_payload =
+                                    self.negotiated_flags.contains(DFlag::ExitPayload);
+                                self.conn
+                                    .send(select_exit_payload_variants(*reply, exit_payload))
+                                    .await?;
                                 routed += 1;
                             }
                             RouteOutcome::Delivered { .. }
@@ -1502,7 +1588,7 @@ impl PeerConnection {
     /// payload) when the peer negotiated `DFLAG_EXIT_PAYLOAD`. The
     /// `erly-erldist` encoder assigns a fixed opcode per `DistMessage` variant,
     /// so the SENDER -- not the codec -- selects the variant from the negotiated
-    /// flag (see [`choose_exit2_signal`]). `exit/2` is NOT link-propagated and
+    /// flag (see the private `choose_exit2_signal` helper). `exit/2` is NOT link-propagated and
     /// creates no connection-level bookkeeping: it is a one-directional exit
     /// signal. `local_id` resolves the locally-minted `from` pid.
     ///
@@ -1713,13 +1799,13 @@ impl PeerConnection {
             ),
             None => MonitorTarget::Pid(to_local_pid.clone()),
         };
+        // `erts_dsig_send_m_exit` is `DFLAG_EXIT_PAYLOAD`-conditional
+        // (`dist.c:1510`), so this immediate noproc reply picks the
+        // `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy variant like every other
+        // monitor-death sender.
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         let msg = resolve_local_from(
-            DistMessage::MonitorPExit {
-                from: watched,
-                to: watcher.clone(),
-                ref_: ref_.clone(),
-                reason: noproc,
-            },
+            monitor_exit_signal(exit_payload, watched, watcher.clone(), ref_.clone(), noproc),
             local_id,
         );
         self.conn.send(msg).await?;

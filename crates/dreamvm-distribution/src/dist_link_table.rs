@@ -94,7 +94,7 @@ pub(crate) fn exit_signal(
 /// With `DFLAG_EXIT_PAYLOAD` negotiated OTP sends `DOP_PAYLOAD_MONITOR_P_EXIT`
 /// (op 28) carrying the reason as a separate payload; otherwise the legacy
 /// `DOP_MONITOR_P_EXIT` (op 21) inlines the reason. Same sender-picks-variant
-/// discipline as [`exit_signal`].
+/// discipline as the private `exit_signal` helper.
 ///
 /// OTP: `erts_dsig_send_m_exit` (`erts/emulator/beam/dist.c:1498-1520`); the
 /// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1510` selects
@@ -186,7 +186,7 @@ impl DistLinkTable {
     ///
     /// `exit_payload` is the peer's negotiated `DFLAG_EXIT_PAYLOAD`: when set,
     /// each message is the `DOP_PAYLOAD_EXIT` variant, otherwise the legacy
-    /// `DOP_EXIT` (see [`exit_signal`]).
+    /// `DOP_EXIT` (see the private `exit_signal` helper).
     pub fn links_to_notify(
         &self,
         local_pid: &ErlPid,
@@ -209,7 +209,7 @@ impl DistLinkTable {
     ///
     /// `exit_payload` selects the `DOP_PAYLOAD_EXIT` vs legacy `DOP_EXIT`
     /// variant from the peer's negotiated `DFLAG_EXIT_PAYLOAD` (see
-    /// [`exit_signal`]).
+    /// the private `exit_signal` helper).
     pub fn take_exit(
         &mut self,
         local_pid: &ErlPid,
@@ -351,7 +351,7 @@ impl DistMonitorTable {
     ///
     /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
     /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
-    /// `DFLAG_EXIT_PAYLOAD` (see [`monitor_exit_signal`]).
+    /// `DFLAG_EXIT_PAYLOAD` (see the private `monitor_exit_signal` helper).
     pub fn monitors_to_notify(
         &self,
         local_pid: &ErlPid,
@@ -387,7 +387,7 @@ impl DistMonitorTable {
     ///
     /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
     /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
-    /// `DFLAG_EXIT_PAYLOAD` (see [`monitor_exit_signal`]).
+    /// `DFLAG_EXIT_PAYLOAD` (see the private `monitor_exit_signal` helper).
     pub fn take_down(
         &mut self,
         ref_: &ErlRef,

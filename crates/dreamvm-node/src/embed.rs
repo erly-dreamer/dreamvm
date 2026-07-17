@@ -2540,7 +2540,7 @@ mod multi_scheduler_tests {
                                 assert!(flags.monitor_setup);
                                 reply_child = Some(wire_child);
                             }
-                            DistMessage::Exit { from, to, .. }
+                            DistMessage::PayloadExit { from, to, .. }
                                 if from.id() == child.id() && to == requester =>
                             {
                                 assert!(
@@ -2549,7 +2549,9 @@ mod multi_scheduler_tests {
                                 );
                                 saw_exit = true;
                             }
-                            DistMessage::MonitorPExit { ref_, .. } if ref_ == request_ref => {
+                            DistMessage::PayloadMonitorPExit { ref_, .. }
+                                if ref_ == request_ref =>
+                            {
                                 assert!(
                                     reply_child.is_some(),
                                     "spawn reply must precede its child's monitor exit"
@@ -2578,12 +2580,14 @@ mod multi_scheduler_tests {
                 {
                     if let DistEvent::Message(message) = event {
                         match *message {
-                            DistMessage::Exit { from, to, .. }
+                            DistMessage::PayloadExit { from, to, .. }
                                 if from.id() == child.id() && to == requester =>
                             {
                                 saw_exit = true;
                             }
-                            DistMessage::MonitorPExit { ref_, .. } if ref_ == request_ref => {
+                            DistMessage::PayloadMonitorPExit { ref_, .. }
+                                if ref_ == request_ref =>
+                            {
                                 saw_down = true;
                             }
                             _ => {}
@@ -2745,7 +2749,7 @@ mod multi_scheduler_tests {
                             {
                                 saw_demonitor = true;
                             }
-                            DistMessage::Exit {
+                            DistMessage::PayloadExit {
                                 from,
                                 to,
                                 reason: EtfTerm::Atom(reason),
@@ -3702,7 +3706,7 @@ mod multi_scheduler_tests {
                     .expect("real peer poll succeeds")
                 {
                     if let DistEvent::Message(message) = event
-                        && let DistMessage::MonitorPExit {
+                        && let DistMessage::PayloadMonitorPExit {
                             from: MonitorTarget::Name(name),
                             to,
                             ref_,
@@ -3976,7 +3980,7 @@ mod multi_scheduler_tests {
                     .expect("real peer poll succeeds")
                 {
                     if let DistEvent::Message(message) = event
-                        && let DistMessage::MonitorPExit {
+                        && let DistMessage::PayloadMonitorPExit {
                             from: MonitorTarget::Pid(from),
                             to,
                             ref_: actual_ref,

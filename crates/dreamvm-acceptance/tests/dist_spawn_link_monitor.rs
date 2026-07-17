@@ -454,12 +454,15 @@ async fn await_spawn_reply(
 // ---------------------------------------------------------------------------
 
 /// A `[link]` distributed spawn into DREAM, then killing the child, delivers a
-/// `DOP_EXIT` back to the remote requester.
+/// `DOP_PAYLOAD_EXIT` back to the remote requester.
 ///
 /// OTP: a successful `[link]` spawn links requester <-> child
-/// (`erl_process.c:13065`); the child's death sends `{DOP_EXIT, Child,
-/// Requester, Reason}` to the requester's node (`erts_proc_exit_handle_link`).
-/// The erly peer decodes that into `DistMessage::Exit { from, to, reason, .. }`.
+/// (`erl_process.c:13065`); the child's death sends the link exit to the
+/// requester's node (`erts_proc_exit_handle_link`). The peer negotiated
+/// `DFLAG_EXIT_PAYLOAD` (part of `DFlags::default()`), so the wire op is
+/// `DOP_PAYLOAD_EXIT` with the reason as a separate payload
+/// (`erts_dsig_send_exit`, `dist.c:1776`); the erly peer decodes that into
+/// `DistMessage::PayloadExit { from, to, reason, .. }`.
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
     if !epmd_available() {
@@ -535,14 +538,15 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
     let _ = initiator.close().await;
 }
 
-/// Poll the initiator for a `DistMessage::Exit` addressed to `to`. Returns true
+/// Poll the initiator for a `DistMessage::PayloadExit` addressed to `to`
+/// (the peer negotiated `DFLAG_EXIT_PAYLOAD`). Returns true
 /// if seen within the budget.
 async fn await_wire_exit(conn: &mut DistConnection, to: &ErlPid) -> bool {
     for _ in 0..100 {
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let WireEvent::Message(msg) = event
-                    && let DistMessage::Exit { to: exit_to, .. } = *msg
+                    && let DistMessage::PayloadExit { to: exit_to, .. } = *msg
                     && &exit_to == to
                 {
                     return true;
@@ -559,15 +563,18 @@ async fn await_wire_exit(conn: &mut DistConnection, to: &ErlPid) -> bool {
 // ---------------------------------------------------------------------------
 
 /// A `[monitor]` distributed spawn into DREAM, then killing the child, delivers
-/// a `DOP_MONITOR_P_EXIT` (keyed on the spawn ref) back to the requester.
+/// a `DOP_PAYLOAD_MONITOR_P_EXIT` (keyed on the spawn ref) back to the
+/// requester.
 ///
 /// OTP: a `[monitor]` spawn inserts a `ERTS_MON_TYPE_DIST_PROC` monitor keyed on
-/// the spawn ref (`erl_process.c:13073-13077`); the child's death sends
-/// `{DOP_MONITOR_P_EXIT, Child, Requester, Ref, Reason}` to the requester
-/// (`erts_proc_sig_send_dist_monitor_down`). The erly peer decodes it into
-/// `DistMessage::MonitorPExit { from, to, ref_, reason }` -- the wire-level
-/// shape that `erlang:monitor` / `spawn_opt(.., [monitor])` resolves to a
-/// `{'DOWN', Ref, process, Child, Reason}` mailbox message.
+/// the spawn ref (`erl_process.c:13073-13077`); the child's death sends the
+/// monitor-down to the requester (`erts_proc_sig_send_dist_monitor_down`). The
+/// peer negotiated `DFLAG_EXIT_PAYLOAD` (part of `DFlags::default()`), so the
+/// wire op is `DOP_PAYLOAD_MONITOR_P_EXIT` with the reason as a separate
+/// payload (`erts_dsig_send_m_exit`, `dist.c:1510`). The erly peer decodes it
+/// into `DistMessage::PayloadMonitorPExit { from, to, ref_, reason }` -- the
+/// wire-level shape that `erlang:monitor` / `spawn_opt(.., [monitor])`
+/// resolves to a `{'DOWN', Ref, process, Child, Reason}` mailbox message.
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
     if !epmd_available() {
@@ -657,7 +664,7 @@ async fn await_wire_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef, to:
         if let Ok(events) = conn.poll_with_timeout(Duration::from_millis(20)).await {
             for event in events {
                 if let WireEvent::Message(msg) = event
-                    && let DistMessage::MonitorPExit {
+                    && let DistMessage::PayloadMonitorPExit {
                         from,
                         to: down_to,
                         ref_: r,
@@ -667,11 +674,11 @@ async fn await_wire_monitor_p_exit(conn: &mut DistConnection, ref_: &ErlRef, to:
                 {
                     assert_eq!(
                         &down_to, to,
-                        "MONITOR_P_EXIT must be addressed to the requester"
+                        "PAYLOAD_MONITOR_P_EXIT must be addressed to the requester"
                     );
                     assert!(
                         matches!(from, MonitorTarget::Pid(_)),
-                        "MONITOR_P_EXIT from must be the (resolved) child pid; got {from:?}"
+                        "PAYLOAD_MONITOR_P_EXIT from must be the (resolved) child pid; got {from:?}"
                     );
                     return true;
                 }
