@@ -92,7 +92,27 @@ use crate::trap::{trap_io, trap_io_build};
 #[derive(Clone)]
 pub(crate) struct UdpInner {
     /// The live socket (None after close).
+    ///
+    /// This async mutex serializes concurrent passive `send`/`recv`/`connect`
+    /// on one socket (each holds the guard across its `.await`), so it must not
+    /// be touched from a synchronous context that cannot afford to wait.
     pub(crate) socket: Arc<TokioMutex<Option<Arc<UdpSocket>>>>,
+    /// A lock-free handle to the same `UdpSocket`, held for the socket's whole
+    /// lifetime, used only by synchronous `setsockopt`/`getsockopt` option
+    /// paths.
+    ///
+    /// The inet driver applies socket options directly on the port's fd
+    /// (`inet_drv.c:inet_set_opts`); a receive in progress never blocks a
+    /// `setopts` control op, and `setsockopt` returns `EINVAL` only when the
+    /// kernel rejects the value, never because the socket is busy. Reading the
+    /// fd through [`Self::socket`]'s `try_lock` reproduced OTP's `EINVAL`
+    /// semantics only when the lock was free; under scheduler load the
+    /// active-mode reader's start-up clone or a concurrent passive receive
+    /// leaves the lock held, and a valid `setopts` spuriously returned
+    /// `{error, einval}`. Keeping the `Arc<UdpSocket>` alive here (rather than a
+    /// bare `RawFd`) applies options without locking and without an fd-reuse
+    /// race: the fd stays open until every `UdpInner` clone drops.
+    pub(crate) sock_handle: Arc<UdpSocket>,
     /// Shutdown notification for the active-mode reader task.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
     /// Local address, captured at bind time.
@@ -192,9 +212,11 @@ impl UdpSocketState {
         let stats = Arc::new(crate::resource::SocketStats::new(Arc::clone(
             &io_accounting,
         )));
+        let socket_arc = Arc::new(socket);
         Self {
             inner: UdpInner {
-                socket: Arc::new(TokioMutex::new(Some(Arc::new(socket)))),
+                socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
+                sock_handle: socket_arc,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
@@ -415,16 +437,15 @@ pub(crate) fn try_udp_soft_opts(
 }
 
 /// Read the live kernel options off a UDP socket's fd, or `None` if the ref does
-/// not identify a live UDP socket (or the fd is momentarily locked by the
-/// active-mode reader). Briefly `try_lock`s to clone the `Arc<UdpSocket>` (no
-/// `.await`), then runs synchronous `getsockopt` reads against the borrowed fd.
+/// not identify a live UDP socket. Reads the fd through the lock-free
+/// [`UdpInner::sock_handle`], so a concurrent passive receive or active-mode
+/// reader never makes `getopts` observe fewer options than the socket carries.
 pub(crate) fn try_udp_kernel_opts(
     rref: &dreamvm_term::ResourceRef,
 ) -> Option<crate::resource::KernelOptSnapshot> {
     let res = lookup_udp(rref)?;
     let inner = res.with_value(|us| us.clone_inner()).ok()?;
-    let sock = inner.socket.try_lock().ok()?.clone()?;
-    Some(crate::resource::read_kernel_opts(&*sock))
+    Some(crate::resource::read_kernel_opts(&*inner.sock_handle))
 }
 
 /// Snapshot the owner and wire counters for a live UDP socket.
@@ -437,9 +458,9 @@ pub(crate) fn try_udp_info(
 
 /// Run a raw `getsockopt(2)` on a live UDP socket's fd.
 ///
-/// Returns `None` if the rref does not identify a live UDP socket, or if the
-/// async lock cannot be acquired. Returns `Some(result)` otherwise.
-/// Used by `inet:getopts/2` for `{raw, P, O, Size}` entries.
+/// Returns `None` if the rref does not identify a live UDP socket. Reads the fd
+/// through the lock-free [`UdpInner::sock_handle`]; used by `inet:getopts/2` for
+/// `{raw, P, O, Size}` entries.
 pub(crate) fn try_raw_getsockopt(
     rref: &dreamvm_term::ResourceRef,
     level: i32,
@@ -448,8 +469,7 @@ pub(crate) fn try_raw_getsockopt(
 ) -> Option<Vec<u8>> {
     let res = lookup_udp(rref)?;
     let inner = res.with_value(|us| us.clone_inner()).ok()?;
-    let sock = inner.socket.try_lock().ok()?.clone()?;
-    crate::raw_sockopt::raw_getsockopt(&*sock, level, optname, size).ok()
+    crate::raw_sockopt::raw_getsockopt(&*inner.sock_handle, level, optname, size).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,16 +2299,14 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                         optname,
                         val,
                     } => {
-                        let guard = inner.socket.try_lock();
-                        let result = match guard.as_ref().ok().and_then(|g| g.as_ref()) {
-                            Some(sock) => {
-                                crate::raw_sockopt::raw_setsockopt(&**sock, level, optname, &val)
-                            }
-                            None => {
-                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                            }
-                        };
-                        if result.is_err() {
+                        if crate::raw_sockopt::raw_setsockopt(
+                            &*inner.sock_handle,
+                            level,
+                            optname,
+                            &val,
+                        )
+                        .is_err()
+                        {
                             return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                         }
                     }
@@ -2371,33 +2389,31 @@ fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
     }
 }
 
-/// Run a synchronous `setsockopt` against the UDP socket's fd. Briefly
-/// `try_lock`s to clone the `Arc<UdpSocket>` (no `.await`); a momentarily-locked
-/// socket (active-mode reader between datagrams) is a best-effort skip, matching
-/// the multicast option paths above.
+/// Run a synchronous `setsockopt` against the UDP socket's fd through the
+/// lock-free [`UdpInner::sock_handle`], so a concurrent receive never causes a
+/// live option write to be skipped.
 fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&UdpSocket)) {
-    if let Ok(guard) = inner.socket.try_lock()
-        && let Some(sock) = guard.clone()
-    {
-        f(&sock);
-    }
+    f(&inner.sock_handle);
 }
 
 /// Apply a single setopts option to the UDP socket inner state.
 /// Returns `Some(error_term)` if the option application failed.
 /// Returns `None` if the option was handled or ignored.
 fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, Exception> {
-    // We need the raw UdpSocket for multicast operations, stored behind the
-    // outer async mutex. The multicast calls are synchronous
-    // (`setsockopt`-backed), so `try_lock` is enough here.
-    // Tokio's `UdpSocket` exposes `join_multicast_v4` etc. as sync methods
-    // via `tokio::net::UdpSocket::{join,leave}_multicast_v4` -- they call
-    // `setsockopt` directly, no await needed.
+    // These are all synchronous `setsockopt`-backed writes (multicast
+    // membership/ttl/loop, priority, recvtos/recvttl/recvtclass). Tokio's
+    // `UdpSocket` exposes them as sync methods that call `setsockopt` directly,
+    // no await needed, so they run against the lock-free `inner.sock_handle`.
     //
-    // We can use `try_lock` here because we are on the scheduler thread, not
-    // inside a tokio task. A passive receive retains this mutex until its I/O
-    // completes; active mode does not. Contention returns `{error, einval}`
-    // rather than blocking the scheduler.
+    // They deliberately do NOT touch `inner.socket` (the async I/O mutex). OTP's
+    // inet driver applies these options straight to the port's fd
+    // (`inet_drv.c:inet_set_opts`); a receive in progress never blocks a
+    // `setopts` control op, and `setsockopt` reports `EINVAL` only when the
+    // kernel rejects the value. Gating the write behind the async mutex's
+    // `try_lock` used to surface a spurious `{error, einval}` whenever the
+    // active-mode reader's start-up clone or a concurrent passive receive held
+    // the lock under scheduler load -- a BEAM divergence, since the value was
+    // valid. The lock-free handle preserves OTP's "kernel decides" semantics.
 
     match opt.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -2411,50 +2427,37 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         Ok(membership) => membership,
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    // Acquire the async lock briefly for the sync setsockopt call.
-                    // We use block_in_place only if we are on a tokio thread; on
-                    // the scheduler thread (sync context) we use try_lock with a
-                    // spin (brief -- setsockopt is microseconds).
-                    let guard = match inner.socket.try_lock() {
-                        Ok(g) => g,
-                        Err(_) => {
-                            // Lock contended -- yield once and retry. In practice
-                            // this path is never taken at socket-configure time.
+                    let sock = &inner.sock_handle;
+                    let socket_is_v6 = sock.local_addr().is_ok_and(|addr| addr.is_ipv6());
+                    match membership {
+                        UdpMembership::V4 { group, interface } if !socket_is_v6 => {
+                            let result = if key_str == "add_membership" {
+                                sock.join_multicast_v4(group, interface)
+                            } else {
+                                sock.leave_multicast_v4(group, interface)
+                            };
+                            if let Err(error) = result {
+                                return Ok(Some(error_tuple(io_error_term(&error))));
+                            }
+                        }
+                        UdpMembership::V6 { group, interface } if socket_is_v6 => {
+                            #[cfg(not(target_os = "nto"))]
+                            let result = if key_str == "add_membership" {
+                                sock.join_multicast_v6(&group, interface)
+                            } else {
+                                sock.leave_multicast_v6(&group, interface)
+                            };
+                            // `inet_drv` does not propagate host errors for
+                            // membership writes. A value with the right
+                            // public shape therefore returns `ok` even when
+                            // the kernel declines it.
+                            #[cfg(not(target_os = "nto"))]
+                            let _ = result;
+                            #[cfg(target_os = "nto")]
                             return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                         }
-                    };
-                    if let Some(sock) = &*guard {
-                        let socket_is_v6 = sock.local_addr().is_ok_and(|addr| addr.is_ipv6());
-                        match membership {
-                            UdpMembership::V4 { group, interface } if !socket_is_v6 => {
-                                let result = if key_str == "add_membership" {
-                                    sock.join_multicast_v4(group, interface)
-                                } else {
-                                    sock.leave_multicast_v4(group, interface)
-                                };
-                                if let Err(error) = result {
-                                    return Ok(Some(error_tuple(io_error_term(&error))));
-                                }
-                            }
-                            UdpMembership::V6 { group, interface } if socket_is_v6 => {
-                                #[cfg(not(target_os = "nto"))]
-                                let result = if key_str == "add_membership" {
-                                    sock.join_multicast_v6(&group, interface)
-                                } else {
-                                    sock.leave_multicast_v6(&group, interface)
-                                };
-                                // `inet_drv` does not propagate host errors for
-                                // membership writes. A value with the right
-                                // public shape therefore returns `ok` even when
-                                // the kernel declines it.
-                                #[cfg(not(target_os = "nto"))]
-                                let _ = result;
-                                #[cfg(target_os = "nto")]
-                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                            }
-                            _ => {
-                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                            }
+                        _ => {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                         }
                     }
                     Ok(None)
@@ -2464,13 +2467,7 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let guard = match inner.socket.try_lock() {
-                        Ok(g) => g,
-                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
-                    };
-                    if let Some(sock) = &*guard
-                        && let Err(e) = sock.set_multicast_ttl_v4(ttl)
-                    {
+                    if let Err(e) = inner.sock_handle.set_multicast_ttl_v4(ttl) {
                         return Ok(Some(error_tuple(io_error_term(&e))));
                     }
                     Ok(None)
@@ -2484,13 +2481,7 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         },
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let guard = match inner.socket.try_lock() {
-                        Ok(g) => g,
-                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
-                    };
-                    if let Some(sock) = &*guard
-                        && let Err(e) = sock.set_multicast_loop_v4(on)
-                    {
+                    if let Err(e) = inner.sock_handle.set_multicast_loop_v4(on) {
                         return Ok(Some(error_tuple(io_error_term(&e))));
                     }
                     Ok(None)
@@ -2537,16 +2528,8 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         },
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let result = inner
-                        .socket
-                        .try_lock()
-                        .ok()
-                        .and_then(|guard| guard.clone())
-                        .ok_or(())
-                        .and_then(|socket| {
-                            crate::resource::socket_set_priority(&*socket, priority).map_err(|_| ())
-                        });
-                    if result.is_err() {
+                    if crate::resource::socket_set_priority(&*inner.sock_handle, priority).is_err()
+                    {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                     }
                     Ok(None)
@@ -2556,58 +2539,48 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         Ok(enabled) => enabled,
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let guard = match inner.socket.try_lock() {
-                        Ok(guard) => guard,
-                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    let socket = &inner.sock_handle;
+                    let (bit, result) = match key_str.as_str() {
+                        "recvtos" => (
+                            RECV_CONTROL_TOS,
+                            apply_udp_receive_options(&**socket, Some(enabled), None, None),
+                        ),
+                        "recvttl" => (
+                            RECV_CONTROL_TTL,
+                            apply_udp_receive_options(&**socket, None, Some(enabled), None),
+                        ),
+                        "recvtclass" => (
+                            RECV_CONTROL_TCLASS,
+                            apply_udp_receive_options(&**socket, None, None, Some(enabled)),
+                        ),
+                        _ => unreachable!(),
                     };
-                    if let Some(socket) = &*guard {
-                        let (bit, result) = match key_str.as_str() {
-                            "recvtos" => (
-                                RECV_CONTROL_TOS,
-                                apply_udp_receive_options(&**socket, Some(enabled), None, None),
-                            ),
-                            "recvttl" => (
-                                RECV_CONTROL_TTL,
-                                apply_udp_receive_options(&**socket, None, Some(enabled), None),
-                            ),
-                            "recvtclass" => (
-                                RECV_CONTROL_TCLASS,
-                                apply_udp_receive_options(&**socket, None, None, Some(enabled)),
-                            ),
-                            _ => unreachable!(),
-                        };
-                        if let Err(error) = result {
-                            return Ok(Some(error_tuple(io_error_term(&error))));
-                        }
-                        inner.set_receive_control(bit, enabled);
+                    if let Err(error) = result {
+                        return Ok(Some(error_tuple(io_error_term(&error))));
                     }
+                    inner.set_receive_control(bit, enabled);
                     Ok(None)
                 }
                 "multicast_if" => {
-                    let guard = match inner.socket.try_lock() {
-                        Ok(g) => g,
-                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
-                    };
-                    if let Some(sock) = &*guard {
-                        let sock_ref = socket2::SockRef::from(&**sock);
-                        if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
-                            let ReprView::Int(index) = elems[1].view() else {
+                    let sock = &inner.sock_handle;
+                    let sock_ref = socket2::SockRef::from(&**sock);
+                    if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+                        let ReprView::Int(index) = elems[1].view() else {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        };
+                        // Pinned inet_drv applies `htonl` to this index and
+                        // suppresses a host rejection. Preserve both details
+                        // so raw descriptor readback stays differential.
+                        let _ = sock_ref.set_multicast_if_v6((index as u32).to_be());
+                    } else {
+                        let iface_v4 = match parse_ip_addr(&elems[1]) {
+                            Ok(IpAddr::V4(iface)) => iface,
+                            _ => {
                                 return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                            };
-                            // Pinned inet_drv applies `htonl` to this index and
-                            // suppresses a host rejection. Preserve both details
-                            // so raw descriptor readback stays differential.
-                            let _ = sock_ref.set_multicast_if_v6((index as u32).to_be());
-                        } else {
-                            let iface_v4 = match parse_ip_addr(&elems[1]) {
-                                Ok(IpAddr::V4(iface)) => iface,
-                                _ => {
-                                    return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                                }
-                            };
-                            if let Err(error) = sock_ref.set_multicast_if_v4(&iface_v4) {
-                                return Ok(Some(error_tuple(io_error_term(&error))));
                             }
+                        };
+                        if let Err(error) = sock_ref.set_multicast_if_v4(&iface_v4) {
+                            return Ok(Some(error_tuple(io_error_term(&error))));
                         }
                     }
                     Ok(None)
