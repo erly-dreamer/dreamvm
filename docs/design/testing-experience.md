@@ -212,10 +212,14 @@ whether they touch production public API:
   types), which is exactly the pluggable-transport (TLS/mTLS/in-memory) trait the
   contract review is supposed to reserve. Per the workspace escalation rule this
   shape is not committed unilaterally: it is co-designed with the transport-trait
-  reservation as its own increment. Until then the fault verbs run over the
-  existing loopback transport, which is hermetic and per-cluster-isolated (each
-  cluster owns a private EPMD lease on an OS-assigned port) even though it is real
-  TCP.
+  reservation as its own increment. The two shapes and the recommendation are
+  written up in ADR 0035 (proposed): a new `DistTransport::InMemory` arm in
+  `dreamvm-distribution` vs generalising erly's `DistConnection` over
+  `AsyncRead + AsyncWrite`, with the generic (erly-first) recommended as the
+  reserved pluggable-transport trait. Until that call is made the fault verbs run
+  over the existing loopback transport, which is hermetic and
+  per-cluster-isolated (each cluster owns a private EPMD lease on an OS-assigned
+  port) even though it is real TCP.
 
 Judgment: partition/heal is the highest-value verb pair and the one the
 `partition_heal` dogfood needs, and it lands with no cross-cutting change.
