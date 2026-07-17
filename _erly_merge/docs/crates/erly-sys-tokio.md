@@ -232,7 +232,7 @@ arm (not `#[from]`) per the family convention.
   `StatisticsReply` variants), malformed reply paths, destructive-verb
   happy/error paths, `BadRpc` detection, adapter send error (`NodeDown`),
   `RpcTimeout`, and `get_status_many` per-entry error isolation.
-- [x] `src/error.rs` inline tests (11): `From` impl round-trips, display
+- [x] `src/error.rs` inline tests (12): `From` impl round-trips, display
   assertions, and timeout / node-down / adapter / connect variant checks.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -285,7 +285,7 @@ with async shapes. Also covers:
   *Notes on design choices*).
 - `RpcTimeout` on no-reply with a short per-call timeout.
 
-**`src/error.rs` inline tests (11).** Unit-level coverage of `From` impl
+**`src/error.rs` inline tests (12).** Unit-level coverage of `From` impl
 round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
 NodeDown`), display assertions, `From<SysError>` flattening of every codec
 variant, and `Connect` error propagation.
