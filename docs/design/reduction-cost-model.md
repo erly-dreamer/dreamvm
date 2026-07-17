@@ -88,7 +88,6 @@ Current source-backed dynamic charges include:
 | `erlang:length/1` | `len(arg1) / 16` |
 | `erlang:++/2`, `lists:append/1,2` | `len(arg1) / 32` |
 | `lists:reverse/1,2` | `len(arg1) / 40` |
-| `lists:member/2` | `len(arg2) / 16` |
 | `lists:subtract/2`, `erlang:--/2` | `len(arg1) / 32` |
 | `erlang:list_to_binary/1` | `len(arg1) / 8` |
 | `erlang:binary_to_list/1` | `len(arg1) / 256` |
@@ -193,9 +192,12 @@ debt and forces later yielding, but it does not interrupt that individual Rust
 call. DREAM now has a process-owned CPU continuation for operations that need a
 tighter single-turn bound. `jiffy:encode/1,2` uses it to charge completed output
 slices and yield between them according to `bytes_per_red`; a deterministic
-real-BEAM test observes sibling progress before the encode returns. New
-unbounded operations should use this protocol when their state can be made
-explicit and fully rooted.
+real-BEAM test observes sibling progress before the encode returns.
+`lists:member/2` uses the same seam with OTP's 16-cells-per-reduction rule: a
+turn scans at most 64,000 cons cells, retaining the searched term and unvisited
+tail as GC roots. One exact comparison remains indivisible, matching OTP's
+`eq()` call inside the bounded spine loop. New unbounded operations should use
+this protocol when their state can be made explicit and fully rooted.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime

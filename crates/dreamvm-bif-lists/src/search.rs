@@ -14,8 +14,11 @@
 //! (`erts_cmp(.., exact=0)`), so those use `Term::cmp_equiv_eq`. Verified
 //! against OTP 28.3: `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::construction::{false_term, true_term, value_atom_term};
 
@@ -32,33 +35,110 @@ use crate::construction::{false_term, true_term, value_atom_term};
 ///
 /// BEAM `bif.tab` line 434: `bif lists:member/2`.
 ///
-/// Cost is size-proportional (K3 Gap B): OTP `lists_member_2`
-/// (`erl_bif_lists.c:1115,1129`) walks at most `16 * reds_left` cells and
-/// traps (`BIF_TRAP2`) when it runs out, returning the consumed reductions as
-/// `reds_left - max_iter/16` -- i.e. ~1 reduction per 16 cells scanned. The
-/// scanned list is the second argument, so `len(arg2) / 16` is the cost
-/// (a worst-case bound: a hit short-circuits, which OTP also charges less for).
+/// OTP `lists_member_2` (`erl_bif_lists.c:1115,1129`) walks at most
+/// `16 * reds_left` cells and traps (`BIF_TRAP2`) with the unvisited tail when
+/// it runs out. DREAM uses the same 16-cells-per-reduction rule and retains the
+/// element plus tail in a process-owned CPU continuation. A hit therefore
+/// short-circuits with only the work actually completed charged, and a miss
+/// cannot scan more than one 4,000-reduction slice in a scheduler turn.
 ///
-/// Perf: walks the cons spine by *borrow* (`view()`) rather than
-/// `into_repr_owned()`. The two converge on the pool path (both pair a per-cell
-/// read with an eventual free); the win is on the arena path, where
-/// `into_repr_owned` deep-clones each head and `view()` is a word borrow.
-/// Either way no per-element allocation; the list spine drops at function exit.
-#[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = "len(arg2) / 16")]
-pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
-    let mut cur: &Term = &list;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(false_term()),
-            ReprView::Cons(head, tail) => {
-                // BEAM `=:=` (exact): Rust `PartialEq` on `Term` is `=:=`.
-                if head == &elem {
-                    return Ok(true_term());
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+/// Perf: consumes one cons cell at a time with `into_repr_owned()`, moving its
+/// tail into the continuation. This avoids an up-front length walk and avoids
+/// cloning the entire unvisited suffix at a yield boundary; no intermediate
+/// vector is materialized.
+#[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = 1)]
+pub fn bif_member_2(elem: Term, list: Term) -> Result<NativeOutcome, Exception> {
+    Ok(start_member(elem, list))
+}
+
+const MEMBER_CELLS_PER_REDUCTION: usize = 16;
+const MEMBER_REDUCTIONS_PER_SLICE: usize = 4_000;
+const MEMBER_CELLS_PER_SLICE: usize = MEMBER_CELLS_PER_REDUCTION * MEMBER_REDUCTIONS_PER_SLICE;
+
+fn start_member(elem: Term, list: Term) -> NativeOutcome {
+    let mut continuation = Box::new(MemberContinuation { elem, list });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
         }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct MemberContinuation {
+    elem: Term,
+    list: Term,
+}
+
+impl MemberContinuation {
+    fn reductions_for(cells: usize) -> u32 {
+        cells
+            .div_ceil(MEMBER_CELLS_PER_REDUCTION)
+            .try_into()
+            .expect("one member slice is bounded to 4,000 reductions")
+    }
+}
+
+impl YieldingBifContinuation for MemberContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        for scanned in 0..MEMBER_CELLS_PER_SLICE {
+            let current = std::mem::replace(&mut self.list, Term::nil());
+            match current.into_repr_owned() {
+                ReprOwned::Nil => {
+                    return YieldingBifStep::Complete {
+                        result: Ok(false_term()),
+                        reductions: Self::reductions_for(scanned),
+                    };
+                }
+                ReprOwned::Cons(head, tail) => {
+                    self.list = tail;
+                    // BEAM `=:=` (exact): Rust `PartialEq` on `Term` is `=:=`.
+                    if head == self.elem {
+                        return YieldingBifStep::Complete {
+                            result: Ok(true_term()),
+                            reductions: Self::reductions_for(scanned + 1),
+                        };
+                    }
+                }
+                other => {
+                    self.list = Term::from_repr_owned(other);
+                    return YieldingBifStep::Complete {
+                        result: Err(Exception::badarg_no_interner()),
+                        reductions: Self::reductions_for(scanned),
+                    };
+                }
+            }
+        }
+
+        let result = match self.list.view() {
+            ReprView::Nil => Some(Ok(false_term())),
+            ReprView::Cons(_, _) => None,
+            _ => Some(Err(Exception::badarg_no_interner())),
+        };
+        match result {
+            Some(result) => YieldingBifStep::Complete {
+                result,
+                reductions: MEMBER_REDUCTIONS_PER_SLICE as u32,
+            },
+            None => YieldingBifStep::Yielded {
+                reductions: MEMBER_REDUCTIONS_PER_SLICE as u32,
+            },
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.elem, &mut self.list].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
     }
 }
 

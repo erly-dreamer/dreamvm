@@ -87,6 +87,10 @@ The verification layers answer different questions:
   loaded closures in the VM.
 - `dreamvm/tests/ho_bif_preempt.rs` proves long operations yield and callbacks
   can park and resume without losing continuation state.
+- `dreamvm-bif-lists/tests/member_continuation.rs` pins the exact
+  16-cells-per-reduction slice bound, while
+  `dreamvm/tests/bif_reduction_cost.rs` proves the resumed BIF preserves
+  fairness, tail return, and a late `badarg` through real bytecode.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
   bump. Higher-order rows in that file are reference inputs; the full-VM tests
   own DREAM execution because adding the interpreter as this crate's dev
@@ -100,7 +104,10 @@ to OTP-visible behavior also need the relevant full-VM differential.
 Linear operations charge work in proportion to the list spine they inspect;
 sorting operations use the sort cost contract. Higher-order functions retain
 explicit progress across callback continuations rather than completing a large
-input in one scheduler turn.
+input in one scheduler turn. `member/2` likewise retains its element and
+unvisited tail in the process-owned CPU continuation, scanning at most 64,000
+cells per turn under OTP's 16-cells-per-reduction rule. An individual exact
+term comparison remains indivisible, as it is inside OTP's bounded loop.
 
 `benches/lists_search.rs` measures search, delete, subtraction, and key
 mutation through `BifTable::dispatch` for representative list sizes. No-op

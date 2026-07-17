@@ -64,6 +64,14 @@ fn int(t: &dreamvm_term::Term) -> i64 {
     }
 }
 
+fn bool_atom(t: &dreamvm_term::Term) -> bool {
+    match t.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "true" => true,
+        ReprView::Atom(atom) if atom.atom().as_str() == "false" => false,
+        other => panic!("expected boolean atom, got {other:?}"),
+    }
+}
+
 /// The reduction-count delta over a 10x-larger input must grow by a clear
 /// margin for every converted BIF. A flat cost would make the deltas roughly
 /// equal (the loop's own baseline reductions are identical); the proportional
@@ -125,6 +133,61 @@ fn proportional_bif_loop_yields_to_sibling() {
          monopolised the scheduler (pre-Gap-B flat-cost behaviour)",
         int(&e[1])
     );
+}
+
+/// One large `lists:member/2` miss must yield before it returns. Proportional
+/// post-return charging is insufficient: the sibling can place a marker in the
+/// mailbox only when the BIF retains the unvisited tail and resumes it on a
+/// later scheduler turn, as OTP's `BIF_TRAP2` implementation does.
+#[test]
+fn lists_member_slices_interleave_before_the_bif_returns() {
+    let vm = build_vm();
+    let element = dreamvm_term::Term::int(1);
+    let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
+        dreamvm_term::Term::cons(element.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "member_interleave", &[list])
+        .expect("large lists:member/2 miss completes");
+    let values = tuple(&result);
+    assert!(!bool_atom(&values[0]), "the absent member remains a miss");
+    assert!(
+        int(&values[1]) > 0,
+        "the sibling must run before one large lists:member/2 returns; \
+         post-return reduction charging alone leaves this at zero"
+    );
+}
+
+#[test]
+fn yielding_lists_member_preserves_tail_return_and_late_badarg() {
+    let vm = build_vm();
+    let target = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"member_target").expect("valid atom"),
+    );
+    let ordinary = dreamvm_term::Term::int(1);
+    let proper = (0..200_000).fold(
+        dreamvm_term::Term::cons(target.clone(), dreamvm_term::Term::nil()),
+        |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "member_tail",
+            &[target.clone(), proper],
+        )
+        .expect("late member hit completes through tail position");
+    assert!(bool_atom(&result), "the late target is found");
+
+    let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
+        dreamvm_term::Term::cons(ordinary.clone(), tail)
+    });
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "member_catch", &[target, improper])
+        .expect("late improper-tail exception re-enters catch");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
 }
 
 /// A single jiffy activation must yield while its result is still being built.

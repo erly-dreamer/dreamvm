@@ -38,6 +38,7 @@
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
+         member_interleave/1, member_tail/2, member_catch/2,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
          jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
          jiffy_decode_interleave/1, jiffy_decode_tail/1,
@@ -143,6 +144,32 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% A single lists:member/2 miss must itself surrender the scheduler. OTP scans
+%% at most 16 * reductions_left cells before trapping with the unvisited tail.
+%% The Rust test builds List before scheduling this process, so setup work
+%% cannot let the sibling run before the BIF starts.
+member_interleave(List) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    false = lists:member(missing_member, List),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {false, drain_markers(0)}.
+
+%% Tail-position and late-error probes cross several member continuation
+%% slices. They pin ordinary return and exception control flow at completion.
+member_tail(Elem, List) ->
+    lists:member(Elem, List).
+
+member_catch(Elem, List) ->
+    try lists:member(Elem, List) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> caught
     end.
 
 %% A single native encode must itself surrender the scheduler. Post-return

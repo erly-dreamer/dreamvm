@@ -195,9 +195,12 @@ down with tests.
 
 ### BIF cost-model calibration
 
-The current cost model for `lists:member/2` charges roughly
-`len(arg2) / 16`. After optimization, recalibrate the cost against measured
-work so schedulers still preempt long scans correctly.
+`lists:member/2` now reports the cells it actually examines at OTP's
+16-cells-per-reduction rate. It slices long scans after 64,000 cells (4,000
+reductions), retaining the search term and unvisited tail in a process-owned
+continuation. Keep future equality or representation optimizations calibrated
+against that completed-work accounting so long misses remain preemptible and
+early hits do not pay for the unvisited suffix.
 
 Expected upside: indirect. Better reductions accounting helps latency even
 when total throughput is unchanged.
