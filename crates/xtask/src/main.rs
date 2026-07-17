@@ -2424,6 +2424,16 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // layer as dreamvm-native with an acyclic same-layer edge
         // (liveview -> native; nothing depends back).
         ("dreamvm-liveview", 10),
+        // The Tokenboard demo's Rust LiveView (the counter view). Modelled on
+        // a third-party view crate exactly like dreamvm-liveview itself: it
+        // consumes only dreamvm-liveview + dreamvm-native. It CANNOT live in
+        // dreamvm-tokenboard (9): tokenboard -> liveview (10) would be an
+        // upward edge. Nothing in-workspace depends on it; the acceptance
+        // build manifests (`acceptance/*.dream.build.toml`) link it into the
+        // generated Tokenboard executable, which sits outside the layer
+        // graph. Same-layer edges are acyclic:
+        // tokenboard-liveview -> liveview -> native.
+        ("dreamvm-tokenboard-liveview", 10),
     ];
     entries.iter().copied().collect()
 }

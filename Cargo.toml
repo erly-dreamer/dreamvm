@@ -47,6 +47,7 @@ members = [
     "crates/dreamvm-tokenboard",
     "crates/dreamvm-liveview",
     "crates/dreamvm-liveview-macro",
+    "crates/dreamvm-tokenboard-liveview",
     "crates/dreamvm-bif-jiffy",
     "crates/dreamvm-distribution",
     "crates/dreamvm-etf",
