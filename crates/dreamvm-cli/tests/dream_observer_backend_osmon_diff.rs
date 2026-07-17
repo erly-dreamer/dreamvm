@@ -112,6 +112,58 @@ fn run_capped(mut cmd: Command, cap: Duration) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Run a child whose useful output arrives on a periodic cadence and whose
+/// process never exits on its own (DREAM's `etop:start` blocks), killing it
+/// as soon as `marker` has appeared `want` times. The generous cap only
+/// matters under heavy host contention; an idle run exits at the marker, so
+/// raising the cap does not slow the ordinary case the way a flat wall-cap
+/// on a never-exiting child does.
+fn run_until_nth_marker(mut cmd: Command, marker: &str, want: usize, cap: Duration) -> String {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let drain = {
+        let buf = buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.lock().unwrap().extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+    };
+
+    let deadline = Instant::now() + cap;
+    loop {
+        let seen = {
+            let bytes = buf.lock().unwrap();
+            String::from_utf8_lossy(&bytes).matches(marker).count()
+        };
+        let done = match child.try_wait() {
+            Ok(Some(_)) => true,
+            Err(_) => true,
+            Ok(None) => false,
+        };
+        if seen >= want || done || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = drain.join();
+    let out = buf.lock().unwrap().clone();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn line_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
     stdout
         .lines()
@@ -723,12 +775,14 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("DREAM_SCHEDULERS", "1");
     // DREAM's etop:start/{1,2} currently BLOCKS (a runtime divergence from
     // OTP, which returns after spawning the periodic-output process); the
-    // escript never reaches timer:sleep/halt and the cap is what stops it.
-    // The output the test asserts on is produced within the first ~2 s
-    // (etop's interval is 1 s); 8 s is ample even under parallel-suite CPU
-    // contention, and keeps the three invocations (OTP 10 s + DREAM 8 s +
-    // DREAM 8 s = 26 s) inside nextest's 60 s slow-timeout cap.
-    let dream_mem_out = run_capped(dream_mem_cmd, Duration::from_secs(8));
+    // escript never reaches timer:sleep/halt, so the runner must kill it.
+    // Wait for the SECOND report header instead of a flat wall-cap: the
+    // first report is then fully printed, an idle run finishes in ~2 s
+    // (etop's interval is 1 s), and the generous contention cap only pays
+    // when the host is saturated — a flat 8 s cap missed the first report
+    // entirely under full parallel-agent load.
+    let dream_mem_out =
+        run_until_nth_marker(dream_mem_cmd, "nonode@nohost", 2, Duration::from_secs(60));
     check_output("DREAM sort=memory", &dream_mem_out);
 
     // sort=reductions: DREAM must produce valid output.
@@ -749,6 +803,7 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
         .env("DREAM_SCHEDULERS", "1");
-    let dream_reds_out = run_capped(dream_reds_cmd, Duration::from_secs(8));
+    let dream_reds_out =
+        run_until_nth_marker(dream_reds_cmd, "nonode@nohost", 2, Duration::from_secs(60));
     check_output("DREAM sort=reductions", &dream_reds_out);
 }
