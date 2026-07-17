@@ -219,9 +219,10 @@ Per the naming law (`dreamvm` is the binary and Erlang-visible spelling,
   control process rather than a bare BIF; designed when pillar 1/2 is veneered.
 - **ADR-worthiness.** Adding a capability axis to the BIF table is a
   cross-cutting change to a foundation contract (`BifTable`), not a
-  crate-local one. If the capability-filter mechanism is accepted, it should be
-  ratified as an ADR (it changes what "a registered `#[bif]`" guarantees about
-  presence) before implementation. This proposal is the pre-ADR design.
+  crate-local one -- it changes what "a registered `#[bif]`" guarantees about
+  presence. Ratified as [ADR 0036](../decisions/0036-biftable-capability-axis.md)
+  (accepted; per-pillar tags, `BifTable::with_capabilities`, one construction-time
+  capability set); pillar 3 is its first implementation.
 
 ## Relationship to existing docs
 
