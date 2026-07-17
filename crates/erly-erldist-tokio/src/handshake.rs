@@ -110,6 +110,13 @@ pub async fn connect(
         .or_else(|_| {
             // host may be a name, not an IP literal; resolve via std blocking.
             // This is a one-time resolution at connect time, not on the hot path.
+            //
+            // Family-pinned like OTP: `inet_tcp_dist` resolves through
+            // `erl_epmd:address_please(Name, Host, inet)` (`inet_tcp:family()`
+            // is `inet`), so a host whose unspecified-family lookup returns an
+            // IPv6 (possibly link-local) address first must still connect over
+            // IPv4. No IPv4 address is a resolution failure, matching OTP's
+            // `?shutdown` on `inet_getaddr` failure.
             use std::net::ToSocketAddrs;
             (peer.host(), peer_port)
                 .to_socket_addrs()
@@ -118,13 +125,13 @@ pub async fn connect(
                     port: peer_port,
                     source: e,
                 })?
-                .next()
+                .find(SocketAddr::is_ipv4)
                 .ok_or_else(|| DistTokioError::Resolve {
                     host: peer.host().to_owned(),
                     port: peer_port,
                     source: std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
-                        format!("no address found for {}:{}", peer.host(), peer_port),
+                        format!("no IPv4 address found for {}:{}", peer.host(), peer_port),
                     ),
                 })
         })?;

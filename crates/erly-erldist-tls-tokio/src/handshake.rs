@@ -81,6 +81,9 @@ pub async fn connect(
     let peer_addr: SocketAddr = format!("{}:{}", peer.host(), peer_port)
         .parse()
         .or_else(|_| {
+            // Family-pinned like OTP's `inet_tls_dist` (which resolves the
+            // `inet` family exactly like `inet_tcp_dist`); see the plain
+            // `erly-erldist-tokio` handshake for the full rationale.
             use std::net::ToSocketAddrs;
             (peer.host(), peer_port)
                 .to_socket_addrs()
@@ -88,12 +91,12 @@ pub async fn connect(
                     addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
                     source: e,
                 })?
-                .next()
+                .find(SocketAddr::is_ipv4)
                 .ok_or_else(|| TlsDistTokioError::Connect {
                     addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
                     source: std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
-                        format!("no address found for {}:{}", peer.host(), peer_port),
+                        format!("no IPv4 address found for {}:{}", peer.host(), peer_port),
                     ),
                 })
         })
