@@ -7580,7 +7580,7 @@ fn configure_vm_flags(
         collected_flags.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
+        collected_flags.extend(inline_runtime_vm_flags(&args.erl_flags));
     }
 
     let synthetic = erly_config::VmArgs {
@@ -7817,6 +7817,22 @@ fn configure_vm_flags(
     //   +W -> port warning mode on PortTable
     // (NOTE: +t is wired -- applied pre-boot by extract_atom_table_size)
     Ok(())
+}
+
+/// Return the inline flags that belong to the VM runtime itself.
+///
+/// The launcher rewrites terminal `-S` to `++S` so later erlexec-compatible
+/// passes can distinguish it from the scheduler-count `+S` flag. Its module
+/// and arguments are init actions, not VM settings, so do not feed that
+/// private marker to the generic `+`-flag validator. Flags read from an actual
+/// `vm.args` file are intentionally left alone: a literal `++S` there remains
+/// an operator-visible unknown flag.
+fn inline_runtime_vm_flags(tokens: &[String]) -> Vec<erly_config::VmFlag> {
+    erl_flags_to_vm_args(tokens)
+        .flags
+        .into_iter()
+        .filter(|flag| flag.name != "++S")
+        .collect()
 }
 
 /// Probe whether the host's active locale codeset is UTF-8, mirroring OTP's
@@ -16390,6 +16406,21 @@ mod tests {
             "unknown +flag in normal mode must warn-and-continue (Ok), not error: {}",
             result.err().map(|e| e.message).unwrap_or_default()
         );
+    }
+
+    #[test]
+    fn inline_runtime_flags_consume_the_terminal_s_marker_only() {
+        let parsed = inline_runtime_vm_flags(&flags(&[
+            "+ZZunknown",
+            "99",
+            "-noshell",
+            "++S",
+            "runner",
+            "main",
+        ]));
+
+        assert!(parsed.iter().any(|flag| flag.name == "+ZZunknown"));
+        assert!(parsed.iter().all(|flag| flag.name != "++S"));
     }
 
     /// `extract_async_threads` returns the `+A N` value from inline erl_flags.
