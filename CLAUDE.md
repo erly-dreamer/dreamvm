@@ -120,6 +120,8 @@ File OTP issues upstream when differential testing surfaces
 ambiguities or doc gaps. Cite OTP source as authority
 (`~/github/erlang/otp/` and published OTP docs); no fabrication from
 memory or training data. Stay compatible with what BEAM tools expect.
+Track reportable findings in `docs/upstream-issues.md` and surprising
+ecosystem behavior in `docs/upstream-footguns.md`.
 No silent OTP-version drift -- the supported OTP is named in
 `mise.toml` and bumped deliberately with regenerated fixtures. See
 `docs/stewardship/ecosystem-citizenship.md`.

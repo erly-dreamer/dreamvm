@@ -29,6 +29,17 @@ DREAM still needs a defined behavior while an issue is open. Match the
 documented or established behavior unless the maintained limitation explains a
 different temporary result.
 
+Two project-wide registers keep these findings discoverable:
+
+- [Upstream issues](../upstream-issues.md) tracks findings worth reporting,
+  public issue links, and the first supported release containing a fix.
+- [Upstream footguns](../upstream-footguns.md) is the inward-facing checklist
+  for ecosystem behavior likely to surprise another implementer.
+
+Some findings belong in both. Keep the owning scope document and regression
+test focused on DREAM's behavior; put upstream status and cross-project history
+in the issue register.
+
 ## Preserve canonical formats
 
 - ETF uses the tags and encoding rules defined by OTP.

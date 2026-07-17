@@ -143,6 +143,8 @@ observable behavior: a well-shaped set returns `ok`, while raw descriptor
 readback can remain at interface `0` on little-endian hosts. Membership host
 errors are suppressed by the classic driver as well; malformed values and
 socket-family mismatches still return `{error, einval}`.
+The byte order and error-propagation problem is
+[noted for upstream](../upstream-issues.md#otp-inet-ipv6-multicast-if-write).
 
 `gen_udp:connect/3` connects the host datagram socket as well as recording the
 default peer for `send/2`. The host therefore discards datagrams from other
@@ -244,7 +246,8 @@ claims that the behavior is permanently out of scope.
   bytes from an uninitialized output slot and is nondeterministic. DREAM does
   not fabricate that value or claim an exact differential for the named
   getter; raw `IPV6_MULTICAST_IF` reads are deterministic and cover the actual
-  descriptor state.
+  descriptor state. The driver buffer defect is
+  [noted for upstream](../upstream-issues.md#otp-inet-ipv6-multicast-if-read).
 - Several accepted options are not behaviorally complete. `{deliver, port}`
   is reported by `getopts` but delivery keeps the term-message shape;
   `delay_send` and watermark options are not modeled.

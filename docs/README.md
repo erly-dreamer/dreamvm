@@ -62,3 +62,5 @@ paths, and the limitations to check before an evaluation.
 - [Current work](process/plan.md) and [backlog](process/backlog.md)
 - [Working loop](process/loop.md)
 - [Per-crate scope documents](crates/)
+- [Upstream issues](upstream-issues.md) and
+  [ecosystem footguns](upstream-footguns.md)

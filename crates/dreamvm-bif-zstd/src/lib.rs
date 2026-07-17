@@ -63,8 +63,8 @@
 //!   `contentSizeFlag`, `dictIDFlag`, `enableLongDistanceMatching`), even
 //!   immediately after being set `true`. OTP's `get_compress_parameter_nif`
 //!   returns `res ? true : false` on `ZSTD_CCtx_getParameter`'s success code
-//!   (`0`), not the value -- so it is always `false`. DREAM matches this (NO
-//!   SURPRISES). Looks like an upstream bug; worth an OTP issue.
+//!   (`0`), not the value, so it is always `false`. DREAM matches the pinned
+//!   behavior. The likely OTP bug is tracked in `docs/upstream-issues.md`.
 //! - A query of an *unset* integer parameter that libzstd would silently clamp
 //!   on a future set returns the tracked/default value, which is the one narrow
 //!   case the tracked model need not match a live `ZSTD_CCtx_getParameter`.

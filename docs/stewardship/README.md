@@ -26,7 +26,9 @@ in [the backlog](../process/backlog.md), and architectural decisions live in
 - [Test discipline](test-discipline.md) covers real `.beam` fixtures,
   differential oracles, and regression tests.
 - [Ecosystem citizenship](ecosystem-citizenship.md) covers OTP source,
-  upstream issues, canonical formats, and version pins.
+  canonical formats, version pins, the
+  [upstream issue register](../upstream-issues.md), and the
+  [ecosystem footgun checklist](../upstream-footguns.md).
 - [The erly boundary](erly-boundary.md) decides whether a primitive belongs in
   erly or in DREAM's VM assembly.
 

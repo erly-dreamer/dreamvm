@@ -332,8 +332,9 @@ impl CompressCtx {
             // false` where `res` is `ZSTD_CCtx_getParameter`'s *success code*
             // (0), not the value -- so a boolean flag ALWAYS reads back `false`,
             // even right after being set `true`. Verified against the OTP 29
-            // oracle; DREAM matches it (NO SURPRISES) rather than the value one
-            // might expect. (Looks like an upstream bug; worth an OTP issue.)
+            // oracle; DREAM matches the pinned result rather than the value one
+            // might expect. The likely OTP bug is tracked in
+            // `docs/upstream-issues.md`.
             CKind::Flag => ParamGet::Bool(false),
             CKind::Strategy => strategy_to_atom(value),
             CKind::Signed | CKind::Unsigned => ParamGet::Int(i64::from(value)),

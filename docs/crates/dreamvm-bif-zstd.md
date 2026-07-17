@@ -92,8 +92,8 @@ behaviour:
   `dictIDFlag`, `enableLongDistanceMatching`), even right after being set `true`.
   OTP's `get_compress_parameter_nif` returns `res ? true : false` on
   `ZSTD_CCtx_getParameter`'s success code (`0`), not the value -- so it is always
-  `false`. DREAM matches this (NO SURPRISES). Looks like an upstream bug; worth
-  an OTP issue (ecosystem-citizenship).
+  `false`. DREAM matches the pinned behavior. The likely OTP bug is
+  [noted in the upstream register](../upstream-issues.md#otp-zstd-boolean-parameter-readback).
 - A query of an *unset* integer parameter that libzstd would silently clamp on a
   future set returns the tracked/default value -- the one narrow case the tracked
   model need not match a live `ZSTD_CCtx_getParameter`.

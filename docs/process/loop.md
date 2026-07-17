@@ -34,6 +34,8 @@ the narrowest durable owner:
 | Crate-specific limitation or deferred work | The crate's [scope document](../crates/) |
 | Durable architectural decision | An [ADR](../decisions/) |
 | Compatibility evidence or invariant | The owning design, stewardship, or scope document |
+| Upstream bug or documentation gap | [Upstream issues](../upstream-issues.md) and the owning scope or test |
+| Surprising ecosystem behavior | [Upstream footguns](../upstream-footguns.md) |
 
 Git history owns completed chronology. Do not leave `DONE` entries, status
 diaries, commit hashes, or old implementation phases in maintained docs.

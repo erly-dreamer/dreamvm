@@ -1,0 +1,120 @@
+# Upstream issues
+
+This register collects findings that DREAM should report to an upstream
+project. Keep an entry after it is filed so maintainers can find the public
+discussion and the compatibility behavior DREAM carries. Remove it only after
+the fix ships in a release DREAM supports and no compatibility work remains.
+
+Each entry has one of these statuses:
+
+- `noted` -- reduced and worth reporting, but no public issue is linked yet;
+- `filed: URL` -- reported upstream; or
+- `fixed: release` -- fixed in a released upstream version.
+
+Surprising behavior that downstream code must account for, including behavior
+that is not an upstream bug, belongs in
+[Upstream footguns](upstream-footguns.md). Some findings belong in both files.
+
+## Erlang/OTP
+
+<a id="otp-zstd-boolean-parameter-readback"></a>
+
+### `zstd:get_parameter/2` always reports `false` for boolean compression parameters
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/zstd_nif.c`
+- **Found while:** implementing the OTP 29 zstd NIF surface.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`get_compress_parameter_nif` passes an output pointer named `value` to
+`ZSTD_CCtx_getParameter`. After checking for an error, its boolean-parameter
+branches return `res ? true : false`. A successful libzstd call returns zero in
+`res`, so `checksumFlag`, `contentSizeFlag`, `dictIDFlag`, and
+`enableLongDistanceMatching` all read back as `false`, including immediately
+after being set to `true`.
+
+The boolean branches should test `value`, as the integer and strategy branches
+already do. A small reproducer is:
+
+```erlang
+{ok, C0} = zstd:context(compress),
+ok = zstd:set_parameter(C0, checksumFlag, true),
+false = zstd:get_parameter(C0, checksumFlag).
+```
+
+DREAM matches the pinned behavior because ordinary OTP bytecode can observe
+it. The regression proof is
+[`dream_get_parameter_matches_otp_29`](../crates/dreamvm-test/tests/zstd_diff.rs);
+the compatibility implementation is documented in the
+[`dreamvm-bif-zstd` scope](crates/dreamvm-bif-zstd.md#get_parameter2-fidelity-otp-29-oracle-verified).
+
+No public issue URL was found when this register was created. The earlier
+compatibility-matrix claim that it had been filed was therefore removed.
+
+<a id="otp-inet-ipv6-multicast-if-write"></a>
+
+### Classic `inet_drv` byte-swaps IPv6 `multicast_if` and hides a rejected write
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/drivers/common/inet_drv.c`
+- **Found while:** adding classic IPv6 UDP multicast support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1 on little-endian Linux
+
+The `UDP_OPT_MULTICAST_IF` branch of `inet_set_opts` applies `sock_htonl` to
+the interface index for both IPv4 and IPv6. IPv4 uses a network-order address;
+`IPV6_MULTICAST_IF` expects an unsigned interface index in host byte order.
+On a little-endian host, a valid index such as loopback's `1` becomes
+`0x01000000`, and the kernel rejects it.
+
+This option keeps the driver's default `propagate = 0`, so the rejected
+`setsockopt` does not make `inet:setopts/2` fail. The call returns `ok` while a
+raw `IPV6_MULTICAST_IF` read remains unchanged:
+
+```erlang
+{ok, Index} = net:if_name2index("lo"),
+{ok, Socket} = gen_udp:open(0, [inet6, {active, false}]),
+ok = inet:setopts(Socket, [{multicast_if, Index}]),
+{ok, [{raw, 41, 17, <<0,0,0,0>>}]} =
+    inet:getopts(Socket, [{raw, 41, 17, 4}]).
+```
+
+The source fix should leave the IPv6 index in host order and propagate a
+failed write. DREAM currently preserves the pinned public result and raw
+descriptor state. The behavior is pinned by the
+[classic IPv6 multicast differential](../crates/dreamvm-cli/tests/dream_inet_udp_ipv6_multicast_diff.rs).
+
+<a id="otp-inet-ipv6-multicast-if-read"></a>
+
+### Classic `inet_drv` writes the IPv6 `multicast_if` getter result outside its returned slot
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/drivers/common/inet_drv.c`
+- **Found while:** adding classic IPv6 UDP multicast support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`inet_fill_opts` initially reserves the normal five-byte option result. The
+special `UDP_OPT_MULTICAST_IF` branch needs nine bytes: the option tag, a
+four-byte address-family value, and a four-byte interface value. It calls
+`PLACE_FOR(4, ptr)` before writing the family. That macro moves `ptr` to the
+newly appended space, so the original four-byte value slot is left untouched.
+The branch then writes the interface value beyond `dest_used` and returns
+without advancing the cursor.
+
+The result contains untouched bytes where the decoder expects the family and
+omits the interface bytes that were written past the returned range. The
+public named getter is consequently not a reliable description of the socket:
+
+```erlang
+{ok, Socket} = gen_udp:open(0, [inet6, {active, false}]),
+inet:getopts(Socket, [multicast_if]).
+```
+
+The likely fix is to write the family into the already reserved value slot,
+then reserve and advance across the additional four-byte interface slot.
+DREAM does not synthesize the corrupted result. Its compatibility differential
+uses the raw socket option for deterministic descriptor evidence and documents
+the named-getter limitation in the
+[`dreamvm-bif-inet` scope](crates/dreamvm-bif-inet.md#classic-inet-behavior).

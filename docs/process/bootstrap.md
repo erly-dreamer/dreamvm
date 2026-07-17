@@ -71,6 +71,10 @@ session log in the plan.
 - [Rust interop](../rust-interop/README.md): native SDK and Rust/BEAM boundary.
 - [Working loop](loop.md): implement, verify, route findings, and commit.
 - [Orchestration](orchestration.md): parallel worktree and integration rules.
+- [Upstream issues](../upstream-issues.md): findings to report or follow
+  upstream.
+- [Upstream footguns](../upstream-footguns.md): surprising ecosystem behavior
+  to audit when touching the same surface.
 
 When context becomes uncertain, re-read the owning source, scope document, or
 ADR. A quick check is cheaper than carrying a guessed invariant into code.
