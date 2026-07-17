@@ -2075,17 +2075,36 @@ fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
 
 /// Attempt one non-blocking read on the stream's read half.
 ///
-/// `Length == 0` does a single `try_read` (return whatever is available);
-/// `Length > 0` loops `try_read` accumulating until `want` bytes are collected
-/// or the socket would block. A failed `try_lock` (a concurrent reader, e.g. an
+/// `Length == 0` does a single read (return whatever is available);
+/// `Length > 0` loops, accumulating until `want` bytes are collected or the
+/// socket would block. A failed `try_lock` (a concurrent reader, e.g. an
 /// in-flight readiness wait) is treated as would-block.
+///
+/// Reads issue a raw recv(2) on a dup of the stream's fd instead of tokio's
+/// `try_read`: `try_read` consults tokio's cached readiness and can report
+/// `WouldBlock` without issuing the syscall while data (or the EOF from a
+/// peer `shutdown`) is already queued in the kernel — observed as a spurious
+/// `{error,timeout}` where OTP reports `{error,closed}` in the shutdown
+/// differential. The dup'd fd shares the O_NONBLOCK status flag, so an empty
+/// buffer still returns `WouldBlock` immediately.
 fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> ReadNow {
+    use std::io::Read;
+    use std::os::fd::AsFd;
     let Ok(g) = rd.try_lock() else {
         return ReadNow::WouldBlock(Vec::new());
     };
+    let mut direct = match g
+        .as_ref()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::net::TcpStream::from)
+    {
+        Ok(stream) => stream,
+        Err(_) => return ReadNow::Closed,
+    };
     if want == 0 {
         let mut buf = vec![0u8; 65536];
-        return match g.try_read(&mut buf) {
+        return match direct.read(&mut buf) {
             Ok(0) => ReadNow::Closed,
             Ok(n) => {
                 buf.truncate(n);
@@ -2099,7 +2118,7 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
     let mut tmp = vec![0u8; want];
     loop {
         let remaining = want - out.len();
-        match g.try_read(&mut tmp[..remaining]) {
+        match direct.read(&mut tmp[..remaining]) {
             Ok(0) => return ReadNow::Closed,
             Ok(n) => {
                 out.extend_from_slice(&tmp[..n]);
@@ -2326,7 +2345,25 @@ pub fn bif_ps_recvfrom_4(
         .expect("socket counters poisoned")
         .read_tries += 1;
     let mut buf = vec![0u8; want.max(1)];
-    match udp.try_recv_from(&mut buf) {
+    // The first attempt is a raw recvfrom(2), like OTP's: tokio's
+    // `try_recv_from` consults its cached readiness and can report
+    // `WouldBlock` without issuing the syscall while the datagram already
+    // sits in the kernel buffer (the readiness edge races the reactor;
+    // observed as a spurious {error,timeout} in the zero-deadline
+    // differential, with strace showing no recvfrom(2) issued at all). The
+    // send side already makes its first attempt a direct syscall for the
+    // same reason. The dup'd fd shares the O_NONBLOCK status flag, so an
+    // empty buffer still returns `WouldBlock` immediately; the dup also
+    // keeps this path in safe Rust, unlike socket2's uninitialized-buffer
+    // receive API.
+    let direct = {
+        use std::os::fd::AsFd;
+        udp.as_fd()
+            .try_clone_to_owned()
+            .map(std::net::UdpSocket::from)
+            .and_then(|s| s.recv_from(&mut buf))
+    };
+    match direct {
         Ok((n, src)) => {
             slot.counters
                 .lock()
