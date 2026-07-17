@@ -371,6 +371,15 @@ flake means the isolation is incomplete.
 - Store `trace:system/3` monitor settings per trace session. The session-taking
   monitor BIFs now validate live handles, but their settings still share the
   VM's legacy monitor store.
+- Make `cargo xtask gen-fixtures` crash-safe: the mismatched-module path
+  deletes the target `.beam` before recompiling, so a mid-sweep failure (a
+  transient `mise exec -- erlc` exec error under load has been observed)
+  leaves a tracked fixture deleted without a replacement. Compile to a temp
+  path and swap on success, and let one fixture's transient failure retry
+  or skip-and-report instead of aborting the sweep with the tree mutated.
+- Keep `just gate`'s SDK-consumer and lint steps from mutating example
+  `Cargo.lock` files in the worktree; agents currently have to restore the
+  churn by hand to keep commits clean.
 - Continue moving CLI tests to `tests/support` when touching them; do not run a
   risky bulk rewrite. Replace its raw `PathBuf` temp-directory helper with a
   self-cleaning guard and migrate callers.
