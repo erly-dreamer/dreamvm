@@ -4183,6 +4183,13 @@ impl Scheduler {
     /// `sleep` span can be timed around it without threading a guard through
     /// the early returns.
     fn do_park_until_next_timer(&mut self, deadline: u64) -> bool {
+        // Pillar-3 timeout compression: if compression mode is engaged and no
+        // real async I/O is pending, jump virtual now straight to this deadline
+        // instead of sleeping toward it, so the timer fires on the next loop
+        // trip. Inert on a production VM.
+        if self.compress_idle_virtual_clock() {
+            return true;
+        }
         let now = dreamvm_timer::now_ms();
         if deadline > now {
             // Bounded sleep until the nearest deadline. Cap the per-iteration
@@ -4341,6 +4348,15 @@ impl Scheduler {
     /// msacc `sleep` span can be timed around it without threading a guard
     /// through the early return.
     fn do_park_for_io(&mut self, max_wait_ms: u64) {
+        // Pillar-3 timeout compression: if this VM's virtual clock is in
+        // compression mode and a future timer is the only thing keeping the
+        // scheduler idle, jump virtual now to that deadline and return at once
+        // so the caller re-drives and fires it, instead of parking. Inert on a
+        // production VM (one relaxed atomic load).
+        if self.compress_idle_virtual_clock() {
+            return;
+        }
+
         // An idle worker can park here while waiting for a cross-scheduler
         // signal (a send/link/monitor/exit from a process on
         // another scheduler routed onto this scheduler's inbox). Wake on the

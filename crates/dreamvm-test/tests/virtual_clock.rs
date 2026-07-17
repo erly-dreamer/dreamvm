@@ -32,6 +32,25 @@ start(Sink) ->\n\
         receive after 30000 -> Sink ! {heartbeat_timeout, 1} end\n\
     end).\n";
 
+/// The number of retry attempts the compression dogfood's worker makes.
+const RETRY_ATTEMPTS: i64 = 10;
+
+/// A retry worker that waits a 30-second backoff between attempts and, after
+/// exhausting them, reports how many it made. In real time this is
+/// `RETRY_ATTEMPTS * 30 s` of pure sleeping -- the canonical CI-flaky timeout
+/// test. Under timeout compression the whole loop resolves in milliseconds with
+/// no explicit `advance`: each `timer:sleep` (a compiled `receive ... after`)
+/// fires the instant the VM would otherwise sit idle waiting for it.
+const RETRY_WORKER: &str = "-module(retry_worker).\n\
+-export([start/2]).\n\
+start(Sink, Attempts) ->\n\
+    spawn(fun() -> attempt(Sink, Attempts, 0) end).\n\
+attempt(Sink, 0, Made) ->\n\
+    Sink ! {exhausted, Made};\n\
+attempt(Sink, Left, Made) ->\n\
+    timer:sleep(30000),\n\
+    attempt(Sink, Left - 1, Made + 1).\n";
+
 #[test]
 fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
     // The monitor is compiled bytecode, so the OTP code path must resolve. Skip
@@ -87,6 +106,54 @@ fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
     assert!(
         elapsed < Duration::from_secs(5),
         "advancing a 30s virtual timeout should fire in ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn timeout_compression_collapses_a_retry_loop_of_backoffs_to_milliseconds() {
+    let mut vm = match Vm::with_otp() {
+        Ok(vm) => vm,
+        Err(TestVmError::NoOtpRoot) => {
+            eprintln!("SKIP: no OTP root");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    vm.load_erl(RETRY_WORKER).expect("compile the retry worker");
+    let vm = LiveVm::start_with_virtual_clock(vm);
+    let clock = vm.clock().expect("VM started virtual-clock capable");
+    let sink = vm.sink();
+
+    // Engage compression: an idle scheduler jumps virtual now to the next timer
+    // deadline, so every backoff fires immediately -- no explicit advance, no
+    // per-attempt synchronization.
+    clock.compress();
+    assert!(clock.is_compressing());
+
+    let started = Instant::now();
+    vm.eval_erl_with(
+        "retry_worker:start(Sink, Attempts).",
+        &[
+            ("Sink", Term::atom(sink.clone())),
+            ("Attempts", Term::int(RETRY_ATTEMPTS)),
+        ],
+        Duration::from_secs(5),
+    )
+    .expect("start the retry worker");
+
+    // The worker sleeps RETRY_ATTEMPTS * 30 s of virtual time in total; with
+    // compression it reports exhaustion in milliseconds.
+    let (tag, made): (erly_symbols::Atom, i64) = vm.assert_received_within(Duration::from_secs(5));
+    let elapsed = started.elapsed();
+
+    assert_eq!(tag.as_str(), "exhausted");
+    assert_eq!(made, RETRY_ATTEMPTS, "every backoff attempt must have run");
+    // Real-time proof: RETRY_ATTEMPTS * 30 s of virtual sleeping resolved far
+    // under a single backoff. The bound is generous for CI; the real figure is
+    // milliseconds.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "compressing {RETRY_ATTEMPTS} x 30s backoffs should finish in ms, took {elapsed:?}"
     );
 }
 

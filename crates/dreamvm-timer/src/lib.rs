@@ -489,6 +489,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 pub struct VirtualClock {
     enabled: AtomicBool,
     mono_ns: AtomicI64,
+    /// Timeout-compression mode (testing-experience pillar 3). When set (and the
+    /// clock enabled), an idle scheduler jumps virtual now straight to the next
+    /// timer deadline instead of parking, so a retry loop's sleeps collapse to
+    /// milliseconds with no explicit `advance`. Off by default; a production VM
+    /// never sets it.
+    compression: AtomicBool,
 }
 
 impl Default for VirtualClock {
@@ -505,6 +511,7 @@ impl VirtualClock {
         Self {
             enabled: AtomicBool::new(false),
             mono_ns: AtomicI64::new(0),
+            compression: AtomicBool::new(false),
         }
     }
 
@@ -543,8 +550,36 @@ impl VirtualClock {
     }
 
     /// Restore real time: subsequent reads fall through to the monotonic epoch.
+    /// Also leaves compression mode.
     pub fn unfreeze(&self) {
+        self.compression.store(false, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
+    }
+
+    /// Whether timeout-compression mode is engaged.
+    #[must_use]
+    pub fn is_compression_enabled(&self) -> bool {
+        self.compression.load(Ordering::Acquire)
+    }
+
+    /// Enable or disable timeout-compression mode. Compression is only
+    /// meaningful while the clock is enabled ([`freeze`](Self::freeze)); the
+    /// test-side verb freezes first.
+    pub fn set_compression(&self, on: bool) {
+        self.compression.store(on, Ordering::Release);
+    }
+
+    /// Jump virtual monotonic time forward to `target_ms` (absolute monotonic
+    /// milliseconds) if it lies ahead of the current value. Returns whether the
+    /// clock moved. Monotonic: it never rewinds, so a concurrent
+    /// [`advance`](Self::advance) cannot be undone.
+    ///
+    /// This is the timeout-compression primitive: the scheduler calls it to
+    /// skip idle virtual time straight to the next timer deadline.
+    pub fn advance_to_mono_ms(&self, target_ms: u64) -> bool {
+        let target_ns = (target_ms as i64).saturating_mul(1_000_000);
+        let prev = self.mono_ns.fetch_max(target_ns, Ordering::AcqRel);
+        target_ns > prev
     }
 }
 
@@ -682,6 +717,38 @@ mod virtual_clock_tests {
         let a = now_ns();
         let b = now_ns();
         assert!(b >= a);
+    }
+
+    #[test]
+    fn advance_to_mono_ms_jumps_forward_and_reports_movement() {
+        let _guard = Installed;
+        let clock = Arc::new(VirtualClock::new());
+        set_virtual_clock(Arc::clone(&clock));
+        clock.freeze();
+        let base_ms = now_ms();
+        let target_ms = base_ms + 30_000;
+
+        // A forward jump moves the clock and reports that it did.
+        assert!(clock.advance_to_mono_ms(target_ms));
+        assert_eq!(now_ms(), target_ms);
+
+        // A target at or behind the current value is a no-op that never rewinds.
+        assert!(!clock.advance_to_mono_ms(target_ms));
+        assert!(!clock.advance_to_mono_ms(base_ms));
+        assert_eq!(now_ms(), target_ms);
+    }
+
+    #[test]
+    fn compression_flag_toggles_and_unfreeze_clears_it() {
+        let clock = VirtualClock::new();
+        assert!(!clock.is_compression_enabled());
+        clock.freeze();
+        clock.set_compression(true);
+        assert!(clock.is_compression_enabled());
+        // Leaving the freeze also leaves compression.
+        clock.unfreeze();
+        assert!(!clock.is_compression_enabled());
+        assert!(!clock.is_enabled());
     }
 }
 

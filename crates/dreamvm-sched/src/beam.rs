@@ -144,8 +144,26 @@ impl TestClock {
     }
 
     /// Release the freeze: time reads resume from the real OS monotonic clock.
+    /// Also leaves timeout-compression mode.
     pub fn unfreeze(&self) {
         self.clock.unfreeze();
+        self.wake.notify_one();
+    }
+
+    /// Engage timeout-compression mode: freeze time (if it was running), then
+    /// let an idle scheduler jump virtual now straight to the next timer
+    /// deadline. A retry loop that sleeps 30 s per attempt collapses to
+    /// milliseconds with no explicit [`advance`](Self::advance) call -- every
+    /// `receive ... after` and `timer:sleep` fires the instant the VM would
+    /// otherwise sit idle waiting for it.
+    ///
+    /// Compression only skips time while the VM is genuinely idle: an in-flight
+    /// async-I/O trap, an armed socket, or an open port suspends it, so a test
+    /// mixing real I/O with virtual time never skips the time that I/O waits on.
+    /// [`unfreeze`](Self::unfreeze) leaves compression and restores real time.
+    pub fn compress(&self) {
+        self.clock.freeze();
+        self.clock.set_compression(true);
         self.wake.notify_one();
     }
 
@@ -153,6 +171,12 @@ impl TestClock {
     #[must_use]
     pub fn is_frozen(&self) -> bool {
         self.clock.is_enabled()
+    }
+
+    /// Whether timeout-compression mode is engaged on this VM.
+    #[must_use]
+    pub fn is_compressing(&self) -> bool {
+        self.clock.is_compression_enabled()
     }
 }
 
@@ -2481,6 +2505,47 @@ impl Scheduler {
         } else {
             Err(ClockCapabilityError)
         }
+    }
+
+    /// Pillar-3 timeout compression: when this VM's virtual clock is in
+    /// compression mode and the scheduler is idle with a future timer as the
+    /// only pending work, jump virtual now to that timer's deadline so it fires
+    /// on the next slot. A retry loop's `receive ... after` / `timer:sleep`
+    /// waits collapse to milliseconds with no explicit `advance`.
+    ///
+    /// Returns `true` when it moved the clock, so the caller re-drives instead
+    /// of parking. A no-op (`false`) unless compression is engaged on this VM
+    /// (so a production VM pays only one relaxed atomic load at its idle-park
+    /// boundary), and never while a real async-I/O source is pending -- an
+    /// in-flight trap, an armed socket, or an open port -- because compressing
+    /// then would skip the wall-clock time that operation is waiting on.
+    ///
+    /// Called at the Drained park decision, where an empty run queue is already
+    /// established, so the only reason to sit idle is a future timer.
+    pub fn compress_idle_virtual_clock(&mut self) -> bool {
+        if !self
+            .env
+            .vm_registries
+            .virtual_clock
+            .is_compression_enabled()
+        {
+            return false;
+        }
+        // A real async-I/O completion is tied to wall-clock time, so leave
+        // virtual time where it is until that work drains.
+        if self.has_pollable_traps()
+            || self.env.socket_delivery_registry.registration_count() > 0
+            || !self.io.port_table.is_empty()
+        {
+            return false;
+        }
+        let Some(deadline) = self.kernel.table.next_timer_deadline() else {
+            return false;
+        };
+        self.env
+            .vm_registries
+            .virtual_clock
+            .advance_to_mono_ms(deadline)
     }
 
     /// Clone this scheduler's per-priority run-queue steal handles.

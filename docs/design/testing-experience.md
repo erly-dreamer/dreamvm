@@ -328,18 +328,18 @@ deadline (that would wait wall-clock seconds for time that is frozen). It caps
 the nap so the scheduler re-checks virtual now shortly after an `advance` (see
 the status note below for how this and the daemon idle path each stay bounded).
 
-Timeout compression (parked timers fire immediately once every process is idle)
-is a **follow-up increment**: at the `Drained` + `park_until_next_timer` point,
-a compression-mode virtual clock advances `mono_ns` straight to the next
-deadline instead of parking. It is deferred only to keep the first increment
-cohesive; freeze/advance already deliver the deterministic-timeout dogfood.
+Timeout compression (parked timers fire immediately once every process is idle):
+at the `Drained` park decision, a compression-mode virtual clock advances
+`mono_ns` straight to the next timer deadline instead of parking, so a retry
+loop's backoffs collapse to milliseconds with no explicit `advance`. Landed as
+a second increment on the freeze/advance verbs (see the status note below).
 
 Production VMs are unaffected: no virtual clock is installed, the thread-local is
 absent, every time read takes its current OS path, and the surface does not
 exist for pure-BEAM code. Capability-gated at VM construction, exactly like the
 other pillars.
 
-#### Status: clock seam + freeze/advance verbs + dogfood landed
+#### Status: clock seam + verbs + timeout compression + dogfoods landed
 
 The `dreamvm-timer` clock seam (the injectable per-VM monotonic source wired
 through every time reader) landed first. On top of it:
@@ -352,8 +352,19 @@ through every time reader) landed first. On top of it:
   it yields a typed `ClockCapabilityError` from `Vm::test_clock` /
   `LiveVm::clock`, so the surface is unreachable from production or pure-BEAM.
 - **Verbs.** `TestClock` (the Rust analogue of `DreamVM.Test.Clock`) exposes
-  `freeze` / `advance(Duration)` / `unfreeze`; each routes its wake through the
-  scheduler-owned `sched_inbox_notify`.
+  `freeze` / `advance(Duration)` / `unfreeze` / `compress`; each routes its wake
+  through the scheduler-owned `sched_inbox_notify`.
+- **Timeout compression.** `TestClock::compress` engages a mode where an idle
+  scheduler (empty run queue) jumps virtual now straight to the next timer
+  deadline instead of parking -- `Scheduler::compress_idle_virtual_clock`,
+  called at the top of both park bodies (`do_park_for_io` for the daemon drive,
+  `do_park_until_next_timer` for the synchronous drive). A retry loop's 30 s
+  backoffs collapse to milliseconds with no explicit `advance` and no
+  per-attempt synchronization. It is suspended -- falling back to a normal park
+  -- whenever a real async-I/O source (an in-flight trap, an armed socket, or an
+  open port) is pending, so a test mixing real I/O with virtual time never skips
+  the wall-clock time that I/O waits on. `unfreeze` leaves the mode. Production
+  VMs pay one relaxed atomic load at their idle-park boundary and never engage.
 - **Park path.** The synchronous run-loop drive (`run` / `run_entry` ->
   `do_park_until_next_timer`, used by `Vm::run_scheduled` and boot-eval) caps
   its nap at a couple ms whenever an enabled virtual clock is installed, so it
@@ -361,20 +372,24 @@ through every time reader) landed first. On top of it:
   virtual deadline. The daemon/host-runtime drive already re-drives on its 1 ms
   idle-park backstop, so it needs no separate cap. Production VMs
   (`virtual_clock_enabled()` false) keep their exact real-deadline sleep.
-- **Dogfood.** `dreamvm-test/tests/virtual_clock.rs` freezes time, starts a
-  compiled monitor that parks on a 30-second `receive ... after`, proves the
-  timeout is held while frozen, then advances across the deadline and observes
-  it fire -- deterministically, in ~ms rather than 30 s.
+- **Dogfoods.** `dreamvm-test/tests/virtual_clock.rs`: (1) freeze/advance --
+  freezes time, starts a compiled monitor that parks on a 30-second `receive
+  ... after`, proves the timeout is held while frozen, then advances across the
+  deadline and observes it fire; (2) compression -- a compiled retry worker
+  that backs off 30 s between ten attempts reports exhaustion in milliseconds
+  under `compress`, with no explicit `advance`. Both deterministic, ~ms rather
+  than tens of seconds.
 
 One footgun surfaced and is worth recording: only a *bytecode* `receive ...
-after` reads virtual now through the seam. An interpreted `erl_eval`
-receive-after (and any external call that yields between an announcement send
-and the arm, e.g. `timer:sleep`) does not park deterministically at a virtual
-deadline, so the dogfood uses a compiled fixture whose `Sink ! armed` and
-`receive ... after` sit in one uninterrupted slot. This keeps the handshake a
-message fence, not a wall-clock settle.
-
-Timeout compression (below) remains the open follow-up.
+after` (or `timer:sleep`) arms a wheel timer that virtual now governs. An
+interpreted `erl_eval` receive-after does not, so it neither parks at a virtual
+deadline nor compresses. Both dogfoods therefore drive a compiled fixture. For
+the freeze/advance dogfood there is a second reason: an external call that
+yields between an announcement send and the arm (e.g. `timer:sleep`) can land
+the arm after the manual `advance`, so that fixture keeps `Sink ! armed` and
+its `receive ... after` in one uninterrupted slot -- a message fence, not a
+wall-clock settle. Compression sidesteps that race entirely: it advances to
+whatever deadline is armed, so it needs no arm/advance ordering.
 
 ### 4. Determinism and seed replay
 
