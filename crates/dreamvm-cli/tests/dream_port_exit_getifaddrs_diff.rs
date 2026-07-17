@@ -19,25 +19,49 @@
 //! DREAM sockets are `Resource` handles, so the default `inet` backend's
 //! `prim_inet:getifaddrs(Socket)` (`prim_inet.erl:1108`, guards `is_port`)
 //! raises a `function_clause`. DREAM shadows `inet:getifaddrs/0` with a native
-//! `getifaddrs(3)` walk. Because both DREAM and OTP enumerate the SAME host in
-//! the same test, the full `{ok, [{Ifname, Ifopts}]}` term is compared
-//! line-exact (interface names, flags, and the host's actual addresses).
+//! `getifaddrs(3)` walk. Both DREAM and OTP enumerate the SAME host, so the full
+//! `{ok, [{Ifname, Ifopts}]}` term -- interface names, flags, and the host's
+//! actual addresses -- is compared exactly.
 //!
-//! ## Why `#[ignore]`
+//! ## Load robustness: the `getifaddrs` host-state window
 //!
-//! Each run boots DREAM's full OTP runtime and the pinned OTP oracle -- too slow
-//! for the default inner loop. Run explicitly with:
+//! The reference (OTP) and DREAM legs are two SEPARATE subprocess runs, and the
+//! OTP leg is captured BEFORE DREAM's leg. DREAM's leg boots the full OTP
+//! runtime, which takes ~13s idle and stretches toward the 60s wall cap under a
+//! saturated parallel-agent sweep. `getifaddrs` reads LIVE host interface state,
+//! and a real host mutates that state on its own schedule: dynamic global IPv6
+//! addresses carry finite RA lifetimes (this dev host has one with
+//! `preferred_lft` ~260s), Wi-Fi interfaces flap `up`/`running`, and addresses
+//! are added/removed by the OS. When such a change lands in the widening gap
+//! between the OTP capture and the DREAM capture, the raw `getifaddrs` line
+//! differs even though DREAM's shim is byte-correct -- it faithfully reports the
+//! host at ITS capture instant, which is simply a later instant than OTP's. This
+//! is a host race, not a DREAM divergence and not an internal probe timeout
+//! (proven: mutating `lo`'s address set between the two captures diverges ONLY
+//! the `getifaddrs` line; every deterministic probe still matches).
 //!
-//! ```text
-//! cargo test -p dreamvm-cli --test dream_port_exit_getifaddrs_diff -- --ignored
-//! ```
+//! The fix keeps the comparison exact without a widened assertion or a retry:
+//! DREAM's `getifaddrs` capture must exactly equal the host state at SOME instant
+//! inside the DREAM window, and OTP brackets that window with a second, cheap
+//! `getifaddrs`-only capture taken right AFTER the DREAM leg. DREAM's line must
+//! equal the before-capture or the after-capture exactly. When the host was
+//! stable (before == after, the common case) this reduces to the original exact
+//! full-term equality; a genuine DREAM getifaddrs bug matches neither bracket and
+//! still fails. Every non-`getifaddrs` probe is compared line-exact and reports a
+//! truncated DREAM transcript distinctly (`assert_result_lines_match`).
+//!
+//! ## Cost
+//!
+//! Each run boots DREAM's full OTP runtime and the pinned OTP oracle -- slow
+//! (~66s under load), but `#[ignore]` was lifted (family 1F) so it runs in the
+//! default `nextest` sweep; nextest's per-test process bounds it.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use support::{TempFile, tempfile};
+use support::{TempFile, assert_result_lines_match, tempfile};
 
 // ---------------------------------------------------------------------------
 // Harness helpers
@@ -101,16 +125,28 @@ fn write_escript(tag: &str, body: &str) -> TempFile {
     tempfile(&format!("port-getifaddrs-{tag}"), ".escript", body)
 }
 
-/// Keep only deterministic `tag=value` lines (lines containing `=`).
-fn probe_lines(stdout: &str) -> String {
-    let mut out = String::new();
-    for line in stdout.lines() {
-        if line.contains('=') {
-            out.push_str(line);
-            out.push('\n');
+/// Keep only the `tag=value` result lines (lines containing `=`), in order.
+fn probe_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|line| line.contains('='))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The single `getifaddrs=...` result line (the only host-volatile probe), and
+/// the remaining deterministic probes, split out for separate treatment.
+fn split_getifaddrs(lines: &[String]) -> (Option<String>, Vec<String>) {
+    let mut getifaddrs = None;
+    let mut rest = Vec::new();
+    for line in lines {
+        if line.starts_with("getifaddrs=") {
+            getifaddrs = Some(line.clone());
+        } else {
+            rest.push(line.clone());
         }
     }
-    out
+    (getifaddrs, rest)
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Run {
@@ -174,6 +210,25 @@ main(_) ->
     halt(0).
 "#;
 
+/// `getifaddrs`-only probe, printed in the exact same `getifaddrs=~0tp` shape as
+/// the battery's line. Run on OTP right after the DREAM leg to bracket the host
+/// state that DREAM observed during its (load-stretched) window.
+const GIFA_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+main(_) ->
+    io:format("getifaddrs=~0tp~n", [inet:getifaddrs()]),
+    halt(0).
+"#;
+
+/// Extract the single `getifaddrs=...` line from a probe's stdout.
+fn getifaddrs_from(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find(|line| line.starts_with("getifaddrs="))
+        .map(str::to_string)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -224,9 +279,58 @@ fn port_exit_and_getifaddrs_match_otp() {
     );
     let dream_lines = probe_lines(&dream_run.stdout);
 
+    // Bracket the DREAM window: capture the host's `getifaddrs` again on OTP,
+    // right after the DREAM leg. DREAM read the host at some instant between
+    // `otp_run` (before) and this capture (after), so DREAM's `getifaddrs` must
+    // equal one of the two bracket states exactly. When the host held still
+    // (before == after, the common case) this is the original exact full-term
+    // equality; when the host mutated during the load-stretched window, it
+    // accepts the equally-valid later snapshot -- without a retry or a widened
+    // per-row assertion.
+    let gifa_script = write_escript("gifa-after", GIFA_PROBE);
+    let gifa_after_run = run_otp(&otp_root, &gifa_script);
+    assert!(
+        !gifa_after_run.timed_out,
+        "OTP getifaddrs bracket probe timed out; stderr:\n{}",
+        gifa_after_run.stderr
+    );
     assert_eq!(
-        dream_lines, otp_lines,
-        "DREAM port_close / getifaddrs output diverged from OTP 29.0.1.\n\
-         --- OTP ---\n{otp_lines}\n--- DREAM ---\n{dream_lines}"
+        gifa_after_run.code, 0,
+        "OTP getifaddrs bracket probe failed; stderr:\n{}\nstdout:\n{}",
+        gifa_after_run.stderr, gifa_after_run.stdout
+    );
+
+    let (otp_gifa_before, otp_rest) = split_getifaddrs(&otp_lines);
+    let (dream_gifa, dream_rest) = split_getifaddrs(&dream_lines);
+    let otp_gifa_after = getifaddrs_from(&gifa_after_run.stdout);
+
+    // Every deterministic probe must match line-exact; a shorter DREAM side is
+    // reported as a truncation (self-truncation signature under load) rather than
+    // an unreadable bare list diff.
+    assert_result_lines_match(
+        &dream_rest,
+        &otp_rest,
+        &dream_run.stderr,
+        "port_close / lo structural probes",
+    );
+
+    // The host-volatile `getifaddrs` line must equal the host state at some
+    // instant inside the DREAM window, which OTP brackets.
+    let otp_gifa_before = otp_gifa_before.expect("OTP battery emitted no getifaddrs line");
+    let dream_gifa = dream_gifa.expect("DREAM battery emitted no getifaddrs line");
+    let otp_gifa_after = otp_gifa_after.expect("OTP bracket probe emitted no getifaddrs line");
+    assert!(
+        dream_gifa == otp_gifa_before || dream_gifa == otp_gifa_after,
+        "DREAM inet:getifaddrs/0 matched neither bracketing OTP host snapshot -- \
+         a genuine shim divergence (the host-rotation window is already accounted \
+         for by the before/after bracket; before {}= after).\n\
+         --- OTP before ---\n{otp_gifa_before}\n\
+         --- OTP after ---\n{otp_gifa_after}\n\
+         --- DREAM ---\n{dream_gifa}",
+        if otp_gifa_before == otp_gifa_after {
+            "="
+        } else {
+            "!"
+        }
     );
 }
