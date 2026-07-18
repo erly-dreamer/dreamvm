@@ -3971,6 +3971,202 @@ fn pipe_to_rejects_invalid_log_rotation_bounds_before_starting_the_vm() {
     assert!(!pipe_dir.join("erlang.pipe.1.w").exists());
 }
 
+/// Differential: DREAM's detached launcher must timestamp its rotating log the
+/// way OTP's own `run_erl` does when the `RUN_ERL_LOG_ALIVE_*` environment is
+/// set. Both write the alive-format timestamp into the `LOGGING STARTED` banner
+/// (run_erl.c:870-885) and an `===== ALIVE <ts>` line once the log has sat idle
+/// for `RUN_ERL_LOG_ALIVE_MINUTES` (run_erl.c:592-614). We drive the pinned
+/// `run_erl` and DREAM side by side under an identical format
+/// (`%Y-%Z` in UTC, where gmtime renders the timezone field as the
+/// deterministic `GMT`) and compare the two logs with the instant masked out.
+///
+/// The alive cadence bottoms out at one minute in OTP, so this waits ~70s; it
+/// is `#[ignore]` and runs in the strict compatibility lane.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the pinned OTP run_erl and waits a full alive minute; run as a strict compatibility check"]
+fn compatibility_detached_launcher_heartbeat_matches_run_erl() {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
+    let run_erl = otp_root.join("bin").join("run_erl");
+    assert!(run_erl.is_file(), "pinned run_erl missing: {run_erl:?}");
+
+    // A literal `-` between two specifiers proves the format string is threaded
+    // verbatim; `%Z` under UTC is the stable `UTC` abbreviation, and `%Y` is the
+    // only digit run, so masking `[0-9]+` leaves an identical shape either side.
+    let alive_env = [
+        ("RUN_ERL_LOG_ALIVE_MINUTES", "1"),
+        ("RUN_ERL_LOG_ALIVE_FORMAT", "%Y-%Z"),
+        ("RUN_ERL_LOG_ALIVE_IN_UTC", "1"),
+    ];
+
+    fn mask_digits(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut in_digits = false;
+        for ch in line.chars() {
+            if ch.is_ascii_digit() {
+                if !in_digits {
+                    out.push('N');
+                    in_digits = true;
+                }
+            } else {
+                out.push(ch);
+                in_digits = false;
+            }
+        }
+        out
+    }
+
+    fn marker_line(log: &std::path::Path, needle: &str) -> Option<String> {
+        let text = std::fs::read_to_string(log).ok()?;
+        text.lines()
+            .find(|line| line.contains(needle))
+            .map(|line| line.trim_end().to_string())
+    }
+
+    let tmp = tempfile::TempDir::new().expect("create heartbeat tempdir");
+
+    // --- OTP run_erl side, supervising a quiet child in its own process group.
+    let otp_pipe = tmp.path().join("otp/pipe");
+    let otp_log = tmp.path().join("otp/log");
+    std::fs::create_dir_all(&otp_pipe).unwrap();
+    std::fs::create_dir_all(&otp_log).unwrap();
+    let mut otp_command = std::process::Command::new(&run_erl);
+    otp_command
+        .arg(format!("{}/", otp_pipe.display()))
+        .arg(&otp_log)
+        .arg("sleep 120")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (name, value) in alive_env {
+        otp_command.env(name, value);
+    }
+    let otp_child = otp_command.spawn().expect("spawn OTP run_erl");
+    let otp_pgid = Pid::from_raw(otp_child.id() as i32).expect("run_erl pid");
+    struct GroupKill(Option<Pid>);
+    impl Drop for GroupKill {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                let _ = kill_process_group(pid, Signal::TERM);
+            }
+        }
+    }
+    let mut otp_child = otp_child;
+    let _otp_guard = GroupKill(Some(otp_pgid));
+
+    // --- DREAM detached launcher side.
+    let dream_root = tmp.path().join("dream");
+    let dream_pipe = dream_root.join("pipe");
+    let dream_log = dream_root.join("log");
+    let dot_iex = dream_root.join("empty.exs");
+    std::fs::create_dir_all(&dream_root).unwrap();
+    std::fs::write(&dot_iex, "").unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let mut dream_command = std::process::Command::new(&bin);
+    dream_command
+        .arg("iex")
+        .arg("--pipe-to")
+        .arg(&dream_pipe)
+        .arg(&dream_log)
+        .arg("--dot-iex")
+        .arg(&dot_iex)
+        .env("HOME", &dream_root);
+    for (name, value) in alive_env {
+        dream_command.env(name, value);
+    }
+    let dream_launch = dream_command.output().expect("launch detached DREAM iex");
+    assert!(
+        dream_launch.status.success(),
+        "DREAM --pipe-to failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dream_launch.stdout),
+        String::from_utf8_lossy(&dream_launch.stderr)
+    );
+
+    // Halt the detached DREAM VM on the way out: plain bytes on the input FIFO
+    // are forwarded to the PTY, so `System.halt/1` reaches IEx with no attach.
+    struct HaltDream(std::path::PathBuf);
+    impl Drop for HaltDream {
+        fn drop(&mut self) {
+            if let Ok(input) = open(
+                &self.0,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                let _ = rustix::io::write(&input, b"System.halt(0)\n");
+            }
+        }
+    }
+    let _dream_guard = HaltDream(dream_pipe.join("erlang.pipe.1.w"));
+
+    let otp_log_file = otp_log.join("erlang.log.1");
+    let dream_log_file = dream_log.join("erlang.log.1");
+
+    // The LOGGING STARTED banner is written the instant each log opens, so the
+    // format + UTC differential resolves without waiting for the alive period.
+    let header_deadline = Instant::now() + Duration::from_secs(30);
+    let (otp_header, dream_header) = loop {
+        if let (Some(otp), Some(dream)) = (
+            marker_line(&otp_log_file, "LOGGING STARTED"),
+            marker_line(&dream_log_file, "LOGGING STARTED"),
+        ) {
+            break (otp, dream);
+        }
+        assert!(
+            Instant::now() < header_deadline,
+            "LOGGING STARTED banner did not appear in both logs"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let otp_header = mask_digits(&otp_header);
+    let dream_header = mask_digits(&dream_header);
+    assert_eq!(
+        dream_header, otp_header,
+        "header timestamp shape diverged from run_erl"
+    );
+    assert!(
+        otp_header.ends_with("-GMT"),
+        "expected the %Y-%Z gmtime format in the banner, got {otp_header:?}"
+    );
+
+    // The ALIVE line needs a full idle minute (the OTP floor for the cadence).
+    let alive_deadline = Instant::now() + Duration::from_secs(110);
+    let (otp_alive, dream_alive) = loop {
+        if let (Some(otp), Some(dream)) = (
+            marker_line(&otp_log_file, "===== ALIVE "),
+            marker_line(&dream_log_file, "===== ALIVE "),
+        ) {
+            break (otp, dream);
+        }
+        assert!(
+            Instant::now() < alive_deadline,
+            "ALIVE heartbeat did not appear in both logs within the idle window\n\
+             OTP:\n{}\nDREAM:\n{}",
+            std::fs::read_to_string(&otp_log_file).unwrap_or_default(),
+            std::fs::read_to_string(&dream_log_file).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let otp_alive = mask_digits(&otp_alive);
+    let dream_alive = mask_digits(&dream_alive);
+    assert_eq!(
+        dream_alive, otp_alive,
+        "ALIVE line shape diverged from run_erl"
+    );
+    assert_eq!(
+        otp_alive, "===== ALIVE N-GMT",
+        "unexpected run_erl ALIVE line shape"
+    );
+
+    let _ = otp_child.kill();
+    let _ = otp_child.wait();
+}
+
 /// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must
 /// NOT raise -- the classifier only fails loud for the genuinely-unimplemented
 /// surface. `-e` (passthrough to the `:elixir` CLI) plus `-S` (which ends the

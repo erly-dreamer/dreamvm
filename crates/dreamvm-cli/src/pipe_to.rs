@@ -26,6 +26,17 @@ const MAX_LOG_GENERATIONS: usize = 1000;
 const DEFAULT_LOG_MAX_SIZE: usize = 100_000;
 const MIN_LOG_MAX_SIZE: usize = 1000;
 const MAX_LOG_MAX_SIZE: usize = 1 << 30;
+// run_erl heartbeat defaults (erts/etc/unix/run_erl.c:123-126). `alive` is how
+// long the log may sit idle before an `ALIVE` timestamp is written; `activity`
+// is the idle threshold that stamps a plain marker when traffic resumes.
+const DEFAULT_LOG_ALIVE_MINUTES: u64 = 15;
+const DEFAULT_LOG_ACTIVITY_MINUTES: u64 = 5;
+const DEFAULT_LOG_ALIVE_FORMAT: &str = "%a %b %e %T %Z %Y";
+// run_erl's ALIVE_BUFFSIZ: the largest strftime format string it accepts.
+const MAX_LOG_ALIVE_FORMAT: usize = 256;
+// run_erl's fallback when strftime cannot render the format (run_erl.c:605).
+const ALIVE_FORMAT_FALLBACK: &str =
+    "(could not format time in 256 positions with current format string.)";
 const POLL_INTERVAL: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 100_000_000,
@@ -377,25 +388,124 @@ fn parse_log_setting(
     Ok(parsed)
 }
 
+/// Timestamping controls for the rotating log, mirroring run_erl's
+/// `RUN_ERL_LOG_ALIVE_*` environment surface (run_erl.c:283-311).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HeartbeatConfig {
+    alive: Duration,
+    activity: Duration,
+    format: String,
+    in_utc: bool,
+}
+
+impl HeartbeatConfig {
+    fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Result<Self, String> {
+        // run_erl.c:283-292: RUN_ERL_LOG_ALIVE_MINUTES sets the alive period and
+        // derives the activity threshold as alive/3 (bumped to 1 when that
+        // truncates to 0), unless RUN_ERL_LOG_ACTIVITY_MINUTES overrides it.
+        let mut alive_minutes = DEFAULT_LOG_ALIVE_MINUTES;
+        let mut activity_minutes = DEFAULT_LOG_ACTIVITY_MINUTES;
+        if let Some(value) = lookup("RUN_ERL_LOG_ALIVE_MINUTES") {
+            alive_minutes = parse_alive_minutes("RUN_ERL_LOG_ALIVE_MINUTES", &value)?;
+            activity_minutes = (alive_minutes / 3).max(1);
+        }
+        if let Some(value) = lookup("RUN_ERL_LOG_ACTIVITY_MINUTES") {
+            activity_minutes = parse_alive_minutes("RUN_ERL_LOG_ACTIVITY_MINUTES", &value)?;
+        }
+        // run_erl.c:301-309: a custom strftime format, capped at ALIVE_BUFFSIZ.
+        let format = match lookup("RUN_ERL_LOG_ALIVE_FORMAT") {
+            Some(format) => {
+                if format.len() > MAX_LOG_ALIVE_FORMAT {
+                    return Err(format!(
+                        "RUN_ERL_LOG_ALIVE_FORMAT can contain a maximum of \
+                         {MAX_LOG_ALIVE_FORMAT} characters"
+                    ));
+                }
+                format
+            }
+            None => DEFAULT_LOG_ALIVE_FORMAT.to_string(),
+        };
+        // run_erl.c:310-312: set and not "0" selects gmtime over localtime.
+        let in_utc = lookup("RUN_ERL_LOG_ALIVE_IN_UTC").is_some_and(|value| value != "0");
+        Ok(Self {
+            alive: Duration::from_secs(alive_minutes * 60),
+            activity: Duration::from_secs(activity_minutes * 60),
+            format,
+            in_utc,
+        })
+    }
+}
+
+// run_erl uses atoi and rejects only 0 with "Minimum value ... is 1". DREAM
+// keeps the stricter integer parse the sibling log settings already use, so a
+// malformed value fails loudly at the launcher boundary before the VM starts
+// instead of silently degrading (a negative atoi would give run_erl a negative
+// select timeout).
+fn parse_alive_minutes(name: &str, value: &str) -> Result<u64, String> {
+    let parsed = value.parse::<u64>().map_err(|_| {
+        format!("{name} must be a positive integer number of minutes, got {value:?}")
+    })?;
+    if parsed < 1 {
+        return Err(format!(
+            "Minimum value for {name} is 1 (current value is {value})"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Render `now` with the alive-format string exactly as run_erl does. The CLI
+/// is `#![forbid(unsafe_code)]`, so it cannot call libc `strftime`/`localtime`
+/// directly; the POSIX `date` utility performs the identical libc call (honoring
+/// `%Z` timezone abbreviations that no pure-Rust formatter reproduces). This
+/// mirrors the launcher's existing "shell the POSIX tool rather than open an
+/// unsafe libc exception" pattern.
+///
+/// run_erl's UTC branch calls `gmtime()`, whose `%Z` is glibc's hard-coded
+/// `GMT` -- not the `UTC` that coreutils `date -u` prints. `TZ=GMT0` reproduces
+/// `gmtime`'s zero-offset `GMT` zone exactly, so the timestamp matches run_erl
+/// on the same host. The local branch is plain `localtime()`, which `date`
+/// already renders identically under the inherited `TZ`.
+fn format_alive_timestamp(config: &HeartbeatConfig) -> String {
+    let mut command = Command::new("date");
+    if config.in_utc {
+        command.env("TZ", "GMT0");
+    }
+    command.arg(format!("+{}", config.format));
+    match command.output() {
+        Ok(output) if output.status.success() => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            // `date` appends a trailing newline that strftime does not.
+            while text.ends_with('\n') || text.ends_with('\r') {
+                text.pop();
+            }
+            text
+        }
+        _ => ALIVE_FORMAT_FALLBACK.to_string(),
+    }
+}
+
 struct RotatingLog {
     dir: PathBuf,
     config: LogConfig,
+    heartbeat: HeartbeatConfig,
     generation: usize,
     size: usize,
     file: File,
 }
 
 impl RotatingLog {
-    fn from_env(dir: &Path) -> Result<Self, String> {
-        Self::open(dir, LogConfig::from_env()?)
-    }
-
-    fn open(dir: &Path, config: LogConfig) -> Result<Self, String> {
+    fn open(dir: &Path, config: LogConfig, heartbeat: HeartbeatConfig) -> Result<Self, String> {
         let generation = find_current_log_generation(dir, config.generations)?;
-        let (file, size) = open_log_generation(dir, config.generations, generation, true)?;
+        let (file, size) =
+            open_log_generation(dir, config.generations, generation, true, &heartbeat)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             config,
+            heartbeat,
             generation,
             size,
             file,
@@ -405,8 +515,13 @@ impl RotatingLog {
     fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.size.saturating_add(bytes.len()) > self.config.max_size {
             self.generation = next_generation(self.generation, self.config.generations);
-            (self.file, self.size) =
-                open_log_generation(&self.dir, self.config.generations, self.generation, false)?;
+            (self.file, self.size) = open_log_generation(
+                &self.dir,
+                self.config.generations,
+                self.generation,
+                false,
+                &self.heartbeat,
+            )?;
         }
         self.file
             .write_all(bytes)
@@ -464,6 +579,7 @@ fn open_log_generation(
     generations: usize,
     generation: usize,
     append: bool,
+    heartbeat: &HeartbeatConfig,
 ) -> Result<(File, usize), String> {
     let hole = dir.join(format!(
         "erlang.log.{}",
@@ -491,11 +607,16 @@ fn open_log_generation(
     } else {
         0
     };
-    const HEADER: &[u8] = b"\n=====\n===== LOGGING STARTED by DREAM\n=====\n";
-    file.write_all(HEADER)
+    // run_erl.c:870-885 timestamps this banner with the alive format, in every
+    // generation, and counts it toward the log size.
+    let header = format!(
+        "\n=====\n===== LOGGING STARTED {}\n=====\n",
+        format_alive_timestamp(heartbeat)
+    );
+    file.write_all(header.as_bytes())
         .and_then(|()| file.flush())
         .map_err(|error| format!("cannot initialize {}: {error}", path.display()))?;
-    size = size.saturating_add(HEADER.len());
+    size = size.saturating_add(header.len());
     Ok((file, size))
 }
 
@@ -524,6 +645,8 @@ struct Supervisor {
     pipe_read_path: PathBuf,
     pipe_write_path: PathBuf,
     log: RotatingLog,
+    heartbeat: HeartbeatConfig,
+    last_io: Instant,
     status_log: File,
     control: PipeControl,
     attached: bool,
@@ -540,8 +663,10 @@ impl Supervisor {
 
         // Validate and open logging before acquiring a controlling terminal.
         // Otherwise an early startup error can close the PTY and deliver
-        // SIGHUP before the supervisor reports the useful diagnostic.
-        let log = RotatingLog::from_env(&args.log_dir)?;
+        // SIGHUP before the supervisor reports the useful diagnostic. A bad
+        // RUN_ERL_LOG_ALIVE_* value must also fail here, before the VM starts.
+        let heartbeat = HeartbeatConfig::from_env()?;
+        let log = RotatingLog::open(&args.log_dir, LogConfig::from_env()?, heartbeat.clone())?;
 
         let (pipe_read_path, pipe_write_path) = create_pipe_pair(&args.pipe_dir)?;
         let mut cleanup = PipeCleanup::new(pipe_read_path.clone(), pipe_write_path.clone());
@@ -614,6 +739,8 @@ impl Supervisor {
             pipe_read_path,
             pipe_write_path,
             log,
+            heartbeat,
+            last_io: Instant::now(),
             status_log,
             control: PipeControl::new(),
             attached: false,
@@ -650,6 +777,23 @@ impl Supervisor {
                 }
                 (fds[0].revents(), fds[1].revents())
             };
+
+            // run_erl.c:592-614: stamp the log before the traffic it explains.
+            // A fully idle alive-period writes an `ALIVE` line; readable traffic
+            // after an idle stretch longer than the activity threshold writes a
+            // plain timestamp. Both go to the log only, never to the client.
+            let data_ready =
+                master_ready.contains(PollFlags::IN) || input_ready.contains(PollFlags::IN);
+            let now = Instant::now();
+            if data_ready {
+                if now.duration_since(self.last_io) > self.heartbeat.activity {
+                    self.write_heartbeat(false)?;
+                }
+                self.last_io = now;
+            } else if now.duration_since(self.last_io) >= self.heartbeat.alive {
+                self.write_heartbeat(true)?;
+                self.last_io = now;
+            }
 
             if master_ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
                 match rustix::io::read(&self.master, &mut buffer) {
@@ -689,6 +833,18 @@ impl Supervisor {
         }
         let _ = self.child.wait();
         Ok(())
+    }
+
+    /// Write run_erl's `ALIVE`/activity timestamp line to the rotating log.
+    /// `alive` selects the `ALIVE ` prefix (run_erl.c:611); an activity marker
+    /// omits it.
+    fn write_heartbeat(&mut self, alive: bool) -> Result<(), String> {
+        let prefix = if alive { "ALIVE " } else { "" };
+        let line = format!(
+            "\n===== {prefix}{}\n",
+            format_alive_timestamp(&self.heartbeat)
+        );
+        self.log.write_chunk(line.as_bytes())
     }
 
     fn forward_output(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -916,6 +1072,124 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    fn test_heartbeat(format: &str) -> HeartbeatConfig {
+        HeartbeatConfig {
+            alive: Duration::from_secs(DEFAULT_LOG_ALIVE_MINUTES * 60),
+            activity: Duration::from_secs(DEFAULT_LOG_ACTIVITY_MINUTES * 60),
+            format: format.to_string(),
+            in_utc: false,
+        }
+    }
+
+    #[test]
+    fn heartbeat_config_matches_run_erl_defaults_and_derivation() {
+        let defaults = HeartbeatConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(defaults.alive, Duration::from_secs(15 * 60));
+        assert_eq!(defaults.activity, Duration::from_secs(5 * 60));
+        assert_eq!(defaults.format, DEFAULT_LOG_ALIVE_FORMAT);
+        assert!(!defaults.in_utc);
+
+        // RUN_ERL_LOG_ALIVE_MINUTES also derives activity = alive/3.
+        let derived = HeartbeatConfig::from_lookup(|name| {
+            (name == "RUN_ERL_LOG_ALIVE_MINUTES").then(|| "30".to_string())
+        })
+        .unwrap();
+        assert_eq!(derived.alive, Duration::from_secs(30 * 60));
+        assert_eq!(derived.activity, Duration::from_secs(10 * 60));
+
+        // alive/3 truncating to 0 is bumped to 1 minute (run_erl.c:290-292).
+        let bumped = HeartbeatConfig::from_lookup(|name| {
+            (name == "RUN_ERL_LOG_ALIVE_MINUTES").then(|| "2".to_string())
+        })
+        .unwrap();
+        assert_eq!(bumped.activity, Duration::from_secs(60));
+
+        // RUN_ERL_LOG_ACTIVITY_MINUTES overrides the derived value.
+        let overrides = HashMap::from([
+            ("RUN_ERL_LOG_ALIVE_MINUTES", "30".to_string()),
+            ("RUN_ERL_LOG_ACTIVITY_MINUTES", "7".to_string()),
+        ]);
+        let both = HeartbeatConfig::from_lookup(|name| overrides.get(name).cloned()).unwrap();
+        assert_eq!(both.activity, Duration::from_secs(7 * 60));
+
+        // RUN_ERL_LOG_ALIVE_IN_UTC: set and not "0" selects gmtime.
+        let utc = |value: &'static str| {
+            HeartbeatConfig::from_lookup(move |name| {
+                (name == "RUN_ERL_LOG_ALIVE_IN_UTC").then(|| value.to_string())
+            })
+            .unwrap()
+            .in_utc
+        };
+        assert!(utc("1"));
+        assert!(utc("yes"));
+        assert!(!utc("0"));
+
+        let custom = HeartbeatConfig::from_lookup(|name| {
+            (name == "RUN_ERL_LOG_ALIVE_FORMAT").then(|| "%Y".to_string())
+        })
+        .unwrap();
+        assert_eq!(custom.format, "%Y");
+
+        // Zero / non-integer minutes and an over-long format are rejected before
+        // the VM starts.
+        for (name, value) in [
+            ("RUN_ERL_LOG_ALIVE_MINUTES", "0"),
+            ("RUN_ERL_LOG_ACTIVITY_MINUTES", "0"),
+            ("RUN_ERL_LOG_ALIVE_MINUTES", "many"),
+        ] {
+            let error = HeartbeatConfig::from_lookup(|candidate| {
+                (candidate == name).then(|| value.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        let too_long = "x".repeat(MAX_LOG_ALIVE_FORMAT + 1);
+        let error = HeartbeatConfig::from_lookup(|name| {
+            (name == "RUN_ERL_LOG_ALIVE_FORMAT").then(|| too_long.clone())
+        })
+        .unwrap_err();
+        assert!(error.contains("RUN_ERL_LOG_ALIVE_FORMAT"), "{error}");
+        let at_limit = "x".repeat(MAX_LOG_ALIVE_FORMAT);
+        assert!(
+            HeartbeatConfig::from_lookup(|name| {
+                (name == "RUN_ERL_LOG_ALIVE_FORMAT").then(|| at_limit.clone())
+            })
+            .is_ok()
+        );
+    }
+
+    /// The alive timestamp is produced by the same libc `strftime` run_erl uses
+    /// (via `date`), so a known format renders identically. This is the format
+    /// differential for RUN_ERL_LOG_ALIVE_FORMAT + RUN_ERL_LOG_ALIVE_IN_UTC;
+    /// the end-to-end run_erl log comparison lives in the ignored CLI suite.
+    #[test]
+    fn alive_timestamp_honors_format_and_utc() {
+        // run_erl's gmtime `%Z` is glibc's "GMT" (coreutils `date -u` says
+        // "UTC"); the formatter reproduces gmtime, so it must render "GMT".
+        let mut config = test_heartbeat("%Z");
+        config.in_utc = true;
+        assert_eq!(format_alive_timestamp(&config), "GMT");
+
+        // A literal format passes through with no trailing newline.
+        assert_eq!(format_alive_timestamp(&test_heartbeat("PLAIN")), "PLAIN");
+
+        // A specifier renders exactly as the libc `date` oracle for the same
+        // gmtime zero-offset zone.
+        let mut year = test_heartbeat("%Y");
+        year.in_utc = true;
+        let oracle = String::from_utf8_lossy(
+            &Command::new("date")
+                .env("TZ", "GMT0")
+                .arg("+%Y")
+                .output()
+                .expect("run date oracle")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(format_alive_timestamp(&year), oracle);
+    }
+
     #[test]
     fn control_parser_bounds_unterminated_frames_and_requires_reattach() {
         let mut control = PipeControl::new();
@@ -991,6 +1265,9 @@ mod tests {
                 generations: 3,
                 max_size: 1000,
             },
+            // A literal (no-specifier) format keeps every generation header a
+            // fixed length so the byte accounting below stays deterministic.
+            test_heartbeat("STAMP"),
         )
         .unwrap();
 

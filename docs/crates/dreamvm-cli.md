@@ -331,7 +331,16 @@ session handshake; terminal input, window-size updates, live output, logging,
 and child shutdown then remain owned by the supervisor. Output logs default to
 five generations and 100,000 bytes per generation;
 `RUN_ERL_LOG_GENERATIONS` (2 through 1,000) and `RUN_ERL_LOG_MAXSIZE` (1,000
-through 1,073,741,824 bytes) override those bounds. The FIFO pair is removed
+through 1,073,741,824 bytes) override those bounds. The rotating log is also
+timestamped exactly as `run_erl` timestamps it: every `LOGGING STARTED` banner
+carries the formatted instant, an `ALIVE` line is written after the log sits
+idle for `RUN_ERL_LOG_ALIVE_MINUTES` (default 15), and a plain timestamp marks
+traffic that resumes after `RUN_ERL_LOG_ACTIVITY_MINUTES` (default 5, or
+`alive/3` when only the alive value is set) of idleness.
+`RUN_ERL_LOG_ALIVE_FORMAT` (a `strftime` string, default `%a %b %e %T %Z %Y`)
+and `RUN_ERL_LOG_ALIVE_IN_UTC` (set and not `0` selects `gmtime`) shape that
+timestamp; DREAM renders it through the same libc `strftime` `run_erl` uses, so
+the `%Z` zone abbreviation matches on the host. The FIFO pair is removed
 when the VM exits. This path re-executes the same assembled application binary
 and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
 platforms reject the option rather than pretending to detach.
