@@ -45,5 +45,12 @@ tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
+# Rustler gates `BigInt` behind `big_integer`. The shim always provides it
+# (the codec is unconditional in `dreamvm-nif`); the feature is declared so a
+# consumer's `rustler = { features = ["big_integer"] }` resolves through the
+# `[patch]`.
+[features]
+big_integer = []
+
 [lints]
 workspace = true

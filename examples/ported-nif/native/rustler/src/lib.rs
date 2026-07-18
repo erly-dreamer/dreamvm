@@ -1,6 +1,6 @@
 //! Stock-BEAM oracle for the ported NIF example.
 
-use rustler::{Atom, Binary};
+use rustler::{Atom, BigInt, Binary, LocalPid, OwnedBinary, Reference};
 
 rustler::atoms! { ready, custom_status = "custom.status" }
 
@@ -38,6 +38,40 @@ fn classify(n: i64) -> rustler::NifResult<i64> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
+}
+
+// An arbitrary-precision integer (past the i64/u64 range). Doubling via
+// addition is portable across `num_bigint` versions.
+#[rustler::nif]
+fn big_double(n: BigInt) -> BigInt {
+    &n + &n
+}
+
+// Uses `Binary::make_subbinary` on a decoded binary and returns a scalar.
+#[rustler::nif]
+fn subrange_sum(binary: Binary<'_>, offset: usize, length: usize) -> rustler::NifResult<u64> {
+    let sub = binary.make_subbinary(offset, length)?;
+    Ok(sub.iter().map(|&b| u64::from(b)).sum())
+}
+
+// Allocates a mutable owned binary, writes into it, returns it.
+#[rustler::nif]
+fn build_bytes(n: i64) -> OwnedBinary {
+    let mut bin = OwnedBinary::new(n as usize).expect("allocation");
+    for (i, byte) in bin.as_mut_slice().iter_mut().enumerate() {
+        *byte = i as u8;
+    }
+    bin
+}
+
+#[rustler::nif]
+fn echo_pid(p: LocalPid) -> LocalPid {
+    p
+}
+
+#[rustler::nif]
+fn echo_ref(r: Reference) -> Reference {
+    r
 }
 
 #[rustler::nif]

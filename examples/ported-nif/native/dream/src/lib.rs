@@ -2,7 +2,8 @@
 
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{CancelToken, Term, bif, bif_module};
-use dreamvm_native::process::{Atom, atom};
+use dreamvm_native::codec::{BigInt, Bytes};
+use dreamvm_native::process::{Atom, Pid, Ref, atom};
 
 register_nif_interception! {
     package: "ported_nif",
@@ -17,6 +18,11 @@ register_nif_interception! {
         ECHO_ATOM_BIF,
         CLASSIFY_BIF,
         HEAVY_SUM_BIF,
+        BIG_DOUBLE_BIF,
+        SUBRANGE_SUM_BIF,
+        BUILD_BYTES_BIF,
+        ECHO_PID_BIF,
+        ECHO_REF_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -90,4 +96,34 @@ fn classify(n: i64) -> Term {
 #[bif(schedule = "dirty_cpu")]
 fn heavy_sum(values: Vec<i64>, _token: CancelToken) -> i64 {
     values.iter().sum()
+}
+
+// DREAM-native twins of the leaf-type NIFs (roadmap 4). Same observable values
+// as their Rustler counterparts, built on DREAM's own codec types.
+#[bif]
+fn big_double(n: BigInt) -> BigInt {
+    &n + &n
+}
+
+#[bif]
+fn subrange_sum(binary: &[u8], offset: usize, length: usize) -> u64 {
+    binary[offset..offset + length]
+        .iter()
+        .map(|&b| u64::from(b))
+        .sum()
+}
+
+#[bif]
+fn build_bytes(n: i64) -> Bytes {
+    Bytes::from((0..n).map(|i| i as u8).collect::<Vec<u8>>())
+}
+
+#[bif]
+fn echo_pid(p: Pid) -> Pid {
+    p
+}
+
+#[bif]
+fn echo_ref(r: Ref) -> Ref {
+    r
 }

@@ -17,10 +17,17 @@ defmodule PortedNif do
     echoed_atom: :pong,
     classify_neg: :negative,
     classify_pos: 8,
-    heavy_sum: 10
+    heavy_sum: 10,
+    big_double: 24_691_357_802_469_135_780_246_913_578,
+    subrange_sum: 90,
+    built_bytes: <<0, 1, 2, 3>>,
+    pid_roundtrip: true,
+    ref_roundtrip: true
   ]
 
   def corpus do
+    ref = make_ref()
+
     [
       checksum_empty: Native.checksum(<<>>),
       checksum_bytes: Native.checksum(<<0, 1, 2, 255>>),
@@ -33,7 +40,12 @@ defmodule PortedNif do
       echoed_atom: Native.echo_atom(:pong),
       classify_neg: Native.classify(-5),
       classify_pos: Native.classify(4),
-      heavy_sum: Native.heavy_sum([1, 2, 3, 4])
+      heavy_sum: Native.heavy_sum([1, 2, 3, 4]),
+      big_double: Native.big_double(12_345_678_901_234_567_890_123_456_789),
+      subrange_sum: Native.subrange_sum(<<10, 20, 30, 40, 50>>, 1, 3),
+      built_bytes: Native.build_bytes(4),
+      pid_roundtrip: Native.echo_pid(self()) == self(),
+      ref_roundtrip: Native.echo_ref(ref) == ref
     ]
   end
 

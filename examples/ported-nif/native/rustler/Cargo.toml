@@ -14,4 +14,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rustler = "=0.37.0"
+# `big_integer` enables Rustler's `BigInt`; the DREAM shim declares the same
+# feature so this resolves through the build's `[patch] rustler = <shim>`.
+rustler = { version = "=0.37.0", features = ["big_integer"] }

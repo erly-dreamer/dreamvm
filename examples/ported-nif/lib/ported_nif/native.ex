@@ -18,4 +18,9 @@ defmodule PortedNif.Native do
   def echo_atom(_atom), do: :erlang.nif_error(:nif_not_loaded)
   def classify(_n), do: :erlang.nif_error(:nif_not_loaded)
   def heavy_sum(_values), do: :erlang.nif_error(:nif_not_loaded)
+  def big_double(_n), do: :erlang.nif_error(:nif_not_loaded)
+  def subrange_sum(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
+  def build_bytes(_n), do: :erlang.nif_error(:nif_not_loaded)
+  def echo_pid(_pid), do: :erlang.nif_error(:nif_not_loaded)
+  def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
 end

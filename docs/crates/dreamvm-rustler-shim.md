@@ -89,6 +89,12 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   not Rustler's env-threaded `Encoder`.
 - Primitives / `Vec<T>` / `String` / tuples pass straight through DREAM's own
   `Encode`/`Decode`; the shim adds no types for them.
+- Leaf types (roadmap 4): `BigInt` (re-exported `num_bigint::BigInt`, codec
+  already in `dreamvm-nif`), `LocalPid`/`Reference` (codec newtypes over
+  `erly_symbols::Pid`/`Ref`; `is_alive`/`make_ref` are env verbs, deferred),
+  `Binary::make_subbinary` (env-free zero-copy subslice), and `OwnedBinary`
+  mutation (`new` + zeroed alloc, `as_mut_slice`, `realloc`/`realloc_or_copy`)
+  over an owned growable buffer.
 - Dirty NIFs: `#[nif(schedule = "DirtyCpu" | "DirtyIo")]` maps to DREAM's
   `dirty_cpu`/`dirty_io`. An unmodified Rustler dirty body has no token
   parameter; DREAM's dirty `#[bif]` contract requires a trailing
@@ -117,6 +123,16 @@ forced mapping):
 - Faithful `Error::Term(T: Encoder)` return is gated on the Encoder bridge
   above, since its payload is an arbitrary `T`. (Faithful `Error::Atom` shipped
   via the `#[nif]` fold; see the `Error` entry.)
+- Leaf types gated on the `Env`/`Encoder` work (roadmap 4 tail): `NewBinary`
+  (`NewBinary::new(env, size)` takes an `Env`); `path`/`ErlOption`/`Truthy`
+  (Rustler `Encoder`/`Decoder` impls -- `ErlOption`/`Truthy` are shim-owned so a
+  DREAM-codec reimpl is orphan-clear, but `Path`/`PathBuf` are foreign, so their
+  codec needs the Encoder bridge's conversion seam); iolist decode
+  (`Binary::from_iolist(env, term)` / `Term::decode_as_binary` are env/term
+  threaded, though `dreamvm-nif`'s `IoData` is the substrate); and `MapIterator`
+  (needs a public pair-cursor in `dreamvm-nif` plus the loud map-**order**
+  caveat -- DREAM orders map keys canonically, OTP by atom-table index, so an
+  order-sensitive fold can legitimately diverge across the dual run).
 
 ## Non-goals
 

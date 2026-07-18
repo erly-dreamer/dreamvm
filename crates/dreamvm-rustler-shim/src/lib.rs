@@ -23,6 +23,55 @@ use std::ops::Deref;
 pub use dreamvm_rustler_macros::{init, nif};
 pub use dreamvm_term::Term;
 
+/// An arbitrary-precision integer -- Rustler's `BigInt` (the `big_integer`
+/// feature). Re-exported from `dreamvm-nif`, which already gives `num_bigint`
+/// `Encode`/`Decode`, so a `BigInt` NIF argument or return works unchanged.
+pub use dreamvm_nif::BigInt;
+
+/// A local process identifier -- Rustler's `LocalPid`.
+///
+/// Wraps the canonical `erly_symbols::Pid` (which `dreamvm-nif` gives
+/// `Encode`/`Decode`), so a pid argument or return flows through `#[bif]`.
+/// `LocalPid::is_alive(env)` is an env verb and arrives with the `Env` work.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LocalPid(erly_symbols::Pid);
+
+impl dreamvm_nif::Encode for LocalPid {
+    #[inline]
+    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+        self.0.encode(builder);
+    }
+}
+
+impl dreamvm_nif::Decode for LocalPid {
+    #[inline]
+    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
+        erly_symbols::Pid::decode(term).map(LocalPid)
+    }
+}
+
+/// A BEAM reference -- Rustler's `Reference`.
+///
+/// Wraps the canonical `erly_symbols::Ref` (which `dreamvm-nif` gives
+/// `Encode`/`Decode`). `Env::make_ref` is an env verb and arrives with the
+/// `Env` work.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Reference(erly_symbols::Ref);
+
+impl dreamvm_nif::Encode for Reference {
+    #[inline]
+    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+        self.0.encode(builder);
+    }
+}
+
+impl dreamvm_nif::Decode for Reference {
+    #[inline]
+    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
+        erly_symbols::Ref::decode(term).map(Reference)
+    }
+}
+
 /// A borrowed BEAM binary -- Rustler's `Binary<'a>`.
 ///
 /// Zero-copy: it aliases the argument term's byte backing, exactly like
@@ -39,6 +88,18 @@ impl<'a> Binary<'a> {
     #[inline]
     pub fn as_slice(&self) -> &'a [u8] {
         self.0
+    }
+
+    /// A zero-copy sub-binary of `length` bytes at `offset` -- Rustler's
+    /// `Binary::make_subbinary`. `badarg` when the range is out of bounds. On
+    /// DREAM this is a subslice, aliasing the same backing, so no `Env` is
+    /// needed (unlike stock BEAM's `enif_make_sub_binary`).
+    #[inline]
+    pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
+        self.0
+            .get(offset..offset.checked_add(length).ok_or(Error::BadArg)?)
+            .map(Binary)
+            .ok_or(Error::BadArg)
     }
 }
 
@@ -61,42 +122,82 @@ where
     }
 }
 
-/// An owned BEAM binary -- Rustler's `OwnedBinary` / owned `Binary`.
+/// An owned, mutable BEAM binary buffer -- Rustler's `OwnedBinary`.
 ///
 /// Encodes as a BEAM binary. A `Vec<u8>` in DREAM's codec is a *list* of
-/// integers, not a binary, so owned binary data must go through this type (it
-/// wraps DREAM's [`Bytes`](dreamvm_nif::Bytes)).
-pub struct OwnedBinary(dreamvm_nif::Bytes);
+/// integers, not a binary, so owned binary data must go through this type. It
+/// is backed by an owned, growable buffer so the Rustler mutation surface
+/// (`new` + zeroed alloc, `as_mut_slice`, `realloc`) works; the bytes become a
+/// DREAM [`Bytes`](dreamvm_nif::Bytes) at encode time.
+pub struct OwnedBinary(Vec<u8>);
 
 impl OwnedBinary {
+    /// Allocate a zero-filled owned binary of `size` bytes -- Rustler's
+    /// `OwnedBinary::new`. `None` only on the (practically unreachable)
+    /// allocation-request overflow, matching Rustler's fallible signature.
+    #[inline]
+    pub fn new(size: usize) -> Option<Self> {
+        Some(OwnedBinary(vec![0_u8; size]))
+    }
+
     /// Take ownership of `bytes` as a BEAM binary.
     #[inline]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
-        OwnedBinary(dreamvm_nif::Bytes::from(bytes))
+        OwnedBinary(bytes)
     }
 
     /// Copy a slice into an owned BEAM binary.
     #[inline]
     pub fn from_slice(bytes: &[u8]) -> Self {
-        OwnedBinary(dreamvm_nif::Bytes::from(bytes.to_vec()))
+        OwnedBinary(bytes.to_vec())
     }
 
     /// View the bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
+        &self.0
+    }
+
+    /// Mutable view of the bytes -- Rustler's `OwnedBinary::as_mut_slice`.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    /// Resize the buffer (new bytes zero-filled) -- Rustler's
+    /// `OwnedBinary::realloc`. Always succeeds on DREAM's owned buffer.
+    #[inline]
+    pub fn realloc(&mut self, size: usize) -> bool {
+        self.0.resize(size, 0);
+        true
+    }
+
+    /// Resize, always succeeding (an owned buffer never needs the copy
+    /// fallback) -- Rustler's `OwnedBinary::realloc_or_copy`.
+    #[inline]
+    pub fn realloc_or_copy(&mut self, size: usize) {
+        self.0.resize(size, 0);
+    }
+}
+
+impl Deref for OwnedBinary {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
     }
 }
 
 impl dreamvm_nif::Encode for OwnedBinary {
     #[inline]
     fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
-        self.0.encode(builder);
+        dreamvm_nif::Bytes::from(self.0.clone()).encode(builder);
     }
 
     #[inline]
     fn encode_owned(self, builder: &mut dreamvm_nif::TermBuilder) {
-        self.0.encode_owned(builder);
+        dreamvm_nif::Bytes::from(self.0).encode_owned(builder);
     }
 }
 
@@ -381,5 +482,43 @@ mod tests {
             // Cached: repeated calls return equal atoms.
             assert_eq!(ready(), ready());
         }
+    }
+
+    #[test]
+    fn make_subbinary_slices_or_badargs() {
+        let binary = Binary(b"hello");
+        assert_eq!(binary.make_subbinary(1, 3).ok().unwrap().as_slice(), b"ell");
+        assert_eq!(
+            binary.make_subbinary(0, 5).ok().unwrap().as_slice(),
+            b"hello"
+        );
+        assert!(matches!(binary.make_subbinary(3, 5), Err(Error::BadArg)));
+        assert!(matches!(
+            binary.make_subbinary(usize::MAX, 1),
+            Err(Error::BadArg)
+        ));
+    }
+
+    #[test]
+    fn owned_binary_allocates_mutates_and_reallocs() {
+        let mut bin = OwnedBinary::new(3).unwrap();
+        bin.as_mut_slice().copy_from_slice(&[1, 2, 3]);
+        assert_eq!(bin.as_slice(), &[1, 2, 3]);
+        assert!(bin.realloc(5));
+        assert_eq!(bin.as_slice(), &[1, 2, 3, 0, 0]);
+        // Encodes as a BEAM binary, not a list.
+        assert_eq!(
+            dreamvm_nif::encode_to_term(&bin),
+            dreamvm_nif::encode_to_term(&dreamvm_nif::Bytes::from(vec![1, 2, 3, 0, 0])),
+        );
+    }
+
+    #[test]
+    fn bigint_round_trips_through_the_codec() {
+        let value = BigInt::from(12_345_678_901_234_567_890_u128) * BigInt::from(1_000_000_u64);
+        let term = dreamvm_nif::encode_to_term(&value);
+        let decoded =
+            <BigInt as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
+        assert_eq!(decoded, value);
     }
 }
