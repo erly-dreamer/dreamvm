@@ -27,7 +27,7 @@
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::NativeOutcome;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
-use dreamvm_ets::{term_to_list, vec_to_list};
+use dreamvm_ets::{parse_table_options, term_to_list, vec_to_list};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 use num_bigint::BigInt as NumBigInt;
@@ -409,6 +409,226 @@ fn oracle_first_on_empty_table() {
     let tid = id.to_term();
     let result = reg.first(&tid, &owner).unwrap();
     assert_eq!(result, atom_term("$end_of_table"));
+}
+
+// ---------------------------------------------------------------------------
+// ets:info(T, write_concurrency) read-back over the full
+// table_type x access x option matrix.
+//
+// The introspection value is NOT a naive echo of the stored option: OTP derives
+// it from the table's status flags (`erl_db.c::db_table_info` lines 5483-5496),
+// which encode the *eligibility* of fine-grained locking. Three rules apply:
+//   - a `private` table always reports `false` -- the fine-lock status flags are
+//     only set for non-private tables (`erl_db.c::ets_new_2` lines 2717, 2743);
+//   - `ordered_set` rejects the `{debug_hash_fixed_number_of_locks, N}` tuple at
+//     creation with `badarg` (line 2726 for the CA-tree path, line 2755 for the
+//     tree-table fallback) -- the tuple is hash-only;
+//   - otherwise the requested form is reflected (`true` / `false` / `auto` /
+//     tuple).
+// The `N` in the tuple is reduced to the hash backend's actual `nlocks`
+// (`max(64, round_down_pow2(N))`; `erl_db_hash.c` lines 1044-1049), so N=64 -> 64
+// (see oracle_write_concurrency_explicit_locks_are_reduced for the reduction).
+//
+// OTP 29.0.1 ground truth (escript probe, run under LANG=C.UTF-8 LC_ALL=C.UTF-8,
+// enumerating `[Type, Access, {write_concurrency, Opt}]` and calling
+// `ets:info(T, write_concurrency)`, catching badarg):
+//   hash type (set|bag|duplicate_bag) + public|protected:
+//     true->true, false->false, auto->auto, {dhfnol,64}->{dhfnol,64}
+//   hash type + private:               every option -> false
+//   ordered_set + public|protected:    true->true, false->false, auto->auto,
+//                                       {dhfnol,64}-> badarg at creation
+//   ordered_set + private:             true|false|auto -> false,
+//                                       {dhfnol,64}-> badarg at creation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum WcOpt {
+    True,
+    False,
+    Auto,
+    Locks64,
+}
+
+fn wc_option_tuple(o: WcOpt) -> Term {
+    let val = match o {
+        WcOpt::True => atom_term("true"),
+        WcOpt::False => atom_term("false"),
+        WcOpt::Auto => atom_term("auto"),
+        WcOpt::Locks64 => tuple(vec![atom_term("debug_hash_fixed_number_of_locks"), int(64)]),
+    };
+    tuple(vec![atom_term("write_concurrency"), val])
+}
+
+fn table_type_atom(t: TableType) -> Term {
+    atom_term(match t {
+        TableType::Set => "set",
+        TableType::Bag => "bag",
+        TableType::DuplicateBag => "duplicate_bag",
+        TableType::OrderedSet => "ordered_set",
+    })
+}
+
+fn access_atom(a: AccessMode) -> Term {
+    atom_term(match a {
+        AccessMode::Public => "public",
+        AccessMode::Protected => "protected",
+        AccessMode::Private => "private",
+    })
+}
+
+/// Pinned OTP 29.0.1 `ets:info(T, write_concurrency)` for one matrix cell, or
+/// `None` when table creation raises `badarg`. Mirrors the ground-truth table
+/// documented above.
+fn expected_write_concurrency(ty: TableType, access: AccessMode, o: WcOpt) -> Option<Term> {
+    // ordered_set + explicit lock tuple is rejected at creation for every
+    // access mode.
+    if matches!(ty, TableType::OrderedSet) && matches!(o, WcOpt::Locks64) {
+        return None;
+    }
+    if matches!(access, AccessMode::Private) {
+        return Some(atom_term("false"));
+    }
+    Some(match o {
+        WcOpt::True => atom_term("true"),
+        WcOpt::False => atom_term("false"),
+        WcOpt::Auto => atom_term("auto"),
+        WcOpt::Locks64 => tuple(vec![atom_term("debug_hash_fixed_number_of_locks"), int(64)]),
+    })
+}
+
+#[test]
+fn oracle_write_concurrency_info_matrix() {
+    let types = [
+        TableType::Set,
+        TableType::OrderedSet,
+        TableType::Bag,
+        TableType::DuplicateBag,
+    ];
+    let accesses = [
+        AccessMode::Public,
+        AccessMode::Protected,
+        AccessMode::Private,
+    ];
+    let options = [WcOpt::True, WcOpt::False, WcOpt::Auto, WcOpt::Locks64];
+
+    for ty in types {
+        for access in accesses {
+            for o in options {
+                let opts_list = list(vec![
+                    table_type_atom(ty),
+                    access_atom(access),
+                    wc_option_tuple(o),
+                ]);
+                let parsed = parse_table_options(&opts_list);
+                match expected_write_concurrency(ty, access, o) {
+                    None => {
+                        assert_eq!(
+                            parsed,
+                            Err(EtsError::BadArg),
+                            "cell {ty:?}/{access:?}/{o:?}: OTP raises badarg at creation"
+                        );
+                    }
+                    Some(exp) => {
+                        let opts = parsed.unwrap_or_else(|e| {
+                            panic!("cell {ty:?}/{access:?}/{o:?}: unexpected parse error {e:?}")
+                        });
+                        let mut reg = EtsRegistry::new();
+                        let owner = make_pid(1);
+                        let tid = reg
+                            .new_table(atom_term("wc"), opts, owner.clone())
+                            .unwrap_or_else(|e| {
+                                panic!("cell {ty:?}/{access:?}/{o:?}: new_table failed {e:?}")
+                            })
+                            .to_term();
+                        let got = reg.info_item(&tid, &owner, "write_concurrency").unwrap();
+                        assert_eq!(got, exp, "cell {ty:?}/{access:?}/{o:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn oracle_write_concurrency_explicit_locks_are_reduced() {
+    // OTP reduces `{debug_hash_fixed_number_of_locks, N}` to the hash backend's
+    // actual lock count: N is rounded DOWN to the nearest power of two and
+    // clamped up to a 64 floor (erl_db_hash.c lines 1044-1049,
+    // NLOCKS_WITH_ITEM_COUNTERS = 64). ets:info(T, write_concurrency) echoes the
+    // reduced count. Ground truth (OTP 29.0.1 escript probe, set/public):
+    //   N in {1,2,3,63,64,65,100,127} -> 64
+    //   N=128|129|255 -> 128   N=256 -> 256   N=1000 -> 512   N=1024 -> 1024
+    //   N=16383 -> 8192   N=16384|32767 -> 16384   N=32768 -> 32768
+    let cases = [
+        (1i64, 64i64),
+        (2, 64),
+        (63, 64),
+        (64, 64),
+        (65, 64),
+        (127, 64),
+        (128, 128),
+        (129, 128),
+        (255, 128),
+        (256, 256),
+        (1000, 512),
+        (1024, 1024),
+        (16383, 8192),
+        (16384, 16384),
+        (32767, 16384),
+        (32768, 32768),
+    ];
+    for (requested, reduced) in cases {
+        let opts_list = list(vec![
+            atom_term("set"),
+            atom_term("public"),
+            tuple(vec![
+                atom_term("write_concurrency"),
+                tuple(vec![
+                    atom_term("debug_hash_fixed_number_of_locks"),
+                    int(requested),
+                ]),
+            ]),
+        ]);
+        let opts = parse_table_options(&opts_list)
+            .unwrap_or_else(|e| panic!("N={requested}: unexpected parse error {e:?}"));
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = reg
+            .new_table(atom_term("wc"), opts, owner.clone())
+            .unwrap()
+            .to_term();
+        let got = reg.info_item(&tid, &owner, "write_concurrency").unwrap();
+        assert_eq!(
+            got,
+            tuple(vec![
+                atom_term("debug_hash_fixed_number_of_locks"),
+                int(reduced)
+            ]),
+            "N={requested} must report reduced nlocks {reduced}"
+        );
+    }
+}
+
+#[test]
+fn oracle_write_concurrency_explicit_locks_out_of_range_badarg() {
+    // OTP requires the explicit lock count in [1, 32768]; outside the range the
+    // option loop breaks -> badarg (erl_db.c::ets_new_2 lines 2645-2646).
+    // Ground truth (OTP 29.0.1 escript probe): N in {0, 32769, 100000} -> badarg.
+    for n in [0i64, 32769, 100000] {
+        let opts_list = list(vec![
+            atom_term("set"),
+            atom_term("public"),
+            tuple(vec![
+                atom_term("write_concurrency"),
+                tuple(vec![atom_term("debug_hash_fixed_number_of_locks"), int(n)]),
+            ]),
+        ]);
+        assert_eq!(
+            parse_table_options(&opts_list),
+            Err(EtsError::BadArg),
+            "N={n} is out of [1, 32768] and must raise badarg"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -77,7 +77,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm_ets::{EtsRegistry, TableOptions, TableType, compile_match_spec};
+use dreamvm_ets::{EtsRegistry, TableOptions, TableType, WriteConcurrency, compile_match_spec};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -106,7 +106,11 @@ fn opts(table_type: TableType, read_conc: bool, write_conc: bool) -> TableOption
         table_type,
         named_table: true,
         read_concurrency: read_conc,
-        write_concurrency: write_conc,
+        write_concurrency: if write_conc {
+            WriteConcurrency::On
+        } else {
+            WriteConcurrency::Off
+        },
         ..TableOptions::default()
     }
 }

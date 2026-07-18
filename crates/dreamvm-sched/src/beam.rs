@@ -2886,7 +2886,7 @@ impl Scheduler {
     ///
     /// OTP source: `logger_server.erl:init/1` (ETS + primary config creation).
     pub fn init_otp_logger_ets(&mut self) {
-        use dreamvm_ets::{TableOptions, TableType};
+        use dreamvm_ets::{TableOptions, TableType, WriteConcurrency};
         use dreamvm_term::Term;
         use erly_symbols::Pid as ErlPid;
 
@@ -2921,7 +2921,7 @@ impl Scheduler {
             table_type: TableType::Set,
             named_table: true,
             read_concurrency: true,
-            write_concurrency: true,
+            write_concurrency: WriteConcurrency::On,
             ..TableOptions::default()
         };
 

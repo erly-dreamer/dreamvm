@@ -58,4 +58,6 @@ pub use match_spec::{
 };
 pub use owner_exit::EtsOwnerExitHook;
 pub use registry::{EtsRegistry, EtsTableSnapshot, TableId, parse_table_options, resume_ets_fold};
-pub use table::{AccessMode, Table, TableOptions, TableType};
+pub use table::{
+    AccessMode, Table, TableOptions, TableType, WriteConcurrency, effective_write_concurrency,
+};

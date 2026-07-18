@@ -34,7 +34,8 @@ use crate::match_spec::{
 };
 use crate::owner_exit::EtsOwnerExitHook;
 use crate::table::{
-    AccessMode, CounterOp, HeirConfig, Stored, Table, TableOptions, TableType, atom_term, pid_term,
+    AccessMode, CounterOp, HeirConfig, Stored, Table, TableOptions, TableType, WriteConcurrency,
+    atom_term, pid_term,
 };
 
 #[inline]
@@ -71,8 +72,10 @@ pub struct Tab2FileMeta {
     pub size: u64,
     /// `{read_concurrency, _}` flag, restored by `file2tab`.
     pub read_concurrency: bool,
-    /// `{write_concurrency, _}` flag, restored by `file2tab`.
-    pub write_concurrency: bool,
+    /// `{write_concurrency, _}` option, restored by `file2tab`. Carried as the
+    /// requested tri-state so the tab2file header can record OTP's status-flag
+    /// derived `ets:info/2` value (see [`crate::table::effective_write_concurrency`]).
+    pub write_concurrency: WriteConcurrency,
     /// `{decentralized_counters, _}` flag, restored by `file2tab`.
     pub decentralized_counters: bool,
 }
@@ -3097,6 +3100,17 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
             _ => return Err(EtsError::BadArg),
         }
     }
+    // `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}` is hash-only.
+    // OTP rejects it for `ordered_set` regardless of access mode: the CA-tree
+    // path (`erl_db.c::ets_new_2` line 2726) and the plain tree-table fallback
+    // (line 2755) both `BIF_ERROR(BADARG)` on an explicit lock granularity. The
+    // type may appear anywhere in the option list, so this is checked once the
+    // whole list is parsed.
+    if opts.table_type == TableType::OrderedSet
+        && matches!(opts.write_concurrency, WriteConcurrency::ExplicitLocks(_))
+    {
+        return Err(EtsError::BadArg);
+    }
     Ok(opts)
 }
 
@@ -3119,30 +3133,54 @@ fn parse_bool_opt(t: &Term) -> Result<bool, EtsError> {
     }
 }
 
-/// Parse a `write_concurrency` option value.
+/// OTP `erl_db.c::DB_WRITE_CONCURRENCY_MIN_LOCKS` / `DB_WRITE_CONCURRENCY_MAX_LOCKS`
+/// (lines 65-66): the accepted range for a
+/// `{debug_hash_fixed_number_of_locks, N}` request. Outside it, `ets_new_2`
+/// breaks the option loop and raises `badarg` (lines 2645-2646).
+const DB_WRITE_CONCURRENCY_MIN_LOCKS: i64 = 1;
+const DB_WRITE_CONCURRENCY_MAX_LOCKS: i64 = 32768;
+
+/// Parse a `write_concurrency` option value into its retained tri-state form.
 ///
 /// OTP accepts `true`, `false`, `auto`, and the debug tuple
 /// `{debug_hash_fixed_number_of_locks, N}`; every other term breaks the option
 /// loop and raises `badarg` (`erl_db.c::ets_new_2` `am_write_concurrency` arm,
-/// lines 2619-2657). `auto` and the debug tuple both imply fine-grained
-/// locking; DREAM stores a single compatibility flag, so all three enabling
-/// forms collapse to `true`.
-fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
+/// lines 2619-2657). Unlike the other forms, the tuple's `N` is *not* echoed
+/// back verbatim: OTP reduces it to the hash backend's actual lock count
+/// (`erl_db_hash.c` lines 1044-1049), and it is bounded to `[1, 32768]` at parse
+/// time (lines 2645-2646). We store the reduced count so `ets:info/2` echoes the
+/// running table. The `ordered_set` + tuple combination is rejected later, once
+/// the full option list (hence the table type) is known -- see
+/// [`parse_table_options`].
+fn parse_write_concurrency_opt(t: &Term) -> Result<WriteConcurrency, EtsError> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "true" | "auto" => Ok(true),
-            "false" => Ok(false),
+            "true" => Ok(WriteConcurrency::On),
+            "auto" => Ok(WriteConcurrency::Auto),
+            "false" => Ok(WriteConcurrency::Off),
             _ => Err(EtsError::BadArg),
         },
-        // `{debug_hash_fixed_number_of_locks, N}` enables fine-grained locking
-        // in OTP. DREAM maps it to `true` for read-back.
         ReprView::Tuple(stp)
             if stp.len() == 2
                 && matches!(stp[0].view(), ReprView::Atom(a)
-                    if a.atom().as_str() == "debug_hash_fixed_number_of_locks")
-                && is_integer_term(&stp[1]) =>
+                    if a.atom().as_str() == "debug_hash_fixed_number_of_locks") =>
         {
-            Ok(true)
+            // OTP requires a small integer in [1, 32768]; a bignum (never small)
+            // or an out-of-range value breaks the option loop -> badarg. A
+            // `ReprView::Int` is DREAM's small-integer view, so bignums fall
+            // through to `_` and are rejected, matching OTP.
+            let requested = match stp[1].view() {
+                ReprView::Int(n)
+                    if (DB_WRITE_CONCURRENCY_MIN_LOCKS..=DB_WRITE_CONCURRENCY_MAX_LOCKS)
+                        .contains(&n) =>
+                {
+                    n as u32
+                }
+                _ => return Err(EtsError::BadArg),
+            };
+            Ok(WriteConcurrency::ExplicitLocks(
+                WriteConcurrency::explicit_nlocks(requested),
+            ))
         }
         _ => Err(EtsError::BadArg),
     }
@@ -5266,7 +5304,11 @@ mod tests {
             tuple(vec![atom("write_concurrency"), atom("true")]),
         ]);
         let opts = parse_table_options(&opts_term).unwrap();
-        assert!(opts.write_concurrency, "flag must be set");
+        assert_eq!(
+            opts.write_concurrency,
+            WriteConcurrency::On,
+            "flag must be set"
+        );
         let id = reg.new_table(atom("wc_tab"), opts, owner.clone()).unwrap();
         let tid = id.to_term();
         let info_val = reg.info_item(&tid, &owner, "write_concurrency").unwrap();
@@ -5302,11 +5344,16 @@ mod tests {
         }
     }
 
-    /// `{write_concurrency, auto}` is accepted and treated as true.
+    /// `{write_concurrency, auto}` is accepted and retained as `auto`.
     ///
-    /// OTP: `write_concurrency` accepts `boolean() | auto`; `auto` enables
-    /// adaptive write-concurrency.  DREAM maps it to `true` for read-back.
-    /// OTP source: `erl_db.c::ets_new_2` option parser.
+    /// OTP: `write_concurrency` accepts `boolean() | auto |
+    /// {debug_hash_fixed_number_of_locks, N}`; `auto` enables adaptive
+    /// write-concurrency and is reported back distinctly by `ets:info/2` (not
+    /// collapsed to `true`). Verified live on OTP 29.0.1:
+    /// `ets:info(ets:new(t,[{write_concurrency,auto}]), write_concurrency)`
+    /// returns `auto`.
+    /// OTP source: `erl_db.c::ets_new_2` option parser; `db_table_info`
+    /// lines 5483-5496.
     #[test]
     fn write_concurrency_auto_is_accepted() {
         let opts_term = list_term(vec![
@@ -5314,10 +5361,10 @@ mod tests {
             tuple(vec![atom("write_concurrency"), atom("auto")]),
         ]);
         let opts = parse_table_options(&opts_term).unwrap();
-        // `auto` must be stored as `true` for honest read-back.
-        assert!(
+        assert_eq!(
             opts.write_concurrency,
-            "`auto` must be normalised to true for read-back"
+            WriteConcurrency::Auto,
+            "`auto` must be retained distinctly for read-back"
         );
     }
 

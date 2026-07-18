@@ -366,25 +366,6 @@ first, and then rebuild DREAM against the result.
   `peek_xreg/3`. Add `+beam_debug_info` flags and an executable-line table for
   `breakpoints/1,3` and `breakpoint/3` unsupported-module discrimination. See
   the `erl_debugger.rs` module documentation.
-- **`ets:info(T, write_concurrency)` read-back value.** DREAM stores
-  `write_concurrency` as a single bool, so `ets:info/2` returns `true`/`false`
-  where OTP returns `true`, `false`, `auto`, or
-  `{debug_hash_fixed_number_of_locks, N}`. Option *parsing* already matches OTP
-  (all four forms accepted, everything else `badarg` --
-  `registry.rs::parse_write_concurrency_opt`); the gap is purely the
-  introspection value and is non-behavioral (no table operation differs). A
-  faithful fix is not a simple echo: OTP derives the return from the table's
-  status flags, which encode eligibility -- a `private` table reports `false`
-  regardless of the option, `ordered_set` gates the debug tuple to `badarg`,
-  and the tuple form is hash-only (`erts/emulator/beam/erl_db.c::ets_new_2`
-  lines ~2619-2657 for the flag logic, `db_table_info` at ~5483-5496 for the
-  return term). Model those rules as a pure function of
-  `(table_type, access, option)`, thread a tri-state (plus the lock count)
-  through `TableOptions` and the `file2tab` round-trip type (`registry.rs`
-  `write_concurrency: bool`), and cover it with an OTP differential over the
-  type x access x option matrix. A naive echo would report `auto` where OTP
-  reports `false` -- a new divergence, worse than the current honest-but-coarse
-  value.
 ### Acceptance and test infrastructure
 
 `just preflight` uses cargo-nextest for workspace tests. The remaining

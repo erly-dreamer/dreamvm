@@ -33,7 +33,7 @@ use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::registry::{EtsRegistry, TableId, parse_table_options};
-use crate::table::atom_term;
+use crate::table::{WriteConcurrency, atom_term, effective_write_concurrency};
 
 // ---------------------------------------------------------------------------
 // ETS pg trace (dreamvm_ets::pg_shim)
@@ -1096,19 +1096,23 @@ fn tab2file_write(
     // The concurrency flags live in the header `extras` so `file2tab` restores
     // them (shim_file2tab_1 reads read_concurrency / write_concurrency /
     // decentralized_counters from extras). OTP carries these in the full
-    // ets:info proplist; DREAM emits the ones it round-trips.
+    // ets:info proplist and file2tab re-applies each value verbatim
+    // (`ets.erl::create_tab`, `{write_concurrency, _}=Wcc -> [Wcc | ...]`), so
+    // we emit the status-flag derived `ets:info/2` value, not the raw request.
     let bool_atom = |b: bool| -> erly_etf::Term {
         erly_etf::Term::Atom(intern_atom(if b { "true" } else { "false" }))
     };
+    let wc_extra = write_concurrency_to_etf(effective_write_concurrency(
+        meta.table_type,
+        meta.access,
+        meta.write_concurrency,
+    ));
     let extras = vec![
         (
             intern_atom("read_concurrency"),
             bool_atom(meta.read_concurrency),
         ),
-        (
-            intern_atom("write_concurrency"),
-            bool_atom(meta.write_concurrency),
-        ),
+        (intern_atom("write_concurrency"), wc_extra),
         (
             intern_atom("decentralized_counters"),
             bool_atom(meta.decentralized_counters),
@@ -1238,6 +1242,43 @@ fn intern_atom(name: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII header atom")
 }
 
+/// Encode a `write_concurrency` value as the ETF header term OTP's tab2file
+/// writes (the `ets:info/2` value): an atom for `false`/`true`/`auto`, or the
+/// `{debug_hash_fixed_number_of_locks, N}` tuple. The lock count is emitted in
+/// its canonical small/large integer form.
+fn write_concurrency_to_etf(wc: WriteConcurrency) -> erly_etf::Term {
+    match wc {
+        WriteConcurrency::Off => erly_etf::Term::Atom(intern_atom("false")),
+        WriteConcurrency::On => erly_etf::Term::Atom(intern_atom("true")),
+        WriteConcurrency::Auto => erly_etf::Term::Atom(intern_atom("auto")),
+        WriteConcurrency::ExplicitLocks(n) => erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(intern_atom("debug_hash_fixed_number_of_locks")),
+            etf_small_int(n),
+        ]),
+    }
+}
+
+/// Encode a small non-negative integer as the ETF integer variant OTP would emit
+/// for it (`SMALL_INTEGER_EXT` for `0..=255`, else `INTEGER_EXT`).
+fn etf_small_int(n: u32) -> erly_etf::Term {
+    if n <= u8::MAX as u32 {
+        erly_etf::Term::SmallInteger(n as u8)
+    } else {
+        erly_etf::Term::Integer(n as i32)
+    }
+}
+
+/// Read the integer value from an ETF small/regular integer header term, if it
+/// is one. Used to restore the `debug_hash_fixed_number_of_locks` lock count on
+/// `file2tab`.
+fn etf_int_value(t: &erly_etf::Term) -> Option<i64> {
+    match t {
+        erly_etf::Term::SmallInteger(n) => Some(*n as i64),
+        erly_etf::Term::Integer(n) => Some(*n as i64),
+        _ => None,
+    }
+}
+
 /// The `undefined` atom used for an unnamed table's header name.
 fn undefined_atom() -> erly_symbols::Atom {
     intern_atom("undefined")
@@ -1331,32 +1372,49 @@ fn shim_file2tab_1(
             Term::int(header.keypos as i64),
         ]));
     }
-    // Restore concurrency flags from extras when present.
-    // OTP writes them to the header proplist via `ets:info(Tab)`.
+    // Restore concurrency options from extras when present. OTP writes them to
+    // the header proplist via `ets:info(Tab)` and file2tab re-applies each value
+    // verbatim (`ets.erl::create_tab`). `read_concurrency` /
+    // `decentralized_counters` are booleans; `write_concurrency` is the tri-state
+    // `false | true | auto | {debug_hash_fixed_number_of_locks, N}`, re-applied
+    // as-is so parse_table_options reproduces the original table.
     for (key, val) in &header.extras {
-        let flag = match val {
-            erly_etf::Term::Atom(a) if a.as_str() == "true" => true,
-            erly_etf::Term::Atom(a) if a.as_str() == "false" => false,
-            _ => continue,
-        };
+        let is_true = matches!(val, erly_etf::Term::Atom(a) if a.as_str() == "true");
         match key.as_str() {
-            "read_concurrency" if flag => {
+            "read_concurrency" if is_true => {
                 opts.push(Term::tuple(vec![
                     atom_term("read_concurrency"),
                     atom_term("true"),
                 ]));
             }
-            "write_concurrency" if flag => {
-                opts.push(Term::tuple(vec![
-                    atom_term("write_concurrency"),
-                    atom_term("true"),
-                ]));
-            }
-            "decentralized_counters" if flag => {
+            "decentralized_counters" if is_true => {
                 opts.push(Term::tuple(vec![
                     atom_term("decentralized_counters"),
                     atom_term("true"),
                 ]));
+            }
+            "write_concurrency" => {
+                // `false` is the default; re-apply only the enabling forms. An
+                // atom (`true`/`auto`) or the debug tuple round-trips verbatim.
+                let val_term = match val {
+                    erly_etf::Term::Atom(a) if a.as_str() == "true" => atom_term("true"),
+                    erly_etf::Term::Atom(a) if a.as_str() == "auto" => atom_term("auto"),
+                    erly_etf::Term::Tuple(elems)
+                        if elems.len() == 2
+                            && matches!(&elems[0], erly_etf::Term::Atom(a)
+                                if a.as_str() == "debug_hash_fixed_number_of_locks") =>
+                    {
+                        match etf_int_value(&elems[1]) {
+                            Some(n) => Term::tuple(vec![
+                                atom_term("debug_hash_fixed_number_of_locks"),
+                                Term::int(n),
+                            ]),
+                            None => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                opts.push(Term::tuple(vec![atom_term("write_concurrency"), val_term]));
             }
             _ => {}
         }
@@ -2850,6 +2908,72 @@ mod tests {
                 );
             }
             other => panic!("row c must be a 3-tuple, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tab2file/2` -> `file2tab/1` round-trips `write_concurrency` in its full
+    /// tri-state form. OTP writes `ets:info(T, write_concurrency)` into the
+    /// header and re-applies it verbatim on restore (`ets.erl::create_tab`,
+    /// `{write_concurrency, _}=Wcc -> [Wcc | ...]`), so a table dumped with
+    /// `auto` or an explicit lock count reads back reporting the same value --
+    /// not collapsed to a bool.
+    #[test]
+    fn tab2file_file2tab_round_trips_write_concurrency() {
+        let dir = std::env::temp_dir().join(format!("dream_t2f_wc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // (requested write_concurrency value, expected ets:info after restore).
+        // Explicit N=128 stays 128 (already a power of two above the 64 floor),
+        // proving the count -- not just its presence -- survives the round-trip.
+        let explicit = || {
+            Term::tuple(vec![
+                atom_arg("debug_hash_fixed_number_of_locks"),
+                Term::int(128),
+            ])
+        };
+        let cases: Vec<(Term, Term)> = vec![
+            (atom_arg("true"), atom_arg("true")),
+            (atom_arg("false"), atom_arg("false")),
+            (atom_arg("auto"), atom_arg("auto")),
+            (explicit(), explicit()),
+        ];
+
+        for (idx, (requested, expected)) in cases.into_iter().enumerate() {
+            let path = dir.join(format!("wc_{idx}.ets"));
+            let path_str = path.to_str().unwrap().to_owned();
+
+            let ets = make_ets();
+            let opts = list_arg(vec![
+                atom_arg("set"),
+                atom_arg("public"),
+                Term::tuple(vec![atom_arg("write_concurrency"), requested.clone()]),
+            ]);
+            let tid =
+                shim_new_2(&caller_pid(), &[atom_arg("wc_rt"), opts], &ets).expect("create table");
+
+            let ok = shim_tab2file_2(&caller_pid(), &[tid, filename_arg(&path_str)], &ets)
+                .expect("tab2file/2 must succeed");
+            assert!(
+                matches!(ok.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                "tab2file must return ok for {requested:?}"
+            );
+
+            let ets2 = make_ets();
+            let result = shim_file2tab_1(&caller_pid(), &[filename_arg(&path_str)], &ets2)
+                .expect("file2tab must read DREAM-written file");
+            let tid2 = match result.view() {
+                ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
+                other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
+            };
+
+            let got =
+                shim_info_2(&caller_pid(), &[tid2, atom_arg("write_concurrency")], &ets2).unwrap();
+            assert_eq!(
+                got, expected,
+                "write_concurrency {requested:?} must round-trip through tab2file/file2tab"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

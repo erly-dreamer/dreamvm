@@ -93,6 +93,15 @@ from snapshots, and reported by `ets:info`, but they do not currently select a
 different storage or counter implementation. The durable backlog records the
 benchmark trigger for adding those implementations.
 
+`ets:info(T, write_concurrency)` reproduces OTP's status-flag derived value
+rather than echoing the stored option: it is a pure function of the table's
+type, access mode, and requested form. A `private` table always reports
+`false`; `ordered_set` rejects the hash-only
+`{debug_hash_fixed_number_of_locks, N}` tuple at creation (`badarg`); and the
+`N` in that tuple is reduced to the hash backend's actual lock count
+(`max(64, round_down_pow2(N))`) before read-back. tab2file writes that derived
+value and file2tab re-applies it verbatim, matching OTP's `ets.erl::create_tab`.
+
 Multi-key `insert` and `insert_new` operations hold one backend write
 transaction across the whole batch. `insert_new` performs its membership check
 under the same locks before writing. A sharded table acquires every shard

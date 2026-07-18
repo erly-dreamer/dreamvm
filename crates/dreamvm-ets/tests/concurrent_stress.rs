@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Barrier};
 
-use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
+use dreamvm_ets::{EtsRegistry, TableOptions, TableType, WriteConcurrency};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -193,7 +193,7 @@ fn stress_concurrent_writers_set() {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
         read_concurrency: true,
-        write_concurrency: true,
+        write_concurrency: WriteConcurrency::On,
         ..TableOptions::default()
     };
     let id = registry
@@ -300,7 +300,7 @@ fn stress_concurrent_readers_and_writers_set() {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
         read_concurrency: true,
-        write_concurrency: true,
+        write_concurrency: WriteConcurrency::On,
         ..TableOptions::default()
     };
     let id = registry
@@ -397,7 +397,7 @@ fn stress_update_counter_atomic() {
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
-        write_concurrency: true,
+        write_concurrency: WriteConcurrency::On,
         ..TableOptions::default()
     };
     let id = registry
@@ -465,7 +465,7 @@ fn stress_concurrent_writers_ordered_set() {
         table_type: TableType::OrderedSet,
         access: dreamvm_ets::AccessMode::Public,
         read_concurrency: true,
-        write_concurrency: true,
+        write_concurrency: WriteConcurrency::On,
         ..TableOptions::default()
     };
     let id = registry
@@ -564,7 +564,7 @@ fn stress_interleaved_read_modify_write() {
     let opts = TableOptions {
         table_type: TableType::Set,
         access: dreamvm_ets::AccessMode::Public,
-        write_concurrency: true,
+        write_concurrency: WriteConcurrency::On,
         ..TableOptions::default()
     };
     let id = registry

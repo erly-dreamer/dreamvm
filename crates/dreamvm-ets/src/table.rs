@@ -250,6 +250,116 @@ impl AccessMode {
 }
 
 // ---------------------------------------------------------------------------
+// WriteConcurrency
+// ---------------------------------------------------------------------------
+
+/// OTP `erl_db_hash.c::NLOCKS_WITH_ITEM_COUNTERS` (line 98): the minimum, and
+/// the floor, for an explicit-granularity hash table's lock count.
+pub(crate) const NLOCKS_WITH_ITEM_COUNTERS: u32 = 64;
+
+/// The `write_concurrency` table option in the tri-state (plus lock count) shape
+/// OTP needs to reproduce `ets:info(T, write_concurrency)`.
+///
+/// OTP records the requested form into per-table status flags at creation
+/// (`erl_db.c::ets_new_2`, lines 2619-2657: `is_fine_locked`,
+/// `is_write_concurrency_auto`, `is_explicit_lock_granularity`,
+/// `number_of_locks`) and derives the introspection term from the resulting
+/// flags (`erl_db.c::db_table_info`, lines 5483-5496). DREAM does not implement
+/// per-lock sharding, but it retains enough to reproduce OTP's return exactly;
+/// see [`effective_write_concurrency`] for the `(type, access, option)`
+/// derivation.
+///
+/// The [`ExplicitLocks`](Self::ExplicitLocks) count is stored already reduced to
+/// the hash backend's actual `tb->hash.nlocks`, not the raw request: OTP rounds
+/// the requested value down to the nearest power of two, then clamps up to a
+/// floor of 64 (`erl_db_hash.c` table init, lines 1044-1049). So `N in {1, 2,
+/// 100}` all report `64`, and `ets:info/2` echoes what the running table would
+/// report. See `WriteConcurrency::explicit_nlocks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteConcurrency {
+    /// `{write_concurrency, false}`, also the `ets:new/2` default. No
+    /// fine-grained locking; `ets:info/2` reports `false`.
+    #[default]
+    Off,
+    /// `{write_concurrency, true}`. Fine-grained locking; `ets:info/2` reports
+    /// `true`.
+    On,
+    /// `{write_concurrency, auto}`. Automatic lock granularity; `ets:info/2`
+    /// reports `auto`.
+    Auto,
+    /// `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`. Hash tables
+    /// only (an `ordered_set` request raises `badarg` at creation). The stored
+    /// count is OTP's reduced `nlocks` (see the type doc), so `ets:info/2`
+    /// reports `{debug_hash_fixed_number_of_locks, nlocks}`.
+    ExplicitLocks(u32),
+}
+
+impl WriteConcurrency {
+    /// Reduce a requested `debug_hash_fixed_number_of_locks` count to the
+    /// `nlocks` a hash table actually allocates: round the request down to the
+    /// nearest power of two, then clamp up to the 64-lock floor.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db_hash.c` table init, lines
+    /// 1044-1049 -- `tb->nlocks = 1 << (erts_fit_in_bits_uint(tb->nlocks) - 1)`
+    /// (highest power of two `<=` request) then the `NLOCKS_WITH_ITEM_COUNTERS`
+    /// = 64 floor. The caller has already rejected out-of-range requests
+    /// (`N < 1` / `N > 32768`) per `erl_db.c::ets_new_2` lines 2645-2646, so
+    /// `requested >= 1` here.
+    pub(crate) fn explicit_nlocks(requested: u32) -> u32 {
+        debug_assert!(
+            requested >= 1,
+            "lock-count bounds are enforced before reduction"
+        );
+        // Highest power of two <= requested (i.e. `1 << floor(log2(requested))`).
+        let pow2_down = 1u32 << (u32::BITS - 1 - requested.leading_zeros());
+        pow2_down.max(NLOCKS_WITH_ITEM_COUNTERS)
+    }
+}
+
+/// Compute the `ets:info(T, write_concurrency)` value from the table's type,
+/// access mode, and requested option -- a pure function mirroring OTP's
+/// status-flag derivation.
+///
+/// OTP sets the fine-lock status flags only for non-`private` tables
+/// (`erl_db.c::ets_new_2` lines 2717 and 2743 both gate on `!(status &
+/// DB_PRIVATE)`), so a `private` table always reports `false` regardless of the
+/// requested option. Otherwise the requested form is reflected verbatim. The
+/// `ExplicitLocks` tuple is hash-only: an `ordered_set` request raises `badarg`
+/// at creation (line 2726 / the tree-table `else` branch line 2755), so that
+/// combination never reaches here. Return term per `erl_db.c::db_table_info`
+/// lines 5483-5496.
+pub fn effective_write_concurrency(
+    table_type: TableType,
+    access: AccessMode,
+    requested: WriteConcurrency,
+) -> WriteConcurrency {
+    if access == AccessMode::Private {
+        return WriteConcurrency::Off;
+    }
+    match (table_type, requested) {
+        // Unreachable: `ordered_set` + explicit lock count is rejected at
+        // creation, so it is never stored. Mapped to plain fine-locking purely
+        // for totality.
+        (TableType::OrderedSet, WriteConcurrency::ExplicitLocks(_)) => WriteConcurrency::On,
+        (_, other) => other,
+    }
+}
+
+/// Render a [`WriteConcurrency`] value as its `ets:info/2` term
+/// (`erl_db.c::db_table_info` lines 5483-5496).
+pub(crate) fn write_concurrency_term(wc: WriteConcurrency) -> Term {
+    match wc {
+        WriteConcurrency::Off => atom_term("false"),
+        WriteConcurrency::On => atom_term("true"),
+        WriteConcurrency::Auto => atom_term("auto"),
+        WriteConcurrency::ExplicitLocks(n) => Term::tuple(vec![
+            atom_term("debug_hash_fixed_number_of_locks"),
+            Term::int(n as i64),
+        ]),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HeirConfig
 // ---------------------------------------------------------------------------
 
@@ -314,12 +424,15 @@ pub struct TableOptions {
     ///
     /// OTP: `{read_concurrency, boolean()}`.
     pub read_concurrency: bool,
-    /// The requested concurrent-write optimization hint.
+    /// The requested concurrent-write optimization hint, retained in the
+    /// tri-state (plus lock count) shape OTP's `ets:info/2` needs.
     ///
-    /// OTP: `{write_concurrency, boolean() | auto}`.
-    /// Stored and reported for OTP compatibility; it does not currently select
-    /// a different write implementation.
-    pub write_concurrency: bool,
+    /// OTP: `{write_concurrency, boolean() | auto |
+    /// {debug_hash_fixed_number_of_locks, N}}`. Stored and reported for OTP
+    /// compatibility; it does not currently select a different write
+    /// implementation. See [`WriteConcurrency`] and
+    /// [`effective_write_concurrency`].
+    pub write_concurrency: WriteConcurrency,
     /// Heir configuration.
     ///
     /// OTP: `{heir, none}` or `{heir, Pid, HeirData}`.
@@ -355,7 +468,7 @@ impl Default for TableOptions {
             named_table: false,
             keypos: 1,
             read_concurrency: false,
-            write_concurrency: false,
+            write_concurrency: WriteConcurrency::Off,
             heir: HeirConfig::None,
             compressed: false,
             decentralized_counters: false,
@@ -2736,11 +2849,11 @@ impl Table {
             ),
             (
                 "write_concurrency",
-                atom_term(if self.options.write_concurrency {
-                    "true"
-                } else {
-                    "false"
-                }),
+                write_concurrency_term(effective_write_concurrency(
+                    self.options.table_type,
+                    AccessMode::from_u8(self.access.load(Ordering::Acquire)),
+                    self.options.write_concurrency,
+                )),
             ),
             (
                 "compressed",
