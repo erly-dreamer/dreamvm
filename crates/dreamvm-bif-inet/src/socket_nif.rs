@@ -69,7 +69,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use std::os::unix::io::{AsFd, OwnedFd};
+
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
 use dreamvm_resources::socket_delivery;
@@ -79,7 +82,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::AbortHandle;
 
-use crate::trap::trap_io;
+use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -4682,6 +4685,191 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         CancelSelectResult::SelectSent => atom("select_sent"),
         CancelSelectResult::NotFound => atom("not_found"),
     })
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket:sendfile/5 -- socket:sendfile (modern socket API)
+// ---------------------------------------------------------------------------
+//
+// OTP's `socket:sendfile(Socket, FileHandle, Offset, Count, Timeout)` streams a
+// file over a connected socket. `socket.erl` first calls
+// `prim_file:internal_get_nif_resource(FileHandle)` to obtain the file's NIF
+// resource, then `prim_socket:sendfile(SockRef, FRef, Offset, Count, SendRef)`.
+//
+// DREAM's raw `#file_descriptor{}` is not the esock NIF-resource shape OTP's
+// `prim_file` expects, so the file crate intercepts
+// `internal_get_nif_resource/1` and constructs [`SendfileFileHandle`] -- a
+// handle type that lives HERE, in the lower `dreamvm-bif-inet` crate, so
+// `dreamvm-bif-file` (which already depends on inet) can build it with no
+// dependency cycle. This BIF then reads the file fd from that handle and runs
+// `sendfile(2)` on the socket fd.
+//
+// This is the BLOCKING transfer path: the whole requested range is streamed and
+// the caller's process parks on a trap. Socket writability backpressure is
+// awaited on the reactor via `AsyncFd`. OTP's `nowait`/`{select, _}` async path
+// with a partial-send continuation (`prim_socket:sendfile/4`) is a separate
+// follow-on and is not produced here.
+
+/// The file-descriptor handle `prim_file:internal_get_nif_resource/1` hands to
+/// `prim_socket:sendfile/5`. It carries a dup of the source file's OS fd so the
+/// socket-side `sendfile(2)` can read from it.
+pub struct SendfileFileHandle {
+    fd: Arc<OwnedFd>,
+}
+
+/// Construct the opaque file-fd handle term consumed by `prim_socket:sendfile`.
+///
+/// Called by `dreamvm-bif-file`'s `prim_file:internal_get_nif_resource/1`. The
+/// handle owns the dup'd fd for its lifetime; `sendfile/5` clones the inner
+/// `Arc` for the transfer.
+pub fn make_sendfile_file_handle(fd: OwnedFd) -> Term {
+    let res = Resource::new_unregistered(SendfileFileHandle { fd: Arc::new(fd) });
+    Term::resource(res.as_resource_ref())
+}
+
+/// Recover the dup'd file fd from a `SendfileFileHandle` term, or `None` if the
+/// term is not such a handle.
+fn sendfile_file_fd(term: &Term) -> Option<Arc<OwnedFd>> {
+    let rref = match term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return None,
+    };
+    Resource::<SendfileFileHandle>::from_resource_ref(&rref)
+        .ok()?
+        .with_value(|h| Arc::clone(&h.fd))
+        .ok()
+}
+
+/// Outcome of a socket-side `sendfile(2)` transfer.
+enum SendfileOutcome {
+    /// Total bytes streamed to the socket.
+    Sent(u64),
+    /// A posix error atom name (e.g. `"epipe"`, `"econnreset"`).
+    Failed(&'static str),
+}
+
+/// `prim_socket:sendfile(SockRef, FileRef, Offset, Count, SendRef)` -- the start
+/// call. Streams `Count` bytes (0 = to EOF) from the file at `Offset` over the
+/// socket, then resumes the parked caller with `{ok, BytesSent}` or
+/// `{error, Reason}`.
+///
+/// OTP: `erts/preloaded/src/prim_socket.erl` `sendfile/5` -> `nif_sendfile/5`;
+/// driven by `lib/kernel/src/socket.erl` `sendfile/5`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendfile", arity = 5, cost = 30)]
+pub fn bif_ps_sendfile_5(
+    sref: Term,
+    file_ref: Term,
+    offset: Term,
+    count: Term,
+    _send_ref: Term,
+) -> Result<NativeOutcome, Exception> {
+    // Resolve the socket and dup its descriptor for the transfer task. The dup
+    // shares the underlying description (and its nonblocking flag); dropping the
+    // task's `AsyncFd` deregisters and closes only this dup, never the live
+    // socket.
+    let slot = match get_slot(&sref) {
+        Some(s) => s,
+        None => return Ok(NativeOutcome::Return(err_atom("closed"))),
+    };
+    let dup = {
+        let st = slot.state.lock().expect("prim_socket slot poisoned");
+        with_host_socket(&st, |s| s.try_clone())
+    };
+    let sock_fd: OwnedFd = match dup {
+        Ok(s) => OwnedFd::from(s),
+        Err(e) => return Ok(NativeOutcome::Return(io_err(&e))),
+    };
+
+    // Resolve the file fd handle produced by internal_get_nif_resource/1.
+    let file_fd = match sendfile_file_fd(&file_ref) {
+        Some(fd) => fd,
+        None => {
+            return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![
+                atom("file_ref"),
+                file_ref,
+            ]))));
+        }
+    };
+
+    // `socket:sendfile/5` already guards `is_integer(Offset), is_integer(Count),
+    // 0 =< Count` before it reaches here; validate defensively. Offset stays in
+    // the small-int range for any real file position.
+    let (ReprView::Int(off), ReprView::Int(cnt)) = (offset.view(), count.view()) else {
+        return Ok(NativeOutcome::Return(err_atom("einval")));
+    };
+    if off < 0 || cnt < 0 {
+        return Ok(NativeOutcome::Return(err_atom("einval")));
+    }
+    let offset = off as u64;
+    let count = cnt as u64;
+
+    trap_io_build(
+        sendfile_transfer(sock_fd, file_fd, offset, count),
+        |outcome| match outcome {
+            SendfileOutcome::Sent(n) => ok_tuple(Term::from(n as i64)),
+            SendfileOutcome::Failed(reason) => err_atom(reason),
+        },
+    )
+}
+
+/// Stream `count` bytes (0 = to EOF) from `file_fd` at `offset` onto `sock_fd`.
+///
+/// Runs on the reactor: each `sendfile(2)` is attempted after the socket reports
+/// writable, and `EAGAIN` re-arms the readiness wait. A regular-file source
+/// never blocks on the read side, so only socket backpressure suspends the task.
+async fn sendfile_transfer(
+    sock_fd: OwnedFd,
+    file_fd: Arc<OwnedFd>,
+    offset: u64,
+    count: u64,
+) -> SendfileOutcome {
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    let async_fd = match AsyncFd::with_interest(sock_fd, Interest::WRITABLE) {
+        Ok(a) => a,
+        Err(e) => return SendfileOutcome::Failed(io_reason(&e)),
+    };
+
+    // Whole-file transfer (Count = 0) runs to EOF; otherwise stop at Count.
+    let limit = if count == 0 { u64::MAX } else { count };
+    // OTP's inet driver streams 128 KiB per sendfile(2) call; match it.
+    const CHUNK: u64 = 128 * 1024;
+    let mut cur_offset = offset;
+    let mut sent_total: u64 = 0;
+
+    loop {
+        let want = std::cmp::min(limit - sent_total, CHUNK) as usize;
+        if want == 0 {
+            return SendfileOutcome::Sent(sent_total);
+        }
+        let mut guard = match async_fd.writable().await {
+            Ok(g) => g,
+            Err(e) => return SendfileOutcome::Failed(io_reason(&e)),
+        };
+        let mut file_off = cur_offset;
+        match rustix::fs::sendfile(
+            async_fd.get_ref().as_fd(),
+            file_fd.as_fd(),
+            Some(&mut file_off),
+            want,
+        ) {
+            Ok(0) => return SendfileOutcome::Sent(sent_total), // EOF before Count
+            Ok(n) => {
+                sent_total += n as u64;
+                cur_offset += n as u64;
+            }
+            Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::WOULDBLOCK => {
+                // Socket buffer full: clear the readiness token and re-await.
+                guard.clear_ready();
+            }
+            Err(e) if e == rustix::io::Errno::INTR => {} // retry
+            Err(e) => {
+                let io_e: std::io::Error = e.into();
+                return SendfileOutcome::Failed(io_reason(&io_e));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1393,6 +1393,7 @@ dependencies = [
  "inventory",
  "libc",
  "nix",
+ "rustix",
  "socket2 0.5.10",
  "tokio",
  "tracing",

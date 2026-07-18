@@ -56,6 +56,51 @@ use erly_file::PosixError;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
+// prim_file:internal_get_nif_resource/1 -- file-fd handoff for socket:sendfile
+// ---------------------------------------------------------------------------
+
+/// `prim_file:internal_get_nif_resource(FileHandle) -> FRef`
+///
+/// `socket:sendfile/5` (`lib/kernel/src/socket.erl`) calls this on the source
+/// file handle to obtain the file's NIF resource, then passes it to
+/// `prim_socket:sendfile/5`. OTP's `prim_file` reads the esock NIF resource out
+/// of the descriptor; DREAM's `#file_descriptor{}` carries a `PrimFileHandle`
+/// resource instead, so here we dup the underlying fd and wrap it in the handle
+/// type defined by `dreamvm-bif-inet` (the lower crate) that
+/// `prim_socket:sendfile/5` consumes -- no dependency cycle, since `bif-file`
+/// already depends on `bif-inet`.
+///
+/// OTP: `erts/preloaded/src/prim_file.erl` `internal_get_nif_resource/1`.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "internal_get_nif_resource",
+    arity = 1,
+    cost = 3
+)]
+pub fn bif_prim_file_internal_get_nif_resource_1(fd_term: Term) -> Result<Term, Exception> {
+    use std::os::unix::io::AsFd;
+
+    let handle = crate::handles::extract_handle(&fd_term)?;
+    // Dup the fd so the resulting handle owns an independent descriptor over the
+    // same open file description (positioned `sendfile(2)` reads are safe, and
+    // the handle's lifetime is decoupled from a later `file:close/1`).
+    let owned: OwnedFd = {
+        let guard = handle
+            .file_ref()
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in internal_get_nif_resource");
+        match &*guard {
+            None => return Err(Exception::badarg_no_interner()),
+            Some(f) => f
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|_| Exception::badarg_no_interner())?,
+        }
+    };
+    Ok(dreamvm_bif_inet::make_sendfile_file_handle(owned))
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 

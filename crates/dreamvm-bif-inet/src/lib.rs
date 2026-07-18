@@ -64,6 +64,10 @@ pub use resource::{ListenerState, SocketState};
 pub use socket_nif::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
 };
+// Cross-crate `socket:sendfile` handoff: `dreamvm-bif-file`'s
+// `prim_file:internal_get_nif_resource/1` builds this handle from the source
+// file's fd; `prim_socket:sendfile/5` (here) reads it back.
+pub use socket_nif::make_sendfile_file_handle;
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
