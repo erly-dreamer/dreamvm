@@ -4167,6 +4167,95 @@ fn compatibility_detached_launcher_heartbeat_matches_run_erl() {
     let _ = otp_child.wait();
 }
 
+/// Pin the OTP semantics DREAM's RUN_ERL_DISABLE_FLOWCNTRL handling matches.
+/// run_erl (run_erl.c:1096-1113) clears `IXON`/`IXOFF` on the child's terminal
+/// when the variable is set; we prove it against the pinned `run_erl` by having
+/// it supervise `stty -a`, whose flag dump lands in `erlang.log.1`. DREAM's own
+/// launcher child is always the VM, so `stty` cannot be routed through its side
+/// -- the DREAM half of this parity is the real-PTY `disable_flow_control` unit
+/// test in `pipe_to.rs`, which drives the identical rustix `tcsetattr` calls.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the pinned OTP run_erl; run as a strict compatibility check"]
+fn compatibility_run_erl_disable_flowcntrl_clears_xon_xoff() {
+    use std::time::{Duration, Instant};
+
+    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
+    let run_erl = otp_root.join("bin").join("run_erl");
+    assert!(run_erl.is_file(), "pinned run_erl missing: {run_erl:?}");
+
+    // stty -a prints "-flag" when a flag is off and "flag" when on, as a token
+    // delimited by whitespace or ';'. Returns Some(true) when disabled.
+    fn flag_disabled(log_text: &str, flag: &str) -> Option<bool> {
+        let off = format!("-{flag}");
+        for token in log_text.split(|c: char| c.is_whitespace() || c == ';') {
+            let token = token.trim();
+            if token == flag {
+                return Some(false);
+            }
+            if token == off {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    // Drive run_erl with `stty -a` and return whether ixon/ixoff read disabled.
+    fn run_and_read(run_erl: &std::path::Path, disable: bool) -> (bool, bool) {
+        let tmp = tempfile::TempDir::new().expect("create flowcntrl tempdir");
+        let pipe = tmp.path().join("pipe");
+        let log = tmp.path().join("log");
+        std::fs::create_dir_all(&pipe).unwrap();
+        std::fs::create_dir_all(&log).unwrap();
+        let mut command = std::process::Command::new(run_erl);
+        command
+            .arg(format!("{}/", pipe.display()))
+            .arg(&log)
+            // A short sleep keeps the log open long enough to flush stty's dump.
+            .arg("stty -a; sleep 1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if disable {
+            command.env("RUN_ERL_DISABLE_FLOWCNTRL", "1");
+        } else {
+            command.env_remove("RUN_ERL_DISABLE_FLOWCNTRL");
+        }
+        let mut child = command.spawn().expect("spawn OTP run_erl");
+
+        let log_file = log.join("erlang.log.1");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (ixon, ixoff) = loop {
+            let text = std::fs::read_to_string(&log_file).unwrap_or_default();
+            if let (Some(ixon), Some(ixoff)) =
+                (flag_disabled(&text, "ixon"), flag_disabled(&text, "ixoff"))
+            {
+                break (ixon, ixoff);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stty flag dump did not appear (disable={disable}):\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        (ixon, ixoff)
+    }
+
+    // With the variable set, run_erl clears both flow-control bits.
+    let (ixon_off, ixoff_off) = run_and_read(&run_erl, true);
+    assert!(ixon_off, "RUN_ERL_DISABLE_FLOWCNTRL must clear IXON");
+    assert!(ixoff_off, "RUN_ERL_DISABLE_FLOWCNTRL must clear IXOFF");
+
+    // Without it, the terminal keeps its default XON output flow control.
+    let (ixon_off_default, _) = run_and_read(&run_erl, false);
+    assert!(
+        !ixon_off_default,
+        "IXON should stay enabled without RUN_ERL_DISABLE_FLOWCNTRL"
+    );
+}
+
 /// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must
 /// NOT raise -- the classifier only fails loud for the genuinely-unimplemented
 /// surface. `-e` (passthrough to the `:elixir` CLI) plus `-S` (which ends the

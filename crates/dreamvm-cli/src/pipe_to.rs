@@ -694,6 +694,13 @@ impl Supervisor {
             )
         })?;
 
+        // run_erl.c:1096-1113: RUN_ERL_DISABLE_FLOWCNTRL (set to anything) clears
+        // XON/XOFF flow control on the child's terminal, so Ctrl-S / Ctrl-Q reach
+        // the application instead of pausing the tty.
+        if std::env::var_os("RUN_ERL_DISABLE_FLOWCNTRL").is_some() {
+            disable_flow_control(&slave)?;
+        }
+
         let status_path = args.log_dir.join("run_erl.log");
         let mut status_log = append_log(&status_path)?;
         writeln!(
@@ -1055,6 +1062,24 @@ impl Drop for PipeCleanup {
     }
 }
 
+/// Clear terminal XON/XOFF flow control on `fd`, matching run_erl's
+/// RUN_ERL_DISABLE_FLOWCNTRL handling (run_erl.c:1096-1113): drop `IXOFF`, apply
+/// immediately, then drop `IXON` and apply again -- two separate `tcsetattr`
+/// calls, exactly as run_erl does.
+fn disable_flow_control(fd: &OwnedFd) -> Result<(), String> {
+    use rustix::termios::{InputModes, OptionalActions, tcgetattr, tcsetattr};
+
+    let mut termios =
+        tcgetattr(fd).map_err(|error| format!("cannot read terminal mode: {error}"))?;
+    termios.input_modes.remove(InputModes::IXOFF);
+    tcsetattr(fd, OptionalActions::Now, &termios)
+        .map_err(|error| format!("cannot disable terminal input flow control: {error}"))?;
+    termios.input_modes.remove(InputModes::IXON);
+    tcsetattr(fd, OptionalActions::Now, &termios)
+        .map_err(|error| format!("cannot disable terminal output flow control: {error}"))?;
+    Ok(())
+}
+
 fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> Result<(), String> {
     while !bytes.is_empty() {
         match rustix::io::write(fd, bytes) {
@@ -1188,6 +1213,48 @@ mod tests {
         .trim()
         .to_string();
         assert_eq!(format_alive_timestamp(&year), oracle);
+    }
+
+    /// The end-to-end termios state of the detached VM's controlling terminal is
+    /// not observable through the `to_erl` pipe protocol, so this drives the
+    /// exact rustix syscalls the supervisor makes on a real PTY slave and asserts
+    /// the observable proxy: `tcgetattr` shows `IXON`/`IXOFF` cleared, with an
+    /// unrelated input flag untouched. The OTP side of this parity is pinned by
+    /// the ignored `stty` run_erl oracle in the CLI integration suite.
+    #[test]
+    fn disable_flow_control_clears_xon_xoff_on_a_real_pty() {
+        use rustix::fs::{Mode, OFlags, open};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::{InputModes, OptionalActions, tcgetattr, tcsetattr};
+
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave_name = ptsname(&master, Vec::new()).unwrap();
+        let slave = open(&slave_name, OFlags::RDWR, Mode::empty()).unwrap();
+
+        // Force both flow-control bits on, plus a control bit we expect kept.
+        let mut termios = tcgetattr(&slave).unwrap();
+        termios
+            .input_modes
+            .insert(InputModes::IXON | InputModes::IXOFF | InputModes::ICRNL);
+        tcsetattr(&slave, OptionalActions::Now, &termios).unwrap();
+        assert!(
+            tcgetattr(&slave)
+                .unwrap()
+                .input_modes
+                .contains(InputModes::IXON | InputModes::IXOFF)
+        );
+
+        disable_flow_control(&slave).unwrap();
+
+        let after = tcgetattr(&slave).unwrap().input_modes;
+        assert!(!after.contains(InputModes::IXON), "IXON must be cleared");
+        assert!(!after.contains(InputModes::IXOFF), "IXOFF must be cleared");
+        assert!(
+            after.contains(InputModes::ICRNL),
+            "unrelated input flags must be preserved"
+        );
     }
 
     #[test]

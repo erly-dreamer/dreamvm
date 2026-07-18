@@ -340,7 +340,10 @@ traffic that resumes after `RUN_ERL_LOG_ACTIVITY_MINUTES` (default 5, or
 `RUN_ERL_LOG_ALIVE_FORMAT` (a `strftime` string, default `%a %b %e %T %Z %Y`)
 and `RUN_ERL_LOG_ALIVE_IN_UTC` (set and not `0` selects `gmtime`) shape that
 timestamp; DREAM renders it through the same libc `strftime` `run_erl` uses, so
-the `%Z` zone abbreviation matches on the host. The FIFO pair is removed
+the `%Z` zone abbreviation matches on the host. Setting `RUN_ERL_DISABLE_FLOWCNTRL`
+(to any value) clears `IXON`/`IXOFF` on the VM's controlling terminal so
+`Ctrl-S`/`Ctrl-Q` reach the application instead of pausing the tty, exactly as
+`run_erl` does. The FIFO pair is removed
 when the VM exits. This path re-executes the same assembled application binary
 and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
 platforms reject the option rather than pretending to detach.
