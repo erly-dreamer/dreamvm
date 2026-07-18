@@ -623,10 +623,17 @@ flake means the isolation is incomplete.
   addresses from emitted code; deterministic first-encounter ordinals select
   retained slots. The private JIT frame/code layouts now implement the
   ABI-headed two-pointer entry directly and keep call-scoped services out of
-  reusable contexts. Next, move embedded literal/table addresses and helper
-  imports behind generation-bound contexts. Deterministic artifact-local
-  symbols now use the exact artifact digest, entry label, and typed role; the
-  JIT keeps a separate reload namespace. Close the two remaining earlier-batch
+  reusable contexts. Typed per-body stores now remove literal, select-table,
+  operand-vector, and bit-syntax-command allocation addresses from reusable
+  code, including nested flagged literal operands. Direct same-module calls
+  retain their text relocations while loading the callee's exact context from
+  deterministic binding tables; two-phase SCC groups cover member cycles,
+  wrappers, fused bodies, and resumed bodies without ownership cycles. The
+  size-negotiated context addition advances the native ABI from 1.0 to 1.1.
+  Next, replace process-local helper imports with stable runtime identities.
+  Deterministic artifact-local symbols now use the exact artifact digest,
+  entry label, and typed role; the JIT keeps a separate reload namespace. Close
+  the two remaining earlier-batch
   local edges (S3d callees and SCC non-member call-outs) inside the per-module
   object or as explicit deterministic manifest imports; then emit per-module
   `cranelift-object` objects and manifests; link and retain them in generated

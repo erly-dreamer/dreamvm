@@ -458,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             forward.digest().to_string(),
-            "d4a8601b4a331e42e2ab7c494bf81d8ac914b31a9ba7db046657af5768d54fb6"
+            "02126131f61e18bb5f91124f0fca76e68a9ff90a98f4f9b2d4a80ace56de53e0"
         );
     }
 

@@ -10,13 +10,14 @@ load transactions).
 
 ## Context
 
-DREAM's Cranelift JIT already lowers validated `DreamModule` regions, but its
-current product is deliberately process-local. One scheduler hook owns one
-`JITModule`; generated code embeds addresses of pinned terms, lookup tables,
-the live code-load epoch, dispatch slots, and Rust shims. Its entry originally
-received a separate call-scoped shim context. Replacing `JITModule` with
-`ObjectModule` would emit an object, but that object would still contain
-addresses from the compiler process and would not be a reusable build artifact.
+DREAM's Cranelift JIT already lowered validated `DreamModule` regions when this
+decision was accepted, but its product was deliberately process-local. One
+scheduler hook owned one `JITModule`; generated code embedded addresses of
+pinned terms, lookup tables, the live code-load epoch, dispatch slots, and Rust
+shims. Its entry originally received a separate call-scoped shim context.
+Replacing `JITModule` with `ObjectModule` would emit an object, but that object
+would still contain addresses from the compiler process and would not be a
+reusable build artifact.
 
 Build-time AOT needs a durable boundary before compiler and runtime code can
 depend on it. The boundary must preserve hot-code loading, interpreter deopt,
@@ -219,7 +220,8 @@ and deployment material. Until then, those files are deliberately unchanged.
    leaving JIT finalization and pointer extraction in a JIT adapter.
 3. Replace embedded literals, table addresses, epochs, dispatch slots, and
    helper addresses with `CodeCtx`-relative identities; make runtime JIT keys
-   generation-specific.
+   generation-specific. Literal/table/runtime allocation addresses are now
+   removed; stable helper identities remain.
 4. Add deterministic `cranelift-object` emission and object/manifest
    inspection tests.
 5. Link and retain artifacts through generated `dreamvm build` crates.
@@ -238,7 +240,7 @@ still emits the same Cranelift IR through the same declaration order.
 The runtime-key half of step 3 is also implemented. JIT cache, hotness,
 interpreter-only, and deopt state use exact raw source identity or a
 process-local synthetic discriminator. Identical complete raw inputs can share
-because the native body retains its own embedded allocations and receives the
+because the native entry retains its exact runtime binding and receives the
 executing module pointer at invocation; different raw inputs and independently
 constructed synthetic modules cannot alias. Old and current generations can
 coexist in one post-reload epoch. Only the exact live module-table generation
@@ -247,9 +249,11 @@ pointer it owns, so old activity cannot erase or replace current dispatch.
 
 The address-removal audit for step 3 is now exact:
 
-- `State` pins `Term` literals, select tables, operand-encoding tables, and
-  bit-syntax command tables; lowering embeds each allocation's data address as
-  an integer immediate;
+- one typed immutable store per emitted body owns `Term` literals, select
+  tables, operand-encoding vectors, and bit-syntax command vectors. Lowering
+  records stable first-encounter ordinals and generated code loads the runtime
+  address projection through `CodeCtx`; nested flagged literal encodings remain
+  typed runtime material rather than serialized Rust layouts;
 - cross-module epoch and dispatch-slot allocation addresses no longer appear
   in emitted code: the JIT binds private ABI-headed runtime/code contexts
   through the direct code-context argument, with deterministic slot ordinals
@@ -262,9 +266,14 @@ The address-removal audit for step 3 is now exact:
   ABI-headed; binding construction validates reusable contexts and invocation
   uses the opaque `NativeFrame`/`CodeCtx` entry pair directly. Call-scoped BIF,
   module, unwind, continuation, and process services live in the frame rather
-  than a reusable context; and
+  than a reusable context. The material/local-callee table extension is native
+  ABI 1.1: its full layout satisfies an older 1.0 prefix requirement, while new
+  code rejects a 1.0 or truncated context; and
 - same-module call-outs can retain `FuncId`s from earlier JIT batches in one
-  long-lived module namespace.
+  long-lived module namespace. Their direct text relocations are paired with
+  the callee's exact context through deterministic binding tables. Two-phase
+  binding groups close SCC member links without `Arc` cycles and give wrappers,
+  fused bodies, and resumed bodies the precise store they execute against.
 
 Deterministic artifact-local definition names now derive from the exact
 artifact digest, entry label, and typed role; JIT recompilation uses a separate
@@ -274,7 +283,7 @@ native callee compiled before its head and a recursion SCC's non-member native
 call-out compiled before the SCC. Object emission must explicitly choose
 whether those edges close inside one per-module object or become deterministic
 manifest imports. No object backend is added until that graph and the remaining
-literal, helper, and frame context bindings are real.
+helper bindings are real.
 
 Those are blockers to reusable objects, not reasons to add an object backend
 before the contexts and symbol graph exist.

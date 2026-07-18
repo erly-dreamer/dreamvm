@@ -52,7 +52,10 @@ compile or execute code.
 - Public concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields remain
   opaque. The JIT now proves private ABI-headed concrete layouts and invokes
   them through the shared two-pointer entry, but publishing those fields before
-  literal and helper binding is complete would freeze an incomplete ABI.
+  helper binding is complete would freeze an incomplete ABI. The current 1.1
+  ABI is a size-negotiated extension of 1.0: a larger 1.1 context satisfies an
+  older prefix requirement, while new generated code rejects a 1.0 or
+  truncated context.
 - A submitted link-time registry waits for the generated-build consumer that
   can test archive retention, duplicate handling, and dead stripping end to
   end. This crate supplies only inert descriptors meanwhile.

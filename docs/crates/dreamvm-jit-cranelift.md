@@ -54,9 +54,11 @@ call seam initializes the frame header with its exact concrete layout.
 `JitFrame` borrows the process's X and Y registers, BIF and module services,
 call and unwind state, process context, and remaining reduction budget for the
 duration of one native call. `JitCodeCtx` owns the immutable runtime and exact
-generation binding. Shims delegate term operations and BIF dispatch to the
-same implementations used by the interpreter; they must not grow parallel
-BEAM semantics.
+generation binding. Its deterministic tables supply cross-module dispatch
+slots, typed materializations, and the exact context paired with each direct
+same-module callee. Shims delegate term operations and BIF dispatch to the same
+implementations used by the interpreter; they must not grow parallel BEAM
+semantics.
 
 The compiler combines a general dynamically typed path with selective fixnum
 and type-lattice fast paths. Calling it simply a non-specializing or leaf-only
@@ -165,9 +167,10 @@ Compiled functions, hotness, interpreter-only decisions, and deopt counters
 are keyed by exact module generation plus function and arity. A raw module's
 generation is the SHA-256 of its complete `.beam` input. Independently lowered
 objects from identical bytes may reuse a body: generated code does not retain
-the compiling `DreamModule` address, the per-call `JitFrame` supplies the executing
-module, and every embedded literal/table allocation is owned by the retained
-`CompiledFunction`. A hand-built synthetic module instead receives a fresh
+the compiling `DreamModule` address or a materialization allocation address,
+the per-call `JitFrame` supplies the executing module, and the exact immutable
+code binding owns every typed literal/table allocation reached through stable
+first-encounter ordinals. A hand-built synthetic module instead receives a fresh
 process-local discriminator; cloning preserves it, while a new construction
 does not. Synthetic discriminators are never serialized or used as artifact
 identity.
@@ -194,17 +197,17 @@ them.
 
 **Recursion call-out ownership (hazard).** A recursion SCC's non-member
 call-outs -- helper functions its native body reaches through a baked `FuncId`
-(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`) -- pin their
-own literals as raw `*const Term`. The SCC's machine code dereferences those
-pins directly, so a call-out's `CompiledFunction` must outlive the code that
-calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
+(e.g. an `[t_atom(A) || A <- L]` comprehension calling `t_atom/1`) -- own
+separate typed material stores and exact code contexts. The SCC's machine code
+passes the call-out's exact context, so a call-out's `CompiledFunction` must
+outlive the code that calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
 *members* (those in `scc_group`) into their own per-generation function
 cache entries; non-member call-outs stay owned by the SCC entry's
 `_native_callees`. Draining a call-out into a per-MFA key is a use-after-free
 waiting to happen: two SCCs that share a call-out target (or a standalone leaf
 under the same key) each compile a distinct copy, and the second `insert` would
-drop the first copy's pinned literals while the first SCC's baked code still
-reads them -- surfacing as garbage `#c{}` records (dialyzer `case_clause
+drop the first copy's exact binding while the first SCC still calls it --
+surfacing as garbage `#c{}` records (dialyzer `case_clause
 {[],[],[],[]}`) or a `shim_put_tuple` SIGSEGV. This is the second occurrence in
 this family (the first was the `t_atom/1` heap-exit double-wrap). Pinned by
 `crates/dreamvm/tests/jit_shared_callout_literals.rs`; see
@@ -287,14 +290,26 @@ construction validates reusable context headers without adding checks to every
 native call. Cross-module epoch guards and dispatch loads resolve through
 immutable bindings owned by `CompiledFunction`, so the same generated caller
 can be rebound to another retained epoch/slot set without regeneration. An
-`ext_callable` body is still required to be code-context independent because a
-cross-module native call forwards its caller's `JitCodeCtx`, and module
-independent because it also shares the caller's call-scoped frame.
+external native target atomically publishes its entry with that target's exact
+`JitCodeCtx`; it remains module-independent because it shares the caller's
+call-scoped frame.
 
-Pinned literals, select tables, operand-encoding tables, and bit-syntax command
-tables still appear as raw immediates. Shim imports still name process-local
-Rust implementation symbols. Those remaining data and helper inputs must move
-behind the versioned contexts before an `ObjectModule` adapter is valid.
+Literal boxes (including literals nested in flagged operand encodings), select
+tables, operand vectors, and bit-syntax command vectors now live in a typed
+immutable materialization store owned by the exact emitted body. Generated
+code loads their runtime addresses from `JitCodeCtx` by stable first-emission
+ordinal; no allocation address appears in reusable text, and the address table
+is a runtime projection rather than a serialized Rust layout. Direct local
+text relocations remain `FuncId` edges, but every call loads the callee context
+from a parallel deterministic binding table. SCC binding groups allocate all
+contexts before resolving those links, avoiding ownership cycles; wrappers and
+shared/fused resume bodies retain the exact store they execute against.
+
+This additive, size-negotiated `CodeCtx` extension bumps the shared native ABI
+from 1.0 to 1.1. A full 1.1 context satisfies an older prefix-only 1.0 consumer;
+new code rejects a 1.0 or truncated context. Shim imports still name
+process-local Rust implementation symbols. Those helper inputs must move behind
+stable runtime identities before an `ObjectModule` adapter is valid.
 
 Local native declarations now have a backend-neutral identity: the complete
 artifact-key digest namespaces a BEAM entry label plus typed definition role,
@@ -312,6 +327,10 @@ wrapper-to-body, and fused edges are declared in one closed batch. Object
 emission must decide whether the two earlier-batch edges join the same
 per-module object or become explicit deterministic manifest imports; that
 symbol-graph choice remains deliberately unresolved.
+
+Documentation effect: this is internal AOT/JIT architecture work and does not
+make AOT a user-visible capability, so public guides, CLI help, and examples
+remain unchanged.
 
 Generated code trusts validated IR and the runtime invariants represented by
 `JitFrame`. It is not a hostile-code sandbox. See the workspace

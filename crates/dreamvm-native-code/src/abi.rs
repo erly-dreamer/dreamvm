@@ -5,8 +5,12 @@ use core::fmt;
 /// Magic prefix on every concrete native ABI layout.
 pub const ABI_MAGIC: [u8; 8] = *b"DREAMABI";
 
-/// First native ABI version.
-pub const NATIVE_ABI_VERSION: AbiVersion = AbiVersion::new(1, 0);
+/// Current native ABI version.
+///
+/// Version 1.1 adds the materialization and local-callee context tables to the
+/// size-negotiated `CodeCtx` prefix. A 1.1 provider can satisfy a 1.0 consumer;
+/// a 1.0 provider cannot satisfy code requiring the larger 1.1 layout.
+pub const NATIVE_ABI_VERSION: AbiVersion = AbiVersion::new(1, 1);
 
 /// Identifies which opaque layout follows an [`AbiHeader`].
 #[repr(transparent)]

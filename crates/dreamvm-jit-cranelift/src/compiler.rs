@@ -87,8 +87,10 @@ use dreamvm_term::fixnum::{
 use dreamvm_term::{AtomIndex, Term};
 
 use crate::context::{
-    CODE_CTX_RUNTIME_OFFSET, CODE_CTX_SLOTS_OFFSET, CodeBinding, PublishedNativeTarget,
-    RUNTIME_CTX_EPOCH_OFFSET, register_binding, unregister_binding,
+    CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
+    CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
+    MATERIAL_LITERAL_FLAG, MaterialOperand, MaterialRef, MaterializationStore,
+    PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET, register_binding, unregister_binding,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{JitCodeCtx, registered_code_ctx};
@@ -229,9 +231,6 @@ pub enum JitError {
 // ---------------------------------------------------------------------------
 
 /// A JIT-compiled BEAM function.
-// Vec<Box<Term>> and Vec<Box<Vec<...>>> are intentional: Box gives stable
-// heap addresses for raw pointers held by JIT-compiled code.
-#[allow(clippy::vec_box)]
 pub struct CompiledFunction {
     /// The native code entry point.
     /// Signature: `unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`
@@ -244,19 +243,10 @@ pub struct CompiledFunction {
     pub name: AtomIndex,
     /// Arity of the compiled function.
     pub arity: u32,
-    /// Literal `Term` values kept alive for the compiled code.
-    pub _pinned_literals: Vec<Box<Term>>,
-    /// `select_val` case tables kept alive for the compiled code.
-    pub _pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
-    /// `put_tuple` element-encoding slices kept alive for the compiled code.
-    pub _pinned_encodings: Vec<Box<Vec<u64>>>,
-    /// `bs_match` command lists kept alive for the compiled code (read by
-    /// `shim_bs_match` via raw pointer).
-    pub _pinned_bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
     /// S3d native-call callees compiled as part of THIS function's region tree,
-    /// owned here purely to keep their pinned literals alive for as long as this
-    /// function's native code (which calls into them by `FuncId`) can run. Their
-    /// executable code lives in the shared `JITModule`, not here.
+    /// owned here to keep their executable code and exact code bindings alive
+    /// for as long as this function's native code can call them by `FuncId`.
+    /// Their executable code lives in the shared `JITModule`, not here.
     pub _native_callees: Vec<CompiledFunction>,
     /// True when this function was compiled in RECURSION MODE (Shape-1 non-tail
     /// self-recursion): its native self-calls unwind to the interpreter on budget
@@ -295,8 +285,8 @@ pub struct CompiledFunction {
     /// MODULE-AGNOSTIC -- no native-record opcode, because those shims read
     /// `JitFrame.module` (the CALLER's module when invoked over the caller's shared
     /// frame), which would resolve records against the wrong module. A module-
-    /// agnostic leaf runs correctly over any caller's frame (its literals are
-    /// pinned raw pointers, its BIF table is process-global).
+    /// agnostic leaf runs correctly over any caller's frame (its exact code
+    /// context supplies its runtime materials, and its BIF table is process-global).
     pub ext_callable: bool,
     /// Internal summary for simple ext-call targets that can run as raw integer
     /// code in the caller. `None` for every general target.
@@ -305,6 +295,10 @@ pub struct CompiledFunction {
     /// Shared fused-recursion body entry used to resume a typed native
     /// continuation. `None` for ordinary leaves and non-typed recursion.
     pub native_resume_code_ptr: Option<*const u8>,
+    /// Exact code binding for `native_resume_code_ptr` when it is a private
+    /// shared body rather than this function's public entry.
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
+    native_resume_binding: Option<Arc<CodeBinding>>,
     /// Continuation id metadata needed to materialize a parked typed native
     /// recursion state at an observability boundary.
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
@@ -336,7 +330,11 @@ impl CompiledFunction {
         self.native_resume_code_ptr
             .map(|code_ptr| NativeCodeHandle {
                 code_ptr,
-                code_ctx: self.code_binding.code_ctx(),
+                code_ctx: self
+                    .native_resume_binding
+                    .as_ref()
+                    .unwrap_or(&self.code_binding)
+                    .code_ctx(),
             })
     }
 }
@@ -367,6 +365,14 @@ fn build_native_target(
     None
 }
 
+fn publish_compiled(mut compiled: CompiledFunction) -> CompiledFunction {
+    compiled.native_target = build_native_target(compiled.code_ptr, &compiled.code_binding);
+    if let Some(target) = compiled.native_target.as_ref() {
+        register_binding(compiled.code_ptr, &compiled.code_binding, target);
+    }
+    compiled
+}
+
 impl Drop for CompiledFunction {
     fn drop(&mut self) {
         unregister_binding(self.code_ptr);
@@ -374,8 +380,8 @@ impl Drop for CompiledFunction {
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
-// JitCompiler. All pinned data is heap-allocated (Box<T>) so pointers
-// are stable as long as CompiledFunction exists.
+// JitCompiler. Its CodeBinding owns stable heap allocations for every runtime
+// pointer supplied through the exact CodeCtx for as long as CompiledFunction exists.
 // These impls are gated on the `unsafe-jit` feature because `code_ptr` is
 // a raw function pointer, and Send/Sync for raw pointers requires unsafe.
 #[cfg(feature = "unsafe-jit")]
@@ -619,17 +625,17 @@ pub struct JitCache {
     /// Graveyard of DEMOTED (evicted) compiled functions, kept alive until the
     /// next code-load epoch clear (cross-module UAF guard).
     ///
-    /// A cross-module `CallExt` caller BAKES a callee's `FuncId` + its pinned
-    /// literals' addresses into its machine code. The callee is a SHARED cache
-    /// entry (owned here, not in the caller's `_native_callees`), so the deopt
-    /// backstop dropping it (a thrashing leaf, or a demoted recursion set) while a
-    /// caller still references it would free its literals under live native code.
+    /// A cross-module `CallExt` caller can retain a direct reference to a callee's
+    /// finalized entry and exact context. The callee is a SHARED cache entry
+    /// (owned here, not in the caller's `_native_callees`), so the deopt backstop
+    /// dropping it (a thrashing leaf, or a demoted recursion set) while a caller
+    /// still references it would invalidate that live native target.
     /// Eviction does NOT bump the epoch, so the whole-cache `sync_epoch` clear
     /// cannot cover it. Instead, an evicted entry is RETAINED here (its executable
-    /// code already lives forever in the `JITModule`; only its literals matter),
-    /// so every baked reference stays valid for the current epoch. Cleared with
+    /// code already lives forever in the `JITModule`; the binding supplies its
+    /// runtime context), so every reference stays valid for the current epoch. Cleared with
     /// the rest of the cache on an epoch bump, when every caller is dropped too --
-    /// so no baked reference can outlive the graveyard.
+    /// so no retained reference can outlive the graveyard.
     retired: Vec<CompiledFunction>,
     /// Versioned per-MFA dispatch slots (Gate-2 A0). PERSISTENT across cache
     /// clears: a clear resets every slot to the interpreter trampoline but the
@@ -728,7 +734,7 @@ impl JitCache {
     /// re-evaluates any interpreter-only decision in the new epoch.
     pub fn clear(&mut self) {
         // Slots FIRST: every dispatch slot returns to the interpreter
-        // trampoline before the compiled entries (and their pinned literals)
+        // trampoline before the compiled entries (and their code bindings)
         // it may point at are dropped. The slot allocations themselves
         // persist (generations are advanced by the epoch-owning caller --
         // `sync_epoch` -- which knows the new epoch value); see
@@ -738,7 +744,7 @@ impl JitCache {
         self.interpreter_only.clear();
         // Safe to drop the graveyard here: an epoch bump drops every caller too
         // (whole-cache clear), so no baked cross-module reference to a retired
-        // entry's literals can outlive this point.
+        // entry's binding can outlive this point.
         self.retired.clear();
     }
 }
@@ -1202,8 +1208,8 @@ impl JitCompiler {
         // native targets (member-calls lower to native calls that unwind on
         // budget/burst/spec-miss). `|S|=1` (a depth-1 self-`Call`) is the natural
         // special case -- ONE code path. Return the REQUESTED member (entry) with
-        // its siblings owned in `_native_callees` so their pinned literals outlive
-        // the code even for a standalone caller; the hook drains them into their
+        // its siblings owned in `_native_callees` so their exact code bindings
+        // outlive the code even for a standalone caller; the hook drains them into their
         // own cache entries so a direct sibling call finds compiled code.
         if let Some(members) = recursion_scc(module, &func_ir, self.bif_table.as_ref()) {
             // Plan any non-member native call-outs (e.g. sieve's list-comprehension
@@ -1225,7 +1231,7 @@ impl JitCompiler {
                 )?;
                 // `compile_scc` returns entry-first (matching `members`, which
                 // starts at the requested head). The entry owns the siblings AND
-                // the call-out callees so their pinned literals + code outlive it.
+                // the call-out callees so their bindings + code outlive it.
                 let mut entry = compiled.remove(0);
                 entry._native_callees = compiled;
                 entry._native_callees.append(&mut call_out_callees);
@@ -1301,7 +1307,7 @@ impl JitCompiler {
     /// natives (max inline); otherwise plan the `>=2`-call callees (`Call`) +
     /// native tail targets (`CallOnly`) as native, shrinking the inline pressure.
     /// Each native target is compiled into the shared `JITModule` FIRST (so its
-    /// `FuncId` is stable + referenceable) and OWNED so its pinned literals outlive
+    /// `FuncId` is stable + referenceable) and OWNED so its exact binding outlives
     /// the native code that calls in. A plan error (impure/recursive native target)
     /// propagates -- the head then stays interpreter-only.
     fn plan_local_natives(
@@ -1313,8 +1319,8 @@ impl JitCompiler {
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         ext_caller: bool,
-    ) -> Result<(HashMap<u32, FuncId>, Vec<CompiledFunction>), JitError> {
-        let mut native_map: HashMap<u32, FuncId> = HashMap::new();
+    ) -> Result<(NativeMap, Vec<CompiledFunction>), JitError> {
+        let mut native_map: NativeMap = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
 
         let fully_inlinable = {
@@ -1359,10 +1365,29 @@ impl JitCompiler {
 
             // Union (a callee reached by BOTH a `Call` and a `CallOnly` in this
             // body is compiled once). Compile each target into the shared module
-            // and own it so its pinned literals outlive the code that calls in.
+            // and own it so its exact binding outlives the code that calls in.
             let all_targets: HashSet<u32> = native_targets.union(&tail_targets).copied().collect();
-            for label_n in &all_targets {
-                let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
+            let mut ordered_targets = Vec::with_capacity(all_targets.len());
+            for instr in instrs {
+                let label = match instr {
+                    Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } => {
+                        label.0
+                    }
+                    _ => continue,
+                };
+                if all_targets.contains(&label) && !ordered_targets.contains(&label) {
+                    ordered_targets.push(label);
+                }
+            }
+            let mut missing: Vec<u32> = all_targets
+                .iter()
+                .copied()
+                .filter(|label| !ordered_targets.contains(label))
+                .collect();
+            missing.sort_unstable();
+            ordered_targets.extend(missing);
+            for label_n in ordered_targets {
+                let callee = *label_map.get(&label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
                 })?;
                 // Local same-module callee trees are ext-FREE by admission, so
@@ -1377,7 +1402,15 @@ impl JitCompiler {
                     code_load_epoch,
                     &mut local_scratch_dispatch,
                 )?;
-                native_map.insert(*label_n, compiled.func_id);
+                let context_ordinal = owned_callees.len();
+                native_map.insert(
+                    label_n,
+                    NativeCallee {
+                        func_id: compiled.func_id,
+                        context_ordinal,
+                        binding: Arc::clone(&compiled.code_binding),
+                    },
+                );
                 owned_callees.push(compiled);
             }
         }
@@ -1387,7 +1420,7 @@ impl JitCompiler {
     /// Plan the NON-member native call-outs of a recursion SCC (a `Call` from a
     /// member body to a function OUTSIDE the SCC -- e.g. sieve's
     /// list-comprehension helper). Each such callee is compiled into the shared
-    /// module and OWNED so its pinned literals + code outlive the calling body;
+    /// module and OWNED so its exact binding + code outlive the calling body;
     /// its `FuncId` is threaded to the recursion codegen through the returned map.
     ///
     /// Returns `Some((map, callees))` when every call-out target lowers to a
@@ -1422,7 +1455,7 @@ impl JitCompiler {
             }
         }
 
-        let mut native_map: HashMap<u32, FuncId> = HashMap::new();
+        let mut native_map: NativeMap = HashMap::new();
         let mut owned: Vec<CompiledFunction> = Vec::new();
         for label_n in targets {
             let Some(callee) = label_map.get(&label_n).copied() else {
@@ -1466,7 +1499,7 @@ impl JitCompiler {
                 return Ok(None);
             }
             // A recursion call-out's remaining (ext-free) body compiles into the
-            // shared module and is OWNED so its pinned literals + code outlive the
+            // shared module and is OWNED so its exact binding + code outlive the
             // calling SCC. It has no cross-module call (guarded above), so it
             // mints no dispatch slot -- a scratch table stays empty.
             let mut callout_scratch_dispatch = DispatchTable::default();
@@ -1484,7 +1517,15 @@ impl JitCompiler {
             if !callee_is_single_shot(module, callee, &compiled, self.bif_table.as_ref()) {
                 return Ok(None);
             }
-            native_map.insert(label_n, compiled.func_id);
+            let context_ordinal = owned.len();
+            native_map.insert(
+                label_n,
+                NativeCallee {
+                    func_id: compiled.func_id,
+                    context_ordinal,
+                    binding: Arc::clone(&compiled.code_binding),
+                },
+            );
             owned.push(compiled);
         }
         Ok(Some((native_map, owned)))
@@ -1492,9 +1533,38 @@ impl JitCompiler {
 }
 
 /// The resolved non-member native call-out targets of a recursion SCC
-/// (`entry-label -> FuncId`) plus the owned compiled callees whose pinned
-/// literals + code must outlive the calling body.
-type RecursionCallOutPlan = (HashMap<u32, FuncId>, Vec<CompiledFunction>);
+/// (`entry-label -> FuncId + exact context ordinal`) plus the owned compiled
+/// callees whose bindings and code must outlive the calling body.
+#[derive(Clone)]
+struct NativeCallee {
+    func_id: FuncId,
+    context_ordinal: usize,
+    binding: Arc<CodeBinding>,
+}
+
+type NativeMap = HashMap<u32, NativeCallee>;
+type RecursionCallOutPlan = (NativeMap, Vec<CompiledFunction>);
+
+fn native_context_bindings(native_map: &NativeMap) -> Vec<LocalContextBinding> {
+    let mut ordered: Vec<&NativeCallee> = native_map.values().collect();
+    ordered.sort_by_key(|callee| callee.context_ordinal);
+    for (ordinal, callee) in ordered.iter().enumerate() {
+        assert_eq!(
+            callee.context_ordinal, ordinal,
+            "native context ordinals must be dense and deterministic"
+        );
+    }
+    ordered
+        .into_iter()
+        .map(|callee| LocalContextBinding::External(Arc::clone(&callee.binding)))
+        .collect()
+}
+
+fn scc_context_bindings(native_map: &NativeMap, member_count: usize) -> Vec<LocalContextBinding> {
+    let mut bindings = native_context_bindings(native_map);
+    bindings.extend((0..member_count).map(LocalContextBinding::Group));
+    bindings
+}
 
 /// A compiled callee is SINGLE-SHOT (returns only `JITFRAME_OK` or a
 /// no-progress deopt, never a mid-flight unwind/yield) when a recursion body
@@ -1588,16 +1658,8 @@ fn declare_shim(
 // Compiler state
 // ---------------------------------------------------------------------------
 
-// `Vec<Box<Term>>` and `Vec<Box<Vec<...>>>` are intentional: Box gives stable
-// heap addresses. The JIT-compiled code holds raw pointers into the boxed
-// values; if we stored Term directly in a Vec, reallocation would invalidate
-// those pointers. clippy::vec_box is suppressed for this reason.
-#[allow(clippy::vec_box)]
 struct State {
-    pinned_literals: Vec<Box<Term>>,
-    pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
-    pinned_encodings: Vec<Box<Vec<u64>>>,
-    pinned_bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
+    materials: MaterializationStore,
     /// Label-target Cranelift blocks, keyed by `(inline_instance_id, label_n)`.
     ///
     /// Raw label numbers are unique per module, but S3a inter-function inlining
@@ -1619,10 +1681,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
-            pinned_literals: Vec::new(),
-            pinned_cases: Vec::new(),
-            pinned_encodings: Vec::new(),
-            pinned_bs_commands: Vec::new(),
+            materials: MaterializationStore::default(),
             label_blocks: HashMap::new(),
             native_recursion_sites: Vec::new(),
             use_cont_vars: false,
@@ -1630,48 +1689,69 @@ impl State {
         }
     }
 
-    fn pin_literal(&mut self, t: Term) -> u64 {
-        let b = Box::new(t);
-        let ptr = (&*b) as *const Term as u64;
-        self.pinned_literals.push(b);
-        ptr
+    fn pin_literal(&mut self, t: Term) -> MaterialRef {
+        self.materials.pin_literal(t)
     }
 
-    fn pin_cases(&mut self, cases: Vec<(Term, u32)>) -> u64 {
-        let b = Box::new(cases);
-        let data_ptr = b.as_ptr() as u64;
-        self.pinned_cases.push(b);
-        data_ptr
+    fn pin_cases(&mut self, cases: Vec<(Term, u32)>) -> MaterialRef {
+        self.materials.pin_cases(cases)
     }
 
-    /// Pin a `put_tuple` element-encoding slice (one `u64` operand encoding per
-    /// element), returning the data pointer. The boxed `Vec` is kept alive for
-    /// the compiled code's lifetime; literal-element pointers inside the
-    /// encodings are separately pinned via [`Self::pin_literal`].
-    fn pin_encodings(&mut self, encs: Vec<u64>) -> u64 {
-        let b = Box::new(encs);
-        let data_ptr = b.as_ptr() as u64;
-        self.pinned_encodings.push(b);
-        data_ptr
+    /// Retain a typed `put_tuple` element-encoding slice and return its material
+    /// ordinal. Literal elements remain typed references until the exact code
+    /// binding projects the complete runtime encoding.
+    fn pin_encodings(&mut self, encs: Vec<MaterialOperand>) -> MaterialRef {
+        self.materials.pin_encodings(encs)
     }
 
-    /// Pin a `bs_match` command list, returning `(data_ptr, len)`. The boxed
-    /// `Vec<BsMatchCommand>` is kept alive for the compiled code's lifetime so
-    /// `shim_bs_match` can read the slice by raw pointer. A clone (not a borrow
-    /// into the module IR) so the compiled code does not outlive a module the
-    /// caller may purge -- same discipline as [`Self::pin_cases`].
-    fn pin_bs_commands(&mut self, commands: Vec<BsMatchCommand>) -> (u64, u64) {
-        let len = commands.len() as u64;
-        let b = Box::new(commands);
-        let data_ptr = b.as_ptr() as u64;
-        self.pinned_bs_commands.push(b);
-        (data_ptr, len)
+    /// Retain a `bs_match` command list and return its material ordinal and
+    /// length. The exact code binding owns the cloned list so `shim_bs_match`
+    /// can read its runtime projection after the source module is purged.
+    fn pin_bs_commands(&mut self, commands: Vec<BsMatchCommand>) -> (MaterialRef, u64) {
+        let (material, len) = self.materials.pin_bs_commands(commands);
+        (material, len as u64)
     }
 }
 
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
-const LIT_FLAG: u64 = 1 << 63;
+const LIT_FLAG: u64 = MATERIAL_LITERAL_FLAG;
 const Y_REG_FLAG: u64 = 1 << 62;
+
+fn load_material_address(
+    builder: &mut FunctionBuilder<'_>,
+    ctx_ptr: Value,
+    material: MaterialRef,
+) -> Value {
+    let table = builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        ctx_ptr,
+        CODE_CTX_MATERIALS_OFFSET,
+    );
+    builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        table,
+        i32::try_from(material.ordinal() * std::mem::size_of::<usize>())
+            .expect("material table offset fits Cranelift's i32 displacement"),
+    )
+}
+
+fn load_local_context(builder: &mut FunctionBuilder<'_>, ctx_ptr: Value, ordinal: usize) -> Value {
+    let table = builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        ctx_ptr,
+        CODE_CTX_LOCAL_CONTEXTS_OFFSET,
+    );
+    builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        table,
+        i32::try_from(ordinal * std::mem::size_of::<usize>())
+            .expect("local context table offset fits Cranelift's i32 displacement"),
+    )
+}
 
 /// Per-field Y-destination flag for the `get_list` packed `(hd << 32) | tl`
 /// encoding. The top bit of each 32-bit field marks a Y-register destination;
@@ -1749,30 +1829,45 @@ const JIT_SMALL_INT_SELECT_MAX_CASES: usize = DreamModule::SELECT_VAL_INDEX_MIN_
 /// Encode an operand for the comparison shims.
 ///
 /// X-register: just the index as u64.
-/// Literal: LIT_FLAG | pointer.
+/// Literal: a typed material reference; codegen loads its runtime address from
+/// the exact `CodeCtx` and applies `LIT_FLAG` at execution time.
 /// Y-register: not supported at Tier 1 -- the pre-scan (`unsupported_name`)
 /// must reject any instruction with a Y-register comparison operand before
 /// this function is called. Callers must ensure Y-register operands are caught
 /// in the pre-scan; this is checked by the `has_y_operand` predicate.
-fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
+fn encode_cmp_operand(state: &mut State, op: &Operand) -> MaterialOperand {
     match op {
-        Operand::Register(Register::X(i)) => *i as u64,
+        Operand::Register(Register::X(i)) => MaterialOperand::immediate(*i as u64),
         Operand::Register(Register::Y(_)) => {
             // Pre-scan invariant violated: Y-register in comparison operand.
             // This branch is dead in correct compilations. Return a sentinel
             // that encodes a nil literal so codegen is well-formed even if
             // somehow reached; the function should have been rejected earlier.
-            state.pin_literal(Term::nil()) | LIT_FLAG
+            MaterialOperand::literal(state.pin_literal(Term::nil()))
         }
-        Operand::Literal(t) => state.pin_literal(t.as_term().clone()) | LIT_FLAG,
+        Operand::Literal(t) => MaterialOperand::literal(state.pin_literal(t.as_term().clone())),
     }
 }
 
-fn encode_process_operand(state: &mut State, op: &Operand) -> u64 {
+fn encode_process_operand(state: &mut State, op: &Operand) -> MaterialOperand {
     match op {
-        Operand::Register(Register::X(i)) => *i as u64,
-        Operand::Register(Register::Y(i)) => Y_REG_FLAG | u64::from(*i),
-        Operand::Literal(t) => state.pin_literal(t.as_term().clone()) | LIT_FLAG,
+        Operand::Register(Register::X(i)) => MaterialOperand::immediate(*i as u64),
+        Operand::Register(Register::Y(i)) => MaterialOperand::immediate(Y_REG_FLAG | u64::from(*i)),
+        Operand::Literal(t) => MaterialOperand::literal(state.pin_literal(t.as_term().clone())),
+    }
+}
+
+fn emit_material_operand(
+    builder: &mut FunctionBuilder<'_>,
+    ctx_ptr: Value,
+    operand: MaterialOperand,
+) -> Value {
+    match operand {
+        MaterialOperand::Immediate(value) => builder.ins().iconst(I64, value as i64),
+        MaterialOperand::Literal(material) => {
+            let address = load_material_address(builder, ctx_ptr, material);
+            builder.ins().bor_imm(address, LIT_FLAG as i64)
+        }
     }
 }
 
@@ -1838,7 +1933,7 @@ struct RecursionCtx {
     /// members' `FuncId`s are declared before any body is defined, so a
     /// cross-member call resolves. `Arc` so each member's context shares the one
     /// map (cheap clone; the map is built once per SCC).
-    members: Arc<HashMap<u32, (FuncId, u32)>>,
+    members: Arc<HashMap<u32, (FuncId, u32, usize)>>,
     /// Module-level ip of the FIRST instruction in THIS member's slice, so a
     /// slice-relative index `i` maps to the module-level resume ip `base_ip + i`.
     /// Per-member (each member's slice starts at a different module ip).
@@ -1957,13 +2052,22 @@ impl ExtCallCtx {
             .position(|candidate| candidate == key)
     }
 
-    fn code_binding(&self) -> CodeBinding {
+    fn code_binding_spec(
+        &self,
+        materials: MaterializationStore,
+        local_contexts: Vec<LocalContextBinding>,
+    ) -> CodeBindingSpec {
         let owners = self
             .slot_order
             .iter()
             .map(|key| Arc::clone(self.slots.get(key).expect("planned ext slot")))
             .collect();
-        CodeBinding::new(Some(Arc::clone(&self.epoch_owner)), owners)
+        CodeBindingSpec {
+            epoch_owner: Some(Arc::clone(&self.epoch_owner)),
+            slot_owners: owners,
+            materials,
+            local_contexts,
+        }
     }
 }
 
@@ -2733,10 +2837,11 @@ const FAST_STACK_LIMIT_OFFSET: i32 =
     std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit) as i32;
 
 /// Emit and DEFINE one function body into a Cranelift [`Module`] under a
-/// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
-/// outlive the code). Does NOT declare the function, finalize a backend, or
-/// fetch an executable pointer -- the JIT adapter owns that lifecycle, while a
-/// future object adapter can use the same declaration/definition path. A batch
+/// PRE-DECLARED `func_id`, returning its `State` (the typed runtime materials
+/// that the exact code binding must own). Does NOT declare the function,
+/// finalize a backend, or fetch an executable pointer -- the JIT adapter owns
+/// that lifecycle, while a future object adapter can use the same
+/// declaration/definition path. A batch
 /// (a recursion SCC) can therefore declare every member's `FuncId` first,
 /// define each body (cross-member calls resolve because the callees are already
 /// declared), and finish the backend once. `rec` is `Some` for a recursion-mode
@@ -2748,7 +2853,7 @@ fn emit_body(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
-    native_map: &HashMap<u32, FuncId>,
+    native_map: &NativeMap,
     ext: &ExtCallCtx,
     rec: Option<RecursionCtx>,
     y_depth: &[usize],
@@ -2995,10 +3100,42 @@ fn emit_body(
     // Define the body into the module (finalize + code-ptr fetch are the
     // caller's job so a batch finalizes once for the whole SCC).
     maybe_dump_clif(module, func_ir, func_id, &ctx.func);
+    #[cfg(test)]
+    assert_material_addresses_are_not_embedded(&ctx.func, &state.materials);
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
 
     Ok(state)
+}
+
+#[cfg(test)]
+fn assert_material_addresses_are_not_embedded(
+    function: &Function,
+    materials: &MaterializationStore,
+) {
+    let addresses = materials.allocation_addresses_for_test();
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            if let cranelift_codegen::ir::InstructionData::UnaryImm {
+                opcode: cranelift_codegen::ir::Opcode::Iconst,
+                imm,
+            } = function.dfg.insts[inst]
+            {
+                let value = imm.bits() as usize;
+                for address in &addresses {
+                    assert_ne!(
+                        value, *address,
+                        "generated code embedded material address {value:#x} at {inst}"
+                    );
+                    assert_ne!(
+                        value & !(LIT_FLAG as usize),
+                        *address,
+                        "generated code embedded flagged material address {value:#x} at {inst}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 const JIT_DUMP_ENV: &str = "DREAM_JIT_DUMP_DIR";
@@ -3281,8 +3418,9 @@ fn emit_main_wrapper(
 
     let frame_ptr = builder.block_params(entry_block)[0];
     let ctx_ptr = builder.block_params(entry_block)[1];
+    let body_ctx = load_local_context(&mut builder, ctx_ptr, 0);
     let fref = jit_module.declare_func_in_func(body_id, builder.func);
-    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+    let call = builder.ins().call(fref, &[frame_ptr, body_ctx]);
     let status = builder.inst_results(call)[0];
     builder.ins().return_(&[status]);
     builder.finalize();
@@ -3320,8 +3458,9 @@ fn emit_entry_label_wrapper(
         frame_ptr,
         ENTRY_LABEL_OFFSET,
     );
+    let body_ctx = load_local_context(&mut builder, ctx_ptr, 0);
     let fref = jit_module.declare_func_in_func(body_id, builder.func);
-    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+    let call = builder.ins().call(fref, &[frame_ptr, body_ctx]);
     let status = builder.inst_results(call)[0];
     builder.ins().return_(&[status]);
     builder.finalize();
@@ -3768,15 +3907,11 @@ fn compile_list_filter_rem_ne_zero(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
-    Ok(CompiledFunction {
+    Ok(publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
         name: func_ir.name.clone(),
         arity: func_ir.arity,
-        _pinned_literals: Vec::new(),
-        _pinned_cases: Vec::new(),
-        _pinned_encodings: Vec::new(),
-        _pinned_bs_commands: Vec::new(),
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: false,
@@ -3785,10 +3920,11 @@ fn compile_list_filter_rem_ne_zero(
         ext_callable: false,
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
+        native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding: Arc::new(CodeBinding::inert()),
         native_target: None,
-    })
+    }))
 }
 
 /// Declare and define the list-filter specialization without finalizing a
@@ -3848,7 +3984,7 @@ fn compile_one(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
-    native_map: &HashMap<u32, FuncId>,
+    native_map: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
     let ext = ExtCallCtx::default();
@@ -3868,7 +4004,7 @@ fn compile_process_one(
     let y_depth = process_region_admit(func_ir, instrs, bif_table)
         .map_err(|name| JitError::UnsupportedOpcode { name })?;
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
-    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_native: NativeMap = HashMap::new();
     let empty_ext = ExtCallCtx::default();
     let func_id = declare_jit_function(
         jit_module,
@@ -3896,15 +4032,19 @@ fn compile_process_one(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
-    Ok(CompiledFunction {
+    let code_binding = CodeBinding::batch(vec![CodeBindingSpec {
+        epoch_owner: None,
+        slot_owners: Vec::new(),
+        materials: state.materials,
+        local_contexts: Vec::new(),
+    }])
+    .pop()
+    .expect("single process body has one binding");
+    Ok(publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
         name: func_ir.name.clone(),
         arity: func_ir.arity,
-        _pinned_literals: state.pinned_literals,
-        _pinned_cases: state.pinned_cases,
-        _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: true,
@@ -3913,10 +4053,11 @@ fn compile_process_one(
         ext_callable: false,
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
+        native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_binding: Arc::new(CodeBinding::inert()),
+        code_binding,
         native_target: None,
-    })
+    }))
 }
 
 /// Compile ONE non-recursion function, threading a cross-module `ext` context.
@@ -3934,7 +4075,7 @@ fn compile_one_ext(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
-    native_map: &HashMap<u32, FuncId>,
+    native_map: &NativeMap,
     ext: &ExtCallCtx,
     ext_caller: bool,
     bif_table: &BifTable,
@@ -3996,17 +4137,16 @@ fn compile_one_ext(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
-    let code_binding = Arc::new(ext.code_binding());
-    let native_target = build_native_target(code_ptr, &code_binding);
-    let compiled = CompiledFunction {
+    let code_binding = CodeBinding::batch(vec![
+        ext.code_binding_spec(state.materials, native_context_bindings(native_map)),
+    ])
+    .pop()
+    .expect("single emitted body has one code binding");
+    Ok(publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
         name: func_ir.name.clone(),
         arity: func_ir.arity,
-        _pinned_literals: state.pinned_literals,
-        _pinned_cases: state.pinned_cases,
-        _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: false,
@@ -4015,14 +4155,11 @@ fn compile_one_ext(
         ext_callable: false,
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
+        native_resume_binding: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
-        native_target,
-    };
-    if let Some(target) = compiled.native_target.as_ref() {
-        register_binding(code_ptr, &compiled.code_binding, target);
-    }
-    Ok(compiled)
+        native_target: None,
+    }))
 }
 
 /// Batch-compile a recursion SCC (increment 2; `|S|=1` self-recursion is the
@@ -4032,14 +4169,14 @@ fn compile_one_ext(
 /// 1's self-call. Finalize ONCE for the whole batch. Returns one
 /// `CompiledFunction` per member, ENTRY FIRST (matching `members`' order), each
 /// marked `recursive: true` and carrying the whole SCC's `scc_group` so the hook
-/// demotes the set together. Each member owns its OWN pinned literals; the caller
-/// gives each member its own cache entry (so all literals stay alive while any
-/// member's code can run, and the set is removed atomically on demotion).
+/// demotes the set together. Each member selects its OWN context within the
+/// batch binding group; the caller gives each member its own cache entry while
+/// the group retains all member contexts until the set is demoted atomically.
 fn compile_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &HashMap<u32, FuncId>,
+    extern_natives: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
@@ -4054,11 +4191,11 @@ fn compile_scc(
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
     //    member's recursion codegen: entry label -> (FuncId, arity).
-    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let mut member_map: HashMap<u32, (FuncId, u32, usize)> = HashMap::new();
     let mut entry_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
     let mut body_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
     let namespace = JitSymbolNamespace::fresh();
-    for m in members {
+    for (member_index, m) in members.iter().enumerate() {
         let (entry_fid, body_fid) = if tail_return_calls {
             let body_fid = declare_jit_function(
                 jit_module,
@@ -4087,7 +4224,14 @@ fn compile_scc(
         };
         entry_func_ids.push(entry_fid);
         body_func_ids.push(body_fid);
-        member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
+        member_map.insert(
+            m.func_ir.entry.0,
+            (
+                body_fid,
+                m.func_ir.arity,
+                extern_natives.len() + member_index,
+            ),
+        );
     }
     let member_map = Arc::new(member_map);
     let empty_ext = ExtCallCtx::default();
@@ -4150,23 +4294,39 @@ fn compile_scc(
         }
     }
 
+    let mut binding_specs: Vec<CodeBindingSpec> = states
+        .into_iter()
+        .map(|state| CodeBindingSpec {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials: state.materials,
+            local_contexts: scc_context_bindings(extern_natives, members.len()),
+        })
+        .collect();
+    if tail_return_calls {
+        binding_specs.extend((0..members.len()).map(|member_index| CodeBindingSpec {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials: MaterializationStore::default(),
+            local_contexts: vec![LocalContextBinding::Group(member_index)],
+        }));
+    }
+    let bindings = CodeBinding::batch(binding_specs);
+
     let mut compiled = Vec::with_capacity(members.len());
-    for ((m, &fid), state) in members
-        .iter()
-        .zip(entry_func_ids.iter())
-        .zip(states.into_iter())
-    {
+    for (member_index, (m, &fid)) in members.iter().zip(entry_func_ids.iter()).enumerate() {
         let code_ptr = jit_module.get_finalized_function(fid);
         maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
-        compiled.push(CompiledFunction {
+        let binding_index = if tail_return_calls {
+            members.len() + member_index
+        } else {
+            member_index
+        };
+        compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
             name: m.func_ir.name.clone(),
             arity: m.func_ir.arity,
-            _pinned_literals: state.pinned_literals,
-            _pinned_cases: state.pinned_cases,
-            _pinned_encodings: state.pinned_encodings,
-            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4175,10 +4335,11 @@ fn compile_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
+            native_resume_binding: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_binding: Arc::new(CodeBinding::inert()),
+            code_binding: Arc::clone(&bindings[binding_index]),
             native_target: None,
-        });
+        }));
     }
     Ok(compiled)
 }
@@ -4371,7 +4532,7 @@ fn compile_fused_non_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &HashMap<u32, FuncId>,
+    extern_natives: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     if members.len() == 1 {
@@ -4391,13 +4552,13 @@ fn compile_fused_non_tail_direct_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &HashMap<u32, FuncId>,
+    extern_natives: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
-    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let mut member_map: HashMap<u32, (FuncId, u32, usize)> = HashMap::new();
     let namespace = JitSymbolNamespace::fresh();
-    for m in members {
+    for (member_index, m) in members.iter().enumerate() {
         let fid = declare_jit_function(
             jit_module,
             namespace,
@@ -4406,7 +4567,7 @@ fn compile_fused_non_tail_direct_scc(
             None,
         )?;
         func_ids.push(fid);
-        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity, member_index));
     }
     let member_map = Arc::new(member_map);
     let fused_call_labels: Arc<HashSet<u32>> =
@@ -4452,19 +4613,29 @@ fn compile_fused_non_tail_direct_scc(
 
     finalize_definitions_checked(jit_module)?;
 
+    let mut native_sites = Vec::with_capacity(states.len());
+    let specs = states
+        .into_iter()
+        .map(|state| {
+            native_sites.push(Arc::from(state.native_recursion_sites));
+            CodeBindingSpec {
+                epoch_owner: None,
+                slot_owners: Vec::new(),
+                materials: state.materials,
+                local_contexts: native_context_bindings(extern_natives),
+            }
+        })
+        .collect();
+    let bindings = CodeBinding::batch(specs);
     let mut compiled = Vec::with_capacity(members.len());
-    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+    for (index, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
         let code_ptr = jit_module.get_finalized_function(fid);
         maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
-        compiled.push(CompiledFunction {
+        compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
             name: m.func_ir.name.clone(),
             arity: m.func_ir.arity,
-            _pinned_literals: state.pinned_literals,
-            _pinned_cases: state.pinned_cases,
-            _pinned_encodings: state.pinned_encodings,
-            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4473,10 +4644,11 @@ fn compile_fused_non_tail_direct_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
-            native_recursion_sites: Arc::from(state.native_recursion_sites),
-            code_binding: Arc::new(CodeBinding::inert()),
+            native_resume_binding: None,
+            native_recursion_sites: Arc::clone(&native_sites[index]),
+            code_binding: Arc::clone(&bindings[index]),
             native_target: None,
-        });
+        }));
     }
     Ok(compiled)
 }
@@ -4485,7 +4657,7 @@ fn compile_fused_non_tail_shared_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &HashMap<u32, FuncId>,
+    extern_natives: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let namespace = JitSymbolNamespace::fresh();
@@ -4496,8 +4668,8 @@ fn compile_fused_non_tail_shared_scc(
         None,
     )?;
     let mut entry_func_ids = Vec::with_capacity(members.len());
-    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
-    for m in members {
+    let mut member_map: HashMap<u32, (FuncId, u32, usize)> = HashMap::new();
+    for (member_index, m) in members.iter().enumerate() {
         let entry_fid = declare_jit_function(
             jit_module,
             namespace,
@@ -4506,7 +4678,7 @@ fn compile_fused_non_tail_shared_scc(
             None,
         )?;
         entry_func_ids.push(entry_fid);
-        member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
+        member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity, member_index));
     }
     let member_map = Arc::new(member_map);
     let entry_labels: Arc<Vec<u32>> = Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
@@ -4555,27 +4727,28 @@ fn compile_fused_non_tail_shared_scc(
 
     let shared_native_sites: Arc<[NativeRecursionSite]> =
         Arc::from(body_state.native_recursion_sites.clone());
-    let mut body_state = Some(body_state);
+    let mut specs = vec![CodeBindingSpec {
+        epoch_owner: None,
+        slot_owners: Vec::new(),
+        materials: body_state.materials,
+        local_contexts: native_context_bindings(extern_natives),
+    }];
+    specs.extend((0..members.len()).map(|_| CodeBindingSpec {
+        epoch_owner: None,
+        slot_owners: Vec::new(),
+        materials: MaterializationStore::default(),
+        local_contexts: vec![LocalContextBinding::Group(0)],
+    }));
+    let bindings = CodeBinding::batch(specs);
     let mut compiled = Vec::with_capacity(members.len());
     for (idx, (m, &fid)) in members.iter().zip(entry_func_ids.iter()).enumerate() {
         let code_ptr = jit_module.get_finalized_function(fid);
         maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
-        let state = if idx == 0 {
-            body_state
-                .take()
-                .expect("shared fused body state is attached once")
-        } else {
-            State::new()
-        };
-        compiled.push(CompiledFunction {
+        compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
             name: m.func_ir.name.clone(),
             arity: m.func_ir.arity,
-            _pinned_literals: state.pinned_literals,
-            _pinned_cases: state.pinned_cases,
-            _pinned_encodings: state.pinned_encodings,
-            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4584,14 +4757,15 @@ fn compile_fused_non_tail_shared_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(body_code_ptr),
+            native_resume_binding: typed_hot_state.then(|| Arc::clone(&bindings[0])),
             native_recursion_sites: if typed_hot_state {
                 Arc::clone(&shared_native_sites)
             } else {
                 Arc::from(Vec::<NativeRecursionSite>::new())
             },
-            code_binding: Arc::new(CodeBinding::inert()),
+            code_binding: Arc::clone(&bindings[idx + 1]),
             native_target: None,
-        });
+        }));
     }
     Ok(compiled)
 }
@@ -4679,13 +4853,13 @@ fn compile_fused_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &HashMap<u32, FuncId>,
+    extern_natives: &NativeMap,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
-    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let mut member_map: HashMap<u32, (FuncId, u32, usize)> = HashMap::new();
     let namespace = JitSymbolNamespace::fresh();
-    for m in members {
+    for (member_index, m) in members.iter().enumerate() {
         let fid = declare_jit_function(
             jit_module,
             namespace,
@@ -4694,7 +4868,7 @@ fn compile_fused_tail_scc(
             None,
         )?;
         func_ids.push(fid);
-        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity, member_index));
     }
     let member_map = Arc::new(member_map);
     let fused_tail_labels: Arc<HashSet<u32>> =
@@ -4738,19 +4912,25 @@ fn compile_fused_tail_scc(
 
     finalize_definitions_checked(jit_module)?;
 
+    let specs = states
+        .into_iter()
+        .map(|state| CodeBindingSpec {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials: state.materials,
+            local_contexts: native_context_bindings(extern_natives),
+        })
+        .collect();
+    let bindings = CodeBinding::batch(specs);
     let mut compiled = Vec::with_capacity(members.len());
-    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+    for (index, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
         let code_ptr = jit_module.get_finalized_function(fid);
         maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
-        compiled.push(CompiledFunction {
+        compiled.push(publish_compiled(CompiledFunction {
             code_ptr,
             func_id: fid,
             name: m.func_ir.name.clone(),
             arity: m.func_ir.arity,
-            _pinned_literals: state.pinned_literals,
-            _pinned_cases: state.pinned_cases,
-            _pinned_encodings: state.pinned_encodings,
-            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4759,10 +4939,11 @@ fn compile_fused_tail_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
+            native_resume_binding: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_binding: Arc::new(CodeBinding::inert()),
+            code_binding: Arc::clone(&bindings[index]),
             native_target: None,
-        });
+        }));
     }
     Ok(compiled)
 }
@@ -4821,7 +5002,7 @@ fn emit_instrs(
     jit_module: &mut impl Module,
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
-    native_map: &HashMap<u32, FuncId>,
+    native_map: &NativeMap,
     ext: &ExtCallCtx,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -4890,7 +5071,10 @@ fn emit_instrs(
         if r.fused_tail_labels.is_empty() {
             None
         } else {
-            r.members.values().next().map(|(_, arity)| *arity as usize)
+            r.members
+                .values()
+                .next()
+                .map(|(_, arity, _)| *arity as usize)
         }
     });
     let raw_tail_budget_state = !typed_hot_state && fused_tail_label_arity.is_some();
@@ -5002,7 +5186,7 @@ fn emit_instrs(
     if let Some(rec) = rec.as_ref()
         && !rec.fused_tail_labels.is_empty()
     {
-        for (&label, &(_, arity)) in rec.members.iter() {
+        for (&label, &(_, arity, _)) in rec.members.iter() {
             if !rec.fused_tail_labels.contains(&label) {
                 continue;
             }
@@ -5020,7 +5204,7 @@ fn emit_instrs(
     if let Some(rec) = rec.as_ref()
         && typed_hot_state
     {
-        for (&label, &(_, arity)) in rec.members.iter() {
+        for (&label, &(_, arity, _)) in rec.members.iter() {
             if !rec.fused_call_labels.contains(&label) {
                 continue;
             }
@@ -5358,7 +5542,7 @@ fn emit_instrs(
                     || is_fused_call_body;
                 let fused_tail_arity = rec.as_ref().and_then(|r| {
                     is_fused_tail_target
-                        .then(|| r.members.get(n).map(|(_, arity)| *arity as usize))
+                        .then(|| r.members.get(n).map(|(_, arity, _)| *arity as usize))
                         .flatten()
                 });
                 let typed_label_y_len = typed_label_y_lens.get(n).copied();
@@ -5831,7 +6015,7 @@ fn emit_instrs(
                     continue;
                 }
                 let nil_ptr = state.pin_literal(Term::nil());
-                let np = builder.ins().iconst(I64, nil_ptr as i64);
+                let np = load_material_address(builder, ctx_ptr, nil_ptr);
                 for &yi in regs {
                     let d = builder.ins().iconst(I64, yi as i64);
                     call_shim!(
@@ -6108,8 +6292,8 @@ fn emit_instrs(
                 );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
-                let av = builder.ins().iconst(I64, ae as i64);
-                let bv = builder.ins().iconst(I64, be as i64);
+                let av = emit_material_operand(builder, ctx_ptr, ae);
+                let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6193,8 +6377,8 @@ fn emit_instrs(
                 );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
-                let av = builder.ins().iconst(I64, ae as i64);
-                let bv = builder.ins().iconst(I64, be as i64);
+                let av = emit_material_operand(builder, ctx_ptr, ae);
+                let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6277,8 +6461,8 @@ fn emit_instrs(
                 );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
-                let av = builder.ins().iconst(I64, ae as i64);
-                let bv = builder.ins().iconst(I64, be as i64);
+                let av = emit_material_operand(builder, ctx_ptr, ae);
+                let bv = emit_material_operand(builder, ctx_ptr, be);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6374,7 +6558,7 @@ fn emit_instrs(
                         builder.switch_to_block(shim_block);
                         builder.seal_block(shim_block);
                         let e = encode_cmp_operand(state, src);
-                        let v_enc = builder.ins().iconst(I64, e as i64);
+                        let v_enc = emit_material_operand(builder, ctx_ptr, e);
                         let ret = call_shim!(
                             builder,
                             jit_module,
@@ -6402,7 +6586,7 @@ fn emit_instrs(
                     _ => {
                         // Y-register or other: original shim path.
                         let e = encode_cmp_operand(state, src);
-                        let v_enc = builder.ins().iconst(I64, e as i64);
+                        let v_enc = emit_material_operand(builder, ctx_ptr, e);
                         let ret = call_shim!(
                             builder,
                             jit_module,
@@ -6427,7 +6611,7 @@ fn emit_instrs(
                     continue;
                 }
                 let e = encode_cmp_operand(state, src);
-                let v = builder.ins().iconst(I64, e as i64);
+                let v = emit_material_operand(builder, ctx_ptr, e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6495,7 +6679,7 @@ fn emit_instrs(
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
                 let e = encode_process_operand(state, src);
-                let v = builder.ins().iconst(I64, e as i64);
+                let v = emit_material_operand(builder, ctx_ptr, e);
                 let ret = call_shim!(
                     builder, jit_module, shim_id, frame_ptr, ctx_ptr, v, zero, zero
                 );
@@ -6518,9 +6702,9 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let ar_e = encode_cmp_operand(state, arity);
-                let av = builder.ins().iconst(I64, ar_e as i64);
+                let av = emit_material_operand(builder, ctx_ptr, ar_e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6551,7 +6735,7 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_process_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let ret = call_shim!(
                     builder,
@@ -6591,7 +6775,7 @@ fn emit_instrs(
                 *bif_scratch_count += 1;
                 let di = x_or_scratch(*dst, scratch);
                 let src_e = encode_process_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let iv = builder.ins().iconst(I64, *index as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
                 let ret = call_shim!(
@@ -6639,7 +6823,7 @@ fn emit_instrs(
                     _ => unreachable!("outer pattern restricts to GetHd/GetTl"),
                 };
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let dv = builder.ins().iconst(I64, di as i64);
                 let ret = call_shim!(
                     builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, dv, zero
@@ -6656,7 +6840,7 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 // Pack (hd << 32) | tl into one argument slot; each 32-bit field
                 // carries a Y-destination flag in its top bit (recursion mode's
                 // saved-head cons pattern writes the head to a Y slot). The leaf
@@ -6683,24 +6867,25 @@ fn emit_instrs(
             }
 
             // `get_map_elements {fail, src, [(key, dst)]}` -- ALL-OR-NOTHING
-            // multi-key map read. The (key, dst) pairs are pinned FLAT
+            // multi-key map read. The (key, dst) pairs are retained FLAT
             // (`[key_enc, dst_idx, ...]`); the shim resolves all keys (across both
             // map reps), writes all on success (ret 0 -> continue) or branches to
             // fail on any miss / non-map (ret 1). View-only -> no GC safepoint.
             // Y src / key / dst deopted by the pre-scan.
             // `has_map_fields {fail, src, [key]}` -- a guard: src is a map with
             // EVERY key present (continue) else fail. View-only -> no GC
-            // safepoint. Keys pinned as a `&[u64]` slice. Y src/key deopted.
+            // safepoint. Keys project to a runtime `&[u64]` slice. Y src/key deopted.
             Instruction::HasMapFields { fail, src, keys } => {
                 if block_terminated {
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
-                let encs: Vec<u64> = keys.iter().map(|k| encode_cmp_operand(state, k)).collect();
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
+                let encs: Vec<MaterialOperand> =
+                    keys.iter().map(|k| encode_cmp_operand(state, k)).collect();
                 let count = keys.len() as u64;
                 let kptr = state.pin_encodings(encs);
-                let kpv = builder.ins().iconst(I64, kptr as i64);
+                let kpv = load_material_address(builder, ctx_ptr, kptr);
                 let cv = builder.ins().iconst(I64, count as i64);
                 let ret = call_shim!(
                     builder,
@@ -6726,8 +6911,8 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
-                let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
+                let mut flat: Vec<MaterialOperand> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, dst) in pairs {
                     let ke = encode_cmp_operand(state, key_op);
                     let di = match dst {
@@ -6735,11 +6920,11 @@ fn emit_instrs(
                         Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                     };
                     flat.push(ke);
-                    flat.push(di);
+                    flat.push(MaterialOperand::immediate(di));
                 }
                 let count = pairs.len() as u64;
                 let pptr = state.pin_encodings(flat);
-                let pv = builder.ins().iconst(I64, pptr as i64);
+                let pv = load_material_address(builder, ctx_ptr, pptr);
                 let cv = builder.ins().iconst(I64, count as i64);
                 let ret = call_shim!(
                     builder,
@@ -6773,7 +6958,7 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6795,7 +6980,7 @@ fn emit_instrs(
 
             // `is_native_record {fail, rec, module, name}` -- guard: rec is the
             // native record `name` defined in `module`. module/name ride the
-            // literal-operand encoding (pinned atom `Term`s), decoded in the shim.
+            // literal-operand encoding (material-backed atom `Term`s), decoded in the shim.
             Instruction::IsNativeRecord {
                 fail,
                 rec,
@@ -6806,11 +6991,11 @@ fn emit_instrs(
                     continue;
                 }
                 let rec_e = encode_cmp_operand(state, rec);
-                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let rv = emit_material_operand(builder, ctx_ptr, rec_e);
                 let mod_e = encode_cmp_operand(state, rec_module);
-                let mv = builder.ins().iconst(I64, mod_e as i64);
+                let mv = emit_material_operand(builder, ctx_ptr, mod_e);
                 let name_e = encode_cmp_operand(state, name);
-                let nv = builder.ins().iconst(I64, name_e as i64);
+                let nv = emit_material_operand(builder, ctx_ptr, name_e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6830,7 +7015,7 @@ fn emit_instrs(
             }
 
             // `get_record_elements {fail, rec, [(field, dst)]}` -- ALL-OR-NOTHING
-            // multi-field read. field atoms + dst indices pinned FLAT
+            // multi-field read. Field atoms + dst indices are retained FLAT
             // (`[field_enc, dst_idx, ...]`); ret 0 -> all written (continue),
             // ret 1 -> non-record / missing field -> branch to fail (no writes).
             // Same shape as `get_map_elements`.
@@ -6843,8 +7028,8 @@ fn emit_instrs(
                     continue;
                 }
                 let rec_e = encode_cmp_operand(state, rec);
-                let rv = builder.ins().iconst(I64, rec_e as i64);
-                let mut flat: Vec<u64> = Vec::with_capacity(elements.len() * 2);
+                let rv = emit_material_operand(builder, ctx_ptr, rec_e);
+                let mut flat: Vec<MaterialOperand> = Vec::with_capacity(elements.len() * 2);
                 for (field_op, dst) in elements {
                     let fe = encode_cmp_operand(state, field_op);
                     let di = match dst {
@@ -6852,11 +7037,11 @@ fn emit_instrs(
                         Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                     };
                     flat.push(fe);
-                    flat.push(di);
+                    flat.push(MaterialOperand::immediate(di));
                 }
                 let count = elements.len() as u64;
                 let pptr = state.pin_encodings(flat);
-                let pv = builder.ins().iconst(I64, pptr as i64);
+                let pv = load_material_address(builder, ctx_ptr, pptr);
                 let cv = builder.ins().iconst(I64, count as i64);
                 let ret = call_shim!(
                     builder,
@@ -6886,9 +7071,9 @@ fn emit_instrs(
                     continue;
                 }
                 let rec_e = encode_cmp_operand(state, rec);
-                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let rv = emit_material_operand(builder, ctx_ptr, rec_e);
                 let scope_e = encode_cmp_operand(state, scope);
-                let scv = builder.ins().iconst(I64, scope_e as i64);
+                let scv = emit_material_operand(builder, ctx_ptr, scope_e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -6908,7 +7093,7 @@ fn emit_instrs(
             }
 
             // `get_record_field {fail, rec, id, field, dst}` -- single-field read.
-            // id + field pinned FLAT as `[id_enc, field_enc]`; ret 0 -> dst written
+            // id + field are retained FLAT as `[id_enc, field_enc]`; ret 0 -> dst written
             // (continue), ret 1 -> non-record / id-mismatch / missing field ->
             // DEOPT (the interpreter re-runs and raises badrecord/badfield or
             // branches to `fail`). Pure up to the single success write, so the
@@ -6930,11 +7115,11 @@ fn emit_instrs(
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
                 let rec_e = encode_cmp_operand(state, rec);
-                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let rv = emit_material_operand(builder, ctx_ptr, rec_e);
                 let id_e = encode_cmp_operand(state, id);
                 let field_e = encode_cmp_operand(state, field);
                 let idf_ptr = state.pin_encodings(vec![id_e, field_e]);
-                let iv = builder.ins().iconst(I64, idf_ptr as i64);
+                let iv = load_material_address(builder, ctx_ptr, idf_ptr);
                 let dv = builder.ins().iconst(I64, di as i64);
                 let ret = call_shim!(
                     builder,
@@ -6974,8 +7159,8 @@ fn emit_instrs(
                 // `decode_operand` already reads Y via the Y flag.
                 let he = encode_process_operand(state, head);
                 let te = encode_process_operand(state, tail);
-                let hv = builder.ins().iconst(I64, he as i64);
-                let tv = builder.ins().iconst(I64, te as i64);
+                let hv = emit_material_operand(builder, ctx_ptr, he);
+                let tv = emit_material_operand(builder, ctx_ptr, te);
                 let dv = builder.ins().iconst(I64, di as i64);
                 call_shim!(
                     builder,
@@ -6990,7 +7175,7 @@ fn emit_instrs(
             }
 
             // `put_tuple {dst, elements}` -- allocate a tuple (S1b). The element
-            // operand encodings are pinned as a `&[u64]` slice (one per element);
+            // operand encodings project to a runtime `&[u64]` slice (one per element);
             // the shim decodes each + builds the tuple. `packed = (count << 32) |
             // dst`. Always succeeds (no branch). Y operands deopted by the pre-scan.
             Instruction::PutTuple { dst, elements } => {
@@ -7006,13 +7191,13 @@ fn emit_instrs(
                 let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
                 *bif_scratch_count += 1;
                 let di = x_or_scratch(*dst, scratch);
-                let encs: Vec<u64> = elements
+                let encs: Vec<MaterialOperand> = elements
                     .iter()
                     .map(|e| encode_process_operand(state, e))
                     .collect();
                 let count = encs.len() as u64;
                 let eptr = state.pin_encodings(encs);
-                let epv = builder.ins().iconst(I64, eptr as i64);
+                let epv = load_material_address(builder, ctx_ptr, eptr);
                 let packed = (count << 32) | (di as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
                 call_shim!(
@@ -7062,7 +7247,7 @@ fn emit_instrs(
                 );
                 let src_enc = encode_process_operand(state, src);
                 let dst_enc = encode_register(*dst);
-                let src_v = builder.ins().iconst(I64, src_enc as i64);
+                let src_v = emit_material_operand(builder, ctx_ptr, src_enc);
                 let dst_v = builder.ins().iconst(I64, dst_enc as i64);
                 let ret = call_shim!(
                     builder,
@@ -7084,7 +7269,7 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
-            // bs_match: advance the match context in `ctx` through the pinned
+            // bs_match: advance the match context in `ctx` through the retained
             // command list. `shim_bs_match` returns 0 (matched -> continue), 1
             // (a command mismatched -> branch to fail), or 2 (the register held
             // no match context, a bytecode-invariant violation -> deopt; sets
@@ -7108,8 +7293,8 @@ fn emit_instrs(
                 );
                 let ctx_enc = encode_process_operand(state, ctx);
                 let (cmds_ptr, cmds_len) = state.pin_bs_commands(commands.clone());
-                let ctx_v = builder.ins().iconst(I64, ctx_enc as i64);
-                let cptr_v = builder.ins().iconst(I64, cmds_ptr as i64);
+                let ctx_v = emit_material_operand(builder, ctx_ptr, ctx_enc);
+                let cptr_v = load_material_address(builder, ctx_ptr, cmds_ptr);
                 let clen_v = builder.ins().iconst(I64, cmds_len as i64);
                 let ret = call_shim!(
                     builder,
@@ -7168,8 +7353,8 @@ fn emit_instrs(
                 let size_enc = encode_process_operand(state, size);
                 let dst_enc = encode_register(*dst);
                 let packed = dst_enc | (u64::from(*unit) << 32) | (u64::from(*size_all) << 48);
-                let ms_v = builder.ins().iconst(I64, ms_enc as i64);
-                let sz_v = builder.ins().iconst(I64, size_enc as i64);
+                let ms_v = emit_material_operand(builder, ctx_ptr, ms_enc);
+                let sz_v = emit_material_operand(builder, ctx_ptr, size_enc);
                 let pk_v = builder.ins().iconst(I64, packed as i64);
                 let ret = call_shim!(
                     builder,
@@ -7361,7 +7546,7 @@ fn emit_instrs(
             // ONLY the small `Map` rep (sorted-Vec merge); `HamtMap` (off-heap
             // C1.6 insert discipline), a non-map src, and (for exact) a missing
             // key all DEOPT to the interpreter (ret 1 -> deopt_block; put_map_* is
-            // pure, so the re-run is sound). The (key, val) pairs are pinned FLAT.
+            // pure, so the re-run is sound). The (key, val) pairs are retained FLAT.
             Instruction::PutMapAssoc {
                 src, dst, pairs, ..
             }
@@ -7376,15 +7561,15 @@ fn emit_instrs(
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
-                let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
+                let mut flat: Vec<MaterialOperand> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, val_op) in pairs {
                     flat.push(encode_cmp_operand(state, key_op));
                     flat.push(encode_cmp_operand(state, val_op));
                 }
                 let count = pairs.len() as u64;
                 let pptr = state.pin_encodings(flat);
-                let pv = builder.ins().iconst(I64, pptr as i64);
+                let pv = load_material_address(builder, ctx_ptr, pptr);
                 let packed = (count << 32) | (di as u64);
                 let pkv = builder.ins().iconst(I64, packed as i64);
                 let shim_id = match instr {
@@ -7414,8 +7599,8 @@ fn emit_instrs(
             // non-record update src -- the interpreter re-runs and reproduces the
             // exact result or `badrecord`/`badfield`/`novalue`. Pure up to the
             // single success write, so the whole-region re-run is sound (same as
-            // `get_record_field`). `id`/`src` pinned FLAT as `[id_enc, src_enc]`;
-            // the `(field, value)` updates pinned FLAT; `packed = (count << 32) |
+            // `get_record_field`). `id`/`src` are retained FLAT as `[id_enc, src_enc]`;
+            // the `(field, value)` updates are retained FLAT; `packed = (count << 32) |
             // dst`. Y operands deopted by the pre-scan.
             Instruction::PutRecord {
                 id,
@@ -7434,17 +7619,17 @@ fn emit_instrs(
                 let id_e = encode_cmp_operand(state, id);
                 let src_e = encode_cmp_operand(state, src);
                 let idsrc_ptr = state.pin_encodings(vec![id_e, src_e]);
-                let mut flat: Vec<u64> = Vec::with_capacity(updates.len() * 2);
+                let mut flat: Vec<MaterialOperand> = Vec::with_capacity(updates.len() * 2);
                 for (field_op, val_op) in updates {
                     flat.push(encode_cmp_operand(state, field_op));
                     flat.push(encode_cmp_operand(state, val_op));
                 }
                 let count = updates.len() as u64;
                 let ups_ptr = state.pin_encodings(flat);
-                let upv = builder.ins().iconst(I64, ups_ptr as i64);
+                let upv = load_material_address(builder, ctx_ptr, ups_ptr);
                 let packed = (count << 32) | (di as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
-                let isv = builder.ins().iconst(I64, idsrc_ptr as i64);
+                let isv = load_material_address(builder, ctx_ptr, idsrc_ptr);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -7466,7 +7651,7 @@ fn emit_instrs(
             // `is_tagged_tuple {fail, src, arity, tag}` -- a tuple of `arity`
             // whose element 0 is the atom `tag` (a guard; branches to fail on
             // mismatch). View-only -> no GC safepoint. The tag atom rides the
-            // literal-operand encoding (a pinned `Term`). Y src deopted by the
+            // literal-operand encoding (a material-backed `Term`). Y src deopted by the
             // pre-scan.
             Instruction::IsTaggedTuple {
                 fail,
@@ -7478,7 +7663,7 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let tag_e = encode_cmp_operand(
                     state,
@@ -7486,7 +7671,7 @@ fn emit_instrs(
                         tag.clone(),
                     ))),
                 );
-                let tv = builder.ins().iconst(I64, tag_e as i64);
+                let tv = emit_material_operand(builder, ctx_ptr, tag_e);
                 let ret = call_shim!(
                     builder,
                     jit_module,
@@ -7507,8 +7692,8 @@ fn emit_instrs(
 
             // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
             // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
-            // are pinned as `Term::int(arity)` so the shared `(Term, u32)`
-            // pin/decode machinery applies; the shim returns the matching label
+            // are retained as `Term::int(arity)` so the shared `(Term, u32)`
+            // material/decode machinery applies; the shim returns the matching label
             // (or `fail`), then the same dispatch chain branches on it. View-only
             // (reads the tuple arity, no element access) -> no GC safepoint.
             Instruction::SelectTupleArity { src, fail, cases } => {
@@ -7516,14 +7701,14 @@ fn emit_instrs(
                     continue;
                 }
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
                     .map(|(a, l)| (Term::int(*a as i64), l.0))
                     .collect();
                 let cases_len = case_pairs.len();
                 let cptr = state.pin_cases(case_pairs);
-                let cpv = builder.ins().iconst(I64, cptr as i64);
+                let cpv = load_material_address(builder, ctx_ptr, cptr);
                 let fail_n = fail.0 as u64;
                 let packed = ((cases_len as u64) << 32) | fail_n;
                 let pv = builder.ins().iconst(I64, packed as i64);
@@ -7600,14 +7785,14 @@ fn emit_instrs(
                     &mut lattice,
                 );
                 let src_e = encode_cmp_operand(state, src);
-                let sv = builder.ins().iconst(I64, src_e as i64);
+                let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
                     .map(|(t, l)| (t.as_term().clone(), l.0))
                     .collect();
                 let cases_len = case_pairs.len();
                 let cptr = state.pin_cases(case_pairs);
-                let cpv = builder.ins().iconst(I64, cptr as i64);
+                let cpv = load_material_address(builder, ctx_ptr, cptr);
                 let fail_n = fail.0 as u64;
                 let packed = ((cases_len as u64) << 32) | fail_n;
                 let pv = builder.ins().iconst(I64, packed as i64);
@@ -7825,7 +8010,7 @@ fn emit_instrs(
                     // `erl_types:t_atom/1` double-wrap miscompile
                     // (`{c,atom,[alias],unknown}` fed back into `t_atom`).
                     if !rec.members.contains_key(&label.0) {
-                        let callee_fid = *native_map.get(&label.0).expect(
+                        let callee = native_map.get(&label.0).expect(
                             "a non-member recursion call must be planned as a native call-out",
                         );
                         let fc = builder.ins().load(
@@ -7840,8 +8025,10 @@ fn emit_instrs(
                         builder.seal_block(do_call);
                         builder.switch_to_block(do_call);
                         // Native call over the shared frame (args already in X).
-                        let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                        let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                        let callee_ctx =
+                            load_local_context(builder, ctx_ptr, callee.context_ordinal);
+                        let fref = jit_module.declare_func_in_func(callee.func_id, builder.func);
+                        let call = builder.ins().call(fref, &[frame_ptr, callee_ctx]);
                         let status = builder.inst_results(call)[0];
                         let non_ok = builder.create_block();
                         let cont_block = builder.create_block();
@@ -7879,7 +8066,7 @@ fn emit_instrs(
                         block_terminated = false;
                         continue;
                     }
-                    let (member_fid, member_arity) = *rec
+                    let (member_fid, member_arity, member_ctx_ordinal) = *rec
                         .members
                         .get(&label.0)
                         .expect("recursion admission admits only SCC-member calls");
@@ -8062,8 +8249,9 @@ fn emit_instrs(
                         continue;
                     }
                     // Native call to the member over the shared frame.
+                    let member_ctx = load_local_context(builder, ctx_ptr, member_ctx_ordinal);
                     let fref = jit_module.declare_func_in_func(member_fid, builder.func);
-                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let call = builder.ins().call(fref, &[frame_ptr, member_ctx]);
                     let status = builder.inst_results(call)[0];
                     // Callee unwound (status != OK): spill OUR frame, continuing
                     // past the call when the eventual return threads back through.
@@ -8084,9 +8272,10 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                if let Some(&callee_fid) = native_map.get(&label.0) {
-                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                if let Some(callee) = native_map.get(&label.0) {
+                    let callee_ctx = load_local_context(builder, ctx_ptr, callee.context_ordinal);
+                    let fref = jit_module.declare_func_in_func(callee.func_id, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, callee_ctx]);
                     let status = builder.inst_results(call)[0];
                     let fail = builder.create_block();
                     let cont_block = builder.create_block();
@@ -8240,7 +8429,7 @@ fn emit_instrs(
                 // the native machine-stack depth: each native tail call charges
                 // >= 1, so depth <= burst.
                 if let Some(rec) = rec.as_ref() {
-                    let (member_fid, member_arity) = *rec
+                    let (member_fid, member_arity, member_ctx_ordinal) = *rec
                         .members
                         .get(&label.0)
                         .expect("recursion admission admits only SCC-member CallOnly");
@@ -8343,26 +8532,27 @@ fn emit_instrs(
                         continue;
                     }
                     let fref = jit_module.declare_func_in_func(member_fid, builder.func);
+                    let member_ctx = load_local_context(builder, ctx_ptr, member_ctx_ordinal);
                     if rec.tail_return_calls {
                         // Hidden tail-cycle bodies use Cranelift's `tail`
                         // convention, so this edge can discard the current
                         // machine frame instead of growing one native frame per
                         // member hop.
-                        builder.ins().return_call(fref, &[frame_ptr, ctx_ptr]);
+                        builder.ins().return_call(fref, &[frame_ptr, member_ctx]);
                     } else {
                         // Native tail call to the member over the shared frame;
                         // the callee has written the tail result to X0 on OK, or
                         // returns UNWIND on a propagated unwind. Either way,
                         // return the status directly (no continuation, no
                         // own-frame spill).
-                        let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                        let call = builder.ins().call(fref, &[frame_ptr, member_ctx]);
                         let status = builder.inst_results(call)[0];
                         builder.ins().return_(&[status]);
                     }
                     block_terminated = true;
                     continue;
                 }
-                if let Some(&callee_fid) = native_map.get(&label.0) {
+                if let Some(callee) = native_map.get(&label.0) {
                     // Flush the lattice before a non-self-tail native tail call
                     // (S3e). The callee reads its args from the X slab, but a
                     // lattice-propagating Move earlier in the body may have left
@@ -8381,8 +8571,9 @@ fn emit_instrs(
                             &mut lattice,
                         );
                     }
-                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let callee_ctx = load_local_context(builder, ctx_ptr, callee.context_ordinal);
+                    let fref = jit_module.declare_func_in_func(callee.func_id, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, callee_ctx]);
                     let status = builder.inst_results(call)[0];
                     builder.ins().return_(&[status]);
                     block_terminated = true;
@@ -10299,7 +10490,7 @@ fn emit_move(
         }
         (Operand::Literal(t), Register::X(d)) => {
             let ptr = state.pin_literal(t.as_term().clone());
-            let pv = builder.ins().iconst(I64, ptr as i64);
+            let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_shim!(
                 builder,
@@ -10314,7 +10505,7 @@ fn emit_move(
         }
         (Operand::Literal(t), Register::Y(d)) => {
             let ptr = state.pin_literal(t.as_term().clone());
-            let pv = builder.ins().iconst(I64, ptr as i64);
+            let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
             call_shim!(
                 builder,
@@ -12032,7 +12223,7 @@ fn materialize_two(
         }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.as_term().clone());
-            let pv = builder.ins().iconst(I64, ptr as i64);
+            let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_shim!(
                 builder,
@@ -12068,7 +12259,7 @@ fn materialize_two(
         }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.as_term().clone());
-            let pv = builder.ins().iconst(I64, ptr as i64);
+            let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1021i64);
             call_shim!(
                 builder,
@@ -12116,7 +12307,7 @@ fn materialize_one(
         }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.as_term().clone());
-            let pv = builder.ins().iconst(I64, ptr as i64);
+            let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_shim!(
                 builder,
@@ -12428,7 +12619,7 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // --- Single-operand type-test cohort: supported at Tier 1 with an
         // X-register or literal source; deopt if src is a Y-register (same
         // restriction as IsInteger/IsAtom -- the shim receives an X-register
-        // index or a pinned literal pointer, never a Y slot). ---
+        // index or a material-backed literal encoding, never a Y slot). ---
         Instruction::IsPid { src, .. } => {
             if is_y_reg(src) { Some("IsPid-YReg") } else { None }
         }
@@ -12552,9 +12743,9 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // SUPPORTED. Each lowers to a shim that reads the record instance via the
         // interpreter's own `dreamvm-term` accessors, so JIT == interp (the
         // read-only oracle). Deopt only when a runtime term / dst operand is a
-        // Y-register (the shims read/write X-registers or pinned literals, never a
+        // Y-register (the shims read/write X-registers or material-backed literals, never a
         // Y slot); the atom-literal operands (module/name/scope/field/id) are
-        // compile-time literals and encode as pinned `Term`s, but a Y there is
+        // compile-time literals and encode as typed material references, but a Y there is
         // deopted defensively.
         Instruction::IsAnyNativeRecord { src, .. } => {
             if is_y_reg(src) {
@@ -12599,9 +12790,9 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // record (GC-safe for the same slot-boundary reason as `put_tuple`) and
         // reuses the interpreter's OWN construction core, so a record-CONSTRUCTING
         // function now JIT-compiles. Deopt only when a runtime term / dst operand
-        // is a Y-register (the shim reads/writes X-registers or pinned literals,
-        // never a Y slot); the atom-literal id/field operands encode as pinned
-        // `Term`s but a Y there is deopted defensively.
+        // is a Y-register (the shim reads/writes X-registers or material-backed literals,
+        // never a Y slot); the atom-literal id/field operands encode as typed
+        // material references, but a Y there is deopted defensively.
         Instruction::PutRecord {
             id, src, dst, updates, ..
         } => {
@@ -12753,9 +12944,9 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
 
 /// Insert a freshly-compiled function under its key. If it is a MUTUAL-recursion
 /// entry (`recursive` with batch-compiled siblings in `_native_callees`), drain
-/// each sibling into its OWN cache entry FIRST: each member owns its own pinned
-/// literals, so an independent entry per member keeps every member's literals
-/// alive while any member's code can run, makes a direct call to a sibling find
+/// each sibling into its OWN cache entry FIRST: each member selects its own
+/// context in the shared binding group, so an independent entry per member keeps
+/// the group alive while any member's code can run and makes a direct call to a sibling find
 /// compiled code (no recompile / no `jit_*` name collision), and -- via the
 /// shared `scc_group` on every entry -- lets the hook remove the whole set
 /// atomically on demotion. A non-recursion S3d entry keeps owning its native
@@ -12768,11 +12959,11 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
 /// `compile_function_with_ext_inner`). A call-out is reached ONLY via a baked
 /// `FuncId` from this SCC's body, never by cache lookup, so it must NOT be
 /// drained under its `(module, name, arity)` key: a DIFFERENT SCC that shares the
-/// same call-out target compiles its OWN copy (distinct code + pinned literals)
+/// same call-out target compiles its OWN copy (distinct code + exact binding)
 /// under that same key, and the later `insert` would DROP the earlier copy while
-/// the earlier SCC's native code is still dereferencing its pinned literals via
-/// the baked pointer -- a use-after-free (a dangling `*const Term` in
-/// `shim_put_tuple`, observed as the dialyzer `erl_types` `#c{}` corruption). So
+/// the earlier SCC's native code still loads that copy's runtime material through
+/// its exact callee context -- dropping the binding would be a use-after-free
+/// (observed as dialyzer `erl_types` `#c{}` corruption). So
 /// drain only true SCC members and keep the call-outs owned by the entry, which
 /// the cache retains for exactly as long as this SCC's code can run.
 fn insert_compiled_with_siblings(
@@ -14891,6 +15082,91 @@ mod tests {
         assert_eq!(plan.slot_ordinal(&plan.slot_order[0]), Some(0));
         assert_eq!(plan.slot_ordinal(&plan.slot_order[1]), Some(1));
         assert_eq!(plan.slots.len(), 2, "a repeated target shares its ordinal");
+    }
+
+    #[test]
+    fn native_local_callee_uses_its_own_material_context() {
+        let module_name = atom_index("local_context_module");
+        let head = atom_index("head");
+        let leaf = atom_index("leaf");
+        let mut instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module_name.clone(),
+                function: head.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Call {
+                arity: 1,
+                label: Label(4),
+            },
+            Instruction::Call {
+                arity: 1,
+                label: Label(4),
+            },
+        ];
+        instructions.extend([
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::FuncInfo {
+                module: module_name.clone(),
+                function: leaf.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 4 },
+        ]);
+        instructions.extend((0..130).map(|_| Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        }));
+        instructions.extend([
+            Instruction::PutList {
+                head: Operand::Register(Register::X(0)),
+                tail: Operand::Literal(lit(Term::nil())),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut offsets = dreamvm_ir::LabelOffsets::new();
+        for (index, instruction) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instruction {
+                offsets.insert(Label(*n), index);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![
+                FunctionIr {
+                    name: head.clone(),
+                    arity: 1,
+                    entry: Label(2),
+                },
+                FunctionIr {
+                    name: leaf,
+                    arity: 1,
+                    entry: Label(4),
+                },
+            ],
+            instructions,
+            offsets,
+        );
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).unwrap();
+        let compiled = compiler.compile_function(&module, head, 1).unwrap();
+
+        assert_eq!(compiled._native_callees.len(), 1);
+        let callee = &compiled._native_callees[0];
+        assert_eq!(compiled.code_binding.local_contexts_for_test().len(), 1);
+        assert_eq!(
+            compiled.code_binding.local_contexts_for_test()[0],
+            callee.code_binding.code_ctx() as usize
+        );
+        assert_eq!(compiled.code_binding.material_count_for_test(), 0);
+        assert!(callee.code_binding.material_count_for_test() > 0);
+        assert_ne!(
+            compiled.code_binding.code_ctx(),
+            callee.code_binding.code_ctx()
+        );
     }
 
     #[cfg(feature = "unsafe-jit")]

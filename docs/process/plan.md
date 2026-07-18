@@ -124,14 +124,20 @@ remain in the JIT adapter. ABI-headed private frame, code, and runtime layouts
 now use the durable two-pointer native entry directly. Code-load epochs and
 dispatch slots resolve through the immutable code binding, with deterministic
 slot ordinals and compiled-code ownership; call-scoped BIF, module, unwind, and
-process services live in the frame. Pinned literal/table addresses and helper
-imports remain blockers before object emission. Runtime JIT state now uses
+process services live in the frame. Typed per-body materialization stores now
+cover literal boxes (including nested flagged operands), select tables, operand
+vectors, and bit-syntax command vectors; generated code reaches them only by
+stable `CodeCtx` ordinals. Direct local calls pair their backend-local text
+relocation with the callee's exact context, including SCC two-phase bindings,
+tail wrappers, and shared fused/resume bodies. This size-negotiated extension
+bumps the native ABI from 1.0 to 1.1. Process-local helper imports remain the
+data-binding blocker before object emission. Runtime JIT state now uses
 exact raw source identity or a process-local synthetic discriminator, and only
 the live generation may publish through the current-code MFA dispatch slot;
 committed old/current real-BEAM coverage pins concurrent post-reload warming.
-Deterministic artifact-local
-definition names now use the exact artifact digest, entry label, and typed
-role, while JIT reload keeps a separate process namespace. The remaining
+Deterministic artifact-local definition names now use the exact artifact
+digest, entry label, and typed role, while JIT reload keeps a separate process
+namespace. The remaining
 symbol-graph decision is exact: S3d local-native call-outs and recursion-SCC
 non-member call-outs retain earlier-batch `FuncId`s and must either close in one
 per-module object or become deterministic manifest imports.

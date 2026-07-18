@@ -12,9 +12,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use dreamvm_ir::BsMatchCommand;
+#[cfg(test)]
+use dreamvm_native_code::AbiVersion;
 use dreamvm_native_code::{
     AbiHeader, AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION, NativeTarget,
 };
+use dreamvm_term::Term;
 
 use crate::dispatch::DispatchSlot;
 
@@ -34,10 +38,22 @@ pub(crate) struct JitCodeCtx {
     /// Dense array of `DispatchSlot` addresses in first-IR-encounter order.
     pub(crate) slots: *const usize,
     pub(crate) slots_len: usize,
+    /// Dense materialization-address table in first emission encounter order.
+    pub(crate) materials: *const usize,
+    pub(crate) materials_len: usize,
+    /// Contexts for backend-local direct callees, in the lowering plan's
+    /// deterministic order. The text relocation supplies the entry address;
+    /// this parallel table supplies the exact context for that body.
+    pub(crate) local_contexts: *const usize,
+    pub(crate) local_contexts_len: usize,
 }
 
 pub(crate) const CODE_CTX_RUNTIME_OFFSET: i32 = std::mem::offset_of!(JitCodeCtx, runtime) as i32;
 pub(crate) const CODE_CTX_SLOTS_OFFSET: i32 = std::mem::offset_of!(JitCodeCtx, slots) as i32;
+pub(crate) const CODE_CTX_MATERIALS_OFFSET: i32 =
+    std::mem::offset_of!(JitCodeCtx, materials) as i32;
+pub(crate) const CODE_CTX_LOCAL_CONTEXTS_OFFSET: i32 =
+    std::mem::offset_of!(JitCodeCtx, local_contexts) as i32;
 pub(crate) const RUNTIME_CTX_EPOCH_OFFSET: i32 =
     std::mem::offset_of!(JitRuntimeCtx, epoch_addr) as i32;
 
@@ -46,12 +62,202 @@ pub(crate) const RUNTIME_CTX_EPOCH_OFFSET: i32 =
 /// The boxes make the raw links stable when this owner moves with a
 /// `CompiledFunction`. The `Arc`s are the sole retention pins held by that
 /// compiled function; the emission plan's temporary clones drop after compile.
+#[derive(Clone, Copy)]
+pub(crate) struct MaterialRef {
+    ordinal: usize,
+}
+
+impl MaterialRef {
+    pub(crate) fn ordinal(self) -> usize {
+        self.ordinal
+    }
+}
+
+pub(crate) const MATERIAL_LITERAL_FLAG: u64 = 1 << 63;
+
+#[derive(Clone, Copy)]
+pub(crate) enum MaterialOperand {
+    Immediate(u64),
+    Literal(MaterialRef),
+}
+
+impl MaterialOperand {
+    pub(crate) fn immediate(value: u64) -> Self {
+        Self::Immediate(value)
+    }
+
+    pub(crate) fn literal(material: MaterialRef) -> Self {
+        Self::Literal(material)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MaterialEntry {
+    Literal(usize),
+    Cases(usize),
+    Encoding(usize),
+    BsCommands(usize),
+}
+
+/// Typed owner assembled while lowering one exact native body.
+///
+/// The address projection is runtime-only. It is rebuilt from typed values and
+/// is never an object/artifact serialization format.
+#[derive(Default)]
+#[allow(clippy::vec_box)]
+pub(crate) struct MaterializationStore {
+    literals: Vec<Box<Term>>,
+    cases: Vec<Box<Vec<(Term, u32)>>>,
+    encodings: Vec<Box<Vec<MaterialOperand>>>,
+    projected_encodings: Vec<Box<Vec<u64>>>,
+    bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
+    entries: Vec<MaterialEntry>,
+    addresses: Vec<usize>,
+}
+
+impl MaterializationStore {
+    pub(crate) fn pin_literal(&mut self, value: Term) -> MaterialRef {
+        let value = Box::new(value);
+        let index = self.literals.len();
+        self.literals.push(value);
+        self.push_entry(MaterialEntry::Literal(index))
+    }
+
+    pub(crate) fn pin_cases(&mut self, value: Vec<(Term, u32)>) -> MaterialRef {
+        let value = Box::new(value);
+        let index = self.cases.len();
+        self.cases.push(value);
+        self.push_entry(MaterialEntry::Cases(index))
+    }
+
+    pub(crate) fn pin_encodings(&mut self, value: Vec<MaterialOperand>) -> MaterialRef {
+        let value = Box::new(value);
+        let index = self.encodings.len();
+        self.encodings.push(value);
+        self.push_entry(MaterialEntry::Encoding(index))
+    }
+
+    pub(crate) fn pin_bs_commands(&mut self, value: Vec<BsMatchCommand>) -> (MaterialRef, usize) {
+        let len = value.len();
+        let value = Box::new(value);
+        let index = self.bs_commands.len();
+        self.bs_commands.push(value);
+        (self.push_entry(MaterialEntry::BsCommands(index)), len)
+    }
+
+    fn push_entry(&mut self, entry: MaterialEntry) -> MaterialRef {
+        let ordinal = self.entries.len();
+        self.entries.push(entry);
+        MaterialRef { ordinal }
+    }
+
+    fn finalize(mut self) -> Self {
+        assert!(
+            self.addresses.is_empty() && self.projected_encodings.is_empty(),
+            "material store can only be finalized once"
+        );
+        self.projected_encodings = self
+            .encodings
+            .iter()
+            .map(|encoding| {
+                Box::new(
+                    encoding
+                        .iter()
+                        .map(|operand| self.project_operand(*operand))
+                        .collect::<Vec<u64>>(),
+                )
+            })
+            .collect();
+        self.addresses = self
+            .entries
+            .iter()
+            .map(|entry| match *entry {
+                MaterialEntry::Literal(index) => {
+                    std::ptr::from_ref(self.literals[index].as_ref()) as usize
+                }
+                MaterialEntry::Cases(index) => self.cases[index].as_ptr() as usize,
+                MaterialEntry::Encoding(index) => self.projected_encodings[index].as_ptr() as usize,
+                MaterialEntry::BsCommands(index) => self.bs_commands[index].as_ptr() as usize,
+            })
+            .collect();
+        self
+    }
+
+    fn project_operand(&self, operand: MaterialOperand) -> u64 {
+        match operand {
+            MaterialOperand::Immediate(value) => value,
+            MaterialOperand::Literal(material) => {
+                let MaterialEntry::Literal(index) = self.entries[material.ordinal] else {
+                    panic!("literal operand must name a literal material entry");
+                };
+                let address = std::ptr::from_ref(self.literals[index].as_ref()) as u64;
+                assert_eq!(
+                    address & MATERIAL_LITERAL_FLAG,
+                    0,
+                    "material allocation address must leave the literal flag clear"
+                );
+                address | MATERIAL_LITERAL_FLAG
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_addresses_for_test(&self) -> Vec<usize> {
+        let mut addresses = Vec::new();
+        addresses.extend(
+            self.literals
+                .iter()
+                .map(|value| std::ptr::from_ref(value.as_ref()) as usize),
+        );
+        addresses.extend(self.cases.iter().map(|value| value.as_ptr() as usize));
+        addresses.extend(self.encodings.iter().map(|value| value.as_ptr() as usize));
+        addresses.extend(
+            self.projected_encodings
+                .iter()
+                .map(|value| value.as_ptr() as usize),
+        );
+        addresses.extend(self.bs_commands.iter().map(|value| value.as_ptr() as usize));
+        addresses
+    }
+}
+
+pub(crate) enum LocalContextBinding {
+    Group(usize),
+    External(Arc<CodeBinding>),
+}
+
+pub(crate) struct CodeBindingSpec {
+    pub(crate) epoch_owner: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
+    pub(crate) slot_owners: Vec<Arc<DispatchSlot>>,
+    pub(crate) materials: MaterializationStore,
+    pub(crate) local_contexts: Vec<LocalContextBinding>,
+}
+
+impl CodeBindingSpec {
+    pub(crate) fn inert() -> Self {
+        Self {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials: MaterializationStore::default(),
+            local_contexts: Vec::new(),
+        }
+    }
+}
+
+struct CodeBindingGroup {
+    codes: Box<[Box<JitCodeCtx>]>,
+    _runtimes: Box<[Box<JitRuntimeCtx>]>,
+    _slot_addrs: Box<[Box<[usize]>]>,
+    _material_stores: Box<[MaterializationStore]>,
+    _local_context_addrs: Box<[Box<[usize]>]>,
+    _epoch_owners: Box<[Option<Arc<dreamvm_interp::CodeLoadEpoch>>]>,
+    _slot_owners: Box<[Box<[Arc<DispatchSlot>]>]>,
+    _external_bindings: Box<[Arc<CodeBinding>]>,
+}
+
 pub(crate) struct CodeBinding {
-    code: Box<JitCodeCtx>,
-    _runtime: Box<JitRuntimeCtx>,
-    _slot_addrs: Box<[usize]>,
-    _epoch_owner: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
-    _slot_owners: Box<[Arc<DispatchSlot>]>,
+    group: Arc<CodeBindingGroup>,
+    index: usize,
 }
 
 /// Retained publication owner for one immutable native target and every
@@ -70,6 +276,7 @@ impl std::fmt::Debug for PublishedNativeTarget {
 }
 
 impl PublishedNativeTarget {
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     pub(crate) fn new(target: NativeTarget, binding: Arc<CodeBinding>) -> Self {
         Self {
             target,
@@ -80,58 +287,154 @@ impl PublishedNativeTarget {
 
 impl CodeBinding {
     pub(crate) fn inert() -> Self {
-        Self::new(None, Vec::new())
+        Arc::try_unwrap(Self::batch(vec![CodeBindingSpec::inert()]).pop().unwrap())
+            .unwrap_or_else(|_| unreachable!("new binding has one owner"))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new(
         epoch_owner: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
         slot_owners: Vec<Arc<DispatchSlot>>,
     ) -> Self {
-        let runtime = Box::new(JitRuntimeCtx {
-            header: AbiHeader::new(
-                AbiKind::RUNTIME_CTX,
-                NATIVE_ABI_VERSION,
-                AbiLayout::of::<JitRuntimeCtx>(),
-            ),
-            epoch_addr: epoch_owner.as_ref().map_or(0, |epoch| epoch.atomic_addr()),
-        });
-        let slot_addrs: Box<[usize]> = slot_owners.iter().map(|slot| slot.addr()).collect();
-        let code = Box::new(JitCodeCtx {
-            header: AbiHeader::new(
-                AbiKind::CODE_CTX,
-                NATIVE_ABI_VERSION,
-                AbiLayout::of::<JitCodeCtx>(),
-            ),
-            runtime: std::ptr::from_ref(runtime.as_ref()),
-            slots: slot_addrs.as_ptr(),
-            slots_len: slot_addrs.len(),
-        });
-        runtime
-            .header
-            .check(AbiRequirement {
-                kind: AbiKind::RUNTIME_CTX,
-                minimum_version: NATIVE_ABI_VERSION,
-                minimum_layout: AbiLayout::of::<JitRuntimeCtx>(),
-            })
-            .expect("private JIT runtime context must satisfy its native ABI");
-        code.header
-            .check(AbiRequirement {
-                kind: AbiKind::CODE_CTX,
-                minimum_version: NATIVE_ABI_VERSION,
-                minimum_layout: AbiLayout::of::<JitCodeCtx>(),
-            })
-            .expect("private JIT code context must satisfy the native entry ABI");
-        Self {
-            code,
-            _runtime: runtime,
-            _slot_addrs: slot_addrs,
-            _epoch_owner: epoch_owner,
-            _slot_owners: slot_owners.into_boxed_slice(),
+        let spec = CodeBindingSpec {
+            epoch_owner,
+            slot_owners,
+            materials: MaterializationStore::default(),
+            local_contexts: Vec::new(),
+        };
+        Arc::try_unwrap(Self::batch(vec![spec]).pop().unwrap())
+            .unwrap_or_else(|_| unreachable!("new binding has one owner"))
+    }
+
+    pub(crate) fn batch(specs: Vec<CodeBindingSpec>) -> Vec<Arc<Self>> {
+        assert!(!specs.is_empty(), "a binding group needs at least one body");
+
+        let mut runtimes = Vec::with_capacity(specs.len());
+        let mut slot_addrs = Vec::with_capacity(specs.len());
+        let mut materials = Vec::with_capacity(specs.len());
+        let mut epoch_owners = Vec::with_capacity(specs.len());
+        let mut slot_owners = Vec::with_capacity(specs.len());
+        let mut local_specs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let runtime = Box::new(JitRuntimeCtx {
+                header: AbiHeader::new(
+                    AbiKind::RUNTIME_CTX,
+                    NATIVE_ABI_VERSION,
+                    AbiLayout::of::<JitRuntimeCtx>(),
+                ),
+                epoch_addr: spec
+                    .epoch_owner
+                    .as_ref()
+                    .map_or(0, |epoch| epoch.atomic_addr()),
+            });
+            runtimes.push(runtime);
+            slot_addrs.push(
+                spec.slot_owners
+                    .iter()
+                    .map(|slot| slot.addr())
+                    .collect::<Box<[usize]>>(),
+            );
+            materials.push(spec.materials.finalize());
+            epoch_owners.push(spec.epoch_owner);
+            slot_owners.push(spec.slot_owners.into_boxed_slice());
+            local_specs.push(spec.local_contexts);
         }
+
+        let mut codes: Vec<Box<JitCodeCtx>> = (0..runtimes.len())
+            .map(|index| {
+                Box::new(JitCodeCtx {
+                    header: AbiHeader::new(
+                        AbiKind::CODE_CTX,
+                        NATIVE_ABI_VERSION,
+                        AbiLayout::of::<JitCodeCtx>(),
+                    ),
+                    runtime: std::ptr::from_ref(runtimes[index].as_ref()),
+                    slots: slot_addrs[index].as_ptr(),
+                    slots_len: slot_addrs[index].len(),
+                    materials: materials[index].addresses.as_ptr(),
+                    materials_len: materials[index].addresses.len(),
+                    local_contexts: std::ptr::null(),
+                    local_contexts_len: 0,
+                })
+            })
+            .collect();
+        let code_addrs: Vec<usize> = codes
+            .iter()
+            .map(|code| std::ptr::from_ref(code.as_ref()) as usize)
+            .collect();
+        let mut external_bindings = Vec::new();
+        let local_context_addrs: Vec<Box<[usize]>> = local_specs
+            .into_iter()
+            .map(|bindings| {
+                bindings
+                    .into_iter()
+                    .map(|binding| match binding {
+                        LocalContextBinding::Group(index) => *code_addrs
+                            .get(index)
+                            .expect("local group context index must exist"),
+                        LocalContextBinding::External(binding) => {
+                            let address = binding.code_ctx() as usize;
+                            external_bindings.push(binding);
+                            address
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for (code, locals) in codes.iter_mut().zip(local_context_addrs.iter()) {
+            code.local_contexts = locals.as_ptr();
+            code.local_contexts_len = locals.len();
+            code.header
+                .check(AbiRequirement {
+                    kind: AbiKind::CODE_CTX,
+                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_layout: AbiLayout::of::<JitCodeCtx>(),
+                })
+                .expect("private JIT code context must satisfy the native entry ABI");
+        }
+        for runtime in &runtimes {
+            runtime
+                .header
+                .check(AbiRequirement {
+                    kind: AbiKind::RUNTIME_CTX,
+                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_layout: AbiLayout::of::<JitRuntimeCtx>(),
+                })
+                .expect("private JIT runtime context must satisfy its native ABI");
+        }
+
+        let group = Arc::new(CodeBindingGroup {
+            codes: codes.into_boxed_slice(),
+            _runtimes: runtimes.into_boxed_slice(),
+            _slot_addrs: slot_addrs.into_boxed_slice(),
+            _material_stores: materials.into_boxed_slice(),
+            _local_context_addrs: local_context_addrs.into_boxed_slice(),
+            _epoch_owners: epoch_owners.into_boxed_slice(),
+            _slot_owners: slot_owners.into_boxed_slice(),
+            _external_bindings: external_bindings.into_boxed_slice(),
+        });
+        (0..group.codes.len())
+            .map(|index| {
+                Arc::new(Self {
+                    group: Arc::clone(&group),
+                    index,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn code_ctx(&self) -> *const JitCodeCtx {
-        std::ptr::from_ref(self.code.as_ref())
+        std::ptr::from_ref(self.group.codes[self.index].as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn material_count_for_test(&self) -> usize {
+        self.group.codes[self.index].materials_len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_contexts_for_test(&self) -> &[usize] {
+        &self.group._local_context_addrs[self.index]
     }
 }
 
@@ -150,6 +453,7 @@ impl CodeBinding {
 // an owner whose `Drop` would later unregister the survivor.
 #[derive(Clone, Copy)]
 struct RegisteredBinding {
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     code_ctx: usize,
     #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     native_target: usize,
@@ -236,24 +540,83 @@ mod tests {
     #[test]
     fn contexts_are_abi_headed_and_self_describing() {
         let binding = CodeBinding::inert();
-        assert_eq!(binding._runtime.header.kind(), AbiKind::RUNTIME_CTX);
-        assert_eq!(
-            binding._runtime.header.layout(),
-            AbiLayout::of::<JitRuntimeCtx>()
-        );
-        assert_eq!(binding.code.header.kind(), AbiKind::CODE_CTX);
-        assert_eq!(binding.code.header.layout(), AbiLayout::of::<JitCodeCtx>());
-        assert_eq!(
-            binding.code.runtime,
-            std::ptr::from_ref(binding._runtime.as_ref())
-        );
-        assert_eq!(binding.code.slots_len, 0);
+        let runtime = &binding.group._runtimes[binding.index];
+        let code = &binding.group.codes[binding.index];
+        assert_eq!(runtime.header.kind(), AbiKind::RUNTIME_CTX);
+        assert_eq!(runtime.header.layout(), AbiLayout::of::<JitRuntimeCtx>());
+        assert_eq!(code.header.kind(), AbiKind::CODE_CTX);
+        assert_eq!(code.header.layout(), AbiLayout::of::<JitCodeCtx>());
+        assert_eq!(code.runtime, std::ptr::from_ref(runtime.as_ref()));
+        assert_eq!(code.slots_len, 0);
+        assert_eq!(code.materials_len, 0);
+        assert_eq!(code.local_contexts_len, 0);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, header), 0);
         assert_eq!(std::mem::offset_of!(JitCodeCtx, header), 0);
         assert_eq!(std::mem::offset_of!(JitFrame, header), 0);
         let frame_header = JitFrame::abi_header();
         assert_eq!(frame_header.kind(), AbiKind::NATIVE_FRAME);
         assert_eq!(frame_header.layout(), AbiLayout::of::<JitFrame>());
+    }
+
+    #[test]
+    fn code_context_minor_extension_is_size_negotiated_in_one_direction() {
+        #[repr(C)]
+        struct V1_0CodeCtx {
+            header: AbiHeader,
+            runtime: *const JitRuntimeCtx,
+            slots: *const usize,
+            slots_len: usize,
+        }
+
+        let old_version = AbiVersion::new(1, 0);
+        let old = AbiHeader::new(
+            AbiKind::CODE_CTX,
+            old_version,
+            AbiLayout::of::<V1_0CodeCtx>(),
+        );
+        assert!(
+            old.check(AbiRequirement {
+                kind: AbiKind::CODE_CTX,
+                minimum_version: NATIVE_ABI_VERSION,
+                minimum_layout: AbiLayout::of::<JitCodeCtx>(),
+            })
+            .is_err(),
+            "new generated code must reject a 1.0 context without material tables"
+        );
+        let current = AbiHeader::new(
+            AbiKind::CODE_CTX,
+            NATIVE_ABI_VERSION,
+            AbiLayout::of::<JitCodeCtx>(),
+        );
+        assert!(
+            current
+                .check(AbiRequirement {
+                    kind: AbiKind::CODE_CTX,
+                    minimum_version: old_version,
+                    minimum_layout: AbiLayout::of::<V1_0CodeCtx>(),
+                })
+                .is_ok(),
+            "the 1.1 full context must satisfy an older prefix-only consumer"
+        );
+
+        let truncated = AbiHeader::new(
+            AbiKind::CODE_CTX,
+            NATIVE_ABI_VERSION,
+            AbiLayout::new(
+                std::mem::size_of::<AbiHeader>() as u32,
+                std::mem::align_of::<AbiHeader>() as u32,
+            ),
+        );
+        assert!(
+            truncated
+                .check(AbiRequirement {
+                    kind: AbiKind::CODE_CTX,
+                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_layout: AbiLayout::of::<JitCodeCtx>(),
+                })
+                .is_err(),
+            "matching version cannot excuse a truncated concrete layout"
+        );
     }
 
     #[test]
@@ -280,12 +643,112 @@ mod tests {
 
         assert!(epoch_weak.upgrade().is_some());
         assert!(slot_weak.upgrade().is_some());
-        assert_eq!(binding.code.slots_len, 1);
-        assert_eq!(binding._slot_addrs[0], slot_weak.upgrade().unwrap().addr());
+        let code = &binding.group.codes[binding.index];
+        assert_eq!(code.slots_len, 1);
+        assert_eq!(
+            binding.group._slot_addrs[binding.index][0],
+            slot_weak.upgrade().unwrap().addr()
+        );
 
         drop(binding);
         assert!(epoch_weak.upgrade().is_none());
         assert!(slot_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn material_ordinals_preserve_typed_first_encounter_order() {
+        let mut materials = MaterializationStore::default();
+        let literal = materials.pin_literal(Term::int(7));
+        let cases = materials.pin_cases(vec![(Term::int(1), 11)]);
+        let encodings = materials.pin_encodings(vec![MaterialOperand::literal(literal)]);
+        let (commands, command_len) =
+            materials.pin_bs_commands(vec![BsMatchCommand::EnsureExactly { stride: 8 }]);
+        assert_eq!(command_len, 1);
+        assert_eq!(literal.ordinal(), 0);
+        assert_eq!(cases.ordinal(), 1);
+        assert_eq!(encodings.ordinal(), 2);
+        assert_eq!(commands.ordinal(), 3);
+
+        let binding = CodeBinding::batch(vec![CodeBindingSpec {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials,
+            local_contexts: Vec::new(),
+        }])
+        .pop()
+        .unwrap();
+        let code = &binding.group.codes[binding.index];
+        assert_eq!(code.materials_len, 4);
+        assert_eq!(
+            code.materials,
+            binding.group._material_stores[binding.index]
+                .addresses
+                .as_ptr()
+        );
+        let store = &binding.group._material_stores[binding.index];
+        let literal_address = std::ptr::from_ref(store.literals[0].as_ref()) as usize;
+        assert_eq!(store.addresses[0], literal_address);
+        assert_eq!(store.addresses[1], store.cases[0].as_ptr() as usize);
+        assert_eq!(
+            store.addresses[2],
+            store.projected_encodings[0].as_ptr() as usize
+        );
+        assert_eq!(store.addresses[3], store.bs_commands[0].as_ptr() as usize);
+        assert_eq!(
+            store.projected_encodings[0].as_slice(),
+            &[literal_address as u64 | MATERIAL_LITERAL_FLAG],
+            "typed nested literals project only while the binding is finalized"
+        );
+    }
+
+    #[test]
+    fn batch_contexts_resolve_group_edges_without_arc_cycles() {
+        let bindings = CodeBinding::batch(vec![
+            CodeBindingSpec {
+                epoch_owner: None,
+                slot_owners: Vec::new(),
+                materials: MaterializationStore::default(),
+                local_contexts: vec![LocalContextBinding::Group(1)],
+            },
+            CodeBindingSpec {
+                epoch_owner: None,
+                slot_owners: Vec::new(),
+                materials: MaterializationStore::default(),
+                local_contexts: vec![LocalContextBinding::Group(0)],
+            },
+        ]);
+        let group_weak = Arc::downgrade(&bindings[0].group);
+        for (index, peer) in [1, 0].into_iter().enumerate() {
+            let code = &bindings[index].group.codes[index];
+            assert_eq!(code.local_contexts_len, 1);
+            assert_eq!(
+                bindings[index].group._local_context_addrs[index][0],
+                bindings[peer].code_ctx() as usize
+            );
+        }
+        drop(bindings);
+        assert!(group_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn external_context_binding_retains_its_owner() {
+        let external = CodeBinding::batch(vec![CodeBindingSpec::inert()])
+            .pop()
+            .unwrap();
+        let external_group = Arc::downgrade(&external.group);
+        let expected = external.code_ctx() as usize;
+        let owner = CodeBinding::batch(vec![CodeBindingSpec {
+            epoch_owner: None,
+            slot_owners: Vec::new(),
+            materials: MaterializationStore::default(),
+            local_contexts: vec![LocalContextBinding::External(external)],
+        }])
+        .pop()
+        .unwrap();
+        assert_eq!(owner.group._local_context_addrs[owner.index][0], expected);
+        assert!(external_group.upgrade().is_some());
+        drop(owner);
+        assert!(external_group.upgrade().is_none());
     }
 
     #[test]
@@ -362,6 +825,7 @@ mod tests {
         0
     }
 
+    #[cfg(feature = "unsafe-jit")]
     extern "C" fn test_entry_alt(
         _frame: *mut dreamvm_native_code::NativeFrame,
         _ctx: *const dreamvm_native_code::CodeCtx,
