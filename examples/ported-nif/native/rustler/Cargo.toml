@@ -7,8 +7,11 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
+# `cdylib` is the stock-BEAM NIF `.so`; `rlib` lets DREAM link the SAME crate
+# into an assembled executable (through the `[patch] rustler = <shim>`). The
+# source in `src/lib.rs` is byte-identical across both runtimes.
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustler = "=0.37.0"

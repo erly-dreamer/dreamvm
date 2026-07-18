@@ -1,6 +1,11 @@
 [package]
 name = "rustler"
-version.workspace = true
+# The shim's crate version is the Rustler release it mirrors, NOT the workspace
+# version. A Cargo `[patch.crates-io] rustler = { path = <shim> }` only binds
+# when the shim satisfies the consuming crate's `rustler = "..."` requirement,
+# so a drop-in shim must claim a Rustler-compatible version. Bump this together
+# with the Rustler release the type surface tracks (currently 0.37.x).
+version = "0.37.0"
 edition.workspace = true
 publish = false
 license.workspace = true

@@ -1,23 +1,35 @@
 # Port a Rustler NIF to DREAM
 
-This example runs one Elixir NIF wrapper in two places. Stock BEAM loads a
-small Rustler library. DREAM keeps the same wrapper and dispatches its functions
-to Rust code linked into the application executable. A shared corpus checks
-binaries, signed lists, UTF-8 strings, unit and non-empty tuples, and integers
-on both paths.
+This example runs one Elixir NIF wrapper three ways from a single shared corpus
+(binaries, signed lists, UTF-8 strings, unit and non-empty tuples, integers):
 
-The DREAM crate depends only on `dreamvm-native`. Start with these files:
+1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
+2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
+   functions to `#[bif]` Rust code linked into the application executable.
+3. **The UNMODIFIED Rustler crate, built on DREAM** -- the same
+   `native/rustler/src/lib.rs` the oracle compiled, byte-for-byte, linked into a
+   DREAM executable through the `rustler` drop-in shim. This is the headline:
+   the *same* Rustler source runs on stock BEAM and on DREAM, so a team can run
+   their suite against DREAM while keeping BEAM in production.
+
+All three produce byte-identical corpus ETF.
+
+Start with these files:
 
 - [`lib/ported_nif/native.ex`](lib/ported_nif/native.ex) is the unchanged
   Elixir wrapper. It has an `@on_load` callback, calls `load_nif/2`, and keeps
   the usual `nif_error/1` fallback bodies.
 - [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs) is the reference NIF
-  loaded by stock BEAM.
-- [`native/dream/src/lib.rs`](native/dream/src/lib.rs) is the port. Its
-  interception declaration acknowledges the wrapper's `load_nif/2` call, and
-  its `#[bif]` functions provide the implementation.
+  loaded by stock BEAM -- and, unchanged, the source DREAM builds through the
+  shim (path 3).
+- [`native/dream/src/lib.rs`](native/dream/src/lib.rs) is the hand-written port
+  (path 2). Its interception declaration acknowledges the wrapper's `load_nif/2`
+  call, and its `#[bif]` functions provide the implementation.
 - [`lib/ported_nif.ex`](lib/ported_nif.ex) owns the inputs and expected results
-  used by both runtimes.
+  used by every runtime.
+- [`dream.build.toml`](dream.build.toml) assembles the hand-written port;
+  [`dream.build.rustler.toml`](dream.build.rustler.toml) assembles the
+  unmodified Rustler crate (`rustler_shim = true` injects the shim `[patch]`).
 
 From the DREAM repository root, run:
 
@@ -26,9 +38,10 @@ just ported-nif
 ```
 
 The check builds and runs the Rustler library with the pinned OTP and Elixir
-toolchain. It then removes that shared library, assembles a DREAM executable,
-copies only the executable to a clean directory, and runs the same corpus. The
-check finishes with:
+toolchain, records its corpus, removes the shared library, then assembles two
+DREAM executables (the hand-written port and the unmodified Rustler crate
+through the shim), copies each alone to a clean directory, and runs the same
+corpus. The check finishes with:
 
 ```text
 check-ported-nif: ok

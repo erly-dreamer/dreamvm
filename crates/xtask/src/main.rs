@@ -1882,6 +1882,64 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         "ported NIF",
     )?;
 
+    // ---- The headline: the UNMODIFIED Rustler crate, built THROUGH DREAM ----
+    //
+    // The very same `native/rustler/src/lib.rs` the stock-BEAM oracle compiled
+    // (byte-for-byte) is linked into a DREAM executable via the `rustler`
+    // drop-in shim -- the generator injects `[patch.crates-io] rustler = <shim>`
+    // for the `rustler_shim = true` crate. It must produce the identical corpus
+    // ETF the real-BEAM oracle did.
+    let rustler_output = format!(
+        "build/bin/ported-nif-rustler{}",
+        std::env::consts::EXE_SUFFIX
+    );
+    let rustler_assembly = Command::new(&dreamvm)
+        .current_dir(&example)
+        .args([
+            "build",
+            "--manifest",
+            "dream.build.rustler.toml",
+            "--locked",
+            "--eject",
+            "build/assembled-rustler",
+            "--output",
+            rustler_output.as_str(),
+        ])
+        .status()
+        .map_err(|error| {
+            format!("failed to assemble the Rustler-through-DREAM example: {error}")
+        })?;
+    if !rustler_assembly.success() {
+        return Err(format!(
+            "Rustler-through-DREAM assembly failed (exit {})",
+            rustler_assembly.code().unwrap_or(-1)
+        ));
+    }
+
+    let rustler_manifest = std::fs::read_to_string(
+        example.join("build/assembled-rustler/Cargo.toml"),
+    )
+    .map_err(|error| format!("cannot read generated Rustler-through-DREAM manifest: {error}"))?;
+    if !rustler_manifest.contains("ported-nif-rustler = { path = \"../../native/rustler\" }") {
+        return Err("Rustler-through-DREAM dependency is not application-relative".to_owned());
+    }
+    if !rustler_manifest
+        .contains("rustler = { path = \".dreamvm/source/dreamvm/crates/dreamvm-rustler-shim\" }")
+    {
+        return Err(
+            "generator did not inject the [patch.crates-io] rustler shim redirect".to_owned(),
+        );
+    }
+
+    check_source_free_erl_eval(
+        &example,
+        &rustler_output,
+        "ported-nif-rustler",
+        eval,
+        expected,
+        "ported NIF (Rustler through DREAM)",
+    )?;
+
     eprintln!("check-ported-nif: ok");
     Ok(())
 }
