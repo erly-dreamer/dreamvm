@@ -11,6 +11,7 @@
 # Usage:
 #   scripts/perf-cold-start.sh
 #   REPS=5 scripts/perf-cold-start.sh
+#   OTP_ZIP_POLICY=boot-beams-stored scripts/perf-cold-start.sh
 #   REPORT_OUT=/path/to/report.json scripts/perf-cold-start.sh
 #
 # `REPORT_OUT` is optional. The canonical JSON report is always printed and
@@ -25,6 +26,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPORT_PY="$SCRIPT_DIR/perf_cold_start_report.py"
 REPS="${REPS:-10}"
 REPORT_OUT="${REPORT_OUT:-}"
+OTP_ZIP_POLICY="${OTP_ZIP_POLICY:-deflated}"
 
 fail() { echo "perf-cold-start: $*" >&2; exit 1; }
 
@@ -34,6 +36,10 @@ command -v python3 >/dev/null 2>&1 || fail "python3 not found"
 mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
 [ -f "$REPORT_PY" ] || fail "report parser not found: $REPORT_PY"
 [[ "$REPS" =~ ^[1-9][0-9]*$ ]] || fail "REPS must be a positive integer"
+case "$OTP_ZIP_POLICY" in
+  deflated|boot-beams-stored) ;;
+  *) fail "OTP_ZIP_POLICY must be deflated or boot-beams-stored" ;;
+esac
 
 # Resolve one pinned OTP input and force every disk/archive build to use it.
 OTP_ROOT_RAW="$(mise exec -- erl -noshell -boot no_dot_erlang -eval \
@@ -77,7 +83,9 @@ PYEOF
 # overrides are intentionally unsupported: the embedded row and recorded
 # archive digest must describe the same controlled source root and build tree.
 echo "perf-cold-start: building release dreamvm-cli..." >&2
-(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
+(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
+  DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
+  cargo build --release -p dreamvm-cli) >&2 \
   || fail "release build of dreamvm-cli failed"
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")" \
@@ -107,6 +115,7 @@ fi
 
 echo "perf-cold-start: running integrated disk/archive Criterion rows..."
 if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
+  DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
     --no-default-features --features unsafe-arena,embedded-otp) \
     >"$INTEGRATED_OUT" 2>&1; then
@@ -126,11 +135,12 @@ HOST="$(uname -srm)"
 
 SUBJECT_JSON="$(python3 - \
   "$GIT_REVISION" "$GIT_DIRTY" "$OTP_ROOT" "$OTP_PIN" "$OTP_REL" "$OTP_VERSION" \
-  "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" <<'PYEOF'
+  "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" \
+  "$OTP_ZIP_POLICY" <<'PYEOF'
 import hashlib, json, os, pathlib, sys
 (
     revision, dirty, otp_root, otp_pin, otp_release, otp_version,
-    cargo, rustc, host, reps, binary,
+    cargo, rustc, host, reps, binary, otp_zip_policy,
 ) = sys.argv[1:]
 binary_path = pathlib.Path(binary)
 digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
@@ -149,12 +159,14 @@ subject = {
     "integrated_features": ["unsafe-arena", "embedded-otp"],
     "integrated_default_features": False,
     "wall_repetitions": int(reps),
+    "otp_zip_policy": otp_zip_policy,
     "dream_binary": str(binary_path),
     "dream_binary_sha256": digest,
     "dream_binary_bytes": binary_path.stat().st_size,
     "commands": {
         "low_level": "cargo bench -p dreamvm --bench cold_start",
-        "integrated": "cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
+        "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
+        "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
         "embedded_cli": "env -u DREAM_OTP_ROOT dreamvm erl -noshell -eval halt(0).",
         "disk_cli": "env DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
         "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
@@ -239,6 +251,7 @@ echo
 echo "perf-cold-start: Class-4 cold-start measurement"
 echo "  DREAM binary : $DREAM_BIN"
 echo "  OTP input    : $OTP_VERSION ($OTP_ROOT)"
+echo "  ZIP policy   : $OTP_ZIP_POLICY"
 echo "  host         : $HOST, $(nproc) CPUs"
 echo
 echo "--- Historical low-level Criterion (bar boundary unchanged) ---"

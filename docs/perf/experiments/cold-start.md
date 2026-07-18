@@ -3,7 +3,8 @@
 - **Lever**: reduce `kernel_boot_to_ready` (daemon, no app), currently straddling
   the <100ms bar.
 - **Branch**: `perf/cold-start`
-- **Status**: on-the-bar (straddling); narrowing experiment.
+- **Status**: on-the-bar (straddling); hybrid archive candidate is instrumented
+  but has no quiet-host verdict.
 
 ## Current state
 
@@ -46,18 +47,45 @@ readiness boundary. They must not be compared directly with the narrower
 historical bar row.
 
 The integrated benchmark lives in `dreamvm-cli` because that crate owns the
-production build-time archive. Run it with only the OTP payload enabled:
+production build-time archive. Run it with only the OTP payload enabled. The
+normal build and an unset selector remain all-Deflated:
 
 ```console
-cargo bench -p dreamvm-cli --bench embedded_cold_start \
+DREAM_EMBED_OTP_ZIP_POLICY=deflated \
+  cargo bench -p dreamvm-cli --bench embedded_cold_start \
   --no-default-features --features unsafe-arena,embedded-otp
 ```
 
 It uses the public `compiled_runtime_bundle`, `ApplicationBundle`, `VmConfig`,
 and `Vm::start_blocking` APIs. It does not reach into the CLI's private archive
 module or duplicate the runtime packer. `dreamvm-cli/build.rs` selects the
-explicit OTP root, verifies the pinned version, writes the sorted Deflate ZIP,
-and `include_bytes!` supplies those exact bytes to the benchmark.
+explicit OTP root, verifies the pinned version, invokes the same deterministic
+packer used by normal builds, and `include_bytes!` supplies those exact bytes
+to the benchmark.
+
+`DREAM_EMBED_OTP_ZIP_POLICY` accepts exactly `deflated` and
+`boot-beams-stored`. The latter parses the installed, pinned
+`no_dot_erlang.script`, takes the union of its `$ROOT/.../ebin` path actions,
+and requires the `.beam` stems in those directories to equal the union of its
+`primLoad` actions. On OTP 29.0.1 this is 202 entries: 104 in the kernel ebin
+and 98 in the stdlib ebin. The derivation contains no versioned directory or
+module-name list, and a changed script shape or incomplete installation fails
+the build rather than silently changing the subject.
+
+Only those boot-loaded BEAM entries become Stored. `.app` files remain
+Deflated because the no-dot script carries the kernel and stdlib application
+specifications inline. `.boot` and `.script` files remain Deflated because
+they are one small startup read rather than the repeated per-module inflate
+cost this A/B is meant to isolate. All other ebin siblings, headers, `priv`
+data, install attribution, and in-repository license material also remain
+Deflated. Entry order, ZIP metadata, uncompressed payload bytes, source bundle
+contents, Elixir archive contents, and generated application's configured
+prepacked archive bytes are unchanged. A configured archive is validated and
+copied byte-for-byte; the selector never repacks it. Its actual policy is
+classified from the entry methods and, for a hybrid, from an exact comparison
+with its own embedded no-dot script. A wrong Stored set or an explicit
+selector which conflicts with those bytes fails the build. With no explicit
+selector, provenance uses the classified policy.
 
 The process rows are also explicit:
 
@@ -81,7 +109,16 @@ The rig prints a canonical JSON report and optionally writes it through
 - Cargo and Rust compiler versions, benchmark profile and feature selection;
 - host kernel, CPU count, and repetition count;
 - the exact commands and DREAM binary path, SHA-256, and size; and
-- embedded OTP archive SHA-256, compressed size, and virtual ebin count.
+- the requested OTP ZIP selector and whether the measured bytes came from the
+  root packer or a configured prepacked archive; and
+- embedded OTP archive SHA-256, archive size, virtual ebin count, plus Stored
+  and Deflated entry counts and compressed/uncompressed byte totals.
+
+The report builder rejects a selector that differs from the benchmark's
+compiled archive provenance. This catches the easy failure mode where an A/B
+label changes but Cargo reuses a binary built under the other policy. Cargo's
+rerun input and archive sidecar stamp also include the selector, while the
+build-script identity hashes both the driver and shared packer source.
 
 `scripts/perf_cold_start_report.py` parses exact Criterion name lines and
 normalizes `ns`, `us`, `µs`, `μs`, `ms`, and `s`. Missing, duplicate, malformed,
@@ -97,10 +134,10 @@ python3 scripts/test_perf_cold_start_report.py
 The module load pipeline is the primary boot-specific target. The maintained
 rows first establish its disk/archive share, then support two bounded changes:
 
-1. **Stored boot entries A/B.** Store only the embedded modules on the boot
-   critical path without Deflate compression, then measure the binary-size and
-   inflate-time trade-off against the same archive-backed row. Do not change
-   the default format without that evidence.
+1. **Stored boot entries A/B.** The bounded hybrid candidate and comparable
+   provenance are implemented. Measure its binary-size and inflate-time
+   trade-off against the same archive-backed row on a representative quiet
+   host. Do not change the default format without that evidence.
 2. **Canonical pre-lowered `BootImage`.** Build a deterministic image of the
    pinned boot module set, keyed by exact BEAM identity and compiler/runtime
    compatibility, so startup can skip repeated disassembly and lowering while
@@ -143,8 +180,9 @@ changing OTP's load order.
 - **(S, complete)** exact embedded measurement: matched public disk/archive
   boot rows, isolated bundle construction, explicit process rows, and canonical
   provenance.
-- **(S/M, candidate)** stored critical-path boot entries: bounded archive-format
-  A/B against `embedded_otp_boot_to_ready`, including compressed-size evidence.
+- **(S/M, instrumented; verdict pending)** stored critical-path boot entries:
+  bounded archive-format A/B against `embedded_otp_boot_to_ready`, including
+  compressed-size evidence. The default remains all-Deflated.
 - **(M/L)** canonical pre-lowered `BootImage`: deterministic build artifact,
   validation and fallback contract, then integrated startup measurement.
 
@@ -154,6 +192,28 @@ changing OTP's load order.
 `kernel_boot_to_ready`/`scheduler_init` attribution while using
 `disk_otp_boot_to_ready`, `embedded_otp_bundle_construct`, and
 `embedded_otp_boot_to_ready` for archive and `BootImage` decisions.
+
+Do not run the A/B while the host is concurrently compiling or benchmarking.
+After following `../quiet-host-measurement.md`, use these exact commands from
+the workspace root (the reports live under the worktree's disk-backed Cargo
+target):
+
+```console
+TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+mkdir -p "$TARGET_DIR/perf/cold-start"
+OTP_ZIP_POLICY=deflated \
+  REPORT_OUT="$TARGET_DIR/perf/cold-start/deflated.json" \
+  scripts/perf-cold-start.sh
+OTP_ZIP_POLICY=boot-beams-stored \
+  REPORT_OUT="$TARGET_DIR/perf/cold-start/boot-beams-stored.json" \
+  scripts/perf-cold-start.sh
+```
+
+Keep both canonical reports. A default-policy decision must compare the
+integrated embedded boot row, process wall row, archive digest/size, per-method
+byte totals, host/toolchain identity, and run noise; the historical synthetic
+kernel row is not the decision boundary for this archive change.
 
 ## Gleam multi-invocation amplification
 

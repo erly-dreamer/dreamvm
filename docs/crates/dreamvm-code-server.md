@@ -149,7 +149,8 @@ needs stable, versioned bytecode.
 ## Embedded runtimes and applications
 
 `EmbeddedArchive` presents immutable ZIP bytes under a virtual root and lazily
-inflates requested files. It provides normalized file metadata, directory
+decodes requested files, whether their standard ZIP method is Deflated or
+Stored. It provides normalized file metadata, directory
 enumeration, application `ebin` discovery, and a SHA-256 digest of the exact
 compressed bytes for provenance reporting. Its ZIP central directory is parsed
 once on the first ZIP lookup or traversal and shared by every clone.

@@ -120,6 +120,10 @@ use-after-free that broke `dialyzer --build_plt` is fixed. On performance, a
 receive-path O(n²) in the inbox exit predicates was fixed (timer workload ~21x);
 `socket_recv_list` GC-evacuation and the ring/gen_server ratio rises remain open
 in the [2026-07-17 rebaseline](../perf/runs/subsystem-rebaseline-2026-07-17.md).
+The cold-start rig can now build and identify an all-Deflated archive or a
+script-derived hybrid which stores only no-dot boot BEAM entries; the shipped
+default remains all-Deflated until a representative quiet-host A/B supports a
+change.
 `just preflight` is certified green on the current development host (under a
 UTF-8 locale — see the acceptance/test-infra backlog); the strict acceptance
 suite remains the outstanding release evidence.

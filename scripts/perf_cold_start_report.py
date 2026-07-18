@@ -100,7 +100,22 @@ def parse_benchmark_provenance(texts: Iterable[str]) -> dict[str, Any]:
         raise ReportError(
             f"expected exactly one benchmark provenance record, found {len(records)}"
         )
-    return records[0]
+    record = records[0]
+    if record.get("zip_policy") not in {"deflated", "boot-beams-stored"}:
+        raise ReportError("benchmark provenance has an unknown or missing zip_policy")
+    if record.get("archive_source") not in {"packed-root", "configured-prepacked"}:
+        raise ReportError("benchmark provenance has an unknown or missing archive_source")
+    for method in ("stored", "deflated"):
+        stats = record.get(method)
+        if not isinstance(stats, dict):
+            raise ReportError(f"benchmark provenance is missing {method} ZIP statistics")
+        for field in ("entries", "compressed_bytes", "uncompressed_bytes"):
+            value = stats.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ReportError(
+                    f"benchmark provenance {method}.{field} must be a non-negative integer"
+                )
+    return record
 
 
 def build_report(
@@ -111,12 +126,20 @@ def build_report(
     outputs = tuple(texts)
     if not isinstance(subject, dict):
         raise ReportError("subject provenance must be a JSON object")
+    archive = parse_benchmark_provenance(outputs)
+    selector = subject.get("otp_zip_policy")
+    if selector not in {"deflated", "boot-beams-stored"}:
+        raise ReportError("subject provenance has an unknown or missing otp_zip_policy")
+    if archive["zip_policy"] != selector:
+        raise ReportError(
+            "subject otp_zip_policy does not match the measured embedded archive"
+        )
     return {
         "schema_version": SCHEMA_VERSION,
         "rows_ms": parse_criterion_rows(outputs, rows),
         "provenance": {
             "subject": subject,
-            "embedded_archive": parse_benchmark_provenance(outputs),
+            "embedded_archive": archive,
         },
     }
 

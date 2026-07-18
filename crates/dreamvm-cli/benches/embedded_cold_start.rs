@@ -43,6 +43,13 @@ fn is_otp_only_build() -> bool {
     cfg!(feature = "embedded-otp") && !cfg!(feature = "embedded-elixir")
 }
 
+fn build_stat(name: &str, value: Option<&str>) -> u64 {
+    value
+        .unwrap_or_else(|| panic!("build script did not emit {name}"))
+        .parse()
+        .unwrap_or_else(|error| panic!("build script emitted invalid {name}: {error}"))
+}
+
 fn bench_integrated_cold_start(c: &mut Criterion) {
     assert!(
         is_otp_only_build(),
@@ -66,12 +73,53 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     let otp_archive = archive
         .otp_archive()
         .expect("the OTP profile must contain an OTP archive");
+    let Some(source) = option_env!("DREAM_EMBED_OTP_ZIP_SOURCE") else {
+        panic!("build script must identify the embedded OTP archive source");
+    };
+    let Some(policy) = option_env!("DREAM_EMBED_OTP_ZIP_POLICY") else {
+        panic!("build script must identify the embedded OTP ZIP policy");
+    };
+    let stored_entries = build_stat(
+        "DREAM_EMBED_OTP_ZIP_STORED_ENTRIES",
+        option_env!("DREAM_EMBED_OTP_ZIP_STORED_ENTRIES"),
+    );
+    let stored_compressed_bytes = build_stat(
+        "DREAM_EMBED_OTP_ZIP_STORED_COMPRESSED_BYTES",
+        option_env!("DREAM_EMBED_OTP_ZIP_STORED_COMPRESSED_BYTES"),
+    );
+    let stored_uncompressed_bytes = build_stat(
+        "DREAM_EMBED_OTP_ZIP_STORED_UNCOMPRESSED_BYTES",
+        option_env!("DREAM_EMBED_OTP_ZIP_STORED_UNCOMPRESSED_BYTES"),
+    );
+    let deflated_entries = build_stat(
+        "DREAM_EMBED_OTP_ZIP_DEFLATED_ENTRIES",
+        option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_ENTRIES"),
+    );
+    let deflated_compressed_bytes = build_stat(
+        "DREAM_EMBED_OTP_ZIP_DEFLATED_COMPRESSED_BYTES",
+        option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_COMPRESSED_BYTES"),
+    );
+    let deflated_uncompressed_bytes = build_stat(
+        "DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES",
+        option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES"),
+    );
     eprintln!(
         "DREAM_COLD_START_PROVENANCE {{\"kind\":\"embedded_otp\",\
-         \"archive_sha256\":\"{}\",\"archive_bytes\":{},\"ebin_dirs\":{}}}",
+         \"archive_sha256\":\"{}\",\"archive_bytes\":{},\"ebin_dirs\":{},\
+         \"archive_source\":\"{}\",\"zip_policy\":\"{}\",\
+         \"stored\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}},\
+         \"deflated\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}}}}",
         otp_archive.sha256(),
         otp_archive.blob_len(),
         otp_archive.lib_ebin_dirs().len(),
+        source,
+        policy,
+        stored_entries,
+        stored_compressed_bytes,
+        stored_uncompressed_bytes,
+        deflated_entries,
+        deflated_compressed_bytes,
+        deflated_uncompressed_bytes,
     );
 
     let mut group = c.benchmark_group("cold_start_integrated");

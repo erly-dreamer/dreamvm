@@ -14,8 +14,10 @@
 //!
 //! # Compression
 //!
-//! The loader consumes raw `.beam` bytes, so archives use deflate and inflate a
-//! module only when it is first loaded. There is no serialized-IR cache.
+//! The loader consumes raw `.beam` bytes. Runtime archives normally use
+//! Deflate and decode an entry only when it is first loaded; maintainer
+//! experiments may use standard Stored entries without changing the loader.
+//! There is no serialized-IR cache.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -125,14 +127,14 @@ pub struct EmbeddedArchive {
     /// archive only when it lives under this prefix; the prefix is stripped to
     /// form the in-archive entry key.
     root: Arc<str>,
-    /// The deflate ZIP blob: entries keyed by path relative to `root`.
+    /// The ZIP blob: entries keyed by path relative to `root`.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
     /// The ZIP central directory, parsed ONCE and shared across clones.
     ///
     /// The previous design re-ran `ZipArchive::new` -- a full parse of the
     /// ~1300-entry central directory -- on EVERY lookup, so a cold boot loading
     /// ~150 modules re-parsed it ~150 times (measured ~12s in a debug build vs
-    /// ~0.9s on a disk OTP). Parse once here; inflate each entry on demand. The
+    /// ~0.9s on a disk OTP). Parse once here; decode each entry on demand. The
     /// `Mutex` serializes reads (one entry inflate at a time) -- boot module
     /// loads are effectively sequential and the lock is held only for the single
     /// `read_to_end` of one entry. A parse failure is cached so typed module

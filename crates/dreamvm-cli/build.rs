@@ -3,7 +3,9 @@
 //! Installs two build-time archives, each behind a default-on feature:
 //!
 //!   - `embedded-otp`: the pinned OTP `lib/` tree (`.beam` / `.app` / `.boot`),
-//!     written to `$OUT_DIR/embedded_otp.zip`.
+//!     written to `$OUT_DIR/embedded_otp.zip`. Entries are Deflated by default;
+//!     a maintainer-only policy can store the exact no-dot boot BEAM set for a
+//!     controlled cold-start experiment.
 //!   - `embedded-elixir`: the pinned Elixir stdlib
 //!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` + each app's `priv`),
 //!     written to `$OUT_DIR/embedded_elixir.zip`.
@@ -30,11 +32,11 @@
 //!
 //! Packing tens of MB is not free, so each archive is cached: it is rebuilt
 //! only when the resolved source root, the build-time env that selects it, or
-//! this script itself changes. A sidecar `.stamp` records the `(build-script
-//! hash, root, version, licenses-mtime)` the cached zip was built from; a
+//! this script or its shared packer changes. A sidecar `.stamp` records the
+//! `(build-script hash, root, version, licenses-mtime, ZIP-policy)` the cached zip was built from; a
 //! matching stamp short-circuits the repack. The build-script hash is the key
-//! that makes a change to the PACKING LOGIC self-invalidate -- edit this file
-//! and the stamp no longer matches, so the zip is repacked.
+//! that makes a change to the PACKING LOGIC self-invalidate -- edit either
+//! build source and the stamp no longer matches, so the zip is repacked.
 //! `cargo:rerun-if-env-changed` covers the env knobs; we deliberately do NOT
 //! emit a `rerun-if-changed` over the source trees' thousands of files (that
 //! would re-stat the whole install every build) -- an install is immutable per
@@ -54,9 +56,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod build_support;
+
+use build_support::OtpZipPolicy;
+
 fn main() {
     // Re-run when this script, the pins, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-changed=../../mise.toml");
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
@@ -97,6 +104,7 @@ const ELIXIR: EmbedConfig = EmbedConfig {
 /// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
 fn embed_otp() {
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ZIP_POLICY");
     println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
 
@@ -105,10 +113,18 @@ fn embed_otp() {
         return;
     }
 
+    let requested_policy = std::env::var_os("DREAM_EMBED_OTP_ZIP_POLICY")
+        .as_deref()
+        .map(|value| {
+            OtpZipPolicy::parse(Some(value)).unwrap_or_else(|error| panic!("dreamvm-cli: {error}"))
+        });
+
     if let Some(path) = configured_archive("DREAM_EMBED_OTP_ARCHIVE") {
-        install_archive(&OTP, &path);
+        install_archive(&OTP, &path, requested_policy);
         return;
     }
+
+    let policy = requested_policy.unwrap_or(OtpZipPolicy::DEFAULT);
 
     let root = match discover_otp_root() {
         Some(r) => r,
@@ -140,7 +156,7 @@ fn embed_otp() {
         ),
     }
 
-    write_embed(&OTP, &root, &version);
+    write_embed(&OTP, &root, &version, policy);
 }
 
 /// Pack the Elixir stdlib when `embedded-elixir` is on, else write a
@@ -158,7 +174,7 @@ fn embed_elixir() {
     }
 
     if let Some(path) = configured_archive("DREAM_EMBED_ELIXIR_ARCHIVE") {
-        install_archive(&ELIXIR, &path);
+        install_archive(&ELIXIR, &path, None);
         return;
     }
 
@@ -191,7 +207,7 @@ fn embed_elixir() {
         ),
     }
 
-    write_embed(&ELIXIR, &root, &version);
+    write_embed(&ELIXIR, &root, &version, OtpZipPolicy::DEFAULT);
 }
 
 /// Pack the unpublished DREAM + erly workspaces used by `dreamvm build`.
@@ -333,11 +349,11 @@ fn add_source_file<W: std::io::Write + std::io::Seek>(
 /// Pack `root` into `cfg`'s archive, short-circuiting when the cached zip's
 /// stamp still matches `(build-script hash, root, version, licenses-mtime)`.
 ///
-/// The script-source hash makes a packing-LOGIC change self-invalidate: any
-/// edit to `build.rs` changes the hash, so the stamp mismatches and forces a
-/// repack even when the source root/version is unchanged. No `rerun-if-changed`
-/// over the source tree.
-fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str) {
+/// The build-source hash makes a packing-LOGIC change self-invalidate: any edit
+/// to `build.rs` or `build_support.rs` changes the hash, so the stamp mismatches
+/// and forces a repack even when the source root/version is unchanged. No
+/// `rerun-if-changed` over the source tree.
+fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPolicy) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let zip_out = out_dir.join(cfg.zip_name);
     let stamp_out = out_dir.join(cfg.stamp_name);
@@ -346,31 +362,29 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str) {
     let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../licenses/{}", cfg.license_subdir));
     let licenses_mtime = newest_mtime(&licenses_dir);
-    let want_stamp = format!(
-        "h{:016x}\n{}\n{}\n{}\n",
-        script_hash,
-        root.display(),
-        version,
-        licenses_mtime
-    );
+    let want_stamp =
+        build_support::archive_stamp(script_hash, root, version, licenses_mtime, policy);
     if zip_out.is_file()
         && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
         emit_size_note(cfg.kind, &zip_out);
+        emit_archive_metadata(cfg, "packed-root", policy, &zip_out);
         return;
     }
 
-    let zip_bytes = pack_tree(root, cfg.license_subdir).unwrap_or_else(|e| {
-        panic!(
-            "dreamvm-cli: failed to pack {} from {}: {e}",
-            cfg.kind,
-            root.display()
-        )
-    });
+    let zip_bytes = build_support::pack_tree(root, &licenses_dir, cfg.license_subdir, policy)
+        .unwrap_or_else(|e| {
+            panic!(
+                "dreamvm-cli: failed to pack {} from {}: {e}",
+                cfg.kind,
+                root.display()
+            )
+        });
     std::fs::write(&zip_out, &zip_bytes).unwrap_or_else(|e| panic!("write {}: {e}", cfg.zip_name));
     std::fs::write(&stamp_out, want_stamp)
         .unwrap_or_else(|e| panic!("write {}: {e}", cfg.stamp_name));
     emit_size_note(cfg.kind, &zip_out);
+    emit_archive_metadata(cfg, "packed-root", policy, &zip_out);
 }
 
 fn configured_archive(key: &str) -> Option<PathBuf> {
@@ -388,36 +402,39 @@ fn configured_archive(key: &str) -> Option<PathBuf> {
 /// generated manifest. Copying the bytes directly preserves the distribution's
 /// pinned runtime and avoids an ambient OTP or Elixir installation becoming an
 /// undeclared build input.
-fn install_archive(cfg: &EmbedConfig, source: &Path) {
+fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<OtpZipPolicy>) {
     println!("cargo:rerun-if-changed={}", source.display());
-    let bytes = std::fs::read(source).unwrap_or_else(|error| {
+    let (bytes, _) = build_support::read_configured_archive(source).unwrap_or_else(|error| {
         panic!(
-            "dreamvm-cli: cannot read the configured {} archive {}: {error}",
+            "dreamvm-cli: configured {} archive {} is invalid: {error}",
             cfg.kind,
             source.display()
         )
     });
-    let archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap_or_else(|error| {
+    let policy = if cfg.kind == OTP.kind {
+        let actual = build_support::classify_otp_archive_policy(&bytes).unwrap_or_else(|error| {
             panic!(
-                "dreamvm-cli: configured {} archive {} is not a readable ZIP: {error}",
+                "dreamvm-cli: configured {} archive {} has no supported policy: {error}",
                 cfg.kind,
                 source.display()
             )
         });
-    if archive.is_empty() {
-        panic!(
-            "dreamvm-cli: configured {} archive {} is empty",
-            cfg.kind,
-            source.display()
-        );
-    }
+        build_support::resolve_configured_policy(requested_policy, actual).unwrap_or_else(|error| {
+            panic!(
+                "dreamvm-cli: DREAM_EMBED_OTP_ZIP_POLICY conflicts with configured archive {}: {error}",
+                source.display()
+            )
+        })
+    } else {
+        OtpZipPolicy::DEFAULT
+    };
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let output = out_dir.join(cfg.zip_name);
     write_if_changed(&output, &bytes);
     let _ = std::fs::remove_file(out_dir.join(cfg.stamp_name));
     emit_size_note(cfg.kind, &output);
+    emit_archive_metadata(cfg, "configured-prepacked", policy, &output);
 }
 
 /// Feature OFF: no build-time dependency. Write an empty placeholder so
@@ -436,6 +453,50 @@ fn emit_size_note(kind: &str, zip: &Path) {
             meta.len() as f64 / 1024.0 / 1024.0
         );
     }
+}
+
+fn emit_archive_metadata(cfg: &EmbedConfig, source: &str, policy: OtpZipPolicy, zip_path: &Path) {
+    if cfg.kind != OTP.kind {
+        return;
+    }
+    let bytes = std::fs::read(zip_path)
+        .unwrap_or_else(|error| panic!("read {} metadata: {error}", cfg.zip_name));
+    let stats = build_support::inspect_archive(&bytes)
+        .unwrap_or_else(|error| panic!("inspect {} metadata: {error}", cfg.zip_name));
+    let actual_policy = build_support::classify_otp_archive_policy(&bytes)
+        .unwrap_or_else(|error| panic!("classify {} policy: {error}", cfg.zip_name));
+    assert_eq!(
+        actual_policy, policy,
+        "{} ZIP method set does not match requested policy",
+        cfg.kind
+    );
+    println!(
+        "cargo:warning={}: ZIP policy {} has {} Stored and {} Deflated entries",
+        cfg.kind,
+        actual_policy.as_str(),
+        stats.stored.entries,
+        stats.deflated.entries
+    );
+    emit_otp_rustc_env("SOURCE", source);
+    emit_otp_rustc_env("POLICY", actual_policy.as_str());
+    emit_method_env("STORED", stats.stored);
+    emit_method_env("DEFLATED", stats.deflated);
+}
+
+fn emit_method_env(method: &str, stats: build_support::MethodStats) {
+    emit_otp_rustc_env(&format!("{method}_ENTRIES"), &stats.entries.to_string());
+    emit_otp_rustc_env(
+        &format!("{method}_COMPRESSED_BYTES"),
+        &stats.compressed_bytes.to_string(),
+    );
+    emit_otp_rustc_env(
+        &format!("{method}_UNCOMPRESSED_BYTES"),
+        &stats.uncompressed_bytes.to_string(),
+    );
+}
+
+fn emit_otp_rustc_env(name: &str, value: &str) {
+    println!("cargo:rustc-env=DREAM_EMBED_OTP_ZIP_{name}={value}");
 }
 
 /// Resolve the OTP root at build time, mirroring (a subset of) the runtime
@@ -590,167 +651,20 @@ fn pinned_tool_version(key: &str) -> Option<String> {
     None
 }
 
-/// A stable hash of this build script's own source bytes, folded into the
-/// archive stamp so any change to the packing logic forces a repack.
+/// A stable hash of the build driver and shared packer source bytes, folded
+/// into the archive stamp so any change to the packing logic forces a repack.
 /// `DefaultHasher` is not portable across toolchains, but the stamp is
 /// per-`OUT_DIR` build state -- it never travels -- so a same-host hash is
 /// exactly the right granularity: it only has to detect "this script changed
 /// since the cached zip was packed."
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
-    let bytes = std::fs::read(&path).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
+    for name in ["build.rs", "build_support.rs"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
+    }
     hasher.finish()
-}
-
-/// Pack an OTP-shaped `lib/` tree (OTP or Elixir) into a deflate ZIP keyed by
-/// path-relative-to-root.
-///
-/// Included:
-///   - `lib/*/ebin/*`            -- every app's `.beam` + `.app` + siblings
-///     (for OTP this also covers `lib/erts-*/ebin`, the preloaded sources).
-///   - `lib/*/include/**`        -- `.hrl` headers (`-include_lib(...)`).
-///   - `lib/*/priv/**`           -- app data read via `code:priv_dir(App)`,
-///     EXCLUDING native NIF libs.
-///   - `releases/*/*.boot|.script` + `bin/*.boot` -- named-boot scripts (OTP
-///     only; Elixir ships none, so these dirs are simply absent).
-///   - `LICENSE*` / `NOTICE*`    -- the install's own license/attribution.
-///   - in-repo `licenses/<subdir>/` -- the Apache-2.0 attribution that travels
-///     with the bundle even from a mise/kerl layout with no top-level LICENSE.
-fn pack_tree(root: &Path, license_subdir: &str) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    {
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
-        let opts =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-        // Per app, pack ebin/* (flat) + include/** + priv/** (recursed).
-        let lib = root.join("lib");
-        if lib.is_dir() {
-            for app in sorted_dir(&lib)? {
-                let ebin = app.join("ebin");
-                if ebin.is_dir() {
-                    for file in sorted_dir(&ebin)? {
-                        if file.is_file() {
-                            add_file(&mut zip, root, &file, opts)?;
-                        }
-                    }
-                }
-                for sub in ["include", "priv"] {
-                    let dir = app.join(sub);
-                    if dir.is_dir() {
-                        add_tree(&mut zip, root, &dir, opts)?;
-                    }
-                }
-            }
-        }
-
-        // releases/*/{*.boot,*.script}
-        let releases = root.join("releases");
-        if releases.is_dir() {
-            for rel in sorted_dir(&releases)? {
-                if !rel.is_dir() {
-                    continue;
-                }
-                for file in sorted_dir(&rel)? {
-                    if is_boot_artifact(&file) {
-                        add_file(&mut zip, root, &file, opts)?;
-                    }
-                }
-            }
-        }
-
-        // bin/*.boot
-        let bin = root.join("bin");
-        if bin.is_dir() {
-            for file in sorted_dir(&bin)? {
-                if file.extension().is_some_and(|e| e == "boot") {
-                    add_file(&mut zip, root, &file, opts)?;
-                }
-            }
-        }
-
-        // The install's own LICENSE / NOTICE (Apache-2.0 sec.4 attribution
-        // travels with the bundle when the upstream install ships it).
-        for name in ["LICENSE.txt", "LICENSE", "NOTICE", "NOTICE.md"] {
-            let p = root.join(name);
-            if p.is_file() {
-                add_file(&mut zip, root, &p, opts)?;
-            }
-        }
-
-        // Always embed the in-repo attribution (`licenses/<subdir>/`) so the
-        // binary carries the Apache-2.0 LICENSE + NOTICE even when the upstream
-        // install root (e.g. a mise/kerl layout) ships no top-level LICENSE.
-        let repo_licenses =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../licenses/{license_subdir}"));
-        if repo_licenses.is_dir() {
-            for file in sorted_dir(&repo_licenses)? {
-                if file.is_file() {
-                    let name = file.file_name().unwrap_or_default().to_string_lossy();
-                    zip.start_file(format!("licenses/{license_subdir}/{name}"), opts)?;
-                    zip.write_all(&std::fs::read(&file)?)?;
-                }
-            }
-        }
-
-        zip.finish()?;
-    }
-    Ok(buf)
-}
-
-fn is_boot_artifact(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()),
-        Some("boot") | Some("script")
-    )
-}
-
-/// Native NIF / linked-object extensions excluded from the embed: arch-specific
-/// and out of v0.6 scope (no NIF ABI), so embedding them only bloats the blob.
-fn is_native_lib(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()),
-        Some("so") | Some("dll") | Some("dylib") | Some("a")
-    )
-}
-
-/// Recursively add every file under `dir` to `zip` (paths relative to `root`),
-/// skipping native NIF libraries. Used for `include/` and `priv/` trees.
-fn add_tree<W: std::io::Write + std::io::Seek>(
-    zip: &mut zip::ZipWriter<W>,
-    root: &Path,
-    dir: &Path,
-    opts: zip::write::FileOptions,
-) -> std::io::Result<()> {
-    for entry in sorted_dir(dir)? {
-        if entry.is_dir() {
-            add_tree(zip, root, &entry, opts)?;
-        } else if entry.is_file() && !is_native_lib(&entry) {
-            add_file(zip, root, &entry, opts)?;
-        }
-    }
-    Ok(())
-}
-
-/// Add `file` to `zip` under its path relative to `root` (forward slashes).
-fn add_file<W: std::io::Write + std::io::Seek>(
-    zip: &mut zip::ZipWriter<W>,
-    root: &Path,
-    file: &Path,
-    opts: zip::write::FileOptions,
-) -> std::io::Result<()> {
-    let rel = file
-        .strip_prefix(root)
-        .expect("file is under root")
-        .to_string_lossy()
-        .replace('\\', "/");
-    let bytes = std::fs::read(file)?;
-    zip.start_file(rel, opts)?;
-    zip.write_all(&bytes)?;
-    Ok(())
 }
 
 /// The newest file mtime (as nanos since the epoch) under `dir`, or `0` when

@@ -33,6 +33,25 @@ def row(name: str, low: str, middle: str, high: str, unit: str) -> str:
     return f"{name}\n  time:   [{low} {unit} {middle} {unit} {high} {unit}]\n"
 
 
+def provenance(policy: str = "deflated") -> str:
+    return (
+        'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp",'
+        '"archive_sha256":"abc","archive_bytes":42,"ebin_dirs":3,'
+        f'"archive_source":"packed-root","zip_policy":"{policy}",'
+        '"stored":{"entries":0,"compressed_bytes":0,"uncompressed_bytes":0},'
+        '"deflated":{"entries":7,"compressed_bytes":31,'
+        '"uncompressed_bytes":52}}\n'
+    )
+
+
+def subject(policy: str = "deflated") -> dict[str, str]:
+    return {
+        "git_revision": "deadbeef",
+        "otp_root": "/opt/otp 29",
+        "otp_zip_policy": policy,
+    }
+
+
 class CriterionParserTests(unittest.TestCase):
     def test_units_ansi_carriage_returns_and_substrings(self) -> None:
         output = "".join(
@@ -69,18 +88,15 @@ class CriterionParserTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def test_provenance_round_trip(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms") + (
-            'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp",'
-            '"archive_sha256":"abc","archive_bytes":42,"ebin_dirs":3}\n'
-        )
-        subject = {"git_revision": "deadbeef", "otp_root": "/opt/otp 29"}
-        report = build_report([output], [ROWS[0]], subject)
+        output = row(ROWS[0], "1", "2", "3", "ms") + provenance()
+        report_subject = subject()
+        report = build_report([output], [ROWS[0]], report_subject)
         report = add_wall_rows(
             report,
             {"embedded_cli_erl_halt": 10.0, "disk_cli_erl_halt": 11.0},
         )
         self.assertEqual(decode_report(encode_report(report)), report)
-        self.assertEqual(report["provenance"]["subject"], subject)
+        self.assertEqual(report["provenance"]["subject"], report_subject)
         self.assertEqual(
             report["provenance"]["embedded_archive"]["archive_sha256"], "abc"
         )
@@ -90,9 +106,9 @@ class ReportTests(unittest.TestCase):
         timed = row(ROWS[0], "1", "2", "3", "ms")
         with self.assertRaisesRegex(ReportError, "found 0"):
             build_report([timed], [ROWS[0]], {})
-        provenance = 'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp"}\n'
+        record = provenance()
         with self.assertRaisesRegex(ReportError, "found 2"):
-            build_report([timed + provenance + provenance], [ROWS[0]], {})
+            build_report([timed + record + record], [ROWS[0]], subject())
 
     def test_malformed_provenance_is_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms")
@@ -102,12 +118,26 @@ class ReportTests(unittest.TestCase):
 
     def test_invalid_wall_values_are_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms")
-        output += 'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp"}\n'
-        report = build_report([output], [ROWS[0]], {})
+        output += provenance()
+        report = build_report([output], [ROWS[0]], subject())
         for value in [float("nan"), float("inf"), -0.1]:
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ReportError, "numeric mapping"):
                     add_wall_rows(report, {"bad": value})
+
+    def test_policy_mismatch_is_rejected(self) -> None:
+        output = row(ROWS[0], "1", "2", "3", "ms") + provenance(
+            "boot-beams-stored"
+        )
+        with self.assertRaisesRegex(ReportError, "does not match"):
+            build_report([output], [ROWS[0]], subject("deflated"))
+
+    def test_invalid_method_statistics_are_rejected(self) -> None:
+        output = row(ROWS[0], "1", "2", "3", "ms") + provenance().replace(
+            '"entries":0', '"entries":-1', 1
+        )
+        with self.assertRaisesRegex(ReportError, "stored.entries"):
+            build_report([output], [ROWS[0]], subject())
 
 
 if __name__ == "__main__":
