@@ -24,6 +24,7 @@ use crate::tagged::{
 };
 use crate::term::Term;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
 /// `0b111` -- the GC's internal "this cell has been moved" forwarding mark, one
 /// of the reserved primary tags (`tagged.rs` reserves `0b011`/`0b100`/`0b101`/
@@ -769,9 +770,9 @@ impl Region {
     /// its latest still-live allocation; older records at that address are
     /// garbage from before the reuse. The retained records are restored to
     /// allocation order before appending to the destination generation.
-    pub fn relocate_live_boxes_to(
+    pub fn relocate_live_boxes_to<S: BuildHasher>(
         &mut self,
-        live: &mut HashSet<usize>,
+        live: &mut HashSet<usize, S>,
         to: &mut Region,
     ) -> BoxWordTally {
         let before = self.boxed_words;

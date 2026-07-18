@@ -18,8 +18,11 @@
 //! OTP sources: `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`.
 
 use std::collections::HashMap;
+// FxHash over the internal set of heap addresses: keys are `usize` box
+// addresses, never adversarial, so the cheap non-crypto hash beats SipHash.
+// Matches `collector.rs`, which already keys its scan scratch on FxHash.
 #[cfg(feature = "unsafe-arena")]
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::time::Instant;
 
 use dreamvm_term::Term;
