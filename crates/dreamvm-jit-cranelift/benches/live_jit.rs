@@ -59,7 +59,7 @@
 //! but NOT sufficient). The remaining ~1.5 us/call of JIT overhead is the
 //! IRREDUCIBLE-ish cost of re-entering native code per leaf call: a fresh
 //! 256-slot `y_stack` + a `call_stack` Box (per call), the cache + hotness
-//! HashMap lookups, the `function_at_ip` scan, and the `JitFrame`/`ShimCtx`
+//! HashMap lookups, the `function_at_ip` scan, and the `JitFrame`/`JitCodeCtx`
 //! setup. For a 32-op leaf the JIT's native execution saving does not amortise
 //! that per-CALL setup.
 //!

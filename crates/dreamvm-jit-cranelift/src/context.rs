@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, NATIVE_ABI_VERSION};
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
 
 use crate::dispatch::DispatchSlot;
 
@@ -75,6 +75,21 @@ impl CodeBinding {
             slots: slot_addrs.as_ptr(),
             slots_len: slot_addrs.len(),
         });
+        runtime
+            .header
+            .check(AbiRequirement {
+                kind: AbiKind::RUNTIME_CTX,
+                minimum_version: NATIVE_ABI_VERSION,
+                minimum_layout: AbiLayout::of::<JitRuntimeCtx>(),
+            })
+            .expect("private JIT runtime context must satisfy its native ABI");
+        code.header
+            .check(AbiRequirement {
+                kind: AbiKind::CODE_CTX,
+                minimum_version: NATIVE_ABI_VERSION,
+                minimum_layout: AbiLayout::of::<JitCodeCtx>(),
+            })
+            .expect("private JIT code context must satisfy the native entry ABI");
         Self {
             code,
             _runtime: runtime,
@@ -139,7 +154,7 @@ pub(crate) fn registered_code_ctx(code_ptr: *const u8) -> Option<*const JitCodeC
 mod tests {
     use super::*;
     use crate::dispatch::DispatchTable;
-    use crate::shims::ShimCtx;
+    use crate::frame::JitFrame;
 
     fn atom(name: &str) -> dreamvm_term::AtomIndex {
         dreamvm_term::AtomIndex::pack(name.parse().expect("atom"), 1, 0)
@@ -162,22 +177,20 @@ mod tests {
         assert_eq!(binding.code.slots_len, 0);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, header), 0);
         assert_eq!(std::mem::offset_of!(JitCodeCtx, header), 0);
+        assert_eq!(std::mem::offset_of!(JitFrame, header), 0);
+        let frame_header = JitFrame::abi_header();
+        assert_eq!(frame_header.kind(), AbiKind::NATIVE_FRAME);
+        assert_eq!(frame_header.layout(), AbiLayout::of::<JitFrame>());
     }
 
     #[test]
-    fn shim_context_layout_appends_the_code_context_pointer() {
-        let word = std::mem::size_of::<usize>();
-        assert_eq!(std::mem::offset_of!(ShimCtx, bif_table), 0);
-        assert_eq!(std::mem::offset_of!(ShimCtx, module), word);
-        assert_eq!(std::mem::offset_of!(ShimCtx, call_stack), word * 2);
-        assert_eq!(std::mem::offset_of!(ShimCtx, unwind), word * 3);
-        assert_eq!(std::mem::offset_of!(ShimCtx, process_ctx), word * 4);
-        assert_eq!(std::mem::offset_of!(ShimCtx, code_ctx), word * 5);
-        assert_eq!(std::mem::size_of::<ShimCtx>(), word * 6);
-        assert_eq!(
-            std::mem::align_of::<ShimCtx>(),
-            std::mem::align_of::<usize>()
-        );
+    fn native_frame_keeps_call_services_after_the_abi_header() {
+        let header_end = std::mem::size_of::<AbiHeader>();
+        assert_eq!(std::mem::offset_of!(JitFrame, bif_table), header_end);
+        assert!(std::mem::offset_of!(JitFrame, module) > header_end);
+        assert!(std::mem::offset_of!(JitFrame, call_stack) > header_end);
+        assert!(std::mem::offset_of!(JitFrame, unwind) > header_end);
+        assert!(std::mem::offset_of!(JitFrame, process_ctx) > header_end);
     }
 
     #[test]

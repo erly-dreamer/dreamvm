@@ -13,10 +13,10 @@ load transactions).
 DREAM's Cranelift JIT already lowers validated `DreamModule` regions, but its
 current product is deliberately process-local. One scheduler hook owns one
 `JITModule`; generated code embeds addresses of pinned terms, lookup tables,
-the live code-load epoch, dispatch slots, and Rust shims. Its entry receives a
-call-scoped `ShimCtx`. Replacing `JITModule` with `ObjectModule` would emit an
-object, but that object would still contain addresses from the compiler
-process and would not be a reusable build artifact.
+the live code-load epoch, dispatch slots, and Rust shims. Its entry originally
+received a separate call-scoped shim context. Replacing `JITModule` with
+`ObjectModule` would emit an object, but that object would still contain
+addresses from the compiler process and would not be a reusable build artifact.
 
 Build-time AOT needs a durable boundary before compiler and runtime code can
 depend on it. The boundary must preserve hot-code loading, interpreter deopt,
@@ -252,14 +252,17 @@ The address-removal audit for step 3 is now exact:
   an integer immediate;
 - cross-module epoch and dispatch-slot allocation addresses no longer appear
   in emitted code: the JIT binds private ABI-headed runtime/code contexts
-  through `ShimCtx`, with deterministic slot ordinals and owner-retained
-  epochs/slots. This proves rebinding without yet making the private JIT layout
-  the final public artifact context;
+  through the direct code-context argument, with deterministic slot ordinals
+  and owner-retained epochs/slots. This proves rebinding without freezing the
+  private JIT context fields as a public Rust layout;
 - shim imports use implementation symbol names whose `JITBuilder` bindings are
   process-local Rust function addresses, rather than stable helper ordinals
   reached through `RuntimeCtx`;
-- generated loads and calls still target the current `JitFrame`/`ShimCtx`
-  layouts rather than the versioned `NativeFrame`/`CodeCtx` contract; and
+- the private `JitFrame`, `JitCodeCtx`, and `JitRuntimeCtx` layouts are
+  ABI-headed; binding construction validates reusable contexts and invocation
+  uses the opaque `NativeFrame`/`CodeCtx` entry pair directly. Call-scoped BIF,
+  module, unwind, continuation, and process services live in the frame rather
+  than a reusable context; and
 - same-module call-outs can retain `FuncId`s from earlier JIT batches in one
   long-lived module namespace.
 

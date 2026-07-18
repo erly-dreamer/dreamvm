@@ -354,7 +354,7 @@ non-tail self-recursion.
   slot drives to completion; a preemptible scheduler slot yields at a spent
   budget and resumes at the innermost `resume_ip`).
 - `frame.rs`: `JITFRAME_UNWIND = 5`, `JITFRAME_BAIL = 6`.
-- `shims.rs`: `ShimCtx.unwind: *mut Vec<UnwoundFrame>` + `shim_spill_frame`
+- `frame.rs` / `shims.rs`: `JitFrame.unwind: *mut Vec<UnwoundFrame>` + `shim_spill_frame`
   (MOVES the top `len` Y slots out with `ptr::read` + nil-write -- no clone/drop
   -- pushes an `UnwoundFrame`, decrements `y_len`). Safe stub for the non-unsafe
   build.

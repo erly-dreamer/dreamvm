@@ -608,13 +608,14 @@ flake means the isolation is incomplete.
   only current code may publish through an MFA dispatch slot. ABI-headed
   immutable JIT bindings now remove epoch and dispatch-slot allocation
   addresses from emitted code; deterministic first-encounter ordinals select
-  retained slots. Next, move embedded literal/table addresses and helper
-  imports behind generation-bound contexts, then reconcile the current frame
-  layout with the native ABI. Deterministic artifact-local symbols
-  now use the exact artifact digest, entry label, and typed role; the JIT keeps
-  a separate reload namespace. Close the two remaining earlier-batch local
-  edges (S3d callees and SCC non-member call-outs) inside the per-module object
-  or as explicit deterministic manifest imports; then emit per-module
+  retained slots. The private JIT frame/code layouts now implement the
+  ABI-headed two-pointer entry directly and keep call-scoped services out of
+  reusable contexts. Next, move embedded literal/table addresses and helper
+  imports behind generation-bound contexts. Deterministic artifact-local
+  symbols now use the exact artifact digest, entry label, and typed role; the
+  JIT keeps a separate reload namespace. Close the two remaining earlier-batch
+  local edges (S3d callees and SCC non-member call-outs) inside the per-module
+  object or as explicit deterministic manifest imports; then emit per-module
   `cranelift-object` objects and manifests; link and retain them in generated
   `dreamvm build` executables; and bind only exact committed generations through
   the existing slots. Bytecode and IR remain for deopt and tracing. Initial

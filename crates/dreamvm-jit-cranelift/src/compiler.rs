@@ -19,7 +19,7 @@
 //!
 //! `fn(frame_ptr: i64, ctx_ptr: i64) -> i64`
 //! - frame_ptr: `*mut JitFrame`
-//! - ctx_ptr: `*const ShimCtx`
+//! - ctx_ptr: `*const JitCodeCtx`
 //! - returns: status code (0=ok, 1=deopt, 2=exception)
 //!
 //! ## Y-register deopt (Fix 1, C1 fix-pass)
@@ -61,6 +61,8 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame};
 use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
@@ -119,7 +121,6 @@ use crate::shims::{
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
 use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
-use crate::shims::ShimCtx;
 #[cfg(feature = "unsafe-jit")]
 use crate::shims::take_frame_exception;
 
@@ -226,7 +227,7 @@ pub enum JitError {
 #[allow(clippy::vec_box)]
 pub struct CompiledFunction {
     /// The native code entry point.
-    /// Signature: `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`
+    /// Signature: `unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`
     pub code_ptr: *const u8,
     /// The Cranelift `FuncId` of this function within the compiler's shared
     /// `JITModule`. Stable for the module's lifetime, so a later-compiled head
@@ -281,11 +282,11 @@ pub struct CompiledFunction {
     /// True when this function is a safe target for a native cross-module
     /// `CallExt` from ANOTHER module's compiled body (P2). Requires: NOT recursive
     /// (recursion-mode functions unwind, not return a value); makes NO cross-module
-    /// call itself (`!has_ext_calls`, bounding foreign-`ShimCtx` reasoning); is
+    /// call itself (`!has_ext_calls`, bounding foreign-`JitFrame` reasoning); is
     /// NOT an S3b self-tail loop (it can yield and needs an interpreter call-site
     /// continuation to resume); and its whole transitive same-module tree is
     /// MODULE-AGNOSTIC -- no native-record opcode, because those shims read
-    /// `ShimCtx.module` (the CALLER's module when invoked over the caller's shared
+    /// `JitFrame.module` (the CALLER's module when invoked over the caller's shared
     /// frame), which would resolve records against the wrong module. A module-
     /// agnostic leaf runs correctly over any caller's frame (its literals are
     /// pinned raw pointers, its BIF table is process-global).
@@ -300,7 +301,7 @@ pub struct CompiledFunction {
     /// Continuation id metadata needed to materialize a parked typed native
     /// recursion state at an observability boundary.
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
-    /// Immutable runtime/code binding reached through `ShimCtx.code_ctx`.
+    /// Immutable runtime/code binding passed beside the native frame.
     code_binding: CodeBinding,
 }
 
@@ -738,8 +739,8 @@ pub struct JitCompiler {
     /// `GcBif2`/`GcBif1` lowering consults `BifTable::int_fast_op` to decide
     /// whether a BIF has an inline small-integer form worth specialising. `BifRef`
     /// indices are inventory-deterministic, so this table's classification matches
-    /// the runtime table's. Execution still threads the process's own BIF table
-    /// through `ShimCtx`; this one is never called on the hot path.
+    /// the runtime table's. Execution still places the process's own BIF table in
+    /// the call-scoped native frame; this one is never called on the hot path.
     bif_table: Arc<BifTable>,
     /// Set after a [`JitError::FinalizePanicked`]: cranelift is not
     /// panic-safe, so a mid-finalize panic can leave the shared `JITModule`'s
@@ -754,8 +755,8 @@ impl JitCompiler {
     /// Create a new `JitCompiler`.
     ///
     /// `bif_table` is held for compile-time `int_fast_op` classification (Tier-2
-    /// integer specialisation); execution threads the process's own table through
-    /// `ShimCtx`.
+    /// integer specialisation); execution places the process's own table in the
+    /// call-scoped `JitFrame`.
     pub fn new(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
         // Cranelift's x86_64 `return_call` lowering requires frame pointers.
         // Tail-cycle SCCs use `return_call`; release A/B keeps fib and mutual
@@ -1212,7 +1213,7 @@ impl JitCompiler {
         // Classify this function as a cross-module `CallExt` TARGET (P2): safe to
         // native-call from another module's compiled body iff it is non-recursive,
         // makes no cross-module call itself, and its whole transitive tree is
-        // module-agnostic (no native-record opcode, which reads `ShimCtx.module`).
+        // module-agnostic (no native-record opcode, which reads `JitFrame.module`).
         // S3b self-tail loops are excluded even though they are not marked
         // `recursive`: they can return `JITFRAME_YIELD`, which the live
         // interpreter seam can resume at a call site but an in-native ext caller
@@ -1923,7 +1924,6 @@ impl ExtCallCtx {
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
 /// is ever reordered.
 const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
-const SHIM_CODE_CTX_OFFSET: i32 = std::mem::offset_of!(ShimCtx, code_ctx) as i32;
 const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_stack) as i32;
 const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_len) as i32;
 const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_cap) as i32;
@@ -6822,7 +6822,7 @@ fn emit_instrs(
             // `is_record_accessible {fail, rec, scope}` -- guard: rec's fields are
             // accessible in `scope` (external -> exported; wildcard -> exported or
             // same-module). scope is an atom literal; the shim reads the current
-            // module name from `ShimCtx.module`.
+            // module name from `JitFrame.module`.
             Instruction::IsRecordAccessible { fail, rec, scope } => {
                 if block_terminated {
                     continue;
@@ -9220,7 +9220,7 @@ fn native_callable(
 // ---------------------------------------------------------------------------
 
 /// True iff `instr` is a native-record opcode whose shim reads
-/// `ShimCtx.module` (or, conservatively, any native-record op). Such an op is
+/// `JitFrame.module` (or, conservatively, any native-record op). Such an op is
 /// module-dependent, so a function containing one is NOT safe to native-call
 /// over a foreign caller's shared frame (the record would resolve against the
 /// CALLER's module). Excludes the whole family for robustness.
@@ -9346,7 +9346,7 @@ fn raw_ext_fixnum_for_instr<'a>(
 
 /// True iff `func_ir` and its whole transitive SAME-MODULE `Call`/`CallOnly`
 /// tree are MODULE-AGNOSTIC: no native-record opcode (which reads
-/// `ShimCtx.module`) and no cross-module `CallExt`/`CallExtOnly`. A
+/// `JitFrame.module`) and no cross-module `CallExt`/`CallExtOnly`. A
 /// module-agnostic function runs correctly over ANY caller's shared frame -- the
 /// P2 requirement for being a native cross-module `CallExt` target (combined with
 /// non-recursive + no ext calls, checked by the caller). A cycle in the tree
@@ -10099,13 +10099,10 @@ fn emit_ext_epoch_guard(
     epoch0: u64,
     deopt_block: Block,
 ) {
-    let code_ctx = builder
-        .ins()
-        .load(I64, MemFlagsData::trusted(), ctx_ptr, SHIM_CODE_CTX_OFFSET);
     let runtime_ctx = builder.ins().load(
         I64,
         MemFlagsData::trusted(),
-        code_ctx,
+        ctx_ptr,
         CODE_CTX_RUNTIME_OFFSET,
     );
     let addr = builder.ins().load(
@@ -10127,15 +10124,9 @@ fn emit_ext_epoch_guard(
 
 /// Load one persistent dispatch-slot address from the current code binding.
 fn emit_ext_slot_addr(builder: &mut FunctionBuilder<'_>, ctx_ptr: Value, ordinal: usize) -> Value {
-    let code_ctx = builder
+    let slots = builder
         .ins()
-        .load(I64, MemFlagsData::trusted(), ctx_ptr, SHIM_CODE_CTX_OFFSET);
-    let slots = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        code_ctx,
-        CODE_CTX_SLOTS_OFFSET,
-    );
+        .load(I64, MemFlagsData::trusted(), ctx_ptr, CODE_CTX_SLOTS_OFFSET);
     let offset = i32::try_from(ordinal * std::mem::size_of::<usize>())
         .expect("dispatch-slot ordinal offset fits i32");
     builder
@@ -13997,7 +13988,7 @@ thread_local! {
 ///
 /// `code_ptr` must be a valid JIT-compiled function pointer produced by
 /// `JitCompiler::compile_function`. The function must have the signature:
-/// `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`.
+/// `unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`.
 ///
 /// This function is only available with the `unsafe-jit` feature enabled
 /// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
@@ -14122,7 +14113,8 @@ fn execute_jit_in_epoch(
         (0, 0)
     };
 
-    let ctx = ShimCtx {
+    let mut frame = JitFrame {
+        header: JitFrame::abi_header(),
         bif_table: bif_table as *const BifTable,
         module: module as *const DreamModule,
         call_stack: &mut scratch.call_stack as *mut Vec<usize>,
@@ -14130,10 +14122,6 @@ fn execute_jit_in_epoch(
         process_ctx: process_ctx
             .map(|ctx| ctx as *mut dreamvm_interp::ProcessBifCtx<'_> as *mut std::ffi::c_void)
             .unwrap_or(std::ptr::null_mut()),
-        code_ctx: code.code_ctx,
-    };
-
-    let mut frame = JitFrame {
         x_regs: x_regs.as_mut_ptr(),
         y_regs: scratch.y_stack.as_mut_ptr(),
         y_len: 0,
@@ -14168,13 +14156,17 @@ fn execute_jit_in_epoch(
         exception_ptr: std::ptr::null_mut(),
     };
 
-    // SAFETY: code_ptr is a valid JIT'd function with the declared signature.
-    // The JitFrame and ShimCtx are valid for the duration of the call.
+    // SAFETY: code_ptr is a valid JIT'd function with the declared NativeEntry
+    // signature. `CodeBinding` checked the concrete JitCodeCtx when it was
+    // constructed; this seam constructed the ABI-headed JitFrame. Both remain
+    // live for the duration of the call.
     // This block requires the `unsafe-jit` feature gate (ADR 0009).
-    let status: i64 = unsafe {
-        let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
-            std::mem::transmute(code.code_ptr);
-        fn_ptr(&mut frame, &ctx)
+    let status: u64 = unsafe {
+        let fn_ptr: NativeEntry = std::mem::transmute(code.code_ptr);
+        fn_ptr(
+            std::ptr::from_mut(&mut frame).cast::<NativeFrame>(),
+            code.code_ctx.cast::<CodeCtx>(),
+        )
     };
 
     // Reclaim the exception (if any) before the buffer is cleaned/recycled; it
@@ -14536,13 +14528,11 @@ mod s3d_spike {
         );
     }
 
-    /// The `call_stack` side-channel across a native call. `ShimCtx.call_stack`
-    /// is a CALLER-PROVIDED pointer (`*mut Vec<usize>`) threaded to the callee as
-    /// the `ctx` arg; this proves a native callee can WRITE data back through
-    /// that pointer and the caller can READ it after the native return -- the
-    /// exact bidirectional channel the design reserved `call_stack` for. The
-    /// `callee` stores 42 through its `ctx` pointer and returns status 0; the
-    /// `caller` calls it, then LOADS `*ctx` and returns that.
+    /// A caller-provided frame is shared across a native call. This proves a
+    /// native callee can write data through the first ABI argument and the caller
+    /// can read it after native return -- the primitive `JitFrame.call_stack`
+    /// relies on. The callee stores 42 through its `frame` pointer and returns
+    /// status 0; the caller calls it, then loads `*frame` and returns that.
     ///
     /// FINDING: this WORKS, so the mechanism is available if S3c ever needs it --
     /// but note the CONTROL-FLOW return (who resumes after the call) rides the
@@ -14551,14 +14541,14 @@ mod s3d_spike {
     /// reserved for the S3c impure deopt side-table. This test pins that the
     /// channel is real (not that S3d must use it).
     #[test]
-    fn native_call_can_return_data_through_the_caller_provided_ctx_pointer() {
+    fn native_call_can_return_data_through_the_caller_provided_frame_pointer() {
         let mut m = JITModule::new(arena_builder());
         let mut sig = m.make_signature();
-        sig.params.push(AbiParam::new(I64)); // frame_ptr (unused here)
-        sig.params.push(AbiParam::new(I64)); // ctx_ptr (a *mut i64 side-channel)
+        sig.params.push(AbiParam::new(I64)); // frame_ptr (a *mut i64 side-channel)
+        sig.params.push(AbiParam::new(I64)); // code_ctx (unused here)
         sig.returns.push(AbiParam::new(I64)); // status / value
 
-        // Batch 1: callee stores 42 through `ctx_ptr`, returns status 0.
+        // Batch 1: callee stores 42 through `frame_ptr`, returns status 0.
         let callee_id = m
             .declare_function("s3d_cs_callee", Linkage::Local, &sig)
             .expect("declare callee");
@@ -14574,9 +14564,9 @@ mod s3d_spike {
             b.append_block_params_for_function_params(blk);
             b.switch_to_block(blk);
             b.seal_block(blk);
-            let ctx_ptr = b.block_params(blk)[1];
+            let frame_ptr = b.block_params(blk)[0];
             let v = b.ins().iconst(I64, 42);
-            b.ins().store(MemFlagsData::trusted(), v, ctx_ptr, 0);
+            b.ins().store(MemFlagsData::trusted(), v, frame_ptr, 0);
             let ok = b.ins().iconst(I64, 0);
             b.ins().return_(&[ok]);
             b.finalize();
@@ -14586,8 +14576,8 @@ mod s3d_spike {
         }
         m.finalize_definitions().expect("finalize batch 1");
 
-        // Batch 2: caller natively calls callee (threading its own ctx_ptr),
-        // then loads `*ctx_ptr` (written by the callee) and returns it.
+        // Batch 2: caller natively calls callee (threading its own frame_ptr),
+        // then loads `*frame_ptr` (written by the callee) and returns it.
         let caller_id = m
             .declare_function("s3d_cs_caller", Linkage::Local, &sig)
             .expect("declare caller");
@@ -14607,8 +14597,8 @@ mod s3d_spike {
             let cp = b.block_params(blk)[1];
             let fref = m.declare_func_in_func(callee_id, b.func);
             b.ins().call(fref, &[fp, cp]);
-            // Read what the callee wrote through the shared ctx pointer.
-            let read_back = b.ins().load(I64, MemFlagsData::trusted(), cp, 0);
+            // Read what the callee wrote through the shared frame pointer.
+            let read_back = b.ins().load(I64, MemFlagsData::trusted(), fp, 0);
             b.ins().return_(&[read_back]);
             b.finalize();
             m.define_function(caller_id, &mut ctx)
@@ -14624,12 +14614,12 @@ mod s3d_spike {
         // channel_ptr points at a live i64 for the duration of the call.
         let returned = unsafe {
             let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(caller_ptr);
-            f(0, channel_ptr)
+            f(channel_ptr, 0)
         };
         assert_eq!(
             returned, 42,
             "caller must read back the value the native callee wrote through the \
-             caller-provided ctx pointer (the call_stack side-channel)"
+             caller-provided frame pointer (the call_stack side-channel)"
         );
         assert_eq!(
             channel, 42,
@@ -14642,10 +14632,14 @@ mod s3d_spike {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[cfg(feature = "unsafe-jit")]
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{AtomLowerer, lower};
     use dreamvm_loader::parse_beam;
+    #[cfg(feature = "unsafe-jit")]
+    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
     use dreamvm_native_code::{ArtifactFunctionSymbol, ArtifactKeyDigest};
 
     struct TableLowerer<'a>(&'a AtomTable);
@@ -14805,6 +14799,106 @@ mod tests {
         assert_eq!(plan.slot_ordinal(&plan.slot_order[0]), Some(0));
         assert_eq!(plan.slot_ordinal(&plan.slot_order[1]), Some(1));
         assert_eq!(plan.slots.len(), 2, "a repeated target shares its ordinal");
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    static ABI_ENTRY_OBSERVATIONS: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn observe_native_entry_abi(
+        frame: *mut NativeFrame,
+        code: *const CodeCtx,
+    ) -> u64 {
+        // SAFETY: this probe is invoked only by `execute_jit_in_epoch`, which
+        // constructed the frame and supplied a binding-validated code context
+        // with both allocations live for the native call.
+        let frame = unsafe { &*frame.cast::<JitFrame>() };
+        // SAFETY: same live entry contract as above.
+        let code = unsafe { &*code.cast::<JitCodeCtx>() };
+        let mut observations = 0;
+        if frame
+            .header
+            .check(AbiRequirement {
+                kind: AbiKind::NATIVE_FRAME,
+                minimum_version: NATIVE_ABI_VERSION,
+                minimum_layout: AbiLayout::of::<JitFrame>(),
+            })
+            .is_ok()
+            && code
+                .header
+                .check(AbiRequirement {
+                    kind: AbiKind::CODE_CTX,
+                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_layout: AbiLayout::of::<JitCodeCtx>(),
+                })
+                .is_ok()
+        {
+            observations |= 1;
+        }
+        if !frame.bif_table.is_null()
+            && !frame.module.is_null()
+            && !frame.call_stack.is_null()
+            && !frame.unwind.is_null()
+        {
+            observations |= 2;
+        }
+        if frame.entry_label == 77 && frame.cont_len == 4 {
+            // SAFETY: `cont_stack[..cont_len]` is initialized by the resume seam.
+            let stack = unsafe { std::slice::from_raw_parts(frame.cont_stack, frame.cont_len) };
+            if stack == [11, 22, 33, 44] {
+                observations |= 4;
+            }
+        }
+        ABI_ENTRY_OBSERVATIONS.store(observations, Ordering::Relaxed);
+        u64::from(JITFRAME_OK)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn native_entry_receives_abi_headed_frame_direct_code_context_and_resume_state() {
+        ABI_ENTRY_OBSERVATIONS.store(0, Ordering::Relaxed);
+        let bif_table = BifTable::new();
+        let function = atom_index("resume_probe");
+        let module = constant_module(atom_index("abi_probe"), function.clone(), 1);
+        let resume = NativeRecursionYieldState {
+            function: function.clone(),
+            arity: 0,
+            target_label: 77,
+            pending_cont_id: 33,
+            current_x0: 55,
+            current_y0: 44,
+            current_y_len: 1,
+            current_resume_ip: 9,
+            cont_stack: vec![11, 22],
+        };
+        let mut x_regs = vec![Term::nil(); X_REG_COUNT];
+        let mut fcalls = 4_000;
+
+        let outcome = execute_jit(
+            observe_native_entry_abi as *const () as *const u8,
+            function,
+            0,
+            &module,
+            None,
+            &mut x_regs,
+            &bif_table,
+            &mut fcalls,
+            false,
+            true,
+            Some(&resume),
+            None,
+        );
+
+        match outcome {
+            LeafJitOutcome::Ran(Ok(value)) => assert_eq!(value, Term::int(55)),
+            _ => panic!("ABI probe must complete as a native entry"),
+        }
+        assert_eq!(
+            ABI_ENTRY_OBSERVATIONS.load(Ordering::Relaxed),
+            0b111,
+            "entry must receive direct checked frame/code layouts and reconstructed resume scratch"
+        );
     }
 
     #[cfg(feature = "unsafe-jit")]

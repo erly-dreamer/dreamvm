@@ -5,11 +5,12 @@
 //! canonical semantic path and the fallback for unsupported instructions,
 //! guard misses, and recoverable compiler failures.
 //!
-//! Generated code uses an internal `JitFrame` to borrow the process's
-//! registers, call state, and reduction budget. Thin Rust shims reuse
-//! the runtime's term and BIF implementations rather than defining a second set
-//! of BEAM semantics. The compiler combines a general dynamically typed path
-//! with selective fixnum and type-lattice fast paths.
+//! Generated code uses an ABI-headed internal `JitFrame` to borrow the
+//! process's registers, call-scoped services, and reduction budget, while a
+//! separate immutable code context binds the exact runtime generation. Thin
+//! Rust shims reuse the runtime's term and BIF implementations rather than
+//! defining a second set of BEAM semantics. The compiler combines a general
+//! dynamically typed path with selective fixnum and type-lattice fast paths.
 //!
 //! Compilation is a whole-region decision. Eligible local call trees may be
 //! inlined or use native calls, recursive groups use bounded native bursts, and

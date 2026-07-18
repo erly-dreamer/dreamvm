@@ -2,19 +2,23 @@
 //!
 //! The JIT compiles each BEAM function to a native function with signature:
 //! ```text
-//! fn jit_fn(frame: *mut JitFrame) -> u64
+//! fn jit_fn(frame: *mut JitFrame, code: *const JitCodeCtx) -> u64
 //! ```
 //! The frame is allocated on the Rust call stack of the outermost JIT entry
-//! point and threaded through all intra-module JIT'd calls. Cross-module calls
-//! and deopt-to-interpreter paths construct a temporary interpreter process
-//! view from the frame content.
+//! point and threaded through all intra-module JIT'd calls. It owns the
+//! call-scoped service pointers that shims need; immutable generation bindings
+//! arrive separately through `JitCodeCtx`. Cross-module calls and
+//! deopt-to-interpreter paths construct a temporary interpreter process view
+//! from the frame content.
 //!
 //! ## Layout contract
 //!
 //! The layout of `JitFrame` is ABI-relevant: the shim functions (in `shims.rs`)
 //! receive a `*mut JitFrame` cast from the raw pointer the JIT passes. The
 //! `#[repr(C)]` annotation ensures stable field ordering across Rust compiler
-//! versions.
+//! versions. The common [`dreamvm_native_code::AbiHeader`] is the first field,
+//! so the private JIT layout can be checked through the opaque
+//! [`dreamvm_native_code::NativeFrame`] boundary before native execution.
 //!
 //! ## Register file model
 //!
@@ -23,7 +27,13 @@
 //! growable Y-stack on the Rust heap. Pointers to both slabs are stored in the
 //! frame so shim functions can access them without additional ABI arguments.
 
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, NATIVE_ABI_VERSION};
 use dreamvm_term::Term;
+
+#[cfg(feature = "unsafe-jit")]
+type JitUnwind = Vec<dreamvm_interp::UnwoundFrame>;
+#[cfg(not(feature = "unsafe-jit"))]
+type JitUnwind = std::ffi::c_void;
 
 /// The register-file context threaded through every JIT'd function call.
 ///
@@ -31,6 +41,18 @@ use dreamvm_term::Term;
 /// pointers from Cranelift-generated code) can access fields by fixed offsets.
 #[repr(C)]
 pub struct JitFrame {
+    /// Version and concrete-layout description for the opaque native ABI.
+    pub header: AbiHeader,
+    /// The BIF dispatch table borrowed for this native invocation.
+    pub bif_table: *const dreamvm_bif_erlang::BifTable,
+    /// The executing module borrowed for this native invocation.
+    pub module: *const dreamvm_ir::DreamModule,
+    /// Scratch return-address stack owned by the outer native entry.
+    pub call_stack: *mut Vec<usize>,
+    /// Recursion-unwind spill buffer owned by the outer native entry.
+    pub unwind: *mut JitUnwind,
+    /// Optional process-aware BIF context, erased to avoid a lifetime in the ABI.
+    pub process_ctx: *mut std::ffi::c_void,
     /// Pointer to the X-register slab (`[Term; X_REG_COUNT]`).
     ///
     /// The slab is allocated on the outer `run_jit` stack frame. Lifetime:
@@ -112,6 +134,18 @@ pub struct JitFrame {
     pub exception_ptr: *mut u8,
 }
 
+impl JitFrame {
+    /// Header for the current private concrete frame layout.
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
+    pub fn abi_header() -> AbiHeader {
+        AbiHeader::new(
+            AbiKind::NATIVE_FRAME,
+            NATIVE_ABI_VERSION,
+            AbiLayout::of::<Self>(),
+        )
+    }
+}
+
 /// Status: normal (no error, no deopt).
 pub const JITFRAME_OK: u32 = 0;
 /// Status: deopt requested (unsupported opcode in function being JIT'd).
@@ -140,7 +174,7 @@ pub const JITFRAME_YIELD: u32 = 4;
 /// unsound and unfair for recursion, see
 /// `docs/perf/experiments/jit-recursion-deopt.md`),
 /// an unwind means each in-flight activation has already spilled its
-/// `(resume_ip, live-Y-frame)` into the `ShimCtx.unwind` buffer (innermost
+/// `(resume_ip, live-Y-frame)` into the `JitFrame.unwind` buffer (innermost
 /// first, via `shim_spill_frame`), and control has returned all the way to
 /// `execute_jit`. The caller reconstructs the interpreter call stack from the
 /// buffer and resumes there. Emitted only by a recursion-mode region

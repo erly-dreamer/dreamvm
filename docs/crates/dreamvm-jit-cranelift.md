@@ -44,14 +44,19 @@ root installs the hook factory when JIT execution is enabled.
 A generated entry point has the conceptual ABI:
 
 ```text
-fn(frame: *mut JitFrame, ctx: *const ShimCtx) -> u64
+unsafe extern "C" fn(frame: *mut NativeFrame, code: *const CodeCtx) -> u64
 ```
 
-`JitFrame` borrows the process's X and Y registers, call and unwind state, and
-remaining reduction budget for the duration of the native call. `ShimCtx`
-provides the VM-scoped tables and services needed by generated code. Shims
-delegate term operations and BIF dispatch to the same implementations used by
-the interpreter; they must not grow parallel BEAM semantics.
+The private concrete `JitFrame` and `JitCodeCtx` layouts begin with the shared
+ABI headers and enter native code through the opaque pointer types. Code
+bindings validate their reusable code/runtime headers when they are built; the
+call seam initializes the frame header with its exact concrete layout.
+`JitFrame` borrows the process's X and Y registers, BIF and module services,
+call and unwind state, process context, and remaining reduction budget for the
+duration of one native call. `JitCodeCtx` owns the immutable runtime and exact
+generation binding. Shims delegate term operations and BIF dispatch to the
+same implementations used by the interpreter; they must not grow parallel
+BEAM semantics.
 
 The compiler combines a general dynamically typed path with selective fixnum
 and type-lattice fast paths. Calling it simply a non-specializing or leaf-only
@@ -111,8 +116,8 @@ Each dispatch slot is an address-stable `{entry, generation}` pair owned by
 the hook's `DispatchTable` (inside its `JitCache`); slots are created on
 first reference and never removed, only reset. Each compiled caller also owns
 an immutable binding that retains its referenced slots and lists their
-addresses by deterministic first-IR-encounter ordinal. Generated code loads
-the current binding from `ShimCtx`, then loads the slot address by that ordinal;
+addresses by deterministic first-IR-encounter ordinal. Generated code receives
+the current binding directly, then loads the slot address by that ordinal;
 it does not embed the allocation address. The entry is either a compiled
 `ext_callable` callee (installed when that callee compiles) or the interpreter
 trampoline, a Rust function with the generated-function ABI that returns the deopt
@@ -154,7 +159,7 @@ Compiled functions, hotness, interpreter-only decisions, and deopt counters
 are keyed by exact module generation plus function and arity. A raw module's
 generation is the SHA-256 of its complete `.beam` input. Independently lowered
 objects from identical bytes may reuse a body: generated code does not retain
-the compiling `DreamModule` address, per-call `ShimCtx` supplies the executing
+the compiling `DreamModule` address, the per-call `JitFrame` supplies the executing
 module, and every embedded literal/table allocation is owned by the retained
 `CompiledFunction`. A hand-built synthetic module instead receives a fresh
 process-local discriminator; cloning preserves it, while a new construction
@@ -269,22 +274,21 @@ boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. No object backend or AOT product is
 present.
 
-The shared lowering is not yet relocatable across processes. Runtime and code
-contexts now have private `repr(C)`, ABI-headed layouts: `ShimCtx` appends the
-code-context pointer, and cross-module epoch guards and dispatch loads resolve
-through immutable bindings owned by `CompiledFunction`. The same generated
-caller can therefore be rebound to another retained epoch/slot set without
-regeneration. The bindings remain internal and preserve the physical
-`(JitFrame*, ShimCtx*)` entry ABI; an `ext_callable` body is still required to
-be context-independent because a cross-module native call forwards its
-caller's `ShimCtx`.
+The shared lowering is not yet relocatable across processes. Runtime, code, and
+frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
+the durable opaque `(NativeFrame*, CodeCtx*)` pair directly; binding
+construction validates reusable context headers without adding checks to every
+native call. Cross-module epoch guards and dispatch loads resolve through
+immutable bindings owned by `CompiledFunction`, so the same generated caller
+can be rebound to another retained epoch/slot set without regeneration. An
+`ext_callable` body is still required to be code-context independent because a
+cross-module native call forwards its caller's `JitCodeCtx`, and module
+independent because it also shares the caller's call-scoped frame.
 
 Pinned literals, select tables, operand-encoding tables, and bit-syntax command
 tables still appear as raw immediates. Shim imports still name process-local
-Rust implementation symbols, and generated loads still target the current
-`JitFrame`/`ShimCtx` rather than the public versioned `NativeFrame` contract.
-Those remaining inputs must move behind the ADR 0038 contexts before an
-`ObjectModule` adapter is valid.
+Rust implementation symbols. Those remaining data and helper inputs must move
+behind the versioned contexts before an `ObjectModule` adapter is valid.
 
 Local native declarations now have a backend-neutral identity: the complete
 artifact-key digest namespaces a BEAM entry label plus typed definition role,

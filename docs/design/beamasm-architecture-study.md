@@ -91,7 +91,7 @@ mechanism.
 
 **DREAM's equivalent.** DREAM's JIT frame is `JitFrame` (a process-/frame-owned
 X-register bank shared across an inlined region, plus `fcalls`), materialised
-through the shim ABI (`ShimCtx` / `frame_ptr` / `ctx_ptr`). X-register-analog
+through the native ABI's frame and direct code-context pointers. X-register-analog
 values are held in the shared frame's slab; hot loop-carried values are pulled
 into **raw untagged SSA values** (Cranelift virtual registers) and re-boxed only
 at region exit -- DREAM is *more* aggressive here than BeamAsm, which keeps

@@ -385,7 +385,7 @@ Sub-chunks:
 ### 8. Tier-1 reuse vs change
 
 **Reused verbatim**: the whole shim ABI (`shims.rs`) -- inlined ops emit the
-same shim calls; `ShimCtx`; the `JitFrame` X/Y layout for S3a; `execute_jit`'s
+same shim calls; the then-current shim context; the `JitFrame` X/Y layout for S3a; `execute_jit`'s
 frame setup + deopt dispatch (`compiler.rs:2429-2501`); the pre-scan predicates
 (`unsupported_name`, `is_y_reg`) for validating inline candidates; the deopt
 re-run-from-args path + `saved_args`; the cache + hotness gate
@@ -410,7 +410,7 @@ is UNCHANGED; what changes is only that C now compiles.
   into the frame once and both consumers are served.
 - The deopt path (S3c only): `JITFRAME_DEOPT` gains a resume-at-IP variant backed
   by the deopt side-table, alongside the S3a re-run-from-args variant.
-- `ShimCtx.call_stack` (`shims.rs`, reserved, an empty `Vec<usize>` set up in
+- `JitFrame.call_stack` (`frame.rs`, reserved, an empty `Vec<usize>` set up in
   `execute_jit`) does NOT go live at S3d -- CORRECTION, spike-proven 2026-07-01
   (`b931d2a3`). This doc originally predicted it would carry the Model B native
   call return-address stack; it does not. A native JIT->JIT call is a real
@@ -574,7 +574,7 @@ STILL not CI-ready (the ADR-0009 s5 gate is unmet).
 from "per leaf call" to "per HEAD call": the head is still entered through the
 seam once per `driver` call, paying the full ~2 us `execute_jit` setup (fresh
 256-slot `y_stack`, `call_stack` Box, cache/hotness lookups, `function_at_ip`
-scan, `JitFrame`/`ShimCtx` build). Amortising THAT is **S3d** -- fold the head's
+scan, and then-current frame/context build). Amortising THAT is **S3d** -- fold the head's
 own caller in so the head is a native JIT->JIT call, not a seam entry (Model B,
 Q2). This is precisely the risk section flagged ("S3a may not clear 20% at
 realistic K ... the real win needs S3d"). Recommended next: S3d (native

@@ -20,47 +20,10 @@
 //! extern "C" fn(frame: *mut JitFrame, ctx: u64, a0: u64, a1: u64, a2: u64) -> u64
 //! ```
 //!
-//! The `ctx` argument is a `*const ShimCtx` cast to `u64`. Shims that need
-//! module or BIF table access cast it back.
-
-// ---------------------------------------------------------------------------
-// Context struct
-// ---------------------------------------------------------------------------
-
-/// Context for shim functions that need module or BIF table access.
-///
-/// Laid out as `#[repr(C)]` for stable field offsets. Only constructed in
-/// `execute_jit` which is gated on `unsafe-jit`. It remains present in safe
-/// builds because code generation needs its stable field offsets.
-///
-/// `module` and `call_stack` are reserved for intra-module calls at Tier 2;
-/// they are not accessed by Tier 1 shims.
-#[repr(C)]
-#[allow(dead_code)]
-pub struct ShimCtx {
-    /// The BIF dispatch table.
-    pub bif_table: *const dreamvm_bif_erlang::BifTable,
-    /// The current module (reserved for Tier 2 call shims).
-    pub module: *const dreamvm_ir::DreamModule,
-    /// Return-address stack for intra-module calls (reserved for Tier 2).
-    pub call_stack: *mut Vec<usize>,
-    /// Recursion-unwind spill buffer (Shape-1). `shim_spill_frame` pushes one
-    /// [`dreamvm_interp::UnwoundFrame`] per in-flight activation (innermost
-    /// first) as the native recursion unwinds; `execute_jit` takes it into a
-    /// [`dreamvm_interp::LeafJitOutcome::Unwound`] and the interpreter
-    /// reconstructs its call stack from it. Owned by the `execute_jit` entry;
-    /// null / unused for a non-recursion (leaf) region.
-    pub unwind: *mut JitUnwind,
-    /// Optional process-aware BIF context for process-op regions.
-    pub process_ctx: *mut std::ffi::c_void,
-    /// Immutable bindings used by this generated code body.
-    pub code_ctx: *const crate::context::JitCodeCtx,
-}
-
-#[cfg(feature = "unsafe-jit")]
-type JitUnwind = Vec<dreamvm_interp::UnwoundFrame>;
-#[cfg(not(feature = "unsafe-jit"))]
-type JitUnwind = std::ffi::c_void;
+//! The `ctx` argument is the entry's immutable `*const JitCodeCtx` cast to
+//! `u64`. Call-scoped module, BIF, unwind, and process services live in
+//! `JitFrame`; shims that need them read the frame instead of the reusable code
+//! binding.
 
 // ---------------------------------------------------------------------------
 // Unsafe implementation (only compiled with the `unsafe-jit` feature)
@@ -89,7 +52,6 @@ mod shims_impl {
         JITFRAME_PROCESS_STEP_WAIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT, JITFRAME_UNWIND, JitFrame,
         X_REG_COUNT,
     };
-    use crate::shims::ShimCtx;
 
     // -----------------------------------------------------------------------
     // Internal helpers (safe wrappers over raw pointer access)
@@ -270,16 +232,8 @@ mod shims_impl {
     ///
     /// # Safety
     ///
-    /// `frame` and `ctx_ptr` must be valid for the duration of the JIT call.
-    unsafe fn spill_frame_to_unwind(
-        frame: *mut JitFrame,
-        ctx_ptr: u64,
-        resume_ip: usize,
-        len: usize,
-    ) {
-        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT
-        // execution; `unwind` points at the `execute_jit`-owned Vec.
-        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
+    /// `frame` must be valid for the duration of the JIT call.
+    unsafe fn spill_frame_to_unwind(frame: *mut JitFrame, resume_ip: usize, len: usize) {
         // SAFETY: frame is valid; y_regs points at a live Vec<Term> buffer.
         let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
         let base = y_len.saturating_sub(len);
@@ -297,9 +251,9 @@ mod shims_impl {
             (*frame).y_len = base;
             (*frame).stack_words = (*frame).stack_words.saturating_sub(len.saturating_add(1));
         }
-        // SAFETY: ctx.unwind points at the execute_jit-owned Vec, valid for the
+        // SAFETY: frame.unwind points at the execute_jit-owned Vec, valid for the
         // duration of the call.
-        let unwind = unsafe { &mut *ctx.unwind };
+        let unwind = unsafe { &mut *(*frame).unwind };
         unwind.push(dreamvm_interp::UnwoundFrame { resume_ip, y_frame });
     }
 
@@ -673,13 +627,13 @@ mod shims_impl {
     /// owns it after reconstruction.
     pub extern "C" fn shim_spill_frame(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         resume_ip: u64,
         len: u64,
         _unused: u64,
     ) -> u64 {
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
-        unsafe { spill_frame_to_unwind(frame, ctx_ptr, resume_ip as usize, len as usize) };
+        // SAFETY: frame is valid by the shim ABI.
+        unsafe { spill_frame_to_unwind(frame, resume_ip as usize, len as usize) };
         0
     }
 
@@ -691,21 +645,21 @@ mod shims_impl {
     /// current activation, leaving continuation draining to generated code.
     pub extern "C" fn shim_typed_current_spill(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         x0: u64,
         y0: u64,
         packed: u64,
     ) -> u64 {
         let resume_ip = (packed >> 32) as usize;
         let y_len = (packed & 0xffff_ffff) as usize;
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
             x_write_int(frame, 0, x0 as i64);
             (*frame).y_len = y_len;
             if y_len > 0 {
                 y_write_int(frame, 0, y0 as i64);
             }
-            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, y_len);
+            spill_frame_to_unwind(frame, resume_ip, y_len);
         }
         0
     }
@@ -717,14 +671,14 @@ mod shims_impl {
     /// the frame-less continuation, and returns `JITFRAME_UNWIND` directly.
     pub extern "C" fn shim_raw_tail_unwind(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         raw0: u64,
         raw1: u64,
         packed: u64,
     ) -> u64 {
         let resume_ip = (packed >> 32) as usize;
         let arity = (packed & 0xffff_ffff) as usize;
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
             if arity > 0 {
                 x_write_int(frame, 0, raw0 as i64);
@@ -732,14 +686,13 @@ mod shims_impl {
             if arity > 1 {
                 x_write_int(frame, 1, raw1 as i64);
             }
-            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, 0);
+            spill_frame_to_unwind(frame, resume_ip, 0);
         }
         u64::from(JITFRAME_UNWIND)
     }
 
     unsafe fn spill_process_exit(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
         packed: u64,
         step_tag: u32,
         timeout_ip: usize,
@@ -747,13 +700,13 @@ mod shims_impl {
     ) {
         let resume_ip = (packed >> 32) as usize;
         let y_len = (packed & 0xffff_ffff) as usize;
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
             (*frame).process_resume_ip = resume_ip;
             (*frame).process_step_tag = step_tag;
             (*frame).process_timeout_ip = timeout_ip;
             (*frame).process_timeout_ms = timeout_ms;
-            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, y_len);
+            spill_frame_to_unwind(frame, resume_ip, y_len);
         }
     }
 
@@ -762,14 +715,14 @@ mod shims_impl {
     /// `packed` stores `(resume_ip << 32) | y_len`.
     pub extern "C" fn shim_process_exit_continue(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         packed: u64,
         _unused0: u64,
         _unused1: u64,
     ) -> u64 {
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
-            spill_process_exit(frame, ctx_ptr, packed, JITFRAME_PROCESS_STEP_CONTINUE, 0, 0);
+            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_CONTINUE, 0, 0);
         }
         u64::from(JITFRAME_PROCESS_EXIT)
     }
@@ -779,14 +732,14 @@ mod shims_impl {
     /// `packed` stores `(resume_ip << 32) | y_len`.
     pub extern "C" fn shim_process_exit_wait(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         packed: u64,
         _unused0: u64,
         _unused1: u64,
     ) -> u64 {
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
-            spill_process_exit(frame, ctx_ptr, packed, JITFRAME_PROCESS_STEP_WAIT, 0, 0);
+            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_WAIT, 0, 0);
         }
         u64::from(JITFRAME_PROCESS_EXIT)
     }
@@ -797,16 +750,15 @@ mod shims_impl {
     /// module-level timeout instruction and `timeout_ms` is relative.
     pub extern "C" fn shim_process_exit_wait_timeout(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         packed: u64,
         timeout_ip: u64,
         timeout_ms: u64,
     ) -> u64 {
-        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        // SAFETY: frame is valid by the shim ABI.
         unsafe {
             spill_process_exit(
                 frame,
-                ctx_ptr,
                 packed,
                 JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
                 timeout_ip as usize,
@@ -816,17 +768,17 @@ mod shims_impl {
         u64::from(JITFRAME_PROCESS_EXIT)
     }
 
-    unsafe fn process_ctx_from_shim<'a>(
-        ctx_ptr: u64,
+    unsafe fn process_ctx_from_frame<'a>(
+        frame: *mut JitFrame,
     ) -> Option<&'a mut dreamvm_interp::ProcessBifCtx<'a>> {
-        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT execution.
-        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
-        if ctx.process_ctx.is_null() {
+        // SAFETY: frame is valid for the duration of JIT execution.
+        let process_ctx = unsafe { (*frame).process_ctx };
+        if process_ctx.is_null() {
             return None;
         }
         // SAFETY: process_ctx is installed by execute_jit for the duration of
         // the native call and points at the scheduler-owned ProcessBifCtx.
-        Some(unsafe { &mut *(ctx.process_ctx as *mut dreamvm_interp::ProcessBifCtx<'a>) })
+        Some(unsafe { &mut *(process_ctx as *mut dreamvm_interp::ProcessBifCtx<'a>) })
     }
 
     unsafe fn set_frame_interp_error(frame: *mut JitFrame, err: dreamvm_interp::InterpError) {
@@ -855,13 +807,13 @@ mod shims_impl {
     /// empty, and 2 when `frame.status` was set to exception or deopt.
     pub extern "C" fn shim_process_loop_rec_peek(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         dst: u64,
         _unused0: u64,
         _unused1: u64,
     ) -> u64 {
-        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
-        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+        // SAFETY: frame is valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_frame(frame) }) else {
             unsafe {
                 (*frame).status = JITFRAME_DEOPT;
             }
@@ -888,13 +840,13 @@ mod shims_impl {
     /// deopt. Reduction charging stays in generated code.
     pub extern "C" fn shim_process_loop_rec_end(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         _unused0: u64,
         _unused1: u64,
         _unused2: u64,
     ) -> u64 {
-        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
-        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+        // SAFETY: frame is valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_frame(frame) }) else {
             unsafe {
                 (*frame).status = JITFRAME_DEOPT;
             }
@@ -917,13 +869,13 @@ mod shims_impl {
     /// code exits at the current instruction and the interpreter executes `Send`.
     pub extern "C" fn shim_process_send(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         _unused0: u64,
         _unused1: u64,
         _unused2: u64,
     ) -> u64 {
-        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
-        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+        // SAFETY: frame is valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_frame(frame) }) else {
             unsafe {
                 (*frame).status = JITFRAME_DEOPT;
             }
@@ -949,13 +901,13 @@ mod shims_impl {
     /// interpreter path.
     pub extern "C" fn shim_process_remove_message(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         _unused0: u64,
         _unused1: u64,
         _unused2: u64,
     ) -> u64 {
-        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
-        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+        // SAFETY: frame is valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_frame(frame) }) else {
             unsafe {
                 (*frame).status = JITFRAME_DEOPT;
             }
@@ -980,13 +932,13 @@ mod shims_impl {
     /// prelude succeeds.
     pub extern "C" fn shim_process_wait_drain(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         _unused0: u64,
         _unused1: u64,
         _unused2: u64,
     ) -> u64 {
-        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
-        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+        // SAFETY: frame is valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_frame(frame) }) else {
             unsafe {
                 (*frame).status = JITFRAME_DEOPT;
             }
@@ -1022,7 +974,7 @@ mod shims_impl {
     /// In both cases return 1 to signal the failure branch.
     pub extern "C" fn shim_bif2(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         bif_raw: u64,
         ab_packed: u64,
         dst_raw: u64,
@@ -1032,9 +984,8 @@ mod shims_impl {
         let dst = (dst_raw & 0xffff) as usize;
         let guarded = (dst_raw >> 16) != 0;
         let bif_ref = BifRef::new(bif_raw as u32);
-        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT execution.
-        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
-        let bif_table = unsafe { &*ctx.bif_table };
+        // SAFETY: the entry installed a live BIF table in the call-scoped frame.
+        let bif_table = unsafe { &*(*frame).bif_table };
 
         // SAFETY: frame is valid.
         let a = unsafe { x_read(frame, a_idx) };
@@ -1139,7 +1090,7 @@ mod shims_impl {
     /// Same guarded semantics as `shim_bif2`.
     pub extern "C" fn shim_bif1(
         frame: *mut JitFrame,
-        ctx_ptr: u64,
+        _code_ctx: u64,
         bif_raw: u64,
         a_idx: u64,
         dst_raw: u64,
@@ -1147,9 +1098,8 @@ mod shims_impl {
         let dst = (dst_raw & 0xffff) as usize;
         let guarded = (dst_raw >> 16) != 0;
         let bif_ref = BifRef::new(bif_raw as u32);
-        // SAFETY: ctx_ptr is valid.
-        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
-        let bif_table = unsafe { &*ctx.bif_table };
+        // SAFETY: the entry installed a live BIF table in the call-scoped frame.
+        let bif_table = unsafe { &*(*frame).bif_table };
 
         // SAFETY: frame is valid.
         let a = unsafe { x_read(frame, a_idx as usize) };
@@ -1227,7 +1177,7 @@ mod shims_impl {
     /// interpreter re-run raises through the canonical `CallExt` stacktrace path.
     pub extern "C" fn shim_append_call_ext(
         frame: *mut JitFrame,
-        _ctx_ptr: u64,
+        _code_ctx: u64,
         _unused0: u64,
         _unused1: u64,
         _unused2: u64,
@@ -1268,7 +1218,7 @@ mod shims_impl {
     /// the interpreter re-run raises through the canonical `CallExt` path.
     pub extern "C" fn shim_append_nil_rhs_x(
         frame: *mut JitFrame,
-        _ctx_ptr: u64,
+        _code_ctx: u64,
         src_x: u64,
         _unused1: u64,
         _unused2: u64,
@@ -1313,7 +1263,7 @@ mod shims_impl {
     /// extra guard against unexpected register changes inside the same frame.
     pub extern "C" fn shim_append_nil_rhs_cached_x(
         frame: *mut JitFrame,
-        _ctx_ptr: u64,
+        _code_ctx: u64,
         src_x: u64,
         _unused1: u64,
         _unused2: u64,
@@ -2770,11 +2720,11 @@ mod shims_impl {
     /// for a wildcard scope (any other atom -- the executing module name),
     /// accessible iff exported OR defined in the current module. Mirrors
     /// `op_is_record_accessible`; the current-module name comes from
-    /// `ShimCtx.module` (the live `DreamModule`), exactly the `module.name` the
+    /// `JitFrame.module` (the live `DreamModule`), exactly the `module.name` the
     /// interpreter reads.
     pub extern "C" fn shim_is_record_accessible(
         frame: *mut JitFrame,
-        ctx: u64,
+        _code_ctx: u64,
         rec_enc: u64,
         scope_enc: u64,
         _unused: u64,
@@ -2791,11 +2741,9 @@ mod shims_impl {
             record.is_exported
         } else {
             // Wildcard (`auto_local`): accessible if exported OR defined in the
-            // executing module. Read the current module name from ShimCtx.
-            let ctx = ctx as *const ShimCtx;
-            // SAFETY: `ctx` is the `*const ShimCtx` `execute_jit` passed; its
-            // `module` points to the live `DreamModule` for the whole JIT call.
-            let module = unsafe { &*(*ctx).module };
+            // SAFETY: frame.module points to the executing `DreamModule` for
+            // the whole native call.
+            let module = unsafe { &*(*frame).module };
             record.is_exported || record.module == module.name
         };
         u64::from(accessible)
@@ -2885,7 +2833,7 @@ mod shims_impl {
     /// `packed = (count << 32) | dst_idx`; `idsrc_ptr` -> `[id_enc, src_enc]`.
     pub extern "C" fn shim_put_record(
         frame: *mut JitFrame,
-        ctx: u64,
+        _code_ctx: u64,
         updates_ptr: u64,
         packed: u64,
         idsrc_ptr: u64,
@@ -2922,12 +2870,11 @@ mod shims_impl {
 
         let build = if src_term.is_nil() {
             // CREATE path. The record definition + executing module name come from
-            // the live `DreamModule` in `ShimCtx` (as `shim_is_record_accessible`
+            // the live `DreamModule` in `JitFrame` (as `shim_is_record_accessible`
             // does).
-            let ctx = ctx as *const ShimCtx;
-            // SAFETY: `ctx` is the `*const ShimCtx` `execute_jit` passed; its
-            // `module` points to the live `DreamModule` for the whole JIT call.
-            let module = unsafe { &*(*ctx).module };
+            // SAFETY: frame.module points to the executing `DreamModule` for
+            // the whole native call.
+            let module = unsafe { &*(*frame).module };
             let Some((rec_module, rec_name, is_external)) =
                 dreamvm_interp::classify_record_id(&id_term, &module.name)
             else {
@@ -3287,12 +3234,18 @@ mod tests {
     };
 
     use super::{
-        ShimCtx, shim_bif1, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout,
-        shim_store_bool, shim_store_int,
+        shim_bif1, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool,
+        shim_store_int,
     };
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {
+            header: JitFrame::abi_header(),
+            bif_table: ptr::null(),
+            module: ptr::null(),
+            call_stack: ptr::null_mut(),
+            unwind: ptr::null_mut(),
+            process_ctx: ptr::null_mut(),
             x_regs: x_regs.as_mut_ptr(),
             y_regs: ptr::null_mut(),
             y_len: 0,
@@ -3408,22 +3361,10 @@ mod tests {
             .fold(Term::nil(), |tail, n| Term::cons(Term::int(n), tail));
         let mut frame = frame_for(&mut x);
         let mut unwind = Vec::new();
-        let ctx = ShimCtx {
-            bif_table: &bif_table,
-            module: ptr::null(),
-            call_stack: ptr::null_mut(),
-            unwind: &mut unwind,
-            process_ctx: ptr::null_mut(),
-            code_ctx: ptr::null(),
-        };
+        frame.bif_table = &bif_table;
+        frame.unwind = &mut unwind;
 
-        let status = shim_bif1(
-            &mut frame,
-            &ctx as *const ShimCtx as u64,
-            u64::from(length.index()),
-            0,
-            1,
-        );
+        let status = shim_bif1(&mut frame, 0, u64::from(length.index()), 0, 1);
 
         assert_eq!(status, 0);
         assert_eq!(x[1], Term::int(32));
@@ -3518,23 +3459,10 @@ mod tests {
         let mut x = vec![Term::nil(); X_REG_COUNT];
         let mut frame = frame_for(&mut x);
         let mut unwind = Vec::new();
-        let ctx = ShimCtx {
-            bif_table: ptr::null(),
-            module: ptr::null(),
-            call_stack: ptr::null_mut(),
-            unwind: &mut unwind,
-            process_ctx: ptr::null_mut(),
-            code_ctx: ptr::null(),
-        };
+        frame.unwind = &mut unwind;
 
         let packed = 123_u64 << 32;
-        let status = shim_process_exit_wait_timeout(
-            &mut frame,
-            &ctx as *const ShimCtx as u64,
-            packed,
-            456,
-            789,
-        );
+        let status = shim_process_exit_wait_timeout(&mut frame, 0, packed, 456, 789);
 
         assert_eq!(status, u64::from(JITFRAME_PROCESS_EXIT));
         assert_eq!(frame.process_resume_ip, 123);

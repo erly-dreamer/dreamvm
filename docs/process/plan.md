@@ -120,11 +120,12 @@ static-link target contract; it does not yet emit, link, register, or execute
 an artifact and is not a public capability. Shared Cranelift declaration,
 definition, and lowering are now backend-neutral; JIT builder setup,
 finalization, pointer extraction, poison handling, dispatch, and invocation
-remain in the JIT adapter. The first binding slice now gives `ShimCtx` an
-ABI-headed immutable code/runtime context and resolves code-load epochs and
-dispatch slots through it, with deterministic slot ordinals and compiled-code
-ownership. Pinned literal/table addresses, helper imports, and the current
-frame layout remain blockers before object emission. Runtime JIT state now uses
+remain in the JIT adapter. ABI-headed private frame, code, and runtime layouts
+now use the durable two-pointer native entry directly. Code-load epochs and
+dispatch slots resolve through the immutable code binding, with deterministic
+slot ordinals and compiled-code ownership; call-scoped BIF, module, unwind, and
+process services live in the frame. Pinned literal/table addresses and helper
+imports remain blockers before object emission. Runtime JIT state now uses
 exact raw source identity or a process-local synthetic discriminator, and only
 the live generation may publish through the current-code MFA dispatch slot;
 committed old/current real-BEAM coverage pins concurrent post-reload warming.

@@ -3120,7 +3120,7 @@ fn is_record_accessible_equivalence() {
     // A visibility guard. scope == `external`: accessible iff exported. Wildcard
     // scope (the executing module name): accessible iff exported OR defined in
     // the current module. JIT == interp (mirrors `op_is_record_accessible`; the
-    // current-module name is read from ShimCtx, which is the module the harness
+    // current-module name is read from JitFrame, which is the module the harness
     // runs, here "irac_mod").
     let table = AtomTable::default();
     let bif = BifTable::new();

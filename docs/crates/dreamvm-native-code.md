@@ -49,9 +49,10 @@ compile or execute code.
 
 ### Deferred (with engineering reason)
 
-- Concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields wait for the
-  compiler refactor that replaces every embedded process address. Defining
-  fields before that proof would freeze an incomplete ABI.
+- Public concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields remain
+  opaque. The JIT now proves private ABI-headed concrete layouts and invokes
+  them through the shared two-pointer entry, but publishing those fields before
+  literal and helper binding is complete would freeze an incomplete ABI.
 - A submitted link-time registry waits for the generated-build consumer that
   can test archive retention, duplicate handling, and dead stripping end to
   end. This crate supplies only inert descriptors meanwhile.

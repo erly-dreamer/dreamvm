@@ -11,7 +11,7 @@
 //! caller.
 //!
 //! The entry word always holds a callable address with the generated-function
-//! ABI (`extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`):
+//! ABI (`unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`):
 //!
 //! - a compiled native entry (`JITModule::get_finalized_function`), installed
 //!   when the callee compiles as `ext_callable`; or
@@ -58,19 +58,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dreamvm_native_code::{CodeCtx, NativeFrame};
 use dreamvm_term::AtomIndex;
 
 use crate::frame::JITFRAME_DEOPT;
 
 /// The generated-function ABI shared by compiled entries and the trampoline.
 ///
-/// The pointer params are `*mut JitFrame` / `*const ShimCtx` at every real
-/// entry; they are spelled as opaque pointers here because `ShimCtx` is
-/// compiled only under `unsafe-jit` while slots (and the trampoline address
-/// they hold) exist in every build. `extern "C"` pointer parameters are
-/// ABI-identical regardless of pointee type, and the trampoline never
-/// dereferences either argument.
-type DispatchEntryFn = extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void) -> i64;
+/// The opaque pointer types are shared with persistent native artifacts. The
+/// JIT validates reusable bindings when it constructs them, initializes the
+/// call-scoped frame header at invocation, and casts both private layouts at
+/// that seam. The trampoline never dereferences either argument.
+type DispatchEntryFn = unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64;
 
 /// Count of interpreter-trampoline entries taken through a dispatch slot, in
 /// this process. Diagnostic only (tests prove a not-yet-compiled callee
@@ -97,12 +96,9 @@ pub fn dispatch_trampoline_hits() -> u64 {
 ///
 /// The frame and ctx are deliberately untouched: no shim call, no register
 /// traffic, no cleanup obligations.
-extern "C" fn dispatch_trampoline(
-    _frame: *mut core::ffi::c_void,
-    _ctx: *const core::ffi::c_void,
-) -> i64 {
+extern "C" fn dispatch_trampoline(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
     TRAMPOLINE_HITS.fetch_add(1, Ordering::Relaxed);
-    i64::from(JITFRAME_DEOPT)
+    u64::from(JITFRAME_DEOPT)
 }
 
 fn trampoline_addr() -> u64 {
