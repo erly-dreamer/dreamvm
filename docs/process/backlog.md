@@ -346,11 +346,35 @@ first, and then rebuild DREAM against the result.
 ### Correctness and parity work
 
 - **Crypto `notsup` audit.** Check every intentional absence against the
-  pinned OTP build. The optional OpenSSL backend covers SRP, X448, RSA X9.31,
-  DSS, Ed448, and brainpool/binary curves. SRP remains out of the default build
-  until a mature runtime-sized constant-time Rust modular-exponentiation
-  backend exists. Keep SLH-DSA under its separate dependency trigger and the
-  optional-backend boundary established by ADRs 0026 and 0027.
+  pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
+  crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and
+  brainpool/binary curves. SRP remains out of the default build until a mature
+  runtime-sized constant-time Rust modular-exponentiation backend exists. Ed448
+  stays on the OpenSSL backend until a stable (non-pre-release) safe RFC8032
+  Ed448 signing crate exists (`ed448-goldilocks` 0.14.x is still pre-release).
+  Keep SLH-DSA under its separate dependency trigger and the optional-backend
+  boundary established by ADRs 0026 and 0027.
+- **TLS post-handshake control substrate (Design A).** `ssl:export_key_materials/4`
+  (RFC5705 -- RADIUS/EAP, WebRTC, token binding), `update_keys/2`, canonical
+  `prf/5`, and the staged handshake (`handshake_continue/cancel`,
+  `{handshake, hello}`) all need the live rustls `Connection` after the
+  handshake. rustls 0.23.40 exposes the right primitives
+  (`ConnectionCommon::export_keying_material`, correct for TLS1.2/1.3, and
+  `refresh_traffic_keys`); the blocker is DREAM-side. At handshake completion
+  the `tokio_rustls` stream is consumed by `tokio::io::split` and, in active
+  mode, a detached reader task owns the read half (`resource.rs:~1113`), so no
+  `&Connection`/`&mut Connection` is reachable for a control BIF. **Design A:**
+  reader-mediated control path -- the reader owns the unsplit stream and services
+  export/update/refresh requests over a channel between reads (a `select!` over
+  the control channel alongside the read, mirroring the existing shutdown-notify
+  select), preserving the non-blocking recv/send property. Refresh mutates and
+  must then drive a flush so the `KeyUpdate` reaches the wire. (Design B --
+  KeyLog + hand-rolled exporter -- was rejected: duplicates rustls, has a TLS1.2
+  `server_random` export gap, and does nothing for `update_keys`.) Staged
+  handshake rides the same substrate; `sni_fun` already pauses at ClientHello on
+  the VM (`verify_fun.rs` / `tls.rs:~2088`) as partial precedent. This is an
+  ADDRESS-on-its-own-merits parity item, not consumer-gated; see
+  `otp-parity-gaps.md`.
 - **Argon2 direct-MFA version edge.** The reference C NIF accepts any `u32`
   version and includes it in the Argon2 initial hash. RustCrypto 0.5 models
   only versions 16 and 19. DREAM is exact for those versions (the package

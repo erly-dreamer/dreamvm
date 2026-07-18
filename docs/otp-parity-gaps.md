@@ -84,7 +84,7 @@ and commit, not here.
 | ODBC (`odbc:connect` -> `undef`) | (no crate) | needs the `odbcserver` C **port program** (not a NIF) | Enterprise DB-via-ODBC (MSSQL/Oracle/DB2). Buildable as a native port over unixODBC / the Rust `odbc-api` crate. Not consumer-gate-able. |
 | `global:trans` distributed application takeover | `backlog.md` "Triggered" | deferred "when a rolling-upgrade workflow needs it" | Standard `{distributed, App}` failover/takeover. |
 | Common Test breadth (`ct_peer`/`ct_master`, hooks, cover, event handlers) | `backlog.md` "Triggered" | deferred "when those workflows become release requirements" | CT is a first-class framework real projects run. (Core CT auto-loads; verify + extend.) |
-| Crypto exotic tail: SLH-DSA(*), Ed448, X448, brainpool + binary-field EC curves, DSS | `dreamvm-bif-crypto`; ADR 0026 | `notsup` | **X448 moves to the safe-Rust default** (stable `x448` 0.6.0 meets the recorded maturity bar). **Ed448 does NOT**: the only pure-Rust RFC8032 signing crate is `ed448-goldilocks 0.14.0-pre.15` (pre-release; stable 0.9 has no signing API), which fails the crypto maturity bar recorded in `Cargo.toml` (security crypto = stable, non-RC/non-pre) and ADR 0026. Ed448 stays on **c-openssl** -- default-on in the shipped binary, so `crypto:sign(eddsa,ed448)` works out of the box; only `--no-default-features`/`dreamvm-native` safe-default keep it `notsup` until a stable backend ships. SLH-DSA(*) has no mature safe backend -> DEFERRED. brainpool/binary-curve/DSS tail is the c-openssl FEATURE-FLAG. |
+| Crypto exotic tail: SLH-DSA(*), Ed448, brainpool + binary-field EC curves, DSS | `dreamvm-bif-crypto`; ADR 0026 | `notsup` | **X448 -> DONE** (landed `b261f6986`: stable `x448` 0.6.0 in the safe-Rust default build, differential-locked on default features via `x448_oracle.rs` KATs). **Ed448 does NOT** move: the only pure-Rust RFC8032 signing crate is `ed448-goldilocks 0.14.0-pre.15` (pre-release; stable 0.9 has no signing API), which fails the crypto maturity bar recorded in `Cargo.toml` (security crypto = stable, non-RC/non-pre) and ADR 0026. Ed448 stays on **c-openssl** -- default-on in the shipped binary, so `crypto:sign(eddsa,ed448)` works out of the box; only `--no-default-features`/`dreamvm-native` safe-default keep it `notsup` until a stable backend ships. SLH-DSA(*) has no mature safe backend -> DEFERRED. brainpool/binary-curve/DSS tail is the c-openssl FEATURE-FLAG. |
 | `rand` seeded sequences not bit-identical to OTP `exsss`/`exsp`/`exro928ss` | `dreamvm-bif-erlang` (Xoshiro256++ backing) | different draws for the same seed | Silent parity break for anyone pinning an algorithm for reproducibility (recorded-seed property tests, deterministic shuffles). OTP's generators are documented deterministic algorithms, portable to Rust -- not a technical wall. Port the three so seeded draws match C BEAM byte-for-byte. Medium effort. |
 | Store-only socket options (accepted, no kernel effect) | `dreamvm-bif-inet` (`prim_socket`/`inet`/`gen_udp` rows: "several accepted inet options remain store-only") | option is accepted then silently has no effect | **Worse than `notsup`** -- a divergence with no error, the exact "user hits it and silently walks away" failure mode. Needs a dedicated option-faithfulness pass: apply-or-reject every option, never accept-and-ignore. |
 
@@ -187,14 +187,11 @@ internal observability -- `runnable_ports`, lock counting, DTrace/SystemTap
 
 ## STALE-DOC / not-actually-gaps -- cleanup, no behaviour change
 
-Most rows landed (`b009a6dd2`): compat-matrix `dets`/`erlang:error/3`/`bs_get_integer2`
+All landed. Row cleanup (`b009a6dd2`): compat-matrix `dets`/`erlang:error/3`/`bs_get_integer2`
 rows, the `system_info` ns `TODO(F6)` comment, the distribution "at v0.3" ETF label,
 the ETS ordered_set concat comment, and the asn1 `decode_per`/`encode_per` reason.
-Remaining:
-
-- **`verify_fun`/`sni_fun`** ARE implemented (a stale "defers ... verify_fun"
-  note at `tls.rs:4346` is scoped to the reuse-session bridge only). *Owned by the
-  crypto/ssl lane (it owns `dreamvm-bif-ssl`); folds in with its ssl commit.*
+The `tls.rs:4346` `verify_fun`/`sni_fun` stale note landed (`b876dda59`) -- both are
+implemented (verify_fun.rs; sni_fun pauses at ClientHello and applies the fun on the VM).
 
 ## Structural recommendation -- CLOSED (`a7b46a47a`)
 
