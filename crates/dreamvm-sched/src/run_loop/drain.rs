@@ -950,7 +950,7 @@ impl Scheduler {
             .get_task(pid)
             .map(|t| t.interp.hibernating)
             .unwrap_or(false);
-        let (gc_info, live_reductions) = match self.kernel.table.get(pid) {
+        let (gc_info, live_reductions, sensitive) = match self.kernel.table.get(pid) {
             Some(p) => {
                 let gc = p.gc_info_snapshot();
                 // Live reductions: cumulative folded counter + in-flight spend
@@ -966,9 +966,13 @@ impl Scheduler {
                             .max(0) as u64
                     })
                     .unwrap_or(0);
-                (Some(gc), Some(p.reductions.saturating_add(in_flight)))
+                (
+                    Some(gc),
+                    Some(p.reductions.saturating_add(in_flight)),
+                    p.flags.sensitive,
+                )
             }
-            None => (None, None),
+            None => (None, None, false),
         };
 
         match self.pool.get_task(pid) {
@@ -979,6 +983,7 @@ impl Scheduler {
                 gc_info.as_ref(),
                 live_reductions,
                 hibernated,
+                sensitive,
             ),
             // No saved task: frame-less fallback (same as the task-less reaper).
             None => Self::frameless_introspect_reply(items),

@@ -312,7 +312,13 @@ fn maybe_emit_call_trace(
         let Some(proc) = table.get(current_pid) else {
             return CallTraceDecision::suppress();
         };
-        (proc.flags.trace_flags, proc.flags.tracer.clone())
+        // `effective_trace_flags` masks to zero for a `sensitive` process, so
+        // call tracing (and call/return-trace emission) is suppressed exactly
+        // as OTP suppresses it when `all_trace_flags` collapses to `F_SENSITIVE`.
+        (
+            proc.flags.effective_trace_flags(),
+            proc.flags.tracer.clone(),
+        )
     };
 
     if trace_flags & TRACE_CALLS == 0 {
@@ -19745,6 +19751,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let in_flight = (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
             reds.saturating_add(in_flight)
         });
+        let sensitive = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+            .is_some_and(|p| p.flags.sensitive);
         process_info_self_exec_state(
             key,
             &ExecStateSnapshot {
@@ -19756,6 +19767,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 catch_depth: self.process.catch_stack.len(),
                 gc_info: gc_info.as_ref(),
                 live_reductions,
+                sensitive,
             },
         )
     }
@@ -19883,15 +19895,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // GC counters (`garbage_collection_info` needs the heap; the rest of the
         // exec-state keys ignore it). The interp threads `y_top` for the one
         // layer-7 element (`stack_size`).
-        let (parked, gc_info, proc_reductions): (Vec<dreamvm_process::PendingIntrospect>, _, u64) =
-            match ctx.table.get_mut(&self_erl) {
-                Some(p) if !p.pending_introspect_is_empty() => {
-                    let gc = p.gc_info_snapshot();
-                    let reds = p.reductions;
-                    (p.drain_pending_introspect(), gc, reds)
-                }
-                _ => return,
-            };
+        let (parked, gc_info, proc_reductions, sensitive): (
+            Vec<dreamvm_process::PendingIntrospect>,
+            _,
+            u64,
+            bool,
+        ) = match ctx.table.get_mut(&self_erl) {
+            Some(p) if !p.pending_introspect_is_empty() => {
+                let gc = p.gc_info_snapshot();
+                let reds = p.reductions;
+                let sensitive = p.flags.sensitive;
+                (p.drain_pending_introspect(), gc, reds, sensitive)
+            }
+            _ => return,
+        };
         let live_reductions = {
             let in_flight = (P::SLOT_BUDGET as i64 - process.fcalls as i64).max(0) as u64;
             Some(proc_reductions.saturating_add(in_flight))
@@ -19905,6 +19922,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             catch_depth: process.catch_stack.len(),
             gc_info: Some(&gc_info),
             live_reductions,
+            sensitive,
         };
         let mut scan_reductions = 0u32;
         for req in parked {
@@ -30225,6 +30243,11 @@ struct ExecStateSnapshot<'a> {
     /// a size-proportional BIF charges hundreds of reductions mid-slot that an
     /// unbracketed self-read would miss). `None` for constructed-unit dispatch.
     live_reductions: Option<u64>,
+    /// Whether the target carries the `sensitive` process flag. When set, the
+    /// `dictionary` and `{dictionary, Key}` reads are scrubbed to `[]` /
+    /// `undefined`, matching OTP's `ERTS_IS_PROC_SENSITIVE(rp)` guard in
+    /// `erl_bif_info.c` (`ERTS_PI_IX_DICTIONARY` / `ERTS_PI_IX_DICTIONARY_LOOKUP`).
+    sensitive: bool,
 }
 
 fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Option<Term> {
@@ -30237,6 +30260,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
         catch_depth,
         gc_info,
         live_reductions,
+        sensitive,
     } = *state;
     // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
     // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
@@ -30258,16 +30282,27 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
                 // Linear scan -- same algorithm as `ProcessImpl::pdict_get`.
                 // OTP `erts_pd_hash_get` uses a hash table; DREAM uses a Vec.
                 // The semantics are identical: `undefined` when absent.
-                let val = pdict
-                    .iter()
-                    .find(|(k, _)| k.cmp_equiv_eq(lookup_key))
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| {
-                        Term::atom(
-                            EAtom::from_utf8(b"undefined")
-                                .expect("undefined is a valid ASCII atom"),
-                        )
-                    });
+                //
+                // The `sensitive` flag scrubs the lookup to `undefined`
+                // regardless of the key's presence, matching OTP's
+                // `ERTS_PI_IX_DICTIONARY_LOOKUP` guard
+                // (`(ERTS_IS_PROC_SENSITIVE(rp)) ? am_undefined : ...`).
+                let val = if sensitive {
+                    Term::atom(
+                        EAtom::from_utf8(b"undefined").expect("undefined is a valid ASCII atom"),
+                    )
+                } else {
+                    pdict
+                        .iter()
+                        .find(|(k, _)| k.cmp_equiv_eq(lookup_key))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| {
+                            Term::atom(
+                                EAtom::from_utf8(b"undefined")
+                                    .expect("undefined is a valid ASCII atom"),
+                            )
+                        })
+                };
                 // Result is `{{dictionary, LookupKey}, Value}` -- the outer
                 // 2-tuple wraps the 2-tuple key per the ALWAYS_WRAP contract
                 // used in the list-form loop in `bif_process_info_inner`.
@@ -30342,10 +30377,15 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             //
             // OTP source: `erl_bif_info.c` `ERTS_PI_IX_DICTIONARY` reads
             // `rp->dictionary` and returns the elements as a list of `{K, V}` tuples.
+            //
+            // The `sensitive` flag scrubs the whole dictionary to `[]`, matching
+            // OTP's `if (!rp->dictionary || (ERTS_IS_PROC_SENSITIVE(rp)))` guard.
             let mut list = Term::nil();
-            for (k, v) in pdict.iter().rev() {
-                let pair = Term::tuple(vec![k.clone(), v.clone()]);
-                list = Term::cons(pair, list);
+            if !sensitive {
+                for (k, v) in pdict.iter().rev() {
+                    let pair = Term::tuple(vec![k.clone(), v.clone()]);
+                    list = Term::cons(pair, list);
+                }
             }
             Some(Term::tuple(vec![key.clone(), list]))
         }
@@ -30906,6 +30946,7 @@ pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
     gc_info: Option<&dreamvm_process::GcInfoSnapshot>,
     live_reductions: Option<u64>,
     hibernated: bool,
+    sensitive: bool,
 ) -> Term {
     // Non-destructive resolution of the running module: prefer the persisted
     // cross-module dispatch module (the module the process was actually
@@ -30925,6 +30966,7 @@ pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
         catch_depth: interp.catch_stack.len(),
         gc_info,
         live_reductions,
+        sensitive,
     };
 
     serve_introspect_items_hibernate_aware(items, &state, hibernated)

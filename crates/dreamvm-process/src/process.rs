@@ -1006,8 +1006,18 @@ pub struct ProcessFlags {
 
     /// `process_flag(sensitive, Bool)` per-process flag.
     ///
-    /// DREAM stores and reports this value, but does not yet suppress tracing
-    /// for sensitive processes.
+    /// APPLIED (not merely stored): a sensitive process emits no trace events
+    /// and its `process_info` payload reads are scrubbed, matching OTP.
+    /// - Tracing: [`ProcessFlags::effective_trace_flags`] masks the summed trace
+    ///   flags to zero at every emission gate (send / receive / call / spawn /
+    ///   exit / gc / `set_on_spawn` inheritance), mirroring OTP collapsing
+    ///   `all_trace_flags` to `F_SENSITIVE`.
+    /// - `process_info(P, messages)` -> `{messages, []}`;
+    ///   `process_info(P, dictionary)` -> `{dictionary, []}`;
+    ///   `process_info(P, {dictionary, Key})` -> `undefined`
+    ///   (`erl_bif_info.c` `ERTS_IS_PROC_SENSITIVE(rp)` guards). `mq_len` is not
+    ///   scrubbed. Crashdumps carry no message/stack/dictionary payloads in DREAM,
+    ///   so OTP's crashdump payload-scrub has no DREAM analogue to apply.
     ///
     /// OTP source: `erl_process.h::F_SENSITIVE`,
     /// `bif.c::process_flag_2` `am_sensitive` arm.
@@ -1761,6 +1771,26 @@ impl Default for ProcessFlags {
 }
 
 impl ProcessFlags {
+    /// The trace flags in effect after honoring the `sensitive` process flag.
+    ///
+    /// OTP's `process_flag(sensitive, true)` collapses a tracee's summed trace
+    /// flags to exactly `F_SENSITIVE` (`bif.c::process_flag_2` sets
+    /// `ERTS_P_ALL_TRACE_FLAGS(p) = F_SENSITIVE`, and `erts_sum_all_trace_flags`
+    /// keeps it that way while the flag is set). Because `F_SENSITIVE` shares no
+    /// bit with any tracee event flag (`F_TRACE_SEND`, `F_TRACE_RECEIVE`,
+    /// `F_TRACE_CALLS`, `F_TRACE_PROCS`, `F_TRACE_GC`, `F_TRACE_SO*`, ...), every
+    /// `all_trace_flags & <event>` test then reads zero -- a sensitive process
+    /// emits no trace events and propagates no `set_on_spawn` tracing to its
+    /// children. DREAM keeps the requested `trace_flags` as the canonical store
+    /// (so clearing `sensitive` restores tracing, matching OTP's re-sum) and
+    /// applies the mask at each trace *emission* gate via this accessor. Clearing
+    /// `sensitive` returns the raw flags, exactly OTP's `erts_sum_all_trace_flags`
+    /// re-computation from the per-session refs.
+    #[inline]
+    pub fn effective_trace_flags(&self) -> u32 {
+        if self.sensitive { 0 } else { self.trace_flags }
+    }
+
     /// Record a new `net_kernel:monitor_nodes(true, Opts)` subscription and
     /// return the PRIOR subscription count (the value `process_flag` reports).
     ///

@@ -5205,6 +5205,15 @@ fn bif_process_info(
     };
 
     if is_atom_named(&key, "messages") {
+        // The `sensitive` process flag scrubs the mailbox snapshot: OTP returns
+        // `{messages, []}` (and reports `mq_len` as 0 internally) for a sensitive
+        // target -- `erl_bif_info.c:1692` `ERTS_PI_IX_MESSAGES` short-circuits on
+        // `ERTS_IS_PROC_SENSITIVE(rp)`. `message_queue_len` is a SEPARATE case
+        // (`ERTS_PI_IX_MESSAGE_QUEUE_LEN`) and is NOT scrubbed, so the count stays
+        // truthful while the contents are hidden.
+        if proc.flags.sensitive {
+            return Ok(Term::tuple(vec![key, Term::nil()]));
+        }
         // Return list of messages in the mailbox.
         // `Mailbox::iter` or collecting via a drain/restore would be ideal;
         // at v0.3 we can peek without drain.

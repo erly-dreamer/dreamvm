@@ -722,7 +722,10 @@ impl Scheduler {
     }
 
     fn entry_cache_matches_process(task: &Task<LatencyPolicy>, proc: &Process) -> bool {
-        proc.flags.trace_flags == task.interp.trace_flags
+        // The interp cache holds the `sensitive`-masked effective flags (set at
+        // slot entry below), so compare against the same masked view -- otherwise
+        // a sensitive+traced process would look perpetually stale.
+        proc.flags.effective_trace_flags() == task.interp.trace_flags
             && proc.flags.save_calls_depth == task.interp.save_calls_depth
             && proc.pending_introspect_is_empty()
             && proc
@@ -1280,7 +1283,11 @@ impl Scheduler {
                     running_slot.pending_purge_scan = pending_purge.is_some();
                     running_slot.pending_hard_purge =
                         pending_purge.is_some_and(|scan| scan.is_hard);
-                    task.interp.trace_flags = proc.flags.trace_flags;
+                    // Mask by `sensitive`: the interp hot loop reads this cached
+                    // copy for its send/call trace gates, so a sensitive process
+                    // must see zero effective flags (OTP `all_trace_flags` ->
+                    // `F_SENSITIVE`, every event bit clear).
+                    task.interp.trace_flags = proc.flags.effective_trace_flags();
                     task.interp.save_calls_depth = proc.flags.save_calls_depth;
                 } else if !continuation_slot {
                     task.interp.trace_flags = 0;
@@ -2513,7 +2520,10 @@ impl Scheduler {
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
                         gc_request: p.flags.gc_request,
-                        trace_flags: p.flags.trace_flags,
+                        // Masked by `sensitive` so the `gc_minor/major` trace
+                        // events are suppressed for a sensitive process, matching
+                        // OTP's collapsed `all_trace_flags`.
+                        trace_flags: p.flags.effective_trace_flags(),
                         tracer: p.flags.tracer.clone(),
                     })
                     .unwrap_or_default();

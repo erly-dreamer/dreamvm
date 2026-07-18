@@ -4453,7 +4453,16 @@ pub fn emit_sched_event(
 #[inline]
 pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<ErlPid>) {
     match table.get(pid) {
-        Some(proc) => (proc.flags.trace_flags, proc.flags.tracer.clone()),
+        // `effective_trace_flags` honors the `sensitive` process flag: a
+        // sensitive tracee reports zero active trace flags, so every emission
+        // gate that routes through this shared chokepoint (send, receive,
+        // spawn/spawned, exit, the proc events, and `set_on_spawn` trace
+        // inheritance) suppresses just as OTP does when `all_trace_flags`
+        // collapses to `F_SENSITIVE`.
+        Some(proc) => (
+            proc.flags.effective_trace_flags(),
+            proc.flags.tracer.clone(),
+        ),
         None => (0, None),
     }
 }
