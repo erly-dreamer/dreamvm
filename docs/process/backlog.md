@@ -628,6 +628,25 @@ They are not permission to leave an observable pinned-OTP success unimplemented.
   ignored `rolling_upgrade_live_cluster` test and the crate scope name the
   acceptance shape. This is an additive cluster-wide atomic reload; OTP parity
   remains per-node load plus `sync_nodes`.
+  - Add the coordinator-side prepare timeout when wiring that driver. The
+    participant side already has its bounded-prepare net (`Phase::Prepared`
+    carries a `deadline`; `tick` self-aborts past it), but `Phase::Coordinating`
+    has no deadline and `tick` has no coordinator arm, so a participant that is
+    alive-but-silent, or a dropped `prepared` reply with no accompanying
+    nodedown, parks the coordinator in `Coordinating` forever. Recommended
+    shape: a `coordinate_timeout` in `ClusterReloadConfig`, a `deadline` on
+    `Phase::Coordinating` set from `now` in `begin_coordinating` (threading a
+    monotonic `now` into `submit`/`submit_rollback`, which today take no clock),
+    and a `tick` arm that presumed-aborts on the deadline by broadcasting `Abort`
+    plus `Rollback` -- the exact action the `on_nodedown` expected-node path
+    already emits, and safe because no `Commit` is broadcast before all-prepared,
+    so no participant can have committed. Two decisions must be settled against
+    the real driver rather than guessed here: the default timeout value and its
+    ordering against the participant `prepare_timeout` (the coordinator should
+    abort at or before the participants self-abort), and whether a coordinator
+    timeout presumed-aborts, retries, or commits the survivors -- the same
+    partition-recovery axis already deferred at `on_nodedown`. Pre-consumer:
+    this lands with the driver wiring, not before.
 
 ## Permanent non-goals
 
