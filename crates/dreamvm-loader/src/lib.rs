@@ -22,7 +22,7 @@ use std::path::Path;
 use erly_beam_disasm::{Disassembly, Function};
 use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
 use erly_etf::Term;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -75,6 +75,22 @@ pub enum BeamSourceIdentity {
     /// No raw `.beam` byte stream exists for this module.
     #[default]
     Synthetic,
+}
+
+/// Durable format metadata retained for one installed module generation.
+///
+/// The full [`ModuleRepr`] is a transient lowering input. Code ownership only
+/// needs this small projection after lowering: a canonical module identity,
+/// OTP's module MD5, and the optional arity-zero entry marked by the compiler
+/// for `-on_load` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModuleInfo {
+    /// Canonical module atom from the BEAM atom table.
+    pub name: Atom,
+    /// Module identity digest per `beam_lib:md5/1`.
+    pub md5: [u8; 16],
+    /// Compiler-emitted `-on_load` entry, when present.
+    pub on_load: Option<Mfa>,
 }
 
 /// In-memory representation of a loaded BEAM module.
@@ -145,6 +161,36 @@ impl ModuleRepr {
             return None;
         }
         self.atoms.get((wire_idx - 1) as usize)
+    }
+
+    /// Project the metadata that remains necessary after IR lowering.
+    ///
+    /// OTP's compiler removes the source `on_load` attribute and inserts an
+    /// `on_load` instruction at the declared function's entry. This preserves
+    /// DREAM's existing detection semantics: the enclosing function supplies
+    /// the name and the invoked callback is always arity zero.
+    pub fn loaded_info(&self) -> LoadedModuleInfo {
+        let on_load = self
+            .functions
+            .iter()
+            .find(|function| {
+                function
+                    .instructions
+                    .iter()
+                    .any(|instruction| instruction.op.name == "on_load")
+            })
+            .map(|function| Mfa::new(self.name.clone(), function.name.clone(), 0));
+        LoadedModuleInfo {
+            name: self.name.clone(),
+            md5: self.md5,
+            on_load,
+        }
+    }
+}
+
+impl From<&ModuleRepr> for LoadedModuleInfo {
+    fn from(module: &ModuleRepr) -> Self {
+        module.loaded_info()
     }
 }
 
@@ -358,6 +404,35 @@ mod tests {
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
         assert_eq!(module.name.as_str(), "factorial");
+    }
+
+    #[test]
+    fn loaded_info_projects_real_beam_identity_without_on_load() {
+        let module = parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("factorial.beam must parse cleanly");
+        let info = module.loaded_info();
+
+        assert_eq!(info.name, module.name);
+        assert_eq!(info.md5, module.md5);
+        assert_eq!(info.on_load, None);
+    }
+
+    #[test]
+    fn loaded_info_finds_compiler_emitted_on_load_mfa() {
+        let module = parse_beam(dreamvm_test_fixtures::fixture_bytes("on_load_ok"))
+            .expect("on_load_ok.beam must parse cleanly");
+        let info = module.loaded_info();
+
+        assert_eq!(info.name.as_str(), "on_load_ok");
+        assert_eq!(info.md5, module.md5);
+        assert_eq!(
+            info.on_load.as_ref().map(|mfa| (
+                mfa.module.as_str(),
+                mfa.function.as_str(),
+                mfa.arity,
+            )),
+            Some(("on_load_ok", "init", 0))
+        );
     }
 
     #[test]

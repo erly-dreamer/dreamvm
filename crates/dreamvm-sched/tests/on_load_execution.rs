@@ -756,7 +756,7 @@ fn native_only_call_does_not_probe_the_code_path() {
 // committed regardless of what the on_load body returns.
 //
 // Note: OTP 29's real prim_file.beam and prim_buffer.beam do NOT declare
-// `-on_load`, so on_load_function() returns None for them and
+// `-on_load`, so their loaded metadata carries no callback MFA and
 // run_on_load_for_module is never called. The guard is exercised here via
 // synthetic modules named `prim_file` / `prim_buffer` to cover older OTP
 // versions and any downstream BEAM compilers that may add `-on_load`.

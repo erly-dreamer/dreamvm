@@ -207,6 +207,11 @@ sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
 
+Compatibility load paths likewise derive `LoadedModuleInfo` before dropping
+the decoded `ModuleRepr`. Runtime reflection and source provenance continue to
+read the lowered `DreamModule`; object-code operations reread the selected
+source bytes rather than retaining a disassembly tree.
+
 The remaining exception is the legacy synchronous `apply_fun_inner` callback
 fallback. Its return type cannot carry a trap. Direct external-fun `CallFun` and
 migrated higher-order continuations reach the code service normally; an external

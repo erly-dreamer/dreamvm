@@ -112,7 +112,7 @@ fn preload_v1(cs: &mut CodeServer) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let dm = lower_repr(&atom_table, &bif_table, &repr);
-    let r = cs.load_module(Arc::new(dm), Arc::new(repr));
+    let r = cs.load_module(Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 must preload as a fresh module");
 }
 
@@ -123,7 +123,7 @@ fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> LoadResult
             let atom_table = AtomTable::default();
             let bif_table = BifTable::new();
             let dm = lower_repr(&atom_table, &bif_table, repr);
-            cs.load_module(Arc::new(dm), Arc::clone(repr))
+            cs.load_module(Arc::new(dm), repr.loaded_info())
         }
         other => panic!("expected Commit action; got {other:?}"),
     }

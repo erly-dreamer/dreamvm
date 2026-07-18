@@ -210,7 +210,7 @@ fn stage_two_version_with_parked_old_process(
     sched.register_module(Arc::clone(&arc_v1));
     sched
         .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1);
+        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let bootstrap_fn = sched
         .atom_table()
@@ -236,7 +236,7 @@ fn stage_two_version_with_parked_old_process(
     };
     {
         let mut cs = sched.code_server();
-        let result = cs.load_module(Arc::new(module_v2), repr_v2);
+        let result = cs.load_module(Arc::new(module_v2), repr_v2.loaded_info());
         assert_eq!(
             result,
             dreamvm_code_server::LoadResult::Upgraded,
@@ -302,7 +302,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     sched.register_module(Arc::clone(&arc_v1));
     sched
         .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1);
+        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let mod_atom = Term::atom_indexed(mod_name.clone());
 
@@ -342,7 +342,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     };
     {
         let mut cs = sched.code_server();
-        let result = cs.load_module(Arc::new(module_v2), repr_v2);
+        let result = cs.load_module(Arc::new(module_v2), repr_v2.loaded_info());
         assert_eq!(
             result,
             dreamvm_code_server::LoadResult::Upgraded,

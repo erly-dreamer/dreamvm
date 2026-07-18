@@ -292,7 +292,7 @@ pub(crate) fn dispatch_code_loading_bif(
 
             // Lower all modules. Accumulate failures; if any fail, return
             // {error, [{Mod, badfile}]} and commit nothing.
-            let mut lowered: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::ModuleRepr)> =
+            let mut lowered: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::LoadedModuleInfo)> =
                 Vec::with_capacity(prepared.len());
             let mut errors: Vec<Term> = Vec::new();
 
@@ -309,7 +309,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 let lower_result =
                     dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver);
                 match lower_result {
-                    Ok(dm) => lowered.push((dm, repr)),
+                    Ok(dm) => lowered.push((dm, repr.loaded_info())),
                     Err(e) => {
                         let reason = atom(&e.to_string());
                         let entry = Term::tuple(vec![Term::atom(mod_atom.clone()), reason]);
@@ -342,8 +342,8 @@ pub(crate) fn dispatch_code_loading_bif(
             // shape before mutating the registry.
             let not_purged: Vec<erly_symbols::Atom> = lowered
                 .iter()
-                .filter(|(_, repr)| !server.can_load(&repr.name))
-                .map(|(_, repr)| repr.name.clone())
+                .filter(|(_, info)| !server.can_load(&info.name))
+                .map(|(_, info)| info.name.clone())
                 .collect();
             if !not_purged.is_empty() {
                 let mut mod_list = Term::nil();
@@ -378,8 +378,8 @@ pub(crate) fn dispatch_code_loading_bif(
             }
 
             // All modules can load -- commit to CodeServer atomically.
-            for (dm, repr) in lowered {
-                server.load_module(Arc::new(dm), Arc::new(repr));
+            for (dm, info) in lowered {
+                server.load_module(Arc::new(dm), info);
             }
             if let Some(state) = ctx.native_imports.as_deref() {
                 for (module, missing) in import_diagnostics {
@@ -620,7 +620,7 @@ pub(crate) fn dispatch_code_loading_bif(
                         // Current present, old free: promote curr -> old.
                         (Some(_), None) => {
                             entry.old = entry.curr.take();
-                            entry.repr_old = entry.repr.take();
+                            entry.info_old = entry.info.take();
                             entry.source_path_old = entry.source_path.take();
                             Outcome::Deleted
                         }
@@ -687,8 +687,8 @@ pub(crate) fn dispatch_code_loading_bif(
                 .map(|mu| mu.lock().unwrap())
                 .as_deref()
                 .and_then(|cs| cs.entry(&m_atom))
-                .and_then(|entry| entry.repr.as_deref())
-                .map(|repr| dreamvm_code_server::CodeServer::on_load_function(repr).is_some())
+                .and_then(|entry| entry.info.as_ref())
+                .map(|info| info.on_load.is_some())
                 .unwrap_or(false);
             if has_on_load {
                 // DREAM treats the on_load as succeeded (native BIFs supply the

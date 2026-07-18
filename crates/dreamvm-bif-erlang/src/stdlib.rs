@@ -5283,9 +5283,8 @@ pub(crate) fn prepare_loading_impl(module: &Term, beam_binary: &Term) -> Result<
 /// function carries an `on_load` instruction. The `Attr` chunk is NOT used
 /// -- `erlc` does not emit the on_load attribute in a way the chunk parser
 /// surfaces; the instruction is the authoritative signal. This mirrors the
-/// logic in `dreamvm_code_server::CodeServer::on_load_function` (see
-/// `dreamvm-code-server/src/registry.rs`), duplicated here to stay within
-/// layer 6 (code-server is layer 7; pulling it in would be an upward dep).
+/// loader projection used by the code server, without introducing an upward
+/// dependency from this layer-6 crate.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_code.c:has_prepared_code_on_load_1`
 /// (also `beam_load.c`): inspects the loader state's `on_load` slot. DREAM
@@ -5301,12 +5300,7 @@ pub fn bif_has_prepared_code_on_load(handle: Term) -> Result<Term, Exception> {
     // parse_beam already succeeded when prepare_loading built the handle, so
     // failure here is a logic error; treat as badarg.
     let repr = dreamvm_loader::parse_beam(&bytes).map_err(|_| Exception::badarg_no_interner())?;
-    // Mirror dreamvm_code_server::CodeServer::on_load_function: a module has
-    // an on_load hook iff any function body carries the `on_load` instruction.
-    let has_on_load = repr
-        .functions
-        .iter()
-        .any(|f| f.instructions.iter().any(|ins| ins.op.name == "on_load"));
+    let has_on_load = repr.loaded_info().on_load.is_some();
     Ok(bool_term(has_on_load))
 }
 

@@ -42,8 +42,8 @@
 //!
 //! ## on_load hook
 //!
-//! This crate *detects* the `on_load` function in a candidate module
-//! ([`registry::CodeServer::on_load_function`]) and finalizes the
+//! The loader projects the compiler-emitted `on_load` marker into durable
+//! candidate metadata. This crate retains that metadata and finalizes the
 //! commit-or-rollback decision after the hook runs
 //! ([`purger::PurgerState::finish_staged_after_on_load`]). The hook is staged
 //! before the module becomes callable; if it returns `ok` the candidate is
@@ -52,7 +52,7 @@
 //! *execution* of the hook
 //! (spawning the process that calls the `on_load` function and awaiting its
 //! result) lives in the scheduler run loop (`dreamvm-sched`), which drives the
-//! detection + finalization seam this crate exposes.
+//! metadata + finalization seam this crate exposes.
 //!
 //! OTP source: `code_server.erl:1351` -- `schedule_on_load/4`.
 //!

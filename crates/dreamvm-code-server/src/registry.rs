@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_ir::DreamModule;
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::{LoadedModuleInfo, ModuleRepr};
 use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
@@ -115,7 +115,7 @@ impl LoadedFilename {
 
 /// A module generation staged for `on_load` validation but not yet callable.
 ///
-/// The executable module, loader representation, and loaded filename stay in
+/// The executable module, durable loader metadata, and loaded filename stay in
 /// one value so committing cannot publish a generation with mismatched
 /// metadata. A pending module is visible only through
 /// [`CodeServer::pending_module`]; current-module lookup and loaded-state
@@ -123,7 +123,7 @@ impl LoadedFilename {
 #[derive(Debug, Clone)]
 pub struct PendingModule {
     module: Arc<DreamModule>,
-    repr: Arc<ModuleRepr>,
+    info: LoadedModuleInfo,
     source_path: Option<LoadedFilename>,
     generation: u64,
 }
@@ -135,9 +135,9 @@ impl PendingModule {
         &self.module
     }
 
-    /// The candidate's raw loader representation.
-    pub fn repr(&self) -> &Arc<ModuleRepr> {
-        &self.repr
+    /// The candidate's durable loaded-generation metadata.
+    pub fn info(&self) -> &LoadedModuleInfo {
+        &self.info
     }
 
     /// The candidate's loaded-from filename, preserving path-versus-atom type.
@@ -192,17 +192,15 @@ pub struct ModuleEntry {
     pub curr: Option<Arc<DreamModule>>,
     /// Old generation awaiting purge.
     pub old: Option<Arc<DreamModule>>,
-    /// Raw loader representation for `curr` (retained for `module_info` queries).
+    /// Durable format metadata for `curr`.
     ///
     /// Symmetric with `curr`: updated in step with `curr` on every load/upgrade.
-    pub repr: Option<Arc<ModuleRepr>>,
-    /// Raw loader representation for `old` (retained for `module_info` queries).
+    pub info: Option<LoadedModuleInfo>,
+    /// Durable format metadata for `old`.
     ///
     /// Symmetric with `old`: set when `curr` is promoted to `old`, cleared when
-    /// `old` is purged. Restored to `repr` on `on_load` rollback so that
-    /// `module_info` queries against the restored version remain correct.
-    ///
-    pub repr_old: Option<Arc<ModuleRepr>>,
+    /// `old` is purged, and restored to `info` on rollback.
+    pub info_old: Option<LoadedModuleInfo>,
     /// The loaded-from filename for the current generation.
     ///
     /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
@@ -216,7 +214,7 @@ pub struct ModuleEntry {
     pub source_path: Option<LoadedFilename>,
     /// The loaded-from filename recorded for the `old` generation.
     ///
-    /// Symmetric with `source_path` the way `repr_old` is symmetric with `repr`:
+    /// Symmetric with `source_path` the way `info_old` is symmetric with `info`:
     /// set when `curr` is promoted to `old` (carrying that generation's recorded
     /// filename), cleared when `old` is purged, and restored to `source_path` on a
     /// rollback (`on_load` Keep=false or `rollback_to_old`). Without this, a
@@ -237,8 +235,8 @@ impl ModuleEntry {
             name,
             curr: None,
             old: None,
-            repr: None,
-            repr_old: None,
+            info: None,
+            info_old: None,
             source_path: None,
             source_path_old: None,
             pending: None,
@@ -447,8 +445,9 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// # Concurrency
 ///
 /// `CodeServer` itself carries no interior mutability or locking: it is a plain
-/// `HashMap<Atom, ModuleEntry>` of `Arc<DreamModule>` / `Arc<ModuleRepr>`
-/// generations. Under the multi-scheduler runtime (ADR 0014) the N scheduler
+/// `HashMap<Atom, ModuleEntry>` whose generations pair `Arc<DreamModule>` with
+/// small [`LoadedModuleInfo`] values. Under the multi-scheduler runtime (ADR
+/// 0014) the N scheduler
 /// threads share one instance as `Arc<Mutex<CodeServer>>` on the shared
 /// `Environment`, and the mutex serialises every load / purge / rollback /
 /// finish-after-on-load -- matching OTP's global staging model where code
@@ -544,15 +543,15 @@ impl CodeServer {
     /// deleted module has an empty current slot and a retained old generation;
     /// that shape may stage a replacement into the empty current slot.
     /// Rejection leaves every existing generation untouched. `source_path`
-    /// travels with the candidate so commit publishes executable code, loader
+    /// travels with the candidate so commit publishes executable code, durable
     /// metadata, and filename as one generation.
     pub fn stage_module(
         &mut self,
         module: Arc<DreamModule>,
-        repr: Arc<ModuleRepr>,
+        info: LoadedModuleInfo,
         source_path: Option<LoadedFilename>,
     ) -> Result<StagedModuleToken, StageModuleError> {
-        let name = repr.name.clone();
+        let name = info.name.clone();
         if let Some(entry) = self.modules.get(&name) {
             if entry.pending.is_some() {
                 return Err(StageModuleError::PendingCandidate { module: name });
@@ -572,7 +571,7 @@ impl CodeServer {
             .or_insert_with(|| ModuleEntry::new(name.clone()));
         entry.pending = Some(PendingModule {
             module,
-            repr,
+            info,
             source_path,
             generation,
         });
@@ -628,16 +627,16 @@ impl CodeServer {
             let result = if entry.curr.is_some() {
                 debug_assert!(entry.old.is_none(), "stage rejects an occupied old slot");
                 entry.old = entry.curr.take();
-                entry.repr_old = entry.repr.take();
+                entry.info_old = entry.info.take();
                 entry.source_path_old = entry.source_path.take();
                 LoadResult::Upgraded
             } else {
                 LoadResult::Loaded
             };
-            let interception_module = candidate.repr.name.as_str().to_owned();
+            let interception_module = candidate.info.name.as_str().to_owned();
             let attributes = candidate.module.metadata.attributes.clone();
             entry.curr = Some(candidate.module);
-            entry.repr = Some(candidate.repr);
+            entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
             (result, interception_module, attributes)
         };
@@ -689,7 +688,7 @@ impl CodeServer {
         Ok(())
     }
 
-    /// Load a `DreamModule` + `ModuleRepr` pair immediately.
+    /// Load a `DreamModule` + [`LoadedModuleInfo`] pair immediately.
     ///
     /// This compatibility operation stages and commits in one call for callers
     /// that do not yet run an `on_load` transaction. New hook-aware callers use
@@ -704,9 +703,9 @@ impl CodeServer {
     ///
     /// OTP source: `code_server.erl::load_code/4` -- the prepare-old path
     /// and the `not_purged` return when the old slot is occupied.
-    pub fn load_module(&mut self, module: Arc<DreamModule>, repr: Arc<ModuleRepr>) -> LoadResult {
-        let name = repr.name.clone();
-        let Ok(token) = self.stage_module(module, repr, None) else {
+    pub fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
+        let name = info.name.clone();
+        let Ok(token) = self.stage_module(module, info, None) else {
             return LoadResult::NotPurged;
         };
         debug_assert_eq!(token.module(), &name);
@@ -814,10 +813,10 @@ impl CodeServer {
             return RollbackResult::NoPriorGeneration;
         }
         // Re-promote old -> curr, discarding the current (rolled-back) version.
-        // Symmetric with the on_load Keep=false restore: repr and source_path
+        // Symmetric with the on_load Keep=false restore: info and source_path
         // both follow curr so is_loaded reports the restored generation's path.
         entry.curr = entry.old.take();
-        entry.repr = entry.repr_old.take();
+        entry.info = entry.info_old.take();
         entry.source_path = entry.source_path_old.take();
         RollbackResult::RolledBack
     }
@@ -924,7 +923,8 @@ impl CodeServer {
             );
         }
 
-        self.load_module(Arc::new(dream_module), Arc::new(repr));
+        let info = repr.loaded_info();
+        self.load_module(Arc::new(dream_module), info);
         // Record the resolved path so `code:is_loaded/1` can return it.
         // For .ez archive entries the path is the virtual path (archive + in-archive
         // sub-path); for regular files it is the absolute on-disk path.
@@ -1206,7 +1206,7 @@ impl CodeServer {
     // Purge operations
     // -----------------------------------------------------------------------
 
-    /// Remove the old generation of `name` (and its retained repr / path).
+    /// Remove the old generation of `name` (and its retained metadata / path).
     ///
     /// This is the registry leg of a purge once the *decision* has been made --
     /// `soft_purge` cleared (no live old frames) or `purge` killed the holders.
@@ -1220,37 +1220,9 @@ impl CodeServer {
     pub fn remove_old(&mut self, name: &Atom) {
         if let Some(entry) = self.modules.get_mut(name) {
             entry.old = None;
-            entry.repr_old = None;
+            entry.info_old = None;
             entry.source_path_old = None;
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // on_load support
-    // -----------------------------------------------------------------------
-
-    /// Find the module's `on_load` function, if it declares one.
-    ///
-    /// OTP's compiler does NOT leave `on_load` in the `Attr` chunk. In
-    /// `beam_asm.erl:on_load/2` the `on_load` key is deleted from the
-    /// attribute proplist (`proplists:delete(on_load, Attr0)`, line 113)
-    /// and an `on_load` instruction is inserted into the Code chunk,
-    /// immediately after the on_load function's entry label
-    /// (`insert_on_load_instruction/2`, lines 117-122). The C loader detects
-    /// it from that instruction, not from Attr (`emu_load.c:1474-1478`).
-    ///
-    /// So scanning the Attr chunk never succeeds for any `erlc`-produced
-    /// `.beam`. We mirror C BEAM: walk the decoded function bodies and return
-    /// the name of the function whose body carries the `on_load` instruction.
-    /// `-on_load(F/0)` is always arity 0, and the instruction lives inside that
-    /// function, so the enclosing function's name IS the on_load function name.
-    ///
-    /// Returns `None` if no function carries the `on_load` instruction.
-    pub fn on_load_function(repr: &ModuleRepr) -> Option<Atom> {
-        repr.functions
-            .iter()
-            .find(|f| f.instructions.iter().any(|ins| ins.op.name == "on_load"))
-            .map(|f| f.name.clone())
     }
 }
 
@@ -1339,7 +1311,7 @@ mod tests {
         Atom::from_utf8(s.as_bytes()).expect("ascii atom")
     }
 
-    fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+    fn make_module_with_md5(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
         let atom = make_atom(name);
         // Build a minimal DreamModule so the registry has something to store.
         let at = AtomTable::default();
@@ -1354,24 +1326,16 @@ mod tests {
             vec![],
             dreamvm_ir::LabelOffsets::new(),
         ));
-        // Build a minimal ModuleRepr. These tests only need `name`.
-        let repr = Arc::new(ModuleRepr {
-            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+        let info = LoadedModuleInfo {
             name: atom,
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            type_chunk_version: None,
-            literals: vec![],
-            line_table: None,
-            attributes: None,
-            compile_info: None,
-            md5: [0u8; 16],
-            records: vec![],
-        });
-        (dm, repr)
+            md5: [md5_byte; 16],
+            on_load: None,
+        };
+        (dm, info)
+    }
+
+    fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
+        make_module_with_md5(name, 0)
     }
 
     #[test]
@@ -1470,12 +1434,12 @@ mod tests {
         let mut cs = CodeServer::new();
         let name = make_atom("m");
         let path = LoadedFilename::Path(PathBuf::from("/candidate/m.beam"));
-        let (module, repr) = make_module("m");
+        let (module, info) = make_module_with_md5("m", 1);
         let module_ptr = Arc::clone(&module);
-        let repr_ptr = Arc::clone(&repr);
+        let expected_info = info.clone();
 
         let token = cs
-            .stage_module(module, repr, Some(path.clone()))
+            .stage_module(module, info, Some(path.clone()))
             .expect("empty module slot accepts a candidate");
 
         assert!(cs.lookup_current(&name).is_none());
@@ -1492,7 +1456,7 @@ mod tests {
         );
         let pending = cs.pending_module(&name).expect("candidate is explicit");
         assert!(Arc::ptr_eq(pending.module(), &module_ptr));
-        assert!(Arc::ptr_eq(pending.repr(), &repr_ptr));
+        assert_eq!(pending.info(), &expected_info);
         assert_eq!(pending.source_path(), Some(&path));
 
         assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
@@ -1511,17 +1475,17 @@ mod tests {
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
         let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
-        let (old_module, old_repr) = make_module("m");
+        let (old_module, old_info) = make_module_with_md5("m", 1);
         let old_module_ptr = Arc::clone(&old_module);
-        let old_repr_ptr = Arc::clone(&old_repr);
-        cs.load_module(old_module, old_repr);
+        let expected_old_info = old_info.clone();
+        cs.load_module(old_module, old_info);
         cs.set_loaded_filename(&name, old_path.clone());
 
-        let (candidate, candidate_repr) = make_module("m");
+        let (candidate, candidate_info) = make_module_with_md5("m", 2);
         let candidate_ptr = Arc::clone(&candidate);
-        let candidate_repr_ptr = Arc::clone(&candidate_repr);
+        let expected_candidate_info = candidate_info.clone();
         let token = cs
-            .stage_module(candidate, candidate_repr, Some(new_path.clone()))
+            .stage_module(candidate, candidate_info, Some(new_path.clone()))
             .expect("free old and pending slots accept an upgrade candidate");
 
         assert!(Arc::ptr_eq(
@@ -1535,12 +1499,9 @@ mod tests {
         assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Upgraded));
         let entry = cs.entry(&name).expect("committed entry remains registered");
         assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &candidate_ptr));
-        assert!(Arc::ptr_eq(
-            entry.repr.as_ref().unwrap(),
-            &candidate_repr_ptr
-        ));
+        assert_eq!(entry.info.as_ref(), Some(&expected_candidate_info));
         assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_module_ptr));
-        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
         assert_eq!(entry.source_path.as_ref(), Some(&new_path));
         assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
     }
@@ -1616,17 +1577,17 @@ mod tests {
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
         let new_path = LoadedFilename::Path(PathBuf::from("/new/m.beam"));
-        let (old, old_repr) = make_module("m");
+        let (old, old_info) = make_module_with_md5("m", 1);
         let old_ptr = Arc::clone(&old);
-        let old_repr_ptr = Arc::clone(&old_repr);
-        cs.load_module(old, old_repr);
+        let expected_old_info = old_info.clone();
+        cs.load_module(old, old_info);
         cs.set_loaded_filename(&name, old_path.clone());
 
         // Registry shape after code:delete/1: the complete current
         // generation becomes old and the current slot is empty.
         let entry = cs.entry_mut(&name).expect("loaded module has an entry");
         entry.old = entry.curr.take();
-        entry.repr_old = entry.repr.take();
+        entry.info_old = entry.info.take();
         entry.source_path_old = entry.source_path.take();
         assert!(
             cs.can_load(&name),
@@ -1644,7 +1605,7 @@ mod tests {
         let entry = cs.entry(&name).expect("reload keeps the module registered");
         assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &replacement_ptr));
         assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
-        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
         assert_eq!(entry.source_path.as_ref(), Some(&new_path));
         assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
     }
@@ -1787,7 +1748,7 @@ mod tests {
         cs.load_module(dm, repr);
         let entry = cs.entry_mut(&name).unwrap();
         entry.old = entry.curr.take();
-        entry.repr_old = entry.repr.take();
+        entry.info_old = entry.info.take();
         assert!(cs.can_load(&name), "empty current slot can be reloaded");
     }
 
@@ -2055,7 +2016,7 @@ mod tests {
             );
         }
 
-        let fn_name = CodeServer::on_load_function(&repr);
+        let fn_name = repr.loaded_info().on_load.map(|mfa| mfa.function);
         assert_eq!(
             fn_name.map(|a| a.as_str().to_string()),
             Some("init".to_string()),
@@ -2067,7 +2028,7 @@ mod tests {
     fn on_load_function_absent_when_no_directive() {
         let repr = factorial_repr();
         assert!(
-            CodeServer::on_load_function(&repr).is_none(),
+            repr.loaded_info().on_load.is_none(),
             "a module without -on_load must report no on_load function"
         );
     }

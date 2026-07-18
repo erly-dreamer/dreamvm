@@ -17,7 +17,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::CodeServer;
 use dreamvm_code_server::nif_interception::{by_module, vsn_from_attributes};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
 
 /// Production-path atom lowerer over a real `AtomTable`.
@@ -33,10 +33,11 @@ fn lower_bytes(
     bytes: &[u8],
     atom_table: &AtomTable,
     bif_table: &BifTable,
-) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("fixture parses");
     let dm = lower(&repr, &TableLowerer(atom_table), bif_table).expect("fixture lowers");
-    (Arc::new(dm), Arc::new(repr))
+    let info = repr.loaded_info();
+    (Arc::new(dm), info)
 }
 
 /// Committing an intercepted module records the collision for introspection
@@ -76,7 +77,7 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
         "clean before load"
     );
     let token = cs
-        .stage_module(Arc::clone(&dm), Arc::clone(&repr), None)
+        .stage_module(Arc::clone(&dm), repr.clone(), None)
         .expect("intercepted candidate stages");
     assert!(
         cs.observed_nif_interceptions().is_empty(),

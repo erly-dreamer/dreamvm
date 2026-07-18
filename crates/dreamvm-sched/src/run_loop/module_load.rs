@@ -68,7 +68,7 @@ fn prepare_autoload_module(
             repr.name.as_str()
         )));
     }
-    let on_load = dreamvm_code_server::CodeServer::on_load_function(&repr);
+    let info = repr.loaded_info();
     let candidate = dreamvm_ir::lower(
         &repr,
         &SchedAtomLowerer(&atom_table),
@@ -83,9 +83,8 @@ fn prepare_autoload_module(
     })?;
     Ok(PreparedModule {
         candidate,
-        repr: Arc::new(repr),
+        info,
         source: Some(LoadedFilename::Path(resolved.filename)),
-        on_load,
     })
 }
 
@@ -243,10 +242,10 @@ impl Scheduler {
     ) {
         let PreparedModule {
             candidate,
-            repr,
+            info,
             source,
-            on_load,
         } = prepared;
+        let on_load = info.on_load.as_ref().map(|mfa| mfa.function.clone());
         // Reject a candidate that strict native-import policy already makes
         // unpublishable before its hook can perform side effects. This check
         // does not update diagnostics; commit revalidates and records because
@@ -284,7 +283,7 @@ impl Scheduler {
         // A pending transitional candidate without a current generation is an
         // authority conflict. `stage_module` rejects it and we fail loud rather
         // than guessing which hook transaction owns publication.
-        let staged = code_server.stage_module(Arc::clone(&candidate), repr, source);
+        let staged = code_server.stage_module(Arc::clone(&candidate), info, source);
         drop(code_server);
         let token = match staged {
             Ok(token) => token,
@@ -662,16 +661,15 @@ impl Scheduler {
                 // visible to other processes until the on_load function runs and
                 // returns `ok`. Only after a successful on_load does the module
                 // become callable.
-                let repr = self
+                let on_load_fn = self
                     .env
                     .code_server
                     .lock()
                     .unwrap()
                     .entry(&erl_atom)
-                    .and_then(|e| e.repr.clone());
-                let on_load_fn = repr
-                    .as_deref()
-                    .and_then(dreamvm_code_server::CodeServer::on_load_function);
+                    .and_then(|entry| entry.info.as_ref())
+                    .and_then(|info| info.on_load.as_ref())
+                    .map(|mfa| mfa.function.clone());
 
                 if let Some(fn_name) = on_load_fn {
                     // Module has an on_load function. Run it before making the
@@ -815,7 +813,7 @@ impl Scheduler {
         // OTP 29 status: OTP 29's prim_file.beam and prim_buffer.beam use
         // the `-nifs([...])` attribute (which generates `nif_start` markers
         // inside individual function bodies) but do NOT declare `-on_load`.
-        // The `on_load_function` detector therefore returns `None` for these
+        // The loaded metadata therefore carries no on_load MFA for these
         // modules, so `run_on_load_for_module` is never called -- this guard
         // is a no-op in practice for OTP 29. It is retained because:
         // (a) older OTP versions (<=28) or downstream BEAM compilers may
@@ -968,7 +966,7 @@ mod tests {
     fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse fixture");
-        let on_load = dreamvm_code_server::CodeServer::on_load_function(&repr);
+        let info = repr.loaded_info();
         let candidate = dreamvm_ir::lower(
             &repr,
             &SchedAtomLowerer(&scheduler.env.atom_table),
@@ -978,9 +976,8 @@ mod tests {
         .expect("lower fixture");
         PreparedModule {
             candidate,
-            repr: Arc::new(repr),
+            info,
             source: None,
-            on_load,
         }
     }
 
@@ -1055,7 +1052,7 @@ mod tests {
             .unwrap()
             .stage_module(
                 Arc::clone(&prepared.candidate),
-                Arc::clone(&prepared.repr),
+                prepared.info.clone(),
                 None,
             )
             .unwrap();
@@ -1101,7 +1098,7 @@ mod tests {
             .unwrap()
             .stage_module(
                 Arc::clone(&prepared.candidate),
-                Arc::clone(&prepared.repr),
+                prepared.info.clone(),
                 None,
             )
             .unwrap();

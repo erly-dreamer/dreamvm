@@ -205,15 +205,14 @@ impl PurgerState {
                 // stays current; `module_info/0` must reflect the old version.
                 if let Some(entry) = code_server.entry_mut(module_name) {
                     entry.curr = None;
-                    entry.repr = None;
+                    entry.info = None;
                     entry.source_path = None;
                     if entry.old.is_some() {
                         // Restore old -> curr. The module remains callable.
                         entry.curr = entry.old.take();
-                        // Restore the repr and source_path for the old (now
-                        // current) version so module_info / is_loaded report the
-                        // restored generation, not the rejected one.
-                        entry.repr = entry.repr_old.take();
+                        // Restore durable metadata and the source path for the
+                        // old (now current) generation.
+                        entry.info = entry.info_old.take();
                         entry.source_path = entry.source_path_old.take();
                     }
                 }
@@ -236,7 +235,7 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{DreamModule, FunctionIr, Label};
-    use dreamvm_loader::ModuleRepr;
+    use dreamvm_loader::LoadedModuleInfo;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use erly_symbols::Atom;
 
@@ -244,7 +243,7 @@ mod tests {
         Atom::from_utf8(s.as_bytes()).expect("ascii atom")
     }
 
-    fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+    fn make_module_with_md5(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
         let at = AtomTable::default();
         let idx = at.intern(name).expect("intern");
         let dm = Arc::new(DreamModule::with_defaults(
@@ -257,23 +256,16 @@ mod tests {
             vec![],
             dreamvm_ir::LabelOffsets::new(),
         ));
-        let repr = Arc::new(ModuleRepr {
-            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+        let info = LoadedModuleInfo {
             name: make_atom(name),
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            type_chunk_version: None,
-            literals: vec![],
-            line_table: None,
-            attributes: None,
-            compile_info: None,
-            md5: [0u8; 16],
-            records: vec![],
-        });
-        (dm, repr)
+            md5: [md5_byte; 16],
+            on_load: None,
+        };
+        (dm, info)
+    }
+
+    fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
+        make_module_with_md5(name, 0)
     }
 
     // -----------------------------------------------------------------------
@@ -372,24 +364,24 @@ mod tests {
     }
 
     #[test]
-    fn staged_upgrade_commits_code_repr_and_source_as_one_generation() {
+    fn staged_upgrade_commits_code_info_and_source_as_one_generation() {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
         let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
 
-        let (old, old_repr) = make_module("m");
+        let (old, old_info) = make_module_with_md5("m", 1);
         let old_ptr = Arc::clone(&old);
-        let old_repr_ptr = Arc::clone(&old_repr);
-        cs.load_module(old, old_repr);
+        let expected_old_info = old_info.clone();
+        cs.load_module(old, old_info);
         cs.set_loaded_filename(&name, old_path.clone());
 
-        let (candidate, candidate_repr) = make_module("m");
+        let (candidate, candidate_info) = make_module_with_md5("m", 2);
         let candidate_ptr = Arc::clone(&candidate);
-        let candidate_repr_ptr = Arc::clone(&candidate_repr);
+        let expected_candidate_info = candidate_info.clone();
         let token = cs
-            .stage_module(candidate, candidate_repr, Some(new_path.clone()))
+            .stage_module(candidate, candidate_info, Some(new_path.clone()))
             .expect("upgrade candidate stages");
         purger
             .finish_staged_after_on_load(token, OnLoadResult::Ok, &mut cs)
@@ -397,13 +389,10 @@ mod tests {
 
         let entry = cs.entry(&name).expect("committed module is registered");
         assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &candidate_ptr));
-        assert!(Arc::ptr_eq(
-            entry.repr.as_ref().unwrap(),
-            &candidate_repr_ptr
-        ));
+        assert_eq!(entry.info.as_ref(), Some(&expected_candidate_info));
         assert_eq!(entry.source_path.as_ref(), Some(&new_path));
         assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
-        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
         assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
     }
 
@@ -451,10 +440,10 @@ mod tests {
         let name = make_atom("m");
         let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
 
-        let (old, old_repr) = make_module("m");
+        let (old, old_info) = make_module_with_md5("m", 1);
         let old_ptr = Arc::clone(&old);
-        let old_repr_ptr = Arc::clone(&old_repr);
-        cs.load_module(old, old_repr);
+        let expected_old_info = old_info.clone();
+        cs.load_module(old, old_info);
         cs.set_loaded_filename(&name, old_path.clone());
         let (rejected, rejected_repr) = make_module("m");
         assert_eq!(
@@ -467,7 +456,7 @@ mod tests {
         assert!(matches!(result, OnLoadResult::Fail(_)));
         let entry = cs.entry(&name).expect("previous module remains registered");
         assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &old_ptr));
-        assert!(Arc::ptr_eq(entry.repr.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.info.as_ref(), Some(&expected_old_info));
         assert_eq!(entry.source_path.as_ref(), Some(&old_path));
         assert!(entry.old.is_none());
     }
@@ -572,44 +561,35 @@ mod tests {
         );
     }
 
-    /// `on_load` rollback restores the representation alongside the executable
-    /// module so `module_info` queries describe the active generation.
+    /// Legacy `on_load` rollback restores durable metadata alongside code.
     #[test]
-    fn on_load_fail_restores_repr_alongside_curr() {
+    fn on_load_fail_restores_info_alongside_curr() {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
 
         // Load v1 (becomes curr).
-        let (dm1, repr1) = make_module("m");
-        let repr1_ptr = Arc::clone(&repr1);
-        cs.load_module(dm1, repr1);
+        let (dm1, info1) = make_module_with_md5("m", 1);
+        let expected_info1 = info1.clone();
+        cs.load_module(dm1, info1);
 
-        // Stage v2 while v1 remains current.
-        let (dm2, repr2) = make_module("m");
-        let token = cs
-            .stage_module(dm2, repr2, None)
-            .expect("upgrade candidate stages");
-        assert!(cs.entry(&make_atom("m")).unwrap().repr_old.is_none());
+        // Immediately commit v2, moving v1 and its metadata to old.
+        let (dm2, info2) = make_module_with_md5("m", 2);
+        assert_eq!(cs.load_module(dm2, info2), LoadResult::Upgraded);
+        assert_eq!(
+            cs.entry(&make_atom("m")).unwrap().info_old.as_ref(),
+            Some(&expected_info1)
+        );
 
-        // Simulate on_load Fail for v2.
-        purger
-            .finish_staged_after_on_load(token, OnLoadResult::Fail("bad".to_string()), &mut cs)
-            .expect("failed hook aborts candidate");
+        // Simulate failure through the immediate-load compatibility path.
+        purger.finish_after_on_load(
+            &make_atom("m"),
+            OnLoadResult::Fail("bad".to_string()),
+            &mut cs,
+        );
 
-        // After rollback, curr repr must match v1's repr (same Arc pointer).
+        // After rollback, current metadata is v1's and the old slot is clear.
         let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(
-            entry.repr.is_some(),
-            "repr must be restored (not None) after on_load rollback"
-        );
-        assert!(
-            Arc::ptr_eq(entry.repr.as_ref().unwrap(), &repr1_ptr),
-            "repr must point to v1's representation after rollback"
-        );
-        // repr_old must be cleared after rollback.
-        assert!(
-            entry.repr_old.is_none(),
-            "repr_old must be cleared after rollback"
-        );
+        assert_eq!(entry.info.as_ref(), Some(&expected_info1));
+        assert!(entry.info_old.is_none());
     }
 }

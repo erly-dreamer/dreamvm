@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use dreamvm_code_server::{LoadedFilename, StagedModuleToken};
 use dreamvm_ir::DreamModule;
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_term::AtomIndex;
 use erly_symbols::Pid as ErlPid;
 
@@ -35,9 +35,8 @@ pub(crate) enum AutoloadCompletion {
 /// Code-path and lowering work returned to the owning scheduler thread.
 pub(crate) struct PreparedModule {
     pub(crate) candidate: Arc<DreamModule>,
-    pub(crate) repr: Arc<ModuleRepr>,
+    pub(crate) info: LoadedModuleInfo,
     pub(crate) source: Option<LoadedFilename>,
-    pub(crate) on_load: Option<erly_symbols::Atom>,
 }
 
 /// Typed completion from an off-scheduler module-preparation worker.

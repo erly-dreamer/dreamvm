@@ -30,7 +30,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult};
 use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label, lower};
-use dreamvm_loader::{BeamSourceIdentity, ModuleRepr, parse_beam};
+use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, parse_beam};
 use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
 
@@ -61,22 +61,23 @@ fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
-    let repr = Arc::new(parse_beam(bytes).expect("fixture variant parses"));
+fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, LoadedModuleInfo) {
+    let repr = parse_beam(bytes).expect("fixture variant parses");
+    let info = repr.loaded_info();
     let atoms = AtomTable::default();
     let module = Arc::new(
         lower(&repr, &TableLowerer(&atoms), &BifTable::new()).expect("fixture variant lowers"),
     );
-    (module, repr)
+    (module, info)
 }
 
-/// Build a minimal but distinguishable `DreamModule` + `ModuleRepr` pair.
+/// Build a minimal but distinguishable executable + loaded-info pair.
 ///
 /// `version` is used to give different arities to the stub function, making
 /// the two modules distinguishable by `Arc` pointer identity as well as by
 /// the `arity` field. Two calls with different `version` values produce
 /// modules that are not pointer-equal.
-fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let atom = make_atom(name);
     let at = AtomTable::default();
     let idx = at.intern(name).expect("intern");
@@ -90,23 +91,12 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         vec![],
         dreamvm_ir::LabelOffsets::new(),
     ));
-    let repr = Arc::new(ModuleRepr {
-        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+    let info = LoadedModuleInfo {
         name: atom,
-        atoms: vec![],
-        exports: vec![],
-        imports: vec![],
-        locals: vec![],
-        functions: vec![],
-        type_chunk_version: None,
-        literals: vec![],
-        line_table: None,
-        attributes: None,
-        compile_info: None,
-        md5: [0u8; 16],
-        records: vec![],
-    });
-    (dm, repr)
+        md5: [version as u8; 16],
+        on_load: None,
+    };
+    (dm, info)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,35 +181,37 @@ fn reload_same_module_replaces_curr_no_duplication() {
 }
 
 #[test]
-fn raw_source_identity_moves_with_pending_current_and_old_generations() {
+fn raw_source_identity_stays_with_pending_current_and_old_executable_generations() {
     let source = dreamvm_test_fixtures::fixture_bytes("factorial");
     let variant = with_ignored_chunk(source, *b"DvID", b"generation-two");
-    let (first_module, first_repr) = lower_fixture(source);
-    let (second_module, second_repr) = lower_fixture(&variant);
+    let (first_module, first_info) = lower_fixture(source);
+    let (second_module, second_info) = lower_fixture(&variant);
 
-    assert_eq!(first_repr.md5, second_repr.md5);
-    assert_ne!(first_repr.source_identity, second_repr.source_identity);
+    assert_eq!(first_info.md5, second_info.md5);
+    assert_ne!(
+        first_module.metadata.source_identity,
+        second_module.metadata.source_identity
+    );
     assert!(matches!(
-        first_repr.source_identity,
+        first_module.metadata.source_identity,
         BeamSourceIdentity::RawBeam(_)
     ));
 
-    let name = first_repr.name.clone();
-    let first_identity = first_repr.source_identity;
-    let second_identity = second_repr.source_identity;
+    let name = first_info.name.clone();
+    let first_identity = first_module.metadata.source_identity;
+    let second_identity = second_module.metadata.source_identity;
     let mut server = CodeServer::new();
     assert_eq!(
-        server.load_module(first_module, first_repr),
+        server.load_module(first_module, first_info),
         LoadResult::Loaded
     );
 
     let token = server
-        .stage_module(second_module, second_repr, None)
+        .stage_module(second_module, second_info, None)
         .expect("upgrade candidate stages");
     let pending = server
         .pending_module(&name)
         .expect("candidate remains pending");
-    assert_eq!(pending.repr().source_identity, second_identity);
     assert_eq!(pending.module().metadata.source_identity, second_identity);
     assert_eq!(
         server
@@ -235,16 +227,8 @@ fn raw_source_identity_moves_with_pending_current_and_old_generations() {
         .entry(&name)
         .expect("committed generations remain paired");
     assert_eq!(
-        entry.repr.as_ref().unwrap().source_identity,
-        second_identity
-    );
-    assert_eq!(
         entry.curr.as_ref().unwrap().metadata.source_identity,
         second_identity
-    );
-    assert_eq!(
-        entry.repr_old.as_ref().unwrap().source_identity,
-        first_identity
     );
     assert_eq!(
         entry.old.as_ref().unwrap().metadata.source_identity,

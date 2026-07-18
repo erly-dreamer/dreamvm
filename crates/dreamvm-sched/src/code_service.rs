@@ -11,7 +11,7 @@ use dreamvm_interp::{
     AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
 };
 use dreamvm_ir::DreamModule;
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
@@ -237,9 +237,8 @@ impl CodeService for SchedulerCodeService {
 pub(crate) struct PreparedCandidate {
     module: Atom,
     candidate: Arc<DreamModule>,
-    repr: Arc<ModuleRepr>,
+    info: LoadedModuleInfo,
     source: LoadedFilename,
-    on_load: Option<Atom>,
 }
 
 pub(crate) enum SingleLoadKind {
@@ -344,16 +343,15 @@ fn prepare_candidate(
     if repr.name != module {
         return Err("badfile");
     }
-    let on_load = CodeServer::on_load_function(&repr);
+    let info = repr.loaded_info();
     let candidate = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
         .map(Arc::new)
         .map_err(|_| "badfile")?;
     Ok(PreparedCandidate {
         module,
         candidate,
-        repr: Arc::new(repr),
+        info,
         source,
-        on_load,
     })
 }
 
@@ -393,7 +391,7 @@ fn status_records(server: &CodeServer) -> HashMap<Atom, StatusRecord> {
                 StatusRecord {
                     module: module.clone(),
                     source: entry.source_path.clone(),
-                    md5: entry.repr.as_ref().map(|repr| repr.md5),
+                    md5: entry.info.as_ref().map(|info| info.md5),
                 },
             )
         })
@@ -755,7 +753,7 @@ fn prepare_operation(
             }
             let on_load = candidates
                 .iter()
-                .filter(|candidate| candidate.on_load.is_some())
+                .filter(|candidate| candidate.info.on_load.is_some())
                 .map(|candidate| (candidate.module.clone(), "on_load_not_allowed"))
                 .collect::<Vec<_>>();
             if !on_load.is_empty() {
@@ -998,7 +996,7 @@ impl Scheduler {
         }
         let staged = server.stage_module(
             Arc::clone(&prepared.candidate),
-            Arc::clone(&prepared.repr),
+            prepared.info.clone(),
             Some(prepared.source),
         );
         drop(server);
@@ -1014,7 +1012,12 @@ impl Scheduler {
             }
         };
         let success = tuple(vec![atom("module"), module_term]);
-        if let Some(on_load) = prepared.on_load {
+        if let Some(on_load) = prepared
+            .info
+            .on_load
+            .as_ref()
+            .map(|mfa| mfa.function.clone())
+        {
             self.start_code_operation_hook(
                 token,
                 prepared.candidate,
@@ -1047,7 +1050,7 @@ impl Scheduler {
         let mut on_load = VecDeque::new();
         let mut normal = Vec::new();
         for candidate in candidates {
-            if candidate.on_load.is_some() {
+            if candidate.info.on_load.is_some() {
                 on_load.push_back(candidate);
             } else {
                 normal.push(candidate);
@@ -1098,7 +1101,7 @@ impl Scheduler {
             let module = candidate.module.clone();
             match server.stage_module(
                 Arc::clone(&candidate.candidate),
-                candidate.repr,
+                candidate.info,
                 Some(candidate.source),
             ) {
                 Ok(token) => staged.push((
@@ -1162,7 +1165,7 @@ impl Scheduler {
             }
             let staged = self.env.code_server.lock().unwrap().stage_module(
                 Arc::clone(&candidate.candidate),
-                candidate.repr,
+                candidate.info.clone(),
                 Some(candidate.source),
             );
             match staged {
@@ -1170,7 +1173,11 @@ impl Scheduler {
                     self.start_code_operation_hook(
                         token,
                         candidate.candidate,
-                        candidate.on_load.expect("partitioned on_load candidate"),
+                        candidate
+                            .info
+                            .on_load
+                            .expect("partitioned on_load candidate")
+                            .function,
                         HookContinuation::EnsureMany {
                             module,
                             remaining,
@@ -1229,7 +1236,7 @@ impl Scheduler {
             let module = candidate.module.clone();
             let result = server.load_module(
                 Arc::clone(&candidate.candidate),
-                candidate.repr,
+                candidate.info,
             );
             debug_assert_ne!(result, dreamvm_code_server::LoadResult::NotPurged);
             server.set_loaded_filename(&candidate.module, candidate.source);

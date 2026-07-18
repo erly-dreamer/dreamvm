@@ -95,7 +95,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     primary.register_module(Arc::clone(&arc_v1));
     primary
         .code_server()
-        .load_module(Arc::clone(&arc_v1), repr_v1);
+        .load_module(Arc::clone(&arc_v1), repr_v1.loaded_info());
 
     let placement = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
@@ -199,7 +199,7 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     {
         let mut code = schedulers[PURGER_HOME].code_server();
         assert_eq!(
-            code.load_module(Arc::new(module_v2), repr_v2),
+            code.load_module(Arc::new(module_v2), repr_v2.loaded_info()),
             dreamvm_code_server::LoadResult::Upgraded
         );
         assert!(

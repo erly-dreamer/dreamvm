@@ -29,7 +29,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{BootInstruction, CodePath, CodeServer, LoadResult, parse_boot_script};
 use dreamvm_ir::{DreamModule, FunctionIr, Label};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::LoadedModuleInfo;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};
 use erly_symbols::Atom;
 
@@ -69,7 +69,7 @@ fn make_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let at = AtomTable::default();
     let idx = at.intern(name).expect("intern");
     let dm = Arc::new(DreamModule::with_defaults(
@@ -82,23 +82,12 @@ fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
         vec![],
         dreamvm_ir::LabelOffsets::new(),
     ));
-    let repr = Arc::new(ModuleRepr {
-        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+    let info = LoadedModuleInfo {
         name: make_atom(name),
-        atoms: vec![],
-        exports: vec![],
-        imports: vec![],
-        locals: vec![],
-        functions: vec![],
-        type_chunk_version: None,
-        literals: vec![],
-        line_table: None,
-        attributes: None,
-        compile_info: None,
         md5: [0u8; 16],
-        records: vec![],
-    });
-    (dm, repr)
+        on_load: None,
+    };
+    (dm, info)
 }
 
 fn atom_etf(s: &str) -> EtfTerm {
@@ -345,8 +334,8 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             // Fixture: -on_load(init/0), compiled with the pinned OTP.
             let bytes = include_bytes!("fixtures/on_load_test.beam");
             let repr = dreamvm_loader::parse_beam(bytes).expect("on_load fixture parses");
-            match CodeServer::on_load_function(&repr) {
-                Some(fn_name) if fn_name.as_str() == "init" => "ok".to_string(),
+            match repr.loaded_info().on_load {
+                Some(mfa) if mfa.function.as_str() == "init" && mfa.arity == 0 => "ok".to_string(),
                 other => format!("unexpected: {other:?}"),
             }
         }

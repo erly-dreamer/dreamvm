@@ -11,8 +11,10 @@ crates behind one small DREAM-facing API.
 - `parse_beam(&[u8])` parses and validates an in-memory BEAM file.
 - `load_beam(path)` reads a file synchronously, then delegates to
   `parse_beam`.
-- `ModuleRepr` owns the decoded module data needed by lowering and runtime
-  introspection.
+- `ModuleRepr` owns the decoded module data needed by lowering.
+- `LoadedModuleInfo` is the small, durable subset that an installed code
+  generation retains after lowering: its canonical module name, OTP module
+  MD5, and optional compiler-emitted `on_load` MFA.
 - `LoaderError` preserves the boundary that failed: filesystem access, BEAM
   container or structural decoding, instruction decoding, the obsolete atom
   table policy, or native-record decoding.
@@ -34,6 +36,13 @@ index zero and out-of-range indices return `None`.
 
 The public representation owns its data. Callers may drop the source bytes as
 soon as parsing returns.
+
+Callers may derive `LoadedModuleInfo` from a successfully parsed `ModuleRepr`
+before dropping that full decoded representation. The `on_load` identity comes
+from the compiler-emitted instruction at the declared function entry, not from
+the attributes chunk: OTP's compiler removes the source attribute while
+assembling the module. The typed MFA records the arity-zero entry that OTP
+permits for `-on_load`.
 
 `RawBeamSha256` and `BeamSourceIdentity::{RawBeam, Synthetic}` are the
 canonical source-provenance types. `parse_beam` computes one `RawBeam` identity
@@ -65,7 +74,8 @@ salvage a partially decoded module.
 
 ## Boundaries
 
-This crate owns BEAM-to-`ModuleRepr` decoding. It does not own:
+This crate owns BEAM-to-`ModuleRepr` decoding and the format-derived
+`LoadedModuleInfo` projection. It does not own:
 
 - module-name or code-path resolution;
 - installed-module lifetime, current/old version management, or concurrency;
@@ -75,7 +85,8 @@ This crate owns BEAM-to-`ModuleRepr` decoding. It does not own:
 
 Those responsibilities live in `dreamvm-code-server`, `dreamvm-sched`,
 `dreamvm-ir`, the runtime crates, and the relevant erly format crates. In
-particular, module registries belong with code ownership. The loader does not
+particular, module registries and generation transitions belong with code
+ownership. The loader defines the metadata value they retain but does not
 maintain a second registry of parsed modules.
 
 The loader exposes the runtime-oriented subset of a BEAM file. Tooling metadata
@@ -95,8 +106,9 @@ the bytes in their runtime and call `parse_beam`, as
 
 The crate tests real modules from `dreamvm-test-fixtures` for module identity,
 tables, function bodies, optional metadata, exact raw SHA-256, MD5 stability,
-and OTP 29 native records. A valid ignored-chunk variant proves that two inputs
-may share OTP module MD5 while retaining different raw identities. Its
+installed-generation metadata including compiler-emitted `on_load`, and OTP 29
+native records. A valid ignored-chunk variant proves that two inputs may share
+OTP module MD5 while retaining different raw identities. Its
 committed differential oracle projects module names, exports, and
 function metadata from pinned OTP's `beam_disasm:file/1`, then compares each
 field with `ModuleRepr`. `cargo xtask gen-loader-oracle` is the authoritative

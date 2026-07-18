@@ -93,6 +93,8 @@ blocking worker and return through a typed slot-boundary completion. Callers
 park while that preparation and any ordinary scheduled `on_load` process run.
 Exact `ok` commits; every other terminal result aborts. Publication retains the
 code-server lock through dispatch registration under `code_server -> modules`.
+Preparation drops the full decoded module after lowering and carries only the
+lowered executable plus `LoadedModuleInfo` into publication.
 See ADR 0034 for the loader entry points that still use the transitional
 immediate path and its explicit pending-authority conflict.
 

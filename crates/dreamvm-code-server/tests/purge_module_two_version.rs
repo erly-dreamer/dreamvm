@@ -31,7 +31,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
 
 /// Production-path atom lowerer over a real `AtomTable`.
@@ -43,17 +43,18 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// Parse + lower a committed real-`.beam` fixture into a `(DreamModule,
-/// ModuleRepr)` pair the way the VM does. `factorial` is the v0.1
+/// Parse + lower a committed real-`.beam` fixture into an executable and its
+/// durable loaded metadata. `factorial` is the v0.1
 /// success-criterion fixture: real OTP-compiled bytes that lower cleanly.
 fn load_factorial(
     atom_table: &AtomTable,
     bif_table: &BifTable,
-) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+) -> (Arc<DreamModule>, LoadedModuleInfo) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let repr = dreamvm_loader::parse_beam(bytes).expect("factorial fixture parses");
     let dm = lower(&repr, &TableLowerer(atom_table), bif_table).expect("factorial lowers");
-    (Arc::new(dm), Arc::new(repr))
+    let info = repr.loaded_info();
+    (Arc::new(dm), info)
 }
 
 #[test]

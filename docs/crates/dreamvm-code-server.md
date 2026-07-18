@@ -62,9 +62,12 @@ result for candidate A from finalizing candidate B after A was aborted.
 in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
 result contract.
 
-The module representation, executable module, and loaded filename move between
-generations together. `LoadedFilename` preserves OTP's term distinction between
-a filesystem path and atoms such as `preloaded` or `cover_compiled`.
+The executable module, `LoadedModuleInfo`, and loaded filename move between
+generations together. The full decoded `ModuleRepr` is a transient parse and
+lowering input; installed generations retain only the durable module name, OTP
+MD5, and optional `on_load` MFA. Reflection and exact raw-source identity remain
+on `DreamModule`. `LoadedFilename` preserves OTP's term distinction between a
+filesystem path and atoms such as `preloaded` or `cover_compiled`.
 `rollback_to_old` reverses a committed upgrade while the prior generation is
 still available. `can_load` is the side-effect-free callable-slot and pending
 candidate check used by higher-level reload coordination.
@@ -105,8 +108,8 @@ This crate owns the generation transitions, not the process-aware decision:
 This separation is important: registry membership is not evidence that a
 process is executing old code.
 
-`CodeServer::on_load_function` detects the loader's `on_load` instruction in a
-decoded function body. `PurgerState::finish_staged_after_on_load` consumes the
+The loader projects the compiler-emitted `on_load` instruction into the
+candidate's typed MFA. `PurgerState::finish_staged_after_on_load` consumes the
 candidate token and commits on success or aborts on failure. The previous
 generation stays current for the entire hook; a failed first load leaves the
 module unavailable. `finish_after_on_load` temporarily preserves rollback for
@@ -300,7 +303,7 @@ truth.
 Focused coverage lives in the crate's unit tests and these integration tests:
 
 - registry unit tests cover staged commit, abort, rejection, generation-token
-  safety, and complete code/repr/source transitions;
+  safety, and complete code/info/source transitions;
 - `tests/module_replace.rs` covers the immediate two-generation load contract;
 - `tests/purge_module_two_version.rs` covers prepare, complete, and abort;
 - `tests/on_disk_loading.rs` covers filesystem and path-precedence loading;

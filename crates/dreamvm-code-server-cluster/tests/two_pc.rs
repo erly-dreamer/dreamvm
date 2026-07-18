@@ -71,7 +71,7 @@ fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> Option<Loa
         let atom_table = AtomTable::default();
         let bif_table = BifTable::new();
         let dream_module = lower_repr(&atom_table, &bif_table, repr).expect("fixture lowers to IR");
-        Some(cs.load_module(Arc::new(dream_module), Arc::clone(repr)))
+        Some(cs.load_module(Arc::new(dream_module), repr.loaded_info()))
     } else {
         None
     }
@@ -553,7 +553,7 @@ fn preload_v1(cs: &mut CodeServer) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
     let dm = lower_repr(&atom_table, &bif_table, &repr).expect("fixture lowers");
-    let r = cs.load_module(Arc::new(dm), Arc::new(repr));
+    let r = cs.load_module(Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 preloads as a fresh module");
 }
 

@@ -82,7 +82,7 @@ pub enum AsyncLoaderError {
 ///
 /// This function returns the loader-level `ModuleRepr`. The caller must:
 /// 1. Lower to IR: `dreamvm_ir::lower(&repr, &atom_table, &bif_resolver)`.
-/// 2. Register: `code_server.load_module(Arc::new(dream_module), repr)`.
+/// 2. Derive `repr.loaded_info()` and register it with the lowered module.
 ///
 /// Separating load from register keeps the registry mutation synchronous
 /// (no async in `CodeServer::load_module`), matching OTP's single-writer

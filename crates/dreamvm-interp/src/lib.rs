@@ -5656,7 +5656,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if !server.can_load(&m) {
                 server.remove_old(&m);
             }
-            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
                 == dreamvm_code_server::LoadResult::NotPurged
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
@@ -6143,7 +6143,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
-            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
                 == dreamvm_code_server::LoadResult::NotPurged
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
@@ -6305,7 +6305,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     (Some(_), None) => {
                         // Promote curr -> old; curr becomes None.
                         entry.old = entry.curr.take();
-                        entry.repr_old = entry.repr.take();
+                        entry.info_old = entry.info.take();
                         entry.source_path_old = entry.source_path.take();
                         true
                     }
@@ -6459,7 +6459,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // then the load demotes current -> old and installs the new code.
                 server.remove_old(&m);
             }
-            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
                 == dreamvm_code_server::LoadResult::NotPurged
             {
                 // Unreachable after the `remove_old` above, but keep the
@@ -6602,7 +6602,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             type Prepared = (
                 erly_symbols::Atom,
                 dreamvm_ir::DreamModule,
-                dreamvm_loader::ModuleRepr,
+                dreamvm_loader::LoadedModuleInfo,
             );
             let mut prepared: Vec<Prepared> = Vec::new();
             let mut errors: Vec<Term> = Vec::new();
@@ -6620,7 +6620,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }
                 };
                 match dreamvm_ir::lower(&repr, &AtomTableLowerer(atom_table), bif_resolver) {
-                    Ok(dm) => prepared.push((mod_atom, dm, repr)),
+                    Ok(dm) => prepared.push((mod_atom, dm, repr.loaded_info())),
                     Err(_) => {
                         // A beam that parses but fails IR lowering is
                         // still a bad object file from the caller's view;
@@ -6663,9 +6663,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 let onload_errors: Vec<Term> = prepared
                     .iter()
-                    .filter(|(_, _, repr)| {
-                        dreamvm_code_server::CodeServer::on_load_function(repr).is_some()
-                    })
+                    .filter(|(_, _, info)| info.on_load.is_some())
                     .map(|(m, _, _)| {
                         let mod_t = Term::atom(m.clone());
                         Term::tuple(vec![mod_t, atom("on_load_not_allowed")])
@@ -6715,11 +6713,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // single-scheduler flow, so every load must succeed; a
             // NotPurged here is an invariant violation, not an operational
             // error.
-            for ((m, dm, repr), missing) in prepared.into_iter().zip(import_diagnostics) {
+            for ((m, dm, info), missing) in prepared.into_iter().zip(import_diagnostics) {
                 let server_arc = ctx.code_server.clone();
                 let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
-                let result = server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
+                let result = server.load_module(std::sync::Arc::new(dm), info);
                 debug_assert!(
                     result != dreamvm_code_server::LoadResult::NotPurged,
                     "atomic_load commit hit NotPurged after the stage-4 precheck"
@@ -7556,15 +7554,15 @@ fn code_module_status(
     match path.resolve_module(name) {
         Ok(Some(resolved)) => {
             // Compare the on-disk MD5 against the loaded generation's MD5.
-            // The loaded repr carries the MD5 computed at load time; we parse
+            // Loaded-generation metadata carries the MD5 computed at load time; we parse
             // the disk bytes to get the current on-disk MD5.
             let disk_md5 = dreamvm_loader::parse_beam(&resolved.bytes)
                 .ok()
                 .map(|repr| repr.md5);
             let loaded_md5 = server
                 .entry(name)
-                .and_then(|e| e.repr.as_ref())
-                .map(|repr| repr.md5);
+                .and_then(|entry| entry.info.as_ref())
+                .map(|info| info.md5);
             if disk_md5.is_some() && loaded_md5 == disk_md5 {
                 "loaded"
             } else {
@@ -44913,17 +44911,17 @@ mod tests {
     // OTP source: `lib/kernel/src/code.erl:2093-2119` (module_status/2).
     // -----------------------------------------------------------------------
 
-    /// Build a minimal (Arc<DreamModule>, Arc<ModuleRepr>) pair for testing.
+    /// Build a minimal executable + loaded-info pair for testing.
     fn make_code_module(
         name: &str,
         md5: [u8; 16],
     ) -> (
         std::sync::Arc<dreamvm_ir::DreamModule>,
-        std::sync::Arc<dreamvm_loader::ModuleRepr>,
+        dreamvm_loader::LoadedModuleInfo,
     ) {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_ir::{DreamModule, FunctionIr, Label};
-        use dreamvm_loader::ModuleRepr;
+        use dreamvm_loader::LoadedModuleInfo;
         use erly_symbols::Atom;
         use std::sync::Arc;
 
@@ -44940,23 +44938,12 @@ mod tests {
             vec![],
             dreamvm_ir::LabelOffsets::new(),
         ));
-        let repr = Arc::new(ModuleRepr {
-            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+        let info = LoadedModuleInfo {
             name: eatom,
-            atoms: vec![],
-            exports: vec![],
-            imports: vec![],
-            locals: vec![],
-            functions: vec![],
-            type_chunk_version: None,
-            literals: vec![],
-            line_table: None,
-            attributes: None,
-            compile_info: None,
             md5,
-            records: vec![],
-        });
-        (dm, repr)
+            on_load: None,
+        };
+        (dm, info)
     }
 
     // code_module_status: module not in registry -> `not_loaded`
@@ -45049,8 +45036,8 @@ mod tests {
     //
     // OTP rules (code.erl:2109-2119):
     //   - `module_changed_on_disk/2` compares `erlang:get_module_info(M, md5)` vs
-    //     `beam_file_md5/2`; DREAM compares `ModuleRepr::md5` vs the parsed
-    //     on-disk file's MD5.
+    //     `beam_file_md5/2`; DREAM compares `LoadedModuleInfo::md5` with the
+    //     parsed on-disk file's MD5.
     //
     // We use the real `factorial.beam` fixture as the on-disk file -- its MD5
     // is computed by `parse_beam` and compared against what the registry holds.
