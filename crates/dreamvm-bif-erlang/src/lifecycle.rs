@@ -747,42 +747,38 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
 // erlang:is_alive/0
 // ---------------------------------------------------------------------------
 
-/// `erlang:is_alive/0` -- returns `true` when the node has a registered name.
+/// `erlang:is_alive/0` -- `true` once the node is distributed.
 ///
-/// OTP semantics: `erlang:node() =/= nonode@nohost orelse
-/// erts_internal:dynamic_node_name()`. DREAM: this worktree's `node/0` always
-/// returns `nonode@nohost` (distribution wired via the newer v0.5 substrate),
-/// so `is_alive/0` returns `false` when running non-distributed.
+/// OTP: `is_alive() -> erlang:node() =/= nonode@nohost orelse
+/// erts_internal:dynamic_node_name()` (`erts/preloaded/src/erlang.erl`).
 ///
-/// When DREAM is started with `-name` or `-sname`, the node name is set at VM
-/// startup and `node/0` returns a real name. This BIF reads the same global
-/// cookie store check: if the cookie store's default is empty, we're very
-/// likely non-distributed. However, the canonical check is `node() =/= nonode@nohost`.
+/// DREAM computes this straight from the SAME per-VM sources `erlang:node/0`
+/// and `erts_internal:dynamic_node_name/0` read, so the three BIFs are
+/// consistent by construction and cannot drift:
 ///
-/// v0.6 note: when `erlang:node/0` is promoted to a process-aware BIF (as in
-/// the v0.5 substrate), this BIF should also become process-aware so it reads
-/// the live node identity from `ProcessTable::local_node()`. For now, it
-/// returns `false` to match the non-distributed default.
+/// - `live_node_atom()` carries the started node name (seeded at daemon boot
+///   for `-name`/`-sname` and by the on-demand `net_kernel:start` path). It is
+///   `None` exactly when the node is non-distributed, which is where `node/0`
+///   reports `nonode@nohost` -- so `Some(name)` with `name =/= nonode@nohost`
+///   is OTP's `node() =/= nonode@nohost` clause.
+/// - `dynamic_node_name()` is OTP's `orelse` clause: a dynamic node that has
+///   enabled dynamic naming (`erts_internal:dynamic_node_name(true)`, as
+///   `net_kernel` does) but not yet been assigned a concrete name still reports
+///   itself alive while `node() =:= nonode@nohost` holds.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `is_alive/0`.
+/// The prior implementation read the standalone `is_alive` gate flag
+/// (`is_alive_override()`) that also guards the distribution front doors
+/// (`disconnect_node`, `set_cookie`, ...). That flag happens to track node
+/// identity today -- every writer sets it alongside the node name / dynamic
+/// flag -- so the observable result is unchanged. Reading node identity
+/// directly removes the dependency on that parallel-state invariant: a future
+/// path that seeds a live node name without also flipping the gate flag would
+/// have made `is_alive/0` disagree with `node/0`, and now cannot. The gate flag
+/// keeps its own job for the front doors.
 #[bif(module = "erlang", name = "is_alive", arity = 0, cost = 1)]
 pub fn bif_is_alive() -> Result<Term, Exception> {
-    // Check whether the VM has a real node name.
-    // This is BEAM-faithful for a non-distributed node: `node()` returns
-    // `nonode@nohost` -> `is_alive/0` returns `false`.
-    //
-    // BEAM-compat note: a distributed DREAM instance (one started with
-    // `-name` / `-sname`) has a real node name set in the cookie store
-    // at daemon boot time AND in the PidGenerator. Since the plain BIF
-    // path has no access to `ProcessTable`, we read the cookie store's
-    // current default as a proxy: when the daemon seeded it with a real
-    // (non-empty) cookie, we treat the node as alive. This is an
-    // approximation -- the real check is `node() =/= nonode@nohost` --
-    // and is superseded when this BIF becomes process-aware.
-    //
-    // See the v0.6 deferred note in the scope doc.
-    let has_node_name = is_alive_override();
-    if has_node_name {
+    let named = live_node_atom().is_some_and(|node| node.as_bytes() != b"nonode@nohost");
+    if named || dynamic_node_name() {
         Ok(atom_true())
     } else {
         Ok(atom(b"false"))
