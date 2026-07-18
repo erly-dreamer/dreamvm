@@ -293,6 +293,12 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "prim_tty"
                     | "erts_internal"
                     | "binary"
+                    // ADR 0036: the capability-gated `dreamvm_test` veneer verbs
+                    // appear in the full BIF_REGISTRY view (which indexes every
+                    // inventory `#[bif]`); their absence on a production VM is
+                    // enforced at the BifTable/VmRegistries capability layer, not
+                    // by this metadata list.
+                    | "dreamvm_test"
                     // v0.5 Phase 5 iter 6: telemetry no-op intercepts (the
                     // handler chain is observably empty until DREAM consumes
                     // it; see `crate::telemetry`).
