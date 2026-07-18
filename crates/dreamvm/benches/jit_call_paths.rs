@@ -48,10 +48,8 @@
 //        workload: the same driver shape as `callext_native`, but the callee
 //        (`jit_slot_callee:mix/2`) is a REAL multi-op leaf past the
 //        `ExtRawFixnumOp` summary, so each of hot/1's K=4 sites is a genuine
-//        own-frame call -- epoch guard + slot load + `call_indirect` by
-//        default, or the pre-A0 baked direct call under
-//        `DREAM_JIT_EXT_DISPATCH=baked` (the A0 interleaved A/B on identical
-//        work). Activation is pinned by
+//        own-frame call -- epoch guard + slot load + `call_indirect`.
+//        Activation is pinned by
 //        `crates/dreamvm/tests/jit_slot_dispatch_activation.rs`.
 //
 // HOW THE A/B WORKS (the `live_jit` precedent)
@@ -142,15 +140,11 @@ fn build_slotcall_vm() -> Vm {
     // The Gate-2 A0 dispatch-slot workload: a self-tail driver calling
     // `jit_slot_caller:hot/1` cross-module each iteration; hot makes K=4
     // cross-module calls into `jit_slot_callee:mix/2` -- a REAL, non-inlinable,
-    // non-raw-fixnum leaf entered through its own native frame. Under the
-    // default slot mode each site is an epoch guard + slot-entry load +
-    // `call_indirect`; with `DREAM_JIT_EXT_DISPATCH=baked` (set BEFORE the
-    // first JIT use -- the mode is read once) the same fixture measures the
-    // pre-A0 baked direct call, giving the slot-vs-baked interleaved A/B on
-    // identical work. The interp phase is the caller-stays-interpreted
-    // baseline (what the pre-A0 scheme produces whenever a callee cannot
-    // lower -- the whole-region-deoptimization comparison arm of the A0
-    // checkpoint). Activation is pinned by
+    // non-raw-fixnum leaf entered through its own native frame. Each site is
+    // an epoch guard + slot-entry load + `call_indirect`. The interp phase is
+    // the caller-stays-interpreted baseline (the whole-region-deoptimization
+    // comparison arm of the A0 checkpoint -- what a non-lowerable boundary
+    // falls back to). Activation is pinned by
     // `crates/dreamvm/tests/jit_slot_dispatch_activation.rs`.
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_slot_drv"))
         .expect("jit_slot_drv.beam must load");
@@ -310,8 +304,8 @@ fn bench_slotcall(c: &mut Criterion, mode: &str, vm: &Vm) {
     let mut group = c.benchmark_group(format!("jit_slotcall/{mode}"));
 
     // run(N) loops N times; each iteration cross-module-calls hot/1, which
-    // makes K=4 slot-resolved (or baked, on the comparison leg) calls into
-    // the real leaf mix/2. N sweeps the per-invocation dispatch cost.
+    // makes K=4 slot-resolved calls into the real leaf mix/2. N sweeps the
+    // per-invocation dispatch cost.
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
         let arg = Term::from(n);
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {

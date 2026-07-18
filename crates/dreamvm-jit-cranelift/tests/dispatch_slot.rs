@@ -12,9 +12,7 @@
 //!   slot to the trampoline, so a demoted callee is never entered natively
 //!   again in the same generation;
 //! - an epoch move (reload/purge) resets every slot to the trampoline under
-//!   the new generation, and a new-generation install selects the NEW code;
-//! - the pre-A0 baked mode (kept for the A0 interleaved measurement) still
-//!   defers an uncompiled callee and still native-lowers a seeded one.
+//!   the new generation, and a new-generation install selects the NEW code.
 //!
 //! End-to-end reload coverage over real `.beam` fixtures stays in
 //! `crates/dreamvm/tests/jit_callext_reload.rs`, which now exercises the slot
@@ -30,8 +28,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{
-    DispatchTable, ExtDispatchMode, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
-    dispatch_trampoline_hits, execute_jit,
+    DispatchTable, ExtView, JitCache, JitCompiler, dispatch_trampoline_hits, execute_jit,
 };
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
@@ -169,7 +166,7 @@ fn assert_ran_int(out: dreamvm_interp::LeafJitOutcome, expected: i64, what: &str
 }
 
 /// The A0 core loop, both call shapes: a caller ADMITS against an uncompiled
-/// callee (baked mode would defer), routes through the interpreter trampoline
+/// callee (the pre-slot scheme would defer), routes through the interpreter trampoline
 /// (whole-region deopt, `NotCompiled`, trampoline-hit counted), and after the
 /// callee compiles + installs, the caller's UNCHANGED machine code runs
 /// native-to-native through the upgraded slot.
@@ -198,7 +195,6 @@ fn uncompiled_callee_routes_through_trampoline_then_upgrades_in_place() {
                 &ExtView::new(),
                 &epoch,
                 &mut dispatch,
-                ExtDispatchMode::Slot,
             )
             .expect("slot mode must admit a caller whose callee is not yet compiled");
         assert!(a_compiled.has_ext_calls, "caller lowered its ext site");
@@ -276,7 +272,6 @@ fn retire_returns_slot_to_trampoline() {
             &ExtView::new(),
             &epoch,
             &mut cache.dispatch,
-            ExtDispatchMode::Slot,
         )
         .expect("compile the slot caller");
     cache.dispatch.install(&key, b_code_ptr, epoch.load());
@@ -334,7 +329,6 @@ fn epoch_move_resets_slots_and_new_generation_install_selects_new_code() {
             &ExtView::new(),
             &epoch,
             &mut cache.dispatch,
-            ExtDispatchMode::Slot,
         )
         .expect("compile caller (gen 0)");
     cache.dispatch.install(&key, b_v1.code_ptr, gen0);
@@ -381,76 +375,11 @@ fn epoch_move_resets_slots_and_new_generation_install_selects_new_code() {
             &ExtView::new(),
             &epoch,
             &mut cache.dispatch,
-            ExtDispatchMode::Slot,
         )
         .expect("recompile caller (gen 1)");
     assert_ran_int(
         run(a_v2.code_ptr, &acall, &amod, &bif),
         43,
         "gen-1 run must select the NEW code generation",
-    );
-}
-
-/// The pre-A0 baked mode is unchanged: an uncompiled callee DEFERS the caller,
-/// and a seeded view native-lowers to a direct call. Kept until the A0
-/// measurement gate adjudicates between the schemes.
-#[test]
-fn baked_mode_defers_uncompiled_callee_and_lowers_seeded_one() {
-    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let table = AtomTable::default();
-    let bif = Arc::new(BifTable::new());
-    let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
-    let mut dispatch = DispatchTable::default();
-
-    let (bmod_ir, bmod, bval) = callee_module(&table, 42);
-    let (amod, acall) = caller_module(&table, &bmod, &bval, true);
-
-    // Uncompiled callee -> Defer (the pre-A0 retry-window contract).
-    let deferred = compiler.compile_function_with_ext(
-        &amod,
-        acall.clone(),
-        0,
-        &ExtView::new(),
-        &epoch,
-        &mut dispatch,
-        ExtDispatchMode::Baked,
-    );
-    assert!(
-        matches!(deferred, Err(JitError::ExtCallerDeferred)),
-        "baked mode must defer an uncompiled callee"
-    );
-    assert!(
-        dispatch.is_empty(),
-        "baked mode must not create dispatch slots"
-    );
-
-    // Seeded view -> direct baked call, native result.
-    let b_compiled = compiler
-        .compile_function(&bmod_ir, bval.clone(), 0)
-        .expect("compile callee");
-    let mut ext_view = ExtView::new();
-    ext_view.insert(
-        (bmod.clone(), bval.clone(), 0),
-        ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
-    );
-    let a_compiled = compiler
-        .compile_function_with_ext(
-            &amod,
-            acall.clone(),
-            0,
-            &ext_view,
-            &epoch,
-            &mut dispatch,
-            ExtDispatchMode::Baked,
-        )
-        .expect("baked mode must lower a seeded callee");
-    assert!(
-        dispatch.is_empty(),
-        "baked mode must not create dispatch slots even when admitting"
-    );
-    assert_ran_int(
-        run(a_compiled.code_ptr, &acall, &amod, &bif),
-        42,
-        "baked-mode native run",
     );
 }

@@ -54,8 +54,11 @@ indirection measured free against the baked native call (+0.12%
 instructions), staying native through the slot beat the interpreted-caller
 fallback ~3.6x in instructions on the checkpoint workload, and relaxing the
 ext_call boundary alone admits 185 more Mix-corpus body-recursive functions
-(536 -> 721). The pre-A0 baked scheme survives only as the measurement
-control (`DREAM_JIT_EXT_DISPATCH=baked`); delete it when A1 work begins.
+(536 -> 721). The pre-A0 baked scheme was the measurement control
+(`DREAM_JIT_EXT_DISPATCH=baked`); A1 deleted it (the top-level knob and the
+`ExtDispatchMode::Baked` public variant), leaving the versioned slot as the
+sole top-level cross-module scheme. A nested `NestedBaked` resolution survives
+internally for recursion-mode call-outs until A1 lifts those onto real slots.
 
 The original increment description follows.
 

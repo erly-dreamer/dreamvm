@@ -392,23 +392,29 @@ impl ExtTargetView {
     }
 }
 
-/// How a compiled caller resolves a plain cross-module `CallExt` target.
+/// How a nested compile resolves a plain cross-module `CallExt` target.
 ///
-/// `Slot` (the default) is the Gate-2 A0 versioned-dispatch-slot scheme: the
-/// call site loads the callee's persistent [`DispatchSlot`] entry and calls
-/// through it (`call_indirect`); a not-yet-compiled callee routes through the
-/// interpreter trampoline. `Baked` is the pre-A0 scheme kept for the A0
-/// interleaved measurement: the callee's `FuncId` is baked as a direct call,
-/// which requires the callee to be co-resident + `ext_callable` at
-/// caller-compile time (otherwise the caller defers or stays interpreted).
-/// The A0 measurement gate decides which scheme survives; do not build new
-/// behaviour on `Baked`.
+/// `Slot` is the Gate-2 dispatch-slot scheme and the only top-level scheme:
+/// the call site loads the callee's persistent [`DispatchSlot`] entry and
+/// calls through it (`call_indirect`); a not-yet-compiled callee routes
+/// through the interpreter trampoline. The A0 measurement control that used to
+/// select the pre-A0 baked scheme at the top level
+/// (`DREAM_JIT_EXT_DISPATCH=baked`) is gone; the A0 gate adjudicated Slot.
+///
+/// `NestedBaked` is not a top-level scheme -- it is the resolution a recursion
+/// SCC's non-member call-out uses for its OWN body's ext calls: bake a
+/// co-resident `ext_callable` callee's `FuncId` as a direct call (no
+/// persistent slot), else fall back. A call-out compiles into a throwaway
+/// dispatch table, so it cannot mint persistent slots; lifting recursion-mode
+/// call-outs onto the hook's real slots is Gate-2 A1 step 2, which removes
+/// this variant. It never reaches the env or a public entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtDispatchMode {
+pub(crate) enum ExtDispatchMode {
     /// Resolve plain ext targets through versioned per-MFA dispatch slots.
     Slot,
-    /// Bake co-resident `ext_callable` callees' `FuncId`s as direct calls.
-    Baked,
+    /// Nested recursion-call-out resolution: bake co-resident `ext_callable`
+    /// callees' `FuncId`s as direct calls; no persistent slot.
+    NestedBaked,
 }
 
 /// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
@@ -862,7 +868,6 @@ impl JitCompiler {
         ext_view: &ExtView,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         dispatch: &mut DispatchTable,
-        mode: ExtDispatchMode,
     ) -> Result<CompiledFunction, JitError> {
         if self.poisoned {
             return Err(JitError::CompilerPoisoned);
@@ -874,7 +879,7 @@ impl JitCompiler {
             ext_view,
             Some(code_load_epoch),
             dispatch,
-            mode,
+            ExtDispatchMode::Slot,
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -1220,8 +1225,8 @@ impl JitCompiler {
                 })?;
                 // Local same-module callee trees are ext-FREE by admission, so
                 // the ext-caller path (and with it the dispatch mode) is
-                // unreachable in this compile; pass the pre-A0 baked mode with
-                // a scratch table to keep that explicit.
+                // unreachable in this compile; pass the nested-baked resolution
+                // with a scratch table to keep that explicit.
                 let mut local_scratch_dispatch = DispatchTable::default();
                 let compiled = self.compile_function_with_ext_inner(
                     module,
@@ -1230,7 +1235,7 @@ impl JitCompiler {
                     ext_view,
                     code_load_epoch,
                     &mut local_scratch_dispatch,
-                    ExtDispatchMode::Baked,
+                    ExtDispatchMode::NestedBaked,
                 )?;
                 native_map.insert(*label_n, compiled.func_id);
                 owned_callees.push(compiled);
@@ -1285,11 +1290,11 @@ impl JitCompiler {
             };
             // A0 scope control: recursion-mode call-outs keep the pre-A0
             // BAKED resolution exactly (co-resident + ext_callable, else fall
-            // back). Slot dispatch is head-level only until the A0
-            // measurement gate adjudicates; extending it under a recursion
-            // body is A1 work (the callee's deopt would surface inside the
-            // recursion machinery's status handling, which A0 does not
-            // touch). The scratch table is never populated in baked mode.
+            // back). Slot dispatch is head-level only until A1 step 2 lifts
+            // these call-outs onto the hook's real dispatch table (the
+            // callee's deopt would surface inside the recursion machinery's
+            // status handling, which A0 does not touch). The scratch table is
+            // never populated in nested-baked resolution.
             let mut callout_scratch_dispatch = DispatchTable::default();
             let compiled = match self.compile_function_with_ext_inner(
                 module,
@@ -1298,7 +1303,7 @@ impl JitCompiler {
                 ext_view,
                 code_load_epoch,
                 &mut callout_scratch_dispatch,
-                ExtDispatchMode::Baked,
+                ExtDispatchMode::NestedBaked,
             ) {
                 Ok(c) => c,
                 Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
@@ -1767,7 +1772,7 @@ struct ExtCallCtx {
     /// slot. The `Arc` keeps each slot nameable during emission; the slot's
     /// LIFETIME guarantee comes from the `DispatchTable`, which never removes
     /// slots (see `crate::dispatch`). Populated iff the caller compiled under
-    /// [`ExtDispatchMode::Slot`]; `fids` is populated iff under `Baked`.
+    /// [`ExtDispatchMode::Slot`]; `fids` is populated iff under `NestedBaked`.
     slots: HashMap<CacheKey, Arc<DispatchSlot>>,
     epoch0: u64,
     epoch_addr: usize,
@@ -9009,12 +9014,12 @@ enum ExtPlan {
 /// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly` the
 /// dispatch mode can resolve. Resolution depends on the mode:
 ///
-/// - [`ExtDispatchMode::Slot`] (A0, the default): EVERY plain ext target
+/// - [`ExtDispatchMode::Slot`] (the top-level scheme): EVERY plain ext target
 ///   resolves -- each gets its persistent dispatch slot (created here if this
 ///   is the first reference), so callee compile state never defers or rejects
 ///   the caller. An already-compiled `ext_callable` callee is seeded into its
 ///   slot; anything else routes through the interpreter trampoline at runtime.
-/// - [`ExtDispatchMode::Baked`] (pre-A0, kept for the A0 measurement):
+/// - [`ExtDispatchMode::NestedBaked`] (recursion-call-out nested compiles):
 ///   [`ExtPlan::Reject`] on a target that IS cached but NOT `ext_callable`,
 ///   [`ExtPlan::Defer`] when a target is not yet in the cache.
 ///
@@ -9040,8 +9045,8 @@ fn plan_ext_caller(
             instr if is_static_append_call_ext(instr) => {}
             // A never-returning erlang:error/1 / nif_error/1 call-out lowers to
             // an unconditional deopt jump (W3b) -- it needs no resolution here.
-            // Skipped in slot mode only; the baked arm keeps its shipped
-            // behaviour unchanged for the A0 A/B.
+            // Skipped in slot mode only; the nested-baked arm keeps its shipped
+            // behaviour unchanged for recursion-call-out compiles.
             instr if mode == ExtDispatchMode::Slot && is_never_returning_error_call(instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
@@ -9067,7 +9072,7 @@ fn plan_ext_caller(
                         let slot = dispatch.slot(&key, generation);
                         slots.insert(key, slot);
                     }
-                    ExtDispatchMode::Baked => match ext_view.get(&key) {
+                    ExtDispatchMode::NestedBaked => match ext_view.get(&key) {
                         Some(target) if target.ext_callable => {
                             fids.insert(key.clone(), target.func_id);
                             if let Some(raw) = target.raw_fixnum {
@@ -12866,24 +12871,6 @@ fn process_jit_ops_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("DREAM_JIT_PROCESS_OPS").is_some())
 }
 
-/// The hook's cross-module dispatch mode: A0 slot dispatch by default;
-/// `DREAM_JIT_EXT_DISPATCH=baked` selects the pre-A0 baked-`FuncId` scheme.
-/// A MEASUREMENT control for the A0 interleaved A/B (see
-/// `docs/design/gate2-jit-program.md`), not an application configuration API.
-/// Tests that need a specific mode pass it to `compile_function_with_ext`
-/// explicitly instead of mutating the environment.
-#[cfg(feature = "unsafe-jit")]
-fn ext_dispatch_mode() -> ExtDispatchMode {
-    use std::sync::OnceLock;
-    static MODE: OnceLock<ExtDispatchMode> = OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var_os("DREAM_JIT_EXT_DISPATCH").as_deref() {
-            Some(v) if v == "baked" => ExtDispatchMode::Baked,
-            _ => ExtDispatchMode::Slot,
-        },
-    )
-}
-
 #[cfg(feature = "unsafe-jit")]
 thread_local! {
     /// Set by [`execute_jit`] to signal whether the just-completed run RE-RAN in
@@ -13112,7 +13099,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         &ext_view,
                         code_load_epoch,
                         &mut cache.dispatch,
-                        ext_dispatch_mode(),
                     ) {
                         Ok(compiled) => {
                             // A mutual-recursion compile also registers the SCC

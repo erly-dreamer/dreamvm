@@ -24,9 +24,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_jit_cranelift::{
-    DispatchTable, ExtDispatchMode, ExtTargetView, ExtView, JitCompiler, execute_jit,
-};
+use dreamvm_jit_cranelift::{DispatchTable, ExtTargetView, ExtView, JitCompiler, execute_jit};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 macro_rules! lit {
@@ -317,15 +315,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     // Compile the MIXED head with the ext view.
     let (cmod, cmixed) = mixed_caller_module(&table, bif.as_ref(), &bmod_name, &bval);
     let c_compiled = compiler
-        .compile_function_with_ext(
-            &cmod,
-            cmixed.clone(),
-            0,
-            &ext_view,
-            &epoch,
-            &mut dispatch,
-            ExtDispatchMode::Slot,
-        )
+        .compile_function_with_ext(&cmod, cmixed.clone(), 0, &ext_view, &epoch, &mut dispatch)
         .expect("compile cmod:cmixed/0 as a MIXED cross-module + local caller");
     assert!(
         c_compiled.has_ext_calls,
@@ -417,15 +407,7 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
     for tail in [false, true] {
         let (amod, call) = heap_caller_module(&table, &bmod_name, &keep, tail);
         let compiled = compiler
-            .compile_function_with_ext(
-                &amod,
-                call.clone(),
-                1,
-                &ext_view,
-                &epoch,
-                &mut dispatch,
-                ExtDispatchMode::Slot,
-            )
+            .compile_function_with_ext(&amod, call.clone(), 1, &ext_view, &epoch, &mut dispatch)
             .expect("compile cross-module heap caller");
         assert!(compiled.has_ext_calls);
 
@@ -516,15 +498,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
     // epoch-guarded call to the callee's FuncId.
     let (amod, acall) = caller_module(&table, &bmod_name, &bval);
     let a_compiled = compiler
-        .compile_function_with_ext(
-            &amod,
-            acall.clone(),
-            0,
-            &ext_view,
-            &epoch,
-            &mut dispatch,
-            ExtDispatchMode::Slot,
-        )
+        .compile_function_with_ext(&amod, acall.clone(), 0, &ext_view, &epoch, &mut dispatch)
         .expect("compile amod:acall/0 as a cross-module caller");
     assert!(
         Arc::strong_count(&epoch) >= 2,

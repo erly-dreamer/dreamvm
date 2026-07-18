@@ -4820,9 +4820,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
 mod callext_native {
     use super::{AtomTable, BifTable, Label, Operand, Register, Term, offsets_by_scan};
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction};
-    use dreamvm_jit_cranelift::{
-        DispatchTable, ExtDispatchMode, ExtTargetView, ExtView, JitCompiler, execute_jit,
-    };
+    use dreamvm_jit_cranelift::{DispatchTable, ExtTargetView, ExtView, JitCompiler, execute_jit};
     use dreamvm_term::BifRef;
     use std::sync::Arc;
 
@@ -4965,15 +4963,7 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(
-                &amod,
-                hot.clone(),
-                1,
-                &ext_view,
-                &epoch,
-                &mut dispatch,
-                ExtDispatchMode::Slot,
-            )
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
             .expect("compile caller a:hot/1 with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5109,15 +5099,7 @@ mod callext_native {
             }],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(
-                &amod,
-                hot.clone(),
-                1,
-                &ext_view,
-                &epoch,
-                &mut dispatch,
-                ExtDispatchMode::Slot,
-            )
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
             .expect("compile caller a:hot/1 (tail CallExtOnly) with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5262,15 +5244,7 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(
-                &amod,
-                hot.clone(),
-                1,
-                &ext_view,
-                &epoch,
-                &mut dispatch,
-                ExtDispatchMode::Slot,
-            )
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch, &mut dispatch)
             .expect("compile caller a:hot/1 with multiple ext sites");
         assert!(
             a_compiled.has_ext_calls,
