@@ -422,6 +422,16 @@ first, and then rebuild DREAM against the result.
   `sendfile/8` fallback. Assess whether it shares the `#Ref`-shaped-file-handle
   root cause with the (now-fixed) `internal_get_nif_resource` path; add a
   differential.
+- **SSL staged handshake** (`handshake_continue/2`, `handshake_cancel/1`,
+  `{handshake, hello}`). The TLS post-handshake control substrate landed
+  (`export_key_materials`/`update_keys`/`prf`), but staged handshake does NOT ride
+  it: that substrate operates on a completed, split connection, whereas staged
+  handshake must PAUSE at the ClientHello DURING the accept-time handshake, before
+  the split and before the rustls `Connection` exists. The seam is the
+  `sni_fun`/`verify_fun` accept path (`dreamvm-bif-ssl` `tls.rs:~2088`), which
+  already pauses at ClientHello on the VM -- so precedent exists, but the general
+  staged API is a separate, larger accept-path surface. Used by SNI-based cert
+  selection and mid-handshake gating.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.

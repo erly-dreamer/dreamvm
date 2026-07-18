@@ -77,8 +77,8 @@ and commit, not here.
 | `async_dist` and `sensitive` process flags | `dreamvm-process` | stored + reported by `process_info` but **not applied** | Silent divergence (violates loud-not-silent): `sensitive` doesn't suppress trace/crashdump payloads; `async_dist` doesn't change dist send-suspension. |
 | ~~`apply_fun` recursion capped at 256~~ -> **VERIFY-passed** | `dreamvm-interp` | The 256 `APPLY_FUN_MAX_DEPTH` guard is UNREACHABLE by scheduler-run Erlang: local closures dispatch in-loop via `call_fun`; HO BIFs and external `fun M:F/A` trampoline through the resumable native path (stack unwinds between levels, memory-bound like C BEAM). Only direct `process.apply_fun` callers (SSL verify_fun, Env NIF seam) hit the sync cap, and none produce an OTP-scale chain. Verified DREAM==OTP at depth 20000; differential-locked (`dream_deep_fun_recursion_diff`, `8bf6238c7`). No fix needed. |
 | `erlang:monitor(port, P)` unimplemented (NOT just an empty readback) | `dreamvm-bif-erlang` + `dreamvm-process` + `dreamvm-port` (+ scheduler) | Register understated it: `monitor_setup` returns `badarg` for `port` -- the whole feature is missing, so `monitored_by` is `[]` because a monitor can never be created. A user calling `monitor(port,P)` gets a crash today (real out-of-box gap). | **6-step cross-crate feature** (not a `dreamvm-port` readback): (1) bif-erlang `monitor_setup` accept `port` + validate via PortTable + immediate `noproc` DOWN for dead port; (2) bif-erlang `demonitor` tear-down; (3) bif-erlang `process_info(monitors)` emit `{port,P}`; (4) `dreamvm-process` `MonitorObject::Port` variant; (5) `dreamvm-port` PortTable `monitored_by` set + `port_info` readback; (6) port-death path delivers `{'DOWN',Ref,port,P,Reason}`. Scheduled as a dedicated lane. |
-| SSL `export_key_materials/4`, `update_keys/2`, canonical `prf/5` | `dreamvm-bif-ssl` | return `notsup` | **Substrate follow-on (ADDRESS on its own merits; not consumer-gated).** rustls 0.23.40 DOES expose the right primitives (`ConnectionCommon::export_keying_material` RFC5705 for both TLS1.2/1.3, + `refresh_traffic_keys`) -- confirmed. The blocker is DREAM-side and *not* a small patch: `tokio::io::split` hands the read half (with the live `Connection` behind a 2-share `BiLock`) to a detached active-mode reader (resource.rs:1113), so no `&Connection`/`&mut Connection` is reachable for a control BIF. Needs **Design A: reader-mediated control path** -- the reader owns the unsplit stream and services export/update/refresh over a channel between reads (concurrency + differential burden). Design B (KeyLog + hand-rolled exporter) is inferior: duplicates rustls, has a TLS1.2 `server_random` export gap, and does nothing for `update_keys`. Scoped follow-on, not a mid-parity-lane rewrite. |
-| SSL staged handshake (`handshake_continue/cancel`, `{handshake, hello}`) | `dreamvm-bif-ssl` | DREAM completes handshake at accept | **Rides the same reader/handshake-pause substrate as the export follow-on above** -- schedule together. Partial precedent exists: `sni_fun` already pauses at ClientHello on the VM (verify_fun.rs). Used by SNI-based cert selection / mid-handshake gating. |
+| SSL `export_key_materials/4`, `update_keys/2`, canonical `prf/5` -> **DONE** | `dreamvm-bif-ssl` | Design A landed (`7a98d56c3`): reader-mediated control path -- a per-socket control channel serviced by whoever owns the read half (active reader / parked passive recv / the control future when idle), `select!`ing between reads. recv moved off `read_exact` to a cancel-safe loop so servicing loses no bytes; recv/send proven un-regressed (183 ssl tests + existing differentials). | Differential-locked: `export_key_materials` byte-identical to OTP on **BOTH TLS1.3 AND TLS1.2**, both roles, with/without RFC5705 context (`ssl_export_key_materials_diff`); `prf/5`==OTP exporter; `update_keys/2` cross-impl rekey round-trips on TLS1.3 (`ssl_update_keys_diff`). Matched OTP's version-dependent return shape (`{ok,[Bin]}` TLS1.3 vs `{ok,Bin}` TLS1.2). **One deliberate deviation** on an OTP bug -- see the Intentional-deviations note below. |
+| SSL staged handshake (`handshake_continue/cancel`, `{handshake, hello}`) | `dreamvm-bif-ssl` | DREAM completes handshake at accept | **Separate accept-path follow-on (NOT the control substrate).** Correction: the landed control substrate operates on a COMPLETED, split connection; staged handshake must pause at ClientHello DURING accept, before the split, before the `Connection` exists -- the `sni_fun`/`verify_fun` accept-path seam (tls.rs:~2088), a genuinely separate, larger surface. Filed as its own backlog item. Used by SNI-based cert selection / mid-handshake gating. |
 | ODBC (`odbc:connect` -> `undef`) | (no crate) | needs the `odbcserver` C **port program** (not a NIF) | Enterprise DB-via-ODBC (MSSQL/Oracle/DB2). Buildable as a native port over unixODBC / the Rust `odbc-api` crate. Not consumer-gate-able. |
 | `global:trans` distributed application takeover | `backlog.md` "Triggered" | deferred "when a rolling-upgrade workflow needs it" | Standard `{distributed, App}` failover/takeover. |
 | Common Test breadth (`ct_peer`/`ct_master`, hooks, cover, event handlers) | `backlog.md` "Triggered" | deferred "when those workflows become release requirements" | CT is a first-class framework real projects run. (Core CT auto-loads; verify + extend.) |
@@ -182,6 +182,22 @@ the general C-NIF ABI (ADR 0025 non-goal; the reason wx needs a dedicated
 exception); hostile-tenant isolation (needs an OS/process boundary); C-BEAM
 internal observability -- `runnable_ports`, lock counting, DTrace/SystemTap
 (ADR 0016).
+
+## Intentional deviations -- DREAM diverges deliberately (flagged loud)
+
+BEAM-compat is the rule; these are the rare, consciously-chosen exceptions where
+DREAM does NOT match OTP because OTP's behaviour is a bug, not intended semantics.
+Each is documented in code, differential-locked to pin the deviation, and reported
+upstream. **Flag for the maintainer:** these touch the BEAM-compat non-negotiable
+and are recorded here rather than decided silently.
+
+- **`ssl:update_keys/2` on a TLS1.2 socket.** OTP 29.0.1 CRASHES the caller (no
+  version guard; gen_statem exit) despite `update_keys/2` being documented
+  "TLS-1.3 Only". DREAM returns a clean `{error, not_supported}` and keeps the
+  connection usable -- resilience over bug-for-bug replication of an upstream
+  crash. Differential `ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`
+  pins it; recorded in `upstream-issues.md`. Reversible pre-1.0 if the maintainer
+  prefers strict bug-for-bug.
 
 ## STALE-DOC / not-actually-gaps -- cleanup, no behaviour change
 

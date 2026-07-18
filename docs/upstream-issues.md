@@ -139,3 +139,22 @@ form. The likely fix is a documentation correction naming the integer type,
 matching the neighboring `{ip, tos}` and `{ipv6, tclass}` runtime behavior.
 DREAM follows the runtime contract: IPv6 `tclass` accepts and returns an
 integer on the live descriptor.
+
+### `ssl:update_keys/2` crashes the caller on a TLS-1.2 connection
+
+- **Project / module:** `erlang/otp`, `lib/ssl/src/ssl.erl` / `tls_gen_connection`
+- **Found while:** implementing the TLS post-handshake control substrate
+  (`export_key_materials`/`update_keys`/`prf`).
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`ssl:update_keys/2` is documented "TLS-1.3 Only", but calling it on an
+established TLS-1.2 connection has no version guard: it drives a KeyUpdate path
+that is invalid for TLS-1.2 and crashes the calling process via a `gen_statem`
+exit rather than returning an error. A documented-unsupported operation should
+fail with a typed error, not take down the caller. The likely fix is an early
+version guard returning `{error, not_supported}` (or similar) for TLS-1.2
+sockets. DREAM deviates deliberately here (resilience over bug-for-bug): it
+returns a clean `{error, not_supported}` and keeps the connection usable. Pinned
+by the differential
+`ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`.
