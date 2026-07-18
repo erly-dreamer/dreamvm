@@ -20,6 +20,8 @@
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -48,7 +50,8 @@ pub const EMBEDDED_ELIXIR_ROOT: &str = "/__dream_embedded_elixir__";
 /// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
 /// self-referential (it would otherwise borrow `EmbeddedArchive::blob`). Derefs to
 /// the byte slice, satisfying `Cursor`'s `AsRef<[u8]>` bound.
-struct BlobBytes(Arc<std::borrow::Cow<'static, [u8]>>);
+#[derive(Clone)]
+pub(crate) struct BlobBytes(Arc<std::borrow::Cow<'static, [u8]>>);
 
 impl AsRef<[u8]> for BlobBytes {
     fn as_ref(&self) -> &[u8] {
@@ -57,7 +60,7 @@ impl AsRef<[u8]> for BlobBytes {
 }
 
 /// The cached, parsed-once ZIP reader over the embedded blob.
-type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
+pub(crate) type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
 
 /// The two entry kinds an embedded archive can expose.
 ///
@@ -139,12 +142,31 @@ pub struct EmbeddedArchive {
     archive: Arc<
         std::sync::OnceLock<Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError>>,
     >,
+    /// Per-archive source parse count for regression tests.
+    /// Clones share this counter exactly as they share [`Self::archive`].
+    #[cfg(test)]
+    parse_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedEmbeddedArchiveError {
     kind: ModuleReadErrorKind,
     detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedEmbeddedArchiveAccessError {
+    Archive(CachedEmbeddedArchiveError),
+    Poisoned,
+}
+
+/// Failure to clone the shared parsed archive for independent traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedEmbeddedArchiveError {
+    /// The cached central-directory parse failed.
+    Unreadable(String),
+    /// The cached reader mutex was poisoned.
+    Poisoned,
 }
 
 fn cached_archive_error(error: zip::result::ZipError) -> CachedEmbeddedArchiveError {
@@ -196,6 +218,8 @@ impl EmbeddedArchive {
             root: root.into(),
             blob: Arc::new(bytes.into()),
             archive: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(test)]
+            parse_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -204,25 +228,80 @@ impl EmbeddedArchive {
         &self.root
     }
 
-    /// Compressed bytes backing this archive.
+    fn parse_source_archive(&self) -> Result<CachedArchive, CachedEmbeddedArchiveError> {
+        #[cfg(test)]
+        self.parse_count.fetch_add(1, Ordering::Relaxed);
+        let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
+        zip::ZipArchive::new(cursor).map_err(cached_archive_error)
+    }
+
+    /// Parse the immutable source bytes independently of the shared cache.
     ///
-    /// Runtime-bundle construction uses these bytes to validate the public
-    /// archive contract before the handle reaches a code path.
-    pub(crate) fn blob_bytes(&self) -> &[u8] {
-        self.blob.as_ref().as_ref()
+    /// Runtime validation uses this only to preserve its prior independence if
+    /// the shared parsed reader has been poisoned.
+    pub(crate) fn reparse_source_archive(&self) -> Result<CachedArchive, String> {
+        self.parse_source_archive().map_err(|error| error.detail)
+    }
+
+    fn archive_cell(&self) -> &Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError> {
+        self.archive
+            .get_or_init(|| self.parse_source_archive().map(std::sync::Mutex::new))
+    }
+
+    fn lock_archive(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, CachedArchive>, CachedEmbeddedArchiveAccessError> {
+        self.archive_cell()
+            .as_ref()
+            .map_err(|error| CachedEmbeddedArchiveAccessError::Archive(error.clone()))?
+            .lock()
+            .map_err(|_| CachedEmbeddedArchiveAccessError::Poisoned)
     }
 
     /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
     /// Returns `None` if the blob is malformed or `f` returns `None`.
     fn with_archive<R>(&self, f: impl FnOnce(&mut CachedArchive) -> Option<R>) -> Option<R> {
-        let cell = self.archive.get_or_init(|| {
-            let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
-            zip::ZipArchive::new(cursor)
-                .map(std::sync::Mutex::new)
-                .map_err(cached_archive_error)
-        });
-        let mut guard = cell.as_ref().ok()?.lock().ok()?;
+        let mut guard = self.lock_archive().ok()?;
         f(&mut guard)
+    }
+
+    /// Clone the parsed-once ZIP reader for an independent traversal.
+    ///
+    /// `ZipArchive::clone` shares its parsed central-directory metadata while
+    /// cloning the cheap blob-backed cursor. The mutex is released before the
+    /// caller scans entries, so runtime validation does not block lookups for
+    /// the duration of the scan.
+    pub(crate) fn parsed_archive(&self) -> Result<CachedArchive, ParsedEmbeddedArchiveError> {
+        self.lock_archive()
+            .map(|archive| archive.clone())
+            .map_err(|error| match error {
+                CachedEmbeddedArchiveAccessError::Archive(error) => {
+                    ParsedEmbeddedArchiveError::Unreadable(error.detail)
+                }
+                CachedEmbeddedArchiveAccessError::Poisoned => ParsedEmbeddedArchiveError::Poisoned,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_count(&self) -> usize {
+        self.parse_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_archive_reader(&self) {
+        let archive = self
+            .archive_cell()
+            .as_ref()
+            .expect("test archive must parse before poisoning");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = archive.lock().expect("test archive lock");
+                    panic!("poison embedded archive reader for regression test");
+                })
+                .join()
+                .expect_err("poisoning thread must panic");
+        });
     }
 
     /// Number of bytes in the embedded (compressed) blob.
@@ -266,26 +345,20 @@ impl EmbeddedArchive {
             return Ok(None);
         };
         let source = PathBuf::from(self.root.as_ref());
-        let cell = self.archive.get_or_init(|| {
-            let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
-            zip::ZipArchive::new(cursor)
-                .map(std::sync::Mutex::new)
-                .map_err(cached_archive_error)
-        });
-        let archive = cell.as_ref().map_err(|error| ModuleReadError {
-            source_kind: ModuleSourceKind::EmbeddedArchive,
-            path: source.clone(),
-            entry: Some(entry.clone()),
-            kind: error.kind,
-            detail: error.detail.clone(),
-        })?;
-        let mut archive = archive.lock().map_err(|_| {
-            ModuleReadError::unavailable(
+        let mut archive = self.lock_archive().map_err(|error| match error {
+            CachedEmbeddedArchiveAccessError::Archive(error) => ModuleReadError {
+                source_kind: ModuleSourceKind::EmbeddedArchive,
+                path: source.clone(),
+                entry: Some(entry.clone()),
+                kind: error.kind,
+                detail: error.detail,
+            },
+            CachedEmbeddedArchiveAccessError::Poisoned => ModuleReadError::unavailable(
                 ModuleSourceKind::EmbeddedArchive,
                 source.clone(),
                 Some(entry.clone()),
                 "shared archive reader lock is poisoned",
-            )
+            ),
         })?;
         let mut file = match archive.by_name(&entry) {
             Ok(file) => file,
@@ -540,6 +613,7 @@ mod tests {
         let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         // Lazy: nothing parsed until the first lookup.
         assert!(otp.archive.get().is_none(), "archive must be parsed lazily");
+        assert_eq!(otp.parse_count(), 0);
 
         let kdir = Path::new(EMBEDDED_OTP_ROOT).join("lib/kernel-11.0.1/ebin");
         assert_eq!(
@@ -551,6 +625,7 @@ mod tests {
             otp.archive.get().is_some(),
             "first read must populate the cache"
         );
+        assert_eq!(otp.parse_count(), 1);
 
         // A second read of a different entry reuses the SAME cached archive.
         let sdir = Path::new(EMBEDDED_OTP_ROOT).join("lib/stdlib-7.0/ebin");
@@ -558,6 +633,7 @@ mod tests {
             otp.read_module_bytes(&sdir, "lists").as_deref(),
             Some(&b"L"[..])
         );
+        assert_eq!(otp.parse_count(), 1);
 
         // A clone shares the parsed archive (the cache is behind an `Arc`).
         let clone = otp.clone();
@@ -565,6 +641,7 @@ mod tests {
             clone.archive.get().is_some(),
             "clones share the parsed archive"
         );
+        assert_eq!(clone.parse_count(), 1, "clones share the parse counter");
     }
 
     #[test]

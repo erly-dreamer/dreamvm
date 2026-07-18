@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{Read, Seek};
 use std::str::FromStr;
 
 use crate::{
     ApplicationBundle, CodePath, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive,
+    embedded::ParsedEmbeddedArchiveError,
 };
 
 /// The runtime contents linked into one assembled VM.
@@ -274,8 +275,26 @@ impl RuntimeBundle {
 }
 
 fn validate_runtime_archive(archive: &EmbeddedArchive) -> Result<(), RuntimeArchiveError> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(archive.blob_bytes()))
-        .map_err(|error| RuntimeArchiveError::InvalidZip(error.to_string()))?;
+    match archive.parsed_archive() {
+        Ok(mut zip) => validate_parsed_runtime_archive(&mut zip),
+        Err(ParsedEmbeddedArchiveError::Unreadable(detail)) => {
+            Err(RuntimeArchiveError::InvalidZip(detail))
+        }
+        Err(ParsedEmbeddedArchiveError::Poisoned) => {
+            // Runtime validation was independent of the shared lookup cache
+            // before parse reuse. Preserve that behavior in the exceptional
+            // poison case by validating the immutable source bytes directly.
+            let mut zip = archive
+                .reparse_source_archive()
+                .map_err(RuntimeArchiveError::InvalidZip)?;
+            validate_parsed_runtime_archive(&mut zip)
+        }
+    }
+}
+
+fn validate_parsed_runtime_archive<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<(), RuntimeArchiveError> {
     let mut paths = BTreeSet::new();
     let mut has_ebin = false;
 
@@ -322,17 +341,40 @@ fn valid_runtime_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
+    use std::path::Path;
 
     use super::*;
 
     fn zip(path: &str, bytes: &[u8]) -> Vec<u8> {
+        zip_entries(&[(path, bytes)])
+    }
+
+    fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut archive = zip::ZipWriter::new(Cursor::new(&mut output));
+            for (path, bytes) in entries {
+                archive
+                    .start_file(*path, zip::write::FileOptions::default())
+                    .unwrap();
+                archive.write_all(bytes).unwrap();
+            }
+            archive.finish().unwrap();
+        }
+        output
+    }
+
+    fn zip_with_symlink(path: &str) -> Vec<u8> {
         let mut output = Vec::new();
         {
             let mut archive = zip::ZipWriter::new(Cursor::new(&mut output));
             archive
-                .start_file(path, zip::write::FileOptions::default())
+                .add_symlink(
+                    path,
+                    "target",
+                    zip::write::FileOptions::default().unix_permissions(0o644),
+                )
                 .unwrap();
-            archive.write_all(bytes).unwrap();
             archive.finish().unwrap();
         }
         output
@@ -382,6 +424,157 @@ mod tests {
             RuntimeBundle::otp(wrong_layout, ApplicationBundle::empty()).unwrap_err(),
             RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::MissingEbin)
         );
+    }
+
+    #[test]
+    fn runtime_archive_public_error_variants_remain_distinct() {
+        let invalid_path = zip("../kernel.beam", b"OTP");
+        assert_eq!(
+            RuntimeBundle::otp(invalid_path, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::InvalidPath(
+                "../kernel.beam".to_owned()
+            ))
+        );
+
+        let non_regular = zip_with_symlink("lib/kernel-1/ebin/kernel.beam");
+        assert_eq!(
+            RuntimeBundle::otp(non_regular, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::NonRegularFile(
+                "lib/kernel-1/ebin/kernel.beam".to_owned()
+            ))
+        );
+
+        let duplicate = zip_entries(&[
+            ("lib/kernel-1/ebin/kernel.beam", b"first"),
+            ("lib/kernel-1/ebin/kernel.beam", b"second"),
+        ]);
+        assert_eq!(
+            RuntimeBundle::otp(duplicate, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::DuplicatePath(
+                "lib/kernel-1/ebin/kernel.beam".to_owned()
+            ))
+        );
+
+        let missing_ebin = zip("releases/29/start.boot", b"BOOT");
+        assert_eq!(
+            RuntimeBundle::otp(missing_ebin, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::MissingEbin)
+        );
+    }
+
+    #[test]
+    fn validation_preserves_path_before_entry_kind_order() {
+        let mut output = Vec::new();
+        {
+            let mut archive = zip::ZipWriter::new(Cursor::new(&mut output));
+            archive
+                .add_directory("lib/kernel-1/ebin/", zip::write::FileOptions::default())
+                .unwrap();
+            archive.finish().unwrap();
+        }
+        assert_eq!(
+            RuntimeBundle::otp(output, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::InvalidPath(
+                "lib/kernel-1/ebin/".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn validation_install_and_lookup_share_one_archive_parse() {
+        let archive = EmbeddedArchive::from_zip_bytes(
+            zip("lib/stdlib-1/ebin/lists.beam", b"OTP"),
+            EMBEDDED_OTP_ROOT,
+        );
+        let observer = archive.clone();
+        assert_eq!(observer.parse_count(), 0);
+
+        let bundle = RuntimeBundle::from_archives(
+            RuntimeProfile::Otp,
+            Some(archive),
+            None,
+            ApplicationBundle::empty(),
+        )
+        .unwrap();
+        assert_eq!(observer.parse_count(), 1, "validation parses the archive");
+
+        let mut path = CodePath::new();
+        bundle.install(&mut path);
+        assert_eq!(
+            observer.parse_count(),
+            1,
+            "installation reuses validation's parsed central directory"
+        );
+        let lists = erly_symbols::Atom::from_utf8(b"lists").unwrap();
+        assert_eq!(
+            path.resolve_module(&lists)
+                .unwrap()
+                .map(|resolved| resolved.bytes)
+                .as_deref(),
+            Some(b"OTP".as_slice())
+        );
+        assert_eq!(
+            observer.parse_count(),
+            1,
+            "module lookup reuses the clone-shared parsed central directory"
+        );
+    }
+
+    #[test]
+    fn cached_parse_failures_are_reused_by_validation_and_typed_lookup() {
+        let archive = EmbeddedArchive::from_zip_bytes(b"not a zip".as_slice(), EMBEDDED_OTP_ROOT);
+        for _ in 0..2 {
+            assert!(matches!(
+                RuntimeBundle::from_archives(
+                    RuntimeProfile::Otp,
+                    Some(archive.clone()),
+                    None,
+                    ApplicationBundle::empty(),
+                ),
+                Err(RuntimeBundleError::InvalidOtpArchive(
+                    RuntimeArchiveError::InvalidZip(_)
+                ))
+            ));
+        }
+        assert_eq!(archive.parse_count(), 1, "a parse failure is cached too");
+
+        let dir = Path::new(EMBEDDED_OTP_ROOT).join("lib/kernel-1/ebin");
+        let error = archive.resolve_module_bytes(&dir, "kernel").unwrap_err();
+        assert_eq!(error.kind, crate::ModuleReadErrorKind::InvalidArchive);
+        assert_eq!(archive.parse_count(), 1);
+    }
+
+    #[test]
+    fn poisoned_shared_reader_preserves_independent_validation_and_typed_lookup_error() {
+        let archive = EmbeddedArchive::from_zip_bytes(
+            zip("lib/kernel-1/ebin/kernel.beam", b"OTP"),
+            EMBEDDED_OTP_ROOT,
+        );
+        archive.poison_archive_reader();
+        assert_eq!(archive.parse_count(), 1);
+
+        let bundle = RuntimeBundle::from_archives(
+            RuntimeProfile::Otp,
+            Some(archive.clone()),
+            None,
+            ApplicationBundle::empty(),
+        )
+        .expect("validation must fall back to the immutable source bytes");
+        assert_eq!(bundle.profile(), RuntimeProfile::Otp);
+        assert_eq!(
+            archive.parse_count(),
+            2,
+            "the fallback performs one independent source parse"
+        );
+
+        let dir = Path::new(EMBEDDED_OTP_ROOT).join("lib/kernel-1/ebin");
+        let error = archive.resolve_module_bytes(&dir, "kernel").unwrap_err();
+        assert_eq!(error.kind, crate::ModuleReadErrorKind::Unavailable);
+        assert_eq!(
+            error.detail, "shared archive reader lock is poisoned",
+            "typed module lookup keeps its established poison diagnostic"
+        );
+        assert_eq!(archive.parse_count(), 2);
     }
 
     #[test]

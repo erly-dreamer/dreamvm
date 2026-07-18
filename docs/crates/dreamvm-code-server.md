@@ -151,7 +151,14 @@ needs stable, versioned bytecode.
 `EmbeddedArchive` presents immutable ZIP bytes under a virtual root and lazily
 inflates requested files. It provides normalized file metadata, directory
 enumeration, application `ebin` discovery, and a SHA-256 digest of the exact
-compressed bytes for provenance reporting.
+compressed bytes for provenance reporting. Its ZIP central directory is parsed
+once on the first ZIP lookup or traversal and shared by every clone.
+Runtime-bundle validation deliberately initializes that same cache, so later
+code-path installation and module resolution do not parse the runtime ZIP
+again. Parse failures are cached too. A poisoned shared reader remains a typed
+unavailable source for module lookup, while runtime validation falls back to
+independently parsing the immutable source bytes to preserve its validation
+contract.
 
 `RuntimeBundle` binds one VM to a `minimal`, `otp`, or `elixir` profile plus an
 `ApplicationBundle`. Profile construction rejects missing, unexpected, or
