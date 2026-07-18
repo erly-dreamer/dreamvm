@@ -456,6 +456,29 @@ crates = [
 be empty or repeated. The manifest hash reported by `dreamvm:build_info/0`
 distinguishes artifacts assembled with different feature selections.
 
+To link a high-level Rustler 0.37 crate that stays within DREAM's supported
+compatibility subset, set `rustler_shim = true` on that crate entry:
+
+```toml
+[runtime]
+profile = "elixir"
+
+[[beam_projects]]
+kind = "mix"
+
+[native]
+crates = [
+  { name = "ported-nif-rustler", path = "native/rustler", rustler_shim = true },
+]
+```
+
+The generated Cargo project patches that crate's `rustler` dependency to
+DREAM's shim and links the crate into the executable; it does not load the
+crate's `.so`. The [ported-NIF example](../../examples/ported-nif/) checks this
+manifest shape against the same Rustler source on stock BEAM. Rustler APIs
+outside the supported subset currently require a hand-written DREAM port. The
+general C NIF ABI and dynamic NIF libraries are not supported.
+
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.
 It also refuses `panic = "abort"` in `RUSTFLAGS` or
@@ -621,6 +644,3 @@ instead.
 - Native libraries and executable ports inside BEAM application payloads are
   rejected rather than copied into an archive where the operating system could
   not execute them.
-
-These gaps are tracked in the [interop issue register](known-issues.md) and
-[backlog](../process/backlog.md#1-the-interop-buildout).

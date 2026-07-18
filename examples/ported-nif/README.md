@@ -1,18 +1,19 @@
-# Port a Rustler NIF to DREAM
+# Check Rustler source compatibility and a DREAM-native port
 
-This example runs one Elixir NIF wrapper three ways from a single shared corpus
-(binaries, signed lists, UTF-8 strings, unit and non-empty tuples, integers):
+This example checks the Rustler source subset used by one Elixir NIF wrapper
+and shows the corresponding hand-written DREAM port. It runs the same corpus
+three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
+pids, and references):
 
 1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
-3. **The UNMODIFIED Rustler crate, built on DREAM** -- the same
+3. **The unchanged Rustler crate, built on DREAM** -- the same
    `native/rustler/src/lib.rs` the oracle compiled, byte-for-byte, linked into a
-   DREAM executable through the `rustler` drop-in shim. This is the headline:
-   the *same* Rustler source runs on stock BEAM and on DREAM, so a team can run
-   their suite against DREAM while keeping BEAM in production.
+   DREAM executable through the `rustler` compatibility shim.
 
-All three produce byte-identical corpus ETF.
+All three produce byte-identical corpus ETF. This proves the source exercised
+here, not compatibility with every Rustler API.
 
 Start with these files:
 
@@ -47,27 +48,26 @@ corpus. The check finishes with:
 check-ported-nif: ok
 ```
 
-## Translate the Rust code
+## What this fixture checks
 
-The common Rustler concepts have direct DREAM counterparts:
+The shim path and the hand-written port are different migration choices:
 
-| Rustler | DREAM |
-| --- | --- |
-| `#[rustler::nif]` | `#[bif(module = ..., name = ..., arity = ..., cost = ...)]` |
-| `Binary<'_>` | `&[u8]` for a borrowed binary, or `Bytes` for an owned binary |
-| `Encoder` and `Decoder` | `Encode`, `Decode`, and `DecodeRef` |
-| `NifResult<T>` | `Result<T, Exception>` |
-| `ResourceArc<T>` and `Resource` | `Resource<T>` and `#[resource]` |
-| `schedule = "Normal"`, `"DirtyCpu"`, or `"DirtyIo"` | normal execution, or `schedule = "dirty_cpu"` / `"dirty_io"` plus a trailing `CancelToken`; repeated options use the final value |
-| `rustler::init!` | `#[bif]` registrations plus `register_nif_interception!` |
+| Rustler surface checked here | Compatibility-shim path | Hand-written DREAM path |
+| --- | --- | --- |
+| `#[rustler::nif]` and `rustler::init!` | Keep the Rustler declarations unchanged | Declare `#[bif]` functions and the wrapper's NIF interception |
+| `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
+| `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
+| `NifResult` success, returned atom, and raised atom | Keep the checked Rustler return shapes | Return the intended term directly, or `Result<T, Exception>` for a raise |
+| `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 
-The Elixir module and function names stay the same. Each DREAM `#[bif]` names
-the wrapper's module, function, and arity. The interception declaration names
-the library basename passed to `load_nif/2` and lists the generated `*_BIF`
-constants. Those constants avoid repeating the MFA details. DREAM checks that
-the list is the exact native surface for the declared wrapper modules before it
-loads application code. `dreamvm build` then links the native crate and
-packages the Mix application into one executable.
+Choose the shim when an existing crate stays within the supported subset and
+keeping one source file for stock BEAM and DREAM is useful. Choose a
+hand-written port when the code needs DREAM-native process APIs or an
+unsupported Rustler surface. In the port, the Elixir module and function names
+stay the same. Each DREAM `#[bif]` names the wrapper's module, function, and
+arity, and the interception declaration acknowledges its `load_nif/2` call.
+`dreamvm build` links either native crate and packages the Mix application into
+one executable.
 
 ## Differences that need a design change
 
@@ -75,13 +75,19 @@ DREAM does not load a Rustler `.so` or implement the C `erl_nif` ABI. The port
 is compiled into the application executable, so dynamic native-plugin loading
 is not available.
 
-Rustler's process-independent `OwnedEnv` and arbitrary-thread `enif_send`
-patterns do not have an API-compatible replacement. Model long-lived or
-callback-driven work as a DREAM native process and communicate through its
-mailbox instead. A call-scoped `EnvOps` context remains available for short,
-non-suspending VM effects.
+Rustler resources and `ResourceArc`, call-scoped `Env`, custom codecs and
+derives, and `rustler::schedule::consume_timeslice` are unsupported by the shim
+today. They are unfinished compatibility work, so crates that use them
+currently need a hand-written port. `consume_timeslice` asks the scheduler
+whether the NIF should return soon; do not replace it with a guessed BIF cost.
 
-Dirty work is cooperatively cancelled. A `dirty_cpu` or `dirty_io` function
-receives a `CancelToken` and must check it at bounded intervals. Return an
-explicit `Exception` for failures callers should handle; do not rely on panic
-text matching between runtimes.
+Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
+not have an API-compatible replacement. Model long-lived or callback-driven
+work as a DREAM native process and communicate through its mailbox instead.
+
+An unchanged Rustler `DirtyCpu` or `DirtyIo` body ignores DREAM's synthesized
+token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`
+BIF may instead receive a `CancelToken` and check it at bounded intervals.
+Retrofitting cancellation into an unchanged Rustler body is not supported.
+Return an explicit `Exception` from a hand-written port for failures callers
+should handle; do not rely on panic text matching between runtimes.

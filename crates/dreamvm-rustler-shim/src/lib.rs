@@ -1,22 +1,36 @@
-//! A `rustler`-named drop-in shim: an unmodified Rustler NIF crate compiles and
-//! runs on DREAM.
+//! Compile a supported subset of Rustler 0.37 NIF source into a DREAM
+//! application executable.
 //!
-//! This crate deliberately takes the package name `rustler` so a Cargo
-//! `[patch.crates-io] rustler = { path = ... }` on a DREAM build redirects an
-//! unmodified `rustler`-dependent crate here. The macros ([`nif`], [`init`])
-//! lower Rustler authoring to DREAM's `#[bif]`, and the types are
-//! `repr(transparent)` wrappers over DREAM's codec, so the *same* native source
-//! runs on stock BEAM and on DREAM -- the dual-run adoption path.
+//! A `dreamvm build` native-crate entry with `rustler_shim = true` patches that
+//! crate's `rustler` dependency to this package. Within the supported subset,
+//! the same [`nif`] functions and [`init`] declaration can therefore compile
+//! against upstream Rustler on stock BEAM and against this shim on DREAM. The
+//! shim lowers those declarations to DREAM native-function registrations; it
+//! does not load the crate's dynamic library.
 //!
-//! Scope is the Rustler common performance-NIF profile. The long tail --
-//! `ResourceArc`/resources, `OwnedEnv` / arbitrary-thread send, dirty
-//! cancellation semantics, and the C `erl_nif` ABI -- is an explicit non-goal
-//! (ADR 0025); source that uses it gets a clear compile error, not silent
-//! misbehaviour.
+//! The current subset includes ordinary primitive, binary, string, vector,
+//! tuple, big-integer, atom, local-pid, and reference arguments and returns;
+//! [`NifResult`]; and `Normal`, `DirtyCpu`, and `DirtyIo` scheduling. Each shim
+//! type documents its own representation and compatibility details. There is
+//! no blanket representation equivalence between Rustler terms and DREAM
+//! terms.
 //!
-//! One substrate, two doors: the machinery is DREAM's `#[bif]`; this crate is
-//! that machinery wearing Rustler's names. All lowering is compile-time with no
-//! runtime cost, and dispatch is unchanged.
+//! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
+//! generated wrapper ignores DREAM's synthesized cancellation token, so the
+//! body runs to completion just as it does on stock BEAM. A hand-written DREAM
+//! dirty BIF can instead accept and cooperatively check a `CancelToken`.
+//!
+//! Rustler resources and `ResourceArc`, call-scoped `Env` operations (including
+//! `rustler::schedule::consume_timeslice`), and custom codecs and derives are
+//! not supported yet. They are unfinished compatibility work, not permanently
+//! declined surfaces. `consume_timeslice` is a scheduler-yield operation; a
+//! guessed native-function cost is not a semantic replacement for it.
+//!
+//! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
+//! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
+//! and retrofitting cooperative cancellation into unchanged Rustler dirty NIF
+//! bodies. Those designs require a DREAM-native port or a different process
+//! boundary.
 
 use std::ops::Deref;
 

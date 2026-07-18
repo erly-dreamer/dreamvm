@@ -9,7 +9,7 @@ version = "0.37.0"
 edition.workspace = true
 publish = false
 license.workspace = true
-description = "Rustler-compatible drop-in shim: an unmodified Rustler NIF crate compiles and runs on DREAM"
+description = "Supported Rustler 0.37 source-compatibility subset for linked DREAM native crates"
 
 [dependencies]
 dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }

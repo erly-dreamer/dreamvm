@@ -232,13 +232,18 @@ requires a new executable. BEAM modules in the application retain DREAM's
 normal module-loading behavior, but arbitrary Rust or BEAM process stacks are
 not transparently migrated between nodes.
 
-DREAM does not load the general C NIF ABI. Existing NIF packages need a
-DREAM-native implementation or another supported backend. The
-[ported-NIF example](../../examples/ported-nif/) keeps an Elixir wrapper intact
-and checks its Rustler and DREAM-native implementations against one corpus.
-Review [Known limitations](../known-limitations.md) before porting an
-application that depends on native extensions, distribution, or deep runtime
-inspection.
+DREAM does not load the general C NIF ABI or dynamic NIF shared libraries. A
+high-level Rustler 0.37 crate that stays within DREAM's supported compatibility
+subset can instead be linked into the application executable through the
+Rustler shim, often without changing its Rust source. Unsupported Rustler
+surfaces currently need a DREAM-native port. Raw C NIFs and designs built
+around dynamic loading require a port or another process boundary.
+
+The [ported-NIF example](../../examples/ported-nif/) keeps one Elixir wrapper
+intact, runs its checked Rustler source subset through the shim, and compares a
+hand-written DREAM implementation against the same corpus. Review [Known
+limitations](../known-limitations.md) before porting an application that
+depends on native extensions, distribution, or deep runtime inspection.
 
 ## Continue from here
 
