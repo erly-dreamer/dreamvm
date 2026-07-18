@@ -4699,7 +4699,15 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 bif,
                 &mut fcalls,
                 false,
-                false,
+                // native_yield_allowed = true: this test models a PREEMPTIBLE
+                // scheduler context (its interp oracle runs
+                // `with_preemptible(true)`), so the JIT self-tail loop must be
+                // permitted to yield at the backedge budget -- the property the
+                // test asserts. Before self-tail backedges honoured this flag the
+                // arg was dead (the loop yielded unconditionally); now that the
+                // flag is load-bearing, the preemptible oracle requires `true`,
+                // matching `run_or_interpret` and the s3b sibling test.
+                true,
                 None,
                 None,
             );

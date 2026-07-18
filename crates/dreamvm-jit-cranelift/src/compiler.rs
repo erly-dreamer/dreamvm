@@ -8133,10 +8133,18 @@ fn emit_instrs(
                     .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET);
                 let zero32 = builder.ins().iconst(I32, 0);
                 let spent = builder.ins().icmp(IntCC::SignedLessThanOrEqual, fc, zero32);
+                let allowed = builder.ins().load(
+                    I32,
+                    MemFlagsData::trusted(),
+                    frame_ptr,
+                    NATIVE_YIELD_ALLOWED_OFFSET,
+                );
+                let allowed = builder.ins().icmp_imm(IntCC::NotEqual, allowed, 0);
+                let should_yield = builder.ins().band(spent, allowed);
                 let backedge_block_args: Vec<BlockArg> =
                     backedge_args.iter().map(|&v| v.into()).collect();
                 builder.ins().brif(
-                    spent,
+                    should_yield,
                     self_loop.yield_block,
                     &[],
                     header,
@@ -12492,7 +12500,7 @@ pub fn run_or_interpret(
                     // Standalone path: `compile_function` uses an empty ext view,
                     // so a cross-module caller never compiles here -- no reinterpret.
                     false,
-                    false,
+                    true,
                     None,
                     None,
                 ) {
@@ -13270,7 +13278,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 // fallback below. `has_ext_calls` remains an explicit reason to
                 // reinterpret even for callers that do not carry an owned module.
                 has_ext_calls || owned_module.is_some(),
-                false,
+                allow_native_yield,
                 None,
                 None,
                 Some(code_load_epoch),
@@ -13433,7 +13441,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     x_regs,
                     bif_table,
                     fcalls,
-                    false,
+                    allow_native_yield,
                     owned_module,
                     &code_load_epoch,
                     Some(&*proc_ctx),

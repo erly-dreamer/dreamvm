@@ -2716,7 +2716,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             &mut x_regs,
             &bif_table,
             &mut fcalls,
-            false,
+            true,
             None,
             &epoch,
             None,
