@@ -85,6 +85,8 @@ and commit, not here.
 | Crypto exotic tail: SLH-DSA(*), Ed448, brainpool + binary-field EC curves, DSS | `dreamvm-bif-crypto`; ADR 0026 | `notsup` | **X448 -> DONE** (landed `b261f6986`: stable `x448` 0.6.0 in the safe-Rust default build, differential-locked on default features via `x448_oracle.rs` KATs). **Ed448 does NOT** move: the only pure-Rust RFC8032 signing crate is `ed448-goldilocks 0.14.0-pre.15` (pre-release; stable 0.9 has no signing API), which fails the crypto maturity bar recorded in `Cargo.toml` (security crypto = stable, non-RC/non-pre) and ADR 0026. Ed448 stays on **c-openssl** -- default-on in the shipped binary, so `crypto:sign(eddsa,ed448)` works out of the box; only `--no-default-features`/`dreamvm-native` safe-default keep it `notsup` until a stable backend ships. SLH-DSA(*) has no mature safe backend -> DEFERRED. brainpool/binary-curve/DSS tail is the c-openssl FEATURE-FLAG. |
 | `rand` seeded sequences -> **DONE** | `dreamvm-bif-erlang` | The register's premise was stale: `exsss`/`exsp`/`exro928ss` were already bit-identical to OTP 29 and the "Xoshiro256++ backing" claim was wrong. The real gap (`2f58c4bad`): legacy `exs1024` was aliased to `exs1024s` (bits-based) but OTP's `exs1024` is max-based (`max=>2^64`) -- different float+int conversion. Fixed as a distinct max-based Alg; `uniform_s/1,2` now byte-identical to OTP for all 8 algorithms (differential-locked `dream_rand_seeded_sequence_diff`). | A follow-on remains (backlog): `uniform_real_s`/`normal_s` on the max-based algos (exs64/exsplus/exs1024) diverge -- pre-existing, affects shipped algos, separate from seeded `uniform_s`. |
 | Store-only socket options (accepted, no kernel effect) | `dreamvm-bif-inet` (`prim_socket`/`inet`/`gen_udp` rows: "several accepted inet options remain store-only") | option is accepted then silently has no effect | **Worse than `notsup`** -- a divergence with no error, the exact "user hits it and silently walks away" failure mode. Needs a dedicated option-faithfulness pass: apply-or-reject every option, never accept-and-ignore. |
+| Stacktrace return-address line off-by-one | `dreamvm-interp` / loader line table | For a non-top `call from` frame, when the instruction after a non-tail call is on a different source line, DREAM attributes the frame to the line AFTER the call site (the return address) instead of the call line (OTP). Deterministic; same `.beam` both sides -> it's DREAM's return-addr->line lookup. | **Found by the eunit VERIFY sweep** (eunit_proc.erl: DREAM L484 vs OTP L483). Affects EVERY multi-frame stacktrace -- wrong line numbers in exceptions/diagnostics for all Erlang/Elixir code. Real "looks broken" experience. Bounded fix (return-addr should map to the call instruction's line, not the following one). |
+| eldap 2nd sync op wedges under escript/`-eval` (boot-eval) | `dreamvm-sched` `boot_executor` | The second synchronous `gen_tcp`-backed op after a successful op WEDGES when the run queue goes fully quiescent between round-trips ("driver wedged after run queue drained"), on the escript/`-eval`/`-run` boot path only -- NOT the daemon's `Scheduler::run`. | **Found by the eldap VERIFY sweep** (open+bind fine; the 2nd op -- search/close -- wedges). Same family as the known gen_tcp boot-eval quiescence deadlock. eldap protocol/encode is parity; this is a boot-eval scheduler bug. Escripts doing multi-op network sequences hang. Daemon-clean is architecturally implied but not HW-confirmed. |
 
 ## VERIFY -- expected to work, currently unproven (add a differential)
 
@@ -92,15 +94,22 @@ Auto-loaded from the real OTP `.beam` over native substrate, no C NIF/driver
 blocker, but not in the acceptance/differential suite. Highest "I assumed it
 worked" risk. None are consumer-gated; none should be marked deferred.
 
-| Item | Note |
-|---|---|
-| `common_test` end-to-end | Large but pure Erlang over ssh/ftp (both present). |
-| `eldap`, `ftp`, `snmp`, `megaco`, `eunit` | Pure Erlang over gen_tcp/gen_udp/ssl/crypto; megaco flex-scanner NIF is a perf opt with a working Erlang fallback. |
-| `asn1` full aligned/unaligned PER runtime | Core BER/PER proven via the TLS cert path; edge cases unverified. |
+**All VERIFY targets are now proven parity, differential-locked** -- none was a
+real app-level gap:
+- `inets`/`httpc` plain-http (`dream_inets_httpc_diff`); launcher flags
+  `+K`/`+M*`/`+B*` accept-and-ignore (`dream_launcher_emu_flags_diff`).
+- `eunit` engine (`dream_eunit_*`); `ftp` client (`dream_ftp_*`); `common_test`
+  end-to-end core (`dream_common_test_suite_diff`); `asn1` aligned+unaligned PER
+  runtime (`dream_asn1_per_runtime_diff`, closing the BER-via-TLS edge);
+  `snmp`/`megaco` (agent GET/SET, snmpc MIB compile, megaco session over the
+  pretty-text encoder fallback -- no flex NIF).
+- `eldap`: open + `simple_bind` + BER encode are byte-identical to OTP
+  (`dream_eldap_*`). The protocol/encode layer is parity; a boot-eval scheduler
+  wedge (below) blocks the *second* sync op in an escript -- that's a sched bug,
+  not an eldap gap.
 
-**Proven parity (differential-locked, crossed off):** `inets`/`httpc` plain-http
-(`dream_inets_httpc_diff.rs`); VM launcher flags `+K`/`+M*`/`+Bd/+Bi/+Bc`
-accept-and-ignore (`dream_launcher_emu_flags_diff.rs`).
+Two real bugs surfaced by the VERIFY sweep are now tracked as ADDRESS rows above
+(stacktrace line off-by-one; eldap 2nd-op boot-eval wedge).
 
 ## FEATURE-FLAG -- opt-out capabilities (default-on in the shipped binary)
 
