@@ -390,6 +390,25 @@ first, and then rebuild DREAM against the result.
   Pre-existing; affects the shipped `exs64`/`exsplus`, not just `exs1024`. Distinct
   from the (now-fixed) seeded `uniform_s` item. Repro + analysis in the project
   memory `project_rand_maxbased_real_normal_divergence`.
+- **Run a generated release `bin/<app>` wrapper directly.** DREAM boots releases
+  natively via `dreamvm daemon --release-root <rel>` (which replaces the generated
+  `bin/<app>` shell wrapper), so the native path already works and `OTP_VERSION` is
+  now packed. The remaining surface is the *alternate* path: a user invoking the
+  generated `bin/<app> foreground|start|ping|rpc|eval` script directly, which
+  requires DREAM to impersonate OTP's `bin/` + `erts-<ver>/bin/` tool layout.
+  Mostly launcher/PATH plumbing -- the runtime capabilities already exist (DREAM is
+  a busybox-style multi-call binary via argv0 for `erl`/`erlc`/`escript`/`elixir`/
+  `iex`; `erl_call` maps to the existing native `cluster rpc`/`cluster ping`).
+  Needs a `mix release` + `rebar3 release` `bin/<app>` differential. Medium.
+- **`heart` real watchdog.** Heartbeat-monitored auto-restart supervisor: needs a
+  `HEART_COMMAND` exec + heartbeat-timeout substrate and the reboot-sentinel exit
+  path (partial: the exit-1 reboot sentinel already exists for systemd/Docker).
+  Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
+  configured" path with one startup warning (accept-and-warn, no hard error).
+  Substrate item.
+- **`run_erl`/`to_erl` detached-console PTY.** FIFO + PTY plumbing for the
+  detached-console path; the existing `--pipe-to` run_erl-shaped FIFO wrapper is
+  the seam to build on. Needs PTY/unsafe consideration. Substrate item.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
