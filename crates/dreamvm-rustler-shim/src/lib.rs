@@ -10,21 +10,22 @@
 //!
 //! The current subset includes ordinary primitive, binary, string, vector,
 //! tuple, big-integer, atom, local-pid, and reference arguments and returns;
-//! [`NifResult`]; and `Normal`, `DirtyCpu`, and `DirtyIo` scheduling. Each shim
-//! type documents its own representation and compatibility details. There is
-//! no blanket representation equivalence between Rustler terms and DREAM
-//! terms.
+//! [`NifResult`]; `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first
+//! bounded call-scoped [`Env`] operation,
+//! [`schedule::consume_timeslice`]. Each shim type documents its own
+//! representation and compatibility details. There is no blanket
+//! representation equivalence between Rustler terms and DREAM terms.
 //!
 //! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
 //! generated wrapper ignores DREAM's synthesized cancellation token, so the
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! Rustler resources and `ResourceArc`, call-scoped `Env` operations (including
-//! `rustler::schedule::consume_timeslice`), and custom codecs and derives are
-//! not supported yet. They are unfinished compatibility work, not permanently
-//! declined surfaces. `consume_timeslice` is a scheduler-yield operation; a
-//! guessed native-function cost is not a semantic replacement for it.
+//! Rustler resources and `ResourceArc`, general `Env` term/message/reference
+//! operations, and custom codecs and derives are not supported yet. They are
+//! unfinished compatibility work, not permanently declined surfaces. The
+//! presence of the narrow timeslice capability does not imply a general term
+//! arena or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -32,10 +33,82 @@
 //! bodies. Those designs require a DREAM-native port or a different process
 //! boundary.
 
+use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::ops::Deref;
 
 pub use dreamvm_rustler_macros::{init, nif};
 pub use dreamvm_term::Term;
+
+/// The call-scoped Rustler environment accepted by supported `#[nif]` bodies.
+///
+/// This first increment is deliberately narrower than Rustler's general
+/// environment surface: it carries only the live scheduling capability needed
+/// by [`schedule::consume_timeslice`]. The `#[nif]` macro constructs it for the
+/// duration of one call; application code cannot construct or retain one.
+/// Term construction, messaging, and the other Rustler `Env` verbs remain
+/// unsupported until their own call-arena designs land.
+#[derive(Clone, Copy)]
+pub struct Env<'call> {
+    timeslice: &'call dyn TimesliceCapability,
+    // Match Rustler's invariant call lifetime. In particular, safe code cannot
+    // widen a short call capability into an environment that appears to live
+    // longer.
+    call_id: PhantomData<*mut &'call u8>,
+}
+
+impl Env<'_> {
+    #[inline]
+    fn consume_timeslice(self, percent: i32) -> bool {
+        self.timeslice.consume_timeslice(percent)
+    }
+}
+
+trait TimesliceCapability {
+    fn consume_timeslice(&self, percent: i32) -> bool;
+}
+
+struct ProcessTimeslice<'ops> {
+    ops: RefCell<&'ops mut dyn dreamvm_bif_traits::EnvOps>,
+}
+
+impl TimesliceCapability for ProcessTimeslice<'_> {
+    #[inline]
+    fn consume_timeslice(&self, percent: i32) -> bool {
+        // OTP's release build clamps even though the documented contract says
+        // 1..=100 (`erl_nif.c::enif_consume_timeslice`). CONTEXT_REDS is 4000,
+        // hence exactly 40 reductions per percentage point.
+        let reductions = 40 * percent.clamp(1, 100) as u32;
+        let mut ops = self.ops.borrow_mut();
+        ops.charge(reductions);
+        ops.should_yield()
+    }
+}
+
+struct DirtyTimeslice;
+
+impl TimesliceCapability for DirtyTimeslice {
+    #[inline]
+    fn consume_timeslice(&self, _percent: i32) -> bool {
+        // `enif_consume_timeslice` is a no-op on an OTP dirty scheduler.
+        false
+    }
+}
+
+/// Rustler scheduling helpers supported by DREAM's call-scoped [`Env`].
+pub mod schedule {
+    use super::Env;
+
+    /// Charge a percentage of the calling process's scheduling timeslice.
+    ///
+    /// Normal NIFs clamp `percent` to `1..=100`, charge 40 reductions per
+    /// percentage point, and return whether the live call budget is exhausted.
+    /// Like OTP, dirty NIFs treat this as a no-op and return `false`.
+    #[inline]
+    pub fn consume_timeslice(env: Env<'_>, percent: i32) -> bool {
+        env.consume_timeslice(percent)
+    }
+}
 
 /// An arbitrary-precision integer -- Rustler's `BigInt` (the `big_integer`
 /// feature). Re-exported from `dreamvm-nif`, which already gives `num_bigint`
@@ -384,10 +457,9 @@ impl From<Error> for dreamvm_error::Exception {
     }
 }
 
-// Follow-up surface (task 29, none needed by the common performance profile the
-// ported NIFs use): `Env<'a>` / call-scoped verbs over DREAM's `EnvOps`; the
-// env-threaded `Encoder`/`Decoder` traits for custom struct (de)coding; `Atom`.
-// See the crate scope doc.
+// Follow-up surface: the remaining `Env<'a>` verbs and call-arena term model;
+// env-threaded `Encoder`/`Decoder` traits for custom struct (de)coding; and the
+// resource lifecycle. See the crate scope doc.
 
 /// Hidden runtime re-exports the lowered `#[bif]` routes through.
 ///
@@ -415,6 +487,35 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
+
+    /// Run one normal Rustler NIF body with a fresh, non-escaping call-scoped
+    /// environment over the interpreter's live `EnvOps` handle.
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_process_env<R>(
+        ops: &mut dyn dreamvm_bif_traits::EnvOps,
+        body: impl for<'call> FnOnce(super::Env<'call>) -> R,
+    ) -> R {
+        let capability = super::ProcessTimeslice {
+            ops: std::cell::RefCell::new(ops),
+        };
+        body(super::Env {
+            timeslice: &capability,
+            call_id: std::marker::PhantomData,
+        })
+    }
+
+    /// Construct the no-op dirty-scheduler environment inside the dirty worker
+    /// and run one unchanged Rustler body to completion.
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_dirty_env<R>(body: impl for<'call> FnOnce(super::Env<'call>) -> R) -> R {
+        let capability = super::DirtyTimeslice;
+        body(super::Env {
+            timeslice: &capability,
+            call_id: std::marker::PhantomData,
+        })
+    }
 }
 
 #[cfg(test)]

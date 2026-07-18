@@ -1,0 +1,5 @@
+error: Env must be the first argument in NIF functions
+ --> tests/ui/nif/invalid_env_later.rs:4:26
+  |
+4 | fn invalid(percent: i32, env: rustler::Env<'_>) -> bool {
+  |                          ^^^^^^^^^^^^^^^^^^^^^

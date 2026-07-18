@@ -31091,6 +31091,12 @@ fn raise_exception<P: SchedulingPolicy>(
 // Tests
 // ---------------------------------------------------------------------------
 
+// `#[rustler::nif]` reads the module once from the crate root, just as
+// `rustler::init!` would in a standalone NIF crate. Keeping this test-only
+// avoids adding a production interception or MFA.
+#[cfg(test)]
+const __DREAM_RUSTLER_MODULE: &str = "dreamvm_rustler_timeslice_test";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32263,6 +32269,140 @@ mod tests {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[Term::int(0)]);
         assert!(matches!(result, Some(Ok(_))), "init:stop(0) must return ok");
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
+    }
+
+    #[rustler::nif]
+    fn rustler_consume_timeslice(env: rustler::Env<'_>, percent: i32) -> bool {
+        rustler::schedule::consume_timeslice(env, percent)
+    }
+
+    #[rustler::nif]
+    fn rustler_fallible_consume_timeslice(
+        env: rustler::Env<'_>,
+        percent: i32,
+    ) -> rustler::NifResult<bool> {
+        if percent < 0 {
+            Err(rustler::Error::RaiseAtom("negative_percent"))
+        } else {
+            Ok(rustler::schedule::consume_timeslice(env, percent))
+        }
+    }
+
+    fn returned_bool(outcome: NativeOutcome) -> bool {
+        let NativeOutcome::Return(value) = outcome else {
+            panic!("Rustler consume_timeslice must return a boolean");
+        };
+        match value.view() {
+            ReprView::Atom(atom) if atom.atom().as_str() == "true" => true,
+            ReprView::Atom(atom) if atom.atom().as_str() == "false" => false,
+            other => panic!("Rustler consume_timeslice returned {other:?}"),
+        }
+    }
+
+    /// Drive a normal Rustler NIF through the production Env registration and
+    /// retain one process across calls, matching OTP's cumulative timeslice
+    /// accounting within a scheduler activation.
+    #[test]
+    fn rustler_consume_timeslice_charges_the_live_process_budget() {
+        use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let idx = process_bif_table
+            .lookup(
+                "dreamvm_rustler_timeslice_test",
+                "rustler_consume_timeslice",
+                1,
+            )
+            .expect("Rustler Env NIF registration");
+        assert_eq!(process_bif_table.kind(idx), Some(ProcessBifKind::Env));
+
+        let registration = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
+            .into_iter()
+            .find(|entry| {
+                entry.module == "dreamvm_rustler_timeslice_test"
+                    && entry.function == "rustler_consume_timeslice"
+            })
+            .expect("Rustler Env registration metadata");
+        assert_eq!(registration.cost, 1);
+        assert_eq!(
+            registration.cost_metadata,
+            BifCostMetadata::explicit(
+                ReductionChargeOwner::DispatchDescriptorAndBody,
+                BifSchedule::Normal,
+            )
+        );
+
+        let mut call = |process: &mut Process, percent: i64| {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            returned_bool(dispatch_process_bif_with_args(
+                idx,
+                process,
+                &mut ctx,
+                &[Term::int(percent)],
+            ))
+        };
+
+        let mut full = Process::new(Pid::new(caller_erl.clone()));
+        assert!(call(&mut full, 100));
+        assert_eq!(4000 - full.fcalls, 4001, "descriptor + 100% body charge");
+
+        let mut split = Process::new(Pid::new(caller_erl.clone()));
+        assert!(!call(&mut split, 90));
+        assert!(call(&mut split, 10));
+        assert_eq!(4000 - split.fcalls, 4002);
+
+        let mut quarters = Process::new(Pid::new(caller_erl.clone()));
+        assert!(!call(&mut quarters, 25));
+        assert!(!call(&mut quarters, 25));
+        assert!(!call(&mut quarters, 25));
+        assert!(call(&mut quarters, 25));
+        assert_eq!(4000 - quarters.fcalls, 4004);
+
+        let mut minimum = Process::new(Pid::new(caller_erl.clone()));
+        assert!(!call(&mut minimum, 1));
+        assert_eq!(4000 - minimum.fcalls, 41);
+
+        let mut clamped = Process::new(Pid::new(caller_erl.clone()));
+        assert!(!call(&mut clamped, 0));
+        assert_eq!(4000 - clamped.fcalls, 41, "release OTP clamps low to 1%");
+        assert!(call(&mut clamped, 101));
+        assert_eq!(
+            4000 - clamped.fcalls,
+            4042,
+            "release OTP clamps high to 100%"
+        );
+
+        let fallible_idx = process_bif_table
+            .lookup(
+                "dreamvm_rustler_timeslice_test",
+                "rustler_fallible_consume_timeslice",
+                1,
+            )
+            .expect("fallible Rustler Env NIF registration");
+        let mut fallible = Process::new(Pid::new(caller_erl.clone()));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        assert!(!returned_bool(dispatch_process_bif_with_args(
+            fallible_idx,
+            &mut fallible,
+            &mut ctx,
+            &[Term::int(1)],
+        )));
+        drop(ctx);
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let NativeOutcome::Except(error) =
+            dispatch_process_bif_with_args(fallible_idx, &mut fallible, &mut ctx, &[Term::int(-1)])
+        else {
+            panic!("fallible Rustler Env error must raise");
+        };
+        assert!(matches!(
+            error.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "negative_percent"
+        ));
     }
 
     // These test-only registrations land in this test binary's inventories, so

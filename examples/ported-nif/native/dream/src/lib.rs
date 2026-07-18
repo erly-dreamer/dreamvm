@@ -3,6 +3,7 @@
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{CancelToken, Exception, Term, bif, bif_module};
 use dreamvm_native::codec::{BigInt, Bytes};
+use dreamvm_native::env::EnvOps;
 use dreamvm_native::process::{Atom, Pid, Ref, atom};
 
 register_nif_interception! {
@@ -19,6 +20,8 @@ register_nif_interception! {
         CLASSIFY_BIF,
         HEAVY_SUM_BIF,
         DIRTY_FALLIBLE_BIF,
+        CONSUME_FULL_TIMESLICE_BIF,
+        DIRTY_CONSUME_FULL_TIMESLICE_BIF,
         BIG_DOUBLE_BIF,
         SUBRANGE_SUM_BIF,
         BUILD_BYTES_BIF,
@@ -109,6 +112,20 @@ fn dirty_fallible(n: i64, _token: CancelToken) -> Result<Term, Exception> {
         std::cmp::Ordering::Equal => Ok(Term::atom(atom("dirty_zero"))),
         std::cmp::Ordering::Greater => Ok(Term::int(n * 3)),
     }
+}
+
+// DREAM-native twins of Rustler consume_timeslice's normal and dirty
+// observations. The shim path above exercises the unchanged Rustler source;
+// these spell the native contract directly for the comparison path.
+#[bif(wants_env = true, charge_owner = "body")]
+fn consume_full_timeslice(env: &mut dyn EnvOps) -> bool {
+    env.charge(4000);
+    env.should_yield()
+}
+
+#[bif(schedule = "dirty_cpu")]
+fn dirty_consume_full_timeslice(_token: CancelToken) -> bool {
+    false
 }
 
 // DREAM-native twins of the leaf-type NIFs (roadmap 4). Same observable values

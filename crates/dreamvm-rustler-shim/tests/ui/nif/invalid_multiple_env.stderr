@@ -1,0 +1,5 @@
+error: Env must be the first argument in NIF functions
+ --> tests/ui/nif/invalid_multiple_env.rs:4:37
+  |
+4 | fn invalid(first: rustler::Env<'_>, second: rustler::Env<'_>) -> bool {
+  |                                     ^^^^^^^^^^^^^^^^^^^^^^^^

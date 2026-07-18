@@ -336,11 +336,13 @@ DREAM-native default registrations. A normal stock-OTP NIF pays the ordinary
 call baseline unless its source explicitly calls `enif_consume_timeslice`;
 Rustler exposes
 that request as `schedule::consume_timeslice`. Silently replacing an
-unmodified Rustler NIF's default `1` with a larger measured constant changes
+unmodified Rustler NIF's baseline `1` with a larger measured constant changes
 BEAM-observable reductions and scheduling. Until a separate compatibility
 policy is accepted with differential evidence and an explicit opt-in, Rustler
-registrations retain source-compatible default `1`; calibration may report a
-measured recommendation but may not install it. Dirty worker bodies are also
+registrations retain source-compatible baseline `1`, stamped as explicit
+compatibility provenance plus descriptor-and-body ownership; calibration may
+report a measured recommendation but may not install it. This forced
+`Explicit` is not author measurement evidence. Dirty worker bodies are also
 report-only because a descriptor cannot make one Rust function preemptible.
 This follows the compatibility constraints in
 [`reduction-cost-model.md`](reduction-cost-model.md) and
@@ -502,9 +504,9 @@ never a false alarm on a pinned bound.
    exists today.
 2. **Overlay wired** (layer 2 active): eligible DREAM-native `Default`-origin
    costs would read the artifact. Explicit costs would remain unchanged.
-   Rustler registrations would remain default-1 unless the separate opt-in
-   compatibility policy above is accepted; dirty worker bodies would remain
-   report-only.
+   Rustler registrations would remain compatibility-baseline-1 unless the
+   separate opt-in compatibility policy above is accepted; dirty worker bodies
+   would remain report-only.
 3. **Optional drift gate later:** a `just` recipe or CI step that fails when an
    explicit non-bound cost drifts >= an order of magnitude from a fresh
    measurement. Opt-in; a quiet host is required for a trustworthy run, so this

@@ -20,8 +20,8 @@ use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Expr, ExprArray, ExprLit, Ident, ItemFn, Lit, LitStr, Meta, MetaNameValue, ReturnType, Token,
-    Type, parse_macro_input, parse_quote,
+    Expr, ExprArray, ExprLit, FnArg, Ident, ItemFn, Lit, LitStr, Meta, MetaNameValue, Pat,
+    ReturnType, Token, Type, parse_macro_input, parse_quote,
 };
 
 /// The crate-root const `init!` defines and `#[nif]` reads. A single value per
@@ -123,10 +123,16 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     );
     validate_nif_name(&exported_name, exported_name_span)?;
 
+    let env_param = rustler_env_param(&user_fn)?;
+
     // Faithful `Error::Atom` return applies in every scheduler class. Do this
     // before adding DREAM's dirty-only token so the captured body and original
     // return type remain exactly the Rustler function the author wrote.
     rewrite_fallible_return_for_error_atom(&mut user_fn);
+
+    if let Some((env_pattern, env_type)) = &env_param {
+        lower_call_scoped_env(&mut user_fn, env_pattern, env_type, schedule.is_dirty());
+    }
 
     if schedule.is_dirty() {
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
@@ -144,7 +150,17 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let schedule_option = schedule
         .dream_schedule()
         .map(|schedule| quote! { schedule = #schedule });
-    let extra = name_option.into_iter().chain(schedule_option);
+    let env_option =
+        (!schedule.is_dirty() && env_param.is_some()).then(|| quote! { wants_env = true });
+    // Rustler's source-compatible baseline is fixed at one reduction and must
+    // never be silently replaced by DREAM-native calibration. The body owns
+    // any additional live charge requested through consume_timeslice.
+    let cost_options = [quote! { cost = 1 }, quote! { charge_owner = "body" }];
+    let extra = name_option
+        .into_iter()
+        .chain(schedule_option)
+        .chain(env_option)
+        .chain(cost_options);
 
     // The module is read from the crate-root const `init!` defines. The `bif`
     // attribute is named through the shim's `__private` re-export so it resolves
@@ -154,6 +170,63 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
         #user_fn
     })
+}
+
+/// Return the first Rustler `Env` parameter, rejecting every placement Rustler
+/// itself rejects. `Env` is execution context and therefore not BEAM arity.
+fn rustler_env_param(user_fn: &ItemFn) -> syn::Result<Option<(Pat, Type)>> {
+    let mut found = None;
+    for (index, input) in user_fn.sig.inputs.iter().enumerate() {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            if index != 0 || found.is_some() {
+                return Err(syn::Error::new_spanned(
+                    param,
+                    "Env must be the first argument in NIF functions",
+                ));
+            }
+            found = Some(((*param.pat).clone(), (*param.ty).clone()));
+        }
+    }
+    Ok(found)
+}
+
+fn is_rustler_env_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "Env")
+    )
+}
+
+/// Replace Rustler's context parameter with the execution shape `#[bif]`
+/// expects, while preserving the user's body behind a call-lifetime closure.
+/// A normal body receives live `EnvOps`; a dirty body constructs its no-op Env
+/// inside the worker rather than moving a process capability across threads.
+fn lower_call_scoped_env(user_fn: &mut ItemFn, env_pattern: &Pat, env_type: &Type, dirty: bool) {
+    let body = user_fn.block.clone();
+    if dirty {
+        user_fn.sig.inputs = user_fn.sig.inputs.iter().skip(1).cloned().collect();
+        *user_fn.block = parse_quote!({
+            ::rustler::__private::with_dirty_env(move |#env_pattern: #env_type| #body)
+        });
+    } else {
+        let first = user_fn
+            .sig
+            .inputs
+            .first_mut()
+            .expect("an Env parameter was found");
+        *first = parse_quote! {
+            __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
+        };
+        *user_fn.block = parse_quote!({
+            ::rustler::__private::with_process_env(
+                __rustler_env_ops,
+                move |#env_pattern: #env_type| #body,
+            )
+        });
+    }
 }
 
 /// Enforce Rustler 0.37's registration-name boundary.

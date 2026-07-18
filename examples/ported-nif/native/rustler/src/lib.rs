@@ -58,6 +58,18 @@ fn dirty_fallible_impl(n: i64) -> rustler::NifResult<i64> {
     }
 }
 
+// The first supported call-scoped Env verb. A full normal timeslice reports
+// exhaustion; OTP and DREAM both make the same request a no-op on dirty work.
+#[rustler::nif]
+fn consume_full_timeslice(env: rustler::Env<'_>) -> bool {
+    rustler::schedule::consume_timeslice(env, 100)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_consume_full_timeslice(env: rustler::Env<'_>) -> bool {
+    rustler::schedule::consume_timeslice(env, 100)
+}
+
 // An arbitrary-precision integer (past the i64/u64 range). Doubling via
 // addition is portable across `num_bigint` versions.
 #[rustler::nif]

@@ -3,7 +3,7 @@
 This example checks the Rustler source subset used by one Elixir NIF wrapper
 and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
-pids, and references):
+pids, references, and normal/dirty timeslice observations):
 
 1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -63,6 +63,7 @@ The shim path and the hand-written port are different migration choices:
 | `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
 | `NifResult` success, returned atom, and raised atom | Keep the checked Rustler return shapes | Return the intended term directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
+| `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 
 Choose the shim when an existing crate stays within the supported subset and
 keeping one source file for stock BEAM and DREAM is useful. Choose a
@@ -79,10 +80,12 @@ DREAM does not load a Rustler `.so` or implement the C `erl_nif` ABI. The port
 is compiled into the application executable, so dynamic native-plugin loading
 is not available.
 
-Rustler resources and `ResourceArc`, call-scoped `Env`, custom codecs and
-derives, and `rustler::schedule::consume_timeslice` are unsupported by the shim
-today. They are unfinished compatibility work, so crates that use them
-currently need a hand-written port. `consume_timeslice` asks the scheduler
+The fixture exercises the narrow call-scoped `Env` capability for
+`rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
+the same call on dirty work returns `false`. General `Env` term, message, and
+reference verbs are still unsupported. Rustler resources and `ResourceArc`,
+custom codecs, and derives are also unfinished compatibility work, so crates
+that use them currently need a hand-written port. A timeslice request asks
 whether the NIF should return soon; do not replace it with a guessed BIF cost.
 
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do

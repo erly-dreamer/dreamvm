@@ -86,6 +86,27 @@ fn fallible_dirty_io_last(n: i64) -> rustler::NifResult<i64> {
     }
 }
 
+// Rustler's Env is execution context, not a BEAM argument. The shim exposes
+// only the first real call-scoped verb for now: consume_timeslice.
+#[rustler::nif]
+fn consume_once(env: rustler::Env<'_>, percent: i32) -> bool {
+    rustler::schedule::consume_timeslice(env, percent)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_consume_once(env: rustler::Env<'_>, percent: i32) -> bool {
+    rustler::schedule::consume_timeslice(env, percent)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn fallible_dirty_consume(env: rustler::Env<'_>, percent: i32) -> rustler::NifResult<bool> {
+    if percent == 0 {
+        Err(rustler::Error::RaiseAtom("zero_percent"))
+    } else {
+        Ok(rustler::schedule::consume_timeslice(env, percent))
+    }
+}
+
 #[test]
 fn init_binds_the_module_at_crate_root() {
     assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
@@ -128,4 +149,72 @@ fn nif_lowers_to_bif_with_derived_metadata() {
     assert_eq!(SCALE_MODULE, "Elixir.Shim.Smoke");
     assert_eq!(SCALE_NAME, "scale_up"); // `name` override honored
     assert_eq!(SCALE_ARITY, 2);
+}
+
+#[test]
+fn env_is_excluded_from_arity_and_selects_the_env_registration() {
+    use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+
+    assert_eq!(CONSUME_ONCE_ARITY, 1);
+    let registration = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
+        .into_iter()
+        .find(|entry| {
+            entry.module == "Elixir.Shim.Smoke"
+                && entry.function == "consume_once"
+                && entry.arity == 1
+        })
+        .expect("normal Env NIF registration");
+    assert_eq!(registration.cost, 1);
+    assert_eq!(
+        registration.cost_metadata,
+        BifCostMetadata::explicit(
+            ReductionChargeOwner::DispatchDescriptorAndBody,
+            BifSchedule::Normal,
+        )
+    );
+}
+
+#[test]
+fn every_rustler_registration_is_explicit_and_body_owned() {
+    use dreamvm_error::{CostOrigin, ReductionChargeOwner};
+
+    let plain: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>
+        .into_iter()
+        .filter(|entry| entry.module == "Elixir.Shim.Smoke")
+        .collect();
+    assert!(!plain.is_empty());
+    for entry in plain {
+        assert_eq!(entry.cost, 1, "{}", entry.function);
+        assert_eq!(entry.cost_metadata.origin, CostOrigin::Explicit);
+        assert_eq!(
+            entry.cost_metadata.charge_owner,
+            ReductionChargeOwner::DispatchDescriptorAndBody
+        );
+    }
+}
+
+#[test]
+fn dirty_consume_timeslice_is_a_no_op_and_composes_with_fallible_returns() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_term::ReprView;
+
+    let NativeOutcome::Return(value) = dirty_consume_once_shim(&[dreamvm_term::Term::int(100)])
+    else {
+        panic!("dirty consume_timeslice must return directly off-slot");
+    };
+    assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+
+    let NativeOutcome::Return(value) = fallible_dirty_consume_shim(&[dreamvm_term::Term::int(100)])
+    else {
+        panic!("fallible dirty consume_timeslice success must return");
+    };
+    assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+
+    let NativeOutcome::Except(error) = fallible_dirty_consume_shim(&[dreamvm_term::Term::int(0)])
+    else {
+        panic!("fallible dirty consume_timeslice error must raise");
+    };
+    assert!(
+        matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "zero_percent")
+    );
 }

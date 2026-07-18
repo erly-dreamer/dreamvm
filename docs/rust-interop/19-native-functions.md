@@ -171,7 +171,9 @@ The current subset includes:
   `DirtyCpu`, and `DirtyIo` scheduling;
 - primitive, string, vector, tuple, big-integer, binary, atom, local-pid, and
   reference arguments and returns; and
-- the checked `NifResult` success, returned-atom, and raised-error paths.
+- the checked `NifResult` success, returned-atom, and raised-error paths; and
+- a first bounded `Env<'call>` surface for
+  `rustler::schedule::consume_timeslice`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
 stock-BEAM test as the reference and run the same calls through DREAM. The
@@ -181,10 +183,18 @@ or return path.
 
 ### Know the current Rustler limits
 
-Rustler resources and `ResourceArc`, call-scoped `Env` operations including
-`rustler::schedule::consume_timeslice`, and custom `Encoder`/`Decoder` codecs
-and derives are not supported by the shim today. They are unfinished
-compatibility work. A crate that uses them currently needs a DREAM-native port.
+`Env` must be the first Rust parameter and does not count toward BEAM arity. In
+a normal NIF, `rustler::schedule::consume_timeslice(env, percent)` clamps the
+percentage as release OTP does, charges the calling process, and reports
+whether that process should yield after the charge. In a dirty NIF it is an OTP
+compatible no-op returning `false`. Return promptly when it reports `true`;
+the call is cooperative and DREAM cannot preempt the Rust body in its middle.
+
+This is a narrow call-scoped scheduling capability, not general `Env` support.
+Rustler resources and `ResourceArc`, the other `Env` term/message/reference
+verbs, and custom `Encoder`/`Decoder` codecs and derives are not supported by
+the shim today. They are unfinished compatibility work. A crate that uses them
+currently needs a DREAM-native port.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion
@@ -234,9 +244,13 @@ Current `#[bif]` cost behavior is exact:
 
 There is no automatic cost-calibration or overlay command today. Measurements
 can inform a review, but no suggestion silently changes an explicit cost or a
-Rustler function's scheduling semantics. In particular, a guessed BIF cost is
-not a replacement for Rustler's unsupported `consume_timeslice`: that call asks
-whether the NIF should return soon.
+Rustler function's scheduling semantics. Shim-lowered Rustler functions all
+retain the stock-compatible one-reduction descriptor baseline and are marked
+descriptor-plus-body, even when they do not take `Env`. That forced explicit
+metadata is compatibility/report-only provenance, not evidence that the NIF
+author measured the cost. An explicit `consume_timeslice` call performs the
+additional live body charge and asks whether the NIF should return soon; a
+guessed descriptor cost is not a replacement for that cooperative request.
 
 Cost metadata never makes an unbounded normal body safe. Choose the execution
 shape from the work:

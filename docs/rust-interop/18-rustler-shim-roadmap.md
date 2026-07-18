@@ -233,15 +233,22 @@ the returned term without retaining the call context. Borrowing decoders such
 as `Binary<'call>` must continue to alias the incoming call-slot backing rather
 than cloning every input merely to simplify the implementation.
 
-**(b) `Env` and its verbs.** With (a) settled, `Env<'call>` is a call-context
-handle carrying whatever call-scoped capability the verbs need. Rustler's `Env`
+**(b) `Env` and its verbs.** The first bounded increment has landed independently
+of (a): `#[nif]` recognizes `Env` only in the first Rust parameter, excludes it
+from BEAM arity, and supplies an invariant-lifetime call capability for
+`schedule::consume_timeslice`. Normal calls charge the live `EnvOps`; dirty
+calls construct a no-op capability inside their worker. This handle owns no
+term arena and exposes no other verb.
+
+With (a) settled, that `Env<'call>` becomes the broader call-context handle
+carrying whatever call-scoped capability the remaining verbs need. Rustler's `Env`
 surface (`src/env.rs`) is small: `error_tuple`, `send`, `whereis_pid`,
 `binary_to_term`, `make_ref` (via `Reference`), plus being the token `Encoder`
 demands. `error_tuple` and encode support need no VM access at all;
 `send`/`whereis_pid`/`make_ref` map onto DREAM's call-scoped `EnvOps` (the
 `#[bif]` `wants_env` seam). The decision is how the `#[nif]` lowering supplies
-it: detect an `Env` first parameter in the user's signature (Rustler's
-convention) and lower it to `wants_env`.
+it. The first-parameter detection and normal `wants_env` lowering are now
+proven; extending the handle must preserve that call-only boundary.
 
 **(c) Trait bridging under coherence -- the genuinely hard part.** The shim
 can define its own `Encoder`/`Decoder<'a>` traits and blanket-implement them

@@ -23,7 +23,8 @@ lints it; the source bundle auto-includes it for the `[patch]` target.
 Two crates, one substrate:
 
 - `dreamvm-rustler-macros` (proc-macro): `#[nif]` lowers a Rustler NIF to a
-  DREAM `#[bif]` (module from the crate-root const, name/arity/cost derived);
+  DREAM `#[bif]` (module from the crate-root const; name/arity derived; fixed
+  Rustler-compatible cost provenance described below);
   `init!` binds the BEAM module once via a crate-root `__DREAM_RUSTLER_MODULE`
   const *and* registers a module-keyed `ModuleNifInterception` (below) so the
   wrapper's `-on_load` commits. This works because a Rustler crate is one module
@@ -120,12 +121,34 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   exported NIF name (or the Rust function identifier by default) must contain
   only non-control ASCII, matching Rustler 0.37. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
+- `Env<'call>` for the bounded first verb
+  `rustler::schedule::consume_timeslice(env, percent)`. `Env` must be the first
+  Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
+  compile error, matching Rustler 0.37 codegen. A normal call carries only a
+  fresh, invariant-lifetime capability over the live `EnvOps`: release-OTP's
+  `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
+  post-charge yield state is returned. A dirty call constructs a no-op `Env`
+  inside the worker and returns `false`, matching
+  `erl_nif.c::enif_consume_timeslice`. Nothing is stored in TLS or retained
+  after the body returns. This is not the general Rustler term arena and does
+  not make the other `Env` verbs available.
+
+Every shim-lowered Rustler registration has an explicit descriptor baseline of
+`1` and `DispatchDescriptorAndBody` ownership, including functions that do not
+take `Env`. `Explicit` here is compatibility provenance, not evidence that the
+application author measured or selected the cost: it prevents a future
+DREAM-native calibration overlay from silently changing stock-Rustler
+scheduling. The descriptor owns the ordinary call baseline; a supported
+`consume_timeslice` call owns its additional live body charge. Rustler entries
+may appear in calibration reports, but remain report-only.
 
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
 
-- `Env<'a>` and call-scoped verbs -- would map onto DREAM's `EnvOps`. This also
-  gates the env-taking `Atom` constructors (`from_str`/`from_bytes`).
+- The remaining `Env<'a>` verbs and the call-arena term model. The shipped
+  handle deliberately carries only `consume_timeslice`; term construction,
+  `send`, `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
+  constructors (`from_str`/`from_bytes`) still require their named designs.
 - The env-threaded `Encoder`/`Decoder` traits for *custom struct* (de)coding.
   Rustler's `Encoder::encode(&self, Env) -> Term` and owned-`Term`
   `Decoder::decode` do not forward 1:1 to DREAM's builder-based `Encode` /

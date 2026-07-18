@@ -1931,6 +1931,7 @@ dependencies = [
  "imbl",
  "inventory",
  "num-bigint",
+ "rustler",
  "serde",
  "smallvec",
  "tempfile",

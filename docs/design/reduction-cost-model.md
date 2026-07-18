@@ -133,6 +133,16 @@ audit, and future calibration only. Runtime accounting remains authoritative in
 the descriptor, body channel, continuation, or intercept named by the existing
 implementation and never branches on the metadata.
 
+Rustler-shim registrations deliberately use explicit baseline cost `1` plus
+descriptor-and-body ownership for every lowered NIF. That `Explicit` origin is
+compatibility provenance, not a claim that an author measured the cost: stock
+Rustler charges the ordinary call baseline and changes the live budget only
+when source explicitly calls `schedule::consume_timeslice`. A future
+calibrator may report these entries but must not install an overlay for them.
+The supported timeslice verb charges directly through the current call's
+`EnvOps`, so its exhaustion boolean observes the post-charge budget without a
+TLS round trip.
+
 Examples include:
 
 - old-code frame scans, charged to the process whose frames are inspected;
