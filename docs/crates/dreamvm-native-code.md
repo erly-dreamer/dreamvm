@@ -7,8 +7,9 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 `dreamvm-native-code` is the backend-neutral contract between native-code
 producers, static build assembly, and runtime binding. It owns versioned opaque
 entry/context vocabulary, stable helper identifiers, deterministic persistent
-artifact keys, the initial target-support decision, and inert descriptors for
-statically linked entries. It does not compile or execute code.
+artifact keys and artifact-local function symbols, the initial target-support
+decision, and inert descriptors for statically linked entries. It does not
+compile or execute code.
 
 ## Scope
 
@@ -20,6 +21,9 @@ statically linked entries. It does not compile or execute code.
   JIT shim names.
 - `PersistentArtifactKey`, its exact value-only dimensions, canonical binary
   encoding, runtime-archive identities, and digest.
+- `NativeFunctionIdentity`, `NativeFunctionRole`, and
+  `ArtifactFunctionSymbol`: typed declaration identity and deterministic,
+  portable linker names for definitions inside one exact artifact.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
@@ -69,6 +73,11 @@ statically linked entries. It does not compile or execute code.
   dimension accepted by ADR 0038.
 - Canonical encoding and digest tests are insensitive to map/set insertion
   order and allocation addresses, and sensitive to target/ISA changes.
+- Artifact-local symbols use the complete artifact digest, BEAM entry label,
+  and typed definition role. They are injective fixed-ASCII encodings and do
+  not depend on atom text, inventory/traversal order, allocation addresses, or
+  a process-global counter. A shared fused SCC body uses its minimum member
+  entry label, not the requested head, as its order-independent identity.
 - Unsupported target profiles return structured reasons.
 - Static catalog descriptors are passive values; this crate contains no global
   registry, object loader, or execution path.
@@ -92,6 +101,9 @@ statically linked entries. It does not compile or execute code.
   alignment, and field offsets.
 - Determinism tests: pin canonical bytes/digest and prove ordered inputs are
   insertion-order independent.
+- Symbol tests: reproduce exact names, distinguish every current declaration
+  role and unusual exports, and prove shared-SCC identity is permutation
+  independent.
 - Negative tests: reject Synthetic persistence and every unsupported initial
   target/profile.
 - Differential tests against C BEAM: not applicable because this crate neither

@@ -251,12 +251,27 @@ present.
 The shared lowering is not yet relocatable across processes. It embeds raw
 addresses for pinned literals, select tables, operand-encoding tables,
 bit-syntax command tables, the live code-load epoch, and dispatch slots. Shim
-imports still name Rust implementation symbols, and some direct native
-call-outs rely on `FuncId`s retained in the JIT's long-lived module namespace.
-It also targets the current `JitFrame`/`ShimCtx` layouts. ADR 0038 requires
-those inputs to move behind versioned `NativeFrame`, `CodeCtx`, and `RuntimeCtx`
-bindings, and requires deterministic artifact-local symbols, before an
+imports still name Rust implementation symbols. It also targets the current
+`JitFrame`/`ShimCtx` layouts. ADR 0038 requires those inputs to move behind
+versioned `NativeFrame`, `CodeCtx`, and `RuntimeCtx` bindings before an
 `ObjectModule` adapter is valid.
+
+Local native declarations now have a backend-neutral identity: the complete
+artifact-key digest namespaces a BEAM entry label plus typed definition role,
+rendered with an injective fixed-ASCII encoding. A shared fused SCC body is
+keyed by the minimum member entry label, so requested-head and traversal order
+cannot change it. Atom text, emitter inventory order, allocation identity, and
+global counters never enter persistent symbols. The JIT adapter separately
+adds a process-unique batch namespace so recompilation and hot reload can keep
+declaring definitions in its long-lived module.
+
+Two direct local-call paths still retain a `FuncId` from an earlier JIT batch:
+the S3d local-native call-out compiled before its head, and a recursion SCC's
+non-member native call-out compiled before the SCC. All member-to-member,
+wrapper-to-body, and fused edges are declared in one closed batch. Object
+emission must decide whether the two earlier-batch edges join the same
+per-module object or become explicit deterministic manifest imports; that
+symbol-graph choice remains deliberately unresolved.
 
 Generated code trusts validated IR and the runtime invariants represented by
 `JitFrame`. It is not a hostile-code sandbox. See the workspace

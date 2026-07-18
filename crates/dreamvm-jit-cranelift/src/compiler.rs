@@ -61,6 +61,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
 
@@ -2991,49 +2992,69 @@ fn maybe_dump_finalized_code(
 ) {
 }
 
-/// Process-global monotonic suffix for JIT function names. The `JITModule`
-/// interns declared functions by NAME for the compiler's whole lifetime, so a
-/// fixed `jit_<name>_<arity>` collides (`DuplicateDefinition`) the SECOND time a
-/// function is compiled -- which happens on every RE-compile after a hot code
-/// reload clears the `JitCache` (P0). A monotonic suffix makes each declaration
-/// unique, so a reloaded module (or a demoted-then-rewarmed function) re-JITs
-/// cleanly instead of erroring out to the interpreter. The `FuncId` (not the
-/// name) is what call sites reference, so the name only needs to be unique.
-static JIT_FUNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Declare a native function's current
-/// `fn(*mut JitFrame, *const ShimCtx) -> i64` entry and return its `FuncId`.
+/// Process-global namespace sequence for JIT compilation batches.
 ///
-/// Declaration itself is backend-neutral. The process-global suffix is still
-/// JIT naming policy: deterministic object symbols require their own adapter
-/// before object emission lands.
-fn declare_main_with_call_conv(
-    jit_module: &mut impl Module,
-    func_ir: &FunctionIr,
-    name_role: Option<&str>,
-    call_conv: Option<CallConv>,
-) -> Result<FuncId, JitError> {
-    let seq = JIT_FUNC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let func_name_str = if let Some(role) = name_role {
+/// A `JITModule` interns names for the compiler's whole lifetime. Reusing an
+/// artifact-local deterministic name after reload would therefore merge the
+/// declaration and make the second definition fail with `DuplicateDefinition`.
+/// Each JIT batch gets a fresh namespace; persistent artifact identity never
+/// contains this counter.
+static JIT_SYMBOL_NAMESPACE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JitSymbolNamespace(u64);
+
+impl JitSymbolNamespace {
+    fn fresh() -> Self {
+        Self(JIT_SYMBOL_NAMESPACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn function_name(self, function: NativeFunctionIdentity) -> String {
         format!(
-            "jit_{}_{}_{}_{seq}",
-            func_ir.name.atom().as_str(),
-            func_ir.arity,
-            role
+            "dream_jit_f01_n{:016x}_e{:08x}_r{:02x}",
+            self.0,
+            function.entry_label(),
+            function.role().code()
         )
-    } else {
-        format!(
-            "jit_{}_{}_{seq}",
-            func_ir.name.atom().as_str(),
-            func_ir.arity
-        )
-    };
-    let main_sig = main_sig(jit_module, call_conv);
-    Ok(jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?)
+    }
 }
 
-fn declare_main(jit_module: &mut impl Module, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
-    declare_main_with_call_conv(jit_module, func_ir, None, None)
+/// Declare a native function with a symbol supplied by the backend adapter.
+///
+/// The declaration mechanism is backend-neutral. The JIT supplies a
+/// process-unique name through [`declare_jit_function`]; a future object
+/// adapter can supply
+/// [`dreamvm_native_code::ArtifactFunctionSymbol::linker_name`] without
+/// changing signature construction or definition lowering.
+fn declare_native_function(
+    module_backend: &mut impl Module,
+    symbol_name: &str,
+    call_conv: Option<CallConv>,
+) -> Result<FuncId, JitError> {
+    let signature = main_sig(module_backend, call_conv);
+    Ok(module_backend.declare_function(symbol_name, Linkage::Local, &signature)?)
+}
+
+fn declare_jit_function(
+    module_backend: &mut impl Module,
+    namespace: JitSymbolNamespace,
+    func_ir: &FunctionIr,
+    role: NativeFunctionRole,
+    call_conv: Option<CallConv>,
+) -> Result<FuncId, JitError> {
+    let function = NativeFunctionIdentity::new(func_ir.entry.0, role);
+    declare_jit_function_identity(module_backend, namespace, function, call_conv)
+}
+
+fn declare_jit_function_identity(
+    module_backend: &mut impl Module,
+    namespace: JitSymbolNamespace,
+    function: NativeFunctionIdentity,
+    call_conv: Option<CallConv>,
+) -> Result<FuncId, JitError> {
+    let symbol_name = namespace.function_name(function);
+    declare_native_function(module_backend, &symbol_name, call_conv)
 }
 
 fn emit_main_wrapper(
@@ -3530,7 +3551,15 @@ fn compile_list_filter_rem_ne_zero(
     func_ir: &FunctionIr,
     plan: ListFilterRemNeZeroPlan,
 ) -> Result<CompiledFunction, JitError> {
-    let func_id = emit_list_filter_rem_ne_zero(jit_module, func_ir, plan)?;
+    let namespace = JitSymbolNamespace::fresh();
+    let func_id = declare_jit_function(
+        jit_module,
+        namespace,
+        func_ir,
+        NativeFunctionRole::Entry,
+        None,
+    )?;
+    emit_list_filter_rem_ne_zero(jit_module, func_id, plan)?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
@@ -3561,10 +3590,9 @@ fn compile_list_filter_rem_ne_zero(
 /// backend or asking it for an executable address.
 fn emit_list_filter_rem_ne_zero(
     jit_module: &mut impl Module,
-    func_ir: &FunctionIr,
+    func_id: FuncId,
     plan: ListFilterRemNeZeroPlan,
-) -> Result<FuncId, JitError> {
-    let func_id = declare_main(jit_module, func_ir)?;
+) -> Result<(), JitError> {
     let sig = shim_sig(jit_module);
     let shim_id = declare_shim(jit_module, "shim_filter_rem_ne_zero", &sig)?;
     let main_sig = main_sig(jit_module, None);
@@ -3594,7 +3622,7 @@ fn emit_list_filter_rem_ne_zero(
 
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
-    Ok(func_id)
+    Ok(())
 }
 
 fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
@@ -3637,7 +3665,13 @@ fn compile_process_one(
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
     let empty_native: HashMap<u32, FuncId> = HashMap::new();
     let empty_ext = ExtCallCtx::default();
-    let func_id = declare_main(jit_module, func_ir)?;
+    let func_id = declare_jit_function(
+        jit_module,
+        JitSymbolNamespace::fresh(),
+        func_ir,
+        NativeFunctionRole::Entry,
+        None,
+    )?;
     let state = emit_body(
         jit_module,
         module,
@@ -3728,7 +3762,13 @@ fn compile_one_ext(
     }
     let y_depth = leaf_y_depth(instrs).map_err(|name| JitError::UnsupportedOpcode { name })?;
 
-    let func_id = declare_main(jit_module, func_ir)?;
+    let func_id = declare_jit_function(
+        jit_module,
+        JitSymbolNamespace::fresh(),
+        func_ir,
+        NativeFunctionRole::Entry,
+        None,
+    )?;
     let (start_ip, _) = function_instruction_range(module, func_ir);
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
     let state = emit_body(
@@ -3804,19 +3844,32 @@ fn compile_scc(
     let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
     let mut entry_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
     let mut body_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
+    let namespace = JitSymbolNamespace::fresh();
     for m in members {
         let (entry_fid, body_fid) = if tail_return_calls {
-            let body_fid = declare_main_with_call_conv(
+            let body_fid = declare_jit_function(
                 jit_module,
+                namespace,
                 &m.func_ir,
-                Some("tail"),
+                NativeFunctionRole::TailBody,
                 Some(CallConv::Tail),
             )?;
-            let entry_fid =
-                declare_main_with_call_conv(jit_module, &m.func_ir, Some("entry"), None)?;
+            let entry_fid = declare_jit_function(
+                jit_module,
+                namespace,
+                &m.func_ir,
+                NativeFunctionRole::TailEntry,
+                None,
+            )?;
             (entry_fid, body_fid)
         } else {
-            let fid = declare_main(jit_module, &m.func_ir)?;
+            let fid = declare_jit_function(
+                jit_module,
+                namespace,
+                &m.func_ir,
+                NativeFunctionRole::Entry,
+                None,
+            )?;
             (fid, fid)
         };
         entry_func_ids.push(entry_fid);
@@ -4129,8 +4182,15 @@ fn compile_fused_non_tail_direct_scc(
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
     let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let namespace = JitSymbolNamespace::fresh();
     for m in members {
-        let fid = declare_main_with_call_conv(jit_module, &m.func_ir, Some("fusedcall"), None)?;
+        let fid = declare_jit_function(
+            jit_module,
+            namespace,
+            &m.func_ir,
+            NativeFunctionRole::FusedCall,
+            None,
+        )?;
         func_ids.push(fid);
         member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
     }
@@ -4213,13 +4273,23 @@ fn compile_fused_non_tail_shared_scc(
     extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
-    let body_fid =
-        declare_main_with_call_conv(jit_module, &members[0].func_ir, Some("fusedbody"), None)?;
+    let namespace = JitSymbolNamespace::fresh();
+    let body_fid = declare_jit_function_identity(
+        jit_module,
+        namespace,
+        canonical_fused_body_identity(members),
+        None,
+    )?;
     let mut entry_func_ids = Vec::with_capacity(members.len());
     let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
     for m in members {
-        let entry_fid =
-            declare_main_with_call_conv(jit_module, &m.func_ir, Some("fusedentry"), None)?;
+        let entry_fid = declare_jit_function(
+            jit_module,
+            namespace,
+            &m.func_ir,
+            NativeFunctionRole::FusedEntry,
+            None,
+        )?;
         entry_func_ids.push(entry_fid);
         member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
     }
@@ -4310,6 +4380,21 @@ fn compile_fused_non_tail_shared_scc(
     Ok(compiled)
 }
 
+/// Return the order-independent identity of one shared fused SCC body.
+///
+/// `recursion_scc` intentionally puts the requested head first, so neither the
+/// slice head nor traversal order is persistent identity. Admission guarantees
+/// a non-empty SCC and unique entry labels; its minimum entry label therefore
+/// identifies the same member set for every requested head and permutation.
+fn canonical_fused_body_identity(members: &[SccMember]) -> NativeFunctionIdentity {
+    let entry_label = members
+        .iter()
+        .map(|member| member.func_ir.entry.0)
+        .min()
+        .expect("shared fused SCC admission guarantees at least one member");
+    NativeFunctionIdentity::new(entry_label, NativeFunctionRole::FusedBody)
+}
+
 fn fused_non_tail_entry_body_inputs(
     module: &DreamModule,
     members: &[SccMember],
@@ -4383,8 +4468,15 @@ fn compile_fused_tail_scc(
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
     let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let namespace = JitSymbolNamespace::fresh();
     for m in members {
-        let fid = declare_main_with_call_conv(jit_module, &m.func_ir, Some("fused"), None)?;
+        let fid = declare_jit_function(
+            jit_module,
+            namespace,
+            &m.func_ir,
+            NativeFunctionRole::FusedTail,
+            None,
+        )?;
         func_ids.push(fid);
         member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
     }
@@ -14355,6 +14447,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{AtomLowerer, lower};
     use dreamvm_loader::parse_beam;
+    use dreamvm_native_code::{ArtifactFunctionSymbol, ArtifactKeyDigest};
 
     struct TableLowerer<'a>(&'a AtomTable);
 
@@ -14382,6 +14475,107 @@ mod tests {
     fn atom_index(name: &str) -> AtomIndex {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
         AtomIndex::pack(atom, 1, 0)
+    }
+
+    #[test]
+    fn jit_namespaces_keep_same_function_recompilation_distinct() {
+        let mut module = JITModule::new(
+            JITBuilder::new(cranelift_module::default_libcall_names()).expect("JIT builder"),
+        );
+        let function = FunctionIr {
+            name: atom_index("quote/fun?'λ"),
+            arity: 2,
+            entry: Label(0x1020_3040),
+        };
+
+        let first = declare_jit_function(
+            &mut module,
+            JitSymbolNamespace::fresh(),
+            &function,
+            NativeFunctionRole::Entry,
+            None,
+        )
+        .expect("first declaration");
+        let second = declare_jit_function(
+            &mut module,
+            JitSymbolNamespace::fresh(),
+            &function,
+            NativeFunctionRole::Entry,
+            None,
+        )
+        .expect("recompiled declaration");
+
+        assert_ne!(first, second);
+        let first_name = module
+            .declarations()
+            .get_function_decl(first)
+            .name
+            .as_deref()
+            .expect("named first definition");
+        let second_name = module
+            .declarations()
+            .get_function_decl(second)
+            .name
+            .as_deref()
+            .expect("named second definition");
+        assert_ne!(first_name, second_name);
+        assert!(first_name.ends_with("_e10203040_r00"));
+        assert!(second_name.ends_with("_e10203040_r00"));
+        assert!(!first_name.contains("quote"));
+        assert!(
+            first_name
+                .bytes()
+                .all(|byte| { byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' })
+        );
+    }
+
+    #[test]
+    fn jit_scc_and_fused_roles_are_distinct_inside_one_batch_namespace() {
+        let namespace = JitSymbolNamespace::fresh();
+        let entry = 17;
+        let roles = [
+            NativeFunctionRole::Entry,
+            NativeFunctionRole::TailBody,
+            NativeFunctionRole::TailEntry,
+            NativeFunctionRole::FusedCall,
+            NativeFunctionRole::FusedBody,
+            NativeFunctionRole::FusedEntry,
+            NativeFunctionRole::FusedTail,
+        ];
+        let names: HashSet<_> = roles
+            .into_iter()
+            .map(|role| namespace.function_name(NativeFunctionIdentity::new(entry, role)))
+            .collect();
+
+        assert_eq!(names.len(), roles.len());
+    }
+
+    #[test]
+    fn fused_body_artifact_identity_is_independent_of_scc_member_order() {
+        fn member(entry_label: u32) -> SccMember {
+            SccMember {
+                func_ir: FunctionIr {
+                    name: atom_index("member"),
+                    arity: 0,
+                    entry: Label(entry_label),
+                },
+                y_depth: Vec::new(),
+                cache_guarded_x_operands: false,
+            }
+        }
+
+        let requested_head_first = [member(23), member(7), member(41)];
+        let different_head_first = [member(41), member(23), member(7)];
+        let first_identity = canonical_fused_body_identity(&requested_head_first);
+        let second_identity = canonical_fused_body_identity(&different_head_first);
+
+        assert_eq!(first_identity, second_identity);
+        assert_eq!(first_identity.entry_label(), 7);
+        let artifact = ArtifactKeyDigest::new([0x5a; 32]);
+        assert_eq!(
+            ArtifactFunctionSymbol::new(artifact, first_identity).linker_name(),
+            ArtifactFunctionSymbol::new(artifact, second_identity).linker_name()
+        );
     }
 
     fn static_append_ext() -> dreamvm_ir::ExtFunc {

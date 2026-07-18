@@ -21,6 +21,8 @@
 //!   helpers without standardizing Rust symbol names.
 //! - [`PersistentArtifactKey`] accepts only loader-owned raw BEAM identity and
 //!   canonically fingerprints compiler, target, runtime, and schema inputs.
+//! - [`ArtifactFunctionSymbol`] derives deterministic, portable linker names
+//!   from the exact artifact digest and stable local function identity.
 //! - [`TargetSpec::support`] reports the deliberately narrow initial target
 //!   contract.
 //! - [`StaticArtifactRegistration`] is an inert description of linked text. It
@@ -44,6 +46,7 @@
 mod abi;
 mod artifact;
 mod registration;
+mod symbol;
 mod target;
 
 pub use abi::{
@@ -57,6 +60,10 @@ pub use artifact::{
     RuntimeIdentity,
 };
 pub use registration::{ArtifactEntryOrdinal, StaticArtifactRegistration, StaticEntryDescriptor};
+pub use symbol::{
+    ARTIFACT_SYMBOL_ENCODING_VERSION, ArtifactFunctionSymbol, NativeFunctionIdentity,
+    NativeFunctionRole,
+};
 pub use target::{
     CpuProfile, Endianness, ObjectFormat, SupportedTarget, TargetSpec, UnsupportedTarget,
 };

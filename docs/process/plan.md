@@ -97,7 +97,12 @@ an artifact and is not a public capability. Shared Cranelift declaration,
 definition, and lowering are now backend-neutral; JIT builder setup,
 finalization, pointer extraction, poison handling, dispatch, and invocation
 remain in the JIT adapter. The next AOT slice removes the audited process
-addresses and long-lived-JIT symbol assumptions from the emitted-code contract.
+addresses from the emitted-code contract. Deterministic artifact-local
+definition names now use the exact artifact digest, entry label, and typed
+role, while JIT reload keeps a separate process namespace. The remaining
+symbol-graph decision is exact: S3d local-native call-outs and recursion-SCC
+non-member call-outs retain earlier-batch `FuncId`s and must either close in one
+per-module object or become deterministic manifest imports.
 The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
 acceptance demo over real Phoenix channels — with the reusable mapping

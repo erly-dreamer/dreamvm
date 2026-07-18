@@ -1977,6 +1977,7 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-native-code",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-fixtures",

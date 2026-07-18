@@ -472,8 +472,11 @@ flake means the isolation is incomplete.
   static descriptors. Shared Cranelift lowering is backend-neutral while JIT
   finalization and executable-pointer ownership remain in the JIT adapter.
   Next, replace every embedded literal, table, epoch, dispatch-slot, and helper
-  address with generation-bound contexts; close the per-object symbol graph and
-  replace process-global JIT suffixes with deterministic symbols; emit per-module
+  address with generation-bound contexts. Deterministic artifact-local symbols
+  now use the exact artifact digest, entry label, and typed role; the JIT keeps
+  a separate reload namespace. Close the two remaining earlier-batch local
+  edges (S3d callees and SCC non-member call-outs) inside the per-module object
+  or as explicit deterministic manifest imports; then emit per-module
   `cranelift-object` objects and manifests; link and retain them in generated
   `dreamvm build` executables; and bind only exact committed generations through
   the existing slots. Bytecode and IR remain for deopt and tracing. Initial

@@ -93,6 +93,21 @@ The existing JIT shim names are implementation details and do not become the
 artifact ABI. Cranelift-generated libcalls must be explicitly allowlisted and
 recorded by the object manifest before object emission ships.
 
+### Deterministic artifact-local function symbols
+
+Every persistent local definition is identified by the complete artifact-key
+digest, a BEAM entry label, and a typed native-definition role. The fixed-width
+hexadecimal linker encoding is portable ASCII and injective; it never uses MFA
+or atom text, emitter inventory/traversal order, an allocation address, or a
+process-global counter. A shared fused SCC body uses the minimum entry label in
+its member set, so selecting a different requested head or traversal order
+cannot change its identity. Synthetic modules cannot construct the persistent
+artifact namespace because they have no persistent artifact key.
+
+The JIT has a separate process-unique batch namespace. That namespace permits
+recompilation and hot reload in one long-lived `JITModule`, but is adapter
+policy and never enters an object, manifest, or cache identity.
+
 ### Exact persistent key
 
 `PersistentArtifactKey` is constructed only from a raw BEAM identity and owns
@@ -232,10 +247,17 @@ The address-removal audit for step 3 is now exact:
 - generated loads and calls still target the current `JitFrame`/`ShimCtx`
   layouts rather than the versioned `NativeFrame`/`CodeCtx` contract; and
 - same-module call-outs can retain `FuncId`s from earlier JIT batches in one
-  long-lived module namespace. Deterministic object emission must instead
-  declare a closed per-object symbol graph (or explicit manifest imports), and
-  must replace the JIT's process-global function-name suffix with deterministic
-  artifact-local symbols.
+  long-lived module namespace.
+
+Deterministic artifact-local definition names now derive from the exact
+artifact digest, entry label, and typed role; JIT recompilation uses a separate
+process-unique batch namespace. All SCC member, fused, and wrapper/body edges
+are declared together. The two remaining cross-batch local edges are the S3d
+native callee compiled before its head and a recursion SCC's non-member native
+call-out compiled before the SCC. Object emission must explicitly choose
+whether those edges close inside one per-module object or become deterministic
+manifest imports. No object backend is added until that graph and the context
+bindings are real.
 
 Those are blockers to reusable objects, not reasons to add an object backend
 before the contexts and symbol graph exist.

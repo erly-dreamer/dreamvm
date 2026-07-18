@@ -1641,6 +1641,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
+ "dreamvm-native-code",
  "dreamvm-resources",
  "dreamvm-term",
  "smallvec",
@@ -1725,6 +1726,14 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "tokio",
+]
+
+[[package]]
+name = "dreamvm-native-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-loader",
+ "sha2",
 ]
 
 [[package]]
