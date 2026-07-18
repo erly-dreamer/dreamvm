@@ -1424,6 +1424,11 @@ async fn resolve_send_dest(
 ) -> Result<Vec<SocketAddr>, erly_symbols::Atom> {
     match host {
         crate::tcp::ConnectHost::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
+        // Unix-domain datagram sockets (`gen_udp` over `{local, Path}`) are a
+        // separate feature from the classic UDP host path here; this send path
+        // resolves IP destinations only. Surface the address-family error rather
+        // than a wrong success.
+        crate::tcp::ConnectHost::Unix(_) => Err(atom_eafnosupport()),
         crate::tcp::ConnectHost::Name(name) => {
             match tokio::net::lookup_host((name.as_str(), port)).await {
                 Ok(it) => {

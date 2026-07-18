@@ -19,27 +19,161 @@
 //! blocks a scheduler thread.
 
 use std::net::SocketAddr;
-use std::os::unix::io::OwnedFd;
+use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use dreamvm_term::{OffHeapTerm, Pid, Term};
-use tokio::net::TcpListener;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
+use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Mutex as TokioMutex;
+
+// ---------------------------------------------------------------------------
+// Domain-generic stream/listener/address plumbing
+// ---------------------------------------------------------------------------
+//
+// Classic `gen_tcp` sockets carry either an IP (`AF_INET`/`AF_INET6`) or a
+// Unix-domain (`AF_UNIX`, addressed with `{local, Path}`) endpoint. The socket
+// state, listener cell, and cached addresses are written once against these
+// small enums so the entire framing / active-mode / recv machinery drives a
+// Unix stream through the same `AsyncRead`/`AsyncWrite` trait surface it uses
+// for a TCP stream -- only construction and the address rendering branch.
+
+/// A connected classic-socket read half. Delegates `AsyncRead` to the concrete
+/// TCP or Unix half so the framing and active-mode reader code is unaware of the
+/// address family.
+pub(crate) enum OwnedReadHalf {
+    Tcp(TcpOwnedReadHalf),
+    Unix(UnixOwnedReadHalf),
+}
+
+impl AsyncRead for OwnedReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OwnedReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            OwnedReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+/// A connected classic-socket write half. Delegates `AsyncWrite` to the concrete
+/// TCP or Unix half.
+pub(crate) enum OwnedWriteHalf {
+    Tcp(TcpOwnedWriteHalf),
+    Unix(UnixOwnedWriteHalf),
+}
+
+impl AsyncWrite for OwnedWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_flush(cx),
+            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OwnedWriteHalf::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            OwnedWriteHalf::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// A freshly connected or accepted classic stream, before it is split into
+/// halves and wrapped in a [`SocketState`].
+pub(crate) enum AcceptedStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl AsFd for AcceptedStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            AcceptedStream::Tcp(s) => s.as_fd(),
+            AcceptedStream::Unix(s) => s.as_fd(),
+        }
+    }
+}
+
+/// The cached local/peer address of a classic socket or listener, in the shape
+/// OTP's `inet:sockname`/`peername` return: an IP `{Addr, Port}` for the inet
+/// families, or a `{local, Path}` for a Unix-domain socket (an empty path is the
+/// unnamed autobind end).
+#[derive(Clone, Debug)]
+pub(crate) enum Endpoint {
+    Inet(SocketAddr),
+    /// AF_UNIX path bytes; empty means unnamed (the autobind end).
+    Unix(Vec<u8>),
+}
+
+impl Endpoint {
+    /// The port for tracing/log fields. A Unix endpoint has no port, so it
+    /// reports `0` (used only in structured-log fields, never on the wire).
+    pub(crate) fn port(&self) -> u16 {
+        match self {
+            Endpoint::Inet(sa) => sa.port(),
+            Endpoint::Unix(_) => 0,
+        }
+    }
+}
+
+/// Extract the pathname bytes from a Unix `SocketAddr`; an unnamed (autobound)
+/// socket yields an empty vector, exactly matching OTP's `{local, <<>>}`.
+fn unix_addr_path(addr: &tokio::net::unix::SocketAddr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    match addr.as_pathname() {
+        Some(p) => p.as_os_str().as_bytes().to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// A live listen socket, keyed by address family.
+#[derive(Clone)]
+pub(crate) enum ListenerKind {
+    Tcp(Arc<TcpListener>),
+    Unix(Arc<UnixListener>),
+}
+
+impl AsFd for ListenerKind {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            ListenerKind::Tcp(l) => l.as_fd(),
+            ListenerKind::Unix(l) => l.as_fd(),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ListenerState
 // ---------------------------------------------------------------------------
 
-/// The live-listener cell: an `Arc<TcpListener>` behind a `std::sync::Mutex`
+/// The live-listener cell: a [`ListenerKind`] behind a `std::sync::Mutex`
 /// so that `listener_close` can take it synchronously (no `.await`) while
 /// `listener_accept` can clone the inner `Arc` under a brief lock, drop the
 /// lock, and then await `accept()` on the cloned reference.
 ///
-/// Using `Arc<TcpListener>` rather than `Option<TcpListener>` directly means
+/// Wrapping an `Arc<...Listener>` (rather than the listener directly) means
 /// `listener_accept` never has to hold the std mutex across an async call:
 /// it clones the `Arc`, releases the mutex, and drives `accept` on the clone.
-pub(crate) type ListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
+pub(crate) type ListenerCell = Arc<std::sync::Mutex<Option<ListenerKind>>>;
 
 /// Resource state for a bound-and-listening TCP socket.
 ///
@@ -56,7 +190,7 @@ pub struct ListenerState {
     /// Shared, synchronously-lockable listener cell.
     inner: ListenerCell,
     /// The local address the listener is bound to, captured at construction.
-    local_addr: SocketAddr,
+    local_addr: Endpoint,
     /// The owning process pid -- initially the process that called
     /// `gen_tcp:listen/2`, updated by `controlling_process/2`.
     ///
@@ -129,24 +263,25 @@ pub struct ListenerState {
 }
 
 impl ListenerState {
-    /// Wrap a `TcpListener` in `ListenerState`, recording the owning pid and the
-    /// full open-time soft-option set the listen socket was created with
+    /// Wrap a live listen socket in `ListenerState`, recording the owning pid
+    /// and the full open-time soft-option set the listen socket was created with
     /// (inherited by every socket this listener `accept`s).
     ///
-    /// `owner` is the process that called `gen_tcp:listen/2` (captured from the
-    /// scheduler slot via `async_bif::current_pid()`). `None` for off-slot
-    /// construction (unit tests).
-    pub fn new(
-        listener: TcpListener,
+    /// `local_addr` is the listener's bound endpoint (an IP `{Addr, Port}` for
+    /// the inet families, or a `{local, Path}` for a Unix-domain listener),
+    /// computed by the caller because a Unix listener's path is not recoverable
+    /// from a `SocketAddr`. `owner` is the process that called `gen_tcp:listen/2`
+    /// (captured from the scheduler slot via `async_bif::current_pid()`); `None`
+    /// for off-slot construction (unit tests).
+    pub(crate) fn new(
+        listener: ListenerKind,
+        local_addr: Endpoint,
         owner: Option<Pid>,
         soft_opts: SoftOpts,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
-        let local_addr = listener
-            .local_addr()
-            .expect("TcpListener::local_addr must succeed on a bound listener");
         Self {
-            inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
+            inner: Arc::new(std::sync::Mutex::new(Some(listener))),
             local_addr,
             owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
@@ -216,8 +351,8 @@ impl ListenerState {
     }
 
     /// Return the local address (bound address) of this listener.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    pub(crate) fn local_addr(&self) -> Endpoint {
+        self.local_addr.clone()
     }
 
     /// Return the current owning process pid, if one is recorded.
@@ -242,29 +377,33 @@ impl ListenerState {
     }
 
     /// Read the listener's live kernel options off its own fd, if still open.
-    /// Briefly locks the cell to clone the `Arc<TcpListener>` (no `.await`), then
-    /// runs synchronous `getsockopt` reads against the borrowed fd.
+    /// Briefly locks the cell to clone the listener `Arc` (no `.await`), then
+    /// runs synchronous `getsockopt` reads against the borrowed fd. A
+    /// Unix-domain listener has no inet kernel options, so it reports `None`.
     pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
         let listener = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        listener.map(|l| read_kernel_opts(&*l))
+        match listener {
+            Some(ListenerKind::Tcp(l)) => Some(read_kernel_opts(&*l)),
+            Some(ListenerKind::Unix(_)) | None => None,
+        }
     }
 }
 
 /// Drive an accept on a cloned `ListenerCell`.
 ///
-/// Clones the inner `Arc<TcpListener>` under the std mutex (brief lock),
-/// drops the mutex, then awaits `accept()` on the cloned reference. The std
-/// mutex is never held across an `.await`.
+/// Clones the inner listener `Arc` under the std mutex (brief lock), drops the
+/// mutex, then awaits `accept()` on the cloned reference. The std mutex is never
+/// held across an `.await`. The accepted connection is returned as an
+/// [`AcceptedStream`] tagged by address family; the peer address is discarded
+/// (a connected socket recovers it via `getpeername` in [`SocketState::new`]).
 ///
 /// OTP: `gen_tcp:accept/1,2` -- `lib/kernel/src/gen_tcp.erl:accept/1,2`.
-pub async fn listener_accept(
-    cell: &ListenerCell,
-) -> Result<(tokio::net::TcpStream, SocketAddr), std::io::Error> {
+pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std::io::Error> {
     // Briefly lock to clone the Arc; drop the guard before any await.
-    let listener_arc: Option<Arc<TcpListener>> =
-        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match listener_arc {
-        Some(l) => l.accept().await,
+    let kind: Option<ListenerKind> = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match kind {
+        Some(ListenerKind::Tcp(l)) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
+        Some(ListenerKind::Unix(l)) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "listener is closed",
@@ -321,10 +460,10 @@ pub(crate) struct SocketInner {
     /// lifetime; caching at construction avoids any mutex on the hot path.
     /// OTP's `prim_inet:peername` calls `getpeername` per-call, but the
     /// result is identical and this cache is observationally equivalent.
-    pub(crate) peer_addr: Option<SocketAddr>,
+    pub(crate) peer_addr: Option<Endpoint>,
     /// Local address, cached at connect/accept time. Same rationale as
     /// `peer_addr`.
-    pub(crate) local_addr: Option<SocketAddr>,
+    pub(crate) local_addr: Option<Endpoint>,
     /// Half-close policy: whether reaching EOF on the read side also closes the
     /// write side.
     ///
@@ -815,8 +954,8 @@ pub struct SocketState {
 }
 
 impl SocketState {
-    /// Wrap a `TcpStream` in `SocketState`, splitting it into read/write halves
-    /// and recording the initial owning pid.
+    /// Wrap a connected stream ([`AcceptedStream`]) in `SocketState`, splitting
+    /// it into read/write halves and recording the initial owning pid.
     ///
     /// `owner` is the process that created the socket (the `accept`ing or
     /// `connect`ing process), captured from the scheduler slot at BIF entry. It
@@ -824,26 +963,42 @@ impl SocketState {
     /// exits before any `controlling_process/2` handoff. `controlling_process/2`
     /// later re-targets it through the internal owner update. `None` is used for
     /// off-slot construction (unit tests), which the sweep never runs against.
-    pub fn new(
-        stream: tokio::net::TcpStream,
+    pub(crate) fn new(
+        stream: AcceptedStream,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         // Cache addresses before splitting the stream. Both calls are sync
         // (getsockname / getpeername on the fd) and succeed on a connected
         // socket. On rare OS error, store None; the BIF will return {error, closed}.
-        let peer_addr = stream.peer_addr().ok();
-        let local_addr = stream.local_addr().ok();
         // Dup the underlying fd before splitting so we retain a handle for
         // synchronous socket-option reads/writes via socket2::SockRef.
-        use std::os::unix::io::AsFd;
         let socket_fd = Arc::new(
             stream
                 .as_fd()
                 .try_clone_to_owned()
                 .expect("fd dup for socket options"),
         );
-        let (read_half, write_half) = stream.into_split();
+        let (read_half, write_half, peer_addr, local_addr) = match stream {
+            AcceptedStream::Tcp(stream) => {
+                let peer = stream.peer_addr().ok().map(Endpoint::Inet);
+                let local = stream.local_addr().ok().map(Endpoint::Inet);
+                let (r, w) = stream.into_split();
+                (OwnedReadHalf::Tcp(r), OwnedWriteHalf::Tcp(w), peer, local)
+            }
+            AcceptedStream::Unix(stream) => {
+                let peer = stream
+                    .peer_addr()
+                    .ok()
+                    .map(|a| Endpoint::Unix(unix_addr_path(&a)));
+                let local = stream
+                    .local_addr()
+                    .ok()
+                    .map(|a| Endpoint::Unix(unix_addr_path(&a)));
+                let (r, w) = stream.into_split();
+                (OwnedReadHalf::Unix(r), OwnedWriteHalf::Unix(w), peer, local)
+            }
+        };
         Self {
             inner: SocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
@@ -1605,8 +1760,8 @@ fn io_error_reason(e: &std::io::Error) -> String {
 /// syscall (`lib/kernel/src/inet.erl` `peername/1`). Returns `None` if the
 /// address was not available at construction (socket already closed, or OS
 /// error -- rare).
-pub fn socket_peer_addr(inner: &SocketInner) -> Option<SocketAddr> {
-    inner.peer_addr
+pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
+    inner.peer_addr.clone()
 }
 
 /// Return the cached local address for a socket.
@@ -1615,8 +1770,8 @@ pub fn socket_peer_addr(inner: &SocketInner) -> Option<SocketAddr> {
 /// OTP's `prim_inet:sockname` calls `getsockname` per-call; the result is
 /// identical for a connected socket (`lib/kernel/src/inet.erl` `sockname/1`).
 /// Returns `None` if the address was not available at construction.
-pub fn socket_local_addr(inner: &SocketInner) -> Option<SocketAddr> {
-    inner.local_addr
+pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
+    inner.local_addr.clone()
 }
 
 /// Send bytes via a cloned `SocketInner` arc.
@@ -2416,8 +2571,7 @@ pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io:
 // a cached default. These are synchronous `getsockopt`/`setsockopt` syscalls
 // (no `.await`), so they run directly off a borrowed fd, never via
 // `Handle::block_on` (which would freeze the scheduler thread).
-
-use std::os::fd::AsFd;
+// (`AsFd` is imported at module scope.)
 
 /// Apply `TCP_NODELAY` to the underlying TCP socket.
 ///
@@ -3018,7 +3172,7 @@ mod tests {
         // Arm the reader over the server side, {active, once}, with the registry's
         // fan-out waker -- exactly the `inet:setopts({active, once})` wiring.
         let state = SocketState::new(
-            server,
+            AcceptedStream::Tcp(server),
             None,
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         );
@@ -3058,8 +3212,10 @@ mod tests {
         let (server, _) = listener.accept().await.expect("accept");
         let client = connect.await.expect("join connect").expect("connect");
 
-        let client = SocketState::new(client, None, Arc::clone(&accounting)).clone_inner();
-        let server = SocketState::new(server, None, Arc::clone(&accounting)).clone_inner();
+        let client = SocketState::new(AcceptedStream::Tcp(client), None, Arc::clone(&accounting))
+            .clone_inner();
+        let server = SocketState::new(AcceptedStream::Tcp(server), None, Arc::clone(&accounting))
+            .clone_inner();
         let payload = vec![0x5a; 2048];
         let expected = payload.len() as u64;
 
@@ -3096,7 +3252,7 @@ mod tests {
         let (server, _) = listener.accept().await.expect("accept");
         let _client = connect.await.expect("join").expect("connect");
         let inner = SocketState::new(
-            server,
+            AcceptedStream::Tcp(server),
             None,
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )

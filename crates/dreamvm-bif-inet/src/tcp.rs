@@ -61,15 +61,15 @@ use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::http_parser::HttpParsed;
 use crate::resource::{
-    FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
-    bytes_to_charlist, listener_accept, listener_close, socket_close, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
-    socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive,
-    socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl, socket_set_linger,
-    socket_set_nodelay, socket_set_nopush, socket_set_priority, socket_set_recbuf,
-    socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr,
-    socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
-    socket_shutdown, spawn_socket_reader,
+    AcceptedStream, Endpoint, FrameMode, ListenerCell, ListenerKind, ListenerState, PacketMode,
+    SocketInner, SocketState, bytes_to_charlist, listener_accept, listener_close, socket_close,
+    socket_local_addr, socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http,
+    socket_send, socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only,
+    socket_set_keepalive, socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl,
+    socket_set_linger, socket_set_nodelay, socket_set_nopush, socket_set_priority,
+    socket_set_recbuf, socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl,
+    socket_set_reuseaddr, socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl,
+    socket_set_user_timeout, socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::{trap_io, trap_io_build};
 
@@ -844,6 +844,83 @@ fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
     Ok(SocketAddr::new(address, port))
 }
 
+/// Scan a listen option list for a Unix-domain bind address
+/// (`{ifaddr, {local, Path}}` or its `{ip, _}` alias) and return its path bytes.
+/// OTP folds `{ifaddr, _}`/`{ip, _}` with last-wins, so the final `{local, _}`
+/// entry chooses the socket path. Returns `None` when no local address appears
+/// (the IP listen path then runs).
+fn listen_local_path(opts: &Term) -> Option<Vec<u8>> {
+    let mut found = None;
+    let mut cur = opts;
+    while let ReprView::Cons(head, tail) = cur.view() {
+        if let ReprView::Tuple(elems) = head.view()
+            && elems.len() == 2
+            && matches!(elems[0].view(), ReprView::Atom(a) if matches!(a.atom().as_str(), "ip" | "ifaddr"))
+            && let ReprView::Tuple(inner) = elems[1].view()
+            && let Some(path) = local_addr_path(inner)
+        {
+            found = Some(path);
+        }
+        cur = tail;
+    }
+    found
+}
+
+/// Bind and register a Unix-domain (`{local, Path}`) listen socket. The
+/// path-bearing bind replaces the IP `bind(2)`; the open-time soft options
+/// (mode/packet/header/active) still drive framing and are inherited by every
+/// accepted socket exactly as for a TCP listener. Unix-domain listeners take no
+/// inet kernel options (`SO_*`/`TCP_*` are AF_INET concepts), so the kernel-opt
+/// pass the IP path runs is skipped here.
+///
+/// OTP binds an `AF_UNIX` listener when `gen_tcp:listen/2` is given a `{local,
+/// Path}` address; a pre-existing socket file makes `bind(2)` fail with
+/// `eaddrinuse` (DREAM surfaces the same errno rather than unlinking silently).
+fn listen_unix(
+    path: Vec<u8>,
+    listen_soft_opts: crate::resource::SoftOpts,
+    opts: &Term,
+) -> Result<Term, Exception> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // A tokio runtime handle is required to register the std listener with the
+    // reactor (same "graceful fail" stance as the IP listen path).
+    let _handle = tokio_handle()?;
+
+    let os_path = std::ffi::OsStr::from_bytes(&path);
+    let std_listener = match std::os::unix::net::UnixListener::bind(os_path) {
+        Ok(l) => l,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+    if let Err(e) = std_listener.set_nonblocking(true) {
+        return Ok(error_tuple(io_error_term(&e)));
+    }
+    let listener = match tokio::net::UnixListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+
+    let owner = async_bif::owning_pid_attribution();
+    let active = active_mode_from_listen_opts(opts);
+    let ls = ListenerState::new(
+        ListenerKind::Unix(std::sync::Arc::new(listener)),
+        Endpoint::Unix(path),
+        owner.clone(),
+        listen_soft_opts,
+        dreamvm_resources::io_accounting::current_or_standalone(),
+    );
+    ls.set_listen_active(active.mode);
+    let state = Resource::new_unregistered(ls);
+    let (_key, rref) = register_listener(state);
+    let socket_term = Term::resource(rref);
+    if active.notify_passive
+        && let Some(owner) = owner
+    {
+        socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+    }
+    Ok(ok_tuple(socket_term))
+}
+
 /// Register a freshly connected `SocketState` and record its connect-time
 /// active mode as a *pending arm* when active. Returns the `{ok, Socket}` term.
 ///
@@ -960,6 +1037,12 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     // `{mode, _}` flag.
     let listen_soft_opts = soft_opts_from_opts(&opts);
 
+    // A `{ifaddr, {local, Path}}` / `{ip, {local, Path}}` option selects a
+    // Unix-domain listen socket; the IP bind path below does not apply.
+    if let Some(path) = listen_local_path(&opts) {
+        return listen_unix(path, listen_soft_opts, &opts);
+    }
+
     let addr = listen_bind_addr(&opts, port)?;
 
     // The `bind` syscall is synchronous: the kernel binds the socket and
@@ -1009,8 +1092,12 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
             let active = active_mode_from_listen_opts(&opts);
+            // Capture the OS-assigned bound address (a `listen(0, ...)` port is
+            // chosen by the kernel, so the requested `addr` still carries port 0).
+            let bound_addr = listener.local_addr().unwrap_or(addr);
             let ls = ListenerState::new(
-                listener,
+                ListenerKind::Tcp(std::sync::Arc::new(listener)),
+                Endpoint::Inet(bound_addr),
                 owner.clone(),
                 listen_soft_opts,
                 dreamvm_resources::io_accounting::current_or_standalone(),
@@ -1088,7 +1175,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     // resume the parked caller with the result.
     trap_io(async move {
         match listener_accept(&cell).await {
-            Ok((stream, _peer)) => {
+            Ok(stream) => {
                 if soft_opts.priority_explicit
                     && socket_set_priority(&stream, soft_opts.priority).is_err()
                 {
@@ -1171,7 +1258,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
             }
         };
         match result {
-            Ok((stream, _peer)) => {
+            Ok(stream) => {
                 if soft_opts.priority_explicit
                     && socket_set_priority(&stream, soft_opts.priority).is_err()
                 {
@@ -1396,7 +1483,7 @@ pub fn bif_prim_inet_async_accept_2(
 
         // Build the Result element: {ok, AcceptedSocket} | {error, Reason}.
         let result_elem = match accept_result {
-            Ok((stream, _peer)) => {
+            Ok(stream) => {
                 if soft_opts.priority_explicit
                     && socket_set_priority(&stream, soft_opts.priority).is_err()
                 {
@@ -1545,13 +1632,15 @@ pub fn bif_connect_3(
     // The trap future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
     trap_io(async move {
-        let result = match host {
+        let result: Result<AcceptedStream, ConnectError> = match host {
             ConnectHost::Ip(ip) => {
                 // A literal address: a single connect attempt.
                 tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
                     .await
+                    .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io)
             }
+            ConnectHost::Unix(path) => connect_unix(&path).await,
             ConnectHost::Name(name) => {
                 // Resolve the hostname, then try each address in order until one
                 // connects -- OTP's `gen_tcp` connect loop tries the full
@@ -1578,7 +1667,7 @@ pub fn bif_connect_3(
                                 }
                             }
                             match connected {
-                                Some(s) => Ok(s),
+                                Some(s) => Ok(AcceptedStream::Tcp(s)),
                                 None => Err(ConnectError::Io(
                                     last_err.expect("non-empty addr list had an error"),
                                 )),
@@ -1669,7 +1758,9 @@ pub fn bif_connect_4(
             match host {
                 ConnectHost::Ip(ip) => tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
                     .await
+                    .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io),
+                ConnectHost::Unix(path) => connect_unix(&path).await,
                 ConnectHost::Name(name) => {
                     match tokio::net::lookup_host((name.as_str(), port)).await {
                         Ok(it) => {
@@ -1689,7 +1780,7 @@ pub fn bif_connect_4(
                                     }
                                 }
                                 match connected {
-                                    Some(s) => Ok(s),
+                                    Some(s) => Ok(AcceptedStream::Tcp(s)),
                                     None => Err(ConnectError::Io(
                                         last_err.expect("non-empty addr list had an error"),
                                     )),
@@ -1702,7 +1793,7 @@ pub fn bif_connect_4(
             }
         };
 
-        let result: Result<tokio::net::TcpStream, ConnectError> = match timeout_ms {
+        let result: Result<AcceptedStream, ConnectError> = match timeout_ms {
             None => connect_fut.await,
             Some(ms) => {
                 match tokio::time::timeout(std::time::Duration::from_millis(ms), connect_fut).await
@@ -1731,6 +1822,19 @@ pub fn bif_connect_4(
     })
 }
 
+/// Connect a Unix-domain (`{local, Path}`) stream socket. `connect(2)` on an
+/// `AF_UNIX` path is a single attempt with no name resolution; a failure (no
+/// listener, missing path, permission) surfaces as its raw OS error, exactly as
+/// OTP's `prim_socket:connect` reports the errno.
+async fn connect_unix(path: &[u8]) -> Result<AcceptedStream, ConnectError> {
+    use std::os::unix::ffi::OsStrExt;
+    let os_path = std::ffi::OsStr::from_bytes(path);
+    tokio::net::UnixStream::connect(os_path)
+        .await
+        .map(AcceptedStream::Unix)
+        .map_err(ConnectError::Io)
+}
+
 /// Outcome of a `connect/3,4` attempt.
 enum ConnectError {
     /// OS-level I/O error.
@@ -1746,6 +1850,8 @@ enum ConnectError {
 pub(crate) enum ConnectHost {
     Ip(IpAddr),
     Name(String),
+    /// A Unix-domain address `{local, Path}` -- the path bytes to `connect(2)`.
+    Unix(Vec<u8>),
 }
 
 /// Resolve a `connect/3` `Host` argument to a [`ConnectHost`].
@@ -1777,7 +1883,14 @@ pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Except
             "loopback" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             other => other.to_string(),
         },
-        ReprView::Tuple(elems) => return parse_ip_tuple(elems).map(ConnectHost::Ip),
+        ReprView::Tuple(elems) => {
+            // `{local, Path}` selects a Unix-domain connect; every other tuple is
+            // an IPv4 4-tuple or IPv6 8-tuple.
+            if let Some(path) = local_addr_path(elems) {
+                return Ok(ConnectHost::Unix(path));
+            }
+            return parse_ip_tuple(elems).map(ConnectHost::Ip);
+        }
         _ => return Err(badarg()),
     };
 
@@ -1786,6 +1899,27 @@ pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Except
         Ok(ip) => ConnectHost::Ip(ip),
         Err(_) => ConnectHost::Name(host_str),
     })
+}
+
+/// Recognise a `{local, Path}` Unix-domain address tuple and return its path
+/// bytes. `Path` is a binary (`<<"/run/x.sock">>`) or a charlist
+/// (`"/run/x.sock"`), matching OTP's `local_address()` type
+/// (`lib/kernel/src/inet.erl`, `prim_socket:enc_sockaddr` for `#{family=>local}`).
+/// Returns `None` for any tuple that is not `{local, _}` so the caller falls
+/// through to the IP-tuple grammar.
+fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
+    if elems.len() != 2 {
+        return None;
+    }
+    match elems[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "local" => {}
+        _ => return None,
+    }
+    match elems[1].view() {
+        ReprView::Binary(bytes) => Some(bytes.to_vec()),
+        ReprView::Cons(_, _) | ReprView::Nil => collect_list_bytes(&elems[1]).ok(),
+        _ => None,
+    }
 }
 
 /// Parse an IPv4 4-tuple or IPv6 8-tuple of integers into an `IpAddr`.
@@ -2510,33 +2644,29 @@ pub fn close_owned_sockets_for_owner_with_reason(
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(
-        usize,
-        dreamvm_term::ResourceRef,
-        ListenerCell,
-        std::net::SocketAddr,
-    )> = registry
-        .listeners
-        .lock()
-        .expect("TCP listener registry poisoned")
-        .iter()
-        .filter_map(|(key, res)| {
-            res.with_value(|ls| {
-                if ls.owner().as_ref() == Some(owner) {
-                    Some((
-                        *key,
-                        res.as_resource_ref(),
-                        ls.clone_inner(),
-                        ls.local_addr(),
-                    ))
-                } else {
-                    None
-                }
+    let listener_victims: Vec<(usize, dreamvm_term::ResourceRef, ListenerCell, Endpoint)> =
+        registry
+            .listeners
+            .lock()
+            .expect("TCP listener registry poisoned")
+            .iter()
+            .filter_map(|(key, res)| {
+                res.with_value(|ls| {
+                    if ls.owner().as_ref() == Some(owner) {
+                        Some((
+                            *key,
+                            res.as_resource_ref(),
+                            ls.clone_inner(),
+                            ls.local_addr(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
             })
-            .ok()
-            .flatten()
-        })
-        .collect();
+            .collect();
 
     for (key, rref, cell, local_addr) in listener_victims {
         tracing::trace!(
@@ -2621,8 +2751,14 @@ pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term:
             .await
         })
         .expect("bind ephemeral listener");
+    let local_addr = Endpoint::Inet(
+        listener
+            .local_addr()
+            .expect("ephemeral listener local_addr"),
+    );
     let state = Resource::new_unregistered(ListenerState::new(
-        listener,
+        ListenerKind::Tcp(std::sync::Arc::new(listener)),
+        local_addr,
         Some(owner),
         crate::resource::SoftOpts::default(),
         Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -2972,7 +3108,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                 } else if let Some(ref listener) = listener_cell
                     && let Some(l) = listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 {
-                    inet_apply_kernel_opt(cell_h, &**l)
+                    inet_apply_kernel_opt(cell_h, l)
                 } else {
                     Ok(())
                 };
@@ -3027,7 +3163,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                             && let Some(l) =
                                 listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            crate::raw_sockopt::raw_setsockopt(&**l, level, optname, &val)
+                            crate::raw_sockopt::raw_setsockopt(l, level, optname, &val)
                         } else {
                             // No live fd (dead/closed socket): OTP returns einval.
                             return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
@@ -4052,7 +4188,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                             let cell = ls.clone_inner();
                             let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
                             guard.as_ref().and_then(|l| {
-                                crate::raw_sockopt::raw_getsockopt(&**l, level, optname, size).ok()
+                                crate::raw_sockopt::raw_getsockopt(l, level, optname, size).ok()
                             })
                         })
                         .ok()
@@ -4490,7 +4626,7 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 
     // socket_peer_addr is synchronous (returns the cached address).
     match socket_peer_addr(&inner) {
-        Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
+        Some(addr) => Ok(ok_tuple(endpoint_to_term(&addr))),
         None => Ok(error_tuple(Term::atom(atom_closed()))),
     }
 }
@@ -4523,14 +4659,14 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
             .map_err(|_| badarg())?;
         // socket_local_addr is synchronous (returns the cached address).
         return match socket_local_addr(&inner) {
-            Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
+            Some(addr) => Ok(ok_tuple(endpoint_to_term(&addr))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
     }
 
     if let Some(res) = lookup_listener(&rref) {
         let addr = res.with_value(|ls| ls.local_addr()).map_err(|_| badarg())?;
-        return Ok(ok_tuple(sockaddr_to_term(addr)));
+        return Ok(ok_tuple(endpoint_to_term(&addr)));
     }
 
     // UDP path: the bound address was captured at open time.
@@ -4588,7 +4724,7 @@ pub fn bif_peernames_1(socket_term: Term) -> Result<Term, Exception> {
         .map_err(|_| badarg())?;
     match socket_peer_addr(&inner) {
         Some(addr) => {
-            let addr_term = sockaddr_to_term(addr);
+            let addr_term = endpoint_to_term(&addr);
             let list = Term::cons(addr_term, Term::nil());
             Ok(ok_tuple(list))
         }
@@ -4618,7 +4754,7 @@ pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
         let local_addr = listener_res
             .with_value(|ls| ls.local_addr())
             .map_err(|_| badarg())?;
-        let addr_term = sockaddr_to_term(local_addr);
+        let addr_term = endpoint_to_term(&local_addr);
         let list = Term::cons(addr_term, Term::nil());
         return Ok(ok_tuple(list));
     }
@@ -4629,7 +4765,7 @@ pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
             .map_err(|_| badarg())?;
         return match socket_local_addr(&inner) {
             Some(addr) => {
-                let addr_term = sockaddr_to_term(addr);
+                let addr_term = endpoint_to_term(&addr);
                 let list = Term::cons(addr_term, Term::nil());
                 Ok(ok_tuple(list))
             }
@@ -5016,6 +5152,20 @@ fn sockaddr_to_term(addr: SocketAddr) -> Term {
     Term::tuple(vec![addr_tuple, Term::from(addr.port() as i64)])
 }
 
+/// Render a classic socket/listener [`Endpoint`] in OTP's `sockname`/`peername`
+/// shape: an inet endpoint becomes `{Addr, Port}` (via [`sockaddr_to_term`]); a
+/// Unix-domain endpoint becomes `{local, PathBinary}` (an empty path is OTP's
+/// `{local, <<>>}` for the unnamed autobind end).
+fn endpoint_to_term(endpoint: &Endpoint) -> Term {
+    match endpoint {
+        Endpoint::Inet(sa) => sockaddr_to_term(*sa),
+        Endpoint::Unix(path) => Term::tuple(vec![
+            Term::atom(crate::atoms::atom_local()),
+            Term::binary(path.clone()),
+        ]),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -5218,7 +5368,7 @@ mod tests {
         let tokio_stream =
             tokio::net::TcpStream::from_std(std_stream).expect("from_std must succeed");
         let state = Resource::new_unregistered(SocketState::new(
-            tokio_stream,
+            AcceptedStream::Tcp(tokio_stream),
             None,
             dreamvm_resources::io_accounting::current_or_standalone(),
         ));
@@ -7877,12 +8027,11 @@ mod tests {
         };
         let accept_thread = std::thread::spawn(move || {
             let _g = rt.enter();
-            rt.block_on(listener_accept(&listener_inner))
-                .map(|(stream, _peer)| {
-                    // Hold the accepted stream until the connect completes, then
-                    // drop it (closing the server side).
-                    drop(stream);
-                })
+            rt.block_on(listener_accept(&listener_inner)).map(|stream| {
+                // Hold the accepted stream until the connect completes, then
+                // drop it (closing the server side).
+                drop(stream);
+            })
         });
 
         // Connect using a string hostname (not an IP literal): exercises the
@@ -8078,9 +8227,11 @@ mod tests {
                 TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
             })
             .expect("bind ephemeral listener");
-        let port = listener.local_addr().expect("local_addr").port();
+        let addr = listener.local_addr().expect("local_addr");
+        let port = addr.port();
         let state = Resource::new_unregistered(ListenerState::new(
-            listener,
+            ListenerKind::Tcp(std::sync::Arc::new(listener)),
+            Endpoint::Inet(addr),
             Some(owner),
             crate::resource::SoftOpts::default(),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -8329,7 +8480,7 @@ mod tests {
                 tokio::spawn(async move {
                     tokio::task::yield_now().await;
                     let state = SocketState::new(
-                        stream,
+                        AcceptedStream::Tcp(stream),
                         None,
                         Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
                     );
@@ -10669,8 +10820,14 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
         std_listener.set_nonblocking(true).expect("set_nonblocking");
         let listener = TcpListener::from_std(std_listener).expect("from_std");
+        let addr = Endpoint::Inet(
+            listener
+                .local_addr()
+                .expect("throwaway listener local_addr"),
+        );
         let state = Resource::new_unregistered(ListenerState::new(
-            listener,
+            ListenerKind::Tcp(std::sync::Arc::new(listener)),
+            addr,
             None,
             crate::resource::SoftOpts::default(),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
