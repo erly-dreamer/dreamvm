@@ -2442,6 +2442,29 @@ impl SpawnIntent {
     }
 }
 
+/// The deactivation mode of a demonitor-class `{alias, Mode}` monitor
+/// (`erlang:monitor/3`, OTP 24+). Stored per alias-monitor ref in
+/// `ProcessRareState::alias_monitors_out`.
+///
+/// Both modes deactivate the alias when the monitor fires its DOWN; they differ
+/// in whether a delivered reply ALSO deactivates it. `explicit_unalias` aliases
+/// are not demonitor-class and are absent from that map entirely.
+///
+/// Mirrors OTP's `ERTS_ML_STATE_ALIAS_*` states (`erl_monitor_link.h:488-495`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AliasMonitorMode {
+    /// `ERTS_ML_STATE_ALIAS_DEMONITOR` -- what `gen:call/3` mints. The alias
+    /// deactivates (and the monitor is removed) only when the monitor fires its
+    /// DOWN (`erl_proc_sig_queue.c:6476-6483`).
+    Demonitor,
+    /// `ERTS_ML_STATE_ALIAS_ONCE` (`{alias, reply_demonitor}`). The alias
+    /// deactivates AND the monitor is auto-removed on whichever comes first: the
+    /// FIRST message delivered via the alias, or the monitor's DOWN. The
+    /// reply-triggered half is handled at receiver-side alias-message
+    /// conversion; the DOWN half is shared with [`Self::Demonitor`].
+    ReplyDemonitor,
+}
+
 // ---------------------------------------------------------------------------
 // ProcessRareState -- the lazily-allocated cold cluster
 // ---------------------------------------------------------------------------
@@ -2529,10 +2552,17 @@ pub struct ProcessRareState {
     pub priority_monitors_out: HashSet<ErlRef>,
 
     /// Monitor refs placed with a demonitor-class `{alias, Mode}` option
-    /// (OTP 24+; what `gen:call/3` mints). A subset of
-    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
-    /// `alias_monitors_out`.
-    pub alias_monitors_out: HashSet<ErlRef>,
+    /// (OTP 24+; what `gen:call/3` mints), each mapped to its deactivation
+    /// mode. A subset of [`Self::monitors_out`]'s keys. Hoisted twin of the
+    /// former inline `alias_monitors_out`.
+    ///
+    /// Both modes deactivate the alias when the monitor fires its DOWN; the
+    /// mode distinguishes what ELSE deactivates it. [`AliasMonitorMode::Demonitor`]
+    /// (`gen:call/3`) deactivates only on DOWN. [`AliasMonitorMode::ReplyDemonitor`]
+    /// ALSO deactivates -- and auto-removes the monitor -- on the FIRST message
+    /// delivered via the alias (OTP `ERTS_ML_STATE_ALIAS_ONCE`). An
+    /// `explicit_unalias` alias is absent from this map (it survives the DOWN).
+    pub alias_monitors_out: HashMap<ErlRef, AliasMonitorMode>,
 
     /// Registered-name + node override for the DOWN `Object` of a *remote*
     /// `monitor(process, {Name, RemoteNode})`. A subset of

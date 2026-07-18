@@ -3839,8 +3839,12 @@ pub fn cleanup_mailbox_await(
 /// `do_call/4` which uses `{alias, demonitor}`.
 ///
 /// The `demonitor` sub-option deactivates the alias when the monitor fires.
-/// `reply_demonitor` auto-deactivates on both receive AND when the monitor
-/// fires. Auto-deactivation on receive is not yet wired (see Deferrals).
+/// `reply_demonitor` auto-deactivates -- and auto-removes the monitor -- on
+/// whichever comes first: the FIRST message delivered via the alias, or the
+/// monitor's DOWN. The reply-triggered half is wired at receiver-side
+/// alias-message conversion (`drain_signals`' `Signal::AliasMsg` arm in
+/// `dreamvm-interp`), reading the [`dreamvm_process::AliasMonitorMode`] recorded
+/// below; the DOWN-triggered half is shared with `demonitor`.
 ///
 /// The `tag` option customises the DOWN message tag. DREAM retains it off-heap
 /// until the monitor fires or is removed.
@@ -3906,14 +3910,19 @@ fn bif_monitor_3(
             let alias_ref = r.inner().clone();
             table.insert_alias(alias_ref.clone(), caller_erl);
             // Record the deactivate-on-DOWN mark for a demonitor-class alias
-            // (`demonitor` / `reply_demonitor`). When the monitor fires its DOWN
-            // the signal drain consults this and removes the alias, matching OTP
-            // (`erl_proc_sig_queue.c:6458-6484`). An `explicit_unalias` alias is
-            // NOT marked -- it survives the DOWN until an explicit `unalias/1`.
-            if mode.deactivates_on_down()
+            // (`demonitor` / `reply_demonitor`), keyed by its deactivation mode.
+            // When the monitor fires its DOWN the signal drain consults this and
+            // removes the alias, matching OTP (`erl_proc_sig_queue.c:6458-6484`);
+            // a `reply_demonitor` alias additionally deactivates on its first
+            // delivered message (read at receiver-side conversion). An
+            // `explicit_unalias` alias is NOT marked -- it survives the DOWN until
+            // an explicit `unalias/1`.
+            if let Some(persisted) = mode.persisted_mode()
                 && let Some(proc) = table.get_mut(caller.inner())
             {
-                proc.rare_mut().alias_monitors_out.insert(alias_ref);
+                proc.rare_mut()
+                    .alias_monitors_out
+                    .insert(alias_ref, persisted);
             }
         }
     }
@@ -3937,9 +3946,12 @@ fn bif_monitor_3(
 ///   mints (`gen.erl` `do_call/4`). On DOWN the monitor (and its alias) is
 ///   deleted (`erl_proc_sig_queue.c:6476-6483`).
 /// - [`ReplyDemonitor`](AliasMode::ReplyDemonitor) (`ERTS_ML_STATE_ALIAS_ONCE`):
-///   deactivates on the FIRST message received via the alias AND on DOWN. The
-///   receive-side once-deactivation is a separate deferral (see module doc); the
-///   DOWN-side deactivation is identical to `Demonitor` and IS handled here.
+///   deactivates on the FIRST message delivered via the alias AND on DOWN, and
+///   auto-removes the monitor at the same time. The DOWN-side deactivation is
+///   identical to `Demonitor` and IS handled here; the delivery-side
+///   once-deactivation + auto-demonitor is handled at receiver-side
+///   alias-message conversion in `dreamvm-interp`, keyed by the persisted
+///   [`dreamvm_process::AliasMonitorMode`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AliasMode {
     ExplicitUnalias,
@@ -3948,11 +3960,19 @@ enum AliasMode {
 }
 
 impl AliasMode {
-    /// Whether the alias must be DEACTIVATED when the monitor fires its DOWN.
-    /// `demonitor` and `reply_demonitor` deactivate on DOWN; `explicit_unalias`
-    /// does not (`erl_proc_sig_queue.c:6458-6484`).
-    fn deactivates_on_down(self) -> bool {
-        matches!(self, AliasMode::Demonitor | AliasMode::ReplyDemonitor)
+    /// The persisted demonitor-class mode recorded in the observer's
+    /// `alias_monitors_out`, or `None` for `explicit_unalias`.
+    ///
+    /// `demonitor` and `reply_demonitor` deactivate the alias when the monitor
+    /// fires its DOWN and so are recorded (with the mode the receive-side
+    /// once-deactivation reads); `explicit_unalias` does not and is not recorded
+    /// (`erl_proc_sig_queue.c:6458-6484`).
+    fn persisted_mode(self) -> Option<dreamvm_process::AliasMonitorMode> {
+        match self {
+            AliasMode::Demonitor => Some(dreamvm_process::AliasMonitorMode::Demonitor),
+            AliasMode::ReplyDemonitor => Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor),
+            AliasMode::ExplicitUnalias => None,
+        }
     }
 }
 
@@ -3977,8 +3997,9 @@ struct MonitorOpts {
 ///   ([`AliasMode`]) controls deactivation: `demonitor` and `reply_demonitor`
 ///   deactivate the alias when the monitor fires its DOWN; `explicit_unalias`
 ///   keeps it active until `unalias/1`. An unrecognised sub-option value is
-///   `badarg` (OTP `bif.c:730`). The `reply_demonitor` receive-side
-///   once-deactivation is a separate deferral (see module doc).
+///   `badarg` (OTP `bif.c:730`). `reply_demonitor` additionally deactivates the
+///   alias and auto-removes the monitor on the first message delivered via the
+///   alias (wired at receiver-side conversion in `dreamvm-interp`).
 /// - `{tag, T}`: customises the DOWN message's first element (OTP 24+). The
 ///   tag is recorded in `ProcessTable::monitor_tags` by `monitor_setup` and
 ///   used by every DOWN-build site -- the live-exit DOWN AND the immediate
@@ -16096,7 +16117,7 @@ mod tests {
             pt.get(caller.inner())
                 .unwrap()
                 .rare_opt()
-                .is_some_and(|r| r.alias_monitors_out.contains(&erl_ref)),
+                .is_some_and(|r| r.alias_monitors_out.contains_key(&erl_ref)),
             "monitor/3 {{alias, demonitor}} must mark the ref deactivate-on-DOWN"
         );
     }
@@ -16135,13 +16156,16 @@ mod tests {
         pt.get(caller.inner())
             .unwrap()
             .rare_opt()
-            .is_some_and(|r| r.alias_monitors_out.contains(&erl_ref))
+            .is_some_and(|r| r.alias_monitors_out.contains_key(&erl_ref))
     }
 
     /// #173: `{alias, reply_demonitor}` (ERTS_ML_STATE_ALIAS_ONCE) deactivates the
-    /// alias on DOWN, so it carries the mark (the receive-side once-deactivation is
-    /// a separate deferral). OTP `erl_proc_sig_queue.c:6476` folds ONCE in with
-    /// DEMONITOR.
+    /// alias on DOWN, so it carries the demonitor-class mark -- recorded with mode
+    /// `ReplyDemonitor` so the receiver-side conversion can additionally
+    /// deactivate + auto-demonitor on the first delivered message (covered by
+    /// `reply_demonitor_first_reply_deactivates_alias_and_demonitors` in
+    /// `dreamvm-interp`). OTP `erl_proc_sig_queue.c:6476` folds ONCE in with
+    /// DEMONITOR on the DOWN side.
     #[test]
     fn monitor_3_reply_demonitor_alias_is_marked_deactivate_on_down() {
         assert!(

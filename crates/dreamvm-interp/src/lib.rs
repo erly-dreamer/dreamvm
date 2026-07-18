@@ -21359,7 +21359,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .get(&pid)
                                 .map(|p| {
                                     p.rare_opt()
-                                        .is_some_and(|r| r.alias_monitors_out.contains(&alias))
+                                        .is_some_and(|r| r.alias_monitors_out.contains_key(&alias))
                                 })
                                 .unwrap_or(false);
                             if is_alias {
@@ -25003,7 +25003,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let sp = proc.inbox.save_ptr();
                     let held = proc
                         .rare_opt()
-                        .is_some_and(|r| r.alias_monitors_out.contains(&peeked_ref));
+                        .is_some_and(|r| r.alias_monitors_out.contains_key(&peeked_ref));
                     dreamvm_resources::alias_trace::record_exit_event(
                         "rcv-scan",
                         &peeked_ref,
@@ -25029,7 +25029,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let shape = alias_trace_term_shape(&msg);
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
                     let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                        r.alias_monitors_out.iter().cloned().collect()
+                        r.alias_monitors_out.keys().cloned().collect()
                     });
                     for r in &held {
                         dreamvm_resources::alias_trace::record_exit_event(
@@ -25127,7 +25127,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 && let Some(proc) = ctx.current_process_or(caller_erl_pid)
                 && proc
                     .rare_opt()
-                    .is_some_and(|r| r.alias_monitors_out.contains(&down_ref))
+                    .is_some_and(|r| r.alias_monitors_out.contains_key(&down_ref))
             {
                 dreamvm_resources::alias_trace::record_exit_event(
                     "down-msg",
@@ -25160,7 +25160,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     },
                 };
                 let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                    r.alias_monitors_out.iter().cloned().collect()
+                    r.alias_monitors_out.keys().cloned().collect()
                 });
                 let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
                 for r in &held {
@@ -25194,7 +25194,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let sp = proc.inbox.save_ptr();
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
                     let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                        r.alias_monitors_out.iter().cloned().collect()
+                        r.alias_monitors_out.keys().cloned().collect()
                     });
                     // Decisive datum: the ref of the DOWN/alias message being
                     // removed. If it EQUALS a held Mref, a do_call DOWN clause
@@ -25357,7 +25357,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|r| !r.alias_monitors_out.is_empty())
         {
             let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                r.alias_monitors_out.iter().cloned().collect()
+                r.alias_monitors_out.keys().cloned().collect()
             });
             let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
             for r in &held {
@@ -28559,7 +28559,7 @@ fn drain_signals(
                         r.monitors_out.remove(&ref_id);
                         r.name_monitors_out.remove(&ref_id);
                         prio = r.priority_monitors_out.remove(&ref_id);
-                        deactivate_alias = r.alias_monitors_out.remove(&ref_id);
+                        deactivate_alias = r.alias_monitors_out.remove(&ref_id).is_some();
                     }
                     if deactivate_alias {
                         ctx.table.remove_alias(&ref_id);
@@ -28608,6 +28608,37 @@ fn drain_signals(
                     // deactivation, handled by the drop arm above, so the carried
                     // bit and the live check agree whenever the alias is active).
                     let prio = priority && ctx.table.is_priority_alias(&alias);
+                    // OTP `ERTS_ML_STATE_ALIAS_ONCE` (`{alias, reply_demonitor}`):
+                    // the FIRST message delivered via the alias deactivates the
+                    // alias AND auto-removes the monitor, so a subsequent alias send
+                    // is dropped and the target's exit fires no DOWN. OTP deletes the
+                    // ALIAS_ONCE monitor together with its alias when the altact
+                    // message is accepted (`handle_altact_msg`,
+                    // `erl_proc_sig_queue.c:6019-6070`). We read the mode off the
+                    // owner's own alias-monitor record (the drain runs on the alias
+                    // owner) and, only for `reply_demonitor`, deactivate + demonitor
+                    // before converting THIS message. A `demonitor` (gen:call) or
+                    // `explicit_unalias` alias is left untouched here -- their reply
+                    // is delivered without deactivating the alias.
+                    let reply_demonitor_target = ctx
+                        .current_process_or(caller_erl_pid)
+                        .and_then(|proc| proc.rare_opt())
+                        .filter(|r| {
+                            matches!(
+                                r.alias_monitors_out.get(&alias),
+                                Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                            )
+                        })
+                        .and_then(|r| r.monitors_out.get(&alias).cloned());
+                    if let Some(target) = reply_demonitor_target {
+                        ctx.table.remove_alias(&alias);
+                        ctx.table.demonitor(
+                            caller_erl_pid,
+                            &target,
+                            &dreamvm_process::MonitorRef(alias.clone()),
+                            false,
+                        );
+                    }
                     if dreamvm_resources::alias_trace::enabled() {
                         alias_trace_capture = Some((alias.clone(), true));
                     }
@@ -41797,7 +41828,8 @@ mod tests {
             {
                 let r = proc.rare_mut();
                 r.monitors_out.insert(mref.clone(), target.inner().clone());
-                r.alias_monitors_out.insert(mref.clone());
+                r.alias_monitors_out
+                    .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
@@ -41828,7 +41860,7 @@ mod tests {
                 .get(&caller_erl_pid)
                 .unwrap()
                 .rare_opt()
-                .is_some_and(|r| r.alias_monitors_out.contains(&mref)),
+                .is_some_and(|r| r.alias_monitors_out.contains_key(&mref)),
             "the deactivate-on-DOWN mark must clear with the one-shot DOWN"
         );
     }
@@ -41947,7 +41979,8 @@ mod tests {
             {
                 let r = proc.rare_mut();
                 r.monitors_out.insert(mref.clone(), server.inner().clone());
-                r.alias_monitors_out.insert(mref.clone());
+                r.alias_monitors_out
+                    .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
             // ARRIVAL ORDER = the migration reorder: the DOWN lands AHEAD of the
             // reply in the one shared arrival-ordered queue.
@@ -42015,7 +42048,8 @@ mod tests {
             {
                 let r = proc.rare_mut();
                 r.monitors_out.insert(mref.clone(), server.inner().clone());
-                r.alias_monitors_out.insert(mref.clone());
+                r.alias_monitors_out
+                    .insert(mref.clone(), dreamvm_process::AliasMonitorMode::Demonitor);
             }
             // NORMAL order: the reply arrives BEFORE the DOWN.
             proc.push_signal(Signal::AliasMsg {
@@ -42043,6 +42077,89 @@ mod tests {
         assert!(
             matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 5),
             "the DOWN folds in behind the reply"
+        );
+    }
+
+    /// `{alias, reply_demonitor}` (OTP `ERTS_ML_STATE_ALIAS_ONCE`): the FIRST
+    /// message delivered via the alias deactivates the alias AND auto-removes the
+    /// monitor. A second alias-directed message queued behind it (the server's
+    /// back-to-back reply) is then DROPPED, and the deactivate-on-DOWN mark is
+    /// cleared so no later DOWN can fire. Contrast `demonitor` mode, which
+    /// delivers both (`alias_reply_before_down_delivers_the_reply`).
+    ///
+    /// OTP 29.0.1 oracle: `monitor(process, S, [{alias, reply_demonitor}])`, the
+    /// server sends two replies via the alias back-to-back; the client receives
+    /// only the first and killing the server afterwards yields no DOWN.
+    #[test]
+    fn reply_demonitor_first_reply_deactivates_alias_and_demonitors() {
+        use dreamvm_process::{MsgToken, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let owner = process_table.spawn(SpawnOpts::default());
+
+        let server = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+        process_table.insert_alias(mref.clone(), owner.clone());
+        let reply1 = Term::from(7001i64);
+        let reply2 = Term::from(7002i64);
+        if let Some(proc) = process_table.get_mut(&owner) {
+            {
+                let r = proc.rare_mut();
+                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                // reply_demonitor, NOT plain demonitor: deactivates on the first
+                // delivered message too.
+                r.alias_monitors_out.insert(
+                    mref.clone(),
+                    dreamvm_process::AliasMonitorMode::ReplyDemonitor,
+                );
+            }
+            // Two alias-directed replies queued back-to-back, both while the
+            // alias is still active from the sender's view.
+            proc.push_signal(Signal::AliasMsg {
+                alias: mref.clone(),
+                msg: reply1.clone(),
+                token: MsgToken::Nil,
+                priority: false,
+            });
+            proc.push_signal(Signal::AliasMsg {
+                alias: mref.clone(),
+                msg: reply2.clone(),
+                token: MsgToken::Nil,
+                priority: false,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &owner).expect("drain must succeed");
+
+        // Only the first reply was delivered; the second was dropped because the
+        // first delivery deactivated the alias.
+        let msgs = process_table.get(&owner).unwrap().inbox.peek_all();
+        assert_eq!(
+            msgs,
+            vec![reply1],
+            "only the first alias reply is delivered"
+        );
+        assert_eq!(
+            process_table.resolve_alias(&mref),
+            None,
+            "the first delivered message deactivated the reply_demonitor alias"
+        );
+        let owner_proc = process_table.get(&owner).unwrap();
+        assert!(
+            owner_proc
+                .rare_opt()
+                .is_none_or(|r| !r.monitors_out.contains_key(&mref)),
+            "the monitor was auto-removed on the first alias delivery"
+        );
+        assert!(
+            owner_proc
+                .rare_opt()
+                .is_none_or(|r| !r.alias_monitors_out.contains_key(&mref)),
+            "the demonitor-class mark cleared with the auto-removed monitor"
         );
     }
 

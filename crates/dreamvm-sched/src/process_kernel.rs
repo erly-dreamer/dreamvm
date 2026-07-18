@@ -1933,7 +1933,7 @@ impl ProcessKernel {
                             rare.monitors_out.remove(&ref_id);
                             rare.name_monitors_out.remove(&ref_id);
                             rare.priority_monitors_out.remove(&ref_id);
-                            deactivate_alias = rare.alias_monitors_out.remove(&ref_id);
+                            deactivate_alias = rare.alias_monitors_out.remove(&ref_id).is_some();
                         }
                         if deactivate_alias {
                             self.table.remove_alias(&ref_id);

@@ -8080,7 +8080,8 @@ impl ProcessTable {
                         deactivate_alias = observer_proc
                             .rare_mut()
                             .alias_monitors_out
-                            .remove(monitor_ref);
+                            .remove(monitor_ref)
+                            .is_some();
                         if observer_proc.wake_eligible() {
                             observer_proc.status = ProcessStatus::Runnable;
                             self.pending_wakeups.push(observer_pid.clone());

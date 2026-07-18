@@ -87,11 +87,11 @@ pub use pending_work_limits::{
 };
 pub use pid_gen::PidGenerator;
 pub use process::{
-    CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver, FiberPark,
-    GcInfoSnapshot, GcRequest, MailboxAwaitResolution, MailboxAwaitState, MonitorNodesOpts,
-    MsgToken, NodeTypeOpt, PendingApplyFun, PendingIntrospect, PendingPurgeCompletion,
-    PendingPurgeScan, PendingSystemCodeCheck, PendingSystemGc, Process, ProcessFlags,
-    ProcessPriority, ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults,
+    AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
+    FiberPark, GcInfoSnapshot, GcRequest, MailboxAwaitResolution, MailboxAwaitState,
+    MonitorNodesOpts, MsgToken, NodeTypeOpt, PendingApplyFun, PendingIntrospect,
+    PendingPurgeCompletion, PendingPurgeScan, PendingSystemCodeCheck, PendingSystemGc, Process,
+    ProcessFlags, ProcessPriority, ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults,
     SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal, clear_scheduler_bindings,
     record_scheduler_binding, scheduler_bind_type_atom_name, scheduler_bind_type_is_set,
     scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode, set_trace_control_word,
