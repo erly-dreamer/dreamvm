@@ -3,6 +3,16 @@
 Status: Accepted
 Date: 2026-07-18
 
+> **Note on the first consumer (`aes_ofb`).** `aes_ofb` is a *provisional,
+> demonstrative* first consumer -- kept, gated behind `dream_extensions`, to
+> exercise the capability end-to-end, not a committed long-term extension. It is
+> a narrow convenience length-alias the pinned OTP declines (OTP provides only
+> the keyed `aes_{128,192,256}_ofb`), and its long-term retention is **TBD**: it
+> may later be removed to match OTP outright rather than kept behind the
+> capability. What is settled here is the mechanism and the OTP-faithful-default
+> invariant; `aes_ofb`'s standing as the exemplar is not, and a future session
+> should not read it as a settled keep.
+
 Relates to: ADR 0036 (the BifTable capability axis -- this extends it),
 ADR 0008 (differential testing against C BEAM), the BEAM-compatibility
 stewardship axis (`docs/stewardship/beam-compatibility.md`), and the trust
