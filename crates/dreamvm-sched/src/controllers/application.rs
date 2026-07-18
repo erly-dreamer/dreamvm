@@ -172,7 +172,7 @@ pub fn load_app_keys_from_bytes(
             let key = Term::atom_indexed(
                 atoms
                     .intern(key.as_str())
-                    .expect("application environment atom cap"),
+                    .map_err(|error| AppKeysLoadError::Term(error.to_string()))?,
             );
             let value = dreamvm_etf::etf_to_dream(value, atoms)
                 .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
@@ -186,7 +186,7 @@ pub fn load_app_keys_from_bytes(
         .map(|callback| {
             let module = atoms
                 .intern(callback.module.as_str())
-                .expect("application callback atom cap");
+                .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
             let start_args = dreamvm_etf::etf_to_dream(&callback.args, atoms)
                 .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
             Ok(AppCallback { module, start_args })
@@ -313,5 +313,20 @@ mod tests {
         let error = load_app_keys_from_bytes(b"not an application", &AtomTable::default())
             .unwrap_err();
         assert!(matches!(error, AppKeysLoadError::Parse(_)));
+    }
+
+    #[test]
+    fn reports_atom_cap_exhaustion_instead_of_panicking() {
+        // A `.app` whose env keys need new atoms, against a table with no room
+        // to intern them. Interning the key must degrade to a typed error (the
+        // same graceful path the env *values* already take) rather than panic
+        // the VM -- this is a `pub fn` an embedder can hand untrusted bytes.
+        let atoms = AtomTable::new(0);
+        let error = load_app_keys_from_bytes(
+            b"{application, sample, [{env, [{some_env_key, 1}]}]}.",
+            &atoms,
+        )
+        .unwrap_err();
+        assert!(matches!(error, AppKeysLoadError::Term(_)));
     }
 }
