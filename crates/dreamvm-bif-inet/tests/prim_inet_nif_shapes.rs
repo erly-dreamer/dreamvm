@@ -189,6 +189,10 @@ fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
         "prim_socket:recv/4 must be registered"
     );
     assert!(
+        t.lookup("prim_socket", "recvmmsg", 6).is_some(),
+        "prim_socket:recvmmsg/6 must be registered -- the multi-message datagram receive"
+    );
+    assert!(
         t.lookup("prim_socket", "info", 0).is_some(),
         "prim_socket:info/0 must be registered"
     );

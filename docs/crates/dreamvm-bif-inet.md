@@ -205,10 +205,12 @@ accepted sockets inherit their listener's host options. Unsupported or
 read-only setters return OTP's structured `invalid` error instead of reporting
 a no-effect success. `shutdown` applies `read`, `write`, and `read_write`
 half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
-`sendto`, `recv`, `recvfrom`, and datagram `recvmsg` / `sendmsg` implement the
-select-handle protocol needed by blocking, deadline, and `nowait` calls in
-`socket.erl`. `recvmsg` returns OTP's `#{iov, ctrl, addr, flags}` message map
-with each control message decoded to `#{level, type, data, value}`; enabling the
+`sendto`, `recv`, `recvfrom`, and datagram `recvmsg` / `recvmmsg` / `sendmsg`
+implement the select-handle protocol needed by blocking, deadline, and `nowait`
+calls in `socket.erl`. `recvmsg` returns OTP's `#{iov, ctrl, addr, flags}`
+message map with each control message decoded to `#{level, type, data, value}`;
+`recvmmsg` returns a list of those maps, one per datagram drained in the single
+call. Enabling the
 IPv6 receive-ancillary options makes the live datagram's traffic class, hop
 limit, and packet info arrive in the `ctrl` list exactly as the pinned OTP host
 delivers them, rather than being accepted and silently dropped. `sendmsg` is the
@@ -343,13 +345,18 @@ claims that the behavior is permanently out of scope.
   receive readiness notifications and race when they retry.
 - Receive failures can be collapsed to `closed`, losing a more precise error
   reason or partial-data result.
-- `recvmsg` and `sendmsg` are implemented for datagram sockets, including the
-  IPv6 ancillary-control delivery and encoding above, the `#{iov, ctrl, addr,
-  flags}` message map, and the same select-handle protocol as `recvfrom` /
-  `sendto`. `sendmsg` encodes the IPv6 `ctrl` subset (traffic class, hop limit,
-  packet info); IP-level send ancillary is a separate lane, so a `ctrl` entry
-  DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}` error rather
-  than reaching the wire. Stream `recvmsg` / `sendmsg`, `recvmmsg`, `sendmmsg`,
+- `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
+  including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
+  ctrl, addr, flags}` message map, and the same select-handle protocol as
+  `recvfrom` / `sendto`. `recvmmsg/6` collects up to `VLen` ready datagrams in
+  one call and returns OTP's list of per-message maps, each carrying its own
+  decoded ancillary and truncation flags; it drains the nonblocking socket (the
+  scheduler thread owns the BIF body, so no other reader interleaves), which
+  reproduces the kernel `recvmmsg(2)` snapshot, and shares `recvmsg`'s
+  readability registration. `sendmsg` encodes the IPv6 `ctrl` subset (traffic
+  class, hop limit, packet info); IP-level send ancillary is a separate lane, so
+  a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
+  error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
   `sendv`, socket sendfile, ioctl, SCTP peeloff, local-domain sockets, raw and
   seqpacket sockets, and opening an existing host descriptor are not
   implemented. These operations succeed in applicable configurations of

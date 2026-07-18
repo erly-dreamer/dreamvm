@@ -2997,6 +2997,24 @@ fn udp_recvmsg_once(
     Ok((peer, entries, buffer, flags))
 }
 
+/// Encode one completed `recvmsg(2)` into OTP's decoded `msg_recv()` map:
+/// `#{iov, ctrl, flags}` plus `addr` when the kernel reported a source
+/// (absent on a connected socket). Shared by `recvmsg/5` and `recvmmsg/6` so a
+/// single received datagram encodes identically whether it arrives alone or as
+/// one element of a `recvmmsg` result list.
+fn recv_msg_map((peer, entries, data, flags): RecvMsgParts) -> Term {
+    let ctrl = term_list(entries.into_iter().map(CtrlEntry::into_map));
+    let mut pairs = vec![
+        (atom("iov"), term_list([Term::binary(data)])),
+        (atom("ctrl"), ctrl),
+        (atom("flags"), flags),
+    ];
+    if let Some(peer) = peer {
+        pairs.push((atom("addr"), sockaddr_term(&peer)));
+    }
+    Term::map_from_pairs(pairs)
+}
+
 /// `prim_socket:recvmsg(SockRef, BufSz, CtrlSz, Flags, RecvRef) ->
 ///      {ok, msg_recv()} | select | timeout | {error, _}`
 ///
@@ -3054,21 +3072,12 @@ pub fn bif_ps_recvmsg_5(
         udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1))
     };
     match direct {
-        Ok((peer, entries, data, flags)) => {
+        Ok(parts) => {
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
-                .read_success(data.len());
-            let ctrl = term_list(entries.into_iter().map(CtrlEntry::into_map));
-            let mut pairs = vec![
-                (atom("iov"), term_list([Term::binary(data)])),
-                (atom("ctrl"), ctrl),
-                (atom("flags"), flags),
-            ];
-            if let Some(peer) = peer {
-                pairs.push((atom("addr"), sockaddr_term(&peer)));
-            }
-            Ok(NativeOutcome::Return(ok_tuple(Term::map_from_pairs(pairs))))
+                .read_success(parts.2.len());
+            Ok(NativeOutcome::Return(ok_tuple(recv_msg_map(parts))))
         }
         Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
             if let Some(handle) = select_handle(&recvref) {
@@ -3092,6 +3101,128 @@ pub fn bif_ps_recvmsg_5(
             Ok(NativeOutcome::Return(io_err(&error)))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket:recvmmsg/6  (UDP, receive multiple datagrams in one call)
+// ---------------------------------------------------------------------------
+
+/// `prim_socket:recvmmsg(SockRef, VLen, BufSz, CtrlSz, Flags, RecvRef) ->
+///      {ok, [msg_recv()]} | select | timeout | {error, _}`
+///
+/// The multi-message completion of `recvmsg/5`: a single call collects up to
+/// `VLen` datagrams and returns OTP's list of per-message maps, each already in
+/// the fully decoded `#{iov, ctrl, addr, flags}` shape (DREAM intercepts the
+/// public `prim_socket:recvmmsg/6`, so `prim_socket.erl`'s
+/// `decode_control_messages/1` post-pass is bypassed -- the same as `recvmsg/5`).
+///
+/// The kernel's `recvmmsg(2)` with a NULL timeout drains whatever is ready (up
+/// to `VLen`) in one atomic syscall; DREAM reproduces that observable behaviour
+/// by draining the nonblocking socket with `udp_recvmsg_once` until it would
+/// block or `VLen` is reached. Nothing else runs between reads (the scheduler
+/// thread owns this BIF body), so no other reader can interleave -- the result
+/// is identical to the single syscall. A mid-drain hard error after at least
+/// one message mirrors `recvmmsg(2)`: the collected messages are returned and
+/// the error surfaces on the next call.
+///
+/// The select protocol matches `recvmsg/5` and shares its `pending_recvmsg`
+/// registration (per-message readability is the same datagram edge): with
+/// nothing available a reference handle arms a non-consuming readability watcher
+/// and reports `select`, a zero handle reports `timeout`, and `socket.erl` owns
+/// the deadline receive loop.
+///
+/// OTP: `prim_socket.erl` `recvmmsg/6` -> `nif_recvmmsg/6` +
+/// `decode_control_messages/1`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvmmsg", arity = 6, cost = 25)]
+pub fn bif_ps_recvmmsg_6(
+    sref: Term,
+    vlen: Term,
+    bufsz: Term,
+    ctrlsz: Term,
+    _flags: Term,
+    recvref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let slot = match get_slot(&sref) {
+        Some(s) => s,
+        None => return Ok(NativeOutcome::Return(err_atom("closed"))),
+    };
+    let udp = {
+        let st = slot.state.lock().expect("slot lock");
+        match &*st {
+            SockState::Udp(u) => u.clone(),
+            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
+        }
+    };
+    // `socket.erl` guards `VLen >= 1`; degrade a malformed count to one message
+    // rather than raising, keeping the host resilient to unexpected callers.
+    let vlen = match vlen.view() {
+        ReprView::Int(n) if n >= 1 => n as usize,
+        _ => 1,
+    };
+    let want = match bufsz.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
+        _ => 65536,
+    };
+    let ctrl_want = match ctrlsz.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
+        _ => 8192,
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_recvmsg, owner.as_ref());
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+
+    // Drain the ready datagrams (up to `vlen`) with the same direct nonblocking
+    // receive `recvmsg/5` uses; each `WouldBlock` marks the kernel buffer drained.
+    let mut messages = Vec::new();
+    while messages.len() < vlen {
+        let direct = {
+            use std::os::fd::AsFd;
+            udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1))
+        };
+        match direct {
+            Ok(parts) => {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_success(parts.2.len());
+                messages.push(recv_msg_map(parts));
+            }
+            Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => {
+                // A hard error with messages already collected defers to the next
+                // call, exactly as `recvmmsg(2)` returns the received count and
+                // reports the error later. Only a first-read error surfaces now.
+                if messages.is_empty() {
+                    slot.counters
+                        .lock()
+                        .expect("socket counters poisoned")
+                        .read_fails += 1;
+                    return Ok(NativeOutcome::Return(io_err(&error)));
+                }
+                break;
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        if let Some(handle) = select_handle(&recvref) {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_waits += 1;
+            if let Some(owner) = owner {
+                arm_recvmsg_ready(&slot, &sref, &handle, owner, udp);
+            }
+            return Ok(NativeOutcome::Return(atom("select")));
+        }
+        return Ok(NativeOutcome::Return(atom("timeout")));
+    }
+
+    Ok(NativeOutcome::Return(ok_tuple(term_list(messages))))
 }
 
 // ---------------------------------------------------------------------------
@@ -4382,7 +4513,15 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     if !matches!(
         operation,
         Some(
-            "accept" | "connect" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendmsg" | "sendto"
+            "accept"
+                | "connect"
+                | "recv"
+                | "recvfrom"
+                | "recvmsg"
+                | "recvmmsg"
+                | "send"
+                | "sendmsg"
+                | "sendto"
         )
     ) {
         return Ok(ok());
@@ -4397,6 +4536,8 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
         Some("recvmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
+        // `recvmmsg` shares `recvmsg`'s readability registration.
+        Some("recvmmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendmsg") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),

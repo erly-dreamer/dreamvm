@@ -102,6 +102,45 @@ main(_) ->
     halt(0).
 "#;
 
+/// A `recvmmsg` nowait/select handshake on a datagram socket. An empty-socket
+/// `recvmmsg(R, _, _, _, _, nowait)` must return `{select, {select_info,
+/// recvmmsg, Handle}}` immediately; after the peer sends two datagrams and the
+/// `{'$socket', R, select, Handle}` message arrives, the retry with the handle
+/// drains both datagrams and returns OTP's list of message maps. Proves the
+/// multi-message receive shares `recvmsg`'s select protocol (arm, deliver,
+/// retry) and its cancel routing.
+const RECVMMSG_NOWAIT_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    R = try
+        {ok, Recv} = socket:open(inet, dgram, udp),
+        ok = socket:bind(Recv, #{family => inet, addr => {127,0,0,1}, port => 0}),
+        {ok, #{port := Port}} = socket:sockname(Recv),
+
+        %% recvmmsg on an empty datagram socket must select.
+        {select, {select_info, recvmmsg, Handle}} =
+            socket:recvmmsg(Recv, 4, 0, 0, [], nowait),
+
+        {ok, Send} = socket:open(inet, dgram, udp),
+        Dst = #{family => inet, addr => {127,0,0,1}, port => Port},
+        ok = socket:sendto(Send, <<"aa">>, Dst),
+        ok = socket:sendto(Send, <<"bb">>, Dst),
+
+        receive
+            {'$socket', Recv, select, Handle} -> ok
+        after 2000 -> error(no_recvmmsg_select)
+        end,
+
+        {ok, Msgs} = socket:recvmmsg(Recv, 4, 0, 0, [], Handle),
+        Payloads = [I || #{iov := [I]} <- Msgs],
+
+        ok = socket:close(Send), ok = socket:close(Recv),
+        Payloads
+    catch Cl:E:_ -> {caught, Cl, E} end,
+    io:format("recvmmsg_nowait=~p~n", [R]),
+    halt(0).
+"#;
+
 fn write_probe(name: &str, body: &str) -> TempFile {
     executable_tempfile(name, ".escript", body)
 }
@@ -151,6 +190,31 @@ fn dream_socket_nowait_select_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:* nowait/select handshake diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// The `recvmmsg` nowait/select handshake must arm on an empty datagram socket,
+/// deliver the readiness message, and drain both queued datagrams on retry,
+/// byte-identical on DREAM and OTP 29.0.1.
+#[test]
+fn dream_socket_recvmmsg_nowait_select_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-recvmmsg-nowait", RECVMMSG_NOWAIT_PROBE);
+    let otp = otp_line(&otp_root, &script, "recvmmsg_nowait=");
+    let dream = dream_line(&script, "recvmmsg_nowait=");
+
+    assert_eq!(
+        otp.as_deref(),
+        Some("recvmmsg_nowait=[<<\"aa\">>,<<\"bb\">>]"),
+        "sanity: OTP 29.0.1 recvmmsg nowait/select handshake baseline changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM recvmmsg nowait/select handshake diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

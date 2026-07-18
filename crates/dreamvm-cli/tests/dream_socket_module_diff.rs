@@ -1111,6 +1111,48 @@ main(_) ->
     halt(0).
 "#;
 
+/// `socket:recvmmsg/6` receives multiple datagrams in one call, returning
+/// OTP's list of per-message `msg_recv()` maps -- one `#{iov, ctrl, addr,
+/// flags}` per datagram, each carrying its own decoded ancillary. The probe
+/// sends three datagrams with an IPv6 traffic class set and `recvtclass`
+/// enabled on the receiver, so every message in the returned list must carry
+/// its own `tclass` ctrl entry (proving per-message ancillary decode, not just
+/// the first). A final short-buffer receive proves per-message truncation
+/// (`flags => [trunc]`, iov clipped). The sender's ephemeral port is masked so
+/// the source address stays deterministic.
+const RECVMMSG_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+canon(M) when is_map(M) -> lists:sort([{K, canon(V)} || {K, V} <- maps:to_list(M)]);
+canon(L) when is_list(L) -> [canon(E) || E <- L];
+canon(X) -> X.
+
+mask(#{addr := A} = M) -> M#{addr := A#{port := masked}};
+mask(M) -> M.
+
+main(_) ->
+    {ok, R} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    ok = socket:bind(R, #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(R),
+    ok = socket:setopt(R, {ipv6, recvtclass}, true),
+    {ok, S} = socket:open(inet6, dgram, udp, #{use_registry => false}),
+    ok = socket:setopt(S, {ipv6, tclass}, 96),
+    Dest = #{family => inet6, addr => {0,0,0,0,0,0,0,1}, port => Port},
+    ok = socket:sendto(S, <<"m1">>, Dest),
+    ok = socket:sendto(S, <<"m2">>, Dest),
+    ok = socket:sendto(S, <<"m3">>, Dest),
+    timer:sleep(50),
+    {ok, Msgs} = socket:recvmmsg(R, 5, 0, 0, [], 2000),
+    Masked = [canon(mask(M)) || M <- Msgs],
+    ok = socket:sendto(S, <<"hello">>, Dest),
+    timer:sleep(50),
+    {ok, [Trunc]} = socket:recvmmsg(R, 5, 2, 0, [], 2000),
+    ok = socket:close(S),
+    ok = socket:close(R),
+    io:format("recvmmsg=~0p~n", [{length(Msgs), Masked, canon(mask(Trunc))}]),
+    halt(0).
+"#;
+
 /// Pre-bind options that determine listener topology. The probe also checks
 /// the host behavior each option exists to provide, rather than trusting a
 /// successful readback alone.
@@ -2179,6 +2221,47 @@ fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM IPv6 sendmsg ancillary encoding diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// `socket:recvmmsg/6` must return OTP's list of per-message maps -- one
+/// `#{iov, ctrl, addr, flags}` per datagram received in the single call -- with
+/// each message carrying its own decoded ancillary and truncation flags. This
+/// pins the multi-message list shape, per-message ctrl decode, and short-buffer
+/// truncation to pinned OTP 29.0.1.
+#[test]
+fn dream_socket_recvmmsg_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-recvmmsg", RECVMMSG_PROBE);
+    let otp = otp_line(&otp_root, &script, "recvmmsg=");
+    let dream = dream_line(&script, "recvmmsg=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print the recvmmsg multi-message contract");
+    assert!(
+        otp_line.starts_with("recvmmsg={3,"),
+        "sanity: OTP recvmmsg did not return all three datagrams in one call: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{iov,[<<\"m1\">>]}") && otp_line.contains("{iov,[<<\"m3\">>]}"),
+        "sanity: OTP recvmmsg did not carry each datagram's payload: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{level,ipv6},{type,tclass},{value,96}"),
+        "sanity: OTP recvmmsg did not decode per-message tclass ancillary: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{flags,[trunc]}") && otp_line.contains("{iov,[<<\"he\">>]}"),
+        "sanity: OTP recvmmsg short-buffer truncation changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM recvmmsg multi-message delivery diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
