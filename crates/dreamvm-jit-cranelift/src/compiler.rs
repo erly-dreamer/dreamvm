@@ -181,15 +181,6 @@ pub enum JitError {
         arity: u32,
     },
 
-    /// A cross-module `CallExt` caller (P1/P2) is otherwise native-lowerable, but
-    /// a callee target is NOT YET compiled + `ext_callable` in the ext view. This
-    /// is TRANSIENT (OTP late-binding): the callee may warm up on a later call, at
-    /// which point the caller native-lowers. The hook treats this distinctly from
-    /// `UnsupportedOpcode` -- it does NOT mark the caller interpreter_only (which
-    /// would foreclose the optimisation forever), it keeps asking (bounded).
-    #[error("cross-module CallExt target not yet compiled")]
-    ExtCallerDeferred,
-
     /// `JITModule::finalize_definitions` panicked. Cranelift's relocation
     /// pass `unwrap()`s instead of returning an error when a relocation
     /// cannot be applied. Historically that was an x86_64 PC-rel32 between
@@ -362,70 +353,41 @@ pub(crate) struct ExtRawFixnumOp {
 /// Cross-module `CallExt` target descriptor visible to a caller compile.
 #[derive(Clone, Copy)]
 pub struct ExtTargetView {
-    /// Already-compiled Cranelift function id for the callee.
-    pub func_id: FuncId,
     /// Whether the callee is safe to call from another module's native body.
     pub ext_callable: bool,
     raw_fixnum: Option<ExtRawFixnumOp>,
     /// Finalized native entry for the callee, when the view's builder has one
-    /// (the hook's cache does; `ExtTargetView::new` leaves it null). Used in
-    /// slot dispatch mode to seed an already-compiled `ext_callable` callee
-    /// into its dispatch slot at caller-compile time.
+    /// (the hook's cache does; `ExtTargetView::new` leaves it null). Seeds an
+    /// already-compiled `ext_callable` callee into its dispatch slot at
+    /// caller-compile time.
     code_ptr: *const u8,
 }
 
 impl ExtTargetView {
     /// Build a normal cross-module target descriptor.
-    pub fn new(func_id: FuncId, ext_callable: bool) -> Self {
+    pub fn new(ext_callable: bool) -> Self {
         Self {
-            func_id,
             ext_callable,
             raw_fixnum: None,
             code_ptr: std::ptr::null(),
         }
     }
 
-    /// Attach the callee's finalized native entry (slot-mode seeding).
+    /// Attach the callee's finalized native entry (slot seeding).
     pub fn with_code_ptr(mut self, code_ptr: *const u8) -> Self {
         self.code_ptr = code_ptr;
         self
     }
 }
 
-/// How a nested compile resolves a plain cross-module `CallExt` target.
-///
-/// `Slot` is the Gate-2 dispatch-slot scheme and the only top-level scheme:
-/// the call site loads the callee's persistent [`DispatchSlot`] entry and
-/// calls through it (`call_indirect`); a not-yet-compiled callee routes
-/// through the interpreter trampoline. The A0 measurement control that used to
-/// select the pre-A0 baked scheme at the top level
-/// (`DREAM_JIT_EXT_DISPATCH=baked`) is gone; the A0 gate adjudicated Slot.
-///
-/// `NestedBaked` is not a top-level scheme -- it is the resolution a recursion
-/// SCC's non-member call-out uses for its OWN body's ext calls: bake a
-/// co-resident `ext_callable` callee's `FuncId` as a direct call (no
-/// persistent slot), else fall back. A call-out compiles into a throwaway
-/// dispatch table, so it cannot mint persistent slots; lifting recursion-mode
-/// call-outs onto the hook's real slots is Gate-2 A1 step 2, which removes
-/// this variant. It never reaches the env or a public entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExtDispatchMode {
-    /// Resolve plain ext targets through versioned per-MFA dispatch slots.
-    Slot,
-    /// Nested recursion-call-out resolution: bake co-resident `ext_callable`
-    /// callees' `FuncId`s as direct calls; no persistent slot.
-    NestedBaked,
-}
-
 /// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
 /// its already-compiled target descriptor.
 ///
 /// Built by the leaf-JIT hook from its `JitCache` and threaded into
-/// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` whose
-/// target is present AND `ext_callable` lowers to an epoch-guarded native call to
-/// that `FuncId`; every other `CallExt` stays on the deopt path. The `FuncId`
-/// lives in the SAME shared `JITModule` as the caller (one per per-thread hook),
-/// so `declare_func_in_func` can reference it.
+/// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` resolves
+/// through the target's persistent dispatch slot, and a present + `ext_callable`
+/// target whose code is finalized is SEEDED into that slot (via `code_ptr`) at
+/// caller-compile time so the first native call goes straight through.
 pub type ExtView = HashMap<CacheKey, ExtTargetView>;
 
 /// Count of functions that took the cross-module `CallExt` native-lowering path
@@ -832,7 +794,6 @@ impl JitCompiler {
             &ExtView::new(),
             None,
             &mut scratch_dispatch,
-            ExtDispatchMode::Slot,
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -845,13 +806,12 @@ impl JitCompiler {
 
     /// Compile one function, threading a cross-module `CallExt` target view.
     ///
-    /// `ext_view` maps a callee `(module, func, arity)` to its
-    /// `(already-compiled FuncId, is_ext_callable)`; the hook builds it from its
-    /// `JitCache` before every compile. A head containing a cross-module
-    /// `CallExt`/`CallExtOnly` whose targets are all present + `ext_callable`
-    /// compiles via the dedicated ext-caller path (epoch-guarded native calls,
-    /// P1/P2); anything else takes the shipped recursion / inline / native / leaf
-    /// path (which still rejects `CallExt`, keeping it interpreter_only).
+    /// `ext_view` maps a callee `(module, func, arity)` to its target descriptor
+    /// (`ext_callable`, seed `code_ptr`); the hook builds it from its `JitCache`
+    /// before every compile. A head containing a cross-module `CallExt`/`CallExtOnly`
+    /// compiles via the dedicated ext-caller path (epoch-guarded dispatch-slot
+    /// calls, P1/P2); anything else takes the shipped recursion / inline / native /
+    /// leaf path (which still rejects `CallExt`, keeping it interpreter_only).
     ///
     /// POISON-ON-PANIC: if the underlying cranelift finalize step panics
     /// (see [`JitError::FinalizePanicked`]),
@@ -879,7 +839,6 @@ impl JitCompiler {
             ext_view,
             Some(code_load_epoch),
             dispatch,
-            ExtDispatchMode::Slot,
         ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
@@ -956,7 +915,6 @@ impl JitCompiler {
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         dispatch: &mut DispatchTable,
-        mode: ExtDispatchMode,
     ) -> Result<CompiledFunction, JitError> {
         let func_ir = module
             .functions
@@ -1008,10 +966,8 @@ impl JitCompiler {
                 self.bif_table.as_ref(),
                 code_load_epoch,
                 dispatch,
-                mode,
             ) {
                 ExtPlan::Reject => {} // fall through to the normal (rejecting) path
-                ExtPlan::Defer => return Err(JitError::ExtCallerDeferred),
                 ExtPlan::Admitted(ext) => {
                     let label_map: HashMap<u32, &FunctionIr> =
                         module.functions.iter().map(|f| (f.entry.0, f)).collect();
@@ -1040,7 +996,7 @@ impl JitCompiler {
                     )?;
                     compiled._native_callees = owned_callees;
                     // `compile_one_ext` set `has_ext_calls` from the non-empty ext
-                    // fids; `ext_callable` stays false (a function that itself makes
+                    // slots; `ext_callable` stays false (a function that itself makes
                     // a cross-module call is never a cross-module TARGET).
                     EXT_CALLER_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(compiled);
@@ -1071,9 +1027,13 @@ impl JitCompiler {
             // fall through to the leaf path (the prior behaviour: a bouncing
             // self-call). A pure self / mutual recursion has no call-outs and gets
             // `Some(empty)`.
-            if let Some((call_out_map, mut call_out_callees)) =
-                self.plan_recursion_call_outs(module, &members, ext_view, code_load_epoch)?
-            {
+            if let Some((call_out_map, mut call_out_callees)) = self.plan_recursion_call_outs(
+                module,
+                &members,
+                ext_view,
+                code_load_epoch,
+                dispatch,
+            )? {
                 let mut compiled = compile_scc(
                     &mut self.jit_module,
                     module,
@@ -1224,9 +1184,8 @@ impl JitCompiler {
                     name: "Call-unresolved-callee",
                 })?;
                 // Local same-module callee trees are ext-FREE by admission, so
-                // the ext-caller path (and with it the dispatch mode) is
-                // unreachable in this compile; pass the nested-baked resolution
-                // with a scratch table to keep that explicit.
+                // the ext-caller path is unreachable in this compile; a scratch
+                // dispatch table stays empty (no slot is ever minted here).
                 let mut local_scratch_dispatch = DispatchTable::default();
                 let compiled = self.compile_function_with_ext_inner(
                     module,
@@ -1235,7 +1194,6 @@ impl JitCompiler {
                     ext_view,
                     code_load_epoch,
                     &mut local_scratch_dispatch,
-                    ExtDispatchMode::NestedBaked,
                 )?;
                 native_map.insert(*label_n, compiled.func_id);
                 owned_callees.push(compiled);
@@ -1263,6 +1221,7 @@ impl JitCompiler {
         members: &[SccMember],
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
+        dispatch: &mut DispatchTable,
     ) -> Result<Option<RecursionCallOutPlan>, JitError> {
         let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
         let label_map: HashMap<u32, &FunctionIr> =
@@ -1288,22 +1247,23 @@ impl JitCompiler {
             let Some(callee) = label_map.get(&label_n).copied() else {
                 return Ok(None); // unresolved local target -> no recursion mode
             };
-            // A0 scope control: recursion-mode call-outs keep the pre-A0
-            // BAKED resolution exactly (co-resident + ext_callable, else fall
-            // back). Slot dispatch is head-level only until A1 step 2 lifts
-            // these call-outs onto the hook's real dispatch table (the
-            // callee's deopt would surface inside the recursion machinery's
-            // status handling, which A0 does not touch). The scratch table is
-            // never populated in nested-baked resolution.
-            let mut callout_scratch_dispatch = DispatchTable::default();
+            // A1 step 2: a recursion-mode call-out's OWN cross-module calls
+            // lower through the hook's REAL dispatch slots -- the same versioned
+            // per-MFA slots a head-level ext caller uses -- so a not-yet-compiled
+            // callee routes through the interpreter trampoline (a no-progress
+            // deopt) instead of forcing the whole SCC back to the leaf path. The
+            // call-out stays SINGLE-SHOT: a callee heap shortfall / trampoline
+            // still surfaces as a DEOPT that `compile_scc` re-executes with no
+            // observable progress (identical status handling to the pre-A1 baked
+            // resolution, verified in the SCC call-out arm). The slots live in
+            // `dispatch` (the hook's cache), which outlives this call-out's code.
             let compiled = match self.compile_function_with_ext_inner(
                 module,
                 callee.name.clone(),
                 callee.arity,
                 ext_view,
                 code_load_epoch,
-                &mut callout_scratch_dispatch,
-                ExtDispatchMode::NestedBaked,
+                dispatch,
             ) {
                 Ok(c) => c,
                 Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
@@ -1757,22 +1717,18 @@ enum ProcessExitStep {
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
 ///
 /// Threaded through `emit_body` -> `emit_instrs` so the `CallExt`/`CallExtOnly`
-/// arms can lower a cross-module call to a native JIT->JIT call over the shared
-/// frame, guarded by the code-load epoch. `fids` maps a callee `(module, func,
-/// arity)` to its already-compiled Cranelift `FuncId` in THIS thread's shared
-/// `JITModule` (built by the caller from the hook's `JitCache`); `epoch0` is the
+/// arms can lower a cross-module call to a `call_indirect` through the target's
+/// persistent dispatch slot, guarded by the code-load epoch. `epoch0` is the
 /// code-load epoch snapshotted at compile time. Empty (`Default`) for every
 /// non-cross-module region: a leaf / S3a-inline / S3d-native / recursion body
 /// contains no `CallExt`, so the arms never fire.
 #[derive(Default)]
 struct ExtCallCtx {
-    fids: HashMap<CacheKey, FuncId>,
     raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp>,
-    /// Slot-mode (A0) resolution: a plain ext target's persistent dispatch
-    /// slot. The `Arc` keeps each slot nameable during emission; the slot's
-    /// LIFETIME guarantee comes from the `DispatchTable`, which never removes
-    /// slots (see `crate::dispatch`). Populated iff the caller compiled under
-    /// [`ExtDispatchMode::Slot`]; `fids` is populated iff under `NestedBaked`.
+    /// Gate-2 dispatch-slot resolution: a plain ext target's persistent
+    /// dispatch slot. The `Arc` keeps each slot nameable during emission; the
+    /// slot's LIFETIME guarantee comes from the `DispatchTable`, which never
+    /// removes slots (see `crate::dispatch`).
     slots: HashMap<CacheKey, Arc<DispatchSlot>>,
     epoch0: u64,
     epoch_addr: usize,
@@ -3687,7 +3643,7 @@ fn compile_process_one(
 /// cross-module caller) tolerates head-level `CallExt`/`CallExtOnly` in the
 /// pre-scan and threads `ext` into `emit_body` so those sites lower to
 /// epoch-guarded native calls; `false` (the shipped same-module path) rejects
-/// every cross-module call. `has_ext_calls` is set from the non-empty `ext.fids`
+/// every cross-module call. `has_ext_calls` is set from the non-empty `ext.slots`
 /// -- true iff this region actually native-lowered a cross-module call, which
 /// drives the deopt reinterpret (re-run with the process `module_table`).
 #[allow(clippy::too_many_arguments)]
@@ -3765,7 +3721,7 @@ fn compile_one_ext(
         recursive: false,
         process_aware: false,
         scc_group: Vec::new(),
-        has_ext_calls: !ext.fids.is_empty() || !ext.slots.is_empty(),
+        has_ext_calls: !ext.slots.is_empty(),
         ext_callable: false,
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
@@ -8164,32 +8120,31 @@ fn emit_instrs(
 
             // `call_ext {arity, dest}` -- a non-tail CROSS-MODULE call (P1/P2).
             //
-            // Admitted ONLY when `dest` resolves in `ext.fids` to an
-            // already-compiled, `ext_callable` callee in THIS thread's shared
-            // `JITModule` (built by the caller from the hook's `JitCache`). Two
-            // stages of codegen:
+            // `dest` resolves through its persistent dispatch slot in `ext.slots`
+            // (every plain ext target gets one; a not-yet-compiled callee routes
+            // through the interpreter trampoline). Two stages of codegen:
             //
-            //   1. EPOCH GUARD (P1): a native caller BAKES the callee's `FuncId`
+            //   1. EPOCH GUARD (P1): the caller BAKES the callee's SLOT ADDRESS
             //      into its machine code, so a hot code reload between compile and
-            //      call would make it STALE. Inline an `atomic_load` of the global
-            //      `code_load_epoch` (SeqCst, see `emit_ext_epoch_guard`) and
-            //      compare to the compile-time snapshot `ext.epoch0`; if it MOVED,
-            //      DEOPT -- the interpreter re-run re-resolves `dest` through the
-            //      live `module_table` (OTP late-binding), so a reload is NEVER
-            //      served the stale native entry. The load pairs with the reload's
+            //      call would make its contents STALE. Inline an `atomic_load` of
+            //      the global `code_load_epoch` (SeqCst, see `emit_ext_epoch_guard`)
+            //      and compare to the compile-time snapshot `ext.epoch0`; if it
+            //      MOVED, DEOPT -- the interpreter re-run re-resolves `dest` through
+            //      the live `module_table` (OTP late-binding), so a reload is NEVER
+            //      served a stale native entry. The load pairs with the reload's
             //      Release bump: observing the new epoch implies the new code is
             //      visible. This closes the concurrent mid-flight reload window the
             //      whole-cache P0 clear cannot (P0 only fires at the next hook entry).
             //
-            //   2. NATIVE CALL (P2): reuse the S3d ABI -- a Cranelift `call` to the
-            //      callee's native entry over the SHARED `frame_ptr`/`ctx_ptr` (args
-            //      already staged in x[0..arity], register-transparent). A non-OK
-            //      status PROPAGATES up (`return_(status)`) to the outermost
-            //      `execute_jit`, which -- because this function has ext calls --
-            //      RE-RUNS the whole region in the interpreter WITH the process's
-            //      `module_table` (the `has_ext_calls` reinterpret path), sound
-            //      because the region is pure. A heap UNWIND is first translated
-            //      to DEOPT because its resume IP belongs to the callee module.
+            //   2. SLOT CALL (P2): load the slot's entry word and `call_indirect`
+            //      over the SHARED `frame_ptr`/`ctx_ptr` (args already staged in
+            //      x[0..arity], register-transparent). A non-OK status PROPAGATES
+            //      up (`return_(status)`) to the outermost `execute_jit`, which --
+            //      because this function has ext calls -- RE-RUNS the whole region
+            //      in the interpreter WITH the process's `module_table` (the
+            //      `has_ext_calls` reinterpret path), sound because the region is
+            //      pure. A heap UNWIND is first translated to DEOPT because its
+            //      resume IP belongs to the callee module.
             Instruction::CallExt { arity: _, dest } => {
                 if block_terminated {
                     continue;
@@ -8256,14 +8211,14 @@ fn emit_instrs(
                     continue;
                 }
                 let call = if let Some(slot) = ext.slots.get(&key) {
-                    // A0 SLOT DISPATCH: load the callee's persistent dispatch
-                    // slot entry and call through it. The entry is either a
-                    // compiled native body or the interpreter trampoline
-                    // (which returns JITFRAME_DEOPT, taking the same fail path
-                    // as any callee deopt). The epoch guard stays per-site: it
-                    // is what bounds a cross-thread reload's observation
-                    // window, and the hook's sync/clear keeps slot contents at
-                    // the caller's generation whenever the guard passes.
+                    // SLOT DISPATCH: load the callee's persistent dispatch slot
+                    // entry and call through it. The entry is either a compiled
+                    // native body or the interpreter trampoline (which returns
+                    // JITFRAME_DEOPT, taking the same fail path as any callee
+                    // deopt). The epoch guard stays per-site: it is what bounds a
+                    // cross-thread reload's observation window, and the hook's
+                    // sync/clear keeps slot contents at the caller's generation
+                    // whenever the guard passes.
                     emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
                     let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
@@ -8276,10 +8231,6 @@ fn emit_instrs(
                     builder
                         .ins()
                         .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
-                } else if let Some(&callee_fid) = ext.fids.get(&key) {
-                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
-                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                    builder.ins().call(fref, &[frame_ptr, ctx_ptr])
                 } else {
                     // Admission guarantees membership; the `None` arm is defensive.
                     builder.ins().jump(deopt_block, &[]);
@@ -8319,7 +8270,7 @@ fn emit_instrs(
                 }
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
                 let call = if let Some(slot) = ext.slots.get(&key) {
-                    // A0 SLOT DISPATCH (tail form) -- see the `CallExt` arm.
+                    // SLOT DISPATCH (tail form) -- see the `CallExt` arm.
                     emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
                     let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
@@ -8332,10 +8283,6 @@ fn emit_instrs(
                     builder
                         .ins()
                         .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
-                } else if let Some(&callee_fid) = ext.fids.get(&key) {
-                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
-                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
-                    builder.ins().call(fref, &[frame_ptr, ctx_ptr])
                 } else {
                     builder.ins().jump(deopt_block, &[]);
                     block_terminated = true;
@@ -8795,8 +8742,8 @@ fn region_inlinable(
         ) {
             // A cross-module call. In EXT-CALLER mode a HEAD-LEVEL cross-module
             // `CallExt`/`CallExtOnly` is lowered via the epoch-guarded ext path
-            // (its target was validated by `plan_ext_caller` and lives in
-            // `ext.fids`), so here it is a leaf boundary: not inlined, not
+            // (its target was resolved by `plan_ext_caller` to a dispatch slot in
+            // `ext.slots`), so here it is a leaf boundary: not inlined, not
             // charged. This is what admits a head that MIXES a same-module
             // `Call`/`CallOnly` with a cross-module call. Deeper in an inlined
             // callee's tree (`inline_stack.len() > 1`) there is NO ext context for
@@ -8990,16 +8937,12 @@ fn is_native_record_op(instr: &Instruction) -> bool {
 
 /// The outcome of admitting a HEAD as a cross-module `CallExt` caller (P1/P2).
 enum ExtPlan {
-    /// Native-lowerable now: the epoch-guarded native-call context.
+    /// Native-lowerable now: the epoch-guarded slot-dispatch context.
     Admitted(ExtCallCtx),
-    /// Otherwise native-lowerable, but a callee is NOT YET compiled + ext_callable
-    /// -- retry later (OTP late-binding; the callee may warm up).
-    Defer,
     /// The EXT leg is structurally impossible to native-lower (an unsupported op
-    /// on the leaf surface, or a cross-module target that is CACHED but NOT
-    /// ext_callable, so it will never become a valid target). Fall through to the
-    /// shipped deopt path. (A local same-module call is NOT a reject: it is
-    /// handled by the mixed-head local-call planner.)
+    /// on the leaf surface). Fall through to the shipped deopt path. (A local
+    /// same-module call is NOT a reject: it is handled by the mixed-head
+    /// local-call planner.)
     Reject,
 }
 
@@ -9011,80 +8954,53 @@ enum ExtPlan {
 ///
 /// [`ExtPlan::Admitted`] iff every instruction is (a) a supported leaf op
 /// (`unsupported_name == None`), (b) a local same-module `Call`/`CallOnly`
-/// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly` the
-/// dispatch mode can resolve. Resolution depends on the mode:
+/// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly`. EVERY
+/// plain ext target resolves through its persistent dispatch slot (created here
+/// if this is the first reference), so callee compile state never defers or
+/// rejects the caller: an already-compiled `ext_callable` callee is seeded into
+/// its slot; anything else routes through the interpreter trampoline at runtime.
 ///
-/// - [`ExtDispatchMode::Slot`] (the top-level scheme): EVERY plain ext target
-///   resolves -- each gets its persistent dispatch slot (created here if this
-///   is the first reference), so callee compile state never defers or rejects
-///   the caller. An already-compiled `ext_callable` callee is seeded into its
-///   slot; anything else routes through the interpreter trampoline at runtime.
-/// - [`ExtDispatchMode::NestedBaked`] (recursion-call-out nested compiles):
-///   [`ExtPlan::Reject`] on a target that IS cached but NOT `ext_callable`,
-///   [`ExtPlan::Defer`] when a target is not yet in the cache.
-///
-/// [`ExtPlan::Reject`] on an unsupported leaf op in either mode. `epoch0` is
-/// snapshotted from the live `code_load_epoch` (the value the hook synced its
-/// cache to before this compile), so the emitted guard deopts on any code load
-/// after compile time.
+/// [`ExtPlan::Reject`] only on an unsupported leaf op. `epoch0` is snapshotted
+/// from the live `code_load_epoch` (the value the hook synced its cache to
+/// before this compile), so the emitted guard deopts on any code load after
+/// compile time.
 fn plan_ext_caller(
     instrs: &[Instruction],
     ext_view: &ExtView,
     bif_table: &BifTable,
     code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
     dispatch: &mut DispatchTable,
-    mode: ExtDispatchMode,
 ) -> ExtPlan {
-    let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
     let mut raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp> = HashMap::new();
     let mut slots: HashMap<CacheKey, Arc<DispatchSlot>> = HashMap::new();
-    let mut deferred = false;
     let generation = code_load_epoch.load();
     for instr in instrs {
         match instr {
             instr if is_static_append_call_ext(instr) => {}
             // A never-returning erlang:error/1 / nif_error/1 call-out lowers to
             // an unconditional deopt jump (W3b) -- it needs no resolution here.
-            // Skipped in slot mode only; the nested-baked arm keeps its shipped
-            // behaviour unchanged for recursion-call-out compiles.
-            instr if mode == ExtDispatchMode::Slot && is_never_returning_error_call(instr) => {}
+            instr if is_never_returning_error_call(instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
-                match mode {
-                    // A0 SLOT MODE: every plain ext target resolves through its
-                    // persistent dispatch slot -- admission no longer depends
-                    // on the callee's compile state (an uncompiled or
-                    // non-ext_callable callee routes through the interpreter
-                    // trampoline at runtime). An already-compiled ext_callable
-                    // callee is seeded into the slot now, and its raw-fixnum
-                    // density fast path (CallExt only) is kept when available.
-                    ExtDispatchMode::Slot => {
-                        if let Some(target) = ext_view.get(&key)
-                            && target.ext_callable
-                        {
-                            if let Some(raw) = target.raw_fixnum {
-                                raw_fixnum.insert(key.clone(), raw);
-                            }
-                            if !target.code_ptr.is_null() {
-                                dispatch.install(&key, target.code_ptr, generation);
-                            }
-                        }
-                        let slot = dispatch.slot(&key, generation);
-                        slots.insert(key, slot);
+                // Every plain ext target resolves through its persistent
+                // dispatch slot -- admission no longer depends on the callee's
+                // compile state (an uncompiled or non-ext_callable callee routes
+                // through the interpreter trampoline at runtime). An
+                // already-compiled ext_callable callee is seeded into the slot
+                // now, and its raw-fixnum density fast path (CallExt only) is
+                // kept when available.
+                if let Some(target) = ext_view.get(&key)
+                    && target.ext_callable
+                {
+                    if let Some(raw) = target.raw_fixnum {
+                        raw_fixnum.insert(key.clone(), raw);
                     }
-                    ExtDispatchMode::NestedBaked => match ext_view.get(&key) {
-                        Some(target) if target.ext_callable => {
-                            fids.insert(key.clone(), target.func_id);
-                            if let Some(raw) = target.raw_fixnum {
-                                raw_fixnum.insert(key, raw);
-                            }
-                        }
-                        // Cached but not ext_callable -> a permanent non-target.
-                        Some(_) => return ExtPlan::Reject,
-                        // Not in the cache yet -> transient; may warm up later.
-                        None => deferred = true,
-                    },
+                    if !target.code_ptr.is_null() {
+                        dispatch.install(&key, target.code_ptr, generation);
+                    }
                 }
+                let slot = dispatch.slot(&key, generation);
+                slots.insert(key, slot);
             }
             // A local same-module `Call`/`CallOnly` is NOT rejected here: the
             // mixed-head admission (the caller's `plan_local_natives`) handles it
@@ -9103,11 +9019,7 @@ fn plan_ext_caller(
             }
         }
     }
-    if deferred {
-        return ExtPlan::Defer;
-    }
     ExtPlan::Admitted(ExtCallCtx {
-        fids,
         raw_fixnum,
         slots,
         epoch0: generation,
@@ -12616,15 +12528,6 @@ const JIT_HOTNESS_THRESHOLD: u32 = 8;
 #[cfg(feature = "unsafe-jit")]
 const JIT_DEOPT_DEMOTE_THRESHOLD: u32 = 16;
 
-/// Extra calls (past the hotness threshold) a cross-module `CallExt` caller may
-/// stay deferred, re-attempting compilation, while its callee warms up. Each
-/// deferred attempt is a cheap admission scan (no Cranelift compile); once the
-/// callee compiles the caller native-lowers and caches. If the callee never warms
-/// within this window, the caller settles to the interpreter so a permanently
-/// non-JIT callee does not cost a per-call re-scan forever.
-#[cfg(feature = "unsafe-jit")]
-const JIT_EXT_DEFER_LIMIT: u32 = 256;
-
 /// Default reductions a recursion-mode region may run natively before it MUST
 /// unwind (Shape-1 burst clamp). Bounds the native machine-stack depth (each
 /// self-call charges >= 1 reduction, so depth <= burst) AND the work per native
@@ -13075,7 +12978,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             (
                                 k.clone(),
                                 ExtTargetView {
-                                    func_id: c.func_id,
                                     ext_callable: c.ext_callable,
                                     raw_fixnum: c.raw_ext_fixnum,
                                     code_ptr: c.code_ptr,
@@ -13126,24 +13028,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             {
                                 cache.dispatch.install(&key, ptr, generation);
                             }
-                        }
-                        Err(JitError::ExtCallerDeferred) => {
-                            // A cross-module `CallExt` caller whose callee is not yet
-                            // compiled + ext_callable. Do NOT foreclose it as
-                            // interpreter_only -- keep asking so it native-lowers once
-                            // the callee warms up (OTP late-binding). Bound the retries:
-                            // once the hotness count passes the defer limit the callee is
-                            // effectively never going to warm here, so settle to the
-                            // interpreter. `*c` was just incremented in the hotness gate.
-                            let over_limit =
-                                self.call_counts.borrow().get(&key).is_some_and(|c| {
-                                    *c >= JIT_HOTNESS_THRESHOLD + JIT_EXT_DEFER_LIMIT
-                                });
-                            if over_limit {
-                                cache.mark_interpreter_only(&module.name, func, arity);
-                                return LeafJitOutcome::InterpreterOnly;
-                            }
-                            return LeafJitOutcome::NotCompiled;
                         }
                         Err(_) => {
                             // Not a JIT-able leaf (recursion / unsupported/looping op)

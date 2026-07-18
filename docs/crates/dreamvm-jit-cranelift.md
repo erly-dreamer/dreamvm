@@ -106,6 +106,12 @@ Calls use several native shapes:
 - a head-level cross-module `CallExt` or `CallExtOnly` resolves through a
   versioned per-MFA dispatch slot (Gate-2 A0): the site emits the code-load
   epoch guard, loads the slot's entry word, and calls indirectly through it.
+  A recursion SCC's non-member native call-out lowers its OWN cross-module
+  calls through the same real dispatch slots (Gate-2 A1): the call-out stays
+  single-shot, so a callee trampoline or heap shortfall surfaces as a
+  no-progress deopt the SCC re-executes -- the same status the pre-A1 baked
+  resolution produced, now without requiring the callee to be co-resident at
+  compile time.
 
 Each dispatch slot is an address-stable `{entry, generation}` pair owned by
 the hook's `DispatchTable` (inside its `JitCache`); slots are created on
@@ -123,9 +129,9 @@ epoch guard remains the emitted staleness check because it also bounds the
 cross-thread reload observation window. Retirement (deopt demotion) returns
 the slot to the trampoline in the same step as the graveyard move; an epoch
 clear resets every slot under the new generation. Nested external calls
-inside an inlined local callee, recursion-mode call-outs, and several
-recursive or process-dependent external targets still use the interpreter
-or the pre-A0 baked resolution.
+inside an inlined local callee, and cross-module calls in a recursion SCC's
+own member bodies (as opposed to its non-member call-outs), still fall to the
+interpreter.
 
 ### Process-aware regions
 

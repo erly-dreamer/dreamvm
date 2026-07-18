@@ -309,7 +309,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
         (bmod_name.clone(), bval.clone(), 0),
-        ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+        ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     // Compile the MIXED head with the ext view.
@@ -401,7 +401,7 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
         (bmod_name.clone(), keep.clone(), 1),
-        ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+        ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     for tail in [false, true] {
@@ -491,7 +491,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
     let mut dispatch = DispatchTable::default();
     ext_view.insert(
         (bmod_name.clone(), bval.clone(), 0),
-        ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+        ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
     );
 
     // Compile the caller with the ext view: its CallExtOnly native-lowers to an
