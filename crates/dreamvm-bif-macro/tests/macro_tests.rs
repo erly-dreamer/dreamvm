@@ -8,10 +8,10 @@
 #[test]
 fn compile_fail_tests() {
     let t = trybuild::TestCases::new();
+    // `module` stays required; `name`, `arity`, and `cost` are derived when
+    // omitted (see `derived_fields.rs`), so their former missing_* fixtures
+    // no longer fail to compile.
     t.compile_fail("tests/compile_fail/missing_module.rs");
-    t.compile_fail("tests/compile_fail/missing_name.rs");
-    t.compile_fail("tests/compile_fail/missing_arity.rs");
-    t.compile_fail("tests/compile_fail/missing_cost.rs");
     t.compile_fail("tests/compile_fail/arity_mismatch.rs");
     t.compile_fail("tests/compile_fail/unknown_key.rs");
     t.compile_fail("tests/compile_fail/cost_arg0.rs");
@@ -43,4 +43,10 @@ fn non_process_compile_pass() {
 fn dirty_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/dirty_bif.rs");
+}
+
+#[test]
+fn derived_fields_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/derived_fields.rs");
 }

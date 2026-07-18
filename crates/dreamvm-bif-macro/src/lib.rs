@@ -110,6 +110,15 @@ mod cost;
 
 use cost::CostExpr;
 
+/// The reduction cost a `#[bif]` charges when the site omits `cost = ...`.
+///
+/// One reduction -- the same baseline a trivial call step costs -- so an
+/// un-calibrated BIF is charged as a single unit of work rather than free.
+/// A cost-calibration overlay (a later increment) replaces this for entries
+/// whose [`CostOrigin`](dreamvm_error) is `Default`; an explicit `cost =` at
+/// the site opts out of both the default and the overlay.
+const DEFAULT_BIF_COST: u32 = 1;
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -124,11 +133,21 @@ use cost::CostExpr;
 /// ## Required attributes
 ///
 /// - `module = "<erlang-module>"` -- the BEAM module name (e.g. `"erlang"`).
-/// - `name = "<function-name>"` -- the BEAM function name (e.g. `"+"`).
-/// - `arity = <N>` -- the BEAM arity; must match the Rust parameter count after
-///   excluding an environment, process context, or dirty cancel token.
+///   The one field the macro cannot derive; a per-crate `bif_module!` block can
+///   hoist it so each function omits it.
+///
+/// ## Derived attributes (optional overrides)
+///
+/// - `name = "<function-name>"` -- the BEAM function name. Defaults to the Rust
+///   fn ident. Write it only when the BEAM name is not a valid ident (`"+"`,
+///   `"!"`), is a CamelCase C-NIF name, or is arity-decorated.
+/// - `arity = <N>` -- the BEAM arity. Derived from the signature (parameter
+///   count minus the execution-form context params). When present it is
+///   cross-checked against the derived value as an assertion.
 /// - `cost = <expr>` -- reduction cost; integer, `u32` constant path, or DSL
-///   string.
+///   string. Defaults to `1` when omitted. An explicit cost is authoritative
+///   (a calibration overlay never touches it); a defaulted cost is eligible for
+///   overlay. Pin it for the OTP-parity trap bounds; otherwise leave it.
 ///
 /// ## Optional attributes
 ///
@@ -137,6 +156,8 @@ use cost::CostExpr;
 /// - `wants_process = true` -- use the lower component process/table form.
 /// - `schedule = "dirty_cpu" | "dirty_io"` -- decode owned arguments and run
 ///   blocking work through the dirty scheduler contract.
+/// - `capability = "<tag>"` -- gate the BIF on a VM construction-time
+///   capability (ADR 0036); plain form only.
 ///
 /// Synchronous arguments may be owned codec values, immutable codec borrows,
 /// `Term`, or `&Term`. Owned returns are encoded automatically; `Term` remains
@@ -267,9 +288,22 @@ mod facade_path_tests {
 
 struct BifArgs {
     module: String,
-    name: String,
-    arity: u32,
+    /// The BEAM function name, when the site wrote `name = "..."`. `None`
+    /// defaults to the Rust fn ident at expansion (the ~90% where they match).
+    /// The override population is operators/keywords (`!`, `+`), CamelCase
+    /// C-NIF names, and arity-decorated idents (`bif_udp_recv_2` -> `"recv"`).
+    name: Option<String>,
+    /// The declared BEAM arity, when the site wrote `arity = N`. `None` derives
+    /// it from the signature (param count minus the execution-form adjustment).
+    /// When present it is cross-checked against the derived value as an
+    /// author-facing assertion, not a second source of truth.
+    arity: Option<u32>,
     cost: CostExpr,
+    /// Whether the site wrote `cost = ...`. Drives the `BifRegistration`'s
+    /// [`CostOrigin`], the seam a cost-calibration overlay reads: an explicit
+    /// cost is authoritative, a defaulted one is eligible for overlay. `false`
+    /// means `cost` is the macro's fallback constant, not an authored value.
+    cost_explicit: bool,
     /// When `true`, the user function has `caller: &Pid` as its first
     /// parameter and `table: &mut ProcTable` as its last parameter,
     /// sandwiching the normal Erlang-arity arguments. The generated wrapper
@@ -470,24 +504,26 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         }
     }
 
+    // `module` is the one field the macro cannot derive: nothing in the
+    // signature implies the BEAM module, and a proc-macro attribute cannot read
+    // its enclosing `mod` or file. `name`, `arity`, and `cost` are optional and
+    // resolved in `expand_bif` (name defaults to the fn ident, arity derives
+    // from the signature, cost defaults to a constant).
     let module = module
         .ok_or_else(|| syn::Error::new(Span::call_site(), "#[bif] requires `module = \"...\"`"))?;
-    let name =
-        name.ok_or_else(|| syn::Error::new(Span::call_site(), "#[bif] requires `name = \"...\"`"))?;
-    let arity =
-        arity.ok_or_else(|| syn::Error::new(Span::call_site(), "#[bif] requires `arity = N`"))?;
-    let cost = cost.ok_or_else(|| {
-        syn::Error::new(
-            Span::call_site(),
-            "#[bif] requires `cost = N` or `cost = \"expr\"`",
-        )
-    })?;
+
+    // An absent `cost` defaults to the macro's fallback constant. `cost_explicit`
+    // records which case applied so `expand_bif` can stamp the registration's
+    // `CostOrigin`.
+    let cost_explicit = cost.is_some();
+    let cost = cost.unwrap_or(CostExpr::Literal(DEFAULT_BIF_COST));
 
     Ok(BifArgs {
         module,
         name,
         arity,
         cost,
+        cost_explicit,
         wants_process,
         wants_env,
         schedule,
@@ -550,52 +586,87 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         ));
     }
 
-    // Validate arity against the Rust function's parameter count.
+    // Resolve arity from the signature, cross-checking a declared value.
     //
-    // `wants_process = true`: the Rust function has `arity + 2` parameters --
-    // `caller: &Pid` prepended and `table: &mut ProcTable` appended. The
-    // middle `arity` parameters are the Erlang-level arguments.
+    // The Rust parameter count is `arity` plus a fixed execution-form
+    // adjustment:
     //
-    // dirty (`schedule = "dirty_*"`): the Rust function has `arity + 1`
-    // parameters -- the `arity` Erlang arguments followed by a trailing
-    // `token: CancelToken` the body polls at checkpoints to bail on cancel.
+    // - `wants_process = true`: `arity + 2` -- `caller: &Pid` prepended and
+    //   `table: &mut ProcTable` appended, sandwiching the `arity` Erlang args.
+    // - `wants_env` / dirty (`schedule = "dirty_*"`): `arity + 1` -- one leading
+    //   `env: &mut dyn EnvOps`, or one trailing `token: CancelToken`.
+    // - Normal BIF: `arity` exactly.
     //
-    // Normal BIF: `arity` parameters exactly (the Erlang arguments).
+    // With `arity` declared, the count is checked against `arity + adjustment`
+    // (the historic diagnostic, unchanged). With `arity` omitted, the same
+    // arithmetic runs backwards -- `arity = param_count - adjustment` -- so the
+    // one number the reader would otherwise repeat is read off the signature.
     let param_count = user_fn.sig.inputs.len() as u32;
-    let expected_param_count = if args.wants_process {
-        args.arity + 2
+    let form_adjustment: u32 = if args.wants_process {
+        2
     } else if args.wants_env || args.schedule.is_dirty() {
-        args.arity + 1
+        1
     } else {
-        args.arity
+        0
     };
-    if param_count != expected_param_count {
-        let msg = if args.wants_process {
-            format!(
-                "#[bif(arity = {}, wants_process = true)] but function has {} parameter(s) \
-                 (expected {} = arity + 2: caller + {} Erlang arg(s) + table)",
-                args.arity, param_count, expected_param_count, args.arity
+    let arity: u32 = match args.arity {
+        Some(declared) => {
+            let expected_param_count = declared + form_adjustment;
+            if param_count != expected_param_count {
+                let msg = if args.wants_process {
+                    format!(
+                        "#[bif(arity = {declared}, wants_process = true)] but function has {param_count} parameter(s) \
+                         (expected {expected_param_count} = arity + 2: caller + {declared} Erlang arg(s) + table)",
+                    )
+                } else if args.wants_env {
+                    format!(
+                        "#[bif(arity = {declared}, wants_env = true)] but function has {param_count} parameter(s) \
+                         (expected {expected_param_count} = arity + 1: env: &mut dyn EnvOps + {declared} Erlang arg(s))",
+                    )
+                } else if args.schedule.is_dirty() {
+                    format!(
+                        "#[bif(arity = {declared}, schedule = \"dirty_*\")] but function has {param_count} parameter(s) \
+                         (expected {expected_param_count} = arity + 1: {declared} Erlang arg(s) + a trailing token: CancelToken)",
+                    )
+                } else {
+                    format!(
+                        "#[bif(arity = {declared})] but function has {param_count} parameter(s)",
+                    )
+                };
+                return Err(syn::Error::new_spanned(&user_fn.sig, msg));
+            }
+            declared
+        }
+        None => param_count.checked_sub(form_adjustment).ok_or_else(|| {
+            // Too few parameters to carry the execution form's fixed context.
+            // The signature cannot yield a non-negative arity, so there is no
+            // value to derive -- report the shortfall rather than underflow.
+            let need = if args.wants_process {
+                "a leading caller: &Pid and a trailing table: &mut ProcTable"
+            } else if args.wants_env {
+                "a leading env: &mut dyn EnvOps"
+            } else {
+                "a trailing token: CancelToken"
+            };
+            syn::Error::new_spanned(
+                &user_fn.sig,
+                format!(
+                    "#[bif] with this execution form needs at least {form_adjustment} parameter(s) for {need}, \
+                     but the function has {param_count}; add the context parameter(s) or an explicit `arity = N`",
+                ),
             )
-        } else if args.wants_env {
-            format!(
-                "#[bif(arity = {}, wants_env = true)] but function has {} parameter(s) \
-                 (expected {} = arity + 1: env: &mut dyn EnvOps + {} Erlang arg(s))",
-                args.arity, param_count, expected_param_count, args.arity
-            )
-        } else if args.schedule.is_dirty() {
-            format!(
-                "#[bif(arity = {}, schedule = \"dirty_*\")] but function has {} parameter(s) \
-                 (expected {} = arity + 1: {} Erlang arg(s) + a trailing token: CancelToken)",
-                args.arity, param_count, expected_param_count, args.arity
-            )
-        } else {
-            format!(
-                "#[bif(arity = {})] but function has {} parameter(s)",
-                args.arity, param_count
-            )
-        };
-        return Err(syn::Error::new_spanned(&user_fn.sig, msg));
-    }
+        })?,
+    };
+
+    // Resolve the BEAM function name: the fn ident by default, an explicit
+    // `name = "..."` when the BEAM name is not a valid Rust ident (operators,
+    // keywords), is a CamelCase C-NIF name, or is arity-decorated. This never
+    // touches a generated symbol -- those derive from the fn ident, not the
+    // BEAM name -- so defaulting only fills the metadata/registration strings.
+    let resolved_name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| user_fn.sig.ident.to_string());
 
     // Dirty type discipline: the Erlang argument parameters must be owned. The
     // closure captures them and moves them to the blocking pool, so a borrowed
@@ -606,7 +677,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // surface as an opaque "closure is not Send" failure deep in the generated
     // code. The trailing `token: CancelToken` parameter is exempt (it is owned).
     if args.schedule.is_dirty() {
-        let erlang_arg_count = args.arity as usize;
+        let erlang_arg_count = arity as usize;
         for input in user_fn.sig.inputs.iter().take(erlang_arg_count) {
             if let FnArg::Typed(pat_type) = input
                 && is_borrowed_bif_arg_type(&pat_type.ty)
@@ -641,7 +712,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     //   `wants_process`: caller = [0], erlang = [1..=arity], table = [arity+1].
     //   dirty:           erlang = [0..arity], token = [arity].
     //   normal:          all params are the Erlang params.
-    let arity_usize = args.arity as usize;
+    let arity_usize = arity as usize;
     let (caller_name, erlang_param_names, table_name, token_name): (
         Option<Ident>,
         Vec<Ident>,
@@ -782,7 +853,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_types,
             &table,
             table_type,
-            args.arity,
+            arity,
             is_result,
             typed_return,
         )
@@ -793,7 +864,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &cost_fn_name,
             &erlang_param_names,
             &erlang_param_types,
-            args.arity,
+            arity,
             is_result,
             typed_return,
         )
@@ -801,8 +872,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
 
     // Metadata constants for the MFA triple. Useful for introspection.
     let module_str = &args.module;
-    let bif_name_str = &args.name;
-    let arity_val = args.arity;
+    let bif_name_str = &resolved_name;
+    let arity_val = arity;
     let module_const = format_ident!("{}_MODULE", orig_name.to_string().to_uppercase());
     let name_const = format_ident!("{}_NAME", orig_name.to_string().to_uppercase());
     let arity_const = format_ident!("{}_ARITY", orig_name.to_string().to_uppercase());
@@ -856,7 +927,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                 .expect("wants_env implies an env param"),
             &erlang_param_names,
             &erlang_param_types,
-            args.arity,
+            arity,
             is_result,
             is_native_outcome,
             typed_return,
@@ -868,7 +939,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_names,
             &erlang_param_types,
             token_name.as_ref().expect("dirty guarantees a token param"),
-            args.arity,
+            arity,
             DirtyReturnMode::new(is_result, typed_return),
         )
     } else {
@@ -882,7 +953,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             table_name.as_ref(),
             all_param_types.last().map(|v| &**v),
             all_param_types.first().map(|v| &**v),
-            args.arity,
+            arity,
             is_result,
             is_native_outcome,
             typed_return,
@@ -911,9 +982,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let cost_is_dynamic = args.cost.is_dynamic();
     let cost_slice_fn_name = format_ident!("{}_cost_slice", orig_name);
     let cost_slice_fn = if cost_is_dynamic {
-        let cost_slice_args: Vec<TokenStream2> = (0..args.arity as usize)
-            .map(|i| quote! { &args[#i] })
-            .collect();
+        let cost_slice_args: Vec<TokenStream2> =
+            (0..arity as usize).map(|i| quote! { &args[#i] }).collect();
         quote! {
             /// Size-proportional cost adapter (generated by `#[bif]` for a
             /// dynamic `len(argN)` cost). Bridges the per-arg `_cost` fn to
@@ -991,6 +1061,13 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Some(tag) => quote! { ::core::option::Option::Some(#tag) },
             None => quote! { ::core::option::Option::None },
         };
+        // Record whether the author pinned the cost. A calibration overlay
+        // reads this to fill only defaulted costs, never an explicit one.
+        let cost_origin_token = if args.cost_explicit {
+            quote! { ::dreamvm_error::CostOrigin::Explicit }
+        } else {
+            quote! { ::dreamvm_error::CostOrigin::Default }
+        };
         quote! {
             ::inventory::submit! {
                 ::dreamvm_error::BifRegistration {
@@ -1000,6 +1077,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     cost: #static_cost_token,
                     cost_fn: #cost_fn_token,
                     func: #shim_name,
+                    cost_origin: #cost_origin_token,
                     capability: #capability_token,
                 }
             }

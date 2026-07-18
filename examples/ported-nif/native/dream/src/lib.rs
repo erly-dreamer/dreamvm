@@ -16,27 +16,23 @@ register_nif_interception! {
     },
 }
 
-#[bif(module = "Elixir.PortedNif.Native", name = "noop", arity = 0, cost = 1)]
+// `name` and `arity` are derived (the fn ident and signature carry them), so a
+// terse `#[bif]` reads like a Rustler `#[nif]`. `module` is named per fn here;
+// a `bif_module!` block hoists even that. `cost` is written only where it is
+// size-proportional (checksum/scale); a defaulted cost stands in for the flat
+// guesses (noop/tag).
+
+#[bif(module = "Elixir.PortedNif.Native")]
 fn noop() {}
 
-#[bif(
-    module = "Elixir.PortedNif.Native",
-    name = "checksum",
-    arity = 1,
-    cost = "len(arg1) / 16 + 1"
-)]
+#[bif(module = "Elixir.PortedNif.Native", cost = "len(arg1) / 16 + 1")]
 fn checksum(binary: &[u8]) -> u64 {
     binary.iter().fold(0_u64, |sum, byte| {
         sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
     })
 }
 
-#[bif(
-    module = "Elixir.PortedNif.Native",
-    name = "scale",
-    arity = 2,
-    cost = "len(arg1) / 16 + 1"
-)]
+#[bif(module = "Elixir.PortedNif.Native", cost = "len(arg1) / 16 + 1")]
 fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
     values
         .into_iter()
@@ -44,7 +40,7 @@ fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
         .collect()
 }
 
-#[bif(module = "Elixir.PortedNif.Native", name = "tag", arity = 2, cost = 2)]
+#[bif(module = "Elixir.PortedNif.Native")]
 fn tag(label: String, number: i64) -> (String, i64) {
     let characters = label.chars().count() as i64;
     (format!("{label}:{number}"), characters)

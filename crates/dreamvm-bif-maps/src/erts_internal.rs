@@ -76,7 +76,10 @@ use crate::helpers::as_map;
 /// raising. (The compiler emits a `bad_generator` error only on the
 /// inner lambda when the iterator state shape is unrecognised, not
 /// here.)
-#[bif(module = "erts_internal", name = "mc_iterator", arity = 1, cost = 1)]
+// `arity` is derived from the signature; `cost` of 1 is the macro default.
+// `name` stays because the Rust ident is arity-decorated (`bif_mc_iterator`),
+// not the BEAM name.
+#[bif(module = "erts_internal", name = "mc_iterator")]
 pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
     // Map: delegate to map_next(0, Map, iterator).
     if as_map(&arg).is_some() {
@@ -123,7 +126,7 @@ pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` for any non-`[Path | Map]` input -- matching
 /// OTP, which has only one clause and crashes on a shape mismatch.
-#[bif(module = "erts_internal", name = "mc_refill", arity = 1, cost = 1)]
+#[bif(module = "erts_internal", name = "mc_refill")]
 pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
     if let ReprView::Cons(cell_h, cell_t) = arg.view()
         && as_map(cell_t).is_some()
@@ -158,7 +161,8 @@ pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
 /// Raises `error:badarg` if `Map` is not a map, `Path` is not an
 /// integer or a recognised list shape, or `Mode` is neither `iterator`
 /// nor a list.
-#[bif(module = "erts_internal", name = "map_next", arity = 3, cost = 2)]
+// `arity` derived (3); `cost = 2` kept -- it is not the default.
+#[bif(module = "erts_internal", name = "map_next", cost = 2)]
 pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(Exception::badarg_no_interner)?;
 

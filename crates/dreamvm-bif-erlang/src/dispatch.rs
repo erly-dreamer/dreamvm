@@ -381,6 +381,7 @@ impl BifTable {
                 cost: reg.cost,
                 cost_fn: reg.cost_fn,
                 func: reg.func,
+                cost_origin: reg.cost_origin,
                 capability: reg.capability,
             });
         }
