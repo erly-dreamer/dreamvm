@@ -45,7 +45,7 @@
 //! | `ciphers`      | AES block, stream, GCM, and CCM modes; SM4 block, stream, GCM, and CCM;   |
 //! |                | ChaCha20, ChaCha20-Poly1305, RC4, DES/3DES, Blowfish, and RC2             |
 //! | `macs`         | hmac                                                                       |
-//! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
+//! | `public_keys`  | ecdh, ecdsa, eddsa, eddh, rsa, mldsa44, mldsa65, mldsa87                   |
 //! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
 //! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding, rsa_pkcs1_oaep_padding,          |
 //! |                | rsa_no_padding, rsa_oaep_md, rsa_mgf1_md, rsa_oaep_label, rsa_pss_saltlen  |
@@ -286,10 +286,20 @@ fn public_key_atoms() -> Vec<Term> {
     static F: OnceLock<Atom> = OnceLock::new();
     static G: OnceLock<Atom> = OnceLock::new();
     static H: OnceLock<Atom> = OnceLock::new();
+    static I: OnceLock<Atom> = OnceLock::new();
     let mut v = vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
         Term::atom(cached_atom(&C, "eddsa")),
+        // `eddh` (OTP 29): Edwards-curve DH. Backed for x25519 by
+        // `crypto:generate_key/compute_key(eddh, x25519)` (generate_key.rs,
+        // x25519-dalek, byte-identical to OTP -- see the eddh KAT in
+        // `tests/key_agreement_oracle.rs`). Family-level advertisement, matching
+        // `eddsa`: the common x25519 case is backed on every build; eddh/x448
+        // needs the optional OpenSSL backend, so a caller checks
+        // `supports(curves)` (which lists x25519, not x448 by default) to
+        // discover the curve-level boundary.
+        Term::atom(cached_atom(&I, "eddh")),
         Term::atom(cached_atom(&D, "rsa")),
         Term::atom(cached_atom(&E, "mldsa44")),
         Term::atom(cached_atom(&F, "mldsa65")),

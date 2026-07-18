@@ -624,3 +624,149 @@ fn rsa_private_decrypt_oaep_recovers_otp_cipher() {
         "DREAM must decrypt OTP's OAEP (SHA-1) ciphertext back to the plaintext"
     );
 }
+
+// ---------------------------------------------------------------------------
+// eddh (OTP 29): Edwards-curve Diffie-Hellman over x25519 -- byte-exact KAT
+// ---------------------------------------------------------------------------
+//
+// `eddh` is the OTP-29 algorithm name for Edwards-curve DH. Over x25519 the math
+// is plain X25519 (RFC 7748) and interoperates byte-for-byte with the `ecdh`
+// x25519 path. OTP 29.0.1 advertises `eddh` in `crypto:supports(public_keys)`;
+// DREAM previously returned `notsup` for `generate_key(eddh, x25519)` -- a
+// standard-OTP-success gap. These vectors are the RFC 7748 6.1 KAT, re-captured
+// live from OTP 29.0.1 (`crypto:generate_key(eddh, x25519, PrivK)` +
+// `crypto:compute_key(eddh, Pub, Priv, x25519)`).
+
+/// eddh/x25519 fixed-key KAT: derived public keys and the shared secret match
+/// OTP 29.0.1 byte-for-byte, and eddh interoperates with ecdh over x25519.
+#[test]
+fn eddh_x25519_fixed_key_kat() {
+    // RFC 7748 6.1: Alice/Bob private scalars.
+    let a_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let b_priv = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    // OTP 29.0.1: crypto:generate_key(eddh, x25519, {A,B}Priv) public halves.
+    let a_pub_expected = unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    let b_pub_expected = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    // OTP 29.0.1: crypto:compute_key(eddh, BPub, APriv, x25519).
+    let shared_expected = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+    let tbl = BifTable::new();
+    let gen3 = tbl.lookup("crypto", "generate_key", 3).unwrap();
+    let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
+
+    let (a_pub, a_priv_out) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(
+                gen3,
+                &[
+                    atom_term("eddh"),
+                    atom_term("x25519"),
+                    bin_term(a_priv.clone()),
+                ],
+            ),
+            "gen eddh A",
+        ),
+        "eddh A keypair",
+    );
+    let (b_pub, _) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(
+                gen3,
+                &[
+                    atom_term("eddh"),
+                    atom_term("x25519"),
+                    bin_term(b_priv.clone()),
+                ],
+            ),
+            "gen eddh B",
+        ),
+        "eddh B keypair",
+    );
+
+    assert_eq!(
+        binary_bytes(a_pub, "eddh A pub"),
+        a_pub_expected,
+        "eddh/x25519 public key must match OTP byte-for-byte (RFC 7748)"
+    );
+    assert_eq!(
+        binary_bytes(b_pub.clone(), "eddh B pub"),
+        b_pub_expected,
+        "eddh/x25519 public key must match OTP byte-for-byte (RFC 7748)"
+    );
+
+    let shared = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("eddh"), b_pub, a_priv_out, atom_term("x25519")],
+            ),
+            "compute eddh",
+        ),
+        "eddh shared",
+    );
+    assert_eq!(
+        shared, shared_expected,
+        "eddh/x25519 shared secret must match OTP byte-for-byte (RFC 7748 6.1)"
+    );
+}
+
+/// eddh and ecdh over x25519 are the same primitive: a key generated under one
+/// name agrees with a key generated under the other. This pins that DREAM routes
+/// `eddh` to the identical X25519 backend rather than a parallel implementation.
+#[test]
+fn eddh_and_ecdh_x25519_interoperate() {
+    let a_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let b_priv = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+
+    let tbl = BifTable::new();
+    let gen3 = tbl.lookup("crypto", "generate_key", 3).unwrap();
+    let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
+
+    // A under eddh, B under ecdh.
+    let (a_pub, a_priv_out) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(
+                gen3,
+                &[atom_term("eddh"), atom_term("x25519"), bin_term(a_priv)],
+            ),
+            "gen eddh A",
+        ),
+        "eddh A",
+    );
+    let (b_pub, b_priv_out) = unpack_tuple2(
+        unwrap_or_panic(
+            tbl.dispatch(
+                gen3,
+                &[atom_term("ecdh"), atom_term("x25519"), bin_term(b_priv)],
+            ),
+            "gen ecdh B",
+        ),
+        "ecdh B",
+    );
+
+    // eddh side computes against the ecdh peer; ecdh side against the eddh peer.
+    let s1 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("eddh"), b_pub, a_priv_out, atom_term("x25519")],
+            ),
+            "compute eddh",
+        ),
+        "s1",
+    );
+    let s2 = binary_bytes(
+        unwrap_or_panic(
+            tbl.dispatch(
+                compute,
+                &[atom_term("ecdh"), a_pub, b_priv_out, atom_term("x25519")],
+            ),
+            "compute ecdh",
+        ),
+        "s2",
+    );
+    assert_eq!(
+        s1, s2,
+        "eddh/x25519 and ecdh/x25519 must derive the same shared secret"
+    );
+}

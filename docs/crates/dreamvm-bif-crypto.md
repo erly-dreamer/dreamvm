@@ -125,6 +125,14 @@ record shapes. Ed25519, X25519, ML-KEM, and ML-DSA use mature Rust
 implementations in the default build; the optional backend fills the exotic
 families named above.
 
+`eddh` (the OTP-29 name for Edwards-curve Diffie-Hellman) is backed for x25519
+in the default build. Over x25519 the primitive is plain X25519, so DREAM routes
+`generate_key`/`compute_key(eddh, x25519)` to the same x25519-dalek path as
+`ecdh`, byte-identical to OTP and cross-interoperable with it. `eddh/x448`
+follows the same optional-OpenSSL boundary as `ecdh/x448` (`notsup` by default);
+this matches the family-level advertisement used for `eddsa` (ed25519 backed,
+ed448 optional).
+
 Public-key output is often randomized. Tests compare deterministic known-answer
 vectors where possible and otherwise cross-verify OTP-generated signatures,
 ciphertexts, shared secrets, and key records in both directions.

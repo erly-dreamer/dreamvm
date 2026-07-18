@@ -841,6 +841,29 @@ fn dispatch_generate_key(
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
             }
         }
+        // eddh (OTP 29): Edwards-curve Diffie-Hellman keygen. The math is
+        // identical to `ecdh` over the same Montgomery curve -- eddh/x25519 and
+        // ecdh/x25519 interoperate byte-for-byte (RFC 7748), so x25519 reuses the
+        // default x25519-dalek backend. x448 routes to the optional OpenSSL C
+        // backend (ADR 0026); the default build therefore returns `notsup` for
+        // eddh/x448 exactly as ecdh/x448 does. OTP's `crypto.erl` defines eddh
+        // only for x25519/x448, so any other curve atom (or a non-atom) matches
+        // no clause and raises `function_clause`.
+        "eddh" => {
+            let curve = match params.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(Exception::function_clause_no_interner()),
+            };
+            match curve.as_str() {
+                "x25519" => x25519_generate(priv_in),
+                "x448" => {
+                    let (public, private) =
+                        crate::backend::x448_generate(ecdh_priv_scalar(priv_in)?.as_deref())?;
+                    Ok(make_tuple2(Term::binary(public), Term::binary(private)))
+                }
+                _ => Err(Exception::function_clause_no_interner()),
+            }
+        }
         "rsa" => {
             // OTP only defines the RSA 3-arity clause for `PrivKeyIn = undefined`
             // (`crypto:generate_key(rsa, {ModulusSize, PublicExponent}, undefined)`,
@@ -917,6 +940,9 @@ pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Resul
 ///   or `secp521r1` (66-byte X-coord).
 /// - `Type = dh`, `Params` = `[P, G]`: classic Diffie-Hellman, returns
 ///   `OthersPublic^MyPrivate mod P` as a big-endian binary.
+/// - `Type = eddh`, `Params` = curve atom `x25519` (raw 32-byte secret) or
+///   `x448` (56-byte secret via the optional OpenSSL backend). Byte-identical
+///   to the matching `ecdh` curve.
 ///
 /// Other types/curves raise `error:notsup`.
 ///
@@ -938,6 +964,34 @@ pub fn bif_compute_key_4(
         // DH: Params is `[P, G]`, not a curve atom.
         "dh" => dh_compute(&others_pub, &my_priv, &params),
         "srp" => crate::srp::compute(&others_pub, &my_priv, &params),
+        // eddh: Edwards-curve DH shared-secret derivation. Byte-identical to the
+        // `ecdh` path over the same curve (eddh/x25519 == ecdh/x25519, RFC 7748).
+        // x448 goes through the optional OpenSSL C backend (notsup by default);
+        // any other curve is `function_clause`, matching OTP's `crypto.erl`.
+        "eddh" => {
+            let curve = match params.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(Exception::function_clause_no_interner()),
+            };
+            match curve.as_str() {
+                "x25519" => x25519_compute(&others_pub, &my_priv),
+                "x448" => {
+                    let others_bytes = match others_pub.view() {
+                        ReprView::Binary(bytes) => bytes.to_vec(),
+                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
+                    };
+                    let private_bytes = match my_priv.view() {
+                        ReprView::Binary(bytes) => bytes.to_vec(),
+                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
+                    };
+                    Ok(Term::binary(crate::backend::x448_compute(
+                        &others_bytes,
+                        &private_bytes,
+                    )?))
+                }
+                _ => Err(Exception::function_clause_no_interner()),
+            }
+        }
         "ecdh" => {
             let curve = match params.view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
