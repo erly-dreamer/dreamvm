@@ -90,7 +90,12 @@ slots landed with a measured PROCEED verdict
 external-call scheme; the baked external-dispatch machinery is deleted.
 Cross-module calls inside recursion SCC members or their non-member call-outs
 remain interpreted until deoptimization can preserve the call-out's staged
-input arguments. The Rust LiveView foundation is landed — the `dreamvm-liveview`
+input arguments. The internal AOT foundation now fixes the versioned native
+entry/context ABI, exact persistent artifact identity, and deliberately narrow
+static-link target contract; it does not yet emit, link, register, or execute
+an artifact and is not a public capability. The next compiler slice separates
+shared lowering from JIT finalization, then removes process addresses from the
+emitted-code contract. The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
 acceptance demo over real Phoenix channels — with the reusable mapping
 decisions in [`rust-liveview.md`](../design/rust-liveview.md). The

@@ -1,0 +1,226 @@
+# 0038: AOT native ABI and static artifact contract
+
+Status: Accepted
+Date: 2026-07-18
+
+Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
+compatibility), ADR 0009 and 0024 (the native-execution unsafe boundary), ADR
+0032 (`dreamvm build` assembly and trust), and ADR 0034 (scheduler-owned code
+load transactions).
+
+## Context
+
+DREAM's Cranelift JIT already lowers validated `DreamModule` regions, but its
+current product is deliberately process-local. One scheduler hook owns one
+`JITModule`; generated code embeds addresses of pinned terms, lookup tables,
+the live code-load epoch, dispatch slots, and Rust shims. Its entry receives a
+call-scoped `ShimCtx`. Replacing `JITModule` with `ObjectModule` would emit an
+object, but that object would still contain addresses from the compiler
+process and would not be a reusable build artifact.
+
+Build-time AOT needs a durable boundary before compiler and runtime code can
+depend on it. The boundary must preserve hot-code loading, interpreter deopt,
+tracing, per-VM isolation, and the safe opt-out build. It must also distinguish
+the exact `.beam` generation being compiled: module/function/arity is not a
+generation identity, and old and current code can execute concurrently after
+one code-load epoch transition.
+
+The first implementation slice establishes only backend-neutral vocabulary.
+It does not emit, link, register, or execute an object and therefore does not
+make AOT a user-visible capability.
+
+## Decision
+
+### One owner for BEAM source identity
+
+`dreamvm-loader` remains the sole owner of `RawBeamSha256` and
+`BeamSourceIdentity`. `dreamvm-native-code` depends on those types directly;
+it does not copy, wrap, relocate, or convenience-re-export them.
+
+Only `BeamSourceIdentity::RawBeam` may produce a persistent artifact key.
+`Synthetic` identifies a module for which no canonical source byte stream
+exists and is rejected. Runtime caches will eventually need a separate typed,
+process-local generation identity for synthetic modules, but that identity is
+never serialized and is not part of the AOT artifact contract.
+
+### Versioned two-context native entry
+
+The durable generated-function contract is conceptually:
+
+```text
+unsafe extern "C" fn(
+    frame: *mut NativeFrame,
+    code: *const CodeCtx,
+) -> u64
+```
+
+`NativeFrame`, `RuntimeCtx`, and `CodeCtx` are opaque across this crate's ABI
+boundary. Every concrete layout starts with the common `AbiHeader`, whose
+magic, context kind, major/minor version, total size, and alignment are checked
+before a binding is used. A major version mismatch is incompatible; a provider
+with the same major and at least the requested minor version may satisfy the
+request when its size and alignment also cover the requested prefix.
+
+Their ownership is distinct:
+
+- `NativeFrame` is call-scoped and carries mutable register, reduction,
+  unwind, process-service, and continuation scratch.
+- `RuntimeCtx` is stable for one VM/scheduler-hook binding lifetime and carries
+  runtime services, helper bindings, and the live code epoch.
+- `CodeCtx` is immutable and belongs to one exact module generation. It points
+  at its `RuntimeCtx` and supplies materialized literals, tables, and artifact
+  imports.
+
+Call-scoped state must not be hidden in either reusable context. A cross-module
+target is an immutable pair of native entry and generation-specific `CodeCtx`;
+publication must make the pair visible atomically rather than updating entry
+and context independently.
+
+The foundation crate describes this contract and the opaque pointer types. It
+does not define the concrete runtime layouts yet: those fields must be derived
+while replacing every embedded process address in the existing lowering, not
+guessed ahead of that audit.
+
+### Stable helper identity, not Rust symbol names
+
+Generated code imports runtime operations by a stable `HelperOrdinal` and
+`HelperSignatureId`. The ordinal names one ABI operation; the signature ID
+names its complete calling convention and value layout. The runtime will bind
+them through a versioned table reachable from `RuntimeCtx`, and generated code
+will call indirectly.
+
+The existing JIT shim names are implementation details and do not become the
+artifact ABI. Cranelift-generated libcalls must be explicitly allowlisted and
+recorded by the object manifest before object emission ships.
+
+### Exact persistent key
+
+`PersistentArtifactKey` is constructed only from a raw BEAM identity and owns
+all inputs that may alter emitted code or its runtime contract:
+
+- native ABI, artifact-key/manifest, lowering, helper, dispatch, admission,
+  deopt, continuation, and cost-lowering schema versions;
+- compiler backend name and exact version plus its ordered shared flags;
+- target triple, object format, endianness, pointer width, CPU profile, and the
+complete ordered ISA flag input set;
+- calling convention, relocation and code models, frame-pointer policy,
+  unwind policy, and per-function-section policy;
+- the supported OTP release, assembled runtime profile, and exact ordered
+  runtime-archive SHA-256 identities;
+- ordered runtime features and capabilities; and
+- helper-table and BIF-inventory ABI fingerprints.
+
+The key has one canonical length-prefixed binary encoding and a SHA-256 digest
+over those bytes. Sets and maps are stored in ordered collections before
+encoding. Serializable key types contain values only: no native entry,
+pointer, `usize`, epoch address, dispatch-slot address, or allocation identity
+is representable.
+
+Instruction reduction costs are currently constants in some JIT lowering, so
+the cost-lowering schema is a key dimension. Costs obtained dynamically from
+the runtime BIF/NIF table remain runtime provenance rather than artifact-key
+input unless a later compiler starts embedding their values.
+
+### Target support starts narrow
+
+The first supported artifact target is deterministic baseline
+`x86_64-unknown-linux-gnu`, ELF, little-endian, 64-bit. A `native` CPU profile
+and every other target produce a typed unsupported-target result until their
+feature detection, link, relocation, and execution tests exist. The canonical
+baseline initially permits no explicit ISA override; even a baseline profile
+with a nonempty ISA flag set is representable and keyed but returns a typed
+unsupported result. The exact compiler version plus target triple determines
+the backend's default baseline. The key types can represent other profiles now
+so cache entries cannot alias, but representation is not a support claim.
+
+When AOT object emission lands it uses PIC suitable for the generated Rust
+executable, preserves frame pointers, and keeps non-colocated libcalls. The JIT
+may retain its arena-local non-PIC policy. The two products share lowering,
+not necessarily identical machine bytes.
+
+### Static objects, not a dynamic loader
+
+The initial artifact is a deterministic per-module relocatable object and a
+versioned manifest. Generated `dreamvm build` glue will retain and register the
+linked catalog so archive dead stripping cannot silently remove it. Executable
+text has executable lifetime; each runtime hook binds immutable `CodeCtx`
+instances for the exact committed module generations it can execute.
+
+Objects and archives are build inputs, not application-ZIP resources. Runtime
+`.so`/`dlopen` sidecars are not part of the initial design: they would add a new
+unsafe loader and trust boundary, platform code-signing and relocation policy,
+and unload hazards while frames or function pointers remain live. A future
+dynamic-loader proposal requires its own ADR and concrete deployment trigger.
+
+The foundation exposes only a safe, inert descriptor for statically linked
+entry catalogs. It does not submit inventory records or call an entry; those
+actions land with the first linker and runtime consumers.
+
+### Code loading and parked state
+
+The code server continues to own BEAM current/old/pending generations, and the
+scheduler continues to own committed dispatch publication. A staged
+`on_load` candidate must not become AOT-eligible before its transaction
+commits. Old and current raw-BEAM identities may both remain bound while frames
+of both generations are live.
+
+Parked native continuations remain pointer-free: they retain logical state and
+the exact `Arc<DreamModule>`, not a native entry or `CodeCtx`. After
+invalidation they can bind the exact artifact again or materialize interpreter
+state. Any future design that stores a native pointer in parked state must also
+retain its binding arena and extend purge scanning before it can land.
+
+### Crate and unsafe boundary
+
+`dreamvm-native-code` is a layer-5, synchronous, backend-neutral crate. It may
+depend on `dreamvm-loader`, but has no Cranelift, interpreter, scheduler,
+code-server, object-emission, async-runtime, or dynamic-loader dependency.
+
+The crate contains no unsafe block and never invokes native code. The unsafe
+entry type accurately states the caller's obligation. Execution, raw
+frame/context access, and helper calls remain within
+`dreamvm-jit-cranelift/unsafe-jit`, whose safe opt-out and evidence obligations
+remain governed by ADR 0009 and 0024. Object construction itself is safe and
+does not justify another unsafe feature.
+
+### Documentation classification
+
+This ADR, the crate scope document, and the crate's maintainer-facing rustdoc
+are internal architecture documentation. No current user guide or CLI help may
+claim AOT support until a generated executable demonstrably emits, links,
+registers, selects, invalidates, and executes an artifact with differential
+coverage.
+
+When that workflow exists, its public task guide will live at
+`docs/guides/aot-and-startup.md` and will be linked from the public guide index
+and deployment material. Until then, those files are deliberately unchanged.
+
+## Implementation sequence
+
+1. Land this ADR, the `dreamvm-native-code` scope, and the safe ABI/key
+   vocabulary.
+2. Make Cranelift emission generic over `cranelift_module::Module` while
+   leaving JIT finalization and pointer extraction in a JIT adapter.
+3. Replace embedded literals, table addresses, epochs, dispatch slots, and
+   helper addresses with `CodeCtx`-relative identities; make runtime JIT keys
+   generation-specific.
+4. Add deterministic `cranelift-object` emission and object/manifest
+   inspection tests.
+5. Link and retain artifacts through generated `dreamvm build` crates.
+6. Bind only committed exact generations and add reload, purge, `on_load`,
+   multi-VM, deopt, tracing, and reproducibility coverage before enabling AOT.
+
+## Consequences
+
+- JIT and AOT can share one lowering implementation without making
+  `JITModule` or process addresses part of a durable ABI.
+- Exact source and compiler/runtime fingerprints make stale artifact reuse a
+  typed cache miss rather than silent wrong code.
+- The ABI deliberately gains version fields and indirect helper calls. That
+  costs some implementation work and possibly a small call overhead, but it
+  makes statically compiled code bindable across VM instances and module
+  generations.
+- Target support and dynamic loading remain narrow and honest.
+- The foundation crate is useful before object emission as the one place where
+  later compiler, builder, and runtime consumers meet; it does not advertise a
+  runnable feature by itself.

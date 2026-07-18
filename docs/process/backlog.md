@@ -467,14 +467,17 @@ flake means the isolation is incomplete.
 
 ## v0.9 and pre-1.0 work
 
-- **Build-time AOT.** After Gate-2 has module-level dispatch slots, compile the
-  embedded boot set and application modules with `cranelift-object` and
-  register them through the same slots. Keep deterministic output keyed by
-  BEAM hash, compiler version, and target. Start with short-lived tooling
-  startup; bytecode and IR remain for deopt and tracing. App-code sidecar
-  archives may be preferable to linking everything into the executable.
-  Supporting multiple OTP versions still requires a per-version compatibility
-  program; AOT only changes startup cost.
+- **Build-time AOT.** ADR 0038 and `dreamvm-native-code` establish the internal
+  native ABI, exact deterministic artifact key, target boundary, and inert
+  static descriptors. Next, separate shared lowering from JIT finalization;
+  replace every embedded literal, table, epoch, dispatch-slot, and helper
+  address with generation-bound contexts; emit deterministic per-module
+  `cranelift-object` objects and manifests; link and retain them in generated
+  `dreamvm build` executables; and bind only exact committed generations through
+  the existing slots. Bytecode and IR remain for deopt and tracing. Initial
+  artifacts are static build inputs, not runtime-loaded sidecars. Supporting
+  multiple OTP versions still requires a per-version compatibility program;
+  AOT only changes startup cost.
 - **Deployment targets.** Design WASM, embedded, and unikernel targets when the
   beyond-BEAM program starts. They are parked, not declined.
 - **Distribution serve loop.** Extract the duplicated daemon

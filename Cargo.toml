@@ -9,6 +9,9 @@ members = [
     "crates/dreamvm-atom-table",
     "crates/dreamvm-error",
     "crates/dreamvm-loader",
+    # Backend-neutral native ABI and deterministic artifact identity (layer 5).
+    # Object emission and unsafe invocation remain in backend/runtime crates.
+    "crates/dreamvm-native-code",
     "crates/dreamvm-ir",
     "crates/dreamvm-interp",
     "crates/dreamvm-bif-erlang",

@@ -1,0 +1,105 @@
+# dreamvm-native-code
+
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+
+## What this crate is
+
+`dreamvm-native-code` is the backend-neutral contract between native-code
+producers, static build assembly, and runtime binding. It owns versioned opaque
+entry/context vocabulary, stable helper identifiers, deterministic persistent
+artifact keys, the initial target-support decision, and inert descriptors for
+statically linked entries. It does not compile or execute code.
+
+## Scope
+
+- `AbiHeader`, version/layout requirements, and compatibility errors for
+  versioned native contexts.
+- Opaque `RuntimeCtx`, `CodeCtx`, and `NativeFrame` pointer types plus the
+  generated entry and immutable entry/context target contracts.
+- `HelperOrdinal` and `HelperSignatureId` without a copied catalog of current
+  JIT shim names.
+- `PersistentArtifactKey`, its exact value-only dimensions, canonical binary
+  encoding, runtime-archive identities, and digest.
+- Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
+  `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
+- Target representation and a typed support result for the initial baseline
+  x86_64 Linux ELF profile.
+- Safe, inert static entry/catalog descriptors. No process-wide registry is
+  installed by this crate.
+
+## Out of scope
+
+### Out of domain
+
+- BEAM parsing and source identity. `dreamvm-loader` is their canonical owner.
+- IR lowering, Cranelift construction, object emission, and executable-memory
+  ownership. These belong to `dreamvm-jit-cranelift` and later backend adapters.
+- Module current/old/pending state, code-load transactions, artifact selection,
+  and purge. These belong to the code server, scheduler, and execution tier.
+- Application archives and generated-project assembly. `dreamvm-build` and the
+  CLI own those workflows.
+- Runtime dynamic-library loading. A new loader/trust boundary requires a
+  separate ADR; this crate describes statically linked entries only.
+- Public SDK or CLI configuration. This is an internal contract crate, not an
+  application author surface.
+
+### Deferred (with engineering reason)
+
+- Concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields wait for the
+  compiler refactor that replaces every embedded process address. Defining
+  fields before that proof would freeze an incomplete ABI.
+- A submitted link-time registry waits for the generated-build consumer that
+  can test archive retention, duplicate handling, and dead stripping end to
+  end. This crate supplies only inert descriptors meanwhile.
+- Targets beyond baseline x86_64 Linux ELF wait for the corresponding
+  Cranelift architecture feature plus link, relocation, and execution coverage.
+- Full object-manifest records wait for an emitter that can validate its
+  imports and sections. The persistent key schema lands now because both the
+  future manifest and cache must share it exactly.
+
+## Definition of done
+
+- The common ABI header has pinned `repr(C)` layout and tested version
+  negotiation.
+- Opaque context/frame pointers and the native entry/target contract are
+  nameable without a Cranelift dependency or unsafe invocation.
+- Helper identifiers have pinned transparent representations.
+- A persistent key accepts raw BEAM identity, rejects Synthetic identity, and
+  canonically covers every code-, target-, runtime-, and cost-relevant
+  dimension accepted by ADR 0038.
+- Canonical encoding and digest tests are insensitive to map/set insertion
+  order and allocation addresses, and sensitive to target/ISA changes.
+- Unsupported target profiles return structured reasons.
+- Static catalog descriptors are passive values; this crate contains no global
+  registry, object loader, or execution path.
+- The layer checker and workspace gate pass.
+
+## Performance budget
+
+- Workload: one canonical-key encode and SHA-256 at artifact lookup/build
+  boundaries.
+- Budget: linear in the bounded strings, flags, features, and capabilities in
+  the key; no code from this crate runs in the scheduler dispatch loop.
+- Benchmarks: no benchmark is required before the first cache/build consumer.
+  That consumer must measure lookup overhead if it moves key construction onto
+  a runtime path.
+
+## Test strategy
+
+- Real fixtures: parse a committed `.beam` fixture through `dreamvm-loader` to
+  obtain the canonical raw identity used by key tests.
+- Layout tests: pin ABI header, identifier, and target descriptor sizes,
+  alignment, and field offsets.
+- Determinism tests: pin canonical bytes/digest and prove ordered inputs are
+  insertion-order independent.
+- Negative tests: reject Synthetic persistence and every unsupported initial
+  target/profile.
+- Differential tests against C BEAM: not applicable because this crate neither
+  interprets BEAM operations nor executes native code. The consuming execution
+  tier retains ADR 0008 obligations.
+
+## Runtime stance
+
+Synchronous and sans-I/O. The crate allocates only while constructing
+value-owned artifact keys and performs no async work, global registration,
+native invocation, object loading, or executable-memory management.

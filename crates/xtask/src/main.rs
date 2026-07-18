@@ -2304,7 +2304,8 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
 /// upward dependencies). See ADR 0001.
 ///
 /// Layer 4: foundation -- term layout and loader (consume only erly).
-/// Layer 5: subsystems that build on `dreamvm-term` (atom admission, exceptions).
+/// Layer 5: subsystems that build on foundation crates (atom admission,
+/// exceptions, and backend-neutral native-code contracts).
 /// Layer 6: IR, processes, GC, and BIF implementations.
 /// Layer 7: interpreter, scheduler, VM facade, ETS, code server, and ports.
 /// Layer 8: host and protocol adapters.
@@ -2335,6 +2336,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-atom-table", 5),
         ("dreamvm-bif-traits", 5),
         ("dreamvm-error", 5),
+        // Backend-neutral native entry/context vocabulary and deterministic
+        // persistent artifact identity. Deps: dreamvm-loader (L4) only among
+        // workspace runtime crates. Object emission and invocation stay above.
+        ("dreamvm-native-code", 5),
         // v0.7 NIF-2: the typed conversion layer (Decode/Encode since v0.8 B1). Deps:
         // dreamvm-term (L4) + dreamvm-error (L5, same-layer DAG) + erly-symbols.
         // Env-free and process-tier-free -- the public NIF-author conversion
