@@ -306,11 +306,20 @@ claims that the behavior is permanently out of scope.
   `load_nif_result` remains `{error, {load, not_supported}}`, truthfully
   describing DREAM's native host instead of pretending that OTP's C NIF was
   loaded. `socket:info/1` works for live DREAM sockets, including successful
-  byte, packet, and accept counters. A socket reference is removed from
-  DREAM's registry on close, so querying that still-held closed handle raises
-  `badarg` instead of returning OTP's final closed-state map. Async waiter
-  counts, selected-state flags, and failure/partial-I/O counter details are not
-  yet claimed to match under concurrent operations.
+  byte, packet, and accept counters. `socket:info/1` on a *closed* handle also
+  returns OTP's closed-state map (`owner => undefined`, read/write states ending
+  in `[closing, closed]`, the frozen counters): close retains a lightweight
+  snapshot held out of the live registry, so every other operation still sees the
+  handle as closed and the `socket:info/0` live-descriptor counts are unaffected.
+  OTP keeps that metadata until the `{'$socket', Ref}` term is garbage-collected;
+  DREAM's ref-keyed registry has no term-GC hook, so the snapshot is retained
+  until the owning process exits, when it is reclaimed (it cannot orphan-leak past
+  its owner). This is an *additive difference*: a pure-BEAM program observes the
+  same `info/1` map, and only the internal retention duration differs. A hard cap
+  on retained-closed snapshots is a possible follow-on if a long-lived process
+  that closes very many sockets is ever shown to matter. Async waiter counts,
+  selected-state flags, and failure/partial-I/O counter details are not yet
+  claimed to match under concurrent operations.
 - `prim_socket:open/4` validates the requested protocol through the host socket
   call, including named, numeric, and default protocols. Its option map is
   partially applied: `use_registry` selects registry participation and is

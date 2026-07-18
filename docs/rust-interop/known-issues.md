@@ -106,3 +106,34 @@ to wrap. Documented so a porter hitting the move error has a breadcrumb.
 
 Owner: `dreamvm-rustler-shim` type surface; see
 [the shim roadmap](18-rustler-shim-roadmap.md).
+
+## Socket host edges (`dreamvm-bif-inet`)
+
+### Modern `socket:info/1` on a closed handle is retained until owner exit
+
+OTP keeps a socket's NIF resource -- and its final metadata -- reachable until
+the `{'$socket', Ref}` term is garbage-collected, so `socket:info/1` on a
+just-closed handle returns the closed-state map. DREAM's modern sockets are
+ref-keyed registry entries with no term-GC hook, so `close` instead retains a
+lightweight closed snapshot (held out of the live registry, leaving every other
+operation and the `socket:info/0` live counts unaffected) and reclaims it when
+the owning process exits. A pure-BEAM program observes the same `info/1` map;
+the only divergence is the internal retention duration (retain-until-owner-exit
+vs OTP's term-GC reclaim), an additive difference. Every snapshot has an
+owner-exit reclaim path, so it cannot orphan-leak; a long-lived process that
+closes very many sockets would retain more than OTP until it exits. A hard cap
+on retained-closed snapshots is a possible follow-on if that is ever shown to
+matter.
+
+Owner: `dreamvm-bif-inet` modern socket host.
+
+### Classic `inet:info/1` omits the C-port accounting fields
+
+OTP's `inet:info/1` includes `memory`, `input`, and `output`, which are
+C-port-internal accounting (for example `output` counts port-command bytes, not
+wire bytes, and `memory` is port allocation). DREAM's classic sockets are
+resources with no faithful equivalent for those figures, so the crate omits the
+keys rather than fabricating values (no-fabrication discipline). The socket's
+real wire counters remain available through `inet:getstat/1,2`.
+
+Owner: `dreamvm-bif-inet` classic socket host.

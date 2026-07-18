@@ -427,9 +427,42 @@ impl SocketCounters {
     }
 }
 
+/// Snapshot of a closed modern socket, retained so `socket:info/1` still reports
+/// OTP's closed-state map after `close` instead of raising `badarg`.
+///
+/// OTP keeps the socket's NIF resource -- and thus its final metadata -- until
+/// the `{'$socket', Ref}` term is garbage-collected. DREAM's ref-keyed registry
+/// has no term-GC hook, so a closed snapshot is instead retained until its
+/// owning process exits, when [`PrimSocketRegistry::close_owned_by`] reclaims it.
+/// A pure-BEAM program observes the same `info/1` map either way; only the
+/// internal retention duration differs. This is an additive difference recorded
+/// in the crate scope doc and `docs/rust-interop/known-issues.md`.
+///
+/// The snapshot is dropped from the live `slots` map, so every other operation
+/// still sees the handle as closed (`get_slot` misses -> `{error, closed}`) and
+/// `socket:info/0`'s live-descriptor counts are unaffected.
+#[derive(Clone)]
+struct ClosedInfo {
+    domain: SockDomain,
+    typ: SockType,
+    protocol: i32,
+    /// The owner at close time, retained solely so `close_owned_by` reclaims
+    /// this snapshot when the process exits -- guaranteeing no orphan leak past
+    /// the owner's death. `info/1` reports `owner => undefined`, as OTP does for
+    /// a closed socket.
+    owner: Pid,
+    counters: SocketCounters,
+    /// Whether the socket had been bound, which adds `bound` to the read states.
+    bound: bool,
+}
+
 /// Live modern `socket` resources owned by one VM.
 pub struct PrimSocketRegistry {
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
+    /// Closed-socket snapshots retained for `socket:info/1` after `close`, keyed
+    /// by the same ref. Held out of `slots` so no other operation or count sees
+    /// them; reclaimed when the owning process exits (`close_owned_by`).
+    closed: Mutex<HashMap<RefKey, ClosedInfo>>,
     default_use_registry: AtomicBool,
 }
 
@@ -451,6 +484,7 @@ impl PrimSocketRegistry {
     pub fn new() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            closed: Mutex::new(HashMap::new()),
             default_use_registry: AtomicBool::new(true),
         }
     }
@@ -460,6 +494,23 @@ impl PrimSocketRegistry {
             .lock()
             .expect("prim_socket registry poisoned")
             .insert(key, slot);
+    }
+
+    /// Retain a closed-socket snapshot for `socket:info/1`.
+    fn insert_closed(&self, key: RefKey, info: ClosedInfo) {
+        self.closed
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .insert(key, info);
+    }
+
+    /// The retained closed-socket snapshot for `key`, if any.
+    fn closed_info(&self, key: &RefKey) -> Option<ClosedInfo> {
+        self.closed
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .get(key)
+            .cloned()
     }
 
     fn get(&self, key: &RefKey) -> Option<Arc<Slot>> {
@@ -555,6 +606,12 @@ impl PrimSocketRegistry {
                 closed += 1;
             }
         }
+        // Reclaim retained closed-socket snapshots owned by the exiting process,
+        // so a closed handle's `info/1` metadata cannot outlive its owner.
+        self.closed
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .retain(|_, info| &info.owner != owner);
         closed
     }
 }
@@ -3248,6 +3305,31 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         stop_all_select(&slot.pending_recvfrom, &sref, true);
         stop_all_select(&slot.pending_recvmsg, &sref, true);
         stop_all_select(&slot.pending_send, &sref, true);
+        // Retain a closed-state snapshot so `socket:info/1` reports OTP's closed
+        // map instead of `badarg`, until the owner exits (`close_owned_by`
+        // reclaims it). Only retained when an owner exists, so every snapshot has
+        // a reclaim path and cannot orphan-leak past its owner's death.
+        if let Some(key) = ref_key(&sref)
+            && let Some(owner) = slot.owner.clone()
+        {
+            let bound = slot.bound.load(Ordering::Acquire);
+            let counters = slot
+                .counters
+                .lock()
+                .expect("socket counters poisoned")
+                .clone();
+            current_or_standalone_registry().insert_closed(
+                key,
+                ClosedInfo {
+                    domain: slot.domain,
+                    typ: slot.typ,
+                    protocol: slot.protocol,
+                    owner,
+                    counters,
+                    bound,
+                },
+            );
+        }
         *slot.state.lock().expect("slot") = SockState::Closed;
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
             notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
@@ -3685,6 +3767,45 @@ fn counters_info_term(counters: &SocketCounters) -> Term {
     ])
 }
 
+/// Build the `socket:info/1` map for a retained closed-socket snapshot.
+///
+/// Mirrors the live-socket map's shape with the closed-state values OTP reports:
+/// `owner => undefined`, read/write states ending in `[closing, closed]`, and
+/// the final counter snapshot. `bound` adds the `bound` read state, as it does
+/// on a live descriptor.
+fn closed_info_map(info: &ClosedInfo) -> Term {
+    let rstates = if info.bound {
+        atom_list(&["bound", "closing", "closed"])
+    } else {
+        atom_list(&["closing", "closed"])
+    };
+    Term::map_from_pairs(vec![
+        (
+            atom("domain"),
+            atom(match info.domain {
+                SockDomain::Inet => "inet",
+                SockDomain::Inet6 => "inet6",
+            }),
+        ),
+        (
+            atom("type"),
+            atom(match info.typ {
+                SockType::Stream => "stream",
+                SockType::Dgram => "dgram",
+            }),
+        ),
+        (atom("protocol"), protocol_info_term(info.protocol)),
+        (atom("owner"), atom("undefined")),
+        (atom("rstates"), rstates),
+        (atom("wstates"), atom_list(&["closing", "closed"])),
+        (atom("ctype"), atom("normal")),
+        (atom("counters"), counters_info_term(&info.counters)),
+        (atom("num_readers"), Term::from(0i64)),
+        (atom("num_writers"), Term::from(0i64)),
+        (atom("num_acceptors"), Term::from(0i64)),
+    ])
+}
+
 /// `prim_socket:info(SockRef) -> socket_info()`
 ///
 /// Return the live socket descriptor metadata exposed by OTP's esock NIF:
@@ -3698,6 +3819,13 @@ fn counters_info_term(counters: &SocketCounters) -> Term {
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 1, cost = 5)]
 pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
     let Some(slot) = get_slot(&sref) else {
+        // A closed handle whose snapshot is still retained reports OTP's
+        // closed-state map; any other unknown ref is `badarg`.
+        if let Some(key) = ref_key(&sref)
+            && let Some(info) = current_or_standalone_registry().closed_info(&key)
+        {
+            return Ok(closed_info_map(&info));
+        }
         return Err(Exception::badarg_no_interner());
     };
 
@@ -6173,6 +6301,50 @@ mod tests {
 
         let _ = bif_ps_close_1_inner(ipv6);
         let _ = bif_ps_close_1_inner(ipv4);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn close_retains_info_snapshot_reclaimed_on_owner_exit() {
+        // A closed handle still answers socket:info/1 with a map (OTP keeps the
+        // NIF resource until GC); the retained snapshot is reclaimed when the
+        // owning process exits, so it cannot orphan-leak past its owner.
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 71, 0, 0));
+        async_bif::set_current_pid(owner.clone());
+
+        let socket = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]),
+            )
+            .expect("open TCP socket"),
+        );
+        let key = ref_key(&socket).expect("socket ref key");
+
+        // Live info works; after close, info/1 still returns a map (not badarg)
+        // and a snapshot is retained.
+        assert!(bif_ps_info_1_inner(socket.clone()).is_ok());
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        assert!(
+            bif_ps_info_1_inner(socket.clone()).is_ok(),
+            "info/1 on a just-closed handle returns the closed-state map"
+        );
+        assert!(registry.closed_info(&key).is_some());
+
+        // The owner's exit reclaims the snapshot; info/1 then raises badarg.
+        registry.close_owned_by(&owner);
+        assert!(registry.closed_info(&key).is_none());
+        assert!(
+            bif_ps_info_1_inner(socket).is_err(),
+            "a reclaimed closed handle is unknown again"
+        );
+
+        async_bif::clear_current_pid();
         clear_current_prim_socket_registry();
     }
 
