@@ -1,5 +1,60 @@
 # BIF authoring ergonomics and cost calibration
 
+## Decision (2026-07-18)
+
+The maintainer settled the direction; the detailed analysis below stands, with
+these choices made on top of it.
+
+- **Authoring shape: mirror Rustler exactly -- a tiny, all-derived `#[bif]` per
+  function, module named once.** Not the "no per-function marker / every `pub
+  fn` is a BIF" form. A one-word `#[bif]` per exposed function is *better* DX
+  than the marker-free alternative for three reasons: (1) it keeps the BEAM
+  surface auditable at a glance (a reader sees exactly which functions cross
+  into BEAM; "every pub fn is secretly a BIF" is magic that hurts readability
+  and turns a stray `pub fn helper` into an entry point); (2) the marker-free
+  form forces a `#[bif_module] mod {…}` wrapper (extra nesting) or unstable
+  `#![…]` inner attributes, whereas the per-fn marker keeps functions flat at
+  top level; (3) it is character-identical to `#[rustler::nif]`, so a Rustler
+  developer is instantly at home and the compat shim is trivial. `name` derives
+  from the fn, `arity` from the signature, `cost` is defaulted/calibrated; an
+  explicit `#[bif(…)]` survives only as an override for exceptions
+  (operators/keywords via `name=`, `wants_env`, dirty scheduling, a pinned
+  `cost`). The module binds once per crate (`bif_module!("prim_socket")`,
+  crate-level like Rustler's `init!`) because a bare sibling statement cannot
+  feed the per-fn attribute (Rust attribute-macro isolation); DREAM's internal
+  multi-module crates keep an explicit per-fn `module=` or a `#[bif_module] mod`
+  grouping as a lower-priority internal nicety.
+
+- **Cost: the author never writes it in the common case.** Default +
+  calibration file fill it; an explicit `cost =` is the pin for the OTP-parity
+  contracts (trap bounds). Per section 2 below.
+
+- **Rustler compatibility is a prioritized on-ramp, scoped to the performance
+  profile.** Not a "someday/triggered" item. The rationale is adoption: an
+  unmodified Rustler NIF crate should *compile and run on DREAM* (a `rustler`-
+  named drop-in shim, swapped in by a `[patch]` on the DREAM build) so a team
+  can run their suite against DREAM -- for the clustering/clock test
+  superpowers -- while keeping BEAM in production during the transition, the
+  *same* native code on both runtimes. That targets exactly the audience most
+  likely to adopt DREAM (performance-NIF authors). Scope to the common surface
+  (`#[nif]`, `init!`, `Env`/`Term`/`Binary`/`Encoder`/`Decoder`/`NifResult`,
+  `Atom`/`Error`, the primitive/`Vec`/`String`/tuple codec impls). The long
+  tail -- resources, `OwnedEnv`/arbitrary-thread send, dirty-cancellation
+  semantics, the C `erl_nif` ABI -- stays an explicit non-goal (ADR 0025).
+
+- **One substrate, two doors.** The module-BIF macro is the machinery; the
+  Rustler shim is that same machinery wearing Rustler's names (`#[nif]` lowers
+  to `#[bif]`; `Binary`/`Term` are `repr(transparent)` over DREAM's codec types,
+  borrows preserved). All compile-time -- zero runtime cost; dispatch is
+  unchanged.
+
+- **Sequencing:** after the ADR-0036 capability axis (landed). Order: (1)
+  module-level `#[bif]` derive + `bif_module!` + `cost_origin`; (2) cost
+  calibration file/harness (section 2); (3) the Rustler common-profile shim on
+  top of (1). ADR-worthy: cost provenance/calibration, and the module-authoring
+  surface's relationship to ADR 0003 (`#[bif]` is *the* surface -- the module
+  macro is a pre-processor emitting ordinary `#[bif]`).
+
 ## Purpose
 
 `#[bif]` requires four fields at every site -- `module`, `name`, `arity`,
