@@ -314,15 +314,36 @@ unsafe impl Sync for CompiledFunction {}
 // JitCache
 // ---------------------------------------------------------------------------
 
-/// Cache key: module identity + function identity + arity.
+/// Process-local identity of one executable module generation.
 ///
-/// The key is module-qualified. A function is identified inside the VM by its
-/// `{Module, Function, Arity}` triple, not by `{Function, Arity}` alone: two
-/// modules can each define `foo/1` with different bodies. Keying on only
-/// `(function, arity)` would let one module's compiled native body (or its
-/// interpreter-only mark) bleed into a different module's call with the same
-/// name and arity -- a silent wrong-answer under `unsafe-jit`, exactly the
-/// class of divergence BEAM-compatibility forbids.
+/// Raw modules use the exact complete-input SHA-256 carried by
+/// `BeamSourceIdentity`. Synthetic modules have no persistent identity and use
+/// the discriminator created with their `DreamModule` metadata instead. The
+/// latter is deliberately process-local and never becomes artifact identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RuntimeModuleIdentity {
+    source: dreamvm_ir::BeamSourceIdentity,
+    synthetic: Option<dreamvm_ir::SyntheticModuleGeneration>,
+}
+
+impl RuntimeModuleIdentity {
+    fn of(module: &DreamModule) -> Self {
+        let source = module.metadata.source_identity;
+        let synthetic = match source {
+            dreamvm_ir::BeamSourceIdentity::RawBeam(_) => None,
+            dreamvm_ir::BeamSourceIdentity::Synthetic => Some(module.metadata.synthetic_generation),
+        };
+        Self { source, synthetic }
+    }
+}
+
+/// Cache key: exact module generation + function identity + arity.
+///
+/// Old and current code can execute concurrently after a hot reload. The VM's
+/// code-load epoch invalidates entries compiled before the reload, but both
+/// generations can warm again under the new epoch. A generation-insensitive
+/// MFA key would then let whichever body compiled first satisfy the other.
+/// Exact source/process-local generation identity closes that hole.
 ///
 /// `AtomIndex`'s `Eq` and `Hash` delegate to the wrapped `erly_symbols::Atom`
 /// (see `dreamvm_term::AtomIndex` -- its `PartialEq` / `Hash` impls compare
@@ -336,10 +357,71 @@ unsafe impl Sync for CompiledFunction {}
 /// reload) or different table indices (table-free `pack(a, 0, 0)` vs.
 /// intern-assigned `pack(a, N, G)`) would hash and compare differently,
 /// causing spurious cache misses or stale interpreter-only marks.
-type CacheKey = (AtomIndex, AtomIndex, u32);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    module: AtomIndex,
+    generation: RuntimeModuleIdentity,
+    function: AtomIndex,
+    arity: u32,
+}
 
-fn cache_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> CacheKey {
+impl CacheKey {
+    fn mfa(&self) -> DispatchKey {
+        (self.module.clone(), self.function.clone(), self.arity)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn is_for_module(&self, module: &DreamModule) -> bool {
+        self.module == module.name && self.generation == RuntimeModuleIdentity::of(module)
+    }
+}
+
+fn cache_key(module: &DreamModule, name: &AtomIndex, arity: u32) -> CacheKey {
+    CacheKey {
+        module: module.name.clone(),
+        generation: RuntimeModuleIdentity::of(module),
+        function: name.clone(),
+        arity,
+    }
+}
+
+/// Current-code external dispatch remains an MFA resolution point. Unlike a
+/// local JIT cache entry, it does not represent an old frame's generation.
+type DispatchKey = (AtomIndex, AtomIndex, u32);
+
+fn dispatch_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> DispatchKey {
     (module.clone(), name.clone(), arity)
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn cache_key_is_current(
+    key: &CacheKey,
+    ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+    live_process: bool,
+) -> bool {
+    let Some(module_table) = ctx.and_then(|ctx| ctx.module_table.as_ref()) else {
+        // Standalone compiler/tests have no live code server. There is no
+        // old/current distinction to enforce in that execution mode. A live
+        // process without a module table fails closed instead of guessing.
+        return !live_process;
+    };
+    module_table
+        .get(&key.module)
+        .is_some_and(|module| key.is_for_module(module))
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn module_is_current(
+    module: &DreamModule,
+    ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+    live_process: bool,
+) -> bool {
+    let Some(module_table) = ctx.and_then(|ctx| ctx.module_table.as_ref()) else {
+        return !live_process;
+    };
+    module_table.get(&module.name).is_some_and(|current| {
+        RuntimeModuleIdentity::of(current) == RuntimeModuleIdentity::of(module)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -389,7 +471,7 @@ impl ExtTargetView {
 /// through the target's persistent dispatch slot, and a present + `ext_callable`
 /// target whose code is finalized is SEEDED into that slot (via `code_ptr`) at
 /// caller-compile time so the first native call goes straight through.
-pub type ExtView = HashMap<CacheKey, ExtTargetView>;
+pub type ExtView = HashMap<DispatchKey, ExtTargetView>;
 
 /// Count of functions that took the cross-module `CallExt` native-lowering path
 /// (P1/P2), across every thread's compiler. Observability for tests + the perf
@@ -429,6 +511,16 @@ pub fn recursive_scc_lowerings() -> u64 {
     RECURSIVE_SCC_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Monotonic count of exact-generation entries inserted into a JIT cache.
+/// Diagnostic only; activation tests use it to rule out interpreter-only
+/// success when exercising cache identity.
+static JIT_CACHE_INSERTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Return the number of exact-generation JIT cache insertions in this process.
+pub fn jit_cache_insertions() -> u64 {
+    JIT_CACHE_INSERTIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Monotonic counter of Tier-2 unboxed-lattice activations. Incremented once
 /// per self-tail loop whose loop-header PHI is established, and once per
 /// straight-line leaf region that keeps raw fixnum values between BIF ops.
@@ -442,12 +534,12 @@ pub fn lattice_activations() -> u64 {
     LATTICE_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Cache mapping `{module, function, arity}` to compiled or interpreter entries.
+/// Cache mapping exact module generations and function identities to outcomes.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
-    pub compiled: HashMap<CacheKey, CompiledFunction>,
+    compiled: HashMap<CacheKey, CompiledFunction>,
     /// Functions where compilation failed (interpreter-only fallback).
-    pub interpreter_only: HashMap<CacheKey, ()>,
+    interpreter_only: HashMap<CacheKey, ()>,
     /// Graveyard of DEMOTED (evicted) compiled functions, kept alive until the
     /// next code-load epoch clear (cross-module UAF guard).
     ///
@@ -496,11 +588,18 @@ impl JitCache {
     /// The key's dispatch slot (if any caller referenced it) returns to the
     /// interpreter trampoline in the same step, so a demoted callee is never
     /// entered natively through a slot again this generation.
-    pub fn retire(&mut self, key: &CacheKey) {
-        self.dispatch.clear_entry(key);
+    fn retire_key(&mut self, key: &CacheKey) {
         if let Some(c) = self.compiled.remove(key) {
+            // Old and current generations can coexist under one MFA. Do not
+            // clear a slot that already points at the other generation.
+            self.dispatch.clear_entry_if(&key.mfa(), c.code_ptr);
             self.retired.push(c);
         }
+    }
+
+    /// Retire one exact module generation's compiled function.
+    pub fn retire(&mut self, module: &DreamModule, name: &AtomIndex, arity: u32) {
+        self.retire_key(&cache_key(module, name, arity));
     }
 
     fn lookup(&self, key: &CacheKey) -> JitCacheLookup<'_> {
@@ -514,13 +613,13 @@ impl JitCache {
     }
 
     /// True if the function has been compiled or attempted.
-    pub fn is_known(&self, module: &AtomIndex, name: &AtomIndex, arity: u32) -> bool {
-        let k = cache_key(module, name, arity);
-        self.compiled.contains_key(&k) || self.interpreter_only.contains_key(&k)
+    pub fn is_known(&self, module: &DreamModule, name: &AtomIndex, arity: u32) -> bool {
+        let key = cache_key(module, name, arity);
+        self.compiled.contains_key(&key) || self.interpreter_only.contains_key(&key)
     }
 
     /// Mark a function as interpreter-only.
-    pub fn mark_interpreter_only(&mut self, module: &AtomIndex, name: &AtomIndex, arity: u32) {
+    fn mark_interpreter_only(&mut self, module: &DreamModule, name: &AtomIndex, arity: u32) {
         self.interpreter_only
             .insert(cache_key(module, name, arity), ());
     }
@@ -528,7 +627,7 @@ impl JitCache {
     /// Get the compiled entry if available.
     pub fn get_compiled(
         &self,
-        module: &AtomIndex,
+        module: &DreamModule,
         name: &AtomIndex,
         arity: u32,
     ) -> Option<&CompiledFunction> {
@@ -536,19 +635,18 @@ impl JitCache {
     }
 
     /// True if the function is interpreter-only.
-    pub fn is_interpreter_only(&self, module: &AtomIndex, name: &AtomIndex, arity: u32) -> bool {
+    pub fn is_interpreter_only(&self, module: &DreamModule, name: &AtomIndex, arity: u32) -> bool {
         self.interpreter_only
             .contains_key(&cache_key(module, name, arity))
     }
 
     /// Drop every compiled entry and interpreter-only mark.
     ///
-    /// The leaf-JIT hook calls this when its VM's code-load epoch has moved
-    /// (a hot code reload happened): the cache is keyed by module NAME, which is
-    /// generation-insensitive, so a stale compiled body would otherwise keep
-    /// running after a reload -- a BEAM-compat violation. Both buckets are wiped:
-    /// a function marked `interpreter_only` under the OLD code (it could not
-    /// compile then) is re-evaluated against the NEW code on its next call.
+    /// The leaf-JIT hook calls this when its VM's code-load epoch moves. Exact
+    /// generation keys prevent old/current aliasing after the clear, while the
+    /// clear itself invalidates bodies and dispatch state compiled under the old
+    /// epoch. Both buckets are wiped so each surviving generation re-warms and
+    /// re-evaluates any interpreter-only decision in the new epoch.
     pub fn clear(&mut self) {
         // Slots FIRST: every dispatch slot returns to the interpreter
         // trampoline before the compiled entries (and their pinned literals)
@@ -1752,12 +1850,12 @@ enum ProcessExitStep {
 /// contains no `CallExt`, so the arms never fire.
 #[derive(Default)]
 struct ExtCallCtx {
-    raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp>,
+    raw_fixnum: HashMap<DispatchKey, ExtRawFixnumOp>,
     /// Gate-2 dispatch-slot resolution: a plain ext target's persistent
     /// dispatch slot. The `Arc` keeps each slot nameable during emission; the
     /// slot's LIFETIME guarantee comes from the `DispatchTable`, which never
     /// removes slots (see `crate::dispatch`).
-    slots: HashMap<CacheKey, Arc<DispatchSlot>>,
+    slots: HashMap<DispatchKey, Arc<DispatchSlot>>,
     epoch0: u64,
     epoch_addr: usize,
     epoch_owner: Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -8329,7 +8427,7 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
                     emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                     if charge {
@@ -8410,7 +8508,7 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 }
-                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
                 let call = if let Some(slot) = ext.slots.get(&key) {
                     // SLOT DISPATCH (tail form) -- see the `CallExt` arm.
                     emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
@@ -9113,8 +9211,8 @@ fn plan_ext_caller(
     code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
     dispatch: &mut DispatchTable,
 ) -> ExtPlan {
-    let mut raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp> = HashMap::new();
-    let mut slots: HashMap<CacheKey, Arc<DispatchSlot>> = HashMap::new();
+    let mut raw_fixnum: HashMap<DispatchKey, ExtRawFixnumOp> = HashMap::new();
+    let mut slots: HashMap<DispatchKey, Arc<DispatchSlot>> = HashMap::new();
     let generation = code_load_epoch.load();
     for instr in instrs {
         match instr {
@@ -9123,7 +9221,7 @@ fn plan_ext_caller(
             // an unconditional deopt jump (W3b) -- it needs no resolution here.
             instr if is_never_returning_error_call(instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
-                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
                 // Every plain ext target resolves through its persistent
                 // dispatch slot -- admission no longer depends on the callee's
                 // compile state (an uncompiled or non-ext_callable callee routes
@@ -9177,7 +9275,7 @@ fn raw_ext_fixnum_for_instr<'a>(
     let Instruction::CallExt { dest, .. } = instr else {
         return None;
     };
-    let key = cache_key(&dest.module, &dest.function, dest.arity);
+    let key = dispatch_key(&dest.module, &dest.function, dest.arity);
     ext.raw_fixnum.get(&key)
 }
 
@@ -12508,7 +12606,7 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
 /// the cache retains for exactly as long as this SCC's code can run.
 fn insert_compiled_with_siblings(
     cache: &mut JitCache,
-    module: &AtomIndex,
+    module: &DreamModule,
     function: &AtomIndex,
     arity: u32,
     mut compiled: CompiledFunction,
@@ -12531,6 +12629,7 @@ fn insert_compiled_with_siblings(
     cache
         .compiled
         .insert(cache_key(module, function, arity), compiled);
+    JIT_CACHE_INSERTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Run a function through the JIT cache, falling back to the interpreter
@@ -12548,17 +12647,17 @@ pub fn run_or_interpret(
     args: &[Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
-    let key = cache_key(&module.name, &function, arity);
+    let key = cache_key(module, &function, arity);
     match cache.lookup(&key) {
         JitCacheLookup::Compiled(_) => {}
         JitCacheLookup::InterpreterOnly => return call_function(module, function, args, bif_table),
         JitCacheLookup::Unknown => {
             match compiler.compile_function(module, function.clone(), arity) {
                 Ok(compiled) => {
-                    insert_compiled_with_siblings(cache, &module.name, &function, arity, compiled);
+                    insert_compiled_with_siblings(cache, module, &function, arity, compiled);
                 }
                 Err(_) => {
-                    cache.mark_interpreter_only(&module.name, &function, arity);
+                    cache.mark_interpreter_only(module, &function, arity);
                     return call_function(module, function, args, bif_table);
                 }
             }
@@ -12638,11 +12737,11 @@ pub fn run_or_interpret(
 pub struct CraneliftLeafJit {
     cache: std::cell::RefCell<JitCache>,
     compiler: std::cell::RefCell<JitCompiler>,
-    /// Per-MFA call counter feeding the hotness gate: a leaf is compiled only
+    /// Per-generation call counter feeding the hotness gate: a leaf is compiled only
     /// once it has been called [`JIT_HOTNESS_THRESHOLD`] times, so a one-shot /
     /// cold leaf runs in the interpreter and never pays Cranelift compile time.
     call_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
-    /// Per-MFA runtime-deopt counter feeding the DEOPT BACKSTOP: a compiled leaf
+    /// Per-generation runtime-deopt counter feeding the DEOPT BACKSTOP: a compiled leaf
     /// that keeps deopting at runtime (a type-specialization miss it can never
     /// satisfy -- e.g. a leaf whose arithmetic operands are always floats/bignums,
     /// so the fixnum fast path guard-misses every call) is demoted to
@@ -12951,11 +13050,10 @@ impl CraneliftLeafJit {
     }
 
     /// Drop the whole compiled cache when a code load has landed since it was
-    /// last synced (P0 hot-reload invalidation). A reload REPLACES a module's
-    /// code, but this thread's `JitCache` is keyed by module NAME (the wrapped
-    /// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so a stale
-    /// compiled body would keep running -- OTP guarantees the next call runs the
-    /// NEW code, so serving the old one is the BEAM-compat violation this closes.
+    /// last synced (P0 hot-reload invalidation). Generated callers and dispatch
+    /// state are bound to one observed epoch, so an epoch move retires that
+    /// generation as a unit. Exact cache keys then allow surviving old frames and
+    /// current calls to warm independently under the new epoch.
     ///
     /// Whole-cache clear rather than per-module: the VM epoch does not name
     /// WHICH module changed, and code loads are rare, so recompiling hot leaves
@@ -12966,8 +13064,9 @@ impl CraneliftLeafJit {
     /// there is no borrow conflict.
     ///
     /// The `code_load_epoch` read is Acquire and the bump is Release, so
-    /// observing the new epoch here means the new module_table code is also
-    /// visible: a recompile after the clear compiles the new code, never the old.
+    /// observing the new epoch here means the new module-table snapshot is also
+    /// visible for current-code dispatch publication. An old frame may still
+    /// compile its exact old body, but it cannot publish that body as current.
     fn sync_epoch(&self, epoch: &Arc<dreamvm_interp::CodeLoadEpoch>) {
         let current = epoch.load();
         let synced = self
@@ -12999,17 +13098,17 @@ impl CraneliftLeafJit {
 #[cfg(feature = "unsafe-jit")]
 fn demote_recursion_set(
     cache: &mut JitCache,
-    module: &AtomIndex,
+    module: &DreamModule,
     func: &AtomIndex,
     arity: u32,
     scc_group: &[(AtomIndex, u32)],
 ) {
     if scc_group.is_empty() {
-        cache.retire(&cache_key(module, func, arity));
+        cache.retire(module, func, arity);
         cache.mark_interpreter_only(module, func, arity);
     } else {
         for (n, a) in scc_group {
-            cache.retire(&cache_key(module, n, *a));
+            cache.retire(module, n, *a);
             cache.mark_interpreter_only(module, n, *a);
         }
     }
@@ -13061,7 +13160,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // there; only a leaf that actually compiled runs here. The cache / compiler
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
-        let key = cache_key(&module.name, func, arity);
+        let key = cache_key(module, func, arity);
         let (
             code_ptr,
             recursive,
@@ -13116,9 +13215,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let ext_view: ExtView = cache
                         .compiled
                         .iter()
+                        .filter(|(k, _)| {
+                            cache_key_is_current(k, fast_resume_ctx, owned_module.is_some())
+                        })
                         .map(|(k, c)| {
                             (
-                                k.clone(),
+                                k.mfa(),
                                 ExtTargetView {
                                     ext_callable: c.ext_callable,
                                     raw_fixnum: c.raw_ext_fixnum,
@@ -13149,11 +13251,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             // siblings under their own keys (each owns its literals),
                             // so a direct sibling call finds compiled code.
                             insert_compiled_with_siblings(
-                                &mut cache,
-                                &module.name,
-                                func,
-                                arity,
-                                compiled,
+                                &mut cache, module, func, arity, compiled,
                             );
                             // A0: publish an `ext_callable` compile into its
                             // dispatch slot so already-compiled callers
@@ -13163,19 +13261,20 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             // the sense that it creates the slot eagerly;
                             // either way the entry is ready before any caller
                             // can observe it.
-                            if let Some((ptr, true)) = cache
-                                .compiled
-                                .get(&key)
-                                .map(|c| (c.code_ptr, c.ext_callable))
+                            if module_is_current(module, fast_resume_ctx, owned_module.is_some())
+                                && let Some((ptr, true)) = cache
+                                    .compiled
+                                    .get(&key)
+                                    .map(|c| (c.code_ptr, c.ext_callable))
                             {
-                                cache.dispatch.install(&key, ptr, generation);
+                                cache.dispatch.install(&key.mfa(), ptr, generation);
                             }
                         }
                         Err(_) => {
                             // Not a JIT-able leaf (recursion / unsupported/looping op)
                             // -> permanently interpreter-only; tell the caller to stop
                             // asking.
-                            cache.mark_interpreter_only(&module.name, func, arity);
+                            cache.mark_interpreter_only(module, func, arity);
                             return LeafJitOutcome::InterpreterOnly;
                         }
                     }
@@ -13290,7 +13389,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             if LAST_RUN_BAILED.with(|b| b.get()) {
                 {
                     let mut cache = self.cache.borrow_mut();
-                    demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
+                    demote_recursion_set(&mut cache, module, func, arity, &scc_group);
                 }
                 if owned_module.is_some() {
                     for (i, arg) in saved_args.iter().enumerate() {
@@ -13321,8 +13420,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // shares one counter and the whole set demotes together.
             if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
                 let counter_key = match scc_group.first() {
-                    Some((n, a)) => cache_key(&module.name, n, *a),
-                    None => cache_key(&module.name, func, arity),
+                    Some((n, a)) => cache_key(module, n, *a),
+                    None => cache_key(module, func, arity),
                 };
                 let demote = {
                     let mut counts = self.deopt_counts.borrow_mut();
@@ -13332,7 +13431,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 };
                 if demote {
                     let mut cache = self.cache.borrow_mut();
-                    demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
+                    demote_recursion_set(&mut cache, module, func, arity, &scc_group);
                 }
             }
             return outcome;
@@ -13420,7 +13519,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // stable -- no recompile/re-demote thrash.) Sound: the interpreter is
         // always a correct executor of the leaf.
         if LAST_RUN_DEOPTED.with(|d| d.get()) {
-            let key = cache_key(&module.name, func, arity);
+            let key = cache_key(module, func, arity);
             let demote = {
                 let mut counts = self.deopt_counts.borrow_mut();
                 let c = counts.entry(key.clone()).or_insert(0);
@@ -13429,8 +13528,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             };
             if demote {
                 let mut cache = self.cache.borrow_mut();
-                cache.retire(&key);
-                cache.mark_interpreter_only(&module.name, func, arity);
+                cache.retire_key(&key);
+                cache.mark_interpreter_only(module, func, arity);
             }
         }
         outcome
@@ -13486,7 +13585,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             Finish(LeafJitOutcome),
         }
 
-        let key = cache_key(&module.name, func, arity);
+        let key = cache_key(module, func, arity);
         let plan = {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
@@ -13518,11 +13617,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     match compiled {
                         Ok(compiled) => {
                             insert_compiled_with_siblings(
-                                &mut cache,
-                                &module.name,
-                                func,
-                                arity,
-                                compiled,
+                                &mut cache, module, func, arity, compiled,
                             );
                             match cache.compiled.get(&key) {
                                 Some(c) if c.process_aware => {
@@ -13584,8 +13679,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
         if LAST_RUN_DEOPTED.with(|d| d.get()) {
             let mut cache = self.cache.borrow_mut();
-            cache.retire(&key);
-            cache.mark_interpreter_only(&module.name, func, arity);
+            cache.retire_key(&key);
+            cache.mark_interpreter_only(module, func, arity);
         }
 
         outcome
@@ -13604,7 +13699,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
         self.sync_epoch(code_load_epoch);
-        let key = cache_key(&module.name, &state.function, state.arity);
+        let key = cache_key(module, &state.function, state.arity);
         let (code_ptr, scc_group) = {
             let cache = self.cache.borrow();
             let JitCacheLookup::Compiled(c) = cache.lookup(&key) else {
@@ -13673,7 +13768,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 let mut cache = self.cache.borrow_mut();
                 demote_recursion_set(
                     &mut cache,
-                    &module.name,
+                    module,
                     &resume_ref.function,
                     resume_ref.arity,
                     &scc_group,
@@ -13684,8 +13779,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
             if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
                 let counter_key = match scc_group.first() {
-                    Some((n, a)) => cache_key(&module.name, n, *a),
-                    None => cache_key(&module.name, &resume_ref.function, resume_ref.arity),
+                    Some((n, a)) => cache_key(module, n, *a),
+                    None => cache_key(module, &resume_ref.function, resume_ref.arity),
                 };
                 let demote = {
                     let mut counts = self.deopt_counts.borrow_mut();
@@ -13697,7 +13792,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let mut cache = self.cache.borrow_mut();
                     demote_recursion_set(
                         &mut cache,
-                        &module.name,
+                        module,
                         &resume_ref.function,
                         resume_ref.arity,
                         &scc_group,
@@ -14907,9 +15002,15 @@ mod tests {
 
         let m: erly_symbols::Atom = "my_mod".parse().expect("valid atom");
         let m_idx = AtomIndex::pack(m, 1, 0);
+        let module = DreamModule::with_defaults(
+            m_idx,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
 
-        let key_a = cache_key(&m_idx, &idx_a, 2);
-        let key_b = cache_key(&m_idx, &idx_b, 2);
+        let key_a = cache_key(&module, &idx_a, 2);
+        let key_b = cache_key(&module, &idx_b, 2);
 
         assert_eq!(
             key_a, key_b,
@@ -14920,16 +15021,16 @@ mod tests {
         // Verify HashMap deduplication: inserting under idx_a and looking up
         // under idx_b must find the same entry.
         let mut map: HashMap<CacheKey, &'static str> = HashMap::new();
-        map.insert(cache_key(&m_idx, &idx_a, 2), "compiled");
+        map.insert(cache_key(&module, &idx_a, 2), "compiled");
         assert_eq!(
-            map.get(&cache_key(&m_idx, &idx_b, 2)).copied(),
+            map.get(&cache_key(&module, &idx_b, 2)).copied(),
             Some("compiled"),
             "lookup under different-packed-bits AtomIndex must hit the same entry"
         );
 
         // Different arity still misses.
         assert!(
-            !map.contains_key(&cache_key(&m_idx, &idx_b, 3)),
+            !map.contains_key(&cache_key(&module, &idx_b, 3)),
             "different arity must not collide"
         );
     }
@@ -14946,10 +15047,22 @@ mod tests {
         let mod_b: erly_symbols::Atom = "mod_b".parse().expect("valid");
         let mod_a_idx = AtomIndex::pack(mod_a, 1, 0);
         let mod_b_idx = AtomIndex::pack(mod_b, 1, 0);
+        let module_a = DreamModule::with_defaults(
+            mod_a_idx,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let module_b = DreamModule::with_defaults(
+            mod_b_idx,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
 
         assert_ne!(
-            cache_key(&mod_a_idx, &func_idx, 1),
-            cache_key(&mod_b_idx, &func_idx, 1),
+            cache_key(&module_a, &func_idx, 1),
+            cache_key(&module_b, &func_idx, 1),
             "same function/arity in different modules must not collide"
         );
     }
@@ -14967,11 +15080,73 @@ mod tests {
 
         let m: erly_symbols::Atom = "m".parse().expect("valid");
         let m_idx = AtomIndex::pack(m, 1, 0);
+        let module = DreamModule::with_defaults(
+            m_idx,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
 
         assert_ne!(
-            cache_key(&m_idx, &idx_foo, 1),
-            cache_key(&m_idx, &idx_bar, 1),
+            cache_key(&module, &idx_foo, 1),
+            cache_key(&module, &idx_bar, 1),
             "different atoms must produce different cache keys"
+        );
+    }
+
+    #[test]
+    fn cache_key_distinguishes_synthetic_generations_but_preserves_clones() {
+        let module_name = atom_index("synthetic_generation_target");
+        let function = atom_index("version");
+        let first = DreamModule::with_defaults(
+            module_name.clone(),
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let first_clone = first.clone();
+        let second = DreamModule::with_defaults(
+            module_name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+
+        assert_eq!(
+            cache_key(&first, &function, 0),
+            cache_key(&first_clone, &function, 0)
+        );
+        assert_ne!(
+            cache_key(&first, &function, 0),
+            cache_key(&second, &function, 0)
+        );
+    }
+
+    #[test]
+    fn raw_beam_cache_identity_is_exact_and_same_bytes_are_reusable() {
+        let atoms = AtomTable::default();
+        let bif = BifTable::new();
+        let lower_fixture = |name| {
+            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                .unwrap_or_else(|error| panic!("parse {name}: {error}"));
+            lower(&repr, &TableLowerer(&atoms), &bif)
+                .unwrap_or_else(|error| panic!("lower {name}: {error}"))
+        };
+
+        let first = lower_fixture("delete_reload_target");
+        let same_bytes = lower_fixture("delete_reload_target");
+        let changed = lower_fixture("delete_reload_target_v2");
+        let version = atoms.intern("version").expect("intern version");
+
+        assert_eq!(
+            cache_key(&first, &version, 0),
+            cache_key(&same_bytes, &version, 0),
+            "independent module objects lowered from identical complete raw bytes may share code",
+        );
+        assert_ne!(
+            cache_key(&first, &version, 0),
+            cache_key(&changed, &version, 0),
+            "different complete raw BEAM inputs must not share native code",
         );
     }
 

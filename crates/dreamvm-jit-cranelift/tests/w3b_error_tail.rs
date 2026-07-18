@@ -60,8 +60,8 @@ fn assert_admits_and_matches(
         "{func:?}/1({args:?}): JIT must equal interpreter"
     );
     assert!(
-        cache.get_compiled(&module.name, func, 1).is_some()
-            && !cache.is_interpreter_only(&module.name, func, 1),
+        cache.get_compiled(module, func, 1).is_some()
+            && !cache.is_interpreter_only(module, func, 1),
         "{func:?}/1 must be JIT-compiled (W3b admission): the differential is only \
          meaningful when the JIT side compiled"
     );
@@ -99,8 +99,8 @@ fn assert_admits_and_both_raise(
         "{func:?}/1({args:?}): JIT (deopt-to-interp) must raise, got {jit:?}"
     );
     assert!(
-        cache.get_compiled(&module.name, func, 1).is_some()
-            && !cache.is_interpreter_only(&module.name, func, 1),
+        cache.get_compiled(module, func, 1).is_some()
+            && !cache.is_interpreter_only(module, func, 1),
         "{func:?}/1 must be JIT-compiled despite the error tail (W3b admission)"
     );
 }

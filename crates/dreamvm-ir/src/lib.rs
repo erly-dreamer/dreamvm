@@ -24,6 +24,7 @@
 mod lower;
 mod type_facts;
 
+pub use dreamvm_loader::BeamSourceIdentity;
 pub use lower::lower;
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
@@ -2834,30 +2835,57 @@ impl BsConstructSegment {
 // DreamModule
 // ---------------------------------------------------------------------------
 
-/// Per-module reflection metadata not used by dispatch.
+/// Process-local identity for a hand-built module generation.
+///
+/// Synthetic modules have no canonical byte stream, so they cannot use a
+/// [`dreamvm_loader::RawBeamSha256`] or enter a persistent artifact key. This
+/// token distinguishes independently-built synthetic generations in runtime
+/// caches. Cloning a [`DreamModule`] preserves the token because the clone is
+/// another owner of the same logical code generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SyntheticModuleGeneration(std::num::NonZeroU64);
+
+impl SyntheticModuleGeneration {
+    fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let value = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .expect("synthetic module generation identity exhausted");
+        Self(std::num::NonZeroU64::new(value).expect("generation starts at one"))
+    }
+}
+
+impl Default for SyntheticModuleGeneration {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+/// Per-module cold provenance and reflection metadata.
 ///
 /// Carries the data that `erlang:get_module_info(M, Key)` returns and that
-/// nothing on the hot dispatch path touches. Lives alongside the IR in
-/// [`DreamModule`] so it travels with the module wherever the loader
-/// places it (the dispatch `module_table`, the code-server's `ModuleEntry`,
-/// embedded preload fixtures) -- a single source of truth for reflection.
-///
-/// Default values mean "not preserved": the module was constructed
-/// without a loader pass (e.g. in unit tests synthesising a `DreamModule`
-/// by hand), so reflection callers get empty/zero answers. Real loads
-/// from `.beam` files populate every field via [`lower`].
-///
-/// Why a sub-struct and not flat fields on `DreamModule`: 60+ test sites
-/// construct `DreamModule` by struct literal; collecting reflection into
-/// one [`Default`]-able sub-struct lets each call site add a single
-/// `metadata: ModuleMetadata::default()` line instead of touching every
-/// reflection field.
-#[derive(Debug, Clone, Default)]
+/// nothing on the hot dispatch path touches. It travels with the module
+/// wherever the loader places it, providing one source of truth for
+/// reflection. Default values mean "not preserved": the module was built
+/// without a loader pass, while real `.beam` loads populate every field via
+/// [`lower`].
+#[derive(Debug, Clone)]
 pub struct ModuleMetadata {
     /// Identity of the exact raw `.beam` input, or `Synthetic` for modules
     /// constructed without a loader pass. This is cold artifact provenance;
     /// it is not part of OTP module reflection and remains distinct from MD5.
-    pub source_identity: dreamvm_loader::BeamSourceIdentity,
+    pub source_identity: BeamSourceIdentity,
+    /// Process-local discriminator used only when `source_identity` is
+    /// [`BeamSourceIdentity::Synthetic`].
+    ///
+    /// Raw modules are identified by their exact complete-input SHA-256 and
+    /// ignore this field. This value is runtime cache identity only: it must
+    /// never be serialized or substituted for persistent artifact provenance.
+    pub synthetic_generation: SyntheticModuleGeneration,
     /// Exported functions (the subset of [`DreamModule::functions`] that
     /// the `.beam` `ExpT` chunk lists). Preserves chunk order, which is
     /// what OTP's `module_info(exports)` returns.
@@ -2877,6 +2905,19 @@ pub struct ModuleMetadata {
     /// "not preserved" -- distinct from the all-zero hash a 0-byte
     /// chunk would emit (which never happens for a real `.beam`).
     pub md5: [u8; 16],
+}
+
+impl Default for ModuleMetadata {
+    fn default() -> Self {
+        Self {
+            source_identity: BeamSourceIdentity::Synthetic,
+            synthetic_generation: SyntheticModuleGeneration::fresh(),
+            exports: Vec::new(),
+            attributes: None,
+            compile: None,
+            md5: [0; 16],
+        }
+    }
 }
 
 /// The post-lowering in-memory module.

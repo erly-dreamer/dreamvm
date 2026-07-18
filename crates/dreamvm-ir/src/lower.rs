@@ -274,6 +274,9 @@ pub fn lower(
 
     let metadata = ModuleMetadata {
         source_identity: module.source_identity,
+        // Ignored for raw modules. Keeping one initialized makes the metadata
+        // structurally valid if a hand-built ModuleRepr uses Synthetic.
+        synthetic_generation: crate::SyntheticModuleGeneration::default(),
         exports,
         attributes,
         compile,

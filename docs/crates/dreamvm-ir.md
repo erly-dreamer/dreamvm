@@ -125,10 +125,14 @@ empty.
 `ModuleMetadata` carries the exports, attributes, compile information, OTP MD5,
 and cold `BeamSourceIdentity`. Lowering copies raw source identity verbatim;
 `DreamModule::with_defaults` and other hand-built modules remain explicitly
-`Synthetic`. Source identity is artifact provenance, not an OTP reflection
-field, and is semantically separate from the module MD5. Exports are emitted in
-function-definition order, matching OTP's runtime function table rather than
-the on-disk `ExpT` order.
+`Synthetic`. Each synthetic construction also receives a process-local
+`SyntheticModuleGeneration`: cloning a module preserves the discriminator,
+while constructing a new module receives a fresh one. Runtime caches use it to
+separate synthetic generations, but it is never serialized or accepted as
+persistent artifact identity. Source identity is artifact provenance, not an
+OTP reflection field, and is semantically separate from the module MD5.
+Exports are emitted in function-definition order, matching OTP's runtime
+function table rather than the on-disk `ExpT` order.
 
 `LineMap` stores only source-location changes. The module's own source is
 reported as `<module>.erl`, while named files from the line chunk retain their

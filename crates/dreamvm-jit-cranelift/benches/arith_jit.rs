@@ -138,11 +138,11 @@ fn bench_arith_add_jit(c: &mut Criterion) {
     // silently time the interpreter under the `arith_add_jit` label, so fail
     // loudly instead.
     assert!(
-        cache.get_compiled(&module.name, &add_atom, 2).is_some(),
+        cache.get_compiled(&module, &add_atom, 2).is_some(),
         "arith:add/2 must be JIT-compiled before timing the JIT bench"
     );
     assert!(
-        !cache.is_interpreter_only(&module.name, &add_atom, 2),
+        !cache.is_interpreter_only(&module, &add_atom, 2),
         "arith:add/2 must not have fallen back to interpreter-only"
     );
 
@@ -305,8 +305,8 @@ fn bench_cmp_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module.name, &cmp, 2).is_some()
-                && !cache.is_interpreter_only(&module.name, &cmp, 2),
+            cache.get_compiled(&module, &cmp, 2).is_some()
+                && !cache.is_interpreter_only(&module, &cmp, 2),
             "cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -423,8 +423,8 @@ fn bench_bif_cmp_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module.name, &cmp, 2).is_some()
-                && !cache.is_interpreter_only(&module.name, &cmp, 2),
+            cache.get_compiled(&module, &cmp, 2).is_some()
+                && !cache.is_interpreter_only(&module, &cmp, 2),
             "bif_cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -481,8 +481,8 @@ fn bench_chain(c: &mut Criterion) {
             &bif_table,
         );
         assert!(
-            cache.get_compiled(&module.name, &chain, 2).is_some()
-                && !cache.is_interpreter_only(&module.name, &chain, 2),
+            cache.get_compiled(&module, &chain, 2).is_some()
+                && !cache.is_interpreter_only(&module, &chain, 2),
             "chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
         );
         group.bench_function(format!("n{n}/jit"), |b| {
@@ -545,8 +545,8 @@ fn bench_count_loop(c: &mut Criterion) {
         &bif_table,
     );
     assert!(
-        cache.get_compiled(&module.name, &run, 2).is_some()
-            && !cache.is_interpreter_only(&module.name, &run, 2),
+        cache.get_compiled(&module, &run, 2).is_some()
+            && !cache.is_interpreter_only(&module, &run, 2),
         "gc_stress:run/2 must JIT-compile as a native loop"
     );
     group.bench_function("n100k/jit", |b| {
@@ -607,8 +607,8 @@ fn bench_lattice_loop(c: &mut Criterion) {
     );
     let after = lattice_activations();
     assert!(
-        cache.get_compiled(&module.name, &run, 2).is_some()
-            && !cache.is_interpreter_only(&module.name, &run, 2),
+        cache.get_compiled(&module, &run, 2).is_some()
+            && !cache.is_interpreter_only(&module, &run, 2),
         "lattice_loop:run/2 must JIT-compile as a native loop"
     );
     assert!(

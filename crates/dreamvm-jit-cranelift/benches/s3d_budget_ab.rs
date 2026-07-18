@@ -175,7 +175,7 @@ fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &Bif
         bif,
     );
     assert!(
-        cache.get_compiled(&module.name, &outer, 0).is_some(),
+        cache.get_compiled(module, &outer, 0).is_some(),
         "outer/0 must compile (native-call or inline depending on env) -- else the \
          JIT leg is not measuring what it claims"
     );

@@ -97,7 +97,11 @@ an artifact and is not a public capability. Shared Cranelift declaration,
 definition, and lowering are now backend-neutral; JIT builder setup,
 finalization, pointer extraction, poison handling, dispatch, and invocation
 remain in the JIT adapter. The next AOT slice removes the audited process
-addresses from the emitted-code contract. Deterministic artifact-local
+addresses from the emitted-code contract. Runtime JIT state now uses exact raw
+source identity or a process-local synthetic discriminator, and only the live
+generation may publish through the current-code MFA dispatch slot; committed
+old/current real-BEAM coverage pins concurrent post-reload warming.
+Deterministic artifact-local
 definition names now use the exact artifact digest, entry label, and typed
 role, while JIT reload keeps a separate process namespace. The remaining
 symbol-graph decision is exact: S3d local-native call-outs and recursion-SCC

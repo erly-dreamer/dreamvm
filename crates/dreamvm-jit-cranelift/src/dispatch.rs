@@ -33,6 +33,13 @@
 //! native entry can be installed. The field makes install/replace/retire
 //! auditable and is asserted by the dispatch tests.
 //!
+//! A slot is deliberately generation-neutral at the module level because it
+//! resolves external calls to current code. The local JIT cache separately
+//! keys exact raw/synthetic generations. Only a body matching the live module
+//! table may install into the MFA slot; old-frame compilation remains local.
+//! Retirement uses compare-and-clear on the exact installed pointer so old
+//! activity cannot erase a newer current entry.
+//!
 //! # Lifetime invariant
 //!
 //! A [`DispatchTable`] never removes a slot -- retirement and epoch clears
@@ -146,8 +153,20 @@ impl DispatchSlot {
 
     /// Return the slot to the interpreter trampoline without touching its
     /// generation (a same-generation retirement, e.g. deopt demotion).
-    pub fn clear_entry(&self) {
+    fn clear_entry(&self) {
         self.entry.store(trampoline_addr(), Ordering::Release);
+    }
+
+    /// Return the slot to the trampoline only when it still contains
+    /// `code_ptr`. Old and current module generations share this MFA slot, so
+    /// retiring an old body must not erase a newer body's installation.
+    fn clear_entry_if(&self, code_ptr: *const u8) {
+        let _ = self.entry.compare_exchange(
+            code_ptr as usize as u64,
+            trampoline_addr(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// The code generation of the current contents.
@@ -166,8 +185,8 @@ impl DispatchSlot {
     }
 }
 
-/// The per-hook table of dispatch slots, keyed like the `JitCache`
-/// (`(module, function, arity)`).
+/// The per-hook table of current-code dispatch slots, keyed by
+/// `(module, function, arity)`.
 ///
 /// Slots are created on first reference (a caller compile or a callee
 /// install) and never removed -- see the module-level lifetime invariant.
@@ -207,12 +226,10 @@ impl DispatchTable {
         self.slots.get(key)
     }
 
-    /// Return `key`'s slot (if it exists) to the trampoline without touching
-    /// its generation -- the same-generation retirement used by deopt
-    /// demotion, paired with `JitCache::retire`.
-    pub fn clear_entry(&self, key: &(AtomIndex, AtomIndex, u32)) {
+    /// Clear `key` only if its slot still points at `code_ptr`.
+    pub(crate) fn clear_entry_if(&self, key: &(AtomIndex, AtomIndex, u32), code_ptr: *const u8) {
         if let Some(slot) = self.slots.get(key) {
-            slot.clear_entry();
+            slot.clear_entry_if(code_ptr);
         }
     }
 
@@ -242,5 +259,41 @@ impl DispatchTable {
     /// True when no slot has been referenced yet.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_ptr_a() -> u8 {
+        1
+    }
+    fn code_ptr_b() -> u8 {
+        2
+    }
+
+    #[test]
+    fn compare_clear_cannot_retire_a_different_generation() {
+        let slot = DispatchSlot::new(7);
+        let old = code_ptr_a as *const () as *const u8;
+        let current = code_ptr_b as *const () as *const u8;
+
+        slot.install(old, 7);
+        slot.install(current, 8);
+        slot.clear_entry_if(old);
+        assert!(!slot.is_trampoline(), "old retirement erased current code");
+        assert_eq!(slot.generation(), 8, "failed clear changed generation");
+
+        slot.clear_entry_if(current);
+        assert!(
+            slot.is_trampoline(),
+            "current retirement did not clear its entry"
+        );
+        assert_eq!(
+            slot.generation(),
+            8,
+            "same-generation retirement must preserve the audit generation",
+        );
     }
 }

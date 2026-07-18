@@ -5,6 +5,7 @@
 %% call version/0 again. Keeping both generations committed makes the tests
 %% independent of an Erlang compiler at runtime.
 -module(delete_reload_target).
--export([version/0]).
+-export([run/0, version/0]).
 
+run() -> version().
 version() -> 1.

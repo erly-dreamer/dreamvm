@@ -29,6 +29,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{
     DispatchTable, ExtView, JitCache, JitCompiler, dispatch_trampoline_hits, execute_jit,
+    run_or_interpret,
 };
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
@@ -257,11 +258,20 @@ fn retire_returns_slot_to_trampoline() {
 
     let (bmod_ir, bmod, bval) = callee_module(&table, 42);
     let key = (bmod.clone(), bval.clone(), 0);
-    let b_compiled = compiler
-        .compile_function(&bmod_ir, bval.clone(), 0)
-        .expect("compile slot_bmod:bval/0");
-    let b_code_ptr = b_compiled.code_ptr;
-    cache.compiled.insert(key.clone(), b_compiled);
+    run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &bmod_ir,
+        bval.clone(),
+        0,
+        &[],
+        &bif,
+    )
+    .expect("compile and run slot_bmod:bval/0");
+    let b_code_ptr = cache
+        .get_compiled(&bmod_ir, &bval, 0)
+        .expect("callee cached")
+        .code_ptr;
 
     let (amod, acall) = caller_module(&table, &bmod, &bval, true);
     let a_compiled = compiler
@@ -284,7 +294,7 @@ fn retire_returns_slot_to_trampoline() {
     // Demote the callee through the production path. The slot must return to
     // the trampoline in the same step (and the graveyard keeps the retired
     // entry's literals alive for any still-running caller).
-    cache.retire(&key);
+    cache.retire(&bmod_ir, &bval, 0);
     let slot = cache
         .dispatch
         .get(&key)

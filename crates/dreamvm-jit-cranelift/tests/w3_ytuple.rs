@@ -67,8 +67,8 @@ fn assert_admits_and_matches(
         "{func:?}/{arity}({args:?}): JIT must equal interpreter"
     );
     assert!(
-        cache.get_compiled(&module.name, func, arity).is_some()
-            && !cache.is_interpreter_only(&module.name, func, arity),
+        cache.get_compiled(module, func, arity).is_some()
+            && !cache.is_interpreter_only(module, func, arity),
         "{func:?}/{arity} must be JIT-compiled (W3 admission): the differential is \
          only meaningful when the JIT side compiled"
     );
@@ -226,7 +226,7 @@ fn w3_swap_with_y_operands_matches_interpreter() {
     assert_eq!(interp, Term::int(22), "X<->Y swap returns B");
     assert_eq!(jit, interp, "JIT X<->Y swap must match interpreter");
     assert!(
-        cache.get_compiled(&m.name, &f, 2).is_some() && !cache.is_interpreter_only(&m.name, &f, 2),
+        cache.get_compiled(&m, &f, 2).is_some() && !cache.is_interpreter_only(&m, &f, 2),
         "swap with a Y operand must be JIT-compiled (W3)"
     );
 
@@ -251,7 +251,7 @@ fn w3_swap_with_y_operands_matches_interpreter() {
     assert_eq!(interp, Term::int(11), "Y<->Y swap returns A");
     assert_eq!(jit, interp, "JIT Y<->Y swap must match interpreter");
     assert!(
-        cache.get_compiled(&m.name, &f, 2).is_some() && !cache.is_interpreter_only(&m.name, &f, 2),
+        cache.get_compiled(&m, &f, 2).is_some() && !cache.is_interpreter_only(&m, &f, 2),
         "Y<->Y swap must be JIT-compiled (W3)"
     );
 }

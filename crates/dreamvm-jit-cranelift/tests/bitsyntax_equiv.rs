@@ -82,14 +82,14 @@ fn assert_equiv(
 
     if expect_compiled {
         assert!(
-            cache.get_compiled(&module.name, func, 2).is_some()
-                && !cache.is_interpreter_only(&module.name, func, 2),
+            cache.get_compiled(module, func, 2).is_some()
+                && !cache.is_interpreter_only(module, func, 2),
             "{func:?}/2 must be JIT-compiled (not interpreter-only): the \
              differential is only meaningful when the JIT side compiled"
         );
     } else {
         assert!(
-            cache.is_interpreter_only(&module.name, func, 2),
+            cache.is_interpreter_only(module, func, 2),
             "{func:?}/2 must be rejected (interpreter-only): it carries an \
              opcode the JIT does not admit, so it must deopt cleanly"
         );

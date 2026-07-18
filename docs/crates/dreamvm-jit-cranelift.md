@@ -147,11 +147,29 @@ testing control, not as a stable application configuration API.
 
 ### Cache and invalidation
 
-Compiled functions are keyed by module, function, and arity. Each hook tracks
-hotness before compiling and demotes a function or recursive group to
-interpreter-only after repeated runtime deoptimizations. Cross-module targets
-that are not warm yet receive a small retry window rather than permanent
-demotion.
+Compiled functions, hotness, interpreter-only decisions, and deopt counters
+are keyed by exact module generation plus function and arity. A raw module's
+generation is the SHA-256 of its complete `.beam` input. Independently lowered
+objects from identical bytes may reuse a body: generated code does not retain
+the compiling `DreamModule` address, per-call `ShimCtx` supplies the executing
+module, and every embedded literal/table allocation is owned by the retained
+`CompiledFunction`. A hand-built synthetic module instead receives a fresh
+process-local discriminator; cloning preserves it, while a new construction
+does not. Synthetic discriminators are never serialized or used as artifact
+identity.
+
+Old and current generations may therefore warm concurrently after a reload
+without satisfying each other's cache lookup. The per-MFA dispatch slot remains
+the current-code external resolution point: only an entry matching the live
+module table may seed or install it, and retiring an old entry compare-clears
+the slot only when it still contains that entry's exact pointer. Local calls
+from an old frame continue to use that frame's exact generation; external calls
+resolve current code through the module table and slot.
+
+Each hook tracks hotness before compiling and demotes a function or recursive
+group to interpreter-only after repeated runtime deoptimizations.
+Cross-module targets that are not warm yet receive a small retry window rather
+than permanent demotion.
 
 Every VM owns a `CodeLoadEpoch`. A hook clears its compiled, hotness, and deopt
 state when it observes a different VM identity or a newer epoch. Embedded
@@ -166,7 +184,7 @@ call-outs -- helper functions its native body reaches through a baked `FuncId`
 own literals as raw `*const Term`. The SCC's machine code dereferences those
 pins directly, so a call-out's `CompiledFunction` must outlive the code that
 calls it. INVARIANT: `insert_compiled_with_siblings` drains only true SCC
-*members* (those in `scc_group`) into their own per-`(module, function, arity)`
+*members* (those in `scc_group`) into their own per-generation function
 cache entries; non-member call-outs stay owned by the SCC entry's
 `_native_callees`. Draining a call-out into a per-MFA key is a use-after-free
 waiting to happen: two SCCs that share a call-out target (or a standalone leaf

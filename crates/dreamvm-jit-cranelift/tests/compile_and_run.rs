@@ -816,11 +816,11 @@ fn factorial_compiles_in_recursion_mode_and_matches_interpreter() {
     // fact/1 now compiles in recursion mode -- it is in the compiled cache and
     // NOT marked interpreter-only.
     assert!(
-        !cache.is_interpreter_only(&module.name, &fact_atom, 1),
+        !cache.is_interpreter_only(&module, &fact_atom, 1),
         "factorial/1 compiles in recursion mode, not interpreter-only"
     );
     let compiled = cache
-        .get_compiled(&module.name, &fact_atom, 1)
+        .get_compiled(&module, &fact_atom, 1)
         .expect("factorial/1 must appear in the compiled cache (recursion mode)");
     assert!(
         compiled.recursive,
@@ -925,11 +925,11 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
         );
         assert_eq!(jit, input, "copy(len={len}) is identity");
         assert!(
-            cache.get_compiled(&module.name, &copy, 1).is_some(),
+            cache.get_compiled(&module, &copy, 1).is_some(),
             "copy/1 must JIT-compile in recursion mode (Y-register get_list/put_list)"
         );
         assert!(
-            !cache.is_interpreter_only(&module.name, &copy, 1),
+            !cache.is_interpreter_only(&module, &copy, 1),
             "copy/1 must not be marked interpreter-only"
         );
     }
@@ -985,11 +985,11 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
 
         assert_eq!(jit, interp, "JIT sieve ({case}) must equal the interpreter");
         assert!(
-            cache.get_compiled(&module.name, &sieve, 1).is_some(),
+            cache.get_compiled(&module, &sieve, 1).is_some(),
             "sieve/1 must JIT-compile in recursion mode with the helper call-out"
         );
         assert!(
-            !cache.is_interpreter_only(&module.name, &sieve, 1),
+            !cache.is_interpreter_only(&module, &sieve, 1),
             "sieve/1 must not be marked interpreter-only"
         );
     }
@@ -1038,7 +1038,7 @@ fn recursion_mode_fib_activates_segment_lattice() {
 
     assert_eq!(jit, Term::int(144), "fib(12) sanity check");
     assert!(
-        cache.get_compiled(&module.name, &fib, 1).is_some(),
+        cache.get_compiled(&module, &fib, 1).is_some(),
         "fib/1 must compile in recursion mode"
     );
     assert!(
@@ -1140,7 +1140,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
         "allocate-deopt must flush raw X values before interpreter resume"
     );
     assert!(
-        cache.get_compiled(&module.name, &f, 1).is_some(),
+        cache.get_compiled(&module, &f, 1).is_some(),
         "the recursion function should compile before taking the allocate deopt"
     );
 }
@@ -1278,9 +1278,7 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
 
     // The SCC {ev, od} is registered: both members compiled + recursive, and the
     // scc_group lists both (entry first).
-    let ev_c = cache
-        .get_compiled(&module.name, &ev, 1)
-        .expect("ev compiled");
+    let ev_c = cache.get_compiled(&module, &ev, 1).expect("ev compiled");
     assert!(ev_c.recursive, "ev is a recursion-mode compile");
     assert_eq!(ev_c.scc_group.len(), 2, "ev's SCC has two members");
     assert_eq!(ev_c.scc_group[0], (ev.clone(), 1), "entry (ev) is first");
@@ -1289,7 +1287,7 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
         "od is a member of ev's SCC"
     );
     assert!(
-        cache.get_compiled(&module.name, &od, 1).is_some(),
+        cache.get_compiled(&module, &od, 1).is_some(),
         "od (a non-head member) was registered by the ev compile -- no recompile needed"
     );
     // A direct call to the sibling `od` resolves against the cached SCC.
@@ -1326,9 +1324,7 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
         .expect("JIT ta");
         assert_eq!(jit, interp, "JIT ta({n}) (3-cycle) must match interp");
     }
-    let ta_c = cache3
-        .get_compiled(&module.name, &ta, 1)
-        .expect("ta compiled");
+    let ta_c = cache3.get_compiled(&module, &ta, 1).expect("ta compiled");
     assert_eq!(ta_c.scc_group.len(), 3, "ta's SCC has three members");
 
     // Mixed self + cross SCC (fib-like): mf self-calls AND cross-calls mg.
@@ -1351,9 +1347,7 @@ fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
             "JIT mf({n}) (mixed self+cross) must match interp"
         );
     }
-    let mf_c = cachem
-        .get_compiled(&module.name, &mf, 1)
-        .expect("mf compiled");
+    let mf_c = cachem.get_compiled(&module, &mf, 1).expect("mf compiled");
     assert_eq!(
         mf_c.scc_group.len(),
         2,
@@ -1444,7 +1438,7 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
 
     // First call: arith:add/2 is not yet known.
     assert!(
-        !cache.is_known(&arith_module.name, &add_atom, 2),
+        !cache.is_known(&arith_module, &add_atom, 2),
         "initially not known"
     );
 
@@ -1461,13 +1455,11 @@ fn jit_cache_tracks_compiled_and_interpreter_only() {
 
     assert_eq!(add_result, Term::int(42), "add(10, 32) must equal 42");
     assert!(
-        cache
-            .get_compiled(&arith_module.name, &add_atom, 2)
-            .is_some(),
+        cache.get_compiled(&arith_module, &add_atom, 2).is_some(),
         "arith:add/2 must be in the compiled cache"
     );
     assert!(
-        !cache.is_interpreter_only(&arith_module.name, &add_atom, 2),
+        !cache.is_interpreter_only(&arith_module, &add_atom, 2),
         "arith:add/2 must not be interpreter-only"
     );
 
@@ -1883,11 +1875,11 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     );
 
     assert!(
-        cache.is_interpreter_only(&module.name, &func_atom, 1),
+        cache.is_interpreter_only(&module, &func_atom, 1),
         "Y-reg SelectVal function must be marked interpreter-only after failed compile"
     );
     assert!(
-        cache.get_compiled(&module.name, &func_atom, 1).is_none(),
+        cache.get_compiled(&module, &func_atom, 1).is_none(),
         "Y-reg SelectVal function must not appear in the compiled cache"
     );
 }
@@ -2438,15 +2430,15 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
         "mod_a:foo/0 must return its own body's result (1)"
     );
     assert!(
-        cache.get_compiled(&mod_a.name, &foo_atom, 0).is_some(),
+        cache.get_compiled(&mod_a, &foo_atom, 0).is_some(),
         "the compiled cache must hold a foo/0 entry for mod_a"
     );
     assert!(
-        !cache.is_interpreter_only(&mod_a.name, &foo_atom, 0),
+        !cache.is_interpreter_only(&mod_a, &foo_atom, 0),
         "mod_a:foo/0 must not be interpreter-only: that mark belongs to mod_b:foo/0"
     );
     assert!(
-        cache.is_interpreter_only(&mod_b.name, &foo_atom, 0),
+        cache.is_interpreter_only(&mod_b, &foo_atom, 0),
         "mod_b:foo/0 must remain interpreter-only"
     );
 }
@@ -2591,11 +2583,11 @@ fn s3b_self_tail_loop_jit_compiles_and_matches_interpreter() {
 
     // (a) S3b: the self-tail loop must form a region, NOT stay interpreter_only.
     assert!(
-        cache.get_compiled(&module.name, &run, 2).is_some(),
+        cache.get_compiled(&module, &run, 2).is_some(),
         "S3b: a self-tail-recursive loop must JIT-compile as a native loop"
     );
     assert!(
-        !cache.is_interpreter_only(&module.name, &run, 2),
+        !cache.is_interpreter_only(&module, &run, 2),
         "S3b: the self-tail loop must not be marked interpreter_only"
     );
     // (b) The JIT native-loop result must equal the interpreter (differential).
@@ -2637,12 +2629,12 @@ fn static_append_callext_self_tail_loop_jit_compiles() {
     let after = static_bif_callext_lowerings();
 
     assert!(
-        cache.get_compiled(&module.name, &run, 2).is_some(),
+        cache.get_compiled(&module, &run, 2).is_some(),
         "static append call_ext loop must JIT-compile"
     );
     assert!(
         !cache
-            .get_compiled(&module.name, &run, 2)
+            .get_compiled(&module, &run, 2)
             .expect("compiled static append loop")
             .ext_callable,
         "self-tail loops may yield, so they must not be native CallExt targets"
@@ -2784,7 +2776,7 @@ fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
     .expect("run_or_interpret must compute the arith leaf");
 
     assert!(
-        cache.get_compiled(&module.name, &f, 2).is_some(),
+        cache.get_compiled(&module, &f, 2).is_some(),
         "arith:{func}/2 must JIT-compile so the fixnum fast path is exercised"
     );
     assert_eq!(
@@ -2878,7 +2870,7 @@ fn leaf_lattice_activates_and_flushes_bignum_range_result() {
         "the straight-line arithmetic chain must activate the leaf lattice"
     );
     assert!(
-        cache.get_compiled(&module.name, &chain, 2).is_some(),
+        cache.get_compiled(&module, &chain, 2).is_some(),
         "chain/2 must JIT-compile so the leaf lattice is exercised"
     );
     assert_eq!(
@@ -3008,7 +3000,7 @@ fn tier2_fixnum_guard_miss_deopts_to_interpreter() {
     .expect("run_or_interpret must compute big_plus_sq (via deopt under unsafe-jit)");
 
     assert!(
-        cache.get_compiled(&module.name, &f, 2).is_some(),
+        cache.get_compiled(&module, &f, 2).is_some(),
         "big_plus_sq must JIT-compile as a leaf (the fixnum-guard miss deopts at RUNTIME)"
     );
     assert_eq!(
@@ -3054,7 +3046,7 @@ fn tier2_fixnum_is_lt_matches_interpreter() {
         .expect("run_or_interpret must compute step/1");
 
         assert!(
-            cache.get_compiled(&module.name, &step, 1).is_some(),
+            cache.get_compiled(&module, &step, 1).is_some(),
             "step/1 must JIT-compile so the is_lt fast path is exercised"
         );
         assert_eq!(
@@ -3199,7 +3191,7 @@ fn tier2_fixnum_bif2_comparisons_return_booleans() {
         .expect("run_or_interpret must compute comparison BIF");
 
         assert!(
-            cache.get_compiled(&module.name, &f, 2).is_some(),
+            cache.get_compiled(&module, &f, 2).is_some(),
             "{function_name}/2 must JIT-compile so the Bif2 comparison fast path is exercised"
         );
         assert_eq!(
@@ -3238,7 +3230,7 @@ fn tier2_fixnum_bif2_comparison_deopts_on_float_operand() {
     .expect("run_or_interpret must compute mixed numeric comparison");
 
     assert!(
-        cache.get_compiled(&module.name, &f, 2).is_some(),
+        cache.get_compiled(&module, &f, 2).is_some(),
         "lt_float/2 must JIT-compile so the runtime specialization miss is exercised"
     );
     assert_eq!(
@@ -3550,7 +3542,7 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
     .expect("run_or_interpret lattice_loop:sum/3");
 
     assert!(
-        cache.get_compiled(&module.name, &sum, 3).is_some(),
+        cache.get_compiled(&module, &sum, 3).is_some(),
         "the self-tail loop must JIT-compile (the lattice is active)"
     );
     assert_eq!(
@@ -3796,7 +3788,7 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
                 "{name}({x}, {y}): JIT native bitwise must equal interpreter"
             );
             assert!(
-                cache.get_compiled(&module.name, &f, 2).is_some(),
+                cache.get_compiled(&module, &f, 2).is_some(),
                 "{name}/2 must be JIT-compiled so the native bitwise path is exercised"
             );
         }

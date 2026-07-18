@@ -100,12 +100,12 @@ fn assert_jit_matches_interp(
     // back to the interpreter and the test would degrade to interp-vs-interp,
     // passing while the JIT codegen was broken.
     assert!(
-        cache.get_compiled(&module.name, &func, arity).is_some(),
+        cache.get_compiled(module, &func, arity).is_some(),
         "function must be JIT-compiled (not interpreter-only): the equivalence \
          check is only meaningful when the JIT side actually compiled"
     );
     assert!(
-        !cache.is_interpreter_only(&module.name, &func, arity),
+        !cache.is_interpreter_only(module, &func, arity),
         "function must not be marked interpreter-only"
     );
 
@@ -2546,11 +2546,11 @@ fn recursion_mode_list_walker_matches_interpreter() {
     .expect("run_or_interpret must produce a result");
 
     assert!(
-        !cache.is_interpreter_only(&module.name, &rec, 1),
+        !cache.is_interpreter_only(&module, &rec, 1),
         "a self-recursive head compiles in recursion mode, not interpreter-only"
     );
     let compiled = cache
-        .get_compiled(&module.name, &rec, 1)
+        .get_compiled(&module, &rec, 1)
         .expect("a self-recursive head must be compiled in recursion mode");
     assert!(
         compiled.recursive,
@@ -2642,7 +2642,7 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
     .expect("run_or_interpret must produce a result");
 
     assert!(
-        cache.is_interpreter_only(&module.name, &head, 1),
+        cache.is_interpreter_only(&module, &head, 1),
         "a region with a non-inlinable callee must be rejected whole (interpreter-only)"
     );
     assert_eq!(jit, interp);
@@ -3739,7 +3739,7 @@ fn assert_interp_only_and_matches(
     )
     .expect("run_or_interpret must produce a result");
     assert!(
-        cache.is_interpreter_only(&module.name, &func, arity),
+        cache.is_interpreter_only(module, &func, arity),
         "function must be marked interpreter-only (the unsound case stays on deopt)"
     );
     assert_eq!(

@@ -471,8 +471,11 @@ flake means the isolation is incomplete.
   native ABI, exact deterministic artifact key, target boundary, and inert
   static descriptors. Shared Cranelift lowering is backend-neutral while JIT
   finalization and executable-pointer ownership remain in the JIT adapter.
-  Next, replace every embedded literal, table, epoch, dispatch-slot, and helper
-  address with generation-bound contexts. Deterministic artifact-local symbols
+  Runtime JIT state is generation-specific: exact raw source identity or a
+  process-local synthetic discriminator separates old and current bodies, and
+  only current code may publish through an MFA dispatch slot. Next, replace
+  every embedded literal, table, epoch, dispatch-slot, and helper address with
+  generation-bound contexts. Deterministic artifact-local symbols
   now use the exact artifact digest, entry label, and typed role; the JIT keeps
   a separate reload namespace. Close the two remaining earlier-batch local
   edges (S3d callees and SCC non-member call-outs) inside the per-module object

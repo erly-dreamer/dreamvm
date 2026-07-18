@@ -33557,6 +33557,7 @@ mod tests {
 
         let metadata = ModuleMetadata {
             source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
+            synthetic_generation: dreamvm_ir::SyntheticModuleGeneration::default(),
             exports,
             attributes,
             compile: None,

@@ -198,7 +198,7 @@ fn assert_head_compiles(module: &DreamModule, atom_table: &AtomTable, bif_table:
         bif_table,
     );
     assert!(
-        cache.get_compiled(&module.name, &head, 0).is_some(),
+        cache.get_compiled(module, &head, 0).is_some(),
         "S3a must compile head/0 into a region -- else the JIT leg is not measuring inlining"
     );
 }

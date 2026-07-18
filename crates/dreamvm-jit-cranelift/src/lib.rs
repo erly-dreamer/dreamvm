@@ -54,8 +54,8 @@ mod shims;
 
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
-    ext_caller_lowerings, lattice_activations, recursive_scc_lowerings, run_or_interpret,
-    static_bif_callext_lowerings,
+    ext_caller_lowerings, jit_cache_insertions, lattice_activations, recursive_scc_lowerings,
+    run_or_interpret, static_bif_callext_lowerings,
 };
 #[cfg(feature = "unsafe-jit")]
 pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};

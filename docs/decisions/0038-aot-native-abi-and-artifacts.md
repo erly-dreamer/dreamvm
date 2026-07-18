@@ -39,9 +39,10 @@ it does not copy, wrap, relocate, or convenience-re-export them.
 
 Only `BeamSourceIdentity::RawBeam` may produce a persistent artifact key.
 `Synthetic` identifies a module for which no canonical source byte stream
-exists and is rejected. Runtime caches will eventually need a separate typed,
-process-local generation identity for synthetic modules, but that identity is
-never serialized and is not part of the AOT artifact contract.
+exists and is rejected. Runtime caches use a separate typed, process-local
+generation identity for synthetic modules. Clones preserve that identity and
+fresh constructions receive a new one; it is never serialized and is not part
+of the AOT artifact contract.
 
 ### Versioned two-context native entry
 
@@ -233,6 +234,16 @@ panic-isolated finalization, executable-pointer extraction, compiler poison,
 dispatch publication, and unsafe invocation. This is a structural seam only:
 there is no `ObjectModule` dependency or artifact product yet, and the JIT
 still emits the same Cranelift IR through the same declaration order.
+
+The runtime-key half of step 3 is also implemented. JIT cache, hotness,
+interpreter-only, and deopt state use exact raw source identity or a
+process-local synthetic discriminator. Identical complete raw inputs can share
+because the native body retains its own embedded allocations and receives the
+executing module pointer at invocation; different raw inputs and independently
+constructed synthetic modules cannot alias. Old and current generations can
+coexist in one post-reload epoch. Only the exact live module-table generation
+may populate the MFA dispatch slot, and retirement compare-clears only the
+pointer it owns, so old activity cannot erase or replace current dispatch.
 
 The address-removal audit for step 3 is now exact:
 

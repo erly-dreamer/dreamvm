@@ -201,7 +201,7 @@ fn assert_outer_native_calls_head(module: &DreamModule, atom_table: &AtomTable, 
         bif,
     );
     assert!(
-        cache.get_compiled(&module.name, &outer, 0).is_some(),
+        cache.get_compiled(module, &outer, 0).is_some(),
         "S3d must compile outer/0 (which native-calls head/0) -- else the JIT leg \
          is not measuring the caller-fold"
     );
