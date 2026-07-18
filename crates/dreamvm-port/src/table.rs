@@ -30,10 +30,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
-use erly_symbols::{Pid as ErlPid, Port as ErlPort};
+use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 use tokio::sync::Notify;
 
-use dreamvm_term::{OffHeapTerm, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
 
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
@@ -176,6 +176,74 @@ pub struct PortTable {
     /// emits the monitor message from the scheduler where the monitor process
     /// table lives.
     busy_suspends: Vec<(ErlPid, ErlPort)>,
+    /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
+    /// keyed by the port's numeric id. The target half of a port monitor; the
+    /// origin half lives on the monitoring process
+    /// (`dreamvm_process::ProcessRareState::port_monitors_out`).
+    ///
+    /// Drives `port_info(P, monitored_by)` (the observer pids) and the
+    /// port-death DOWN: each port-removal path drains this set and hands the
+    /// entries back so the caller delivers `{'DOWN', Ref, port, Object, Reason}`
+    /// to every observer. Keyed by numeric id (not stored on the per-type port
+    /// structs) so spawn, ram_file, and IP-tracer ports share one uniform set.
+    ///
+    /// OTP: the port's monitor tree (`ERTS_P_LT_MONITORS`), walked by
+    /// `erts_bld_port_info` for `monitored_by` and by `terminate_port` to fire
+    /// the DOWNs (`erts/emulator/beam/io.c`).
+    monitored_by: HashMap<u64, Vec<PortMonitor>>,
+    /// `port` monitor DOWNs produced this slot by a terminating monitored port,
+    /// pending delivery to their observers.
+    ///
+    /// Every port-removal path ([`Self::close_port`], [`Self::remove_port`],
+    /// [`Self::close_ports_for_owner`]) drains the dying port's
+    /// [`Self::monitored_by`] set into this queue. The scheduler drains it once
+    /// per slot via [`Self::take_monitor_downs`] and delivers
+    /// `{'DOWN', Ref, port, Object, normal}` to each observer -- the single
+    /// delivery site for all three death modes, mirroring the
+    /// [`Self::busy_suspends`] hand-off.
+    pending_monitor_downs: Vec<PortMonitorDown>,
+}
+
+/// The DOWN object of a `port` monitor: what appears in the fourth position of
+/// `{'DOWN', Ref, port, Object, Reason}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortDownObject {
+    /// A by-handle monitor: the object is the port itself.
+    Handle(ErlPort),
+    /// A by-name monitor: the object is `{Name, node()}`, not the bare port
+    /// (mirroring a by-name process monitor). The node is the local node,
+    /// supplied by the delivery site when it builds the term.
+    Name(AtomIndex),
+}
+
+/// A pending `port` monitor DOWN queued when a monitored port terminates,
+/// drained by the scheduler and delivered to `observer` as
+/// `{'DOWN', mref, port, object, normal}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMonitorDown {
+    /// The monitoring process to notify.
+    pub observer: ErlPid,
+    /// The monitor reference (the DOWN's `Ref`).
+    pub mref: ErlRef,
+    /// The DOWN object (port handle, or `{Name, Node}` for a by-name monitor).
+    pub object: PortDownObject,
+}
+
+/// One process's monitor of a port: the target half of an
+/// `erlang:monitor(port, PortOrName)`, stored in the `PortTable`'s
+/// `monitored_by` set under the port's numeric id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMonitor {
+    /// The monitor reference issued at `monitor/2` time (the DOWN's `Ref`).
+    pub mref: ErlRef,
+    /// The monitoring process (an entry of `port_info(monitored_by)`; the DOWN
+    /// recipient).
+    pub observer: ErlPid,
+    /// `Some(Name)` when the monitor was created by a registered port name: the
+    /// DOWN object is then `{Name, node()}` rather than the port handle
+    /// (mirroring a by-name process monitor). The node is always the local node,
+    /// supplied when the DOWN term is built. `None` for a by-handle monitor.
+    pub name: Option<AtomIndex>,
 }
 
 /// A plain-data snapshot of one open port for the crash dump.
@@ -256,6 +324,8 @@ impl PortTable {
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
             busy_suspends: Vec::new(),
+            monitored_by: HashMap::new(),
+            pending_monitor_downs: Vec::new(),
         }
     }
 
@@ -686,15 +756,18 @@ impl PortTable {
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
+            self.drain_monitors_to_downs(port_id, &id);
             return Some((id, owner));
         }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            self.drain_monitors_to_downs(port_id, &id);
             return Some((id, owner));
         }
         let mut port = self.ports.remove(&port_id)?;
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
         port.close(handle);
+        self.drain_monitors_to_downs(port_id, &port.id);
         Some((port.id, port.owner_pid))
     }
 
@@ -728,6 +801,7 @@ impl PortTable {
             if let Some(mut port) = self.ports.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, port.pending_message_count());
                 port.close(handle);
+                self.drain_monitors_to_downs(key, &port.id);
                 closed.push((port.id, port.owner_pid.clone()));
             }
         }
@@ -744,6 +818,7 @@ impl PortTable {
             self.port_data.remove(&key);
             if let Some((ram, id, o)) = self.ram_files.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, ram.pending_len());
+                self.drain_monitors_to_downs(key, &id);
                 closed.push((id, o));
             }
         }
@@ -756,6 +831,7 @@ impl PortTable {
         for key in tracer_owned {
             self.port_data.remove(&key);
             if let Some((_tracer, id, tracer_owner, _name)) = self.ip_tracers.remove(&key) {
+                self.drain_monitors_to_downs(key, &id);
                 closed.push((id, tracer_owner));
             }
         }
@@ -853,13 +929,16 @@ impl PortTable {
         self.port_data.remove(&port_id);
         if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
+            self.drain_monitors_to_downs(port_id, &port.id);
             return true;
         }
-        if let Some((ram, _, _)) = self.ram_files.remove(&port_id) {
+        if let Some((ram, id, _)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            self.drain_monitors_to_downs(port_id, &id);
             return true;
         }
-        if self.ip_tracers.remove(&port_id).is_some() {
+        if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
+            self.drain_monitors_to_downs(port_id, &id);
             return true;
         }
         false
@@ -874,6 +953,82 @@ impl PortTable {
         self.ports.contains_key(&port_id)
             || self.ram_files.contains_key(&port_id)
             || self.ip_tracers.contains_key(&port_id)
+    }
+
+    /// `true` if the numeric ID names a live port. Public mirror of the
+    /// private `port_exists` for the `erlang:monitor(port, _)` liveness check
+    /// (a dead port handle takes the immediate-`noproc`-DOWN path).
+    pub fn is_port_open(&self, port_id: u64) -> bool {
+        self.port_exists(port_id)
+    }
+
+    /// Record a process's monitor on a live port (`erlang:monitor(port, _)`).
+    ///
+    /// Returns `true` if the port is open (the observer was recorded), `false`
+    /// if the ID names no live port -- the caller then delivers an immediate
+    /// `noproc` DOWN instead of a lasting monitor, matching OTP's dead-target
+    /// path (`erts/emulator/beam/erl_bif.c::erts_monitor` -> `am_noproc`).
+    pub fn add_port_monitor(&mut self, port_id: u64, monitor: PortMonitor) -> bool {
+        if !self.port_exists(port_id) {
+            return false;
+        }
+        self.monitored_by.entry(port_id).or_default().push(monitor);
+        true
+    }
+
+    /// Remove one monitor ref from a port's observer set (`demonitor/1,2`).
+    ///
+    /// Returns the removed [`PortMonitor`] when the ref was an active monitor of
+    /// that port, or `None` otherwise.
+    pub fn remove_port_monitor(&mut self, port_id: u64, mref: &ErlRef) -> Option<PortMonitor> {
+        let list = self.monitored_by.get_mut(&port_id)?;
+        let pos = list.iter().position(|m| &m.mref == mref)?;
+        let removed = list.remove(pos);
+        if list.is_empty() {
+            self.monitored_by.remove(&port_id);
+        }
+        Some(removed)
+    }
+
+    /// The pids monitoring a port, in insertion order
+    /// (`erlang:port_info(P, monitored_by)`).
+    pub fn port_monitored_by(&self, port_id: u64) -> Vec<ErlPid> {
+        self.monitored_by
+            .get(&port_id)
+            .map(|v| v.iter().map(|m| m.observer.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Move every monitor on a terminating port into the pending-DOWN queue.
+    ///
+    /// Called by each port-removal path as the port dies. `port` is the port's
+    /// canonical handle, used as the DOWN object for by-handle monitors; by-name
+    /// monitors carry their own `{Name, Node}`. The scheduler later drains
+    /// [`Self::pending_monitor_downs`] and delivers the DOWNs.
+    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &ErlPort) {
+        let Some(monitors) = self.monitored_by.remove(&port_id) else {
+            return;
+        };
+        for m in monitors {
+            let object = match m.name {
+                Some(name) => PortDownObject::Name(name),
+                None => PortDownObject::Handle(port.clone()),
+            };
+            self.pending_monitor_downs.push(PortMonitorDown {
+                observer: m.observer,
+                mref: m.mref,
+                object,
+            });
+        }
+    }
+
+    /// Drain the `port` monitor DOWNs queued by ports that terminated this slot.
+    ///
+    /// The scheduler calls this once per slot and delivers
+    /// `{'DOWN', Ref, port, Object, normal}` to each observer -- the single
+    /// delivery site for every port-death mode (close, child EOF, owner exit).
+    pub fn take_monitor_downs(&mut self) -> Vec<PortMonitorDown> {
+        std::mem::take(&mut self.pending_monitor_downs)
     }
 
     /// `erlang:port_set_data(Port, Data)` -- store `data` in the port's opaque
@@ -998,6 +1153,161 @@ mod tests {
             binary_mode: true,
             ..Default::default()
         }
+    }
+
+    fn make_ref(n: u32) -> ErlRef {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        ErlRef::new(node, 0, &[n, 0, 0]).expect("valid ref")
+    }
+
+    fn make_atom(name: &str) -> AtomIndex {
+        dreamvm_term::atom_registry::intern(name)
+    }
+
+    /// `add_port_monitor` records observers a live port; `port_monitored_by`
+    /// lists them in insertion order; `remove_port_monitor` drops one.
+    #[test]
+    fn port_monitor_add_readback_remove() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let owner = make_pid(1);
+        let port_id = table
+            .open_port(&cat_config(), owner, &handle)
+            .expect("open_port");
+        let (a, b) = (make_pid(2), make_pid(3));
+        assert!(table.add_port_monitor(
+            port_id.id(),
+            PortMonitor {
+                mref: make_ref(1),
+                observer: a.clone(),
+                name: None
+            }
+        ));
+        assert!(table.add_port_monitor(
+            port_id.id(),
+            PortMonitor {
+                mref: make_ref(2),
+                observer: b.clone(),
+                name: None
+            }
+        ));
+        assert_eq!(
+            table.port_monitored_by(port_id.id()),
+            vec![a.clone(), b.clone()]
+        );
+
+        assert!(
+            table
+                .remove_port_monitor(port_id.id(), &make_ref(1))
+                .is_some()
+        );
+        assert_eq!(table.port_monitored_by(port_id.id()), vec![b]);
+        // Removing an unknown ref is a no-op.
+        assert!(
+            table
+                .remove_port_monitor(port_id.id(), &make_ref(999))
+                .is_none()
+        );
+
+        // Monitoring a dead port id is refused (caller then delivers noproc).
+        assert!(!table.add_port_monitor(
+            9_999,
+            PortMonitor {
+                mref: make_ref(5),
+                observer: a,
+                name: None
+            }
+        ));
+        let _ = table.close_port(port_id.id(), &handle);
+    }
+
+    /// Each port-death path drains the port's monitors into the pending-DOWN
+    /// queue: explicit `close_port`, child-EOF `remove_port`, and owner-exit
+    /// `close_ports_for_owner`. A by-handle monitor's object is the port; a
+    /// by-name monitor carries its name for the `{Name, node()}` object.
+    #[test]
+    fn port_death_paths_drain_monitors_to_downs() {
+        let handle = local_handle();
+        let observer = make_pid(2);
+
+        // close_port -- by-handle object.
+        let mut table = PortTable::new();
+        let p = table
+            .open_port(&cat_config(), make_pid(1), &handle)
+            .expect("open");
+        table.add_port_monitor(
+            p.id(),
+            PortMonitor {
+                mref: make_ref(1),
+                observer: observer.clone(),
+                name: None,
+            },
+        );
+        let _ = table.close_port(p.id(), &handle);
+        let downs = table.take_monitor_downs();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].observer, observer);
+        assert_eq!(downs[0].object, PortDownObject::Handle(p));
+        assert!(table.take_monitor_downs().is_empty(), "queue must clear");
+
+        // remove_port (child EOF) -- by-name object.
+        let mut table = PortTable::new();
+        let p = table
+            .open_port(&cat_config(), make_pid(1), &handle)
+            .expect("open");
+        let name = make_atom("myport");
+        table.add_port_monitor(
+            p.id(),
+            PortMonitor {
+                mref: make_ref(1),
+                observer: observer.clone(),
+                name: Some(name.clone()),
+            },
+        );
+        assert!(table.remove_port(p.id()));
+        let downs = table.take_monitor_downs();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].object, PortDownObject::Name(name));
+
+        // close_ports_for_owner (owner exit).
+        let mut table = PortTable::new();
+        let owner = make_pid(1);
+        let p = table
+            .open_port(&cat_config(), owner.clone(), &handle)
+            .expect("open");
+        table.add_port_monitor(
+            p.id(),
+            PortMonitor {
+                mref: make_ref(1),
+                observer: observer.clone(),
+                name: None,
+            },
+        );
+        let _ = table.close_ports_for_owner(&owner, &handle);
+        let downs = table.take_monitor_downs();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].observer, observer);
+    }
+
+    /// A demonitored observer is not drained on the subsequent port death.
+    #[test]
+    fn demonitored_observer_fires_no_down() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let p = table
+            .open_port(&cat_config(), make_pid(1), &handle)
+            .expect("open");
+        table.add_port_monitor(
+            p.id(),
+            PortMonitor {
+                mref: make_ref(1),
+                observer: make_pid(2),
+                name: None,
+            },
+        );
+        assert!(table.remove_port_monitor(p.id(), &make_ref(1)).is_some());
+        let _ = table.close_port(p.id(), &handle);
+        assert!(table.take_monitor_downs().is_empty());
     }
 
     #[test]

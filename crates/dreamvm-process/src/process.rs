@@ -2510,6 +2510,25 @@ pub enum AliasMonitorMode {
 /// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
 /// `size_of::<Process>()` so a future field addition lands in the right
 /// cluster rather than silently re-inflating the hot record.
+/// The origin half of a port monitor placed by a process
+/// (`erlang:monitor(port, PortOrName)`).
+///
+/// Stored in `ProcessRareState`'s `port_monitors_out` map keyed by the monitor
+/// ref. The port half -- the observer entry that drives
+/// `port_info(monitored_by)` and the port-death DOWN -- lives in
+/// `dreamvm_port::PortTable`'s `monitored_by` set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMonitorOut {
+    /// The monitored port.
+    pub port: ErlPort,
+    /// `Some(Name)` when the monitor was created by a registered port name: the
+    /// DOWN object and the `process_info(monitors)` object are then `{Name,
+    /// node()}`, not the bare port (mirroring a by-name process monitor). The
+    /// node is always the local node (ports are node-local), so only the name is
+    /// stored. `None` for a by-handle monitor.
+    pub name: Option<AtomIndex>,
+}
+
 #[derive(Default)]
 pub struct ProcessRareState {
     /// The process's explicit pending-work constraints.
@@ -2569,6 +2588,19 @@ pub struct ProcessRareState {
     /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
     /// `name_monitors_out`.
     pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
+
+    /// Port monitors this process placed (`erlang:monitor(port, PortOrName)`),
+    /// keyed by the monitor `ErlRef`. The origin half of a port monitor: the
+    /// target half lives in the per-scheduler `dreamvm_port::PortTable`'s
+    /// `monitored_by` set. Kept separate from [`Self::monitors_out`]
+    /// (which is process-typed, `ErlRef -> ErlPid`) because a port target is a
+    /// `Port`, not a `Pid`, and the DOWN carries `port` rather than `process`.
+    ///
+    /// Consulted by `process_info(Pid, monitors)` -- reports `{port, Port}` for
+    /// a by-handle monitor or `{port, {Name, Node}}` for a by-name one -- and by
+    /// `demonitor/1,2`, which uses the stored `port` to find the port whose
+    /// `monitored_by` set to clear.
+    pub port_monitors_out: HashMap<ErlRef, PortMonitorOut>,
 
     /// Outstanding distributed-spawn requests initiated by this process.
     ///

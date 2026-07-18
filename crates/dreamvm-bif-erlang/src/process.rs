@@ -5231,8 +5231,13 @@ fn bif_process_info(
         //   erlang:monitor(process, init),
         //   erlang:process_info(self(), monitors)
         //   -> {monitors,[{process,{init,nonode@nohost}}]}
+        // The local node atom for the `{port, {Name, node()}}` by-name object
+        // (cloned up front so the `table` borrow does not overlap the `proc`
+        // borrow below).
+        let local_node = table.local_node().clone();
         let mon_list: Vec<Term> = if let Some(r) = proc.rare_opt() {
-            r.monitors_out
+            let mut list: Vec<Term> = r
+                .monitors_out
                 .iter()
                 .map(|(ref_id, p)| {
                     let inner = if let Some((name_idx, node_idx)) = r.name_monitors_out.get(ref_id)
@@ -5248,7 +5253,21 @@ fn bif_process_info(
                     };
                     Term::tuple(vec![cached_atom!("process"), inner])
                 })
-                .collect()
+                .collect();
+            // Port monitors (`erlang:monitor(port, _)`): OTP returns
+            // `{port, Port}` for a by-handle monitor or `{port, {Name, node()}}`
+            // for a by-name one.
+            for entry in r.port_monitors_out.values() {
+                let inner = match &entry.name {
+                    Some(name) => Term::tuple(vec![
+                        Term::atom_indexed(name.clone()),
+                        Term::atom(local_node.clone()),
+                    ]),
+                    None => Term::port(dreamvm_term::Port::new(entry.port.clone())),
+                };
+                list.push(Term::tuple(vec![cached_atom!("port"), inner]));
+            }
+            list
         } else {
             Vec::new()
         };

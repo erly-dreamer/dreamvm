@@ -470,6 +470,38 @@ pub fn build_busy_port_monitor_msg(
     ])
 }
 
+/// Build `{'DOWN', Ref, port, Object, normal}` for a `port` monitor whose
+/// monitored port terminated.
+///
+/// `Object` is the port handle for a by-handle monitor, or `{Name, node()}`
+/// for a by-name one (mirroring a by-name process monitor). The reason is
+/// always `normal`: DREAM terminates ports cleanly on close, child EOF, and
+/// owner exit (a child's nonzero exit status rides a separate
+/// `{Port, {exit_status, N}}` message, not the monitor reason -- verified
+/// against OTP 29.0.1).
+pub(super) fn build_port_monitor_down_msg(
+    down: dreamvm_port::PortMonitorDown,
+    local_node: &erly_symbols::Atom,
+    atom_table: &AtomTable,
+) -> Term {
+    let object = match down.object {
+        dreamvm_port::PortDownObject::Handle(port) => {
+            Term::port(dreamvm_term::Port::new(port))
+        }
+        dreamvm_port::PortDownObject::Name(name) => Term::tuple(vec![
+            Term::atom_indexed(name),
+            Term::atom(local_node.clone()),
+        ]),
+    };
+    Term::tuple(vec![
+        Term::atom_indexed(atom_table.intern("DOWN").expect("atom table cap")),
+        Term::reference(dreamvm_term::Ref::new(down.mref)),
+        Term::atom_indexed(atom_table.intern("port").expect("atom table cap")),
+        object,
+        Term::atom_indexed(atom_table.intern("normal").expect("atom table cap")),
+    ])
+}
+
 /// Queue a system monitor message to `mon_pid`'s mailbox.
 ///
 /// Uses `table.send` (not `deliver_external`): the message is appended

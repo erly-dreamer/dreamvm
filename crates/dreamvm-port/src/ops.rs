@@ -1221,15 +1221,24 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
             Term::cons(owner_term, Term::nil())
         }
 
-        // `monitors` -- list of `{process, Pid}` for processes monitoring this port.
+        // `monitors` -- the ports/processes THIS port monitors (the origin
+        // monitors on the port's own monitor tree). A DREAM port never places a
+        // monitor, so this is always `[]` -- matching OTP for a port opened by a
+        // BEAM process (only driver-initiated `erl_drv_monitor_process` would
+        // populate it, and DREAM has no C-driver monitor surface).
         // OTP: `erl_bif_info.c` line 3704: traverses `ERTS_P_MONITORS(prt)`.
-        // DREAM does not track port monitor sets yet; stub as `[]`.
         "monitors" => Term::nil(),
 
-        // `monitored_by` -- list of pids monitoring this port.
+        // `monitored_by` -- the pids monitoring this port
+        // (`erlang:monitor(port, P)`), read from the port's `monitored_by` set.
         // OTP: `erl_bif_info.c` line 3736: traverses `ERTS_P_LT_MONITORS(prt)`.
-        // DREAM does not track port monitor sets yet; stub as `[]`.
-        "monitored_by" => Term::nil(),
+        "monitored_by" => {
+            let mut list = Term::nil();
+            for pid in table.port_monitored_by(port_id).into_iter().rev() {
+                list = Term::cons(Term::pid(dreamvm_term::Pid::new(pid)), list);
+            }
+            list
+        }
 
         // `input` -- bytes the port has delivered up to Erlang (read from the
         // child's stdout/stderr and forwarded to the owner).

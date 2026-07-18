@@ -1245,6 +1245,39 @@ impl ProcessBifCtx<'_> {
     }
 }
 
+/// True when `list` is a proper list containing the atom named `name`.
+///
+/// Used by the port-monitor `demonitor/2` intercept to read the `[flush]`
+/// option without materialising an owned option struct.
+fn list_contains_atom(list: &Term, name: &str) -> bool {
+    let mut cur = list.clone();
+    while let ReprView::Cons(head, tail) = cur.view() {
+        if matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == name) {
+            return true;
+        }
+        cur = tail.clone();
+    }
+    false
+}
+
+/// True when `msg` is a `{'DOWN', Ref, port, _, _}` whose `Ref` is `mref` -- the
+/// shape a `demonitor(Ref, [flush])` sweeps from the caller's mailbox.
+fn is_port_down_for_ref(msg: &Term, mref: &erly_symbols::Ref) -> bool {
+    let ReprView::Tuple(t) = msg.view() else {
+        return false;
+    };
+    if t.len() != 5 {
+        return false;
+    }
+    if !matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN") {
+        return false;
+    }
+    if !matches!(t[2].view(), ReprView::Atom(a) if a.atom().as_str() == "port") {
+        return false;
+    }
+    matches!(t[1].view(), ReprView::Ref(r) if r.inner() == mref)
+}
+
 /// Return the scheduler-current pid carried by a process-aware JIT context.
 ///
 /// Process JIT entry is only valid from the scheduler slot path, where the
@@ -18181,6 +18214,238 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(ret_term, is_tail))
     }
 
+    /// Intercept `erlang:monitor(port, PortOrName)`.
+    ///
+    /// A port monitor needs both tables in `ProcessBifCtx`: the `PortTable` (to
+    /// validate the target is a live port and record the observer half) and the
+    /// `ProcessTable` (to mint the ref, record the origin half on the caller,
+    /// and deliver an immediate `noproc` DOWN for a dead target). The generic
+    /// `monitor/2` BIF (dreamvm-bif-erlang) sees only the `ProcessTable` and
+    /// raises `badarg` for a `port` type, so this seam owns the port arm.
+    ///
+    /// Returns `None` for any `monitor/2` whose first argument is not the atom
+    /// `port` (the `process` / `time_offset` arms stay with the generic BIF) and
+    /// for the no-port-table scheduler configuration (falls through to the
+    /// generic badarg, the pre-port-table behaviour).
+    ///
+    /// OTP: `erlang:monitor(port, Port)` -- `erts/emulator/beam/bif.c::monitor_2`
+    /// -> `erts_monitor` with `ERTS_MON_TYPE_PORT`; a dead target delivers an
+    /// immediate `am_noproc` DOWN.
+    fn try_intercept_monitor_port(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" || func_name != "monitor" || arity != 2 {
+            return None;
+        }
+        // Only the `port` monitor type is ours.
+        if !matches!(
+            self.process.x_regs[0].view(),
+            ReprView::Atom(a) if a.atom().as_str() == "port"
+        ) {
+            return None;
+        }
+        // Needs a live port table; without one, fall through to the generic BIF.
+        let ctx = self.proc_ctx.as_ref()?;
+        ctx.port_table.as_ref()?;
+
+        let target = self.process.x_regs[1].clone();
+        match self.do_monitor_port(target) {
+            Ok(ref_term) => Some(self.finish_intercept_value(ref_term, is_tail)),
+            Err(exc) => Some(Err(InterpError::Exception(exc))),
+        }
+    }
+
+    /// Create a port monitor: mint the ref, record both halves for a live
+    /// target, or deliver an immediate `noproc` DOWN for a dead one.
+    ///
+    /// Resolves the target as OTP's `monitor_2` port arm does: a `Port` handle,
+    /// or a registered atom name (resolved to a port via the name registry). The
+    /// DOWN object is the port itself for a by-handle monitor, or `{Name,
+    /// node()}` for a by-name one (mirroring a by-name process monitor). Any
+    /// other target term is `badarg`. Always returns the fresh ref.
+    fn do_monitor_port(&mut self, target: Term) -> Result<Term, Exception> {
+        let self_pid = self.process.pid.inner().clone();
+        let ctx = self
+            .proc_ctx
+            .as_mut()
+            .expect("monitor(port) intercept verified proc_ctx");
+
+        // Resolve to a port handle (by-name monitors carry the name for the
+        // `{Name, node()}` DOWN object; the resolved port may be absent when the
+        // name is unregistered).
+        let (port_opt, name_opt): (Option<erly_symbols::Port>, Option<dreamvm_term::AtomIndex>) =
+            match target.view() {
+                ReprView::Port(p) => (Some(p.inner().clone()), None),
+                ReprView::Atom(name) => {
+                    let port = match ctx.table.whereis_name(name) {
+                        Some(dreamvm_process::RegName::Port(port)) => Some(port),
+                        _ => None,
+                    };
+                    (port, Some(name.clone()))
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+
+        // Mint the monitor ref (same counter as `make_ref/0` / `bif_monitor_2`).
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let node_atom = ctx.table.local_node().clone();
+        let mref = erly_symbols::Ref::new(node_atom.clone(), 0, &[lo, hi, 0])
+            .expect("fresh port-monitor ref: valid node + counter words");
+        let ref_term = Term::reference(dreamvm_term::Ref::new(mref.clone()));
+
+        // The DOWN object: the port handle (by-handle) or `{Name, node()}`
+        // (by-name). Built now so it is available for the dead-target DOWN.
+        let object_term = match (&name_opt, &port_opt) {
+            (Some(name), _) => Term::tuple(vec![
+                Term::atom_indexed(name.clone()),
+                Term::atom(node_atom.clone()),
+            ]),
+            (None, Some(port)) => Term::port(dreamvm_term::Port::new(port.clone())),
+            (None, None) => unreachable!("a by-handle target always has a port"),
+        };
+
+        // Is the resolved port actually live?
+        let live_port = port_opt.filter(|p| {
+            ctx.port_table
+                .as_ref()
+                .is_some_and(|pt| pt.is_port_open(p.id()))
+        });
+
+        match live_port {
+            Some(port) => {
+                // Record the target half on the port and the origin half on the
+                // caller.
+                if let Some(pt) = ctx.port_table.as_mut() {
+                    pt.add_port_monitor(
+                        port.id(),
+                        dreamvm_port::PortMonitor {
+                            mref: mref.clone(),
+                            observer: self_pid.clone(),
+                            name: name_opt.clone(),
+                        },
+                    );
+                }
+                if let Some(proc) = ctx.table.get_mut(&self_pid) {
+                    proc.rare_mut().port_monitors_out.insert(
+                        mref,
+                        dreamvm_process::PortMonitorOut {
+                            port,
+                            name: name_opt,
+                        },
+                    );
+                }
+                Ok(ref_term)
+            }
+            None => {
+                // Dead / unregistered target: immediate `noproc` DOWN, no
+                // lasting monitor (a later `demonitor` of this ref is a no-op).
+                let down = Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::from_utf8(b"DOWN").expect("DOWN atom")),
+                    ref_term.clone(),
+                    Term::atom(erly_symbols::Atom::from_utf8(b"port").expect("port atom")),
+                    object_term,
+                    Term::atom(erly_symbols::Atom::from_utf8(b"noproc").expect("noproc atom")),
+                ]);
+                ctx.table.send(&self_pid, down);
+                Ok(ref_term)
+            }
+        }
+    }
+
+    /// Intercept `erlang:demonitor(Ref)` / `demonitor(Ref, Opts)` when `Ref` is
+    /// a *port* monitor held by the caller.
+    ///
+    /// A port monitor's origin half lives in
+    /// `ProcessRareState::port_monitors_out` (not the process-typed
+    /// `monitors_out` the generic `demonitor` walks), and its target half lives
+    /// in the `PortTable`, so teardown needs both tables. Returns `None` -- fall
+    /// through to the generic `demonitor` -- for any ref that is not a port
+    /// monitor of the caller's, so process-monitor teardown is untouched.
+    ///
+    /// `[flush]` removes the observer so no *future* DOWN fires; a DOWN already
+    /// sitting in the caller's mailbox is swept. (A DOWN already queued in the
+    /// port table's pending set from a concurrent port death is a documented
+    /// follow-on -- the common flush-before-death ordering is exact.)
+    ///
+    /// OTP: `erlang:demonitor/1,2` -- `erts/emulator/beam/bif.c::demonitor`;
+    /// `[flush]` scavenges the mailbox (`erl_proc_sig_queue.c`).
+    fn try_intercept_demonitor_port(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" || func_name != "demonitor" || !(arity == 1 || arity == 2) {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_ref()?;
+        ctx.port_table.as_ref()?;
+
+        // The ref argument. A non-ref falls through to the generic BIF (which
+        // raises the OTP badarg).
+        let ReprView::Ref(r) = self.process.x_regs[0].view() else {
+            return None;
+        };
+        let mref = r.inner().clone();
+        let self_pid = self.process.pid.inner().clone();
+
+        // Only ours if this ref is a port monitor the caller holds.
+        let port = ctx
+            .table
+            .get(&self_pid)
+            .and_then(|p| p.rare_opt())
+            .and_then(|rare| rare.port_monitors_out.get(&mref))
+            .map(|entry| entry.port.clone());
+        // Not a port monitor of the caller's -> fall through to the generic BIF.
+        let port = port?;
+
+        // `[flush]` (only the `/2` form carries options).
+        let flush = arity == 2 && list_contains_atom(&self.process.x_regs[1], "flush");
+
+        let ctx = self.proc_ctx.as_mut().expect("verified proc_ctx above");
+        if let Some(pt) = ctx.port_table.as_mut() {
+            pt.remove_port_monitor(port.id(), &mref);
+        }
+        if let Some(proc) = ctx.table.get_mut(&self_pid)
+            && let Some(rare) = proc.rare_opt_mut()
+        {
+            rare.port_monitors_out.remove(&mref);
+        }
+        if flush {
+            // Sweep any DOWN for this ref already delivered to the caller's
+            // mailbox (the port died and the scheduler delivered before this
+            // demonitor ran).
+            let result = self
+                .proc_ctx
+                .as_mut()
+                .expect("verified proc_ctx above")
+                .flush_mailbox_matching(&self_pid, |msg| {
+                    if is_port_down_for_ref(msg, &mref) {
+                        SweepAction::Remove
+                    } else {
+                        SweepAction::Keep
+                    }
+                });
+            if let Err(e) = result {
+                // A kill materialized during the pre-sweep drain terminates the
+                // caller, exactly as at `loop_rec`.
+                return Some(Err(e));
+            }
+        }
+
+        // `demonitor/1` and `demonitor/2` (with or without `[flush]`) return
+        // `true`; the `[info]` form returns `true` for a still-active monitor,
+        // which this was (it was present in `port_monitors_out`).
+        let true_atom = Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true atom"));
+        Some(self.finish_intercept_value(true_atom, is_tail))
+    }
+
     /// Intercept `gen_tcp:controlling_process/2` / `gen_udp:controlling_process/2`
     /// to run the OTP `tcp_sync_input/3` / `udp_sync_input/2` flush leg after the
     /// native owner-gate + re-target.
@@ -21221,6 +21486,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(res) =
             self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Handled(res);
+        }
+        if let Some(res) = self.try_intercept_monitor_port(module_name, func_name, arity, is_tail) {
+            return Handled(res);
+        }
+        if let Some(res) = self.try_intercept_demonitor_port(module_name, func_name, arity, is_tail)
         {
             return Handled(res);
         }

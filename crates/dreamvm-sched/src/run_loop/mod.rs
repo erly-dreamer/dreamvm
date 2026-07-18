@@ -35,8 +35,8 @@ use erly_symbols::Pid as ErlPid;
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
-    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
-    mfa_term_at_ip, sched_trace_hook,
+    build_port_monitor_down_msg, check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill,
+    maybe_emit_exit_trace, mfa_term_at_ip, sched_trace_hook,
 };
 use module_load::{AutoloadFailure, AutoloadRequest};
 
@@ -2010,6 +2010,40 @@ impl Scheduler {
                                 proc.status = ProcessStatus::Runnable;
                             }
                             self.pool.wake(mon_pid);
+                        }
+                    }
+                }
+            }
+
+            // `port` monitor DOWNs from ports that terminated this slot (via
+            // `port_close/1`, child EOF, or owner exit -- every removal path
+            // drains the port's `monitored_by` into the table's pending set).
+            // This is the single delivery site for all three death modes:
+            // deliver `{'DOWN', Ref, port, Object, normal}` to each observer and
+            // wake it, mirroring the `busy_suspends` hand-off above.
+            {
+                let downs = self.io.port_table.take_monitor_downs();
+                if !downs.is_empty() {
+                    let local_node = self.kernel.table.local_node().clone();
+                    for down in downs {
+                        let observer = down.observer.clone();
+                        let msg = build_port_monitor_down_msg(
+                            down,
+                            &local_node,
+                            &self.env.atom_table,
+                        );
+                        self.kernel.table.send(&observer, msg);
+                        if self
+                            .kernel
+                            .table
+                            .get(&observer)
+                            .map(|p| p.wake_eligible())
+                            .unwrap_or(false)
+                        {
+                            if let Some(proc) = self.kernel.table.get_mut(&observer) {
+                                proc.status = ProcessStatus::Runnable;
+                            }
+                            self.pool.wake(observer);
                         }
                     }
                 }
