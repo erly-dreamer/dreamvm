@@ -14,7 +14,7 @@
 extern crate proc_macro;
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
@@ -35,8 +35,9 @@ const MODULE_CONST: &str = "__DREAM_RUSTLER_MODULE";
 /// derived by `#[bif]`. Supported options mirror the Rustler common profile:
 /// `name = "..."` (a BEAM name that is not the fn ident) and
 /// `schedule = "Normal" | "DirtyCpu" | "DirtyIo"`. Repeated `name` and
-/// `schedule` options use Rustler's last-value-wins behavior. Other Rustler
-/// options (resource / env features) are rejected with a clear error.
+/// `schedule` options use Rustler's last-value-wins behavior. The final
+/// exported name must contain only non-control ASCII, matching Rustler 0.37.
+/// Other Rustler attribute options are rejected with a clear error.
 #[proc_macro_attribute]
 pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let user_fn = parse_macro_input!(item as ItemFn);
@@ -112,6 +113,16 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         }
     }
 
+    // Rustler 0.37 validates the actual registration name after parsing every
+    // option: the final explicit override, or the Rust function identifier if
+    // no override exists. Preserve that ordering so an invalid earlier name
+    // discarded by a valid final override never rejects the function.
+    let (exported_name, exported_name_span) = custom_name.as_ref().map_or_else(
+        || (user_fn.sig.ident.to_string(), user_fn.sig.ident.span()),
+        |name| (name.value(), name.span()),
+    );
+    validate_nif_name(&exported_name, exported_name_span)?;
+
     // Faithful `Error::Atom` return applies in every scheduler class. Do this
     // before adding DREAM's dirty-only token so the captured body and original
     // return type remain exactly the Rustler function the author wrote.
@@ -143,6 +154,32 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
         #user_fn
     })
+}
+
+/// Enforce Rustler 0.37's registration-name boundary.
+///
+/// Empty strings and printable ASCII punctuation are intentionally accepted:
+/// upstream rejects only non-ASCII and ASCII control characters.
+fn validate_nif_name(name: &str, span: Span) -> syn::Result<()> {
+    if let Some(character) = name.chars().find(|character| !character.is_ascii()) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "Rustler NIF name must contain only ASCII characters; found non-ASCII character {character:?}"
+            ),
+        ));
+    }
+
+    if let Some(control) = name.bytes().find(u8::is_ascii_control) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "Rustler NIF name must not contain ASCII control characters; found U+{control:04X}"
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 enum RustlerSchedule {
@@ -405,4 +442,37 @@ pub fn init(input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nif_names_accept_rustlers_complete_non_control_ascii_profile() {
+        for name in ["", "plain_name", "name with spaces", "!~"] {
+            assert!(
+                validate_nif_name(name, Span::call_site()).is_ok(),
+                "expected Rustler to accept {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nif_names_reject_the_first_non_ascii_character() {
+        let error = validate_nif_name("ascii_then_é雪", Span::call_site()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Rustler NIF name must contain only ASCII characters; found non-ASCII character 'é'"
+        );
+    }
+
+    #[test]
+    fn nif_names_reject_the_first_ascii_control_character() {
+        let error = validate_nif_name("ascii\nthen\u{7f}", Span::call_site()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Rustler NIF name must not contain ASCII control characters; found U+000A"
+        );
+    }
 }

@@ -43,7 +43,7 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 | Piece | State | Where |
 | --- | --- | --- |
 | Drop-in `[patch]` shim, package `rustler` 0.37.0 | landed | `crates/dreamvm-rustler-shim/` |
-| `#[nif]` / `init!` lowering to `#[bif]` | landed | `crates/dreamvm-rustler-macros/src/lib.rs` |
+| `#[nif]` / `init!` lowering to `#[bif]` | landed | final `name` wins, then the exported name is validated as non-control ASCII exactly as in Rustler 0.37; `crates/dreamvm-rustler-macros/src/lib.rs` |
 | Module-keyed `load_nif` interception | landed | `crates/dreamvm-code-server/src/nif_interception.rs` (`ModuleNifInterception`, `module_has_native_bifs`) |
 | DREAM-codec profile: primitives, `String`, `Vec<T>`, tuples, i128/u128, `bool`, `()` | landed | pass-through to `dreamvm-nif`'s `Encode`/`Decode`; this is not yet a claim that Rustler-local codec semantics are complete |
 | `Binary<'a>` (zero-copy), `OwnedBinary` | landed | shim wrappers over `dreamvm-nif` `DecodeRef` / `Bytes` |

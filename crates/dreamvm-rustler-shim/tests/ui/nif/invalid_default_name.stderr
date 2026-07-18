@@ -1,0 +1,5 @@
+error: Rustler NIF name must contain only ASCII characters; found non-ASCII character 'é'
+ --> tests/ui/nif/invalid_default_name.rs:4:4
+  |
+4 | fn café() {}
+  |    ^^^^

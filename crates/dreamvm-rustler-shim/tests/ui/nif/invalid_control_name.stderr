@@ -1,0 +1,5 @@
+error: Rustler NIF name must not contain ASCII control characters; found U+000A
+ --> tests/ui/nif/invalid_control_name.rs:3:23
+  |
+3 | #[rustler::nif(name = "invalid\nname")]
+  |                       ^^^^^^^^^^^^^^^

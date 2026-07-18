@@ -1,0 +1,5 @@
+error: Rustler NIF name must contain only ASCII characters; found non-ASCII character '雪'
+ --> tests/ui/nif/invalid_final_name.rs:3:45
+  |
+3 | #[rustler::nif(name = "valid_first", name = "invalid_雪")]
+  |                                             ^^^^^^^^^^^^

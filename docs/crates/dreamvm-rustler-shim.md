@@ -116,8 +116,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   cancellable), so the dual run holds; native `#[bif]`s keep their own
   cancellation lever. `Normal`, `DirtyCpu`, and `DirtyIo` compose with
   fallible `NifResult<T>` returns, and repeated `name` / `schedule` options use
-  Rustler's last-value-wins behavior. Retrofitting cancellation into an
-  unmodified body stays a non-goal (below).
+  Rustler's last-value-wins behavior. After resolving overrides, the actual
+  exported NIF name (or the Rust function identifier by default) must contain
+  only non-control ASCII, matching Rustler 0.37. Retrofitting cancellation into
+  an unmodified body stays a non-goal (below).
 
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
