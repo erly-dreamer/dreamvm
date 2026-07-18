@@ -85,6 +85,17 @@ x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
 # 32-byte public key, 64-byte signature, SHA-512 internal hash over the whole message.
 # OTP source: lib/crypto/c_src/pkey.c (EVP_PKEY_ED25519 verify path).
 ed25519-dalek = { version = "2" }
+# X448 ECDH (crypto:generate_key/compute_key(ecdh|eddh, x448)). The `x448` crate
+# is the mature, widely-deployed pure-Rust X448 (RFC 7748) implementation: a
+# stable (non-pre-release) 0.6.0 release of a fixed primitive, ~1.9M downloads.
+# Its raw 56-byte encodings and internal RFC 7748 scalar clamping match OTP's
+# wire format byte-for-byte (verified in tests/x448_oracle.rs). This moves X448
+# off the optional `c-openssl` backend into the safe-Rust default build. (Ed448
+# stays on c-openssl: its only pure-Rust RFC 8032 signer, ed448-goldilocks
+# 0.14.x, is still pre-release and fails the workspace maturity bar -- see the
+# root Cargo.toml ml-dsa note and ADR 0026.) Direct dep (not workspace),
+# mirroring x25519-dalek/ed25519-dalek. OTP source: lib/crypto/c_src/ec.c.
+x448 = "0.6"
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 # rand is needed for RSA encrypt/decrypt randomized operations.

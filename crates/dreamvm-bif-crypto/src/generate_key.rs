@@ -116,12 +116,18 @@
 //! Backend: `x25519-dalek` (its raw byte encoding matches OTP byte-for-byte).
 //! OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path).
 //!
+//! ## X448 (safe-Rust default)
+//!
+//! X448 key generation and agreement use the pure-Rust `x448` crate on every
+//! build (`x448_generate` / `x448_compute` below), alongside `x25519-dalek`.
+//! Byte-for-byte OTP-verified (`tests/x448_oracle.rs`).
+//!
 //! ## Optional and deferred types
 //!
-//! X448 uses the optional OpenSSL backend. Without that feature it raises
-//! `error:notsup`, matching OTP builds whose crypto backend lacks the curve.
 //! SRP-3, SRP-6, and SRP-6a use the optional OpenSSL backend because OTP's
 //! private-exponent operations require constant-time runtime-sized arithmetic.
+//! Ed448 uses the optional OpenSSL backend (no stable pure-Rust RFC 8032 signer
+//! yet); without `c-openssl` it raises `error:notsup`.
 
 use std::sync::OnceLock;
 
@@ -471,6 +477,73 @@ fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> 
     Ok(Term::binary(shared.as_bytes().to_vec()))
 }
 
+/// X448 keypair (`crypto:generate_key(ecdh | eddh, x448, PrivIn)`) as raw 56-byte
+/// RFC 7748 encodings. Safe-Rust default backend via the `x448` crate.
+///
+/// The private key is returned exactly as supplied (or freshly generated),
+/// UNCLAMPED -- matching OTP/OpenSSL's `raw_private_key`, which stores the scalar
+/// unclamped and clamps only at use so `priv_roundtrip == true`. The public key
+/// is `X448(priv, basepoint)`; the `x448` crate applies RFC 7748 scalar clamping
+/// internally. Verified byte-for-byte against OTP 29.0.1 (`tests/x448_oracle.rs`).
+///
+/// OTP source: `lib/crypto/c_src/ec.c` (X448 `EVP_PKEY_X448` path).
+fn x448_generate(priv_term: &Term) -> Result<Term, Exception> {
+    let private: [u8; 56] = if is_undefined(priv_term) {
+        use rand::RngCore;
+        let mut bytes = [0u8; 56];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes
+    } else {
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+        };
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+    };
+
+    let public = x448::x448(private, x448::X448_BASEPOINT_BYTES)
+        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    Ok(make_tuple2(
+        Term::binary(public.to_vec()),
+        Term::binary(private.to_vec()),
+    ))
+}
+
+/// Compute the X448 ECDH shared secret (`crypto:compute_key(ecdh | eddh,
+/// OthersPub, MyPriv, x448)`) as the raw 56-byte RFC 7748 output. Safe-Rust
+/// default via the `x448` crate: the scalar is clamped internally and a
+/// low-order peer point is rejected (`badarg`). Verified against OTP 29.0.1
+/// (`tests/x448_oracle.rs`).
+///
+/// OTP source: `lib/crypto/c_src/ec.c` (X448 ECDH path).
+fn x448_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
+    };
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+
+    let pub_arr: [u8; 56] = pub_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let priv_arr: [u8; 56] = priv_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    let shared = x448::x448(priv_arr, pub_arr)
+        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+    Ok(Term::binary(shared.to_vec()))
+}
+
 /// Compute the P-256 / P-384 ECDH shared secret: the raw X-coordinate of the
 /// shared point, big-endian, field-width bytes (32 for P-256, 48 for P-384).
 /// Matches OTP `crypto:compute_key(ecdh, OthersPub, MyPriv, secp256r1|secp384r1)`
@@ -800,11 +873,8 @@ fn dispatch_generate_key(
                 "secp521r1" => ecdh_p521_generate(priv_in),
                 "secp256k1" => ecdh_k256_generate(priv_in),
                 "x25519" => x25519_generate(priv_in),
-                "x448" => {
-                    let (public, private) =
-                        crate::backend::x448_generate(ecdh_priv_scalar(priv_in)?.as_deref())?;
-                    Ok(make_tuple2(Term::binary(public), Term::binary(private)))
-                }
+                // X448 is a safe-Rust default (the `x448` crate), alongside x25519.
+                "x448" => x448_generate(priv_in),
                 // Brainpool + binary (sect*/c2*) curves are closed by the
                 // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
                 // the default build gets `Ok(None)` and keeps `notsup`.
@@ -844,9 +914,8 @@ fn dispatch_generate_key(
         // eddh (OTP 29): Edwards-curve Diffie-Hellman keygen. The math is
         // identical to `ecdh` over the same Montgomery curve -- eddh/x25519 and
         // ecdh/x25519 interoperate byte-for-byte (RFC 7748), so x25519 reuses the
-        // default x25519-dalek backend. x448 routes to the optional OpenSSL C
-        // backend (ADR 0026); the default build therefore returns `notsup` for
-        // eddh/x448 exactly as ecdh/x448 does. OTP's `crypto.erl` defines eddh
+        // default x25519-dalek backend and x448 reuses the default `x448`-crate
+        // backend, exactly as ecdh/x448 does. OTP's `crypto.erl` defines eddh
         // only for x25519/x448, so any other curve atom (or a non-atom) matches
         // no clause and raises `function_clause`.
         "eddh" => {
@@ -856,11 +925,7 @@ fn dispatch_generate_key(
             };
             match curve.as_str() {
                 "x25519" => x25519_generate(priv_in),
-                "x448" => {
-                    let (public, private) =
-                        crate::backend::x448_generate(ecdh_priv_scalar(priv_in)?.as_deref())?;
-                    Ok(make_tuple2(Term::binary(public), Term::binary(private)))
-                }
+                "x448" => x448_generate(priv_in),
                 _ => Err(Exception::function_clause_no_interner()),
             }
         }
@@ -941,7 +1006,7 @@ pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Resul
 /// - `Type = dh`, `Params` = `[P, G]`: classic Diffie-Hellman, returns
 ///   `OthersPublic^MyPrivate mod P` as a big-endian binary.
 /// - `Type = eddh`, `Params` = curve atom `x25519` (raw 32-byte secret) or
-///   `x448` (56-byte secret via the optional OpenSSL backend). Byte-identical
+///   `x448` (raw 56-byte secret via the safe-Rust `x448` crate). Byte-identical
 ///   to the matching `ecdh` curve.
 ///
 /// Other types/curves raise `error:notsup`.
@@ -966,8 +1031,8 @@ pub fn bif_compute_key_4(
         "srp" => crate::srp::compute(&others_pub, &my_priv, &params),
         // eddh: Edwards-curve DH shared-secret derivation. Byte-identical to the
         // `ecdh` path over the same curve (eddh/x25519 == ecdh/x25519, RFC 7748).
-        // x448 goes through the optional OpenSSL C backend (notsup by default);
-        // any other curve is `function_clause`, matching OTP's `crypto.erl`.
+        // x448 uses the safe-Rust `x448`-crate default backend; any other curve
+        // is `function_clause`, matching OTP's `crypto.erl`.
         "eddh" => {
             let curve = match params.view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -975,20 +1040,7 @@ pub fn bif_compute_key_4(
             };
             match curve.as_str() {
                 "x25519" => x25519_compute(&others_pub, &my_priv),
-                "x448" => {
-                    let others_bytes = match others_pub.view() {
-                        ReprView::Binary(bytes) => bytes.to_vec(),
-                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
-                    };
-                    let private_bytes = match my_priv.view() {
-                        ReprView::Binary(bytes) => bytes.to_vec(),
-                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
-                    };
-                    Ok(Term::binary(crate::backend::x448_compute(
-                        &others_bytes,
-                        &private_bytes,
-                    )?))
-                }
+                "x448" => x448_compute(&others_pub, &my_priv),
                 _ => Err(Exception::function_clause_no_interner()),
             }
         }
@@ -1003,20 +1055,7 @@ pub fn bif_compute_key_4(
                 "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
                 "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
                 "secp256k1" => ecdh_k256_compute(&others_pub, &my_priv),
-                "x448" => {
-                    let others_bytes = match others_pub.view() {
-                        ReprView::Binary(bytes) => bytes.to_vec(),
-                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
-                    };
-                    let private_bytes = match my_priv.view() {
-                        ReprView::Binary(bytes) => bytes.to_vec(),
-                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
-                    };
-                    Ok(Term::binary(crate::backend::x448_compute(
-                        &others_bytes,
-                        &private_bytes,
-                    )?))
-                }
+                "x448" => x448_compute(&others_pub, &my_priv),
                 // Brainpool + binary curves via the optional OpenSSL C backend
                 // (ADR 0026); default build -> notsup.
                 other => {

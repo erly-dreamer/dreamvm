@@ -1,10 +1,13 @@
 //! OTP 29.0.1 vectors for X448 key generation and agreement.
-
-#![cfg(feature = "c-openssl")]
+//!
+//! X448 is a safe-Rust default (the `x448` crate), so this differential runs on
+//! the DEFAULT build -- no `c-openssl` feature gate. The committed vectors are
+//! OTP 29.0.1 output (fixed private keys `0..56` and `56..112`); DREAM must
+//! reproduce the same public keys and shared secret byte-for-byte.
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{ReprOwned, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 fn atom(name: &str) -> Term {
@@ -115,6 +118,34 @@ fn fixed_private_keys_match_otp_and_derive_the_same_secret() {
             "A0D671860A4EDFA81BA07BD639E3952857B3C23D3707A57A8388EB846F8280E6\
              21776A93074DFC076E7A8A3FFE038609A582B8E0F2327B84"
         )
+    );
+}
+
+/// X448 is a safe-Rust default, so `crypto:supports(curves)` must advertise it
+/// on the default build -- not only under `c-openssl`. OTP 29.0.1 lists `x448`
+/// in `crypto:supports(curves)`, and DREAM now backs it on every build.
+#[test]
+fn supports_curves_lists_x448_on_default_build() {
+    let table = BifTable::new();
+    let mut cursor = dispatch(&table, "supports", &[atom("curves")]);
+    let mut names = Vec::new();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(h, t) => {
+                if let ReprView::Atom(a) = h.view() {
+                    names.push(a.atom().as_str().to_string());
+                }
+                let tail = t.clone();
+                drop(cursor);
+                cursor = tail;
+            }
+            other => panic!("supports(curves) is not a list: {other:?}"),
+        }
+    }
+    assert!(
+        names.iter().any(|n| n == "x448"),
+        "supports(curves) must list x448 on the default build; got {names:?}"
     );
 }
 

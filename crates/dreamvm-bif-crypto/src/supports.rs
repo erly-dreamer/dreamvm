@@ -306,11 +306,9 @@ fn public_key_atoms() -> Vec<Term> {
         // `eddh` (OTP 29): Edwards-curve DH. Backed for x25519 by
         // `crypto:generate_key/compute_key(eddh, x25519)` (generate_key.rs,
         // x25519-dalek, byte-identical to OTP -- see the eddh KAT in
-        // `tests/key_agreement_oracle.rs`). Family-level advertisement, matching
-        // `eddsa`: the common x25519 case is backed on every build; eddh/x448
-        // needs the optional OpenSSL backend, so a caller checks
-        // `supports(curves)` (which lists x25519, not x448 by default) to
-        // discover the curve-level boundary.
+        // `tests/key_agreement_oracle.rs`) and for x448 by the `x448` crate.
+        // Both curves are backed on every build; `supports(curves)` lists
+        // x25519 and x448 accordingly.
         Term::atom(cached_atom(&I, "eddh")),
         Term::atom(cached_atom(&D, "rsa")),
         Term::atom(cached_atom(&E, "mldsa44")),
@@ -340,16 +338,18 @@ fn curve_atoms() -> Vec<Term> {
     // Koblitz) are crate-backed for both ECDH (`crypto:generate_key`/`compute_key`)
     // and ECDSA (`crypto:sign`/`verify`); x25519 (x25519-dalek) is ECDH-backed;
     // `ed25519` is backed by `crypto:generate_key(eddsa, ed25519)` + eddsa
-    // sign/verify. All are OTP-cross-verified, so they belong here. The remaining
-    // OTP curves (brainpool, binary sect*/c2*, other NIST/SEC primes) have no
-    // production pure-Rust backend and stay honest `notsup` (the brainpool
-    // RustCrypto crates are `wip-arithmetic-do-not-use`).
+    // sign/verify; x448 (the `x448` crate) is ECDH-backed on every build. All are
+    // OTP-cross-verified, so they belong here. The remaining OTP curves
+    // (brainpool, binary sect*/c2*, other NIST/SEC primes) have no production
+    // pure-Rust backend and stay honest `notsup` (the brainpool RustCrypto
+    // crates are `wip-arithmetic-do-not-use`).
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
     static D: OnceLock<Atom> = OnceLock::new();
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
+    static G: OnceLock<Atom> = OnceLock::new();
     let mut v = vec![
         Term::atom(cached_atom(&A, "secp256r1")),
         Term::atom(cached_atom(&B, "secp384r1")),
@@ -357,14 +357,15 @@ fn curve_atoms() -> Vec<Term> {
         Term::atom(cached_atom(&F, "secp256k1")),
         Term::atom(cached_atom(&C, "x25519")),
         Term::atom(cached_atom(&D, "ed25519")),
+        // X448 is a safe-Rust default (the `x448` crate); advertised on every
+        // build, alongside x25519.
+        Term::atom(cached_atom(&G, "x448")),
     ];
-    // The optional OpenSSL C backend (ADR 0026) adds X448, Ed448, and the
-    // brainpool and binary (`sect*`/`c2*`) curves it can actually operate over.
-    // Advertised ONLY in a `c-openssl` build.
+    // The optional OpenSSL C backend (ADR 0026) adds Ed448 and the brainpool and
+    // binary (`sect*`/`c2*`) curves it can actually operate over. Advertised
+    // ONLY in a `c-openssl` build. (X448 moved to the safe-Rust default above.)
     if crate::backend::c_openssl_enabled() {
-        static X448: OnceLock<Atom> = OnceLock::new();
         static ED448: OnceLock<Atom> = OnceLock::new();
-        v.push(Term::atom(cached_atom(&X448, "x448")));
         v.push(Term::atom(cached_atom(&ED448, "ed448")));
         for name in crate::backend::backed_ec_curve_names() {
             v.push(Term::atom(name.parse::<Atom>().expect("valid curve atom")));
