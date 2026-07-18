@@ -1179,13 +1179,37 @@ impl PeerConnection {
                             // (the link is already gone in that case; the ack
                             // is harmless and prevents the remote's unlink
                             // state machine from hanging).
-                            self.conn
+                            //
+                            // A transport error while sending this optimistic ack
+                            // means the peer's connection is already gone -- most
+                            // often the peer sent UNLINK_ID and immediately closed,
+                            // so the same poll batch also carries a `Closed` event.
+                            // Fold that into a clean ConnectionClosed (as the
+                            // AtomCapExceeded arm above does, and as the gather
+                            // phase folds `DistError::Connection`) rather than
+                            // propagating an `Err` that would abort routing for
+                            // every other peer this cycle and drop the clean
+                            // node-down. A non-transport error is a genuine bug and
+                            // still propagates.
+                            if let Err(err) = self
+                                .conn
                                 .send(DistMessage::UnlinkIdAck {
                                     id: *id,
                                     from: to.clone(),
                                     to: from.clone(),
                                 })
-                                .await?;
+                                .await
+                            {
+                                match err {
+                                    DistError::Connection(_) => {
+                                        return Ok(PollOutcome {
+                                            routed,
+                                            closed: Some(NodeDownCause::ConnectionClosed),
+                                        });
+                                    }
+                                    other => return Err(other),
+                                }
+                            }
                         }
                     }
                     // If collect returned false (genuinely unsupported variant:
@@ -2952,6 +2976,77 @@ mod tests {
             crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
         );
         (peer, server_connection)
+    }
+
+    // A peer that sends UNLINK_ID and immediately closes produces a poll batch
+    // carrying both the message and a `Closed` event. Routing the message tries
+    // to write the optimistic UNLINK_ID_ACK to the now-dead socket; that write
+    // fails. The failed *optimistic* ack must not abort the routing cycle -- it
+    // must fold into a clean ConnectionClosed so the batch's node-down is still
+    // reported (and, at the caller, routing for other peers is not skipped).
+    #[tokio::test]
+    async fn optimistic_unlink_ack_send_failure_folds_into_clean_nodedown() {
+        let (mut peer, server_connection) = connected_test_peer().await;
+        let (inbox, _rx) = DistInbox::new();
+        let atom_table = Arc::new(AtomTable::default());
+        let node: Atom = "client@127.0.0.1".parse().unwrap();
+        let local = ErlPid::new(node.clone(), 11, 0, 0);
+        let remote = ErlPid::new(node.clone(), 22, 0, 0);
+
+        // Close the server end, then drive the peer's socket until a write
+        // genuinely fails (loopback RST after close), so the ack in
+        // `route_events_to_inbox` is guaranteed to hit a dead transport. Bounded
+        // so a still-healthy socket fails the test loudly instead of hanging.
+        drop(server_connection);
+        let mut broke = false;
+        for _ in 0..2000 {
+            if peer
+                .conn
+                .send(DistMessage::UnlinkIdAck {
+                    id: 1,
+                    from: local.clone(),
+                    to: remote.clone(),
+                })
+                .await
+                .is_err()
+            {
+                broke = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            broke,
+            "closing the server must eventually break the peer's socket writes"
+        );
+
+        // The batch a closing peer produces: an UNLINK_ID (needs an ack) followed
+        // by the connection-close event. Before the fix, the ack's send error
+        // propagated via `?` and this call returned `Err`, dropping the clean
+        // node-down and aborting the caller's whole multi-peer routing cycle.
+        let outcome = peer
+            .route_events_to_inbox(
+                vec![
+                    DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                        id: 7,
+                        from: remote.clone(),
+                        to: local.clone(),
+                    })),
+                    DistEvent::Closed {
+                        reason: erly_erldist::NodeDownReason::ConnectionClosed,
+                    },
+                ],
+                &inbox,
+                &atom_table,
+            )
+            .await
+            .expect("a failed optimistic ack must not abort routing");
+
+        assert_eq!(
+            outcome.closed,
+            Some(NodeDownCause::ConnectionClosed),
+            "the closing peer's node-down must survive the failed optimistic ack"
+        );
     }
 
     #[tokio::test]
