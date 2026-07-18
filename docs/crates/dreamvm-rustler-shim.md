@@ -36,6 +36,14 @@ Two crates, one substrate:
   the module-keyed interception; a rustler crate reaches that registry only
   through this shim.
 
+`init!` accepts Rustler 0.37's module string and its optional function-list
+argument, reproducing Rustler's deprecation warning before ignoring that list.
+Load callbacks and other trailing options are rejected with compile-time
+diagnostics. A faithful callback requires per-VM, per-module-generation
+transactional resource registration (commit on `true`; abort on `false` or
+panic), so accepting `load = callback` before that lifecycle exists would hide
+a semantic difference rather than provide compatibility.
+
 ## Module-keyed load_nif interception (a trust-boundary path)
 
 Stock BEAM runs a Rustler crate by loading its `.so`; the wrapper's `-on_load`

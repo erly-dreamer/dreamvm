@@ -1,0 +1,5 @@
+error: malformed rustler::init! arguments; DREAM accepts `init!("Module")` or `init!("Module", [functions...])`
+ --> tests/ui/init/invalid_malformed_tail.rs:1:41
+  |
+1 | rustler::init!("Elixir.Init.Malformed", unexpected);
+  |                                         ^^^^^^^^^^

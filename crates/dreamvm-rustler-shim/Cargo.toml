@@ -36,6 +36,7 @@ inventory = { workspace = true }
 # rewrite is exercised by an EXTERNAL crate in the ported-nif differential), so
 # the test crate must name those component crates directly.
 [dev-dependencies]
+trybuild = { workspace = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }

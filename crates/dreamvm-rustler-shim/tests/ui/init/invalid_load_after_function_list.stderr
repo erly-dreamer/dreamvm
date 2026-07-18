@@ -1,0 +1,5 @@
+error: rustler::init! load callbacks require per-VM, per-module-generation transactional resource registration (commit on `true`; abort on `false` or panic), which DREAM does not yet support
+ --> tests/ui/init/invalid_load_after_function_list.rs:4:54
+  |
+4 | rustler::init!("Elixir.Init.LoadAfterList", [first], load = load);
+  |                                                      ^^^^

@@ -1,0 +1,11 @@
+error: use of deprecated constant `rustler_init::explicit_nif_functions`: Passing NIF functions explicitly is deprecated and this argument is ignored, please remove it
+ --> tests/ui/init/invalid_deprecated_function_list_denied.rs:5:46
+  |
+5 | rustler::init!("Elixir.Init.DeprecatedList", [first]);
+  |                                              ^^^^^^^
+  |
+note: the lint level is defined here
+ --> tests/ui/init/invalid_deprecated_function_list_denied.rs:1:9
+  |
+1 | #![deny(deprecated)]
+  |         ^^^^^^^^^^

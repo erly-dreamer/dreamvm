@@ -15,12 +15,13 @@ extern crate proc_macro;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::{
-    Expr, ExprLit, ItemFn, Lit, LitStr, Meta, MetaNameValue, ReturnType, Token, Type,
-    parse_macro_input, parse_quote,
+    Expr, ExprArray, ExprLit, Ident, ItemFn, Lit, LitStr, Meta, MetaNameValue, ReturnType, Token,
+    Type, parse_macro_input, parse_quote,
 };
 
 /// The crate-root const `init!` defines and `#[nif]` reads. A single value per
@@ -227,20 +228,106 @@ fn rewrite_fallible_return_for_error_atom(user_fn: &mut ItemFn) {
     };
 }
 
-/// The module string carried by `init!`, ignoring any function list or options.
+/// The module string carried by `init!`.
 struct InitArgs {
     module: LitStr,
+    deprecated_function_list_warning: TokenStream2,
 }
 
 impl Parse for InitArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let module: LitStr = input.parse()?;
-        // Rustler's `init!` also accepts `[f1, f2, ...]` and `load = ...`
-        // trailing arguments. DREAM derives the function set from the module's
-        // registered BIFs, so swallow and ignore whatever follows the module.
-        let _rest: TokenStream2 = input.parse()?;
-        Ok(InitArgs { module })
+        let module_expr: Expr = input.parse().map_err(|_| {
+            syn::Error::new(input.span(), "rustler::init! requires a module string")
+        })?;
+        let Expr::Lit(ExprLit {
+            lit: Lit::Str(module),
+            ..
+        }) = module_expr
+        else {
+            return Err(syn::Error::new_spanned(
+                module_expr,
+                "rustler::init! module must be a string literal",
+            ));
+        };
+
+        if input.is_empty() {
+            return Ok(InitArgs {
+                module,
+                deprecated_function_list_warning: quote!(),
+            });
+        }
+
+        input.parse::<Token![,]>().map_err(|_| {
+            syn::Error::new(
+                input.span(),
+                "malformed rustler::init! arguments; expected a comma after the module string",
+            )
+        })?;
+
+        // Rustler 0.37 accepts an array of NIF functions as its deprecated
+        // second positional argument. It has ignored that list since 0.34;
+        // DREAM likewise derives the function set from registered `#[nif]`
+        // functions, but accepts the legacy shape for source compatibility.
+        if input.peek(syn::token::Bracket) {
+            let functions: ExprArray = input.parse().map_err(|_| {
+                syn::Error::new(
+                    input.span(),
+                    "malformed deprecated rustler::init! function list; expected `[function, ...]`",
+                )
+            })?;
+            // Reproduce Rustler 0.37's warning shape and wording. The generated
+            // deprecated item keeps ignored legacy syntax visible, while the
+            // array span points the diagnostic at the argument to remove.
+            let deprecated_function_list_warning = quote_spanned!(functions.span() =>
+                #[allow(dead_code)]
+                fn rustler_init() {
+                    #[deprecated(
+                        since = "0.34.0",
+                        note = "Passing NIF functions explicitly is deprecated and this argument is ignored, please remove it"
+                    )]
+                    #[allow(non_upper_case_globals)]
+                    const explicit_nif_functions: () = ();
+                    let _ = explicit_nif_functions;
+                }
+            );
+            if input.is_empty() {
+                return Ok(InitArgs {
+                    module,
+                    deprecated_function_list_warning,
+                });
+            }
+
+            input.parse::<Token![,]>().map_err(|_| {
+                syn::Error::new(
+                    input.span(),
+                    "malformed rustler::init! arguments; no arguments may follow the deprecated function list",
+                )
+            })?;
+        }
+
+        Err(unsupported_init_tail(input))
     }
+}
+
+fn unsupported_init_tail(input: ParseStream) -> syn::Error {
+    let fork = input.fork();
+    if let Ok(option) = fork.parse::<Ident>()
+        && fork.peek(Token![=])
+    {
+        let message = if option == "load" {
+            "rustler::init! load callbacks require per-VM, per-module-generation transactional resource registration (commit on `true`; abort on `false` or panic), which DREAM does not yet support".to_owned()
+        } else {
+            format!(
+                "unsupported rustler::init! option `{option}`; DREAM accepts only a module string and an optional deprecated function list"
+            )
+        };
+        return syn::Error::new(option.span(), message);
+    }
+
+    syn::Error::new(
+        input.span(),
+        "malformed rustler::init! arguments; DREAM accepts `init!(\"Module\")` or `init!(\"Module\", [functions...])`",
+    )
 }
 
 /// `rustler::init!("Elixir.Mod")` -- bind the BEAM module once for the crate.
@@ -255,13 +342,21 @@ impl Parse for InitArgs {
 ///   DREAM has no `.so` to key on (the functions are `#[bif]`s compiled into
 ///   the build), so the interception is keyed on the module the `init!` names.
 ///
-/// Any function list or `load`/options are accepted and ignored -- DREAM
-/// derives the function set from the module's linked BIFs.
+/// The deprecated function-list argument emits Rustler's deprecation warning
+/// and is then ignored because DREAM derives the function set from the module's
+/// linked BIFs. Rustler load callbacks and unknown options are rejected: DREAM
+/// cannot honor them, so accepting them would silently change initialization
+/// semantics.
 #[proc_macro]
 pub fn init(input: TokenStream) -> TokenStream {
-    let InitArgs { module } = parse_macro_input!(input as InitArgs);
+    let InitArgs {
+        module,
+        deprecated_function_list_warning,
+    } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
     quote! {
+        #deprecated_function_list_warning
+
         /// The BEAM module this Rustler crate's NIFs are served under
         /// (generated by `rustler::init!`).
         #[doc(hidden)]

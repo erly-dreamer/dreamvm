@@ -1,0 +1,5 @@
+error: unsupported rustler::init! option `upgrade`; DREAM accepts only a module string and an optional deprecated function list
+ --> tests/ui/init/invalid_unknown_option.rs:1:39
+  |
+1 | rustler::init!("Elixir.Init.Unknown", upgrade = upgrade);
+  |                                       ^^^^^^^
