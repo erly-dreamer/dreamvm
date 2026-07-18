@@ -463,9 +463,9 @@ const ELIXIR_LIMITATIONS: &str = r#"Detached mode:
   RUN_ERL_LOG_GENERATIONS configure bounded output logs; RUN_ERL_LOG_ALIVE_MINUTES,
   RUN_ERL_LOG_ACTIVITY_MINUTES, RUN_ERL_LOG_ALIVE_FORMAT and RUN_ERL_LOG_ALIVE_IN_UTC
   control the log's alive/activity timestamping, and RUN_ERL_DISABLE_FLOWCNTRL
-  clears terminal XON/XOFF flow control, all matching run_erl. The FIFOs use the
-  standard OTP pipe-client protocol and are removed when the VM exits. Other
-  platforms reject the option clearly."#;
+  clears terminal XON/XOFF flow control, matching OTP's detached launcher.
+  The FIFOs use the standard OTP pipe-client protocol and are removed when the
+  VM exits. Other platforms reject the option clearly."#;
 
 const ELIXIRC_HELP: &str = r#"Compiler options:
   -h, --help                Print this help
