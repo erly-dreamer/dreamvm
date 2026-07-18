@@ -1,9 +1,10 @@
 //! Advisory inventory of native-cost declarations in the running executable.
 
 use dreamvm_error::{
-    BifCostMetadata, BifSchedule, CostOrigin, DeclaredBifCostKind, NativeAuthoringSurface,
-    ReductionChargeOwner,
+    BifCostMetadata, BifFn, BifSchedule, CostOrigin, DeclaredBifCostKind, NativeAuthoringSurface,
+    NativeOutcome, ReductionChargeOwner,
 };
+use dreamvm_term::{ReprView, Term};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -11,6 +12,9 @@ use std::fs;
 
 const SCHEMA_VERSION: u32 = 1;
 const SEMANTIC_HASH_BASIS: &str = "dreamvm.native-costs.entry-semantics.v1";
+const SUBJECT_SCHEMA_VERSION: u32 = 1;
+const SUBJECT_BASIS: &str = "dreamvm.native-costs.measurement-subject.v1";
+const SUBJECT_WARMUP_ITERATIONS: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pole {
@@ -31,6 +35,12 @@ struct RegistrationSource {
     dynamic: bool,
     metadata: BifCostMetadata,
     capability: Option<&'static str>,
+    stateless_func: Option<BifFn>,
+}
+
+struct InventoryEntry {
+    source: RegistrationSource,
+    report: Entry,
 }
 
 #[derive(Serialize)]
@@ -108,6 +118,22 @@ struct Entry {
     disposition_reason: &'static str,
 }
 
+#[derive(Serialize)]
+struct SubjectReport {
+    schema_version: u32,
+    basis: &'static str,
+    semantic_hash_basis: &'static str,
+    semantic_inventory_sha256: String,
+    identity: String,
+    fingerprint_sha256: String,
+    mode: &'static str,
+    arity: u32,
+    args_etf_sha256: String,
+    warmup_iterations: u64,
+    iterations: u64,
+    outcome_etf_sha256: String,
+}
+
 impl Entry {
     fn canonical_semantics(&self) -> Result<serde_json::Value, String> {
         let mut value = serde_json::to_value(self)
@@ -135,6 +161,214 @@ pub(crate) fn write_report(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_subject(
+    identity: &str,
+    fingerprint: &str,
+    args_etf_hex: &str,
+    iterations: u64,
+    mode: &str,
+) -> Result<(), String> {
+    if iterations == 0 {
+        return Err("native-cost subject iterations must be greater than zero".to_owned());
+    }
+    if fingerprint.len() != 64
+        || !fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(
+            "native-cost subject fingerprint must be 64 lowercase hexadecimal characters"
+                .to_owned(),
+        );
+    }
+
+    let inventory = canonical_inventory(registration_sources())?;
+    let semantic_inventory_sha256 = semantic_inventory_sha256(
+        &inventory
+            .iter()
+            .map(|item| item.report.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    let item = inventory
+        .iter()
+        .find(|item| item.report.identity == identity)
+        .ok_or_else(|| {
+            "native-cost subject identity is not present in this executable".to_owned()
+        })?;
+    if item.report.fingerprint_sha256 != fingerprint {
+        return Err(format!(
+            "native-cost subject fingerprint is stale for {}",
+            item.report.identity
+        ));
+    }
+    validate_subject_entry(item)?;
+
+    let args_bytes = decode_hex(args_etf_hex)?;
+    let args_term = dreamvm_etf::binary_to_term(&args_bytes)
+        .map_err(|error| format!("native-cost subject arguments are not valid ETF: {error}"))?;
+    let canonical = dreamvm_etf::term_to_binary(&args_term)
+        .map_err(|error| format!("cannot canonicalize native-cost subject arguments: {error}"))?;
+    if canonical != args_bytes {
+        return Err(
+            "native-cost subject arguments must use canonical ETF with no trailing bytes"
+                .to_owned(),
+        );
+    }
+    let args = proper_list(&args_term)?;
+    if args.len() != item.report.arity as usize {
+        return Err(format!(
+            "native-cost subject argument list has arity {}, expected {}",
+            args.len(),
+            item.report.arity
+        ));
+    }
+
+    let (mode, func): (&'static str, BifFn) = match mode {
+        "target" => (
+            "target",
+            item.source
+                .stateless_func
+                .expect("validated stateless entries retain their function"),
+        ),
+        "control" => ("control", raw_term_noop),
+        _ => return Err("native-cost subject mode must be `target` or `control`".to_owned()),
+    };
+
+    // A previous in-process command cannot leave body-owned accounting in this
+    // measurement. Eligible entries are descriptor-only, so any new value is a
+    // declaration bug and is rejected below rather than timed as target work.
+    let _ = dreamvm_error::extra_reductions::take_extra_reductions();
+    invoke_subject(func, &args, SUBJECT_WARMUP_ITERATIONS, "warmup")?;
+    let outcome = invoke_subject(func, &args, iterations, "measurement")?;
+    let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+    if extra != 0 {
+        return Err(format!(
+            "eligible descriptor-owned native-cost subject reported {extra} body reductions"
+        ));
+    }
+    let outcome_bytes = dreamvm_etf::term_to_binary(&outcome)
+        .map_err(|error| format!("cannot encode native-cost subject outcome: {error}"))?;
+    let report = SubjectReport {
+        schema_version: SUBJECT_SCHEMA_VERSION,
+        basis: SUBJECT_BASIS,
+        semantic_hash_basis: SEMANTIC_HASH_BASIS,
+        semantic_inventory_sha256,
+        identity: item.report.identity.clone(),
+        fingerprint_sha256: item.report.fingerprint_sha256.clone(),
+        mode,
+        arity: item.report.arity,
+        args_etf_sha256: sha256(&args_bytes),
+        warmup_iterations: SUBJECT_WARMUP_ITERATIONS,
+        iterations,
+        outcome_etf_sha256: sha256(&outcome_bytes),
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&report)
+            .map_err(|error| format!("cannot serialize native-cost subject report: {error}"))?
+    );
+    Ok(())
+}
+
+fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
+    let entry = &item.report;
+    if item.source.pole != Pole::Stateless || item.source.stateless_func.is_none() {
+        return Err(format!(
+            "native-cost subject refuses {} pole entries; only stateless shims are measurable",
+            entry.pole
+        ));
+    }
+    if item.source.metadata.authoring_surface != NativeAuthoringSurface::DreamBif
+        || item.source.metadata.origin != CostOrigin::Default
+        || item.source.metadata.schedule != BifSchedule::Normal
+        || item.source.metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
+        || entry.disposition != "eligible-default-advisory"
+    {
+        return Err(format!(
+            "native-cost subject refuses disposition `{}`; only normal stateless DREAM defaults with descriptor-owned charging are eligible",
+            entry.disposition
+        ));
+    }
+    Ok(())
+}
+
+fn invoke_subject(
+    func: BifFn,
+    args: &[Term],
+    iterations: u64,
+    phase: &str,
+) -> Result<Term, String> {
+    let mut last = Term::nil();
+    for _ in 0..iterations {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            func(std::hint::black_box(args))
+        }))
+        .map_err(|_| format!("native-cost subject panicked during {phase}"))?;
+        match std::hint::black_box(outcome) {
+            NativeOutcome::Return(value) => last = value,
+            NativeOutcome::Except(_) => {
+                return Err(format!("native-cost subject raised during {phase}"));
+            }
+            NativeOutcome::Trap(_) => {
+                return Err(format!("native-cost subject trapped during {phase}"));
+            }
+            NativeOutcome::Yielding(_) => {
+                return Err(format!("native-cost subject yielded during {phase}"));
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                return Err(format!(
+                    "native-cost subject requested a callback during {phase}"
+                ));
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                return Err(format!("native-cost subject parked during {phase}"));
+            }
+        }
+    }
+    Ok(last)
+}
+
+fn raw_term_noop(args: &[Term]) -> NativeOutcome {
+    std::hint::black_box(args);
+    NativeOutcome::Return(Term::nil())
+}
+
+fn proper_list(term: &Term) -> Result<Vec<Term>, String> {
+    let mut values = Vec::new();
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => return Ok(values),
+            ReprView::Cons(head, tail) => {
+                values.push(head.clone());
+                cursor = tail;
+            }
+            _ => {
+                return Err(
+                    "native-cost subject ETF value must be a proper argument list".to_owned(),
+                );
+            }
+        }
+    }
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "native-cost subject ETF hex must contain complete hexadecimal bytes".to_owned(),
+        );
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("ASCII hex is UTF-8");
+            u8::from_str_radix(text, 16)
+                .map_err(|error| format!("invalid native-cost subject ETF hex: {error}"))
+        })
+        .collect()
+}
+
 fn collect_report() -> Result<Report, String> {
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
@@ -142,56 +376,8 @@ fn collect_report() -> Result<Report, String> {
     let bytes = fs::read(&executable)
         .map_err(|error| format!("cannot read {}: {error}", executable.display()))?;
 
-    let mut registrations = Vec::new();
-    registrations.extend(
-        dreamvm_error::inventory::iter::<dreamvm_error::BifRegistration>
-            .into_iter()
-            .map(|entry| RegistrationSource {
-                pole: Pole::Stateless,
-                module: entry.module,
-                function: entry.function,
-                arity: entry.arity,
-                native_impl: entry.native_impl,
-                origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
-                metadata: entry.cost_metadata,
-                capability: entry.capability,
-            }),
-    );
-    registrations.extend(
-        dreamvm_error::inventory::iter::<dreamvm_process::ProcessBifRegistration>
-            .into_iter()
-            .map(|entry| RegistrationSource {
-                pole: Pole::Process,
-                module: entry.module,
-                function: entry.function,
-                arity: entry.arity,
-                native_impl: entry.native_impl,
-                origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
-                metadata: entry.cost_metadata,
-                capability: None,
-            }),
-    );
-    registrations.extend(
-        dreamvm_error::inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
-            .into_iter()
-            .map(|entry| RegistrationSource {
-                pole: Pole::Env,
-                module: entry.module,
-                function: entry.function,
-                arity: entry.arity,
-                native_impl: entry.native_impl,
-                origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
-                metadata: entry.cost_metadata,
-                capability: None,
-            }),
-    );
-    let entries = canonical_entries(registrations)?;
+    let inventory = canonical_inventory(registration_sources())?;
+    let entries: Vec<_> = inventory.into_iter().map(|item| item.report).collect();
     let semantic_inventory_sha256 = semantic_inventory_sha256(&entries)?;
     Ok(Report {
         schema_version: SCHEMA_VERSION,
@@ -219,24 +405,91 @@ fn collect_report() -> Result<Report, String> {
     })
 }
 
+fn registration_sources() -> Vec<RegistrationSource> {
+    let mut registrations = Vec::new();
+    registrations.extend(
+        dreamvm_error::inventory::iter::<dreamvm_error::BifRegistration>
+            .into_iter()
+            .map(|entry| RegistrationSource {
+                pole: Pole::Stateless,
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                native_impl: entry.native_impl,
+                origin: entry.origin,
+                cost: entry.cost,
+                dynamic: entry.cost_fn.is_some(),
+                metadata: entry.cost_metadata,
+                capability: entry.capability,
+                stateless_func: Some(entry.func),
+            }),
+    );
+    registrations.extend(
+        dreamvm_error::inventory::iter::<dreamvm_process::ProcessBifRegistration>
+            .into_iter()
+            .map(|entry| RegistrationSource {
+                pole: Pole::Process,
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                native_impl: entry.native_impl,
+                origin: entry.origin,
+                cost: entry.cost,
+                dynamic: entry.cost_fn.is_some(),
+                metadata: entry.cost_metadata,
+                capability: None,
+                stateless_func: None,
+            }),
+    );
+    registrations.extend(
+        dreamvm_error::inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
+            .into_iter()
+            .map(|entry| RegistrationSource {
+                pole: Pole::Env,
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                native_impl: entry.native_impl,
+                origin: entry.origin,
+                cost: entry.cost,
+                dynamic: entry.cost_fn.is_some(),
+                metadata: entry.cost_metadata,
+                capability: None,
+                stateless_func: None,
+            }),
+    );
+    registrations
+}
+
+#[cfg(test)]
 fn canonical_entries(sources: Vec<RegistrationSource>) -> Result<Vec<Entry>, String> {
-    let mut entries: Vec<_> = sources.into_iter().map(entry).collect();
+    canonical_inventory(sources).map(|items| items.into_iter().map(|item| item.report).collect())
+}
+
+fn canonical_inventory(sources: Vec<RegistrationSource>) -> Result<Vec<InventoryEntry>, String> {
+    let mut entries: Vec<_> = sources
+        .into_iter()
+        .map(|source| InventoryEntry {
+            report: entry(source),
+            source,
+        })
+        .collect();
     entries.sort_by(|left, right| {
         (
-            left.module,
-            left.function,
-            left.arity,
-            left.pole,
-            left.native_impl,
-            left.origin,
+            left.report.module,
+            left.report.function,
+            left.report.arity,
+            left.report.pole,
+            left.report.native_impl,
+            left.report.origin,
         )
             .cmp(&(
-                right.module,
-                right.function,
-                right.arity,
-                right.pole,
-                right.native_impl,
-                right.origin,
+                right.report.module,
+                right.report.function,
+                right.report.arity,
+                right.report.pole,
+                right.report.native_impl,
+                right.report.origin,
             ))
     });
 
@@ -246,15 +499,19 @@ fn canonical_entries(sources: Vec<RegistrationSource>) -> Result<Vec<Entry>, Str
         // The runtime deliberately permits the same MFA in different poles:
         // process/env dispatch owns contextful calls ahead of a stateless
         // fallback. Two rows in the same pole are ambiguous.
-        let mfa = (item.pole, item.module, item.function, item.arity);
-        if let Some(previous) = mfas.insert(mfa, item.identity.as_str()) {
+        let report = &item.report;
+        let mfa = (report.pole, report.module, report.function, report.arity);
+        if let Some(previous) = mfas.insert(mfa, report.identity.as_str()) {
             return Err(format!(
                 "ambiguous native-cost rows for {} {}:{}/{}: {previous} and {}",
-                item.pole, item.module, item.function, item.arity, item.identity
+                report.pole, report.module, report.function, report.arity, report.identity
             ));
         }
-        if identities.insert(item.identity.as_str(), ()).is_some() {
-            return Err(format!("duplicate native-cost identity: {}", item.identity));
+        if identities.insert(report.identity.as_str(), ()).is_some() {
+            return Err(format!(
+                "duplicate native-cost identity: {}",
+                report.identity
+            ));
         }
     }
     Ok(entries)
@@ -492,6 +749,7 @@ mod tests {
                 None,
             ),
             capability: None,
+            stateless_func: Some(raw_term_noop),
         }
     }
 

@@ -1298,6 +1298,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Internal executable-specific native-cost measurement subject.
+    #[command(name = "__native-cost-subject", hide = true)]
+    NativeCostSubject {
+        /// Exact JSON identity emitted by `inspect native-costs --json`.
+        #[arg(long)]
+        identity: String,
+        /// Exact semantic entry fingerprint emitted by the census.
+        #[arg(long)]
+        fingerprint: String,
+        /// Canonical ETF encoding of the complete BEAM argument list, as hex.
+        #[arg(long = "args-etf-hex")]
+        args_etf_hex: String,
+        /// Number of measured invocations after the fixed warmup.
+        #[arg(long)]
+        iterations: u64,
+        /// Run the target shim or the equal-arity raw-Term control.
+        #[arg(long, value_parser = ["target", "control"])]
+        mode: String,
+    },
     /// Load a .beam file (or resolve a module on the code path) and call an
     /// exported function.
     Run {
@@ -1653,6 +1672,25 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
 
     let cli = Cli::parse();
     match cli.command {
+        Command::NativeCostSubject {
+            identity,
+            fingerprint,
+            args_etf_hex,
+            iterations,
+            mode,
+        } => match native_costs::run_subject(
+            &identity,
+            &fingerprint,
+            &args_etf_hex,
+            iterations,
+            &mode,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        },
         Command::Run {
             beam_file,
             mfa,

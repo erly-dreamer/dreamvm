@@ -44,6 +44,11 @@ The command parser in `src/lib.rs` is authoritative. Keep the user-facing
 [command-line guide](../dreamvm-cli-help.md) in step when commands or exit
 behavior change.
 
+The parser also owns the hidden `__native-cost-subject` maintainer seam. It is
+not a public command: the fail-closed measurement script binds it to an exact
+census row and canonical ETF sample as described in the
+[native-cost measurement runbook](../perf/native-cost-calibration.md).
+
 | Command | Responsibility |
 | --- | --- |
 | `run` | Load a `.beam` file or resolve a module on the code path, call one export, and print the returned Erlang term. |
@@ -83,7 +88,9 @@ This crate owns:
 - the native-source lint command and the warn-only lint pass used by
   `dreamvm build`; and
 - read-only, executable-specific composition of the stateless, process, and
-  environment native-registration inventories for `inspect native-costs`.
+  environment native-registration inventories for `inspect native-costs`; and
+- the hidden, stateless-only native measurement subject used by maintainer
+  instrumentation, including its eligibility and outcome refusal boundary.
 
 The following concerns belong elsewhere:
 

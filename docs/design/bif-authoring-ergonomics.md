@@ -17,7 +17,8 @@ these choices made on top of it.
   top level; (3) it is character-identical to `#[rustler::nif]`, so a Rustler
   developer is instantly at home and the compatibility shim can preserve the
   same authoring shape. `name` derives from the fn, `arity` from the signature,
-  and `cost` defaults today with future calibration proposed; an
+  and `cost` defaults today with advisory physical-work measurement available;
+  an
   explicit `#[bif(…)]` survives only as an override for exceptions
   (operators/keywords via `name=`, `wants_env`, dirty scheduling, a pinned
   `cost`). The module binds once per crate (`bif_module!("prim_socket")`,
@@ -27,9 +28,11 @@ these choices made on top of it.
   grouping as a lower-priority internal nicety.
 
 - **Cost: a DREAM-native author does not write it in the common case.** The
-  landed default applies today; a future calibration artifact may fill eligible
-  registrations. An explicit `cost =` is the pin for OTP-parity contracts (trap
-  bounds). Rustler and dirty registrations have the stricter policy below.
+  landed default applies today. Maintainers can now measure eligible defaults
+  and classify checked samples as flat, growing, or indeterminate, but the
+  evidence does not derive a reduction cost or alter dispatch. An explicit
+  `cost =` is the pin for OTP-parity contracts (trap bounds). Rustler and dirty
+  registrations have the stricter policy below.
 
 - **Rustler compatibility is a prioritized on-ramp.** Not a
   "someday/triggered" item. The rationale is adoption: an
@@ -95,9 +98,19 @@ Increment 1 (module-level authoring) landed:
   shim's `init!` + `__DREAM_RUSTLER_MODULE`, so a DREAM-native single-module
   crate reads character-for-character like its Rustler counterpart.
 
-Not yet implemented: the cost-calibration file/harness (section 2), generated
-overlay, or type-directed lint (2.6). The Rustler shim landed subsequently;
-its remaining completion work lives in the linked scope and roadmap.
+Increment 2 added the first advisory measurement slice. The exact assembled
+executable exposes a hidden, stateless-only subject bound to census identity,
+entry fingerprint, and canonical ETF arguments. A stdlib-only script
+interleaves that target with an equal-arity no-op control, rejects incomplete or
+noisy `perf` evidence, fits instruction slopes, and emits checksummed evidence
+with a flat, growing, or indeterminate classification. It intentionally emits
+no reduction recommendation and changes no runtime table. The maintainer
+[runbook](../perf/native-cost-calibration.md) defines the boundary.
+
+Not yet implemented: a calibration cost file, generated overlay,
+reduction-mapping policy, or type-directed lint (2.6). The Rustler shim landed
+subsequently; its remaining completion work lives in the linked scope and
+roadmap.
 
 ## Purpose
 
@@ -290,11 +303,11 @@ canonical per-function `#[bif]` surface.
 
 ## 2. Cost calibration program (centerpiece)
 
-**Status:** the complete cold registration metadata foundation is implemented:
-origin, charge owner, and schedule reach plain, environment-aware,
-process-aware, and structured fallback registrations without changing runtime
-accounting. The calibrator, artifact, overlay, runtime override, lint, pinned
-bound marker, and drift gate described below are proposed future work.
+**Status:** the cold registration metadata and first advisory measurement
+slice are implemented without changing runtime accounting. Exact eligible
+stateless defaults can produce checked physical-work evidence. A reduction-
+mapping policy, cost artifact, overlay, runtime override, lint, pinned bound
+marker, and drift gate remain proposed future work.
 
 ### 2.1 The problem restated in the model's terms
 
@@ -312,10 +325,9 @@ number someone felt was "a bit more than a call." Two failure modes follow:
 2. **Meaningless precision.** `cost = 5` vs `cost = 3` implies a 1.67x work
    ratio the author never measured. Scheduling decisions ride on noise.
 
-The proposed fix is to stop hand-authoring the typical-case number and
-**measure it**,
-while keeping the small set of costs that are *contracts* (trap bounds) under
-human control.
+The first implemented step is to stop guessing about physical work: measure it
+for a deliberately narrow eligible set while keeping every scheduler-semantic
+cost and trap contract under human control.
 
 Before measurement, `dreamvm inspect native-costs --json` provides the
 read-only declaration census for the exact executable being studied. The CLI
@@ -326,8 +338,8 @@ charge owner, package, module path, and conservative calibration disposition.
 The report includes recomputable semantic fingerprints and executable/build
 provenance, rejects same-pole MFA ambiguity, and explicitly lists interpreter
 runtime-intercept and opcode-owned coverage gaps. It invokes no body and has no
-runtime overlay or dispatch effect. This is evidence discovery, not the
-calibrator proposed below.
+runtime overlay or dispatch effect. The hidden measurement subject and
+maintainer script consume this discovery seam without widening eligibility.
 
 ### 2.2 Where costs come from -- resolution order
 
@@ -337,9 +349,10 @@ lives at), in this order:
 
 1. **Explicit-in-source** (`#[bif(cost = ...)]` present) -- **authoritative,
    never overridden.** Covers every OTP-parity contract.
-2. **Proposed calibration file** -- a checked-in, MFA-keyed data file compiled
-   into the binary, supplying a measured constant (or, for a growing BIF, a
-   recommended proportional shape; see 2.5).
+2. **Proposed source-reviewed cost file** -- a checked-in, MFA-keyed data file
+   compiled into the binary. The landed physical-work evidence cannot populate
+   this layer until a separate reduction policy explains the source-backed
+   semantics of every value.
 3. **Default** -- the macro's fallback constant (`1`) when neither of the above
    applies.
 
@@ -352,8 +365,8 @@ unmodified Rustler NIF's baseline `1` with a larger measured constant changes
 BEAM-observable reductions and scheduling. Until a separate compatibility
 policy is accepted with differential evidence and an explicit opt-in, Rustler
 registrations retain source-compatible baseline `1`, stamped as explicit
-compatibility provenance plus descriptor-and-body ownership; calibration may
-report a measured recommendation but may not install it. This forced
+compatibility provenance plus descriptor-and-body ownership; the landed
+measurement subject refuses them. This forced
 `Explicit` is not author measurement evidence. Dirty worker bodies are also
 report-only because a descriptor cannot make one Rust function preemptible.
 This follows the compatibility constraints in
@@ -373,15 +386,16 @@ One possible future runtime override is `DREAM_BIF_COST_TABLE=<path>` (or a
 host-local recalibration. It does not exist today. If accepted, explicit
 source costs must still win: the override would replace layer 2, not layer 1.
 
-### 2.3 Proposed calibration artifact
+### 2.3 Proposed cost artifact, blocked on reduction policy
 
 - **Proposed format:** TOML keyed by MFA, one entry per calibrated BIF:
   ```toml
   ["prim_socket:recv/4"]
-  cost = 18            # measured constant, in reductions
+  cost = 18            # source-reviewed scheduler-semantic value
+  source = "<OTP rule or accepted DREAM extension>"
+  evidence_sha256 = "<optional advisory work packet>"
   # or, for a growing BIF:
   # shape = "len(arg1)/12 + 3"   # RECOMMENDED, advisory only (see 2.5)
-  # basis = "instructions:u ratio vs one-reduction, host X, 2026-07-18"
   ```
 - **Proposed location:** a single workspace file,
   `crates/dreamvm-bif-traits/cost-calibration.toml`. No such artifact exists
@@ -393,64 +407,55 @@ source costs must still win: the override would replace layer 2, not layer 1.
   file IO or per-call lookup at dispatch time. The exact include mechanism is
   not selected or implemented.
 
-### 2.4 The metric -- `instructions:u`, normalized to one reduction
+### 2.4 The landed metric -- advisory `instructions:u` work
 
 Wall time is not host-stable and is barred by project discipline for
-regression verdicts (hardware counters only). The proposed calibration metric
-is `instructions:u`, which the existing `scripts/perf-counters.sh` already
-reports as "deterministic to ~0.02% under load"
-(`quiet-host-measurement.md`).
+regression verdicts. The landed script observes `instructions:u`, fits total
+instructions against invocation count, and subtracts the fitted slope of an
+equal-arity raw-`Term` no-op. It keeps cycles and task-clock as diagnostics,
+sums hybrid-PMU rows, and refuses missing, multiplexed, or noisy counters.
 
-The proposed unit is:
+The result is **instructions per checked call as advisory physical-work
+evidence**. It is not normalized to a reduction. OTP reductions are semantic:
+the ordinary call baseline, explicit `BUMP_REDS` or
+`enif_consume_timeslice`, continuations, and trap boundaries are not a
+universal instruction unit. The evidence packet therefore always leaves its
+descriptor-cost recommendation null.
 
-```
-one_reduction := instructions:u of a single plain interpreted call step
-                 (a CallOnly into a trivial BEAM fn), measured on the SAME
-                 host, in the SAME run, as the BIF under test.
-cost_raw(bif) := round( instr_u(bif_body over the sample input)
-                        / instr_u(one_reduction) )
-```
-
-Because `cost_raw` would be a **ratio measured on one host in one run**, it
-would inherit
-the governor- and host-consistency the perf runbook already relies on: the
-absolute instruction count varies across hosts, the ratio does not. This is the
-same reasoning that makes the DREAM/C-BEAM ratio comparable across the
-powersave-locked box's measurements.
-
-The future harness should be dedicated and **not** run per-commit: a new
-`cargo xtask calibrate-costs` (sibling to the `gen-*-oracle` family), or a
-criterion-driven bench that emits ratios. It would exercise each BIF through a
-minimal driver that isolates the body from dispatch overhead (subtract a
-`noop`-BIF baseline the same way boot cost is subtracted in the cross-VM
-counter rules).
+The hidden subject performs a fixed warmup, invokes the exact linked stateless
+shim, accepts only `Return`, and emits deterministic provenance and outcome
+checksums. `scripts/native_cost_calibration.py` supplies the interleaving,
+three iteration levels, repeated counter collection, control subtraction, and
+case-axis classification. It verifies the executable against the census before
+and after collection and records normalized CPU, kernel, affinity, perf,
+toolchain, build-profile, and target provenance without paths or timestamps.
+Its complete fail-closed procedure is in
+[`native-cost-calibration.md`](../perf/native-cost-calibration.md).
 
 ### 2.5 Fit functions, not just constants
 
-For each BIF, the future harness would exercise a range of input sizes (the
-type-directed shape in 2.6 would pick the size axis). Then it would:
+For each eligible BIF, the landed harness accepts maintainer-checked cases over
+a named size axis. It then classifies the physical-work evidence:
 
-- **Flat** (`instr_u` roughly constant across sizes): emit a measured
-  `cost = N` constant into the file. Automatic overlay would be permitted only
-  for an eligible DREAM-native default registration; Rustler and dirty
-  registrations would remain report-only under the policy above.
-- **Growing** (`instr_u` scales with input size): the harness would fit the
-  slope and emit a **recommended DSL string** (`shape = "len(argN)/K + C"`) plus the
-  fitted coefficient -- but as *advice in the report and file*, not a silent
-  install. The calibrator must not silently install a proportional charge:
-  `reduction-cost-model.md` is explicit that a proportional charge changes GC
-  rooting and yield behavior and "do not add a guessed flat or proportional
-  cost when the real missing behavior is an asynchronous gather or
-  continuation." Installing a `len(argN)` charge also requires choosing which
-  arg is the size driver and retaining it as a GC root -- a semantic decision an
-  author must make, not a fitter. So: **a future overlay may install eligible
-  DREAM-native constants; slopes remain advice that an author lands.**
+- **Flat:** checked body-instruction counts stayed within the configured
+  relative range.
+- **Growing:** body instructions have a positive, stable fit against the named
+  work axis.
+- **Indeterminate:** the checked cases establish neither shape.
 
-This would empirically catch the "O(n) work charged as `cost = 1`" footgun: any
-BIF whose calibration comes back *growing* while its source cost is a constant
-would be flagged loud in the report. That is the single highest-value output of
-the whole program -- it would turn an invisible fairness bug into a build-time
-finding.
+The current harness emits no cost constant or DSL recommendation. A future
+policy could use this evidence to prompt a source-backed review, but must not
+silently install a proportional charge:
+`reduction-cost-model.md` is explicit that a proportional charge changes GC
+rooting and yield behavior and "do not add a guessed flat or proportional cost
+when the real missing behavior is an asynchronous gather or continuation."
+Installing a `len(argN)` charge also requires choosing which arg is the size
+driver and retaining it as a GC root -- a semantic decision an author must
+make, not a fitter.
+
+The growing classification exposes candidates for the "O(n) work charged as
+`cost = 1`" footgun. It is evidence for a source and scheduler-semantics review,
+not proof of the charge that review should choose.
 
 ### 2.6 Type-directed complexity hint
 
@@ -507,39 +512,41 @@ never a false alarm on a pinned bound.
 
 ### 2.8 Proposed landing stages
 
-0. **Declaration census first:** the executable-specific `dreamvm inspect
+0. **Declaration census -- landed:** the executable-specific `dreamvm inspect
    native-costs` report described above is the versioned input-discovery seam. It
    records declarations and exclusions only; it does not manufacture
    measurement evidence.
-1. **Calibration report next** (proposed `cargo dreamvm calibrate-costs` /
-   `cargo xtask calibrate-costs`): would print, per BIF, measured cost, source
-   cost, growing-vs-constant verdict, and the drift warning, then write the
-   calibration artifact. It would change nothing at runtime. This stage could
-   report on Rustler and dirty registrations without changing their effective
-   cost. The calibrator and file are planned; the complete cold metadata seam
-   exists today.
-2. **Overlay wired** (layer 2 active): eligible DREAM-native `Default`-origin
+1. **Advisory work evidence -- landed:** the hidden exact-shim subject and
+   `scripts/native_cost_calibration.py` emit checksummed instruction evidence
+   and flat/growing/indeterminate classifications for eligible stateless DREAM
+   defaults only. They write no artifact and recommend no reduction cost.
+   Rustler, dirty, explicit, split-owner, legacy, process, and environment rows
+   are refused rather than measured through synthetic contexts.
+2. **Reduction policy and report -- proposed:** decide whether any physical-
+   work evidence can inform a source-backed descriptor recommendation, define
+   drift handling, and only then design a checked cost artifact. This must not
+   assume a universal instructions-to-reductions conversion.
+3. **Overlay wired** (layer 2 active): eligible DREAM-native `Default`-origin
    costs would read the artifact. Explicit costs would remain unchanged.
    Rustler registrations would remain compatibility-baseline-1 unless the
    separate opt-in compatibility policy above is accepted; dirty worker bodies
    would remain report-only.
-3. **Optional drift gate later:** a `just` recipe or CI step that fails when an
+4. **Optional drift gate later:** a `just` recipe or CI step that fails when an
    explicit non-bound cost drifts >= an order of magnitude from a fresh
    measurement. Opt-in; a quiet host is required for a trustworthy run, so this
    is a periodic gate, not per-commit.
-4. **Auto-regenerate companion last:** a recipe that re-measures and rewrites
+5. **Auto-regenerate companion last:** a recipe that re-measures and rewrites
    the file in one step, committed as its own numbers-only diff (the
    `docs/perf` commit discipline).
 
 ### 2.9 Coverage caveat (stated, not hand-waved)
 
-Future calibration would tune for the inputs the harness exercises -- typical
-sizes. It would **not** discover the worst-case bound a resumable BIF needs to
+The landed evidence describes only the checked inputs. It does **not** discover
+the worst-case bound a resumable BIF needs to
 stay preemptible. A BIF that must yield still needs its trap bound *designed*
-against OTP source (layer 1), then measured only to confirm the typical-case constant.
-Calibration and trap-bound design are complementary: the former sets the fair
-per-call charge, the latter sets the safety ceiling. Never derive a yield bound
-from a typical-input measurement.
+against OTP source (layer 1). Physical-work evidence and trap-bound design are
+complementary, but the former does not set a fair call charge or safety ceiling.
+Never derive a yield bound from a typical-input measurement.
 
 ---
 
@@ -574,9 +581,10 @@ metadata seam are landed. Continue in independently reviewable slices:
 
 1. Complete the Rustler surface according to its linked roadmap, keeping its
    codec and compatibility policy local to the shim.
-2. Land an advisory calibration report over the existing eligibility metadata
-   without changing effective costs.
-3. Wire the generated overlay only for eligible DREAM-native defaults.
+2. Extend the landed advisory evidence only when checked subjects can preserve
+   the same fail-closed eligibility and provenance boundary.
+3. Define the reduction policy before designing or wiring any generated
+   overlay for eligible DREAM-native defaults.
    Explicit source costs and trap bounds remain authoritative; Rustler and
    dirty registrations remain report-only under section 2.2.
 4. Add the type-directed static lint, optional drift gate, and
@@ -588,8 +596,9 @@ metadata seam are landed. Continue in independently reviewable slices:
 - **Cost provenance and calibration** (candidate ADR, next free after 0036).
   It changes where a scheduling-relevant value originates (from a hand-guessed
   source literal to a measured, checked-in, compiled-in data file with a
-  documented resolution order), introduces a generated committed artifact, and
-  commits to `instructions:u`-ratio as the calibration metric. The
+  documented resolution order) and introduces a generated committed artifact.
+  The landed `instructions:u` harness is advisory physical-work evidence, not
+  a chosen reduction ratio. The
   explicit-is-authoritative rule and the trap-bound guardrail are the load-
   bearing invariants worth ratifying.
 - **`bif_module!` grouping construct** (candidate ADR, or a section in the

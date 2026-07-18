@@ -33,6 +33,10 @@ The maintained entry points are:
 `just native-boundary-bench` measures codec and resident native-service calls
 through the public Rust facade. The boundary and interpretation are described
 in [the Rust interop performance guide](../rust-interop/15-performance.md).
+Maintainers investigating default native-function costs can collect physical-
+work evidence with the fail-closed
+[advisory native-cost measurement](native-cost-calibration.md) runbook. That
+evidence does not derive reductions or change runtime costs.
 
 Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
@@ -83,3 +87,5 @@ The durable implementation queue belongs in
 - [branches.md](branches.md): useful unmerged experiment branches.
 - [quiet-host-measurement.md](quiet-host-measurement.md): reproducible host and
   counter setup.
+- [native-cost-calibration.md](native-cost-calibration.md): checked advisory
+  instruction evidence for eligible linked native functions.
