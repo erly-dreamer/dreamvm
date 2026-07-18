@@ -74,13 +74,11 @@ and commit, not here.
 | Receive failure collapsed to `closed` | `dreamvm-bif-inet` | loses `econnreset`/`etimedout`/partial-data | Wrong error reason vs OTP. |
 | SCTP / `gen_sctp` | `backlog.md` "Triggered" | deferred "if the reference build gains SCTP" -- **the trigger already fired**: the 2026-07-16 rebuilt pinned NIF reports sctp; a capability-shape differential already fails on this host | Re-verify against the rebuilt NIF; at minimum stop diverging on `socket:supports` sctp. |
 | Release-layout tools: `heart`, `run_erl`, `to_erl`, `erl_call`, `erts-<ver>` shims, `OTP_VERSION` | `backlog.md` "Triggered" | deferred "when external release tooling requires them" | `mix release` / `rebar3 release` boot scripts depend on these; "releases just work" is a headline path. |
-| VM launcher flags `+K`, `+M*` (and `+Bd/+Bi/+Bc`) | `backlog.md` "Triggered" | deferred "when a real launcher needs them" | Stock `vm.args`/launchers pass `+K true` and `+M*`. Minimum bar: accept-and-ignore, never hard-error. (VERIFY current behaviour first.) |
 | `async_dist` and `sensitive` process flags | `dreamvm-process` | stored + reported by `process_info` but **not applied** | Silent divergence (violates loud-not-silent): `sensitive` doesn't suppress trace/crashdump payloads; `async_dist` doesn't change dist send-suspension. |
 | `apply_fun` recursion capped at 256 -> `system_limit` | `dreamvm-interp` | needs a full continuation trampoline | OTP-scale recursive closure chains that succeed on OTP raise `system_limit`. Bounded fix. |
 | `is_alive/0` reads a cookie-store proxy | `dreamvm-bif-erlang` `lifecycle.rs:779` | not process-aware; wrong in the "cookie seeded, node name unset" window | Cheap: thread the real node name into the BIF. |
 | `phash2` on a DREAM resource/ref returns constant `0` | `backlog.md` | total hash collision for sharding on such terms | Small, OTP-visible. |
 | Port `monitors` / `monitored_by` return empty | `dreamvm-port` | `erlang:monitor(port, P)` observers not reported | Small parity gap (distinct from `erl_ddll`, which is out-of-domain). |
-| Standalone `dets` scan (`select`/`match`/`foldl`/`traverse`/`select_delete`) | compat-matrix line 76 | matrix says "bad_object ... under investigation" | **Conflicting evidence** -- a differential lock (`dream_dets_advanced_diff.rs`) covers these vs OTP 29.0.1 and passes, suggesting the matrix row is STALE. Resolve with a one-line live check (`dets:select`), then either fix the row or fix the scan. |
 | SSL `export_key_materials/4`, `update_keys/2`, canonical `prf/5` | `dreamvm-bif-ssl` | return `notsup` | **Substrate follow-on (ADDRESS on its own merits; not consumer-gated).** rustls 0.23.40 DOES expose the right primitives (`ConnectionCommon::export_keying_material` RFC5705 for both TLS1.2/1.3, + `refresh_traffic_keys`) -- confirmed. The blocker is DREAM-side and *not* a small patch: `tokio::io::split` hands the read half (with the live `Connection` behind a 2-share `BiLock`) to a detached active-mode reader (resource.rs:1113), so no `&Connection`/`&mut Connection` is reachable for a control BIF. Needs **Design A: reader-mediated control path** -- the reader owns the unsplit stream and services export/update/refresh over a channel between reads (concurrency + differential burden). Design B (KeyLog + hand-rolled exporter) is inferior: duplicates rustls, has a TLS1.2 `server_random` export gap, and does nothing for `update_keys`. Scoped follow-on, not a mid-parity-lane rewrite. |
 | SSL staged handshake (`handshake_continue/cancel`, `{handshake, hello}`) | `dreamvm-bif-ssl` | DREAM completes handshake at accept | **Rides the same reader/handshake-pause substrate as the export follow-on above** -- schedule together. Partial precedent exists: `sni_fun` already pauses at ClientHello on the VM (verify_fun.rs). Used by SNI-based cert selection / mid-handshake gating. |
 | ODBC (`odbc:connect` -> `undef`) | (no crate) | needs the `odbcserver` C **port program** (not a NIF) | Enterprise DB-via-ODBC (MSSQL/Oracle/DB2). Buildable as a native port over unixODBC / the Rust `odbc-api` crate. Not consumer-gate-able. |
@@ -98,11 +96,13 @@ worked" risk. None are consumer-gated; none should be marked deferred.
 
 | Item | Note |
 |---|---|
-| `inets` -- `httpc` / `httpd` | httpc is a very common fallback HTTP client. Pure Erlang over gen_tcp/ssl; should work; **completely unverified**. Top VERIFY priority. |
 | `common_test` end-to-end | Large but pure Erlang over ssh/ftp (both present). |
 | `eldap`, `ftp`, `snmp`, `megaco`, `eunit` | Pure Erlang over gen_tcp/gen_udp/ssl/crypto; megaco flex-scanner NIF is a perf opt with a working Erlang fallback. |
 | `asn1` full aligned/unaligned PER runtime | Core BER/PER proven via the TLS cert path; edge cases unverified. |
-| VM launcher flags accept-and-ignore | Confirm `+K`/`+M*` don't hard-error (cheap; protects every launch script). |
+
+**Proven parity (differential-locked, crossed off):** `inets`/`httpc` plain-http
+(`dream_inets_httpc_diff.rs`); VM launcher flags `+K`/`+M*`/`+Bd/+Bi/+Bc`
+accept-and-ignore (`dream_launcher_emu_flags_diff.rs`).
 
 ## FEATURE-FLAG -- opt-out capabilities (default-on in the shipped binary)
 
@@ -187,43 +187,28 @@ internal observability -- `runnable_ports`, lock counting, DTrace/SystemTap
 
 ## STALE-DOC / not-actually-gaps -- cleanup, no behaviour change
 
-- **compat-matrix rows already closed:** `dets` scan ops (differential lock
-  exists -- see the ADDRESS caveat above), `erlang:error/3` EEP-54 enrichment
-  (`exc.rs`), `bs_get_integer2` on non-byte-aligned binaries (now materialises
-  `Repr::BitBinary`). Update the rows.
-- **`system_info` `start_time`/`end_time` ns assumption** -- correct for every
-  mainstream OTP build (only `--enable-time-unit=us` differs, which DREAM's
-  embedded OTP never produces). Reword the `TODO(F6)` comment from "defer until a
-  consumer drives it" to "DREAM's runtime is ns by construction".
-- **Distribution "unsupported ETF shape at v0.3"** label -- behaviour is faithful
-  (only genuinely non-serialisable terms rejected, as OTP would). Drop the stale
-  `v0.3` tag.
-- **ETS sharded ordered_set concat** comment -- sorts by `OrderedKey` first, so
-  order is correct; the comment describes a perf note, not a divergence.
+Most rows landed (`b009a6dd2`): compat-matrix `dets`/`erlang:error/3`/`bs_get_integer2`
+rows, the `system_info` ns `TODO(F6)` comment, the distribution "at v0.3" ETF label,
+the ETS ordered_set concat comment, and the asn1 `decode_per`/`encode_per` reason.
+Remaining:
+
 - **`verify_fun`/`sni_fun`** ARE implemented (a stale "defers ... verify_fun"
-  note at `tls.rs:4346` is scoped to the reuse-session bridge only).
-- **asn1 `decode_per/3`/`encode_per/2`** "no consumer" note -- target is moot
-  (not `asn1rt_nif` exports; schema-driven PER runs as native Erlang). Fix the
-  misleading reason.
+  note at `tls.rs:4346` is scoped to the reuse-session bridge only). *Owned by the
+  crypto/ssl lane (it owns `dreamvm-bif-ssl`); folds in with its ssl commit.*
 
-## Structural recommendation -- close the consumer-gating loophole
+## Structural recommendation -- CLOSED (`a7b46a47a`)
 
-**ADR 0005**, CLAUDE.md, and `stewardship/scope-and-completeness.md` already ban
-consumer-gating -- ADR 0005 requires a deferral reason that is "*not* 'No internal
-consumer yet' and *not* 'we'll get to it later'". The bar is not new to DREAM;
-the audit's job was to catch violations of it. But `backlog.md`'s **"Triggered
-work"** section reopens it:
-a measurement/workload trigger is legitimate for *performance* work and invalid
-for *parity*. **Recommend scoping the "Triggered work" preamble to explicitly
-exclude OTP-parity surface**, and the same guard on `goals-and-non-goals.md`'s
-"speculative extension points" clause (fine for internal API surface; must not be
-read to cover parity).
+The consumer-gating loophole is closed: `backlog.md`'s "Triggered work" preamble is
+scoped to exclude OTP-parity surface (trigger legit for performance only), and
+`goals-and-non-goals.md`'s "speculative extension points" clause is scoped to internal
+API generalization only -- neither may defer parity. Both cite ADR 0005, which already
+bans the "no consumer yet"/"later" reason.
 
 ## Suggested v0.8 order
 
 1. Unix-domain sockets + `socket:sendfile` (most likely to fail a real app out of the box).
 2. Re-verify SCTP against the rebuilt pinned NIF (deferral premise is stale; a differential already fails on this host).
 3. Release-layout tools (`heart`/`run_erl`/`to_erl`/`erl_call`) -- "releases just work" is a headline path.
-4. Verify launcher flags (`+K`/`+M*`) accept-and-ignore; verify `inets`/`httpc`.
+4. ~~Verify launcher flags accept-and-ignore; verify `inets`/`httpc`.~~ **DONE** (both differential-locked, already parity).
 5. `async_dist`/`sensitive` silent divergence; `is_alive/0`; `phash2`-on-resource.
-6. Stale-doc/comment cleanup (compat-matrix rows, time-unit TODO, ETF-shape label).
+6. ~~Stale-doc/comment cleanup.~~ **DONE** except the `tls.rs:4346` note (rides the crypto/ssl lane).
