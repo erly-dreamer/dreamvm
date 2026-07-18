@@ -6150,6 +6150,17 @@ impl ProcessTable {
             let Some(proc) = self.processes.get_mut(sender) else {
                 return;
             };
+            // `async_dist`: the sender opted out of busy-dist-port back-pressure.
+            // OTP sets `ctx->ignore_busy` for a process with `F_ASYNC_DIST`
+            // (`dist.c:3273`), so the `!ctx->ignore_busy` guard at the suspend
+            // site (`dist.c:3685`) is skipped -- the busy up-crossing buffers the
+            // frame without ever suspending the caller. Mirror that: never park an
+            // `async_dist` sender on the busy port. Since it is never added to the
+            // port's suspend set, the later `ResumeDistSenders` is a no-op for it,
+            // matching OTP never adding it to `dep->suspended`.
+            if proc.flags.async_dist {
+                return;
+            }
             let inserted = proc.rare_mut().dist_busy_ports.insert(dist_port.clone());
             if inserted
                 && matches!(

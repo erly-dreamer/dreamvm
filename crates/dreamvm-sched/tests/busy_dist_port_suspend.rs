@@ -190,3 +190,63 @@ fn no_suspend_event_leaves_the_sender_schedulable() {
         "a fast peer never parks the sender"
     );
 }
+
+/// `async_dist` MECHANISM: a sender with `process_flag(async_dist, true)` is NOT
+/// suspended by a busy-dist-port up-crossing -- OTP's `ctx->ignore_busy` opt-out
+/// (`dist.c:3273`) skips the suspend at `dist.c:3685`, so the send buffers
+/// without ever parking the caller. The paired non-`async_dist` sender, driven by
+/// the SAME event, IS parked -- proving the flag is what makes the difference.
+///
+/// This is the tractable half of `async_dist`: driving `apply_dist_events`
+/// directly proves the flag gates the suspend at
+/// `ProcessTable::suspend_on_dist_port`. A full hermetic differential would need
+/// a genuinely saturated 2-node link (a slow real peer holding the outbound queue
+/// over `+zdbbl` while a fast sender floods it), which is headless-hard and
+/// timing-fragile -- the same reason the base `SuspendDistSender` behavior is
+/// proven here rather than over a live link.
+#[test]
+fn async_dist_sender_is_not_suspended_by_busy_dist_port() {
+    let mut sched = make_scheduler();
+    let async_sender = spawn_sender(&mut sched);
+    let plain_sender = spawn_sender(&mut sched);
+    let port = dist_port(11);
+
+    // Opt `async_sender` out of busy back-pressure.
+    sched
+        .process_table_mut()
+        .get_mut(&async_sender)
+        .expect("async sender resident")
+        .flags
+        .async_dist = true;
+
+    // Same busy up-crossing drives BOTH senders' park.
+    sched.apply_dist_events(vec![
+        DistEvent::SuspendDistSender {
+            sus_pid: DreamPid::new(async_sender.clone()),
+            dist_port: port.clone(),
+        },
+        DistEvent::SuspendDistSender {
+            sus_pid: DreamPid::new(plain_sender.clone()),
+            dist_port: port.clone(),
+        },
+    ]);
+
+    assert_ne!(
+        status(&sched, &async_sender),
+        ProcessStatus::Suspended,
+        "an async_dist sender must never be parked on a busy dist port"
+    );
+    assert_eq!(
+        status(&sched, &plain_sender),
+        ProcessStatus::Suspended,
+        "the paired plain sender IS parked -- the flag is the only difference"
+    );
+
+    // A down-crossing resume must not disturb the async sender (it was never
+    // added to the port's suspend set), and it releases the plain one.
+    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders {
+        dist_port: port.clone(),
+    }]);
+    assert_ne!(status(&sched, &async_sender), ProcessStatus::Suspended);
+    assert_eq!(status(&sched, &plain_sender), ProcessStatus::Runnable);
+}

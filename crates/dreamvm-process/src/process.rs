@@ -997,8 +997,12 @@ pub struct ProcessFlags {
 
     /// `process_flag(async_dist, Bool)` per-process flag (OTP 26+).
     ///
-    /// DREAM stores and reports this value, but distribution does not yet alter
-    /// send behavior when it is enabled.
+    /// APPLIED: when set, a distributed send over a busy (`+zdbbl`-crossed)
+    /// connection does NOT suspend the sender. OTP sets `ctx->ignore_busy` for a
+    /// process with `F_ASYNC_DIST` (`dist.c:3273`), skipping the `!ctx->ignore_busy`
+    /// suspend at `dist.c:3685`. DREAM honors it at
+    /// [`crate::ProcessTable::suspend_on_dist_port`] (the busy-dist-port park seam):
+    /// an `async_dist` sender is never parked off the run queue.
     ///
     /// OTP source: `erl_process.h::F_ASYNC_DIST` (`1 << 28`),
     /// `bif.c::process_flag_2` `am_async_dist` arm.
