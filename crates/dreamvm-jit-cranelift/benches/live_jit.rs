@@ -23,7 +23,28 @@
 //! Without `unsafe-jit` the seam is compiled out, so both legs are interp (the
 //! bench still runs; the ratio is ~1x -- only the feature build is meaningful).
 //!
-//! ## RESULT (2026-07-01, quiet host) -- the JIT is a NET LOSS in the live path
+//! ## SUPERSEDED (2026-07-18): the "net loss" conclusion below was a HARNESS
+//! CONFOUND, not a real JIT property.
+//!
+//! This bench drove the JIT through per-iteration `call_function`, which (a)
+//! deep-cloned the module every call (a ~40us floor, present already at the
+//! 2026-07-01 measurement) and, after the per-VM code-load-epoch change
+//! (`5a4dcad04`, 2026-07-13), (b) minted a fresh `CodeLoadEpoch` `Arc` per call
+//! so the thread-local leaf-JIT cache saw a stale epoch (`Arc::ptr_eq` miss) and
+//! Cranelift RECOMPILED the leaf every iteration. Both made the JIT leg measure
+//! compile/setup cost, not execution. This file now pre-allocates a shared
+//! `Arc<DreamModule>` + a stable `Arc<CodeLoadEpoch>` and drives via
+//! `call_function_shared_with_epoch_and_bif_table`, removing both confounds.
+//!
+//! With that, the live seam shows the JIT a NET WIN -- roughly ~2x faster than
+//! the interpreter for this workload (single-host, one run; a formal quiet-host
+//! re-baseline is owed before quoting figures). Consequently the "`unsafe-jit`
+//! is NOT CI-ready" conclusion below rested on confounded numbers and does not
+//! stand. The historical analysis is retained below for the record of what the
+//! old harness reported and the (still-correct) per-call-setup reasoning it
+//! developed -- only its top-line net-loss verdict is reversed.
+//!
+//! ## RESULT (2026-07-01, quiet host) -- [SUPERSEDED, see above] the JIT is a NET LOSS in the live path
 //!
 //! 50 sequential calls to a 32-op leaf in ONE process (so the X-bank grows once
 //! and the per-process setup amortises):
