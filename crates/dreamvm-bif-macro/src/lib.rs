@@ -230,12 +230,26 @@ fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
         return stream;
     }
 
-    let facade = match crate_name("dreamvm-native") {
-        Ok(FoundCrate::Name(name)) => Ident::new(&name, Span::call_site()),
-        Ok(FoundCrate::Itself) | Err(_) => return stream,
-    };
+    // Prefer the `dreamvm-native` SDK facade. Fall back to the `rustler`
+    // compatibility shim: a Rustler NIF crate depends only on `rustler`
+    // (patched to the shim), never on `dreamvm-native`, so its lowered `#[bif]`
+    // routes generated runtime paths through the shim's identical `__private`
+    // re-exports. Both facades are tried by their real package name so a Cargo
+    // rename is preserved; the shim's package name is literally `rustler`.
+    for facade_pkg in ["dreamvm-native", "rustler"] {
+        match crate_name(facade_pkg) {
+            Ok(FoundCrate::Name(name)) => {
+                let facade = Ident::new(&name, Span::call_site());
+                return rewrite_runtime_paths(stream, &facade);
+            }
+            // Compiling the facade crate itself: its own absolute `::dreamvm_*`
+            // paths already resolve, so leave the stream untouched.
+            Ok(FoundCrate::Itself) => return stream,
+            Err(_) => continue,
+        }
+    }
 
-    rewrite_runtime_paths(stream, &facade)
+    stream
 }
 
 fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
@@ -321,7 +335,12 @@ mod facade_path_tests {
 // ---------------------------------------------------------------------------
 
 struct BifArgs {
-    module: String,
+    /// The BEAM module name. Usually a string literal (`module = "erlang"`);
+    /// a const-path (`module = crate::SOME_MODULE`) is accepted for the same
+    /// reason `cost` accepts one -- a value bound once elsewhere. The Rustler
+    /// shim uses the path form so `rustler::init!("Mod")` can supply the module
+    /// from a crate-root const while each `#[nif]`-lowered `#[bif]` omits it.
+    module: ModuleName,
     /// The BEAM function name, when the site wrote `name = "..."`. `None`
     /// defaults to the Rust fn ident at expansion (the ~90% where they match).
     /// The override population is operators/keywords (`!`, `+`), CamelCase
@@ -389,11 +408,32 @@ impl Schedule {
     }
 }
 
+/// The BEAM module name written on a `#[bif]`.
+///
+/// A string literal is the common case; a const-path (`module = crate::X`)
+/// resolves to a `&'static str` const in the consumer's scope, mirroring the
+/// `cost = SOME_CONST` form. Both lower to a `&'static str` expression, so the
+/// generated metadata/registration accept either uniformly.
+enum ModuleName {
+    Literal(String),
+    Path(syn::Path),
+}
+
+impl ModuleName {
+    /// The module as a `&'static str` expression for the generated code.
+    fn to_token(&self) -> TokenStream2 {
+        match self {
+            ModuleName::Literal(s) => quote! { #s },
+            ModuleName::Path(path) => quote! { #path },
+        }
+    }
+}
+
 fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
     let metas = parser.parse2(attr)?;
 
-    let mut module: Option<String> = None;
+    let mut module: Option<ModuleName> = None;
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
     let mut cost: Option<CostExpr> = None;
@@ -417,11 +457,11 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                 match key.as_str() {
                     "module" => {
                         if let Lit::Str(s) = lit {
-                            module = Some(s.value());
+                            module = Some(ModuleName::Literal(s.value()));
                         } else {
                             return Err(syn::Error::new_spanned(
                                 lit,
-                                "module must be a string literal",
+                                "module must be a string literal or a const path",
                             ));
                         }
                     }
@@ -517,17 +557,26 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                     }
                 }
             }
-            // Special path-valued case: `cost = SOME_CONST` (a const ident
-            // rather than a literal). Let authors share a `const X: u32 = N`
-            // across BIFs of the same family rather than copy the literal.
-            // Only `cost` accepts a path; the other keys are fixed-shape
-            // (string / int / bool literals) and stay strict.
+            // Special path-valued cases: `cost = SOME_CONST` and
+            // `module = crate::SOME_MODULE` (a const path rather than a
+            // literal). Both let a value be bound once elsewhere and shared:
+            // `cost` across a BIF family, `module` by `rustler::init!` at the
+            // crate root so each `#[nif]`-lowered `#[bif]` omits it. The other
+            // keys are fixed-shape (string / int / bool literals) and stay
+            // strict.
             Meta::NameValue(MetaNameValue {
                 path,
                 value: Expr::Path(expr_path),
                 ..
-            }) if path.get_ident().map(|i| i == "cost").unwrap_or(false) => {
-                cost = Some(CostExpr::Path(expr_path.path.clone()));
+            }) if path
+                .get_ident()
+                .is_some_and(|i| i == "cost" || i == "module") =>
+            {
+                if path.is_ident("cost") {
+                    cost = Some(CostExpr::Path(expr_path.path.clone()));
+                } else {
+                    module = Some(ModuleName::Path(expr_path.path.clone()));
+                }
             }
             other => {
                 return Err(syn::Error::new_spanned(
@@ -905,7 +954,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     };
 
     // Metadata constants for the MFA triple. Useful for introspection.
-    let module_str = &args.module;
+    let module_str = args.module.to_token();
     let bif_name_str = &resolved_name;
     let arity_val = arity;
     let module_const = format_ident!("{}_MODULE", orig_name.to_string().to_uppercase());
