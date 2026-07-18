@@ -26,6 +26,14 @@ and a user who hits a missing OTP feature does not file a bug -- they have a bad
 experience and quietly leave. Consumer/workload/measurement triggers are legit
 for *performance* work; for *parity* they are a red flag.
 
+**Defaults are the maximally-capable, full-parity experience most people want; a
+"safe" / lean build is the opt-out an advanced user compiles for themselves.** The
+shipped `dreamvm` binary already defaults `unsafe-jit`, `unsafe-arena`, jemalloc,
+and the embedded OTP/Elixir bundle on (ADR 0024); opt out with
+`--no-default-features`. Full parity follows the same rule -- see the settled
+c-backend policy in the FEATURE-FLAG section. Advanced-customization knobs are
+welcome; they just aren't the default.
+
 Status legend: **ADDRESS** (close it for v0.8) · **VERIFY** (expected to work,
 unproven -- prove with a differential) · **FEATURE-FLAG** (present, opt-in) ·
 **DEFERRED** (genuine reason, stated) · **OUT-OF-DOMAIN** (durable) ·
@@ -96,22 +104,38 @@ worked" risk. None are consumer-gated; none should be marked deferred.
 | `asn1` full aligned/unaligned PER runtime | Core BER/PER proven via the TLS cert path; edge cases unverified. |
 | VM launcher flags accept-and-ignore | Confirm `+K`/`+M*` don't hard-error (cheap; protects every launch script). |
 
-## FEATURE-FLAG -- present, opt-in (not consumer-gated deferral)
+## FEATURE-FLAG -- opt-out capabilities (default-on in the shipped binary)
+
+Per the settled defaults policy below, the C-backend flags are **default-on in
+the shipped `dreamvm` binary** (opt-in at the `dreamvm-native` crate level, lean
+via `--no-default-features`). wx is the exception -- a genuine host-capability
+gate, not a default.
 
 | Item | Where | Shape |
 |---|---|---|
-| `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, dupnames, CR/`\R` newline modes) | `dreamvm-bif-erlang` `re_pcre2.rs`; `c-pcre2` (default **off**); ADR 0027 | Default `fancy-regex` engine is oracle-verified byte-identical for everything it accepts, **including backreferences + lookaround**. The C-only tail is served byte-for-byte by the opt-in libpcre2 backend. **Decision for v0.8:** measure the default backend's real corpus coverage, then decide whether to ship `c-pcre2` on by default vs. accept as documented minor gap. |
-| c-openssl exotic crypto (brainpool/binary curves, DSS, SRP, RSA-X9.31) | `dreamvm-bif-crypto`; ADRs 0026/0027 | Purely additive optional backend; ADR 0026's own audit shows stock Elixir/Erlang/Phoenix/Ecto don't reach these. SRP additionally needs a constant-time modexp backend. Legit feature-flag (not "no consumer"). |
+| `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, dupnames, CR/`\R` newline modes) | `dreamvm-bif-erlang` `re_pcre2.rs`; `c-pcre2` (default **off**); ADR 0027 | Default `fancy-regex` engine is oracle-verified byte-identical for everything it accepts, **including backreferences + lookaround**. The C-only tail is served byte-for-byte by the libpcre2 backend, which is **default-on in the shipped binary** per the settled policy (ADR 0021 gate). |
+| c-openssl exotic crypto (brainpool/binary curves, DSS, SRP, RSA-X9.31) | `dreamvm-bif-crypto`; ADRs 0026/0027 | Additive backend for the exotic tail; **default-on in the shipped binary** per the settled policy (ADR 0021 gate). Ed448/X448 move to the native default first (safe RustCrypto), leaving c-openssl for brainpool/binary-field curves, DSS, RSA-X9.31, and SRP (which additionally needs a constant-time modexp backend). |
 | **wx** (+ `observer`/`debugger`/`et`/`reltool` **GUI frontends** riding it) | `backlog.md` L582 | See below. The GUI *frontends* ride the wx flag; the *backends* (`observer_backend`, `et_collector`, `reltool_server`, core `erl_debugger`) already auto-load and work. |
 
-**Open decision for v0.8 (needs a call).** The `c-pcre2` and `c-openssl` flags
-are defensible on *build cost* (default-on would force a C toolchain + libssl /
-libpcre2 on every user) -- a legitimate compromise, not consumer-gating. But the
-"just works out of the box" goal still means a *stock* build `notsup`s Ed448 or
-fails an `(?(DEFINE))` regex, and that user silently walks. The call is: accept
-the default-off build-cost trade, or ship a **prebuilt-with-C-backends release
-channel** so the out-of-the-box binary has full coverage while source builds stay
-lean. This is a packaging/release-strategy decision, flagged for the owner.
+**Settled policy: full parity by default** (see
+[Configuration defaults](stewardship/posture.md)). The shipped `dreamvm` binary
+enables `c-pcre2` and `c-openssl` so `re` and `crypto` cover the exotic
+PCRE2 / OpenSSL tail out of the box -- the same default-to-capable rule that
+already puts `unsafe-jit`, the arena, jemalloc, and the embedded OTP bundle on
+(ADR 0024). Implementation is ADR-gated, not a bare Cargo edit:
+
+- **ADR 0021 necessary-FFI adjudication** for the c-backend default flip (the CLI
+  manifest already flags the flip as gated on it); static-link libpcre2 + OpenSSL
+  for the single-binary distribution; add them to the from-source build
+  prerequisites and the preflight check.
+- **Move the safe-Rust-backed algorithms to the native default first**
+  (Ed448/X448 via RustCrypto), shrinking what `c-openssl` covers to the genuinely
+  C-only tail (brainpool/binary-field curves, DSS, SRP, RSA-X9.31).
+- **The `dreamvm-native` embedding crate keeps a compiles-anywhere default** (no
+  forced C toolchain) with a `full` opt-in for the C tail and a `safe` opt-out
+  (no `unsafe-jit`) -- an embedder's `cargo build` must not hard-fail for a
+  missing system lib, and the shipped binary carries the full tail regardless.
+- **Lean / safe is the opt-out**: `--no-default-features` yields a pure-Rust build.
 
 ### wx -- the detail
 
