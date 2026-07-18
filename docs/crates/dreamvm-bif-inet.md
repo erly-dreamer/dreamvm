@@ -274,9 +274,34 @@ claims that the behavior is permanently out of scope.
   getter; raw `IPV6_MULTICAST_IF` reads are deterministic and cover the actual
   descriptor state. The driver buffer defect is
   [noted for upstream](../upstream-issues.md#otp-inet-ipv6-multicast-if-read).
-- Several accepted options are not behaviorally complete. `{deliver, port}`
-  is reported by `getopts` but delivery keeps the term-message shape;
-  `delay_send` and watermark options are not modeled.
+- Store-only option audit (classic inet `SoftOpts`). The kernel-backed options
+  (`nodelay`, `keepalive`, `reuseaddr`, `linger`, `tos`/`ttl`/`tclass`,
+  `keepcnt`/`keepidle`/`keepintvl`, `user_timeout`, `sndbuf`/`recbuf`,
+  `priority`, `dontroute`, `broadcast`, `reuseport`, `ipv6_v6only`,
+  `recvtos`/`recvttl`/`recvtclass`) reach the live descriptor through
+  `inet_apply_kernel_opt`; the framing/delivery options (`mode`, `packet`,
+  `packet_size`, `header`, `line_delimiter`) drive real behavior. The remaining
+  accepted options are stored and round-tripped by `getopts` but have no effect,
+  classified:
+  - `buffer` -- *faithful, not a gap*: OTP's `buffer` is the inet driver's
+    userspace read-buffer size with no kernel syscall; DREAM reads into Tokio's
+    buffers and round-trips the value, matching OTP's observable behavior.
+  - `delay_send` -- a driver-local send-batching hint; no kernel syscall in OTP
+    either and no correctness divergence. Faithful application against a Tokio
+    stream has no clean equivalent (sub-follow-on, low value).
+  - `high_watermark` / `low_watermark` -- the driver's busy-port send-queue flow
+    control. Modeling them needs a busy-port backpressure model DREAM does not
+    have (sub-follow-on, design-gated).
+  - `{deliver, port}` -- the one genuinely observable divergence: OTP active-mode
+    delivers `{S, {data, Data}}`, DREAM only models the `{tcp, S, Data}` `term`
+    shape. Rejecting it is wrong (OTP accepts it); the fix is the alternate
+    delivery shape in `dreamvm-resources` (`socket_delivery.rs`) -- a cross-crate
+    sub-follow-on.
+
+  The modern `socket` host is already apply-or-reject (unsupported setopts return
+  OTP's structured `invalid`); its store-only cases are the `open` opts `netns`
+  (silent no-move; needs privileged `setns(2)`, design-gated) and `debug`
+  (diagnostic-only, trivially acceptable).
 
 ### Resolution and host integration
 
