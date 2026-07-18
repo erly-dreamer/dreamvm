@@ -449,6 +449,14 @@ first, and then rebuild DREAM against the result.
   driving a raw `socket2` peer, not an escript differential). `dreamvm-bif-inet`
   scope doc documents it. Fix: honor `SO_LINGER` at close (e.g. `std::net`/`socket2`
   setsockopt + a hard close path) so RST-on-close is observable.
+- **Proper SCTP support (`gen_sctp` + modern-socket SCTP).** The capability shape
+  is now parity (pinned OTP reports `sctp=false` on this host; DREAM matches,
+  locked). Real SCTP behaviour needs an actual SCTP socket type + protocol
+  semantics: `socket:open(inet, seqpacket, sctp)` returns `{ok,_}` on OTP (raw
+  kernel SCTP socket) vs `{error,{invalid,{type,seqpacket}}}` on DREAM;
+  `gen_sctp:open/1` returns `eprotonosupport` on OTP vs `eafnosupport` on DREAM
+  (the error-atom alignment is a small bounded sub-piece; full `gen_sctp` is
+  larger). Not bounded; its own lane if/when SCTP becomes a target.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
