@@ -53,11 +53,12 @@ covers OTP's selected significant chunks for module compatibility, while raw
 identity changes when any input byte changes and is suitable for artifact or
 cache validation.
 
-The planned BootImage boundary in ADR 0039 references `RawBeamSha256` and
-`LoadedModuleInfo` rather than defining another source identity. The loader
-does not own that artifact envelope, its relocatable IR payload, source
-selection, or installed module generations. No BootImage parse or construction
-path exists in this crate yet.
+The BootImage boundary references `RawBeamSha256` and `LoadedModuleInfo` rather
+than defining another module-source identity. `RawBeamSha256::new` lets a
+validated artifact decoder reconstruct that exact value from canonical digest
+bytes; ordinary BEAM loading still obtains it from `parse_beam`. The loader does
+not own the artifact envelope, its relocatable IR payload, source selection, or
+installed module generations.
 
 ## Validation and errors
 

@@ -43,6 +43,15 @@ pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
 pub struct RawBeamSha256([u8; 32]);
 
 impl RawBeamSha256 {
+    /// Construct an identity from a previously computed canonical digest.
+    ///
+    /// Persistent artifact decoders use this after their own integrity and
+    /// provenance checks. Ordinary BEAM parsing should continue to obtain the
+    /// value from [`parse_beam`].
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Borrow the canonical 32-byte digest.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -445,6 +454,11 @@ mod tests {
         assert_eq!(
             digest.to_string(),
             "55725fbe96239865cfc7b2cfc92130e3203cc3d77a403b7e93bf702d47073e1c"
+        );
+        assert_eq!(
+            RawBeamSha256::new(digest.into_bytes()),
+            digest,
+            "validated artifact bytes reconstruct the canonical identity"
         );
     }
 

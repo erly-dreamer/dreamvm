@@ -143,14 +143,15 @@ non-member call-outs retain earlier-batch `FuncId`s and must either close in one
 per-module object or become deterministic manifest imports.
 
 The accepted pre-lowered BootImage boundary fixes IR-codec, envelope,
-exact-source admission, and same-source raw-fallback ownership. Its first
-internal slice is now implemented: `dreamvm-ir` has an exhaustive versioned
-per-module codec, a lowering-recorded atom plan, symbolic MFA/ETF encoding, and
-validation-before-admission decoding. No envelope, artifact, runtime, or CLI
-path exists yet. The remaining stages are deterministic envelope, code-server
-admission and fallback, CLI generation and carrying, then fixed-boot-set
-differential coverage and measurement. It remains independent of AOT while
-sharing exact raw-source provenance.
+exact-source admission, and same-source raw-fallback ownership. Its two
+internal format slices are implemented: `dreamvm-ir` owns the exhaustive
+relocatable module codec and lowering-recorded atom plan, while
+`dreamvm-boot-image` owns the deterministic bounded multi-source envelope,
+exact metadata, integrity checks, and typed applicability results over opaque
+payloads. No code-server, runtime, build, or CLI consumer exists yet. The
+remaining stages are code-server admission and fallback, CLI generation and
+carrying, then fixed-boot-set differential coverage and measurement. It remains
+independent of AOT while sharing exact raw-source provenance.
 
 The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`

@@ -2445,6 +2445,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-sched", 7),
         ("dreamvm-ets", 7),
         ("dreamvm-code-server", 7),
+        // ADR 0039: synchronous, safe-Rust, sans-I/O envelope over opaque
+        // relocatable IR payloads. Deps: dreamvm-loader (L4), dreamvm-ir (L6),
+        // and erly-symbols. Source selection and code admission stay in the
+        // acyclic same-layer code-server consumer added by a later slice.
+        ("dreamvm-boot-image", 7),
         ("dreamvm-port", 7),
         // Layer 8: distribution wire-format crate; v0.4 JIT + pg.
         // dreamvm-distribution is pure protocol; no execution loop.

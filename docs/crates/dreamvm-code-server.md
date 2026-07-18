@@ -210,8 +210,8 @@ exhaustion is the ordinary module-load failure rather than a reason to repeat
 those effects through raw lowering. A bound candidate still uses the existing
 stage, `on_load`, commit, abort, reload, delete, and purge transactions.
 
-No image artifact, dependency, admission path, or fallback implementation
-exists yet. The planned `dreamvm-boot-image` crate owns the envelope and
+No code-server dependency, admission path, or fallback implementation exists
+yet. The implemented `dreamvm-boot-image` crate owns the artifact envelope and
 `dreamvm-ir` owns its per-module relocatable codec.
 
 ## Boot and release artifacts
@@ -282,7 +282,7 @@ transactional store, not an executor or worker pool.
 
 - Parsing BEAM bytecode belongs to `dreamvm-loader`; lowering and executable
   IR belong to `dreamvm-ir` and `dreamvm-interp`.
-- The planned BootImage envelope belongs to `dreamvm-boot-image`; this crate
+- The BootImage envelope belongs to `dreamvm-boot-image`; this crate
   will own only exact selected-source admission, raw fallback, and generation
   transactions.
 - Scheduler dispatch tables, live-frame scans, hook execution, and boot side

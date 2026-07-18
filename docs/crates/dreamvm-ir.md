@@ -187,7 +187,7 @@ indexes, select caches, call caches, JIT state, native pointers, and epochs.
 Source identity is supplied by the admitting artifact owner; all safe derived
 tables are rebuilt from decoded content.
 
-The planned layer-7 `dreamvm-boot-image` crate may carry these bytes as an
+The layer-7 `dreamvm-boot-image` crate carries these bytes as an
 opaque per-module payload. Directory/envelope versioning, archive pairing,
 code-path policy, fallback behavior, and runtime installation remain outside
 this crate. Because the codec is presently internal and has no user-visible
@@ -262,7 +262,7 @@ It must remain free of scheduler ownership, process mailboxes, Tokio, I/O
 drivers, and interpreter execution. The interpreter owns opcode behavior and
 reduction costs. The JIT owns native code generation. The code server and
 module table own generation lifetime, replacement, and purge policy.
-The planned layer-7 `dreamvm-boot-image` crate may depend on this crate for the
+The layer-7 `dreamvm-boot-image` crate depends on this crate for the
 relocatable payload, but this crate does not own its multi-module envelope,
 archive pairing, code-path admission, or raw fallback policy.
 

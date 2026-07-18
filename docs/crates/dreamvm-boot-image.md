@@ -1,13 +1,12 @@
 # dreamvm-boot-image
 
-Status: accepted scope; the Cargo crate does not exist yet.
+Status: implemented internal envelope; no runtime or CLI consumer.
 
-Layer: 7 (planned; see `crates/xtask/src/main.rs::layer_map` once the crate is
-added)
+Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
 
-`dreamvm-boot-image` will own the deterministic, versioned envelope for
+`dreamvm-boot-image` owns the deterministic, versioned envelope for
 pre-lowered modules paired with an exact embedded runtime archive. It is the
 backend-neutral artifact boundary shared by build-time production and runtime
 admission. It does not lower BEAM code, resolve a code path, or install a
@@ -17,9 +16,9 @@ This is an internal startup substrate, not an application-facing SDK or a
 currently usable capability. ADR 0039 defines the governing ownership,
 relocation, admission, and fallback contract.
 
-## Planned contract
+## Contract
 
-The crate will provide value-owned types and fallible synchronous operations
+The crate provides value-owned types and fallible synchronous operations
 for:
 
 - a schema-versioned `BootImage` envelope;
@@ -34,7 +33,42 @@ for:
 The initial envelope is a separate artifact beside the runtime ZIP. Its source
 and module tables are canonical and address-free. Counts and lengths are
 checked against both the remaining bytes and hard correctness limits before
-allocation. A checksum detects corruption but is not an authenticity claim.
+allocation. The body and each opaque module payload carry SHA-256 integrity
+digests. These detect corruption but are not authenticity claims. Decoding owns
+the canonical byte buffer, parses bounded metadata, and leaves module payloads
+opaque. Lookup uses the canonical module directory and verifies only the
+selected per-payload digest; it does not decode unrelated IR payloads.
+
+## Schema version 1
+
+The envelope magic is `DREAMBI\0`. Integers are little-endian, and lengths and
+offsets are `u64`. Four length-delimited body sections carry applicability
+metadata, the source table, the module directory, and contiguous opaque payload
+bytes. The header and metadata make every applicability dimension explicit:
+
+- envelope and relocatable-IR wire schemas;
+- lowering-semantics, atom-plan, and symbolic BIF-binding schemas;
+- literal/ETF and type-fact projection schemas; and
+- the exact supported OTP release.
+
+The closed source-role tags are `OtpRuntime = 1` and `ElixirRuntime = 2`, in
+that order. Application sources have no placeholder tag because application
+images are deferred; adding one requires a schema decision and bump. Unknown
+tags are rejected.
+
+Archive entries use the same canonical rule as runtime ZIP validation:
+nonempty relative UTF-8 paths with `/` separators, no leading or trailing slash
+or backslash, and no empty, `.` or `..` component. Virtual roots use the
+corresponding absolute form with exactly one leading slash. Sources order by
+role, root, and exact compressed-archive digest. Modules order by source and
+entry path. Payload offsets are contiguous in directory order; gaps, overlap,
+and trailing payload bytes are non-canonical format errors.
+
+Structural and integrity failures are `FormatError`. A structurally valid but
+stale image returns `ApplicabilityRejection` or `ModuleRejection` for a schema,
+OTP, source, raw BEAM, `LoadedModuleInfo`, or source `Type`-chunk mismatch.
+Those values are the future code server's typed reason to use the already
+selected raw source rather than advance to another code-path entry.
 
 ## Ownership boundaries
 

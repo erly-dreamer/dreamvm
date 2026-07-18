@@ -80,6 +80,15 @@ BIF-binding, literal/ETF, and type-fact projection schema versions plus the
 exact supported OTP release. Its ordered source table identifies each input by
 role, virtual root, and SHA-256 of the exact compressed archive bytes.
 
+Schema version 1 closes the source-role vocabulary to `OtpRuntime = 1` and
+`ElixirRuntime = 2`, in that canonical order. Unknown tags are format errors.
+Application images remain deferred and therefore have no reserved permissive
+tag; adding them requires an explicit schema decision and version bump. Entry
+paths use the runtime archive's existing canonical rule: nonempty relative
+UTF-8 with `/` separators, no leading or trailing slash or backslash, and no
+empty, `.` or `..` component. Virtual roots use the corresponding absolute
+form with exactly one leading slash and the same component restrictions.
+
 The module directory is keyed by `(source ordinal, normalized archive entry
 path)`, not by module name alone. Each entry records:
 

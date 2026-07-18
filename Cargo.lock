@@ -1595,6 +1595,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-boot-image"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "dreamvm-test-fixtures",
+ "erly-symbols",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-build"
 version = "0.8.0-dev"
 dependencies = [

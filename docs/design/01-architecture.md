@@ -17,7 +17,7 @@ the boundaries rather than duplicating every crate entry.
 | 4 | VM terms and `.beam` loading | `dreamvm-term`, `dreamvm-loader` |
 | 5 | Shared runtime vocabulary and data structures | `dreamvm-atom-table`, `dreamvm-error`, `dreamvm-nif`, `dreamvm-messaging`, `dreamvm-fiber`, `dreamvm-mailbox`, `dreamvm-resources`, `dreamvm-etf`, `dreamvm-timer`, `dreamvm-trace`, `dreamvm-native-code` |
 | 6 | Processes, IR, GC, persistent terms, and most BIF implementations | `dreamvm-process`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Bytecode execution and VM subsystems | `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image` (planned), `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 7 | Bytecode execution and VM subsystems | `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
 | 8 | Host and protocol adapters, plus BEAM build support | `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-jit-cranelift`, `dreamvm-bif-pg`, `dreamvm-build` |
 | 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster`, `dreamvm-tokenboard` |
 | 10 | External Rust SDK facade | `dreamvm-native` |
@@ -108,12 +108,12 @@ asynchronous completion, and cross-scheduler coordination. The Cranelift JIT
 is an optional higher-layer execution engine and does not change the BEAM-facing
 term or process contracts.
 
-ADR 0039 reserves a planned layer-7 `dreamvm-boot-image` envelope for an exact
-embedded source's pre-lowered modules. The per-module relocatable codec remains
-owned by `dreamvm-ir`; the code server will consult an image only after the
-ordinary code path selects its paired archive entry and will retain that raw
-entry as fallback. No crate or runtime selection path exists yet. Boot images
-and AOT share exact raw-source provenance but remain independent artifacts.
+The layer-7 `dreamvm-boot-image` crate owns a deterministic, bounded envelope
+for an exact embedded source's pre-lowered modules. The per-module relocatable
+codec remains owned by `dreamvm-ir`; source selection and admission remain
+unimplemented code-server work. The envelope has no I/O or runtime consumer,
+and the raw archive remains the required fallback. Boot images and AOT share
+exact raw-source provenance but remain independent artifacts.
 
 BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
 families generally live at layer 6. BIFs that need VM services receive those
