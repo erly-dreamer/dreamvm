@@ -3,7 +3,8 @@
 This example checks the Rustler source subset used by one Elixir NIF wrapper
 and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
-pids, references, and normal/dirty timeslice observations):
+pids, references, a nested direct-Term round trip and panic boundary, and
+normal/dirty timeslice observations):
 
 1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -64,6 +65,7 @@ The shim path and the hand-written port are different migration choices:
 | `NifResult` success, returned atom, and raised atom | Keep the checked Rustler return shapes | Return the intended term directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
+| Direct normal `Term<'call>` pass-through | Copy the call-scoped handle, use `get_env` / same-call `in_env`, and return it directly; a body panic raises `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 
 Choose the shim when an existing crate stays within the supported subset and
 keeping one source file for stock BEAM and DREAM is useful. Choose a
@@ -87,6 +89,13 @@ reference verbs are still unsupported. Rustler resources and `ResourceArc`,
 custom codecs, and derives are also unfinished compatibility work, so crates
 that use them currently need a hand-written port. A timeslice request asks
 whether the NIF should return soon; do not replace it with a guessed BIF cost.
+
+It also exercises the bounded normal-call `Term<'call>` shape: a direct term
+argument and direct return, with `get_env` and same-call `in_env`. Dirty,
+fallible, nested-container, cross-environment, and cross-thread Term shapes are
+not part of this checked surface. DREAM roots a clone of the incoming owning
+term; production arena builds share compound backing, while the safe fallback
+may rebuild it. The observable value remains the same on both paths.
 
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
 not have an API-compatible replacement. Model long-lived or callback-driven

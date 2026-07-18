@@ -156,6 +156,12 @@ fn checksum(binary: Binary<'_>) -> u64 {
     })
 }
 
+#[rustler::nif]
+fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
+    let env = term.get_env();
+    term.in_env(env)
+}
+
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
@@ -163,6 +169,8 @@ The existing Elixir wrapper calls the function in the usual way:
 
 ```elixir
 1410 = PortedNif.Native.checksum(<<0, 1, 2, 255>>)
+{%{1 => [<<1, 2, 3>>]}, :tail} =
+  PortedNif.Native.echo_term({%{1 => [<<1, 2, 3>>]}, :tail})
 ```
 
 The current subset includes:
@@ -170,7 +178,9 @@ The current subset includes:
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
   `DirtyCpu`, and `DirtyIo` scheduling;
 - primitive, string, vector, tuple, big-integer, binary, atom, local-pid, and
-  reference arguments and returns; and
+  reference arguments and returns;
+- a copyable, call-scoped `Term<'call>` for direct normal-NIF arguments and a
+  direct return, including `get_env` and same-call `in_env`;
 - the checked `NifResult` success, returned-atom, and raised-error paths; and
 - a first bounded `Env<'call>` surface for
   `rustler::schedule::consume_timeslice`.
@@ -195,6 +205,23 @@ Rustler resources and `ResourceArc`, the other `Env` term/message/reference
 verbs, and custom `Encoder`/`Decoder` codecs and derives are not supported by
 the shim today. They are unfinished compatibility work. A crate that uses them
 currently needs a DREAM-native port.
+
+`Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
+each incoming direct term for the normal call and moves the selected returned
+root out after the body finishes. The lifetime checker prevents the handle,
+its `Env`, or a borrow from escaping the call. DREAM also keeps these handles
+off other threads, so source that sends a Rustler `Term` through scoped threads
+needs a DREAM-native owned-value design instead.
+
+The current term shape is intentionally exact and small: at least one direct
+`Term<'_>` argument and a direct `Term<'_>` return on a normal NIF. Dirty term
+calls, `NifResult<Term<'_>>`, nested containers of `Term`, cross-environment
+`in_env`, constructors, inspection helpers, and custom codecs are rejected or
+remain unavailable. A panic in the supported body raises `nif_panicked`, as it
+does under stock Rustler. Incoming rooting clones DREAM's owning term before
+moving it into the arena. The normal production arena shares compound backing;
+the safe fallback may rebuild a compound value, so treat this as value-preserving
+call scoping rather than an unconditional zero-copy promise.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion

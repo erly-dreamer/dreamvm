@@ -1355,10 +1355,12 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-bif-traits",
  "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",
+ "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-interp",
@@ -1644,6 +1646,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
+ "dreamvm-native-code",
  "dreamvm-resources",
  "dreamvm-term",
  "smallvec",
@@ -1705,6 +1708,14 @@ dependencies = [
  "dreamvm-nif-derive",
  "dreamvm-term",
  "erly-symbols",
+]
+
+[[package]]
+name = "dreamvm-native-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-loader",
+ "sha2",
 ]
 
 [[package]]

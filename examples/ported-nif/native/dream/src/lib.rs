@@ -27,6 +27,8 @@ register_nif_interception! {
         BUILD_BYTES_BIF,
         ECHO_PID_BIF,
         ECHO_REF_BIF,
+        ECHO_TERM_BIF,
+        PANIC_WITH_TERM_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -156,4 +158,14 @@ fn echo_pid(p: Pid) -> Pid {
 #[bif]
 fn echo_ref(r: Ref) -> Ref {
     r
+}
+
+#[bif]
+fn echo_term(term: Term) -> Term {
+    term
+}
+
+#[bif]
+fn panic_with_term(_term: Term) -> Result<Term, Exception> {
+    Err(Exception::error(Term::atom(atom("nif_panicked"))))
 }

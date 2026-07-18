@@ -1,9 +1,9 @@
-//! Safe, call-scoped stable roots for the future Rustler term bridge.
+//! Safe, call-scoped stable roots behind the Rustler `Term<'call>` bridge.
 //!
-//! This module is private until the public `Term<'call>` and codec conversion
-//! seam consume it. Keeping the ownership proof here prevents the transitional
-//! shim surface from advertising a capability that generated NIFs cannot use
-//! yet.
+//! The arena remains a private implementation substrate: public NIFs use
+//! `Term<'call>` and `Env<'call>`, while generated glue owns rooting and return
+//! promotion. Remaining codec and term-producing consumers extend that glue
+//! without exposing arena mechanics as Rustler API.
 
 #![forbid(unsafe_code)]
 
@@ -36,7 +36,7 @@ struct RootLocation {
 
 // Non-zero-sized so two simultaneously live call identities have distinct
 // addresses. Identity is deliberately local rather than process-global.
-struct CallIdentity(u8);
+struct CallIdentity(#[allow(dead_code)] u8);
 
 struct StableRootArena<T> {
     identity: CallIdentity,
@@ -99,10 +99,24 @@ impl<T> StableRootArena<T> {
             .and_then(OnceLock::into_inner)
             .expect("recorded root slot must be initialized")
     }
+
+    fn get(&self, location: RootLocation) -> &T {
+        let mut chunk = &self.head;
+        for _ in 0..location.chunk {
+            chunk = chunk
+                .next
+                .get()
+                .expect("a branded handle must name an initialized chunk");
+        }
+        chunk.roots[location.slot]
+            .get()
+            .expect("a branded handle must name an initialized root")
+    }
 }
 
 /// A copyable view of one stable root under a single call brand.
 pub(crate) struct RootHandle<'call, T> {
+    #[allow(dead_code)] // Read by the representation proofs; promotion uses its slot.
     root: &'call T,
     call_id: &'call CallIdentity,
     location: RootLocation,
@@ -120,6 +134,7 @@ impl<T> Clone for RootHandle<'_, T> {
 }
 
 impl<'call, T> RootHandle<'call, T> {
+    #[allow(dead_code)] // Public-consumer code promotes/rebrands; tests prove stability.
     pub(crate) fn get(self) -> &'call T {
         self.root
     }
@@ -154,6 +169,24 @@ impl<'call, T> CallScope<'call, T> {
 
     pub(crate) fn same_call(self, other: CallScope<'_, T>) -> bool {
         std::ptr::eq(&self.arena.identity, &other.arena.identity)
+    }
+
+    /// Rebrand a handle only when `self` names the same arena.
+    ///
+    /// This is the safe equivalent of Rustler's same-environment `Term::in_env`
+    /// fast path: the target scope supplies the lifetime of the returned
+    /// reference, while the source handle contributes only its checked slot.
+    pub(crate) fn rebrand(self, handle: RootHandle<'_, T>) -> Option<RootHandle<'call, T>> {
+        if !std::ptr::eq(&self.arena.identity, handle.call_id) {
+            return None;
+        }
+        Some(RootHandle {
+            root: self.arena.get(handle.location),
+            call_id: &self.arena.identity,
+            location: handle.location,
+            _brand: PhantomData,
+            _not_send_sync: PhantomData,
+        })
     }
 }
 
@@ -199,12 +232,44 @@ pub(crate) struct ScopeOutcome<R, T> {
 /// borrow tied to `'call`. The completion sink is the only route for a rooted
 /// value to leave: after the body returns, the arena consumes itself and moves
 /// that selected root into `ScopeOutcome`.
+#[allow(dead_code)] // Also imported directly by the compile-fail fixtures.
 pub(crate) fn with_call_scope<T, R>(
     body: impl for<'call> FnOnce(CallScope<'call, T>, Completion<'call, T>) -> R,
 ) -> ScopeOutcome<R, T> {
     let arena = StableRootArena::new();
     let selected = Cell::new(None);
     let body = body(
+        CallScope {
+            arena: &arena,
+            _brand: PhantomData,
+            _not_send_sync: PhantomData,
+        },
+        Completion {
+            call_id: &arena.identity,
+            selected: &selected,
+            _value: PhantomData,
+            _brand: PhantomData,
+            _not_send_sync: PhantomData,
+        },
+    );
+    let promoted = selected.get().map(|location| arena.into_root(location));
+    ScopeOutcome { body, promoted }
+}
+
+/// Run one fresh branded call scope while reborrowing an outer call
+/// capability under the same brand.
+///
+/// The explicit capability argument lets `Env<'call>` tie its arena and live
+/// process capability to one lifetime without requiring that capability to be
+/// `'static`.
+pub(crate) fn with_call_scope_and<C: ?Sized, T, R>(
+    capability: &C,
+    body: impl for<'call> FnOnce(&'call C, CallScope<'call, T>, Completion<'call, T>) -> R,
+) -> ScopeOutcome<R, T> {
+    let arena = StableRootArena::new();
+    let selected = Cell::new(None);
+    let body = body(
+        capability,
         CallScope {
             arena: &arena,
             _brand: PhantomData,
@@ -259,6 +324,19 @@ mod tests {
 
             with_call_scope::<usize, _>(|fresh, _| {
                 assert!(!scope.same_call(fresh));
+            });
+        });
+    }
+
+    #[test]
+    fn a_handle_rebrands_only_through_the_same_call_scope() {
+        with_call_scope::<String, _>(|scope, _| {
+            let rooted = scope.root("same call".to_owned());
+            let rebranded = scope.rebrand(rooted).expect("same call");
+            assert_eq!(rebranded.get(), "same call");
+
+            with_call_scope::<String, _>(|fresh, _| {
+                assert!(fresh.rebrand(rooted).is_none());
             });
         });
     }

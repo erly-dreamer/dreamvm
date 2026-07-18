@@ -27,7 +27,9 @@ defmodule PortedNif do
     subrange_sum: 90,
     built_bytes: <<0, 1, 2, 3>>,
     pid_roundtrip: true,
-    ref_roundtrip: true
+    ref_roundtrip: true,
+    term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
+    term_panic: {:error, :nif_panicked}
   ]
 
   def corpus do
@@ -55,7 +57,12 @@ defmodule PortedNif do
       subrange_sum: Native.subrange_sum(<<10, 20, 30, 40, 50>>, 1, 3),
       built_bytes: Native.build_bytes(4),
       pid_roundtrip: Native.echo_pid(self()) == self(),
-      ref_roundtrip: Native.echo_ref(ref) == ref
+      ref_roundtrip: Native.echo_ref(ref) == ref,
+      term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
+      term_panic:
+        capture_error(fn ->
+          Native.panic_with_term({:rooted, [<<9, 8>>, %{1 => :value}]})
+        end)
     ]
   end
 

@@ -124,14 +124,20 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     validate_nif_name(&exported_name, exported_name_span)?;
 
     let env_param = rustler_env_param(&user_fn)?;
+    let direct_term_call = validate_direct_term_shape(&user_fn, schedule.is_dirty())?;
 
-    // Faithful `Error::Atom` return applies in every scheduler class. Do this
-    // before adding DREAM's dirty-only token so the captured body and original
-    // return type remain exactly the Rustler function the author wrote.
-    rewrite_fallible_return_for_error_atom(&mut user_fn);
+    if direct_term_call {
+        lower_direct_term_call(&mut user_fn, env_param.as_ref())?;
+    } else {
+        // Faithful `Error::Atom` return applies in every scheduler class. Do
+        // this before adding DREAM's dirty-only token so the captured body and
+        // original return type remain exactly the Rustler function the author
+        // wrote.
+        rewrite_fallible_return_for_error_atom(&mut user_fn);
 
-    if let Some((env_pattern, env_type)) = &env_param {
-        lower_call_scoped_env(&mut user_fn, env_pattern, env_type, schedule.is_dirty());
+        if let Some((env_pattern, env_type)) = &env_param {
+            lower_call_scoped_env(&mut user_fn, env_pattern, env_type, schedule.is_dirty());
+        }
     }
 
     if schedule.is_dirty() {
@@ -150,8 +156,8 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let schedule_option = schedule
         .dream_schedule()
         .map(|schedule| quote! { schedule = #schedule });
-    let env_option =
-        (!schedule.is_dirty() && env_param.is_some()).then(|| quote! { wants_env = true });
+    let env_option = (!schedule.is_dirty() && (env_param.is_some() || direct_term_call))
+        .then(|| quote! { wants_env = true });
     // Rustler's source-compatible baseline is fixed at one reduction and must
     // never be silently replaced by DREAM-native calibration. The body owns
     // any additional live charge requested through consume_timeslice.
@@ -202,6 +208,205 @@ fn is_rustler_env_type(ty: &Type) -> bool {
         ty,
         Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "Env")
     )
+}
+
+fn is_direct_term_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(path)
+            if path.qself.is_none()
+                && path.path.segments.last().is_some_and(|segment| segment.ident == "Term")
+    )
+}
+
+fn type_contains_term(ty: &Type) -> bool {
+    if is_direct_term_type(ty) {
+        return true;
+    }
+    match ty {
+        Type::Array(array) => type_contains_term(&array.elem),
+        Type::BareFn(function) => {
+            function
+                .inputs
+                .iter()
+                .any(|input| type_contains_term(&input.ty))
+                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_term(ty))
+        }
+        Type::Group(group) => type_contains_term(&group.elem),
+        Type::Paren(paren) => type_contains_term(&paren.elem),
+        Type::Path(path) => path.path.segments.iter().any(|segment| {
+            let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+                return false;
+            };
+            arguments.args.iter().any(|argument| match argument {
+                syn::GenericArgument::Type(ty) => type_contains_term(ty),
+                syn::GenericArgument::AssocType(binding) => type_contains_term(&binding.ty),
+                _ => false,
+            })
+        }),
+        Type::Ptr(pointer) => type_contains_term(&pointer.elem),
+        Type::Reference(reference) => type_contains_term(&reference.elem),
+        Type::Slice(slice) => type_contains_term(&slice.elem),
+        Type::Tuple(tuple) => tuple.elems.iter().any(type_contains_term),
+        _ => false,
+    }
+}
+
+/// Validate the deliberately narrow first public `Term<'call>` call shape.
+///
+/// Only normal NIFs with at least one direct by-value `Term` argument and a
+/// direct `Term` return enter the arena path. Reject every known nested or
+/// fallible spelling before the transitional fallible-return heuristic can
+/// approximate Rustler's semantic `NifReturnable` fold.
+fn validate_direct_term_shape(user_fn: &ItemFn, dirty: bool) -> syn::Result<bool> {
+    let mut direct_args = Vec::new();
+    for input in &user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
+        if is_direct_term_type(&param.ty) {
+            direct_args.push(param);
+        } else if type_contains_term(&param.ty) {
+            return Err(syn::Error::new_spanned(
+                &param.ty,
+                "the DREAM Rustler shim currently supports `Term<'call>` only as a direct by-value normal-NIF argument",
+            ));
+        }
+    }
+
+    let direct_return = matches!(
+        &user_fn.sig.output,
+        ReturnType::Type(_, ty) if is_direct_term_type(ty)
+    );
+    let return_contains_term = matches!(
+        &user_fn.sig.output,
+        ReturnType::Type(_, ty) if type_contains_term(ty)
+    );
+
+    if direct_args.is_empty() && !return_contains_term {
+        return Ok(false);
+    }
+    if dirty {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "the DREAM Rustler shim does not yet support `Term<'call>` in dirty NIFs",
+        ));
+    }
+    if !direct_return {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig.output,
+            "the first DREAM Rustler `Term<'call>` slice requires a direct `Term` return; fallible and nested term returns await NifReturnable",
+        ));
+    }
+    if direct_args.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig.output,
+            "a direct `Term<'call>` return currently requires at least one direct `Term` argument from the same normal call",
+        ));
+    }
+    for param in direct_args {
+        let Pat::Ident(pattern) = param.pat.as_ref() else {
+            return Err(syn::Error::new_spanned(
+                &param.pat,
+                "a direct Rustler Term argument must use an identifier pattern",
+            ));
+        };
+        if pattern.by_ref.is_some() || pattern.subpat.is_some() {
+            return Err(syn::Error::new_spanned(
+                &param.pat,
+                "a direct Rustler Term argument must use a by-value identifier pattern",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Move a direct-Term NIF onto the process Env pole and put its unchanged body
+/// inside the arena's higher-ranked call lifetime.
+fn lower_direct_term_call(
+    user_fn: &mut ItemFn,
+    env_param: Option<&(Pat, Type)>,
+) -> syn::Result<()> {
+    let original_body = user_fn.block.clone();
+    let mut term_bindings = Vec::new();
+
+    for input in &mut user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
+        if is_direct_term_type(&param.ty) {
+            let Pat::Ident(pattern) = param.pat.as_ref() else {
+                unreachable!("direct Term patterns were validated above");
+            };
+            let ident = &pattern.ident;
+            let binding_pattern = &param.pat;
+            term_bindings.push(quote_spanned! {param.span()=>
+                let #binding_pattern = ::rustler::__private::root_term(
+                    __rustler_call_env,
+                    (*#ident).clone(),
+                );
+            });
+            *param.ty = parse_quote! {
+                &::rustler::__private::term::Term
+            };
+        }
+    }
+
+    let env_binding = env_param.map(|(pattern, _)| {
+        quote! { let #pattern = __rustler_call_env; }
+    });
+    if env_param.is_some() {
+        let first = user_fn
+            .sig
+            .inputs
+            .first_mut()
+            .expect("an Env parameter was found");
+        *first = parse_quote! {
+            __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
+        };
+    } else {
+        user_fn.sig.inputs.insert(
+            0,
+            parse_quote! {
+                __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
+            },
+        );
+    }
+
+    *user_fn.block = parse_quote!({
+        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+            ::rustler::__private::with_process_term_call(
+                __rustler_env_ops,
+                move |__rustler_call_env| {
+                    #env_binding
+                    #(#term_bindings)*
+                    (move || #original_body)()
+                },
+            )
+        })) {
+            ::core::result::Result::Ok(__rustler_term) => {
+                ::core::result::Result::Ok(__rustler_term)
+            }
+            ::core::result::Result::Err(_payload) => {
+                ::core::result::Result::Err(
+                    ::rustler::__private::nif_panicked_exception(),
+                )
+            }
+        }
+    });
+    user_fn.sig.output = parse_quote! {
+        -> ::core::result::Result<
+            ::rustler::__private::term::Term,
+            ::rustler::__private::error::Exception,
+        >
+    };
+    Ok(())
 }
 
 /// Replace Rustler's context parameter with the execution shape `#[bif]`

@@ -26,4 +26,6 @@ defmodule PortedNif.Native do
   def build_bytes(_n), do: :erlang.nif_error(:nif_not_loaded)
   def echo_pid(_pid), do: :erlang.nif_error(:nif_not_loaded)
   def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
+  def echo_term(_term), do: :erlang.nif_error(:nif_not_loaded)
+  def panic_with_term(_term), do: :erlang.nif_error(:nif_not_loaded)
 end

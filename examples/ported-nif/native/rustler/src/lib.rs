@@ -104,6 +104,23 @@ fn echo_ref(r: Reference) -> Reference {
     r
 }
 
+// The same copyable call-scoped Term source runs against stock Rustler and
+// DREAM's safe arena-backed handle. The assertion proves that the argument and
+// explicit Env belong to one call; `in_env` exercises the same-call fast path.
+#[rustler::nif]
+fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
+    let env = term.get_env();
+    let copied = term;
+    copied.in_env(env)
+}
+
+// Both runtimes must turn a body panic into `error:nif_panicked`, rather than
+// exposing DREAM's generic BIF panic label.
+#[rustler::nif]
+fn panic_with_term(_term: rustler::Term<'_>) -> rustler::Term<'_> {
+    panic!("ported NIF term panic")
+}
+
 #[rustler::nif]
 fn noop() {}
 

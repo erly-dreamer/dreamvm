@@ -93,6 +93,20 @@ fn consume_once(env: rustler::Env<'_>, percent: i32) -> bool {
     rustler::schedule::consume_timeslice(env, percent)
 }
 
+// The first public arena consumer: the raw argument is rooted under one
+// invariant call lifetime, and the selected root is moved back out after the
+// body returns. `get_env` and same-call `in_env` use that same arena identity.
+#[rustler::nif]
+fn echo_term(env: rustler::Env<'_>, term: rustler::Term<'_>) -> rustler::Term<'_> {
+    assert!(term.get_env() == env);
+    term.in_env(env)
+}
+
+#[rustler::nif]
+fn panic_with_term(_term: rustler::Term<'_>) -> rustler::Term<'_> {
+    panic!("term body panic")
+}
+
 #[rustler::nif(schedule = "DirtyCpu")]
 fn dirty_consume_once(env: rustler::Env<'_>, percent: i32) -> bool {
     rustler::schedule::consume_timeslice(env, percent)
@@ -181,6 +195,20 @@ fn env_is_excluded_from_arity_and_selects_the_env_registration() {
         DeclaredBifCostKind::Literal
     );
     assert_eq!(registration.cost_metadata.declared_cost, Some("1"));
+}
+
+#[test]
+fn direct_term_calls_select_the_env_pole_even_without_a_source_env() {
+    assert_eq!(ECHO_TERM_ARITY, 1);
+    assert_eq!(PANIC_WITH_TERM_ARITY, 1);
+
+    let env_entries: Vec<_> = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
+        .into_iter()
+        .filter(|entry| entry.module == "Elixir.Shim.Smoke")
+        .map(|entry| entry.function)
+        .collect();
+    assert!(env_entries.contains(&"echo_term"));
+    assert!(env_entries.contains(&"panic_with_term"));
 }
 
 #[test]

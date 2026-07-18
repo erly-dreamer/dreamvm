@@ -77,7 +77,16 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 - `Binary<'a>` -- `repr(transparent)` over `&'a [u8]`, zero-copy, `DecodeRef`;
   derefs to `[u8]`. The visible lifetime makes `#[bif]` decode it as a borrow.
 - `OwnedBinary` -- owned BEAM binary over `dreamvm-nif::Bytes`, `Encode`.
-- `Term` (re-export), `NifResult<T> = Result<T, Error>`.
+- `Term<'call>` -- a public `Copy`, invariant handle into the safe normal-call
+  arena, not a re-export of DREAM's owning term. The checked direct
+  pass-through shape accepts at least one by-value `Term` argument and returns
+  a direct `Term`; `get_env` and same-call `in_env` are supported. Generated
+  glue routes these calls through the live Env pole even when source omits
+  `Env`, roots cloned incoming DREAM terms, and moves the selected root out
+  after the brand ends. Body or completion panic raises Rustler's
+  `nif_panicked`. Dirty, fallible, nested, cross-environment, and
+  thread-transfer term shapes are rejected. `NifResult<T> = Result<T, Error>`
+  remains available for the separately checked non-Term paths.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
   `erly_symbols::Atom` (which `dreamvm-nif` gives `Encode`/`Decode`), so
   atom-typed NIF arguments and returns flow through `#[bif]`; `atoms!` mirrors
@@ -85,8 +94,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
   `Arc<str>`, so the shim's is `Clone` -- the `atoms!` common case (an accessor
   per use site) is unaffected. The env-taking `Atom::from_str(env, s)` /
-  `from_bytes` land with the `Env` design pass (unreachable until a NIF can
-  receive an `Env`); the macro uses the env-free `Atom::from_name`.
+  `from_bytes` remain term-producing consumers of the shipped normal-call
+  arena; receiving an `Env` works, but those constructors do not yet. The
+  macro uses the env-free `Atom::from_name`.
 - `Error` -- all five Rustler variants. `#[bif]`'s error arm is
   `.into()`-converted (additive: `Exception: Into<Exception>` is the identity),
   and `Error: From -> Exception`, so a `NifResult` flows straight through. The
@@ -124,14 +134,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 - `Env<'call>` for the bounded first verb
   `rustler::schedule::consume_timeslice(env, percent)`. `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
-  compile error, matching Rustler 0.37 codegen. A normal call carries only a
-  fresh, invariant-lifetime capability over the live `EnvOps`: release-OTP's
+  compile error, matching Rustler 0.37 codegen. A normal call carries a fresh,
+  invariant-lifetime arena identity and capability over the live `EnvOps`:
+  release-OTP's
   `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
   post-charge yield state is returned. A dirty call constructs a no-op `Env`
   inside the worker and returns `false`, matching
-  `erl_nif.c::enif_consume_timeslice`. Nothing is stored in TLS or retained
-  after the body returns. This is not the general Rustler term arena and does
-  not make the other `Env` verbs available.
+  `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
+  is stored in TLS or retained after the body returns. This does not make term
+  construction or the other `Env` verbs available.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -145,9 +156,10 @@ may appear in calibration reports, but remain report-only.
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
 
-- The remaining `Env<'a>` verbs and the call-arena term model. The shipped
-  handle deliberately carries only `consume_timeslice`; term construction,
-  `send`, `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
+- The remaining `Env<'a>` verbs and term-producing arena consumers. The
+  shipped handle carries `consume_timeslice` plus the identity/root capability
+  needed by direct Term pass-through; term construction, `send`,
+  `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
   constructors (`from_str`/`from_bytes`) still require their named designs.
 - The env-threaded `Encoder`/`Decoder` traits for *custom struct* (de)coding.
   Rustler's `Encoder::encode(&self, Env) -> Term` and owned-`Term`
@@ -155,20 +167,22 @@ proof, not a forced mapping):
   `TermRef`-based `DecodeRef`. The blocker is trait coherence, not term
   construction: the orphan rule bars blanket-implementing DREAM's `Encode` /
   `Decode` for a foreign `T: Encoder` / `Decoder`, so the `#[nif]` lowering must
-  take over argument/return conversion from `#[bif]`. The selected direction
+  take over argument/return conversion from `#[bif]`. The shipped foundation
   is a safe call-scoped arena that owns incoming and constructed DREAM terms;
   Rustler's invariant `Term<'call>` is a `Copy`, call-bound handle into that
   storage, not an owned DREAM term with a decorative phantom lifetime.
 
-  The representation is pinned before the public bridge depends on it. The
+  The representation now has its first public consumer. The
   arena is an append-only chain of fixed-size chunks. Each chunk contains
   `OnceLock<dreamvm_term::Term>` roots and one
   `OnceLock<Box<next chunk>>` link. Moving a term into an unset root gives it a
   stable address while later roots and chunks are appended. The arena does not
-  rebuild the term graph: incoming and newly constructed owned roots move into
-  their cells, so the binary, list, map, and other backing selected by
-  `dreamvm-term` remains shared exactly as it was on entry. No raw pointer or
-  `unsafe` operation participates in this ownership proof.
+  rebuild a term moved into a root. Direct incoming arguments must first clone
+  the owning DREAM term because the Env-pole ABI supplies an argument slice by
+  reference. Production `unsafe-arena` clones preserve shared compound
+  backing; the safe fallback may rebuild compound values. Promotion itself
+  moves the selected root without another clone. No raw pointer or `unsafe`
+  operation participates in this ownership proof.
 
   A higher-ranked scope driver creates a fresh invariant brand for each call.
   Only that branded scope can create copyable handles, and the driver's return
@@ -184,10 +198,11 @@ proof, not a forced mapping):
   must not weaken that boundary. A promoted raw term therefore remains
   scheduler-thread-local; a later integration that needs a thread handoff must
   use DREAM's detached ownership boundary rather than making the arena
-  transferable. Dirty lowering constructs and consumes its eventual arena
-  inside the dirty worker, never before the handoff. Construction, decode, the
-  user body, error encoding, and final promotion will use one call lifetime,
-  and safe Rust prevents handles and borrows escaping arena destruction.
+  transferable. Dirty Term lowering remains rejected. The direct normal-call
+  argument, user body, and final promotion use one call lifetime, and safe Rust
+  prevents handles and borrows escaping arena destruction. Future
+  construction, decode, and error encoding must join that same lifetime rather
+  than opening another ownership route.
   Primitive/`String`/`Vec`/tuple/`Bytes` values already satisfy DREAM's codec,
   so they work today; a bespoke `impl Encoder for MyStruct` does not.
   Rustler-specific coercions and wire semantics belong in shim-local

@@ -1,0 +1,5 @@
+error: the DREAM Rustler shim currently supports `Term<'call>` only as a direct by-value normal-NIF argument
+ --> tests/ui/nif/invalid_nested_term.rs:5:11
+  |
+5 |     term: Option<rustler::Term<'call>>,
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

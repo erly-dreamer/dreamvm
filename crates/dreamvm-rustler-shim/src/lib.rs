@@ -8,10 +8,24 @@
 //! shim lowers those declarations to DREAM native-function registrations; it
 //! does not load the crate's dynamic library.
 //!
+//! The smallest normal-call term pass-through keeps the same source on both
+//! runtimes:
+//!
+//! ```no_run
+//! fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
+//!     let env = term.get_env();
+//!     term.in_env(env)
+//! }
+//! ```
+//!
+//! Mark that function with `#[rustler::nif]` and bind the wrapper module with
+//! `rustler::init!("Elixir.MyApp.Native")`, as in an ordinary Rustler crate.
+//!
 //! The current subset includes ordinary primitive, binary, string, vector,
 //! tuple, big-integer, atom, local-pid, and reference arguments and returns;
-//! [`NifResult`]; `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first
-//! bounded call-scoped [`Env`] operation,
+//! a direct [`Term`] argument and return on normal calls; [`NifResult`];
+//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
+//! call-scoped [`Env`] operation,
 //! [`schedule::consume_timeslice`]. Each shim type documents its own
 //! representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
@@ -24,8 +38,9 @@
 //! Rustler resources and `ResourceArc`, general `Env` term/message/reference
 //! operations, and custom codecs and derives are not supported yet. They are
 //! unfinished compatibility work, not permanently declined surfaces. The
-//! presence of the narrow timeslice capability does not imply a general term
-//! arena or other `Env` verbs.
+//! presence of a normal-call term arena and the narrow timeslice capability
+//! does not imply term construction, dirty/fallible term support, or other
+//! `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -37,11 +52,63 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
-#[allow(dead_code)] // Private foundation; the public codec bridge is a later slice.
 mod call_arena;
 
+use call_arena::{CallScope, RootHandle};
+use dreamvm_term::Term as RawTerm;
+
 pub use dreamvm_rustler_macros::{init, nif};
-pub use dreamvm_term::Term;
+
+/// A copyable handle to one BEAM term for the duration of a normal NIF call.
+///
+/// The handle points into a safe call-scoped root arena. It can be copied
+/// freely inside the call, but its invariant lifetime and scheduler-local
+/// backing prevent it from escaping or crossing threads. A direct `Term`
+/// argument may be returned unchanged; the generated `#[nif]` wrapper moves
+/// the selected owned root out only after the branded call scope has ended.
+///
+/// This first public increment supports direct `Term` arguments and a direct
+/// `Term` return on normal NIFs, plus [`get_env`](Self::get_env) and the
+/// same-call form of [`in_env`](Self::in_env). Dirty NIFs, fallible term
+/// returns, dynamic inspection, and env-threaded custom codecs remain
+/// unsupported.
+pub struct Term<'call> {
+    root: RootHandle<'call, RawTerm>,
+    env: Env<'call>,
+}
+
+impl Copy for Term<'_> {}
+
+impl Clone for Term<'_> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'call> Term<'call> {
+    /// Return the normal-call environment that owns this term handle.
+    #[inline]
+    pub fn get_env(self) -> Env<'call> {
+        self.env
+    }
+
+    /// Return this term associated with the same normal-call environment.
+    ///
+    /// Unlike upstream Rustler's broader method, this first increment accepts
+    /// only the same invariant call lifetime. Copying terms between distinct
+    /// environments remains unsupported until DREAM has a separately checked
+    /// cross-environment ownership path.
+    #[inline]
+    pub fn in_env(&self, env: Env<'call>) -> Term<'call> {
+        let scope = env
+            .scope
+            .expect("rustler::Term is unavailable in a dirty environment");
+        let root = scope
+            .rebrand(self.root)
+            .expect("rustler::Term::in_env requires the term's own call environment");
+        Term { root, env }
+    }
+}
 
 /// The call-scoped Rustler environment accepted by supported `#[nif]` bodies.
 ///
@@ -54,11 +121,24 @@ pub use dreamvm_term::Term;
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
+    scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
     // longer.
     call_id: PhantomData<*mut &'call u8>,
 }
+
+impl<'other> PartialEq<Env<'other>> for Env<'_> {
+    fn eq(&self, other: &Env<'other>) -> bool {
+        match (self.scope, other.scope) {
+            (Some(left), Some(right)) => left.same_call(right),
+            (None, None) => std::ptr::eq(self.timeslice, other.timeslice),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Env<'_> {}
 
 impl Env<'_> {
     #[inline]
@@ -96,6 +176,29 @@ impl TimesliceCapability for DirtyTimeslice {
         // `enif_consume_timeslice` is a no-op on an OTP dirty scheduler.
         false
     }
+}
+
+fn with_term_call(
+    capability: &dyn TimesliceCapability,
+    body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+) -> RawTerm {
+    let outcome = call_arena::with_call_scope_and::<_, RawTerm, _>(
+        capability,
+        |capability, scope, completion| {
+            let env = Env {
+                timeslice: capability,
+                scope: Some(scope),
+                call_id: PhantomData,
+            };
+            let returned = body(env);
+            completion
+                .promote(returned.root)
+                .expect("generated Rustler glue selected more than one return root");
+        },
+    );
+    outcome
+        .promoted
+        .expect("a direct-Term Rustler NIF must select one return root")
 }
 
 /// Rustler scheduling helpers supported by DREAM's call-scoped [`Env`].
@@ -309,8 +412,9 @@ impl Atom {
     /// Intern an atom from a name, env-free.
     ///
     /// This is the DREAM-native constructor the `atoms!` macro uses. Rustler's
-    /// env-taking `Atom::from_str(env, s)` / `from_bytes(env, b)` arrive with
-    /// the `Env` work (they are unreachable until a NIF can receive an `Env`).
+    /// env-taking `Atom::from_str(env, s)` / `from_bytes(env, b)` remain
+    /// term-producing consumers of the call arena; receiving an `Env` is
+    /// supported, but those constructors are not yet implemented.
     /// Fails for non-UTF-8 bytes or an atom past OTP's 255-char cap.
     #[inline]
     pub fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
@@ -338,8 +442,8 @@ impl dreamvm_nif::Decode for Atom {
     }
 }
 
-impl PartialEq<Term> for Atom {
-    fn eq(&self, other: &Term) -> bool {
+impl PartialEq<RawTerm> for Atom {
+    fn eq(&self, other: &RawTerm) -> bool {
         matches!(other.view(), dreamvm_term::ReprView::Atom(a) if a.atom() == &self.0)
     }
 }
@@ -441,26 +545,26 @@ impl From<Error> for dreamvm_error::Exception {
     fn from(error: Error) -> Self {
         use dreamvm_error::Exception;
         let atom = |s: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("Error atom name"))
+            RawTerm::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("Error atom name"))
         };
         match error {
             Error::BadArg => Exception::badarg(),
             Error::RaiseAtom(name) => Exception::error(atom(name)),
             Error::RaiseTerm(term) => Exception::error(dreamvm_nif::encode_to_term(&*term)),
             // Return-shaped in Rustler; raised loudly here (see the type note).
-            Error::Atom(name) => Exception::error(Term::tuple(vec![
+            Error::Atom(name) => Exception::error(RawTerm::tuple(vec![
                 atom("rustler_shim_return_error"),
                 atom(name),
             ])),
-            Error::Term(term) => Exception::error(Term::tuple(vec![
+            Error::Term(term) => Exception::error(RawTerm::tuple(vec![
                 atom("rustler_shim_return_error"),
-                Term::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&*term)]),
+                RawTerm::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&*term)]),
             ])),
         }
     }
 }
 
-// Follow-up surface: the remaining `Env<'a>` verbs and call-arena term model;
+// Follow-up surface: the remaining `Env<'a>` verbs and call-arena consumers;
 // env-threaded `Encoder`/`Decoder` traits for custom struct (de)coding; and the
 // resource lifecycle. See the crate scope doc.
 
@@ -502,10 +606,61 @@ pub mod __private {
         let capability = super::ProcessTimeslice {
             ops: std::cell::RefCell::new(ops),
         };
-        body(super::Env {
-            timeslice: &capability,
-            call_id: std::marker::PhantomData,
-        })
+        super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+            &capability,
+            |capability, scope, _| {
+                body(super::Env {
+                    timeslice: capability,
+                    scope: Some(scope),
+                    call_id: std::marker::PhantomData,
+                })
+            },
+        )
+        .body
+    }
+
+    /// Root one incoming raw DREAM term in `env`'s normal-call arena.
+    ///
+    /// Generated `#[nif]` glue owns this seam. The incoming term is cloned
+    /// before it is moved into the arena. Production builds using DREAM's
+    /// unsafe arena feature preserve shared backing for normal term graphs;
+    /// the safe fallback may rebuild compound structures while retaining the
+    /// same value semantics.
+    #[doc(hidden)]
+    #[inline]
+    pub fn root_term<'call>(env: super::Env<'call>, raw: super::RawTerm) -> super::Term<'call> {
+        let scope = env
+            .scope
+            .expect("rustler::Term arguments require a normal call environment");
+        super::Term {
+            root: scope.root(raw),
+            env,
+        }
+    }
+
+    /// Run one normal direct-Term NIF body and move its selected root out
+    /// after the invariant call brand ends.
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_process_term_call(
+        ops: &mut dyn dreamvm_bif_traits::EnvOps,
+        body: impl for<'call> FnOnce(super::Env<'call>) -> super::Term<'call>,
+    ) -> super::RawTerm {
+        let capability = super::ProcessTimeslice {
+            ops: std::cell::RefCell::new(ops),
+        };
+        super::with_term_call(&capability, body)
+    }
+
+    /// The exact exception raised when a Rustler NIF body or return fold
+    /// panics. DREAM's outer `rust_panic` boundary remains a last-resort guard
+    /// for bugs outside this Rustler-owned boundary.
+    #[doc(hidden)]
+    #[inline]
+    pub fn nif_panicked_exception() -> dreamvm_error::Exception {
+        let atom = erly_symbols::Atom::from_utf8(b"nif_panicked")
+            .expect("the static nif_panicked atom is valid");
+        dreamvm_error::Exception::error(super::RawTerm::atom(atom))
     }
 
     /// Construct the no-op dirty-scheduler environment inside the dirty worker
@@ -516,6 +671,7 @@ pub mod __private {
         let capability = super::DirtyTimeslice;
         body(super::Env {
             timeslice: &capability,
+            scope: None,
             call_id: std::marker::PhantomData,
         })
     }
@@ -526,14 +682,44 @@ mod tests {
     use super::*;
     use dreamvm_error::Exception;
 
-    fn atom(s: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    fn atom(s: &str) -> RawTerm {
+        RawTerm::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    struct TestTimeslice;
+
+    impl TimesliceCapability for TestTimeslice {
+        fn consume_timeslice(&self, _percent: i32) -> bool {
+            false
+        }
     }
 
     #[test]
     fn badarg_maps_to_error_badarg() {
         let exc: Exception = Error::BadArg.into();
         assert_eq!(exc.value, atom("badarg"));
+    }
+
+    #[test]
+    fn direct_term_call_rebrands_and_moves_the_selected_root_out() {
+        let raw = RawTerm::binary(vec![1, 2, 3, 4]);
+        let before = match raw.view() {
+            dreamvm_term::ReprView::Binary(bytes) => bytes.as_ptr(),
+            _ => unreachable!(),
+        };
+
+        let returned = with_term_call(&TestTimeslice, move |env| {
+            let term = __private::root_term(env, raw);
+            assert!(term.get_env() == env);
+            let copied = term;
+            copied.in_env(env)
+        });
+
+        let after = match returned.view() {
+            dreamvm_term::ReprView::Binary(bytes) => bytes.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -553,16 +739,16 @@ mod tests {
         // Rustler *returns* the atom; DREAM cannot return from an Err arm, so it
         // raises a self-labelled error instead of diverging silently.
         let exc: Exception = Error::Atom("not_found").into();
-        let expected = Term::tuple(vec![atom("rustler_shim_return_error"), atom("not_found")]);
+        let expected = RawTerm::tuple(vec![atom("rustler_shim_return_error"), atom("not_found")]);
         assert_eq!(exc.value, expected);
     }
 
     #[test]
     fn return_shaped_term_wraps_the_error_tuple_loudly() {
         let exc: Exception = Error::Term(Box::new(7_i64)).into();
-        let expected = Term::tuple(vec![
+        let expected = RawTerm::tuple(vec![
             atom("rustler_shim_return_error"),
-            Term::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&7_i64)]),
+            RawTerm::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&7_i64)]),
         ]);
         assert_eq!(exc.value, expected);
     }
@@ -582,7 +768,7 @@ mod tests {
         let a = Atom::from_name("ready").unwrap();
         assert!(a == atom("ready"));
         assert!(a != atom("waiting"));
-        assert!(a != Term::int(1));
+        assert!(a != RawTerm::int(1));
     }
 
     #[test]
