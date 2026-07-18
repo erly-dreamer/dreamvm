@@ -98,6 +98,12 @@ mod stub;
 
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
 pub use dreamvm::{Term, VmError};
+/// Register a Rust double callable from BEAM as `DreamVM.Test.rust/2`
+/// (testing-experience pillar 9). See [`RustDoubleFn`].
+pub use dreamvm_error::register_rust_double;
+/// A raised exception and the erased signature of a registered Rust double
+/// (`fn(&[Term]) -> Result<Term, Exception>`).
+pub use dreamvm_error::{Exception, RustDoubleFn};
 /// Structured failure from an eval performed through [`LiveVm`].
 pub use dreamvm_host_runtime::EvalError;
 /// Per-member VM configuration for [`TestClusterConfig::node_with`].
@@ -452,6 +458,16 @@ impl Vm {
     /// [`TestVmError::Vm`] wrapping the underlying [`VmError`].
     pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
         self.inner.load_bytes(bytes).map_err(TestVmError::from)
+    }
+
+    /// Grant a construction-time test capability (ADR 0036) to the persistent
+    /// scheduler this VM seeds. Empty by default, so a plain VM carries no
+    /// capability-gated surface. `"clock"` admits the `dreamvm_test` clock verbs
+    /// and installs the virtual clock; `"doubles"` admits `dreamvm_test:rust/2`.
+    /// Call before [`LiveVm::start`]; [`LiveVm::start_with_virtual_clock`]
+    /// enables `"clock"` for you.
+    pub fn enable_test_capability(&mut self, tag: &'static str) {
+        self.inner.enable_test_capability(tag);
     }
 
     /// Decode a [`Term`] into a Rust value through the production [`Decode`]

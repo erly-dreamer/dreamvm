@@ -34,6 +34,10 @@ dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
+# The Rust-double registration surface (RustDoubleRegistration + the
+# register_rust_double! macro) for testing-experience pillar 9, re-exported so a
+# test crate registers doubles without naming dreamvm-error directly.
+dreamvm-error = { path = "../dreamvm-error" }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 

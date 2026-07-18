@@ -933,6 +933,58 @@ pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 /// active scheduler policy's multiplier.
 pub type BifCostFn = fn(args: &[dreamvm_term::Term]) -> u32;
 
+/// Signature for a user-registered Rust "double" callable from BEAM through
+/// `dreamvm_test:rust(Name, Args)` (testing-experience pillar 9,
+/// `docs/design/beam-test-veneer.md`). The double receives the call's argument
+/// terms and returns a term or raises an [`Exception`]. Raw terms in / out: the
+/// registration stays free of the SDK codec so the low-level `dreamvm_test:rust`
+/// dispatch (in `dreamvm-bif-erlang`) can iterate and call it; a codec-typed
+/// ergonomic wrapper is a separate layer above this.
+pub type RustDoubleFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, Exception>;
+
+/// One user-registered Rust double (testing-experience pillar 9): a name BEAM
+/// code addresses it by, plus the erased term-in/term-out callback. Collected
+/// via `inventory` exactly like [`BifRegistration`], so a double registered in
+/// any linked crate is reachable from `dreamvm_test:rust/2`. That verb is
+/// capability-gated on `doubles` (ADR 0036), so the doubles are callable only
+/// on a VM constructed with the capability -- absent on a production VM.
+pub struct RustDoubleRegistration {
+    /// The name BEAM addresses this double by in `dreamvm_test:rust(Name, Args)`.
+    pub name: &'static str,
+    /// The erased term-in/term-out callback.
+    pub call: RustDoubleFn,
+}
+
+inventory::collect!(RustDoubleRegistration);
+
+/// Re-exported so [`register_rust_double!`] can submit through `$crate::inventory`
+/// from any consumer crate without a direct `inventory` dependency.
+pub use inventory;
+
+/// Register a Rust double under `name` for `dreamvm_test:rust(name, args)`
+/// (testing-experience pillar 9). `call` is a
+/// `fn(&[Term]) -> Result<Term, Exception>`. Link-time registration
+/// (`inventory`), like `register_live_view!`; the double is callable only on a
+/// VM with the `doubles` test capability.
+///
+/// ```ignore
+/// fn adder(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+///     // ... sum the argument terms ...
+/// }
+/// dreamvm_error::register_rust_double!("adder", adder);
+/// ```
+#[macro_export]
+macro_rules! register_rust_double {
+    ($name:expr, $call:expr) => {
+        $crate::inventory::submit! {
+            $crate::RustDoubleRegistration {
+                name: $name,
+                call: $call,
+            }
+        }
+    };
+}
+
 /// The identity and declaring crate of one `#[bif]` function.
 ///
 /// `#[bif]` emits a public, doc-hidden `*_BIF` constant of this type and

@@ -32,4 +32,15 @@ defmodule DreamVM.Test.Clock do
   with no explicit `advance`. Returns `:ok`.
   """
   def compress, do: :dreamvm_test.compress()
+
+  @doc """
+  Call the Rust double registered under `name` (an atom) with `args` (a list),
+  returning its result term. The inverse of a typed import: a Rust fixture
+  standing in for BEAM code, callable from an ExUnit test with one line. Present
+  only on a VM with the `doubles` test capability (testing-experience pillar 9);
+  raises `undef` on a production VM.
+  """
+  def rust(name, args) when is_atom(name) and is_list(args) do
+    :dreamvm_test.rust(name, args)
+  end
 end

@@ -2344,6 +2344,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-code-server",
+ "dreamvm-error",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",

@@ -18,8 +18,11 @@
 //! scheduler is already active, so an armed `receive ... after` expires on a
 //! subsequent slot in the same VM.
 
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use dreamvm_error::{Exception, RustDoubleRegistration};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 /// The `ok` return shared by the infallible verbs.
@@ -27,32 +30,33 @@ fn ok() -> Term {
     Term::atom(Atom::known("ok"))
 }
 
-/// Native-module-export Layer 2 (ADR 0036): the capability tag that admits a
-/// given native-exported test module, or `None` if `module` is not one.
+/// Native-module-export Layer 2 (ADR 0036): the capability tags whose verbs
+/// live under a native-exported test module, or `&[]` if `module` is not one.
 ///
 /// A native-exported test module is a full Rust-backed Erlang module with no
-/// `.beam` (`dreamvm_test`). It is "loaded" (advertised by
-/// `code:ensure_loaded/1`, `code:is_loaded/1`) only on a VM that enabled its
-/// capability, so advertisement agrees with the BIFs' actual presence. Kept a
-/// small explicit map for the current single module; a broader
-/// inventory-populated registry is the deferred general L2
-/// (`docs/design/native-module-export.md`).
-#[must_use]
-pub fn native_module_capability(module: &str) -> Option<&'static str> {
+/// `.beam` (`dreamvm_test`). Its verbs may span several capabilities (`clock`
+/// for the pillar-3 clock, `doubles` for `rust/2`), so it is advertised as
+/// present when ANY of them is enabled. Kept a small explicit map for the
+/// current single module; a broader inventory-populated registry is the
+/// deferred general L2 (`docs/design/native-module-export.md`).
+fn native_module_tags(module: &str) -> &'static [&'static str] {
     match module {
-        "dreamvm_test" => Some("clock"),
-        _ => None,
+        "dreamvm_test" => &["clock", "doubles"],
+        _ => &[],
     }
 }
 
-/// Whether `module` is a native-exported test module present -- i.e. its
-/// capability is enabled -- on the current VM. Used by the `code:*` L2
-/// advertisement path so a capability-gated native module answers as preloaded
-/// on a capable VM and as absent (`{error, nofile}` / `false`) on production.
+/// Whether `module` is a native-exported test module present -- i.e. at least
+/// one of its capabilities is enabled -- on the current VM. Used by the `code:*`
+/// L2 advertisement path so a capability-gated native module answers as
+/// preloaded on a capable VM and as absent (`{error, nofile}` / `false`) on
+/// production.
 #[must_use]
 pub fn native_module_present(module: &str) -> bool {
-    native_module_capability(module)
-        .is_some_and(|tag| crate::vm_registries::current_or_fallback().has_test_capability(tag))
+    let vm = crate::vm_registries::current_or_fallback();
+    native_module_tags(module)
+        .iter()
+        .any(|tag| vm.has_test_capability(tag))
 }
 
 /// `dreamvm_test:freeze()` -- capture the current monotonic instant and hold it.
@@ -133,4 +137,65 @@ fn compress() -> Result<Term, Exception> {
     vm.virtual_clock.freeze();
     vm.virtual_clock.set_compression(true);
     Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 9: user-registered Rust doubles callable from BEAM
+// ---------------------------------------------------------------------------
+
+/// Look a registered Rust double up by name. The map is built once from the
+/// `inventory`-collected registrations (link-time, like the LiveView view
+/// registry), so late registrations cannot exist.
+fn lookup_double(name: &str) -> Option<&'static RustDoubleRegistration> {
+    static DOUBLES: OnceLock<HashMap<&'static str, &'static RustDoubleRegistration>> =
+        OnceLock::new();
+    DOUBLES
+        .get_or_init(|| {
+            dreamvm_error::inventory::iter::<RustDoubleRegistration>()
+                .map(|registration| (registration.name, registration))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
+
+/// Collect a proper Erlang list `Term` into its element terms. `None` for a
+/// non-list or improper list.
+fn list_to_vec(list: &Term) -> Option<Vec<Term>> {
+    let mut out = Vec::new();
+    let mut cursor = list.clone();
+    loop {
+        match cursor.into_repr_owned() {
+            ReprOwned::Nil => return Some(out),
+            ReprOwned::Cons(head, tail) => {
+                out.push(head);
+                cursor = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `dreamvm_test:rust(Name, Args)` -- call the Rust double registered under the
+/// atom `Name` with the argument terms in the list `Args`, returning its result
+/// term (or its raised exception). This is the BEAM-facing door onto Rust test
+/// doubles (testing-experience pillar 9): the inverse of a typed import, the
+/// same shape as the LiveView adapter's dispatch. `badarg` if `Name` is not an
+/// atom, `Args` is not a proper list, or no double is registered under `Name`.
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_test",
+    name = "rust",
+    arity = 2,
+    cost = 50,
+    capability = "doubles"
+)]
+fn rust(name: Term, args: Term) -> Result<Term, Exception> {
+    let double_name = match name.view() {
+        ReprView::Atom(atom) => atom.atom().as_str().to_owned(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let double = lookup_double(&double_name).ok_or_else(Exception::badarg_no_interner)?;
+    let call_args = list_to_vec(&args).ok_or_else(Exception::badarg_no_interner)?;
+    (double.call)(&call_args)
 }

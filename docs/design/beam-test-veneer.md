@@ -1,10 +1,11 @@
 # BEAM-facing test veneer (`dreamvm_test` / `DreamVM.Test`)
 
-Status: proposal accepted; the **pillar-3 slice is implemented** (the
-`dreamvm_test` clock verbs + `DreamVM.Test.Clock` companion, capability-gated per
-[ADR 0036](../decisions/0036-biftable-capability-axis.md)). Pillars 1/2 (cluster,
-fault) and pillar 9 (doubles) remain proposal-only. The "Implemented for pillar
-3" note at the end records what landed.
+Status: proposal accepted; the **pillar-3 slice** (clock verbs +
+`DreamVM.Test.Clock`) **and the pillar-9 `rust/2` door** (user-registered Rust
+doubles) **are implemented**, capability-gated per
+[ADR 0036](../decisions/0036-biftable-capability-axis.md). Pillars 1/2 (cluster,
+fault) remain proposal-only, as does pillar 9's closure-minting (Rust closures
+as BEAM funs). The "Implemented" notes at the end record what landed.
 
 The testing-experience pillars ([testing-experience.md](testing-experience.md))
 have landed their Rust foundations: hermetic in-process clusters (pillar 1),
@@ -256,10 +257,34 @@ What landed (ADR 0036 + this slice), all capability-gated on `clock`:
   positive end-to-end (the companion freezes/advances a compiled 30 s
   `receive ... after` to fire in ms on a clock-capable VM).
 
-Deferred (with reasons, not "later"): the general inventory-populated native
-module registry + `module_info` synthesis (native-module-export L2, lands when a
-consumer calls it); the `capability` field on the Env/Process registration kinds
-(no env/process-shaped tagged verb yet); pillars 1/2/9 veneers.
+## Implemented for pillar 9 (the `rust/2` door)
+
+The user-registered-double half of pillar 9, capability-gated on `doubles`:
+
+- **The `doubles` capability tag** slots into the ADR-0036 axis with no plumbing
+  change -- the BIF filter, the `function_exported/3` / `is_builtin/3` checks,
+  and the L2 advertisement (`dreamvm_test` is present when `clock` OR `doubles`
+  is enabled) already generalize over any tag.
+- **Double registry.** `RustDoubleRegistration { name, call }` in `dreamvm-error`
+  (`call: fn(&[Term]) -> Result<Term, Exception>`), `inventory`-collected exactly
+  like the LiveView `ViewRegistration`; `register_rust_double!(name, fn)` submits
+  one; `dreamvm_test:rust/2` looks it up by name (a once-built map) and calls it.
+- **Verb.** `dreamvm_test:rust(Name, Args)` (`capability = "doubles"`) --
+  `badarg` on a non-atom name, a non-list `Args`, or an unregistered name.
+- **Companion.** `DreamVM.Test.rust(name, args)` delegating to `:dreamvm_test`.
+- **Acceptance.** `beam_veneer.rs`: absence without the capability
+  (`function_exported` false, `undef` on call, even though the double is
+  registered) and a positive end-to-end (a registered `adder` double called as
+  `DreamVM.Test.rust(:adder, [20, 22])` from Elixir, returning `42`).
+
+Deferred (with reasons, not "later"): pillar 9's **closure-minting** (Rust
+closures handed back as BEAM funs -- native-module-export L3, a distinct harder
+capability the `rust/2` data door does not need) and the codec-typed
+`#[rust_double]` ergonomic wrapper (raw `&[Term]` doubles work today); the
+general inventory-populated native module registry + `module_info` synthesis
+(native-module-export L2, lands when a consumer calls it); the `capability` field
+on the Env/Process registration kinds (no env/process-shaped tagged verb yet);
+pillars 1/2 (cluster, fault) veneers.
 
 ## Relationship to existing docs
 

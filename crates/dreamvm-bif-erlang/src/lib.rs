@@ -88,7 +88,7 @@ pub use dispatch::{
     AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry,
     dispatch_append_op_direct,
 };
-pub use dreamvm_test::{native_module_capability, native_module_present};
+pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
