@@ -53,10 +53,12 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 
 mod call_arena;
+mod codec;
 
 use call_arena::{CallScope, RootHandle};
 use dreamvm_term::Term as RawTerm;
 
+pub use codec::{Decoder, Encoder};
 pub use dreamvm_rustler_macros::{init, nif};
 
 /// A copyable handle to one BEAM term for the duration of a normal NIF call.
@@ -100,6 +102,25 @@ impl<'call> Term<'call> {
     /// cross-environment ownership path.
     #[inline]
     pub fn in_env(&self, env: Env<'call>) -> Term<'call> {
+        self.in_call_env(env)
+    }
+
+    /// Decode this term through Rustler's call-scoped codec contract.
+    ///
+    /// The traits and value implementations are available as an additive codec
+    /// foundation. DREAM's generated `#[nif]` glue does not consume them yet;
+    /// until that integration lands, custom implementations do not by
+    /// themselves make a type usable in a NIF signature.
+    #[inline]
+    pub fn decode<T>(self) -> NifResult<T>
+    where
+        T: Decoder<'call>,
+    {
+        Decoder::decode(self)
+    }
+
+    #[inline]
+    fn in_call_env<'other>(&self, env: Env<'other>) -> Term<'other> {
         let scope = env
             .scope
             .expect("rustler::Term is unavailable in a dirty environment");
@@ -107,6 +128,22 @@ impl<'call> Term<'call> {
             .rebrand(self.root)
             .expect("rustler::Term::in_env requires the term's own call environment");
         Term { root, env }
+    }
+
+    #[inline]
+    fn from_raw(env: Env<'call>, raw: RawTerm) -> Self {
+        let scope = env
+            .scope
+            .expect("rustler::Term construction requires a normal call environment");
+        Self {
+            root: scope.root(raw),
+            env,
+        }
+    }
+
+    #[inline]
+    fn raw(self) -> &'call RawTerm {
+        self.root.get()
     }
 }
 
@@ -517,11 +554,12 @@ pub type NifResult<T> = Result<T, Error>;
 /// shim raises a **loud, self-labelled** `error:{rustler_shim_return_error,
 /// Value}` rather than silently converting a return into a raise.
 ///
-/// `Error::Term` is always loud here: faithfully returning `{error, t}` needs
-/// the arbitrary payload `t` encoded, which is gated on the env-threaded
-/// `Encoder` bridge (see the roadmap). Until then, a NIF that needs that return
-/// convention should return `Ok({error, reason})` explicitly, which is
-/// byte-identical on both runtimes.
+/// `Error::Term` is always loud here. The env-threaded `Encoder` value layer
+/// exists, but this enum still carries DREAM's differently typed payload.
+/// Faithful `{error, t}` return needs that payload retyped and encoded through
+/// semantic normal-call `NifReturnable` glue with the live `Env` (see the
+/// roadmap). A NIF that needs the convention today should return
+/// `Ok({error, reason})` explicitly, which is byte-identical on both runtimes.
 ///
 /// `RaiseTerm`/`Term` carry a boxed DREAM [`Encode`](dreamvm_nif::Encode) value
 /// (env-free, builder-based) rather than Rustler's env-threaded `Encoder`; the

@@ -1,0 +1,9 @@
+//! Compile-time proofs for Rustler's exact codec trait boundaries.
+
+#[test]
+fn codec_traits_keep_upstream_sized_and_owned_binary_boundaries() {
+    let tests = trybuild::TestCases::new();
+    tests.pass("tests/ui/codec/value_traits.rs");
+    tests.compile_fail("tests/ui/codec/owned_binary_is_not_encoder.rs");
+    tests.compile_fail("tests/ui/codec/boxed_dyn_encoder_is_not_encoder.rs");
+}

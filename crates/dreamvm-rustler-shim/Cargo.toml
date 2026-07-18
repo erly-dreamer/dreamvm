@@ -29,6 +29,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+num-traits = { workspace = true }
 
 # The smoke test uses this crate's own `#[nif]`/`init!`. Because it is this
 # crate's own integration test, `#[bif]`'s facade rewrite resolves the crate as
