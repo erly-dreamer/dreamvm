@@ -121,6 +121,14 @@ the developer using the current project: explain contracts, examples, and
 limitations without milestone history or internal task IDs. Tests and examples
 should use the same public facade expected of external users.
 
+Follow the [documentation standard](docs/stewardship/documentation.md). Start
+with an outcome and a smallest useful example, bridge unfamiliar Rust or BEAM
+vocabulary, then add mental models, contracts, limitations, and optional
+internals. Keep crate rustdoc self-contained for docs.rs. In every change,
+identify whether the documentation effect is public, maintainer-only, or none;
+a user-visible change is incomplete until the relevant guide, example,
+reference page, or rustdoc describes it.
+
 Follow the existing commit style shown by `git log --oneline`:
 
 ```text

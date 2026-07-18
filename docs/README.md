@@ -1,66 +1,39 @@
 # DREAM documentation
 
 Start with the [project README](../README.md) for an overview and a runnable
-example.
+example. From here, choose the kind of help you need:
 
-## Build with Rust and BEAM
+- [Guides](guides/README.md) walk through complete Rust-first, BEAM-first,
+  native-extension, assembly, and operations tasks.
+- [Concepts](concepts/README.md) build the process, ownership, messaging, and
+  native-code mental models behind those tasks.
+- [Reference](reference/README.md) gives exact commands, configuration,
+  compatibility, support, and operational contracts.
 
-Choose an executable example first:
+The [Rust and BEAM interoperability guide](rust-interop/README.md) is the
+full public path for mixed-language applications. Its
+[Rust-first](rust-interop/11-coming-from-rust.md) and
+[BEAM-first](rust-interop/12-coming-from-erlang.md) entry points explain the
+vocabulary each audience is least likely to know.
 
-- [Run a typed Rust service](../examples/native-counter/)
-- [Supervise Rust processes without a BEAM runtime](../examples/native-supervision/)
-- [Embed DREAM in a Tokio application](../examples/tokio-host/)
-- [Choose a Rust process home](../examples/process-homes/)
-- [Embed a BEAM application in a Rust binary](../examples/embedded-rules/)
-- [Boot and reload Elixir from Rust](../examples/embedded-elixir/)
-- [Write a BEAM-callable Rust extension](../examples/native-extension/)
-- [Port a Rustler NIF](../examples/ported-nif/)
-- [Add Rust to a rebar3 application](../examples/erlang-interop/)
-- [Supervise a Rust service from Elixir](../examples/supervised-counter/)
-- [Add Rust to a Gleam application](../examples/gleam-interop/)
-- [Test Erlang and Rust together](../examples/interop-testing/)
+## Contribute and understand the implementation
 
-Use these guides when you need the API choices and contracts behind the
-examples:
-
-- [Rust and BEAM interoperability](rust-interop/README.md)
-- [Coming from Rust](rust-interop/11-coming-from-rust.md)
-- [Coming from Erlang or Elixir](rust-interop/12-coming-from-erlang.md)
-- [Rust process recipes](rust-interop/cookbook.md)
-- [Embedding DREAM](rust-interop/14-embedding.md)
-- [Rust SDK surface](rust-interop/16-surface-inventory.md)
-
-## Evaluate and run DREAM
-
-These guides describe the current source distribution, its supported runtime
-paths, and the limitations to check before an evaluation.
-
-- [Why DREAM](why-dream.md)
-- [Installation](install.md)
-- [Known limitations](known-limitations.md)
-- [BEAM compatibility](beam-compat-matrix.md)
-- [CLI reference](dreamvm-cli-help.md)
-- [Configuration](dream-toml-schema.md) and [VM tuning](vm-tuning-guide.md)
-- [Deployment](deploy-guide.md), [diagnostics](diagnostic-runbook.md), and
-  [observability](operator-observability.md)
-- [Mix releases](mix-release-guide.md)
-
-## Understand the project
-
-- [Overview](design/00-overview.md)
-- [Architecture](design/01-architecture.md)
-- [Roadmap](design/02-roadmap.md)
-- [Architecture decisions](decisions/README.md)
-- [Project stewardship](stewardship/README.md)
-- [Performance work](perf/README.md)
-
-## Contribute
+The rest of the tree is written primarily for maintainers and contributors:
 
 - [Contributing guide](../CONTRIBUTING.md)
-- [Agent and maintainer bootstrap](../AGENTS.md)
-- [Repository orientation](process/bootstrap.md)
-- [Current work](process/plan.md) and [backlog](process/backlog.md)
-- [Working loop](process/loop.md)
-- [Per-crate scope documents](crates/)
+- [Architecture](design/01-architecture.md) and
+  [roadmap](design/02-roadmap.md)
+- [Architecture decisions](decisions/README.md)
+- [Project stewardship](stewardship/README.md), including the
+  [documentation standard](stewardship/documentation.md)
+- [Per-crate scope documents](crates/README.md)
+- [Performance methods and evidence](perf/README.md)
+- [Repository orientation](process/bootstrap.md),
+  [current work](process/plan.md), [backlog](process/backlog.md), and the
+  [working loop](process/loop.md)
 - [Upstream issues](upstream-issues.md) and
   [ecosystem footguns](upstream-footguns.md)
+
+Public guides may offer these pages as optional deeper reading. A user should
+not need the internal plan or a crate scope document to complete a supported
+workflow.

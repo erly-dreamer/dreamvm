@@ -162,9 +162,9 @@ The Rust SDK is designed around a few rules:
   internal crates.
 
 Start with the [Rust interop guide](docs/rust-interop/README.md). The
-[generated surface inventory](docs/rust-interop/16-surface-inventory.md) lists
-the current SDK exports, and the [acceptance guide](docs/rust-interop/09-acceptance.md)
-maps the hybrid Tokenboard application to executable tests.
+[guides index](docs/guides/README.md) routes Rust-first and BEAM-first
+workflows, including checked examples for native services, embedding, and
+mixed-language applications.
 
 ## Current status
 

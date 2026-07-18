@@ -1,0 +1,52 @@
+# Guides
+
+Choose the outcome you want. Each guide starts with a working path and then
+adds the concepts and options needed to adapt it.
+
+## Start from Rust
+
+- [Run a typed Rust service](../../examples/native-counter/) if you want a
+  Rust value to participate in DREAM's process model.
+- [Supervise native Rust processes](../../examples/native-supervision/) without
+  loading a BEAM application.
+- [Embed DREAM in a Tokio application](../../examples/tokio-host/) when Rust
+  owns the executable and async runtime.
+- [Embed a BEAM application](../../examples/embedded-rules/) or
+  [an Elixir application](../../examples/embedded-elixir/) in a Rust binary.
+- [Choose a Rust process home](../../examples/process-homes/) when deciding
+  which VM and scheduler own a native process.
+- Read [Coming from Rust](../rust-interop/11-coming-from-rust.md) for the BEAM
+  vocabulary behind these examples.
+
+## Start from Erlang, Elixir, or Gleam
+
+- [Add Rust to a rebar3 application](../../examples/erlang-interop/).
+- [Supervise a Rust service from Elixir](../../examples/supervised-counter/).
+- [Add Rust to a Gleam application](../../examples/gleam-interop/).
+- [Test Erlang and Rust together](../../examples/interop-testing/).
+- Read [Coming from Erlang or Elixir](../rust-interop/12-coming-from-erlang.md)
+  for the Rust ownership and API vocabulary used by DREAM.
+
+## Write BEAM-callable Rust
+
+- [Write a DREAM-native extension](../../examples/native-extension/) when you
+  control the Rust source and want DREAM's native API.
+- [Port a Rustler NIF](../../examples/ported-nif/) when you need one Rust source
+  tree to build for both stock BEAM and DREAM.
+- Use the [Rust interop cookbook](../rust-interop/cookbook.md) for focused
+  process, messaging, and embedding recipes.
+
+## Assemble and operate an application
+
+- [Install DREAM](../install.md) and check the
+  [known limitations](../known-limitations.md).
+- [Embed DREAM](../rust-interop/14-embedding.md) or create a
+  [Mix release](../mix-release-guide.md).
+- Follow the [deployment guide](../deploy-guide.md), then use the
+  [diagnostic runbook](../diagnostic-runbook.md) and
+  [observability guide](../operator-observability.md) in operation.
+
+For exact commands and configuration fields, continue to the
+[reference index](../reference/README.md). For explanations of the process
+model and interoperability choices, continue to the
+[concepts index](../concepts/README.md).

@@ -23,6 +23,9 @@ in [the backlog](../process/backlog.md), and architectural decisions live in
 - [Performance bar](performance-bar.md) defines how performance claims and
   optimization decisions are measured.
 - [Simplicity](simplicity.md) sets the readability and abstraction bar.
+- [Documentation](documentation.md) defines the public documentation ladder,
+  audience bridges, information architecture, voice, and same-change
+  documentation requirement.
 - [Test discipline](test-discipline.md) covers real `.beam` fixtures,
   differential oracles, and regression tests.
 - [Ecosystem citizenship](ecosystem-citizenship.md) covers OTP source,

@@ -114,6 +114,18 @@ errors, and `panic!` only for implementation invariants. Delete dead variants
 and unused fields before 1.0. See
 `docs/stewardship/simplicity.md`.
 
+### Documentation
+
+Public docs lead with an outcome and the smallest useful example, then bridge
+Rust and BEAM vocabulary before adding mental models, contracts, limitations,
+and optional internals. Write for Rust-first and BEAM-first readers without
+requiring either to know the project's construction history. Keep rustdoc
+self-contained; milestones, lanes, inventory counts, ADR shorthand, and design
+accountability belong in maintainer docs. Every task must classify its
+documentation effect, and a user-visible change is incomplete until the
+relevant guide, example, reference, or rustdoc is current. See
+`docs/stewardship/documentation.md`.
+
 ### Ecosystem citizenship
 
 File OTP issues upstream when differential testing surfaces
@@ -143,6 +155,9 @@ No silent OTP-version drift -- the supported OTP is named in
   BEAM-compat is non-negotiable. Extensions are additive.
 - "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
   1.0 sweep (ADR 0007).
+- "Land a user-visible behavior or API change with only tests or internal plan
+  notes as documentation" -> decline; update the public learning path in the
+  same change.
 - Treat hostile bytecode as safely contained in-process -> decline. Resilience
   against accidental malformed input remains required; hostile workloads need
   a separately designed process and OS sandbox boundary.
@@ -204,6 +219,11 @@ expensive mistakes.
   (`docs/crates/`, ADRs, stewardship docs, plan/backlog) is the only
   authoritative source. Braindumps may exist on disk but are
   archaeology; do not cross-reference them from workspace files.
+- **Putting maintainer tracking in public docs.** Rustdoc, guides, examples,
+  and public reference pages explain current behavior for users. Move audit
+  history, task status, dated inventory counts, and ADR shorthand to process,
+  scope, design, or performance documents. See
+  `docs/stewardship/documentation.md`.
 - **Mocking the VM in tests.** A test that mocks the interpreter to
   assert on its output is asserting on the mock, not the VM. Use a
   real `.beam` fixture compiled from `.erl` source against the

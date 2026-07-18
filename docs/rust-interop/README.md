@@ -157,8 +157,7 @@ Every example above uses the public SDK and has automated coverage.
 - [Performance at the boundary](15-performance.md)
 - [Known limitations](../known-limitations.md)
 
-The [SDK surface inventory](16-surface-inventory.md) lists the public facade.
 Crate rustdoc is the authority for an item's current signature, errors, and
-cancellation behavior. The
-[2026-07 contract review](17-contract-review-2026-07.md) records the open
-surface decisions and the shapes reviewed as deliberate.
+cancellation behavior. Generated surface inventories and dated contract
+reviews remain in this directory as maintainer records; they are not required
+reading for these workflows.

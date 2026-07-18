@@ -13,6 +13,11 @@ guard against lost findings, not a reporting ritual.
 - Prefer a failing regression or external compile proof before fixing a bug.
 - Keep unrelated changes intact. Record nearby problems instead of widening a
   focused change into a risky refactor.
+- Classify the documentation effect before editing: public behavior, public
+  API, maintainer-only contract, future design, or none. Follow the
+  [documentation standard](../stewardship/documentation.md), and include the
+  relevant guide, example, reference, or rustdoc when users will observe the
+  change.
 - Run focused checks while iterating, `just gate` before each commit, and
   `just preflight` at integration or release checkpoints.
 - Review the final diff for accidental API growth, stale comments, missing
@@ -21,7 +26,8 @@ guard against lost findings, not a reporting ritual.
 
 Parallel work follows [orchestration.md](orchestration.md). Give subagents
 bounded independent tasks, avoid overlapping edits, and keep design decisions
-with the integrating maintainer.
+with the integrating maintainer. Every subagent brief names the documentation
+classification and the public or maintainer surfaces it owns.
 
 ## Route what you find
 
@@ -52,6 +58,8 @@ Use the questions that fit the risk of the change:
   external consumer prove the important behavior?
 - Are comments and docs describing current contracts rather than construction
   history?
+- Can a Rust-first or BEAM-first reader reach a smallest useful example and
+  learn the unfamiliar vocabulary needed to use the changed behavior?
 - Can another maintainer resume from code, tests, the plan, and durable docs
   without this session transcript?
 
