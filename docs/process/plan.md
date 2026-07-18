@@ -93,9 +93,12 @@ remain interpreted until deoptimization can preserve the call-out's staged
 input arguments. The internal AOT foundation now fixes the versioned native
 entry/context ABI, exact persistent artifact identity, and deliberately narrow
 static-link target contract; it does not yet emit, link, register, or execute
-an artifact and is not a public capability. The next compiler slice separates
-shared lowering from JIT finalization, then removes process addresses from the
-emitted-code contract. The Rust LiveView foundation is landed — the `dreamvm-liveview`
+an artifact and is not a public capability. Shared Cranelift declaration,
+definition, and lowering are now backend-neutral; JIT builder setup,
+finalization, pointer extraction, poison handling, dispatch, and invocation
+remain in the JIT adapter. The next AOT slice removes the audited process
+addresses and long-lived-JIT symbol assumptions from the emitted-code contract.
+The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
 acceptance demo over real Phoenix channels — with the reusable mapping
 decisions in [`rust-liveview.md`](../design/rust-liveview.md). The

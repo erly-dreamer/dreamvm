@@ -1370,7 +1370,7 @@ fn function_instruction_range(module: &DreamModule, func_ir: &FunctionIr) -> (us
 // The 5-arg shim signature
 // ---------------------------------------------------------------------------
 
-fn shim_sig(m: &JITModule) -> cranelift_codegen::ir::Signature {
+fn shim_sig(m: &impl Module) -> cranelift_codegen::ir::Signature {
     let mut sig = m.make_signature();
     for _ in 0..5 {
         sig.params.push(AbiParam::new(I64));
@@ -1379,7 +1379,7 @@ fn shim_sig(m: &JITModule) -> cranelift_codegen::ir::Signature {
     sig
 }
 
-fn main_sig(m: &JITModule, call_conv: Option<CallConv>) -> cranelift_codegen::ir::Signature {
+fn main_sig(m: &impl Module, call_conv: Option<CallConv>) -> cranelift_codegen::ir::Signature {
     let mut sig = m.make_signature();
     if let Some(call_conv) = call_conv {
         sig.call_conv = call_conv;
@@ -1391,7 +1391,7 @@ fn main_sig(m: &JITModule, call_conv: Option<CallConv>) -> cranelift_codegen::ir
 }
 
 fn declare_shim(
-    m: &mut JITModule,
+    m: &mut impl Module,
     name: &str,
     sig: &cranelift_codegen::ir::Signature,
 ) -> Result<FuncId, JitError> {
@@ -2130,7 +2130,7 @@ fn emit_cont_pop_dispatch(
 fn emit_typed_cont_pop_dispatch(
     builder: &mut FunctionBuilder<'_>,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     stack_base: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -2291,7 +2291,7 @@ fn emit_fused_entry_dispatch(
 fn emit_unwind_continuation_drain(
     builder: &mut FunctionBuilder<'_>,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2360,7 +2360,7 @@ fn emit_unwind_continuation_drain(
 fn emit_typed_unwind_continuation_drain(
     builder: &mut FunctionBuilder<'_>,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2437,7 +2437,7 @@ fn emit_typed_unwind_continuation_drain(
 fn emit_materialize_typed_current_frame(
     builder: &mut FunctionBuilder<'_>,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2464,7 +2464,7 @@ fn emit_materialize_typed_current_frame(
 fn emit_materialize_typed_y_frame(
     builder: &mut FunctionBuilder<'_>,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2527,17 +2527,19 @@ const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, sta
 const FAST_STACK_LIMIT_OFFSET: i32 =
     std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit) as i32;
 
-/// Emit and DEFINE one function body into the shared `JITModule` under a
+/// Emit and DEFINE one function body into a Cranelift [`Module`] under a
 /// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
-/// outlive the code). Does NOT declare the function, finalize the module, or
-/// fetch the code pointer -- the caller owns that lifecycle, so a batch (a
-/// recursion SCC) can declare every member's `FuncId` first, define each body
-/// (cross-member calls resolve because the callees are already declared), and
-/// finalize ONCE. `rec` is `Some` for a recursion-mode member (its members map
-/// drives member-call lowering); `None` for a leaf / S3a / S3d region.
+/// outlive the code). Does NOT declare the function, finalize a backend, or
+/// fetch an executable pointer -- the JIT adapter owns that lifecycle, while a
+/// future object adapter can use the same declaration/definition path. A batch
+/// (a recursion SCC) can therefore declare every member's `FuncId` first,
+/// define each body (cross-member calls resolve because the callees are already
+/// declared), and finish the backend once. `rec` is `Some` for a recursion-mode
+/// member (its members map drives member-call lowering); `None` for a leaf /
+/// S3a / S3d region.
 #[allow(clippy::too_many_lines)]
 fn emit_body(
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
@@ -2999,12 +3001,14 @@ fn maybe_dump_finalized_code(
 /// name) is what call sites reference, so the name only needs to be unique.
 static JIT_FUNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Declare a JIT function's `fn(*mut JitFrame, *const ShimCtx) -> i64` entry and
-/// return its `FuncId`. Split from `emit_body` so a batch can declare every
-/// member BEFORE any body is defined (cross-member calls resolve). The name
-/// carries a unique suffix so a recompile (post-reload) never collides.
+/// Declare a native function's current
+/// `fn(*mut JitFrame, *const ShimCtx) -> i64` entry and return its `FuncId`.
+///
+/// Declaration itself is backend-neutral. The process-global suffix is still
+/// JIT naming policy: deterministic object symbols require their own adapter
+/// before object emission lands.
 fn declare_main_with_call_conv(
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     func_ir: &FunctionIr,
     name_role: Option<&str>,
     call_conv: Option<CallConv>,
@@ -3028,12 +3032,12 @@ fn declare_main_with_call_conv(
     Ok(jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?)
 }
 
-fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
+fn declare_main(jit_module: &mut impl Module, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
     declare_main_with_call_conv(jit_module, func_ir, None, None)
 }
 
 fn emit_main_wrapper(
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     wrapper_id: FuncId,
     body_id: FuncId,
 ) -> Result<(), JitError> {
@@ -3064,7 +3068,7 @@ fn emit_main_wrapper(
 }
 
 fn emit_entry_label_wrapper(
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     wrapper_id: FuncId,
     body_id: FuncId,
     entry_label: u32,
@@ -3526,6 +3530,40 @@ fn compile_list_filter_rem_ne_zero(
     func_ir: &FunctionIr,
     plan: ListFilterRemNeZeroPlan,
 ) -> Result<CompiledFunction, JitError> {
+    let func_id = emit_list_filter_rem_ne_zero(jit_module, func_ir, plan)?;
+    finalize_definitions_checked(jit_module)?;
+    let code_ptr = jit_module.get_finalized_function(func_id);
+    maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
+
+    Ok(CompiledFunction {
+        code_ptr,
+        func_id,
+        name: func_ir.name.clone(),
+        arity: func_ir.arity,
+        _pinned_literals: Vec::new(),
+        _pinned_cases: Vec::new(),
+        _pinned_encodings: Vec::new(),
+        _pinned_bs_commands: Vec::new(),
+        _native_callees: Vec::new(),
+        recursive: false,
+        process_aware: false,
+        scc_group: Vec::new(),
+        has_ext_calls: false,
+        ext_callable: false,
+        raw_ext_fixnum: None,
+        native_resume_code_ptr: None,
+        native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+        code_load_epoch: None,
+    })
+}
+
+/// Declare and define the list-filter specialization without finalizing a
+/// backend or asking it for an executable address.
+fn emit_list_filter_rem_ne_zero(
+    jit_module: &mut impl Module,
+    func_ir: &FunctionIr,
+    plan: ListFilterRemNeZeroPlan,
+) -> Result<FuncId, JitError> {
     let func_id = declare_main(jit_module, func_ir)?;
     let sig = shim_sig(jit_module);
     let shim_id = declare_shim(jit_module, "shim_filter_rem_ne_zero", &sig)?;
@@ -3556,30 +3594,7 @@ fn compile_list_filter_rem_ne_zero(
 
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
-    finalize_definitions_checked(jit_module)?;
-    let code_ptr = jit_module.get_finalized_function(func_id);
-    maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
-
-    Ok(CompiledFunction {
-        code_ptr,
-        func_id,
-        name: func_ir.name.clone(),
-        arity: func_ir.arity,
-        _pinned_literals: Vec::new(),
-        _pinned_cases: Vec::new(),
-        _pinned_encodings: Vec::new(),
-        _pinned_bs_commands: Vec::new(),
-        _native_callees: Vec::new(),
-        recursive: false,
-        process_aware: false,
-        scc_group: Vec::new(),
-        has_ext_calls: false,
-        ext_callable: false,
-        raw_ext_fixnum: None,
-        native_resume_code_ptr: None,
-        native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_load_epoch: None,
-    })
+    Ok(func_id)
 }
 
 fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
@@ -4494,7 +4509,7 @@ fn emit_instrs(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
     shim_ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     native_map: &HashMap<u32, FuncId>,
@@ -9871,7 +9886,7 @@ fn emit_move(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
     ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -9983,7 +9998,7 @@ fn emit_move(
 fn emit_move_x_y_shim(
     builder: &mut FunctionBuilder<'_>,
     ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10006,7 +10021,7 @@ fn emit_move_x_y_shim(
 
 fn emit_inline_allocate_one(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -10066,7 +10081,7 @@ fn adjust_native_stack_words(
 fn emit_inline_deallocate_one(
     builder: &mut FunctionBuilder<'_>,
     ids: &ShimIds,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10127,7 +10142,7 @@ fn emit_inline_deallocate_one(
 
 fn emit_inline_move_x_y_immediate(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -10741,7 +10756,7 @@ fn lattice_transfer(
 #[allow(clippy::too_many_arguments)]
 fn flush_lattice(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -10755,7 +10770,7 @@ fn flush_lattice(
 #[allow(clippy::too_many_arguments)]
 fn store_lattice_values(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -10770,7 +10785,7 @@ fn store_lattice_values(
 #[allow(clippy::too_many_arguments)]
 fn flush_lattice_x(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -10828,7 +10843,7 @@ fn record_lattice_operand(
 #[allow(clippy::too_many_arguments)]
 fn emit_store_int(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11134,7 +11149,7 @@ fn record_cmp_success_lower_bound(
 /// terminated.
 fn emit_fixnum_arith(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11493,7 +11508,7 @@ fn emit_small_int_select_val(
 /// fact for that register is invalidated.
 fn emit_fixnum_cmp_bool(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11626,7 +11641,7 @@ fn emit_fixnum_cmp(
 fn materialize_two(
     state: &mut State,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11713,7 +11728,7 @@ fn materialize_two(
 fn materialize_one(
     state: &mut State,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11779,7 +11794,7 @@ enum HeapNeedFailure {
 #[allow(clippy::too_many_arguments)]
 fn emit_leaf_unwind_frames(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -11806,7 +11821,7 @@ fn emit_leaf_unwind_frames(
 #[allow(clippy::too_many_arguments)]
 fn emit_heap_need_check(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut impl Module,
     ids: &ShimIds,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,

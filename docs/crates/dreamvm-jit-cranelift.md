@@ -238,6 +238,26 @@ compiler unusable and execution falls back to the interpreter. A compiler is
 not reused after such a panic because Cranelift may have left its internal
 module in a partial state.
 
+### Compiler backend boundary
+
+Cranelift declaration, definition, wrapper construction, and instruction
+lowering are generic over `cranelift_module::Module`. The active adapter remains
+strictly JIT-only: it creates the `JITBuilder`, registers process-local shim
+addresses, owns arena memory, finalizes definitions behind the panic/poison
+boundary, extracts executable pointers, publishes dispatch entries, and (under
+`unsafe-jit`) invokes generated code. No object backend or AOT product is
+present.
+
+The shared lowering is not yet relocatable across processes. It embeds raw
+addresses for pinned literals, select tables, operand-encoding tables,
+bit-syntax command tables, the live code-load epoch, and dispatch slots. Shim
+imports still name Rust implementation symbols, and some direct native
+call-outs rely on `FuncId`s retained in the JIT's long-lived module namespace.
+It also targets the current `JitFrame`/`ShimCtx` layouts. ADR 0038 requires
+those inputs to move behind versioned `NativeFrame`, `CodeCtx`, and `RuntimeCtx`
+bindings, and requires deterministic artifact-local symbols, before an
+`ObjectModule` adapter is valid.
+
 Generated code trusts validated IR and the runtime invariants represented by
 `JitFrame`. It is not a hostile-code sandbox. See the workspace
 [trust model](../stewardship/trust-model.md) for the security boundary.

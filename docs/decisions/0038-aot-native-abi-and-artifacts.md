@@ -102,7 +102,7 @@ all inputs that may alter emitted code or its runtime contract:
   deopt, continuation, and cost-lowering schema versions;
 - compiler backend name and exact version plus its ordered shared flags;
 - target triple, object format, endianness, pointer width, CPU profile, and the
-complete ordered ISA flag input set;
+  complete ordered ISA flag input set;
 - calling convention, relocation and code models, frame-pointer policy,
   unwind policy, and per-function-section policy;
 - the supported OTP release, assembled runtime profile, and exact ordered
@@ -209,6 +209,36 @@ and deployment material. Until then, those files are deliberately unchanged.
 5. Link and retain artifacts through generated `dreamvm build` crates.
 6. Bind only committed exact generations and add reload, purge, `on_load`,
    multi-VM, deopt, tracing, and reproducibility coverage before enabling AOT.
+
+Step 2 is implemented internally. Signatures, imports, native declarations,
+wrappers, ordinary region bodies, recursion SCC bodies, fused bodies, and the
+list-filter specialization all operate on `cranelift_module::Module`. The
+`JITModule` adapter alone owns builder symbol registration, arena memory,
+panic-isolated finalization, executable-pointer extraction, compiler poison,
+dispatch publication, and unsafe invocation. This is a structural seam only:
+there is no `ObjectModule` dependency or artifact product yet, and the JIT
+still emits the same Cranelift IR through the same declaration order.
+
+The address-removal audit for step 3 is now exact:
+
+- `State` pins `Term` literals, select tables, operand-encoding tables, and
+  bit-syntax command tables; lowering embeds each allocation's data address as
+  an integer immediate;
+- cross-module sites embed the owning `CodeLoadEpoch` address and each
+  persistent `DispatchSlot` address;
+- shim imports use implementation symbol names whose `JITBuilder` bindings are
+  process-local Rust function addresses, rather than stable helper ordinals
+  reached through `RuntimeCtx`;
+- generated loads and calls still target the current `JitFrame`/`ShimCtx`
+  layouts rather than the versioned `NativeFrame`/`CodeCtx` contract; and
+- same-module call-outs can retain `FuncId`s from earlier JIT batches in one
+  long-lived module namespace. Deterministic object emission must instead
+  declare a closed per-object symbol graph (or explicit manifest imports), and
+  must replace the JIT's process-global function-name suffix with deterministic
+  artifact-local symbols.
+
+Those are blockers to reusable objects, not reasons to add an object backend
+before the contexts and symbol graph exist.
 
 ## Consequences
 

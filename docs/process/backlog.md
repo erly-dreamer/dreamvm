@@ -469,9 +469,11 @@ flake means the isolation is incomplete.
 
 - **Build-time AOT.** ADR 0038 and `dreamvm-native-code` establish the internal
   native ABI, exact deterministic artifact key, target boundary, and inert
-  static descriptors. Next, separate shared lowering from JIT finalization;
-  replace every embedded literal, table, epoch, dispatch-slot, and helper
-  address with generation-bound contexts; emit deterministic per-module
+  static descriptors. Shared Cranelift lowering is backend-neutral while JIT
+  finalization and executable-pointer ownership remain in the JIT adapter.
+  Next, replace every embedded literal, table, epoch, dispatch-slot, and helper
+  address with generation-bound contexts; close the per-object symbol graph and
+  replace process-global JIT suffixes with deterministic symbols; emit per-module
   `cranelift-object` objects and manifests; link and retain them in generated
   `dreamvm build` executables; and bind only exact committed generations through
   the existing slots. Bytecode and IR remain for deopt and tracing. Initial
