@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-17T21:34:47Z"
-git_commit       = "6890ee855ad8b74e5415ca72b03488bb2d27f6f9"
+generated_at     = "2026-07-18T05:02:30Z"
+git_commit       = "2d3c504ac6e4733d0d8cb6642e605ca76fefdb55"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -182,6 +182,8 @@ jit_callext_native_a = "365c72735050d87397e48ea1a94792174e80d7d91bedec37353b4c51
 jit_callext_native_drv = "aa1eb37e3ad246612bc7d62e3959c1a9583661105a282b470131256e8e00ed1d"
 jit_error_tail = "44e19ea1dee30024a2d821a1e3f2fa6faa2b069bbe49b62f664130e8b86fbd65"
 jit_heap_exit_call_args = "21d6470ea012e4820b61873d69e49cfadf552574405d4e3a522a1b1349af5586"
+jit_recursion_callout_ext = "0b9db25cfc01b0d3ae57bce441fd9bfe7913be30cecbdeb9e5163bf091a8e9d5"
+jit_recursion_callout_leaf = "93323b9c17e887764397dddff2dae8cbe2a4dd6051bb3223412645397091ae01"
 jit_shared_callout_literals = "2b0e3c7115d7421bff2cbaa47fb76f4bc1cb86a8be224790b613acffc830fdc2"
 jit_slot_callee = "7f60a7c18d9db2247354544c636108d65fe3add6d3388b78f896ea56c3e94a67"
 jit_slot_caller = "4f3b8b6199fe3982f9a657c40cd778a1bb77bda923d5a0510760776dceca7bca"

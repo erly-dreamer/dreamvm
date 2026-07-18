@@ -287,6 +287,15 @@ static JIT_HEAP_EXIT_CALL_ARGS_BEAM: &[u8] =
 // `shim_put_tuple`). Source: sources/jit_shared_callout_literals.erl.
 static JIT_SHARED_CALLOUT_LITERALS_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_shared_callout_literals.beam");
+// Gate-2 A1 regression: a recursion SCC whose non-member call-out makes a
+// multi-arg cross-module call whose arg staging clobbers the call-out's input
+// register (the `inet_dns` `hexstr`/`io_lib:format` silent miscompile). DREAM
+// keeps such a call-out on the interpreter; the result must match the
+// interpreter. Sources: sources/jit_recursion_callout_ext.erl (+ _leaf.erl).
+static JIT_RECURSION_CALLOUT_EXT_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_recursion_callout_ext.beam");
+static JIT_RECURSION_CALLOUT_LEAF_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_recursion_callout_leaf.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -1871,6 +1880,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_slot_callee" => JIT_SLOT_CALLEE_BEAM,
         "jit_heap_exit_call_args" => JIT_HEAP_EXIT_CALL_ARGS_BEAM,
         "jit_shared_callout_literals" => JIT_SHARED_CALLOUT_LITERALS_BEAM,
+        "jit_recursion_callout_ext" => JIT_RECURSION_CALLOUT_EXT_BEAM,
+        "jit_recursion_callout_leaf" => JIT_RECURSION_CALLOUT_LEAF_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.

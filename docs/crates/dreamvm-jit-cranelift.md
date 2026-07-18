@@ -122,10 +122,16 @@ may be installed into a slot still does (the external-call contract below).
 epoch guard remains the emitted staleness check because it also bounds the
 cross-thread reload observation window. Retirement (deopt demotion) returns
 the slot to the trampoline in the same step as the graveyard move; an epoch
-clear resets every slot under the new generation. Nested external calls
-inside an inlined local callee, recursion-mode call-outs, and several
-recursive or process-dependent external targets still use the interpreter
-or the pre-A0 baked resolution.
+clear resets every slot under the new generation. Nested external calls inside
+an inlined local callee still fall to the interpreter. Cross-module calls
+inside a recursion SCC -- in a member body OR in a non-member call-out -- also
+stay on the interpreter: a call-out's ext-call argument staging can overwrite
+the call-out's input registers before the call, and the recursion deopt path
+re-executes the call from those (now clobbered) registers, so a native
+ext-calling call-out would pass wrong arguments (the `inet_dns`
+`hexstr`/`io_lib:format` miscompile). Admitting them natively needs a deopt
+path that preserves the call-out's input arguments; that is deferred with the
+recursion-member cross-module work.
 
 ### Process-aware regions
 

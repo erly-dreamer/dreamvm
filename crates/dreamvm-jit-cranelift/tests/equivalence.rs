@@ -4932,7 +4932,7 @@ mod callext_native {
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), inc.clone(), 1),
-            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+            ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
         // The cross-module caller: a:hot(X) -> b:inc(X) + 1000.
@@ -5080,7 +5080,7 @@ mod callext_native {
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), double.clone(), 1),
-            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+            ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
         let (amod, _a_name, hot) = leaf_module(
@@ -5206,7 +5206,7 @@ mod callext_native {
         let mut dispatch = DispatchTable::default();
         ext_view.insert(
             (b_name.clone(), add.clone(), 2),
-            ExtTargetView::new(b_compiled.func_id, true).with_code_ptr(b_compiled.code_ptr),
+            ExtTargetView::new(true).with_code_ptr(b_compiled.code_ptr),
         );
 
         let dest = || ExtFunc {
