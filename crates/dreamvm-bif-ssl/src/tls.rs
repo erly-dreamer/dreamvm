@@ -4342,9 +4342,11 @@ struct TlsConnectOpts {
 ///
 /// The explicit `{reuse_session, Ref}` form (TLS 1.2 session by reference) is
 /// not implemented: it requires bridging the rustls handshake task back to the
-/// BEAM scheduler/mailbox, the same tokio/scheduler-boundary constraint that
-/// defers `sni_fun` and `verify_fun`. Scoped to backlog; see
-/// `docs/crates/dreamvm-bif-ssl.md`.
+/// BEAM scheduler/mailbox to resolve the referenced session mid-handshake.
+/// `sni_fun` and `verify_fun` DO cross that same tokio/scheduler boundary and
+/// are implemented (they pause the handshake and apply the user fun on the VM --
+/// see `verify_fun.rs`); only the reuse-session lookup bridge remains scoped
+/// out. Scoped to backlog; see `docs/crates/dreamvm-bif-ssl.md`.
 ///
 /// OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 /// (`lib/ssl/src/ssl.erl:1631`) and `client_option_pre_tls13()`
