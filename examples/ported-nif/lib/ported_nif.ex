@@ -14,7 +14,9 @@ defmodule PortedNif do
     tagged: {"héllo:7", 5},
     status_ready: :ready,
     status_custom: :"custom.status",
-    echoed_atom: :pong
+    echoed_atom: :pong,
+    classify_neg: :negative,
+    classify_pos: 8
   ]
 
   def corpus do
@@ -27,7 +29,9 @@ defmodule PortedNif do
       tagged: Native.tag("héllo", 7),
       status_ready: Native.status(0),
       status_custom: Native.status(1),
-      echoed_atom: Native.echo_atom(:pong)
+      echoed_atom: Native.echo_atom(:pong),
+      classify_neg: Native.classify(-5),
+      classify_pos: Native.classify(4)
     ]
   end
 

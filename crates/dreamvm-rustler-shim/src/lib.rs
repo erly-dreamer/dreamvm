@@ -209,17 +209,24 @@ pub type NifResult<T> = Result<T, Error>;
 /// - `RaiseAtom(name)` -> raises the atom (`error:name`).
 /// - `RaiseTerm(term)` -> raises the encoded term (`error:Term`).
 ///
-/// The two **return** variants are a documented divergence. In stock Rustler,
-/// `Error::Atom(name)` makes the NIF *return* the atom and `Error::Term(t)`
-/// makes it *return* `{error, t}` (a non-exception value). DREAM lowers a
-/// `Result` error arm to a raise, so it cannot return from `Err`. Rather than
-/// silently turn a return into a raise, the shim raises a **loud, self-labelled**
-/// `error:{rustler_shim_return_error, Value}` so a suite run on DREAM sees the
-/// difference immediately instead of a quiet behavioural change. A NIF that
-/// needs the return convention should return `Ok({error, reason})` explicitly,
-/// which is byte-identical on both runtimes. Full fidelity would need the
-/// `Err`-arm to be able to produce a return, a macro-level change tracked
-/// separately.
+/// The two **return** variants are returns in stock Rustler, not raises:
+/// `Error::Atom(name)` makes the NIF *return* the bare atom, and `Error::Term(t)`
+/// makes it *return* `{error, t}`.
+///
+/// `Error::Atom` is faithful through the `#[nif]` lowering: it folds the
+/// `NifResult` before `#[bif]` sees it, so `Err(Error::Atom(s))` returns the
+/// bare atom (see `dreamvm-rustler-macros`). This `From` impl is the *raise*
+/// context -- `#[bif]`'s `.into()` for a `rustler::Error` that was NOT produced
+/// through the `#[nif]` fold (e.g. a native `#[bif]` returning
+/// `Result<T, rustler::Error>` directly, which has no return arm). There the
+/// shim raises a **loud, self-labelled** `error:{rustler_shim_return_error,
+/// Value}` rather than silently converting a return into a raise.
+///
+/// `Error::Term` is always loud here: faithfully returning `{error, t}` needs
+/// the arbitrary payload `t` encoded, which is gated on the env-threaded
+/// `Encoder` bridge (see the roadmap). Until then, a NIF that needs that return
+/// convention should return `Ok({error, reason})` explicitly, which is
+/// byte-identical on both runtimes.
 ///
 /// `RaiseTerm`/`Term` carry a boxed DREAM [`Encode`](dreamvm_nif::Encode) value
 /// (env-free, builder-based) rather than Rustler's env-threaded `Encoder`; the

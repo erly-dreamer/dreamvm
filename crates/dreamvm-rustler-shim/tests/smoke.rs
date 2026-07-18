@@ -28,9 +28,30 @@ fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
         .collect()
 }
 
+// A fallible NIF: `Ok` returns the value, `Err(Error::Atom(_))` returns the
+// bare atom (Rustler's return semantics), other `Error` variants raise. The
+// `#[nif]` lowering folds the `NifResult` before `#[bif]` sees it. This case
+// only has to *compile* here (no VM); the runtime bytes are proven by the
+// ported-nif differential.
+#[rustler::nif]
+fn classify(n: i64) -> rustler::NifResult<i64> {
+    if n < 0 {
+        Err(rustler::Error::Atom("negative"))
+    } else {
+        Ok(n * 2)
+    }
+}
+
 #[test]
 fn init_binds_the_module_at_crate_root() {
     assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
+}
+
+#[test]
+fn fallible_nif_lowers_with_derived_metadata() {
+    assert_eq!(CLASSIFY_MODULE, "Elixir.Shim.Smoke");
+    assert_eq!(CLASSIFY_NAME, "classify");
+    assert_eq!(CLASSIFY_ARITY, 1);
 }
 
 #[test]

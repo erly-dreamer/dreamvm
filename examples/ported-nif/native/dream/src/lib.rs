@@ -1,14 +1,22 @@
 //! DREAM-native implementation of the ported NIF example.
 
 use dreamvm_native::bif::register_nif_interception;
-use dreamvm_native::bif::{bif, bif_module};
+use dreamvm_native::bif::{Term, bif, bif_module};
 use dreamvm_native::process::{Atom, atom};
 
 register_nif_interception! {
     package: "ported_nif",
     modules: ["Elixir.PortedNif.Native"],
     library: "libported_nif",
-    functions: [CHECKSUM_BIF, NOOP_BIF, SCALE_BIF, TAG_BIF, STATUS_BIF, ECHO_ATOM_BIF],
+    functions: [
+        CHECKSUM_BIF,
+        NOOP_BIF,
+        SCALE_BIF,
+        TAG_BIF,
+        STATUS_BIF,
+        ECHO_ATOM_BIF,
+        CLASSIFY_BIF,
+    ],
     load: already_loaded,
     verified: {
         min: "0.1.0",
@@ -61,4 +69,16 @@ fn status(which: i64) -> Atom {
 #[bif]
 fn echo_atom(a: Atom) -> Atom {
     a
+}
+
+// The DREAM-native twin of the fallible Rustler `classify`: same observable
+// values (a bare atom on the negative path, the doubled integer otherwise),
+// produced through a raw `Term` since the two arms differ in type.
+#[bif]
+fn classify(n: i64) -> Term {
+    if n < 0 {
+        Term::atom(atom("negative"))
+    } else {
+        Term::int(n * 2)
+    }
 }

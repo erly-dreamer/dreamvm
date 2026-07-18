@@ -18,7 +18,10 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
-use syn::{Expr, ExprLit, ItemFn, Lit, LitStr, Meta, MetaNameValue, Token, parse_macro_input};
+use syn::{
+    Expr, ExprLit, ItemFn, Lit, LitStr, Meta, MetaNameValue, ReturnType, Token, Type,
+    parse_macro_input, parse_quote,
+};
 
 /// The crate-root const `init!` defines and `#[nif]` reads. A single value per
 /// crate (one Rustler module per crate), so the module binds once.
@@ -41,10 +44,11 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-fn lower_nif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
+fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream2> {
     // Extra key=value pairs spliced into the generated `#[bif(...)]`, after the
     // module. Order is irrelevant to `#[bif]`.
     let mut extra: Vec<TokenStream2> = Vec::new();
+    let mut is_dirty = false;
 
     if !attr.is_empty() {
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr.clone())?;
@@ -93,6 +97,7 @@ fn lower_nif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
                             ));
                         }
                     };
+                    is_dirty = true;
                     extra.push(quote! { schedule = #mapped });
                 }
                 other => {
@@ -109,6 +114,16 @@ fn lower_nif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
         }
     }
 
+    // Faithful `Error::Atom` return: a fallible NIF's `Err(Error::Atom(s))`
+    // must RETURN the bare atom, not raise. `#[bif]`'s error arm can only raise,
+    // so the shim rewrites the body to fold the `NifResult` into a
+    // `Result<Term, Exception>` before `#[bif]` sees it. Dirty NIFs are left to
+    // `#[bif]`'s dirty contract (their result is encoded on the worker); the
+    // faithful-Atom fold for them composes with the dirty-body work.
+    if !is_dirty {
+        rewrite_fallible_return_for_error_atom(&mut user_fn);
+    }
+
     // The module is read from the crate-root const `init!` defines. The `bif`
     // attribute is named through the shim's `__private` re-export so it resolves
     // in a crate that only `use rustler::...`.
@@ -117,6 +132,79 @@ fn lower_nif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
         #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
         #user_fn
     })
+}
+
+/// The `Ok` type of a `Result<T, _>` / `NifResult<T>` return, else `None`.
+///
+/// Heuristic on the final path segment (the macro runs before type resolution),
+/// mirroring `#[bif]`'s own last-segment reasoning. A Rustler NIF's only
+/// fallible return is `NifResult<T> = Result<T, rustler::Error>` (Rustler's
+/// `NifReturnable` impls admit no other error type), so an `Err` is always
+/// `rustler::Error` -- which is what makes the `Error::Atom` match below sound.
+fn fallible_ok_type(output: &ReturnType) -> Option<&Type> {
+    let ReturnType::Type(_, ty) = output else {
+        return None;
+    };
+    let Type::Path(path) = ty.as_ref() else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Result" && segment.ident != "NifResult" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    arguments.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+/// Rewrite a fallible NIF body so `Err(Error::Atom(name))` returns the bare
+/// atom (Rustler's return semantics), while every raise variant still flows to
+/// `#[bif]`'s exception arm via `Into<Exception>`.
+///
+/// The transformed function returns `Result<Term, Exception>`, which `#[bif]`
+/// folds `Ok(term) -> return` / `Err(exc) -> raise`. `Error::Term` stays in the
+/// raise arm (its arbitrary payload needs the Encoder bridge; see the roadmap).
+fn rewrite_fallible_return_for_error_atom(user_fn: &mut ItemFn) {
+    if fallible_ok_type(&user_fn.sig.output).is_none() {
+        return;
+    }
+    // The full original return type (`NifResult<T>`), used to type the folded
+    // result so the `Error::Atom` match resolves against `rustler::Error`.
+    let ReturnType::Type(_, orig_ret_ty) = user_fn.sig.output.clone() else {
+        return;
+    };
+    let body = user_fn.block.clone();
+
+    // Run the original body (which may `return` a `NifResult`) inside a closure
+    // so its control flow is preserved, then fold the result into the
+    // `Result<Term, Exception>` `#[bif]` understands.
+    *user_fn.block = parse_quote!({
+        let __rustler_result: #orig_ret_ty = (move || #body)();
+        match __rustler_result {
+            ::core::result::Result::Ok(__rustler_value) => ::core::result::Result::Ok(
+                ::rustler::__private::nif::encode_owned_to_term(__rustler_value),
+            ),
+            ::core::result::Result::Err(::rustler::Error::Atom(__rustler_atom)) => {
+                ::core::result::Result::Ok(::rustler::__private::nif::encode_to_term(
+                    &::rustler::Atom::from_name(__rustler_atom)
+                        .expect("rustler::Error::Atom: invalid atom name"),
+                ))
+            }
+            ::core::result::Result::Err(__rustler_other) => ::core::result::Result::Err(
+                ::core::convert::Into::into(__rustler_other),
+            ),
+        }
+    });
+    user_fn.sig.output = parse_quote! {
+        -> ::core::result::Result<
+            ::rustler::__private::term::Term,
+            ::rustler::__private::error::Exception,
+        >
+    };
 }
 
 /// The module string carried by `init!`, ignoring any function list or options.

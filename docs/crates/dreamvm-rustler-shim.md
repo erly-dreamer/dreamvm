@@ -74,17 +74,19 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   per use site) is unaffected. The env-taking `Atom::from_str(env, s)` /
   `from_bytes` land with the `Env` design pass (unreachable until a NIF can
   receive an `Env`); the macro uses the env-free `Atom::from_name`.
-- `Error` -- all five Rustler variants. `#[bif]`'s error arm is now
+- `Error` -- all five Rustler variants. `#[bif]`'s error arm is
   `.into()`-converted (additive: `Exception: Into<Exception>` is the identity),
   and `Error: From -> Exception`, so a `NifResult` flows straight through. The
   **raise** variants are faithful: `BadArg -> error:badarg`,
-  `RaiseAtom(a) -> error:a`, `RaiseTerm(t) -> error:Term`. The **return**
-  variants (`Atom`, `Term`) are a documented divergence -- Rustler *returns* the
-  atom / `{error, t}`, but DREAM cannot return from an `Err` arm, so the shim
-  raises a loud, self-labelled `error:{rustler_shim_return_error, Value}` rather
-  than silently converting a return into a raise. Use `Ok({error, reason})` for
-  the return convention (byte-identical on both runtimes). `RaiseTerm`/`Term`
-  box a DREAM `Encode` value (env-free), not Rustler's env-threaded `Encoder`.
+  `RaiseAtom(a) -> error:a`, `RaiseTerm(t) -> error:Term`. `Error::Atom` (a
+  *return* in Rustler -- the bare atom) is faithful too: the `#[nif]` lowering
+  folds the `NifResult` before `#[bif]` sees it, so `Err(Error::Atom(s))`
+  returns `:s`. `Error::Term` (a *return* of `{error, t}`) is still a loud,
+  self-labelled `error:{rustler_shim_return_error, Value}` raise: faithfully
+  returning it needs the arbitrary payload encoded, which is gated on the
+  Encoder bridge. Use `Ok({error, reason})` for that convention (byte-identical
+  on both runtimes). `RaiseTerm`/`Term` box a DREAM `Encode` value (env-free),
+  not Rustler's env-threaded `Encoder`.
 - Primitives / `Vec<T>` / `String` / tuples pass straight through DREAM's own
   `Encode`/`Decode`; the shim adds no types for them.
 
@@ -104,10 +106,9 @@ forced mapping):
   already satisfy `Encode`, so they work today; a bespoke `impl Encoder for
   MyStruct` does not. Full analysis in
   `docs/rust-interop/18-rustler-shim-roadmap.md`.
-- Faithful return-shaped `Error::Atom` is a reachable shim-macro slice (the
-  `#[nif]` lowering matches the `NifResult` before `#[bif]` sees it, so no
-  `#[bif]` change is needed); faithful `Error::Term(T: Encoder)` is gated on the
-  Encoder bridge above, since its payload is an arbitrary `T`.
+- Faithful `Error::Term(T: Encoder)` return is gated on the Encoder bridge
+  above, since its payload is an arbitrary `T`. (Faithful `Error::Atom` shipped
+  via the `#[nif]` fold; see the `Error` entry.)
 
 ## Non-goals
 
