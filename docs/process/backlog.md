@@ -503,6 +503,13 @@ first, and then rebuild DREAM against the result.
   concurrent same-socket ops (uncommon). Fix = per-socket per-class wait queue in
   `PrimSocketRegistry` (arm only the head, promote next on completion/cancel) -- a
   substrate addition, its own lane.
+- **`async_dist` process flag application.** The `sensitive` flag now applies
+  (trace + process_info scrub); `async_dist` remains stored-but-not-applied. When
+  set, sends over a busy/full distribution connection should NOT suspend the
+  sender (OTP buffers/backpressures instead of blocking the process) -- see
+  `dist.c`. Hard to differential hermetically (needs a saturated dist link); prove
+  the send-path mechanism honors the flag with a targeted test. `dreamvm-process`
+  + `dreamvm-distribution` + scheduler suspend path.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
