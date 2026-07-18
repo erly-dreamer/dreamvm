@@ -40,6 +40,7 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     let mut errors = Vec::new();
 
     check_environment(&mut errors);
+    check_locale(&root, &mut errors);
     check_command(
         &root,
         "cargo",
@@ -116,6 +117,58 @@ fn check_environment(errors: &mut Vec<String>) {
     if std::env::var_os("PATH").is_none_or(|path| path.is_empty()) {
         errors.push("PATH is not set".to_owned());
     }
+}
+
+/// `locale(1)` exits 0 even when glibc silently falls back to the POSIX/C
+/// codeset because the named locale (e.g. `LANG=en_US.UTF-8`) was never
+/// generated with `locale-gen`/`localedef`. That fallback is invisible to
+/// DREAM but not to the Elixir oracle, which emits a native-name-encoding
+/// warning on stderr that DREAM's own output lacks, breaking stderr-diff
+/// differential tests confusingly. Check the resolved codeset directly
+/// instead of trusting that LANG names a UTF-8 locale.
+fn check_locale(root: &Path, errors: &mut Vec<String>) {
+    match locale_charmap(root) {
+        Ok(charmap) => {
+            if let Err(error) = verify_utf8_charmap(&charmap) {
+                errors.push(error);
+            }
+        }
+        Err(error) => errors.push(error),
+    }
+}
+
+fn locale_charmap(root: &Path) -> Result<String, String> {
+    let output = Command::new("locale")
+        .arg("charmap")
+        .current_dir(root)
+        .output()
+        .map_err(|error| {
+            format!(
+                "could not run `locale charmap` to verify the effective locale is UTF-8: {error}"
+            )
+        })?;
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|error| format!("`locale charmap` returned non-UTF-8 output: {error}"))?;
+    Ok(stdout.trim().to_owned())
+}
+
+fn verify_utf8_charmap(charmap: &str) -> Result<(), String> {
+    if charmap.eq_ignore_ascii_case("UTF-8") {
+        return Ok(());
+    }
+    let named = |var: &str| std::env::var(var).unwrap_or_else(|_| "(unset)".to_owned());
+    Err(format!(
+        "the effective locale is not a real, generated UTF-8 locale: `locale charmap` reports \
+         `{charmap}` (LANG={}, LC_ALL={}, LC_CTYPE={}); glibc has silently fallen back to a \
+         non-UTF-8 codeset (commonly ANSI_X3.4-1968, i.e. latin1/ASCII) because the named \
+         locale was never generated. This makes stderr-diff differentials against the Elixir \
+         oracle fail confusingly, since Elixir emits a native-name-encoding warning DREAM does \
+         not. Run under an installed UTF-8 locale, e.g. `LANG=C.UTF-8`, or generate the named \
+         locale first (`locale-gen` / `localedef`), then re-run.",
+        named("LANG"),
+        named("LC_ALL"),
+        named("LC_CTYPE"),
+    ))
 }
 
 fn read_required_pins(path: &Path) -> Result<Vec<ToolPin>, String> {
@@ -600,12 +653,31 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<Output, S
 mod tests {
     use super::{
         HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, missing_hex_packages,
-        parse_hex_package, read_required_pins, required_hex_packages,
+        parse_hex_package, read_required_pins, required_hex_packages, verify_utf8_charmap,
     };
     use std::fs;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_real_utf8_charmap_passes() {
+        assert!(verify_utf8_charmap("UTF-8").is_ok());
+        // `locale charmap` is not guaranteed to normalize case; accept it either way.
+        assert!(verify_utf8_charmap("utf-8").is_ok());
+    }
+
+    #[test]
+    fn an_ungenerated_locale_fallback_fails_with_an_actionable_message() {
+        let error = verify_utf8_charmap("ANSI_X3.4-1968").unwrap_err();
+        assert!(error.contains("ANSI_X3.4-1968"), "{error}");
+        assert!(
+            error.contains("not a real, generated UTF-8 locale"),
+            "{error}"
+        );
+        assert!(error.contains("LANG=C.UTF-8"), "{error}");
+        assert!(error.contains("locale-gen"), "{error}");
+    }
 
     #[test]
     fn all_release_language_pins_are_required() {
