@@ -48,7 +48,7 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 | DREAM-codec profile: primitives, `String`, `Vec<T>`, tuples, i128/u128, `bool`, `()` | landed | pass-through to `dreamvm-nif`'s `Encode`/`Decode`; this is not yet a claim that Rustler-local codec semantics are complete |
 | `Binary<'a>` (zero-copy), `OwnedBinary` | landed | shim wrappers over `dreamvm-nif` `DecodeRef` / `Bytes` |
 | Fallibility: `NifResult<T>`, 5-variant `Error`, `From<Error> for Exception`, `#[bif]` `.into()` error arm | partial | raise variants and `Error::Atom` are faithful; `Error::Term` waits on the codec bridge |
-| Dirty scheduling: `schedule = "DirtyCpu"/"DirtyIo"` -> `dirty_cpu`/`dirty_io`, unchanged body | partial | token synthesis and run-to-completion scheduling landed; composition with a fallible `NifResult<T>` return remains |
+| Dirty scheduling: `Normal`/`DirtyCpu`/`DirtyIo`, unchanged body, fallible-return composition | landed | final option wins; dirty token synthesis preserves run-to-completion semantics; same-source ETF differential covers success, returned atom, and raised error |
 | Dual-run ETF differential | landed | `examples/ported-nif/`, `cargo xtask check-ported-nif` |
 
 ## Classes
@@ -129,31 +129,32 @@ the already-supported codec types.
 
 ## 3. Dirty NIFs: compose scheduling and fallibility
 
-Class: **partially landed**. `DirtyCpu` / `DirtyIo` body compilation and
-scheduling ship for infallible bodies; composition with a fallible
-`NifResult<T>` return remains. Retrofitting cooperative cancellation into an
-unmodified body is a permanent non-goal.
+Class: **landed** for `Normal` / `DirtyCpu` / `DirtyIo`, including fallible
+returns and Rustler's last-option-wins parsing. Retrofitting cooperative
+cancellation into an unmodified body is a permanent non-goal.
 
 Rustler's dirty support is a scheduling flag only: `SchedulerFlags::DirtyCpu /
 DirtyIo` (rustler `src/schedule.rs`) passed via `#[nif(schedule = "DirtyCpu")]`
 (`rustler_codegen src/nif.rs`). The NIF body is an ordinary function; BEAM
 dirty NIFs run to completion and are not cancellable.
 
-The shim maps the keyword (`dreamvm-rustler-macros/src/lib.rs` rewrites
-`DirtyCpu`/`DirtyIo` to `#[bif(schedule = "dirty_cpu"/"dirty_io")]`), but
-DREAM's dirty `#[bif]` contract differs in the body: it takes owned arguments
-plus a **trailing `token: CancelToken` parameter** (`dreamvm-bif-macro`'s
-documented dirty contract). The `#[nif]` lowering synthesizes an outer function that
-accepts and ignores the token, then calls the user's body unchanged. Ignoring
-the token is not a cheat -- it reproduces stock-BEAM semantics exactly (a dirty
-NIF whose caller dies still runs to completion; the result is discarded), so
-the dual-run contract holds. What it costs is DREAM's own cancellation lever
-for these particular BIFs, which native-authored dirty `#[bif]`s keep.
+The shim resolves repeated options with Rustler's last-value-wins behavior. A
+final `Normal` stays on the scheduler; final `DirtyCpu`/`DirtyIo` values map to
+`#[bif(schedule = "dirty_cpu"/"dirty_io")]`. DREAM's dirty `#[bif]` contract
+differs in the body: it takes owned arguments plus a **trailing `token:
+CancelToken` parameter** (`dreamvm-bif-macro`'s documented dirty contract).
+The `#[nif]` lowering synthesizes an outer function that accepts and ignores
+the token, then calls the user's body unchanged. Ignoring the token is not a
+cheat -- it reproduces stock-BEAM semantics exactly (a dirty NIF whose caller
+dies still runs to completion; the result is discarded), so the dual-run
+contract holds. What it costs is DREAM's own cancellation lever for these
+particular BIFs, which native-authored dirty `#[bif]`s keep.
 
-Today that token transformation bypasses the separate faithful `Error::Atom`
-return fold. The remaining bounded slice is to compose both rewrites, then add
-same-source dirty success, returned-atom, and raised-error cases to the
-differential corpus.
+The macro applies the faithful return fold for the final scheduler class before
+adding the dirty-only token. The same-source differential corpus covers dirty
+success, a returned `Error::Atom`, and a raised `Error::RaiseAtom` through both
+stock Rustler and DREAM's shim; the hand-written DREAM port is the third oracle
+leg.
 
 Attribution note for precision: the shim scope doc and the 2026-07-18 decision
 record "dirty-cancellation semantics" as a non-goal citing ADR 0025. ADR
@@ -422,10 +423,10 @@ of resources (section 7). Transactional load/resource work is otherwise a
 separate large track. `OwnedEnv` is a certification and migration item, not an
 implementation step.
 
-1. **Immediate correctness and census:** compose dirty scheduling with the
-   fallible-return fold, parse the complete public macro grammar, reject every
-   unsupported option instead of swallowing it, and expand the existing
-   Rustler 0.37 matrix and same-source oracle.
+1. **Immediate correctness and census (landed):** dirty scheduling composes
+   with the fallible-return fold, the public macro grammar rejects unsupported
+   options instead of swallowing them, and the Rustler 0.37 matrix and
+   same-source oracle cover the resulting behavior.
 2. **The safe call arena and codec bridge** (section 5): prove the copyable
    `Term<'call>` handle, `Env` lowering, lifetime-independent promotion, and
    shim-local conversion seam before exposing them.

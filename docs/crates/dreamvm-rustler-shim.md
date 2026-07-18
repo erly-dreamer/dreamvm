@@ -107,14 +107,17 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Binary::make_subbinary` (env-free zero-copy subslice), and `OwnedBinary`
   mutation (`new` + zeroed alloc, `as_mut_slice`, `realloc`/`realloc_or_copy`)
   over an owned growable buffer.
-- Dirty NIFs: `#[nif(schedule = "DirtyCpu" | "DirtyIo")]` maps to DREAM's
-  `dirty_cpu`/`dirty_io`. An unmodified Rustler dirty body has no token
+- Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
+  the dirty classes to DREAM's `dirty_cpu`/`dirty_io` and leaves `Normal` on
+  the scheduler. An unmodified Rustler dirty body has no token
   parameter; DREAM's dirty `#[bif]` contract requires a trailing
   `token: CancelToken`, so the `#[nif]` lowering synthesizes and ignores it.
   Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
   cancellable), so the dual run holds; native `#[bif]`s keep their own
-  cancellation lever. Retrofitting cancellation into an unmodified body stays a
-  non-goal (below).
+  cancellation lever. `Normal`, `DirtyCpu`, and `DirtyIo` compose with
+  fallible `NifResult<T>` returns, and repeated `name` / `schedule` options use
+  Rustler's last-value-wins behavior. Retrofitting cancellation into an
+  unmodified body stays a non-goal (below).
 
 Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
@@ -143,9 +146,6 @@ proof, not a forced mapping):
 - Faithful `Error::Term(T: Encoder)` return is gated on the Encoder bridge
   above, since its payload is an arbitrary `T`. (Faithful `Error::Atom` shipped
   via the `#[nif]` fold; see the `Error` entry.)
-- Composition of dirty scheduling with a fallible `NifResult<T>` return. The
-  token wrapper and faithful return fold each ship independently today; the
-  macro must apply both transformations when one function needs both.
 - Leaf types gated on the `Env`/`Encoder` work (roadmap 4 tail): `NewBinary`
   (`NewBinary::new(env, size)` takes an `Env`); `path`/`ErlOption`/`Truthy`
   (Rustler `Encoder`/`Decoder` impls -- `ErlOption`/`Truthy` are shim-owned so a

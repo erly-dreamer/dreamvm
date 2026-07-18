@@ -40,6 +40,24 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
+// A fallible dirty-IO NIF exercises all three return paths through the same
+// source on stock BEAM and DREAM: success, a returned bare atom, and a raised
+// atom. Repeated options prove Rustler's last-value-wins behavior too.
+#[rustler::nif(
+    name = "discarded_dirty_fallible",
+    schedule = "Normal",
+    schedule = "DirtyCpu",
+    name = "dirty_fallible",
+    schedule = "DirtyIo"
+)]
+fn dirty_fallible_impl(n: i64) -> rustler::NifResult<i64> {
+    match n.cmp(&0) {
+        std::cmp::Ordering::Less => Err(rustler::Error::RaiseAtom("dirty_negative")),
+        std::cmp::Ordering::Equal => Err(rustler::Error::Atom("dirty_zero")),
+        std::cmp::Ordering::Greater => Ok(n * 3),
+    }
+}
+
 // An arbitrary-precision integer (past the i64/u64 range). Doubling via
 // addition is portable across `num_bigint` versions.
 #[rustler::nif]

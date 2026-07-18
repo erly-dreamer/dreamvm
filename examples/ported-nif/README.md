@@ -58,7 +58,7 @@ The common Rustler concepts have direct DREAM counterparts:
 | `Encoder` and `Decoder` | `Encode`, `Decode`, and `DecodeRef` |
 | `NifResult<T>` | `Result<T, Exception>` |
 | `ResourceArc<T>` and `Resource` | `Resource<T>` and `#[resource]` |
-| `schedule = "DirtyCpu"` | `schedule = "dirty_cpu"` plus a trailing `CancelToken` |
+| `schedule = "Normal"`, `"DirtyCpu"`, or `"DirtyIo"` | normal execution, or `schedule = "dirty_cpu"` / `"dirty_io"` plus a trailing `CancelToken`; repeated options use the final value |
 | `rustler::init!` | `#[bif]` registrations plus `register_nif_interception!` |
 
 The Elixir module and function names stay the same. Each DREAM `#[bif]` names

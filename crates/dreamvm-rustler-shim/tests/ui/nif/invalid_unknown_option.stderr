@@ -1,0 +1,5 @@
+error: unsupported Rustler #[nif] option `load` is rejected by the shim; supported Rustler 0.37 attribute options are `name` and `schedule`
+ --> tests/ui/nif/invalid_unknown_option.rs:3:16
+  |
+3 | #[rustler::nif(load = "callback")]
+  |                ^^^^

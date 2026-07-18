@@ -1,0 +1,5 @@
+error: unsupported Rustler schedule "Background"; expected "Normal", "DirtyCpu", or "DirtyIo"
+ --> tests/ui/nif/invalid_schedule.rs:3:27
+  |
+3 | #[rustler::nif(schedule = "Background")]
+  |                           ^^^^^^^^^^^^

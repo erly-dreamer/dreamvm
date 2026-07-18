@@ -1,7 +1,7 @@
 //! DREAM-native implementation of the ported NIF example.
 
 use dreamvm_native::bif::register_nif_interception;
-use dreamvm_native::bif::{CancelToken, Term, bif, bif_module};
+use dreamvm_native::bif::{CancelToken, Exception, Term, bif, bif_module};
 use dreamvm_native::codec::{BigInt, Bytes};
 use dreamvm_native::process::{Atom, Pid, Ref, atom};
 
@@ -18,6 +18,7 @@ register_nif_interception! {
         ECHO_ATOM_BIF,
         CLASSIFY_BIF,
         HEAVY_SUM_BIF,
+        DIRTY_FALLIBLE_BIF,
         BIG_DOUBLE_BIF,
         SUBRANGE_SUM_BIF,
         BUILD_BYTES_BIF,
@@ -96,6 +97,18 @@ fn classify(n: i64) -> Term {
 #[bif(schedule = "dirty_cpu")]
 fn heavy_sum(values: Vec<i64>, _token: CancelToken) -> i64 {
     values.iter().sum()
+}
+
+// Hand-written twin of the Rustler fallible dirty-IO NIF. The native surface
+// keeps DREAM's explicit token contract, while producing the same success,
+// returned-atom, and raised-atom observations.
+#[bif(schedule = "dirty_io")]
+fn dirty_fallible(n: i64, _token: CancelToken) -> Result<Term, Exception> {
+    match n.cmp(&0) {
+        std::cmp::Ordering::Less => Err(Exception::error(Term::atom(atom("dirty_negative")))),
+        std::cmp::Ordering::Equal => Ok(Term::atom(atom("dirty_zero"))),
+        std::cmp::Ordering::Greater => Ok(Term::int(n * 3)),
+    }
 }
 
 // DREAM-native twins of the leaf-type NIFs (roadmap 4). Same observable values

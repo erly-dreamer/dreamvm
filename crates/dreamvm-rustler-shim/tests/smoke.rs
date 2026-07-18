@@ -52,6 +52,40 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
+// Rustler stores one final value for each repeated option. A final `Normal`
+// must remove the earlier dirty class (and therefore must not synthesize a
+// token), while the fallible-return fold still applies.
+#[rustler::nif(
+    name = "discarded_normal_name",
+    schedule = "DirtyCpu",
+    name = "normal_final",
+    schedule = "Normal"
+)]
+fn fallible_normal_last(n: i64) -> rustler::NifResult<i64> {
+    if n < 0 {
+        Err(rustler::Error::Atom("negative"))
+    } else {
+        Ok(n)
+    }
+}
+
+// Conversely, the final `DirtyIo` wins and composes the return fold with the
+// ignored trailing token. The final name wins independently of schedule.
+#[rustler::nif(
+    schedule = "Normal",
+    name = "discarded_dirty_name",
+    schedule = "DirtyCpu",
+    name = "dirty_io_final",
+    schedule = "DirtyIo"
+)]
+fn fallible_dirty_io_last(n: i64) -> rustler::NifResult<i64> {
+    if n < 0 {
+        Err(rustler::Error::Atom("negative"))
+    } else {
+        Ok(n)
+    }
+}
+
 #[test]
 fn init_binds_the_module_at_crate_root() {
     assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
@@ -63,6 +97,16 @@ fn dirty_nif_lowers_with_derived_metadata() {
     assert_eq!(HEAVY_SUM_NAME, "heavy_sum");
     // The synthesized token is NOT counted in the BEAM arity.
     assert_eq!(HEAVY_SUM_ARITY, 1);
+}
+
+#[test]
+fn repeated_options_use_the_final_name_and_schedule() {
+    assert_eq!(FALLIBLE_NORMAL_LAST_NAME, "normal_final");
+    assert_eq!(FALLIBLE_NORMAL_LAST_ARITY, 1);
+
+    assert_eq!(FALLIBLE_DIRTY_IO_LAST_NAME, "dirty_io_final");
+    // The synthesized dirty token is not part of the BEAM arity.
+    assert_eq!(FALLIBLE_DIRTY_IO_LAST_ARITY, 1);
 }
 
 #[test]

@@ -34,8 +34,9 @@ const MODULE_CONST: &str = "__DREAM_RUSTLER_MODULE";
 /// defines (via a const-path `#[bif]` module); `name`, `arity`, and `cost` are
 /// derived by `#[bif]`. Supported options mirror the Rustler common profile:
 /// `name = "..."` (a BEAM name that is not the fn ident) and
-/// `schedule = "DirtyCpu" | "DirtyIo"`. Other Rustler options (resource / env
-/// features) are out of scope (ADR 0025) and rejected with a clear error.
+/// `schedule = "Normal" | "DirtyCpu" | "DirtyIo"`. Repeated `name` and
+/// `schedule` options use Rustler's last-value-wins behavior. Other Rustler
+/// options (resource / env features) are rejected with a clear error.
 #[proc_macro_attribute]
 pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let user_fn = parse_macro_input!(item as ItemFn);
@@ -46,10 +47,8 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream2> {
-    // Extra key=value pairs spliced into the generated `#[bif(...)]`, after the
-    // module. Order is irrelevant to `#[bif]`.
-    let mut extra: Vec<TokenStream2> = Vec::new();
-    let mut is_dirty = false;
+    let mut custom_name: Option<LitStr> = None;
+    let mut schedule = RustlerSchedule::Normal;
 
     if !attr.is_empty() {
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr.clone())?;
@@ -62,7 +61,7 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
             else {
                 return Err(syn::Error::new_spanned(
                     meta,
-                    "#[nif] options are `name = \"...\"` or `schedule = \"DirtyCpu\" | \"DirtyIo\"`",
+                    "#[nif] options are `name = \"...\"` or `schedule = \"Normal\" | \"DirtyCpu\" | \"DirtyIo\"`",
                 ));
             };
             let key = path
@@ -77,37 +76,35 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
                             "name must be a string literal",
                         ));
                     };
-                    extra.push(quote! { name = #s });
+                    custom_name = Some(s.clone());
                 }
                 "schedule" => {
                     let Lit::Str(s) = lit else {
                         return Err(syn::Error::new_spanned(
                             lit,
-                            "schedule must be a string literal (\"DirtyCpu\" or \"DirtyIo\")",
+                            "schedule must be a string literal (\"Normal\", \"DirtyCpu\", or \"DirtyIo\")",
                         ));
                     };
-                    let mapped = match s.value().as_str() {
-                        "DirtyCpu" => "dirty_cpu",
-                        "DirtyIo" => "dirty_io",
+                    schedule = match s.value().as_str() {
+                        "Normal" => RustlerSchedule::Normal,
+                        "DirtyCpu" => RustlerSchedule::DirtyCpu(s.clone()),
+                        "DirtyIo" => RustlerSchedule::DirtyIo(s.clone()),
                         other => {
                             return Err(syn::Error::new_spanned(
                                 lit,
                                 format!(
-                                    "unsupported Rustler schedule {other:?}; DREAM supports \"DirtyCpu\" and \"DirtyIo\""
+                                    "unsupported Rustler schedule {other:?}; expected \"Normal\", \"DirtyCpu\", or \"DirtyIo\""
                                 ),
                             ));
                         }
                     };
-                    is_dirty = true;
-                    extra.push(quote! { schedule = #mapped });
                 }
                 other => {
                     return Err(syn::Error::new_spanned(
                         path,
                         format!(
-                            "#[nif({other} = ...)] is not part of the supported Rustler profile \
-                             (resources, `OwnedEnv`, and dirty-cancellation options are out of \
-                             scope per ADR 0025); supported options are `name` and `schedule`"
+                            "unsupported Rustler #[nif] option `{other}` is rejected by the shim; \
+                             supported Rustler 0.37 attribute options are `name` and `schedule`"
                         ),
                     ));
                 }
@@ -115,21 +112,28 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         }
     }
 
-    if is_dirty {
+    // Faithful `Error::Atom` return applies in every scheduler class. Do this
+    // before adding DREAM's dirty-only token so the captured body and original
+    // return type remain exactly the Rustler function the author wrote.
+    rewrite_fallible_return_for_error_atom(&mut user_fn);
+
+    if schedule.is_dirty() {
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
         // body contract adds a trailing `token: CancelToken`. Synthesize and
         // ignore it: ignoring the token reproduces stock-BEAM run-to-completion
         // (a dirty NIF is not cancellable), so the dual run holds. Native
-        // `#[bif]`s keep their own cancellation lever. The faithful `Error::Atom`
-        // fold for a dirty NIF composes on top of this and is not yet done.
+        // `#[bif]`s keep their own cancellation lever.
         append_ignored_cancel_token(&mut user_fn);
-    } else {
-        // Faithful `Error::Atom` return: a fallible NIF's `Err(Error::Atom(s))`
-        // must RETURN the bare atom, not raise. `#[bif]`'s error arm can only
-        // raise, so the shim rewrites the body to fold the `NifResult` into a
-        // `Result<Term, Exception>` before `#[bif]` sees it.
-        rewrite_fallible_return_for_error_atom(&mut user_fn);
     }
+
+    // Collapse repeated Rustler options only after parsing all of them:
+    // Rustler 0.37 overwrites its stored name/schedule on every occurrence, so
+    // only the final value reaches the generated NIF registration.
+    let name_option = custom_name.map(|name| quote! { name = #name });
+    let schedule_option = schedule
+        .dream_schedule()
+        .map(|schedule| quote! { schedule = #schedule });
+    let extra = name_option.into_iter().chain(schedule_option);
 
     // The module is read from the crate-root const `init!` defines. The `bif`
     // attribute is named through the shim's `__private` re-export so it resolves
@@ -139,6 +143,26 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
         #user_fn
     })
+}
+
+enum RustlerSchedule {
+    Normal,
+    DirtyCpu(LitStr),
+    DirtyIo(LitStr),
+}
+
+impl RustlerSchedule {
+    fn is_dirty(&self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    fn dream_schedule(&self) -> Option<LitStr> {
+        match self {
+            Self::Normal => None,
+            Self::DirtyCpu(source) => Some(LitStr::new("dirty_cpu", source.span())),
+            Self::DirtyIo(source) => Some(LitStr::new("dirty_io", source.span())),
+        }
+    }
 }
 
 /// Append the trailing `token: CancelToken` parameter DREAM's dirty `#[bif]`
