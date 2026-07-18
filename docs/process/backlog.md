@@ -473,9 +473,12 @@ flake means the isolation is incomplete.
   finalization and executable-pointer ownership remain in the JIT adapter.
   Runtime JIT state is generation-specific: exact raw source identity or a
   process-local synthetic discriminator separates old and current bodies, and
-  only current code may publish through an MFA dispatch slot. Next, replace
-  every embedded literal, table, epoch, dispatch-slot, and helper address with
-  generation-bound contexts. Deterministic artifact-local symbols
+  only current code may publish through an MFA dispatch slot. ABI-headed
+  immutable JIT bindings now remove epoch and dispatch-slot allocation
+  addresses from emitted code; deterministic first-encounter ordinals select
+  retained slots. Next, move embedded literal/table addresses and helper
+  imports behind generation-bound contexts, then reconcile the current frame
+  layout with the native ABI. Deterministic artifact-local symbols
   now use the exact artifact digest, entry label, and typed role; the JIT keeps
   a separate reload namespace. Close the two remaining earlier-batch local
   edges (S3d callees and SCC non-member call-outs) inside the per-module object

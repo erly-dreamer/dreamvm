@@ -45,10 +45,11 @@
 //! A [`DispatchTable`] never removes a slot -- retirement and epoch clears
 //! RESET a slot's entry to the trampoline but keep the allocation alive
 //! (`Arc<DispatchSlot>` held by the table for the owning hook's lifetime).
-//! Generated code bakes slot ADDRESSES as immediates, and machine code in the
-//! per-thread `JITModule` outlives every logical invalidation, so a slot
-//! address must stay valid as long as the hook that compiled through it. The
-//! table is per-hook (per scheduler thread), like the `JitCache` it lives in:
+//! Generated code loads slot addresses by deterministic ordinal from its
+//! immutable code binding. That binding retains each referenced slot while the
+//! compiled function is executable; the table also keeps slots stable across
+//! reset and republish. The table is per-hook (per scheduler thread), like the
+//! `JitCache` it lives in:
 //! all reads (generated code) and writes (install/reset) happen on the owning
 //! thread; the atomics exist for shared-reference interior mutability and
 //! cross-language aliasing hygiene, not for cross-thread publication.
@@ -179,7 +180,7 @@ impl DispatchSlot {
         self.entry.load(Ordering::Acquire) == trampoline_addr()
     }
 
-    /// The slot's address, baked as an immediate by the caller's codegen.
+    /// The slot's address, recorded in an immutable code binding.
     pub fn addr(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }

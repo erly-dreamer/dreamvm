@@ -96,11 +96,14 @@ static-link target contract; it does not yet emit, link, register, or execute
 an artifact and is not a public capability. Shared Cranelift declaration,
 definition, and lowering are now backend-neutral; JIT builder setup,
 finalization, pointer extraction, poison handling, dispatch, and invocation
-remain in the JIT adapter. The next AOT slice removes the audited process
-addresses from the emitted-code contract. Runtime JIT state now uses exact raw
-source identity or a process-local synthetic discriminator, and only the live
-generation may publish through the current-code MFA dispatch slot; committed
-old/current real-BEAM coverage pins concurrent post-reload warming.
+remain in the JIT adapter. The first binding slice now gives `ShimCtx` an
+ABI-headed immutable code/runtime context and resolves code-load epochs and
+dispatch slots through it, with deterministic slot ordinals and compiled-code
+ownership. Pinned literal/table addresses, helper imports, and the current
+frame layout remain blockers before object emission. Runtime JIT state now uses
+exact raw source identity or a process-local synthetic discriminator, and only
+the live generation may publish through the current-code MFA dispatch slot;
+committed old/current real-BEAM coverage pins concurrent post-reload warming.
 Deterministic artifact-local
 definition names now use the exact artifact digest, entry label, and typed
 role, while JIT reload keeps a separate process namespace. The remaining

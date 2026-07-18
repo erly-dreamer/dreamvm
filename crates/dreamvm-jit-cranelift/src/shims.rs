@@ -24,18 +24,18 @@
 //! module or BIF table access cast it back.
 
 // ---------------------------------------------------------------------------
-// Context struct (only needed in the unsafe-jit execution path)
+// Context struct
 // ---------------------------------------------------------------------------
 
 /// Context for shim functions that need module or BIF table access.
 ///
 /// Laid out as `#[repr(C)]` for stable field offsets. Only constructed in
-/// `execute_jit` which is gated on `unsafe-jit`, so the struct itself is
-/// gated too to avoid dead-struct warnings in the default build.
+/// `execute_jit` which is gated on `unsafe-jit`. It remains present in safe
+/// builds because code generation needs its stable field offsets.
 ///
 /// `module` and `call_stack` are reserved for intra-module calls at Tier 2;
 /// they are not accessed by Tier 1 shims.
-#[cfg(feature = "unsafe-jit")]
+#[repr(C)]
 #[allow(dead_code)]
 pub struct ShimCtx {
     /// The BIF dispatch table.
@@ -50,10 +50,17 @@ pub struct ShimCtx {
     /// [`dreamvm_interp::LeafJitOutcome::Unwound`] and the interpreter
     /// reconstructs its call stack from it. Owned by the `execute_jit` entry;
     /// null / unused for a non-recursion (leaf) region.
-    pub unwind: *mut Vec<dreamvm_interp::UnwoundFrame>,
+    pub unwind: *mut JitUnwind,
     /// Optional process-aware BIF context for process-op regions.
     pub process_ctx: *mut std::ffi::c_void,
+    /// Immutable bindings used by this generated code body.
+    pub code_ctx: *const crate::context::JitCodeCtx,
 }
+
+#[cfg(feature = "unsafe-jit")]
+type JitUnwind = Vec<dreamvm_interp::UnwoundFrame>;
+#[cfg(not(feature = "unsafe-jit"))]
+type JitUnwind = std::ffi::c_void;
 
 // ---------------------------------------------------------------------------
 // Unsafe implementation (only compiled with the `unsafe-jit` feature)
@@ -3407,6 +3414,7 @@ mod tests {
             call_stack: ptr::null_mut(),
             unwind: &mut unwind,
             process_ctx: ptr::null_mut(),
+            code_ctx: ptr::null(),
         };
 
         let status = shim_bif1(
@@ -3516,6 +3524,7 @@ mod tests {
             call_stack: ptr::null_mut(),
             unwind: &mut unwind,
             process_ctx: ptr::null_mut(),
+            code_ctx: ptr::null(),
         };
 
         let packed = 123_u64 << 32;

@@ -250,8 +250,11 @@ The address-removal audit for step 3 is now exact:
 - `State` pins `Term` literals, select tables, operand-encoding tables, and
   bit-syntax command tables; lowering embeds each allocation's data address as
   an integer immediate;
-- cross-module sites embed the owning `CodeLoadEpoch` address and each
-  persistent `DispatchSlot` address;
+- cross-module epoch and dispatch-slot allocation addresses no longer appear
+  in emitted code: the JIT binds private ABI-headed runtime/code contexts
+  through `ShimCtx`, with deterministic slot ordinals and owner-retained
+  epochs/slots. This proves rebinding without yet making the private JIT layout
+  the final public artifact context;
 - shim imports use implementation symbol names whose `JITBuilder` bindings are
   process-local Rust function addresses, rather than stable helper ordinals
   reached through `RuntimeCtx`;
@@ -267,8 +270,8 @@ are declared together. The two remaining cross-batch local edges are the S3d
 native callee compiled before its head and a recursion SCC's non-member native
 call-out compiled before the SCC. Object emission must explicitly choose
 whether those edges close inside one per-module object or become deterministic
-manifest imports. No object backend is added until that graph and the context
-bindings are real.
+manifest imports. No object backend is added until that graph and the remaining
+literal, helper, and frame context bindings are real.
 
 Those are blockers to reusable objects, not reasons to add an object backend
 before the contexts and symbol graph exist.

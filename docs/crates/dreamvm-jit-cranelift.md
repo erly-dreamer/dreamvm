@@ -109,10 +109,13 @@ Calls use several native shapes:
 
 Each dispatch slot is an address-stable `{entry, generation}` pair owned by
 the hook's `DispatchTable` (inside its `JitCache`); slots are created on
-first reference and never removed, only reset, because generated code bakes
-slot addresses as immediates. The entry is either a compiled `ext_callable`
-callee (installed when that callee compiles) or the interpreter trampoline,
-a Rust function with the generated-function ABI that returns the deopt
+first reference and never removed, only reset. Each compiled caller also owns
+an immutable binding that retains its referenced slots and lists their
+addresses by deterministic first-IR-encounter ordinal. Generated code loads
+the current binding from `ShimCtx`, then loads the slot address by that ordinal;
+it does not embed the allocation address. The entry is either a compiled
+`ext_callable` callee (installed when that callee compiles) or the interpreter
+trampoline, a Rust function with the generated-function ABI that returns the deopt
 status -- so a not-yet-compiled or non-`ext_callable` callee routes the
 caller through its ordinary whole-region deopt into the live interpreter,
 and the callee's own warmup later upgrades the slot in place. Caller
@@ -266,12 +269,21 @@ boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. No object backend or AOT product is
 present.
 
-The shared lowering is not yet relocatable across processes. It embeds raw
-addresses for pinned literals, select tables, operand-encoding tables,
-bit-syntax command tables, the live code-load epoch, and dispatch slots. Shim
-imports still name Rust implementation symbols. It also targets the current
-`JitFrame`/`ShimCtx` layouts. ADR 0038 requires those inputs to move behind
-versioned `NativeFrame`, `CodeCtx`, and `RuntimeCtx` bindings before an
+The shared lowering is not yet relocatable across processes. Runtime and code
+contexts now have private `repr(C)`, ABI-headed layouts: `ShimCtx` appends the
+code-context pointer, and cross-module epoch guards and dispatch loads resolve
+through immutable bindings owned by `CompiledFunction`. The same generated
+caller can therefore be rebound to another retained epoch/slot set without
+regeneration. The bindings remain internal and preserve the physical
+`(JitFrame*, ShimCtx*)` entry ABI; an `ext_callable` body is still required to
+be context-independent because a cross-module native call forwards its
+caller's `ShimCtx`.
+
+Pinned literals, select tables, operand-encoding tables, and bit-syntax command
+tables still appear as raw immediates. Shim imports still name process-local
+Rust implementation symbols, and generated loads still target the current
+`JitFrame`/`ShimCtx` rather than the public versioned `NativeFrame` contract.
+Those remaining inputs must move behind the ADR 0038 contexts before an
 `ObjectModule` adapter is valid.
 
 Local native declarations now have a backend-neutral identity: the complete

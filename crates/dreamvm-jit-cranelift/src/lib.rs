@@ -48,6 +48,7 @@
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
 mod compiler;
+mod context;
 mod dispatch;
 mod frame;
 mod shims;

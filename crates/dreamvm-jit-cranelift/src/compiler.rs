@@ -80,6 +80,12 @@ use dreamvm_term::fixnum::{
 };
 use dreamvm_term::{AtomIndex, Term};
 
+use crate::context::{
+    CODE_CTX_RUNTIME_OFFSET, CODE_CTX_SLOTS_OFFSET, CodeBinding, RUNTIME_CTX_EPOCH_OFFSET,
+    register_binding, unregister_binding,
+};
+#[cfg(feature = "unsafe-jit")]
+use crate::context::{JitCodeCtx, registered_code_ctx};
 use crate::dispatch::{DISPATCH_SLOT_ENTRY_OFFSET, DispatchSlot, DispatchTable};
 
 use crate::frame::{
@@ -113,8 +119,9 @@ use crate::shims::{
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
 use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
+use crate::shims::ShimCtx;
 #[cfg(feature = "unsafe-jit")]
-use crate::shims::{ShimCtx, take_frame_exception};
+use crate::shims::take_frame_exception;
 
 // ---------------------------------------------------------------------------
 // JitError
@@ -293,9 +300,40 @@ pub struct CompiledFunction {
     /// Continuation id metadata needed to materialize a parked typed native
     /// recursion state at an observability boundary.
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
-    /// VM epoch retained while generated cross-module guards can execute.
-    #[allow(dead_code)]
-    code_load_epoch: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
+    /// Immutable runtime/code binding reached through `ShimCtx.code_ctx`.
+    code_binding: CodeBinding,
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[derive(Clone, Copy)]
+struct NativeCodeHandle {
+    code_ptr: *const u8,
+    code_ctx: *const JitCodeCtx,
+}
+
+impl CompiledFunction {
+    #[cfg(feature = "unsafe-jit")]
+    fn entry_handle(&self) -> NativeCodeHandle {
+        NativeCodeHandle {
+            code_ptr: self.code_ptr,
+            code_ctx: self.code_binding.code_ctx(),
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn resume_handle(&self) -> Option<NativeCodeHandle> {
+        self.native_resume_code_ptr
+            .map(|code_ptr| NativeCodeHandle {
+                code_ptr,
+                code_ctx: self.code_binding.code_ctx(),
+            })
+    }
+}
+
+impl Drop for CompiledFunction {
+    fn drop(&mut self) {
+        unregister_binding(self.code_ptr);
+    }
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -557,9 +595,9 @@ pub struct JitCache {
     retired: Vec<CompiledFunction>,
     /// Versioned per-MFA dispatch slots (Gate-2 A0). PERSISTENT across cache
     /// clears: a clear resets every slot to the interpreter trampoline but the
-    /// slot allocations survive, because compiled callers bake slot ADDRESSES
-    /// as immediates and the `JITModule`'s machine code outlives every logical
-    /// invalidation. See `crate::dispatch` for the lifetime invariant.
+    /// slot allocations survive. Compiled callers name slots by ordinal through
+    /// immutable code bindings, which retain their own referenced slots. See
+    /// `crate::dispatch` for the lifetime invariant.
     pub dispatch: DispatchTable,
 }
 
@@ -1856,9 +1894,28 @@ struct ExtCallCtx {
     /// slot's LIFETIME guarantee comes from the `DispatchTable`, which never
     /// removes slots (see `crate::dispatch`).
     slots: HashMap<DispatchKey, Arc<DispatchSlot>>,
+    /// Slot keys in deterministic first-IR-encounter order. Generated code uses
+    /// the index in this vector, never `HashMap` iteration order.
+    slot_order: Vec<DispatchKey>,
     epoch0: u64,
-    epoch_addr: usize,
     epoch_owner: Arc<dreamvm_interp::CodeLoadEpoch>,
+}
+
+impl ExtCallCtx {
+    fn slot_ordinal(&self, key: &DispatchKey) -> Option<usize> {
+        self.slot_order
+            .iter()
+            .position(|candidate| candidate == key)
+    }
+
+    fn code_binding(&self) -> CodeBinding {
+        let owners = self
+            .slot_order
+            .iter()
+            .map(|key| Arc::clone(self.slots.get(key).expect("planned ext slot")))
+            .collect();
+        CodeBinding::new(Some(Arc::clone(&self.epoch_owner)), owners)
+    }
 }
 
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
@@ -1866,6 +1923,7 @@ struct ExtCallCtx {
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
 /// is ever reordered.
 const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
+const SHIM_CODE_CTX_OFFSET: i32 = std::mem::offset_of!(ShimCtx, code_ctx) as i32;
 const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_stack) as i32;
 const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_len) as i32;
 const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_cap) as i32;
@@ -3680,7 +3738,7 @@ fn compile_list_filter_rem_ne_zero(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_load_epoch: None,
+        code_binding: CodeBinding::inert(),
     })
 }
 
@@ -3807,7 +3865,7 @@ fn compile_process_one(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_load_epoch: None,
+        code_binding: CodeBinding::inert(),
     })
 }
 
@@ -3888,7 +3946,8 @@ fn compile_one_ext(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
-    Ok(CompiledFunction {
+    let code_binding = ext.code_binding();
+    let compiled = CompiledFunction {
         code_ptr,
         func_id,
         name: func_ir.name.clone(),
@@ -3906,8 +3965,10 @@ fn compile_one_ext(
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_load_epoch: Some(Arc::clone(&ext.epoch_owner)),
-    })
+        code_binding,
+    };
+    register_binding(code_ptr, &compiled.code_binding);
+    Ok(compiled)
 }
 
 /// Batch-compile a recursion SCC (increment 2; `|S|=1` self-recursion is the
@@ -4061,7 +4122,7 @@ fn compile_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_load_epoch: None,
+            code_binding: CodeBinding::inert(),
         });
     }
     Ok(compiled)
@@ -4358,7 +4419,7 @@ fn compile_fused_non_tail_direct_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
             native_recursion_sites: Arc::from(state.native_recursion_sites),
-            code_load_epoch: None,
+            code_binding: CodeBinding::inert(),
         });
     }
     Ok(compiled)
@@ -4472,7 +4533,7 @@ fn compile_fused_non_tail_shared_scc(
             } else {
                 Arc::from(Vec::<NativeRecursionSite>::new())
             },
-            code_load_epoch: None,
+            code_binding: CodeBinding::inert(),
         });
     }
     Ok(compiled)
@@ -4642,7 +4703,7 @@ fn compile_fused_tail_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_load_epoch: None,
+            code_binding: CodeBinding::inert(),
         });
     }
     Ok(compiled)
@@ -8429,7 +8490,7 @@ fn emit_instrs(
                 }
                 let key = dispatch_key(&dest.module, &dest.function, dest.arity);
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
-                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     if charge {
                         charge_reductions(builder, frame_ptr, raw.reduction_cost);
                     }
@@ -8450,7 +8511,7 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                let call = if let Some(slot) = ext.slots.get(&key) {
+                let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
                     // SLOT DISPATCH: load the callee's persistent dispatch slot
                     // entry and call through it. The entry is either a compiled
                     // native body or the interpreter trampoline (which returns
@@ -8459,9 +8520,9 @@ fn emit_instrs(
                     // cross-thread reload's observation window, and the hook's
                     // sync/clear keeps slot contents at the caller's generation
                     // whenever the guard passes.
-                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
-                    let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
+                    let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
                     let entry = builder.ins().load(
                         I64,
                         MemFlagsData::trusted(),
@@ -8509,11 +8570,11 @@ fn emit_instrs(
                     continue;
                 }
                 let key = dispatch_key(&dest.module, &dest.function, dest.arity);
-                let call = if let Some(slot) = ext.slots.get(&key) {
+                let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
                     // SLOT DISPATCH (tail form) -- see the `CallExt` arm.
-                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
+                    emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
-                    let slot_addr = builder.ins().iconst(I64, slot.addr() as i64);
+                    let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
                     let entry = builder.ins().load(
                         I64,
                         MemFlagsData::trusted(),
@@ -9213,6 +9274,7 @@ fn plan_ext_caller(
 ) -> ExtPlan {
     let mut raw_fixnum: HashMap<DispatchKey, ExtRawFixnumOp> = HashMap::new();
     let mut slots: HashMap<DispatchKey, Arc<DispatchSlot>> = HashMap::new();
+    let mut slot_order = Vec::new();
     let generation = code_load_epoch.load();
     for instr in instrs {
         match instr {
@@ -9239,8 +9301,11 @@ fn plan_ext_caller(
                         dispatch.install(&key, target.code_ptr, generation);
                     }
                 }
-                let slot = dispatch.slot(&key, generation);
-                slots.insert(key, slot);
+                if let std::collections::hash_map::Entry::Vacant(entry) = slots.entry(key) {
+                    let slot = dispatch.slot(entry.key(), generation);
+                    slot_order.push(entry.key().clone());
+                    entry.insert(slot);
+                }
             }
             // A local same-module `Call`/`CallOnly` is NOT rejected here: the
             // mixed-head admission (the caller's `plan_local_natives`) handles it
@@ -9262,8 +9327,8 @@ fn plan_ext_caller(
     ExtPlan::Admitted(ExtCallCtx {
         raw_fixnum,
         slots,
+        slot_order,
         epoch0: generation,
-        epoch_addr: code_load_epoch.atomic_addr(),
         epoch_owner: Arc::clone(code_load_epoch),
     })
 }
@@ -10006,8 +10071,8 @@ use call_shim;
 /// positioned on a fresh, sealed "epoch unchanged" block.
 ///
 /// Emits an inline SeqCst `atomic_load` of the owning VM's
-/// [`dreamvm_interp::CodeLoadEpoch`] (its address is baked as an immediate and
-/// retained by the JIT cache), compares to the
+/// [`dreamvm_interp::CodeLoadEpoch`] (resolved through the current immutable
+/// runtime/code binding), compares to the
 /// compile-time snapshot `epoch0`, and branches to `deopt_block` when they differ
 /// -- so a hot code reload since compile time re-runs the region in the
 /// interpreter (which re-resolves the callee through the live `module_table`)
@@ -10030,11 +10095,25 @@ use call_shim;
 ///     `tests/callext_epoch_guard.rs`.
 fn emit_ext_epoch_guard(
     builder: &mut FunctionBuilder<'_>,
-    epoch_addr: usize,
+    ctx_ptr: Value,
     epoch0: u64,
     deopt_block: Block,
 ) {
-    let addr = builder.ins().iconst(I64, epoch_addr as i64);
+    let code_ctx = builder
+        .ins()
+        .load(I64, MemFlagsData::trusted(), ctx_ptr, SHIM_CODE_CTX_OFFSET);
+    let runtime_ctx = builder.ins().load(
+        I64,
+        MemFlagsData::trusted(),
+        code_ctx,
+        CODE_CTX_RUNTIME_OFFSET,
+    );
+    let addr = builder.ins().load(
+        I64,
+        MemFlagsData::trusted(),
+        runtime_ctx,
+        RUNTIME_CTX_EPOCH_OFFSET,
+    );
     let cur = builder
         .ins()
         .atomic_load(I64, MemFlagsData::trusted(), addr);
@@ -10044,6 +10123,24 @@ fn emit_ext_epoch_guard(
     builder.ins().brif(changed, deopt_block, &[], guard_ok, &[]);
     builder.switch_to_block(guard_ok);
     builder.seal_block(guard_ok);
+}
+
+/// Load one persistent dispatch-slot address from the current code binding.
+fn emit_ext_slot_addr(builder: &mut FunctionBuilder<'_>, ctx_ptr: Value, ordinal: usize) -> Value {
+    let code_ctx = builder
+        .ins()
+        .load(I64, MemFlagsData::trusted(), ctx_ptr, SHIM_CODE_CTX_OFFSET);
+    let slots = builder.ins().load(
+        I64,
+        MemFlagsData::trusted(),
+        code_ctx,
+        CODE_CTX_SLOTS_OFFSET,
+    );
+    let offset = i32::try_from(ordinal * std::mem::size_of::<usize>())
+        .expect("dispatch-slot ordinal offset fits i32");
+    builder
+        .ins()
+        .load(I64, MemFlagsData::trusted(), slots, offset)
 }
 
 /// Keep a heap-reservation unwind inside its module boundary.
@@ -12611,6 +12708,10 @@ fn insert_compiled_with_siblings(
     arity: u32,
     mut compiled: CompiledFunction,
 ) {
+    debug_assert!(
+        !compiled.ext_callable || !compiled.has_ext_calls,
+        "an ext_callable body must be context-independent and cannot consume its caller's binding"
+    );
     if compiled.recursive {
         let members = compiled.scc_group.clone();
         let is_member =
@@ -13162,11 +13263,11 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // `call_function` cannot double-borrow.
         let key = cache_key(module, func, arity);
         let (
-            code_ptr,
+            code,
             recursive,
             scc_group,
             has_ext_calls,
-            native_resume_code_ptr,
+            native_resume_code,
             mut native_recursion_sites,
         ) = {
             let mut cache = self.cache.borrow_mut();
@@ -13175,19 +13276,19 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     if c.process_aware {
                         return LeafJitOutcome::NotCompiled;
                     }
-                    let native_resume_code_ptr = c.native_resume_code_ptr;
+                    let native_resume_code = c.resume_handle();
                     let native_recursion_sites =
-                        if allow_native_yield && native_resume_code_ptr.is_some() {
+                        if allow_native_yield && native_resume_code.is_some() {
                             Some(Arc::clone(&c.native_recursion_sites))
                         } else {
                             None
                         };
                     (
-                        c.code_ptr,
+                        c.entry_handle(),
                         c.recursive,
                         c.scc_group.clone(),
                         c.has_ext_calls,
-                        native_resume_code_ptr,
+                        native_resume_code,
                         native_recursion_sites,
                     )
                 }
@@ -13284,19 +13385,19 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         // burst branch can key the deopt backstop on the entry and
                         // demote the whole set together.
                         Some(c) => {
-                            let native_resume_code_ptr = c.native_resume_code_ptr;
+                            let native_resume_code = c.resume_handle();
                             let native_recursion_sites =
-                                if allow_native_yield && native_resume_code_ptr.is_some() {
+                                if allow_native_yield && native_resume_code.is_some() {
                                     Some(Arc::clone(&c.native_recursion_sites))
                                 } else {
                                     None
                                 };
                             (
-                                c.code_ptr,
+                                c.entry_handle(),
                                 c.recursive,
                                 c.scc_group.clone(),
                                 c.has_ext_calls,
-                                native_resume_code_ptr,
+                                native_resume_code,
                                 native_recursion_sites,
                             )
                         }
@@ -13350,7 +13451,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             };
             let mut burst_fcalls = burst;
             let mut outcome = execute_jit_in_epoch(
-                code_ptr,
+                code,
                 func.clone(),
                 arity,
                 module,
@@ -13362,7 +13463,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 // Recursion-mode regions make no cross-module call; they unwind
                 // to the interpreter, never take the reinterpret path.
                 false,
-                allow_native_yield && native_resume_code_ptr.is_some(),
+                allow_native_yield && native_resume_code.is_some(),
                 None,
                 None,
                 Some(code_load_epoch),
@@ -13467,7 +13568,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         let outcome = loop {
             let before = *fcalls;
             let iter_outcome = execute_jit_in_epoch(
-                code_ptr,
+                code,
                 func.clone(),
                 arity,
                 module,
@@ -13580,7 +13681,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         }
 
         enum ProcessCallPlan {
-            RunProcess(*const u8),
+            RunProcess(NativeCodeHandle),
             RunPure,
             Finish(LeafJitOutcome),
         }
@@ -13591,7 +13692,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             match cache.lookup(&key) {
                 JitCacheLookup::Compiled(c) => {
                     if c.process_aware {
-                        ProcessCallPlan::RunProcess(c.code_ptr)
+                        ProcessCallPlan::RunProcess(c.entry_handle())
                     } else {
                         ProcessCallPlan::RunPure
                     }
@@ -13621,7 +13722,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             );
                             match cache.compiled.get(&key) {
                                 Some(c) if c.process_aware => {
-                                    ProcessCallPlan::RunProcess(c.code_ptr)
+                                    ProcessCallPlan::RunProcess(c.entry_handle())
                                 }
                                 Some(_) => ProcessCallPlan::RunPure,
                                 None => ProcessCallPlan::Finish(LeafJitOutcome::NotCompiled),
@@ -13633,8 +13734,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             }
         };
 
-        let code_ptr = match plan {
-            ProcessCallPlan::RunProcess(code_ptr) => code_ptr,
+        let code = match plan {
+            ProcessCallPlan::RunProcess(code) => code,
             ProcessCallPlan::RunPure => {
                 return self.try_call(
                     module,
@@ -13661,7 +13762,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         let _bounce = NativeBounceGuard::enter();
 
         let outcome = execute_jit_in_epoch(
-            code_ptr,
+            code,
             func.clone(),
             arity,
             module,
@@ -13700,15 +13801,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     ) -> LeafJitOutcome {
         self.sync_epoch(code_load_epoch);
         let key = cache_key(module, &state.function, state.arity);
-        let (code_ptr, scc_group) = {
+        let (code, scc_group) = {
             let cache = self.cache.borrow();
             let JitCacheLookup::Compiled(c) = cache.lookup(&key) else {
                 return LeafJitOutcome::NotCompiled;
             };
-            let Some(code_ptr) = c.native_resume_code_ptr else {
+            let Some(code) = c.resume_handle() else {
                 return LeafJitOutcome::NotCompiled;
             };
-            (code_ptr, c.scc_group.clone())
+            (code, c.scc_group.clone())
         };
 
         if x_regs.len() < X_REG_COUNT {
@@ -13743,7 +13844,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             };
             let mut burst_fcalls = burst.saturating_sub(1);
             let outcome = execute_jit_in_epoch(
-                code_ptr,
+                code,
                 resume_ref.function.clone(),
                 resume_ref.arity,
                 module,
@@ -13925,8 +14026,10 @@ pub fn execute_jit(
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
 ) -> LeafJitOutcome {
+    let inert_binding = CodeBinding::inert();
+    let code_ctx = registered_code_ctx(code_ptr).unwrap_or_else(|| inert_binding.code_ctx());
     execute_jit_in_epoch(
-        code_ptr,
+        NativeCodeHandle { code_ptr, code_ctx },
         name,
         arity,
         module,
@@ -13950,7 +14053,7 @@ pub fn execute_jit(
     clippy::not_unsafe_ptr_arg_deref
 )]
 fn execute_jit_in_epoch(
-    code_ptr: *const u8,
+    code: NativeCodeHandle,
     name: AtomIndex,
     arity: u32,
     module: &DreamModule,
@@ -14027,6 +14130,7 @@ fn execute_jit_in_epoch(
         process_ctx: process_ctx
             .map(|ctx| ctx as *mut dreamvm_interp::ProcessBifCtx<'_> as *mut std::ffi::c_void)
             .unwrap_or(std::ptr::null_mut()),
+        code_ctx: code.code_ctx,
     };
 
     let mut frame = JitFrame {
@@ -14069,7 +14173,7 @@ fn execute_jit_in_epoch(
     // This block requires the `unsafe-jit` feature gate (ADR 0009).
     let status: i64 = unsafe {
         let fn_ptr: extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64 =
-            std::mem::transmute(code_ptr);
+            std::mem::transmute(code.code_ptr);
         fn_ptr(&mut frame, &ctx)
     };
 
@@ -14570,6 +14674,217 @@ mod tests {
     fn atom_index(name: &str) -> AtomIndex {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
         AtomIndex::pack(atom, 1, 0)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn constant_module(
+        module_name: AtomIndex,
+        function_name: AtomIndex,
+        value: i64,
+    ) -> DreamModule {
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module_name.clone(),
+                function: function_name.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(lit(Term::int(value))),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut offsets = dreamvm_ir::LabelOffsets::new();
+        offsets.insert(Label(1), 0);
+        offsets.insert(Label(2), 2);
+        DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 0,
+                entry: Label(2),
+            }],
+            instructions,
+            offsets,
+        )
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn ext_tail_caller_module(
+        module_name: AtomIndex,
+        function_name: AtomIndex,
+        target_module: AtomIndex,
+        target_function: AtomIndex,
+    ) -> DreamModule {
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: module_name.clone(),
+                function: function_name.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::CallExtOnly {
+                arity: 0,
+                dest: dreamvm_ir::ExtFunc {
+                    module: target_module,
+                    function: target_function,
+                    arity: 0,
+                    bif_slot: None,
+                },
+            },
+        ];
+        let mut offsets = dreamvm_ir::LabelOffsets::new();
+        offsets.insert(Label(1), 0);
+        offsets.insert(Label(2), 2);
+        DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 0,
+                entry: Label(2),
+            }],
+            instructions,
+            offsets,
+        )
+    }
+
+    #[test]
+    fn ext_slot_ordinals_follow_first_ir_encounter() {
+        let module_b = atom_index("ordinal_b");
+        let function_b = atom_index("fb");
+        let module_a = atom_index("ordinal_a");
+        let function_a = atom_index("fa");
+        let dest_b = dreamvm_ir::ExtFunc {
+            module: module_b.clone(),
+            function: function_b.clone(),
+            arity: 0,
+            bif_slot: None,
+        };
+        let dest_a = dreamvm_ir::ExtFunc {
+            module: module_a.clone(),
+            function: function_a.clone(),
+            arity: 0,
+            bif_slot: None,
+        };
+        let instructions = vec![
+            Instruction::CallExt {
+                arity: 0,
+                dest: dest_b.clone(),
+            },
+            Instruction::CallExt {
+                arity: 0,
+                dest: dest_a,
+            },
+            Instruction::CallExtOnly {
+                arity: 0,
+                dest: dest_b,
+            },
+        ];
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let mut dispatch = DispatchTable::default();
+        let ExtPlan::Admitted(plan) = plan_ext_caller(
+            &instructions,
+            &ExtView::new(),
+            &BifTable::new(),
+            &epoch,
+            &mut dispatch,
+        ) else {
+            panic!("plain external calls must be admitted");
+        };
+
+        assert_eq!(
+            plan.slot_order,
+            vec![
+                dispatch_key(&module_b, &function_b, 0),
+                dispatch_key(&module_a, &function_a, 0),
+            ]
+        );
+        assert_eq!(plan.slot_ordinal(&plan.slot_order[0]), Some(0));
+        assert_eq!(plan.slot_ordinal(&plan.slot_order[1]), Some(1));
+        assert_eq!(plan.slots.len(), 2, "a repeated target shares its ordinal");
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn compiled_ext_caller_observes_a_rebound_code_binding() {
+        let bif_table = Arc::new(BifTable::new());
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("JitCompiler::new");
+        let target_module = atom_index("rebound_target");
+        let target_function = atom_index("value");
+        let first_module = constant_module(target_module.clone(), target_function.clone(), 42);
+        let second_module = constant_module(target_module.clone(), target_function.clone(), 7);
+        let first = compiler
+            .compile_function(&first_module, target_function.clone(), 0)
+            .expect("compile first target");
+        let second = compiler
+            .compile_function(&second_module, target_function.clone(), 0)
+            .expect("compile rebound target");
+        assert!(first.ext_callable && second.ext_callable);
+
+        let caller_name = atom_index("call");
+        let caller_module = ext_tail_caller_module(
+            atom_index("rebound_caller"),
+            caller_name.clone(),
+            target_module.clone(),
+            target_function.clone(),
+        );
+        let key = dispatch_key(&target_module, &target_function, 0);
+        let first_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let mut first_dispatch = DispatchTable::default();
+        let mut ext_view = ExtView::new();
+        ext_view.insert(
+            key.clone(),
+            ExtTargetView::new(true).with_code_ptr(first.code_ptr),
+        );
+        let caller = compiler
+            .compile_function_with_ext(
+                &caller_module,
+                caller_name.clone(),
+                0,
+                &ext_view,
+                &first_epoch,
+                &mut first_dispatch,
+            )
+            .expect("compile ext caller");
+        // Make the original binding observably stale. The rebound execution
+        // must read the replacement epoch (still zero), not this bumped one.
+        first_epoch.bump();
+
+        let rebound_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let mut rebound_dispatch = DispatchTable::default();
+        let rebound_slot = rebound_dispatch.slot(&key, rebound_epoch.load());
+        rebound_slot.install(second.code_ptr, rebound_epoch.load());
+        let rebound = CodeBinding::new(Some(Arc::clone(&rebound_epoch)), vec![rebound_slot]);
+
+        let mut x_regs = vec![Term::nil(); X_REG_COUNT];
+        let mut fcalls = 4_000;
+        let outcome = execute_jit_in_epoch(
+            NativeCodeHandle {
+                code_ptr: caller.code_ptr,
+                code_ctx: rebound.code_ctx(),
+            },
+            caller_name,
+            0,
+            &caller_module,
+            None,
+            &mut x_regs,
+            bif_table.as_ref(),
+            None,
+            &mut fcalls,
+            true,
+            false,
+            None,
+            None,
+            Some(&rebound_epoch),
+        );
+
+        match outcome {
+            LeafJitOutcome::Ran(Ok(value)) => assert_eq!(value, Term::int(7)),
+            _ => panic!("rebound caller must run through the replacement slot"),
+        }
     }
 
     #[test]
