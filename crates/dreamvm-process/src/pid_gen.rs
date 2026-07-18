@@ -12,7 +12,7 @@
 //! wraps after exceeding the limit. DREAM uses a 28-bit `id` counter matching
 //! both the internal layout and `NEW_PID_EXT`'s `id` field range.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -25,11 +25,23 @@ use erly_symbols::{Atom, Pid as ErlPid};
 /// 28-bit id on the wire.
 const PID_ID_MAX: u32 = (1 << 28) - 1;
 
+/// Pack `(id, serial)` into the generator's counter word: `serial` high, `id`
+/// low. Kept next to [`unpack_state`] so the layout is defined in one place.
+const fn pack_state(id: u32, serial: u32) -> u64 {
+    ((serial as u64) << 32) | (id as u64)
+}
+
+/// Inverse of [`pack_state`]: `(id, serial)`.
+const fn unpack_state(state: u64) -> (u32, u32) {
+    (state as u32, (state >> 32) as u32)
+}
+
 /// Monotonically-increasing PID generator for a single DREAM node.
 ///
-/// Thread-safe via `AtomicU32`. The generator issues each new process a unique
-/// `erly_symbols::Pid` by incrementing the `id` counter; when it wraps past
-/// `PID_ID_MAX`, the `serial` is incremented.
+/// Thread-safe: the `(id, serial)` counter lives in a single atomic word
+/// advanced by one CAS, so the whole advance is indivisible. The generator
+/// issues each new process a unique `erly_symbols::Pid` by incrementing the
+/// `id` counter; when it wraps past `PID_ID_MAX`, the `serial` is incremented.
 ///
 /// # Uniqueness guarantee
 ///
@@ -51,10 +63,17 @@ const PID_ID_MAX: u32 = (1 << 28) - 1;
 /// incarnation and is NOT local. The generator carries the live creation so
 /// [`is_local`](Self::is_local) can make that distinction.
 pub struct PidGenerator {
-    /// Current `id` counter (28-bit range, wraps to 0).
-    id: AtomicU32,
-    /// Current `serial` (incremented each time `id` wraps).
-    serial: AtomicU32,
+    /// The `(id, serial)` counter packed into a single word: `serial` in the
+    /// high 32 bits, the next `id` to issue in the low 32 bits. The whole
+    /// `(id, serial)` advance is one CAS on this word so no two callers can
+    /// ever observe or emit the same pair -- see [`Self::next`]. The `id`
+    /// occupies its BEAM-native 28-bit range (`1..=id_wrap_max`); `serial`
+    /// bumps when `id` wraps.
+    state: AtomicU64,
+    /// The id value at which the counter wraps back to 1 and bumps the serial.
+    /// Production always uses [`PID_ID_MAX`]; a test constructor lowers it so
+    /// the wrap transition can be exercised without minting 2^28 pids.
+    id_wrap_max: u32,
     /// The canonical node atom for this generator.
     node: Atom,
     /// The running node's creation (incarnation). `0` until distribution
@@ -71,8 +90,9 @@ impl PidGenerator {
     /// OTP reserves it for the "init" process and for internal sentinels).
     pub fn new(node: Atom) -> Self {
         Self {
-            id: AtomicU32::new(1),
-            serial: AtomicU32::new(0),
+            // The first PID issued is (id = 1, serial = 0).
+            state: AtomicU64::new(pack_state(1, 0)),
+            id_wrap_max: PID_ID_MAX,
             node,
             // A freshly-booted node is non-distributed: creation `0`, matching
             // OTP's `erts_this_node->creation == 0` for `nonode@nohost`.
@@ -86,6 +106,20 @@ impl PidGenerator {
             .parse::<Atom>()
             .expect("static node name is a valid atom");
         Self::new(node)
+    }
+
+    /// Test-only constructor that seeds the internal counter and lowers the
+    /// wrap bound. Seeding near a small `id_wrap_max` lets a multi-threaded test
+    /// exercise the wrap transition (where a duplicate `(id, serial)` could be
+    /// minted) without generating 2^28 pids first.
+    #[cfg(test)]
+    fn with_counters(node: Atom, id: u32, serial: u32, id_wrap_max: u32) -> Self {
+        Self {
+            state: AtomicU64::new(pack_state(id, serial)),
+            id_wrap_max,
+            node,
+            creation: AtomicU32::new(0),
+        }
     }
 
     /// The canonical node atom this generator stamps onto every PID.
@@ -125,12 +159,19 @@ impl PidGenerator {
 
     /// Issue the next unique PID.
     ///
-    /// Atomically increments the id counter. When id overflows past
-    /// `PID_ID_MAX`, wraps to 1 and increments the serial.
+    /// The `(id, serial)` counter advances as a SINGLE atomic CAS on one packed
+    /// word: this caller reads the current `(id, serial)`, computes the
+    /// successor (bump `id`, or wrap `id` to 1 and bump `serial` when it reaches
+    /// `id_wrap_max`), and installs the successor. Only the caller that wins the
+    /// CAS emits the pair it read; losers retry with the fresh value. Because the
+    /// read-and-advance is indivisible, no two callers can ever observe or emit
+    /// the same `(id, serial)` -- including across the wrap boundary, where a
+    /// split "reset id, then bump serial" would otherwise let a second thread
+    /// mint a duplicate.
     ///
-    /// Uses `Ordering::Relaxed` for independent counter reads and the ordinary
-    /// increment. The wrap transition uses `Ordering::AcqRel` so sibling
-    /// schedulers cannot both install the next id range.
+    /// `AcqRel` on success orders the transition against sibling schedulers;
+    /// `Relaxed` on the failed-CAS reload is sufficient because the retry
+    /// re-reads and re-validates.
     pub fn next(&self) -> ErlPid {
         // Every minted pid carries the node's live creation (incarnation) so
         // it classifies as local to THIS incarnation and not a prior one. A
@@ -138,19 +179,24 @@ impl PidGenerator {
         // ETF encoder still recognises as "locally minted, stamp the live
         // EPMD creation at wire-encode time" (local_identity.rs).
         let creation = self.creation.load(Ordering::Relaxed);
-        // Fetch-increment the id.
-        let id = self.id.fetch_add(1, Ordering::Relaxed);
-        if id > PID_ID_MAX {
-            // Wrap the id back to 1 and bump the serial.
-            // Use compare_exchange to ensure only one thread wraps.
-            let _ = self
-                .id
-                .compare_exchange(id + 1, 1, Ordering::AcqRel, Ordering::Relaxed);
-            let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-            ErlPid::new(self.node.clone(), 1, serial + 1, creation)
-        } else {
-            let serial = self.serial.load(Ordering::Relaxed);
-            ErlPid::new(self.node.clone(), id, serial, creation)
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let (id, serial) = unpack_state(cur);
+            // The successor pair: wrap id -> 1 and bump serial at the bound,
+            // otherwise just advance id. `serial` wraps silently on overflow
+            // (2^32 wraps of the id space -- see the type-level docs).
+            let next = if id >= self.id_wrap_max {
+                pack_state(1, serial.wrapping_add(1))
+            } else {
+                pack_state(id + 1, serial)
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return ErlPid::new(self.node.clone(), id, serial, creation),
+                Err(observed) => cur = observed,
+            }
         }
     }
 }
@@ -227,6 +273,72 @@ mod tests {
         let other_node = "other@host".parse::<Atom>().expect("valid atom");
         let remote = ErlPid::new(other_node, 1, 0, 0);
         assert!(!pid_gen.is_local(&remote), "a remote-node pid is not local");
+    }
+
+    #[test]
+    fn concurrent_mint_across_wrap_has_no_duplicate_pids() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::thread;
+
+        // A small wrap bound so continuous minting from several threads crosses
+        // the wrap boundary thousands of times per run -- the transition where a
+        // racy generator can hand two callers the same (id, serial). Seed one
+        // below the bound so the very first mints already straddle a wrap.
+        const WRAP_MAX: u32 = 8;
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 40_000;
+
+        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        // Seed the id AT the wrap bound so the very first mint wraps, and keep
+        // it there via the small bound so every few mints cross again.
+        let seed_id = WRAP_MAX;
+        let seed_serial = 0;
+        let pid_gen = Arc::new(PidGenerator::with_counters(
+            node,
+            seed_id,
+            seed_serial,
+            WRAP_MAX,
+        ));
+
+        let seen: Arc<Mutex<HashSet<(u32, u32)>>> = Arc::new(Mutex::new(HashSet::new()));
+        let dup: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let pid_gen = Arc::clone(&pid_gen);
+                let seen = Arc::clone(&seen);
+                let dup = Arc::clone(&dup);
+                thread::spawn(move || {
+                    // Mint into a thread-local batch, then fold into the shared
+                    // set. Folding per-pid under the lock would serialise the
+                    // threads and hide the race; batching keeps them contending
+                    // on the generator, which is the point.
+                    let mut local = Vec::with_capacity(PER_THREAD);
+                    for _ in 0..PER_THREAD {
+                        let pid = pid_gen.next();
+                        local.push((pid.id(), pid.serial()));
+                    }
+                    let mut seen = seen.lock().expect("seen lock");
+                    for key in local {
+                        if !seen.insert(key) {
+                            *dup.lock().expect("dup lock") = Some(key);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let dup = *dup.lock().expect("dup lock");
+        assert!(
+            dup.is_none(),
+            "a pid (id, serial) pair was minted twice across the wrap boundary: {dup:?} -- \
+             the (id, serial) advance is not a single atomic transition"
+        );
     }
 
     #[test]
