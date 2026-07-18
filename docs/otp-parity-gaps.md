@@ -50,12 +50,14 @@ unproven -- prove with a differential) · **FEATURE-FLAG** (present, opt-in) ·
 | `phash2` on a DREAM resource/ref returns constant `0` | `backlog.md` | total hash collision for sharding on such terms | Small, OTP-visible. |
 | Port `monitors` / `monitored_by` return empty | `dreamvm-port` | `erlang:monitor(port, P)` observers not reported | Small parity gap (distinct from `erl_ddll`, which is out-of-domain). |
 | Standalone `dets` scan (`select`/`match`/`foldl`/`traverse`/`select_delete`) | compat-matrix line 76 | matrix says "bad_object ... under investigation" | **Conflicting evidence** -- a differential lock (`dream_dets_advanced_diff.rs`) covers these vs OTP 29.0.1 and passes, suggesting the matrix row is STALE. Resolve with a one-line live check (`dets:select`), then either fix the row or fix the scan. |
-| SSL `export_key_materials/4`, `update_keys/2`, canonical `prf/5` | `dreamvm-bif-ssl` | return `notsup`; **DREAM's own read/write-split drops the live rustls conn** (not a rustls limit) | `export_key_materials` (RFC5705) is used by real protocols. Fixable by retaining conn access. |
+| SSL `export_key_materials/4`, `update_keys/2`, canonical `prf/5` | `dreamvm-bif-ssl` | return `notsup`; **DREAM's own read/write-split drops the live rustls conn** (not a rustls limit) | `export_key_materials` (RFC5705) is used by RADIUS/EAP, WebRTC, token binding. Fixable by retaining conn access. Verify rustls 0.23.40 exposes `ConnectionCommon::export_keying_material` + `refresh_traffic_keys` (expected) before scheduling. |
 | SSL staged handshake (`handshake_continue/cancel`, `{handshake, hello}`) | `dreamvm-bif-ssl` | DREAM completes handshake at accept | Used by SNI-based cert selection / mid-handshake gating. |
 | ODBC (`odbc:connect` -> `undef`) | (no crate) | needs the `odbcserver` C **port program** (not a NIF) | Enterprise DB-via-ODBC (MSSQL/Oracle/DB2). Buildable as a native port over unixODBC / the Rust `odbc-api` crate. Not consumer-gate-able. |
 | `global:trans` distributed application takeover | `backlog.md` "Triggered" | deferred "when a rolling-upgrade workflow needs it" | Standard `{distributed, App}` failover/takeover. |
 | Common Test breadth (`ct_peer`/`ct_master`, hooks, cover, event handlers) | `backlog.md` "Triggered" | deferred "when those workflows become release requirements" | CT is a first-class framework real projects run. (Core CT auto-loads; verify + extend.) |
 | Crypto exotic tail: SLH-DSA(*), Ed448, X448, brainpool + binary-field EC curves, DSS | `dreamvm-bif-crypto`; ADR 0026 | `notsup` | Ed448/X448 have safe RustCrypto backends and should move to the default build. SLH-DSA(*) has no mature safe-Rust backend -> DEFERRED. The brainpool/binary-curve/DSS tail is the c-openssl FEATURE-FLAG. |
+| `rand` seeded sequences not bit-identical to OTP `exsss`/`exsp`/`exro928ss` | `dreamvm-bif-erlang` (Xoshiro256++ backing) | different draws for the same seed | Silent parity break for anyone pinning an algorithm for reproducibility (recorded-seed property tests, deterministic shuffles). OTP's generators are documented deterministic algorithms, portable to Rust -- not a technical wall. Port the three so seeded draws match C BEAM byte-for-byte. Medium effort. |
+| Store-only socket options (accepted, no kernel effect) | `dreamvm-bif-inet` (`prim_socket`/`inet`/`gen_udp` rows: "several accepted inet options remain store-only") | option is accepted then silently has no effect | **Worse than `notsup`** -- a divergence with no error, the exact "user hits it and silently walks away" failure mode. Needs a dedicated option-faithfulness pass: apply-or-reject every option, never accept-and-ignore. |
 
 ## VERIFY -- expected to work, currently unproven (add a differential)
 
@@ -78,6 +80,15 @@ worked" risk. None are consumer-gated; none should be marked deferred.
 | `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, dupnames, CR/`\R` newline modes) | `dreamvm-bif-erlang` `re_pcre2.rs`; `c-pcre2` (default **off**); ADR 0027 | Default `fancy-regex` engine is oracle-verified byte-identical for everything it accepts, **including backreferences + lookaround**. The C-only tail is served byte-for-byte by the opt-in libpcre2 backend. **Decision for v0.8:** measure the default backend's real corpus coverage, then decide whether to ship `c-pcre2` on by default vs. accept as documented minor gap. |
 | c-openssl exotic crypto (brainpool/binary curves, DSS, SRP, RSA-X9.31) | `dreamvm-bif-crypto`; ADRs 0026/0027 | Purely additive optional backend; ADR 0026's own audit shows stock Elixir/Erlang/Phoenix/Ecto don't reach these. SRP additionally needs a constant-time modexp backend. Legit feature-flag (not "no consumer"). |
 | **wx** (+ `observer`/`debugger`/`et`/`reltool` **GUI frontends** riding it) | `backlog.md` L582 | See below. The GUI *frontends* ride the wx flag; the *backends* (`observer_backend`, `et_collector`, `reltool_server`, core `erl_debugger`) already auto-load and work. |
+
+**Open decision for v0.8 (needs a call).** The `c-pcre2` and `c-openssl` flags
+are defensible on *build cost* (default-on would force a C toolchain + libssl /
+libpcre2 on every user) -- a legitimate compromise, not consumer-gating. But the
+"just works out of the box" goal still means a *stock* build `notsup`s Ed448 or
+fails an `(?(DEFINE))` regex, and that user silently walks. The call is: accept
+the default-off build-cost trade, or ship a **prebuilt-with-C-backends release
+channel** so the out-of-the-box binary has full coverage while source builds stay
+lean. This is a packaging/release-strategy decision, flagged for the owner.
 
 ### wx -- the detail
 
@@ -149,9 +160,11 @@ internal observability -- `runnable_ports`, lock counting, DTrace/SystemTap
 
 ## Structural recommendation -- close the consumer-gating loophole
 
-`stewardship/scope-and-completeness.md` already bans consumer-gating ("no crate
-consumes it yet / can be done later / API not designed / not written" are *not*
-sufficient reasons). But `backlog.md`'s **"Triggered work"** section reopens it:
+**ADR 0005**, CLAUDE.md, and `stewardship/scope-and-completeness.md` already ban
+consumer-gating -- ADR 0005 requires a deferral reason that is "*not* 'No internal
+consumer yet' and *not* 'we'll get to it later'". The bar is not new to DREAM;
+the audit's job was to catch violations of it. But `backlog.md`'s **"Triggered
+work"** section reopens it:
 a measurement/workload trigger is legitimate for *performance* work and invalid
 for *parity*. **Recommend scoping the "Triggered work" preamble to explicitly
 exclude OTP-parity surface**, and the same guard on `goals-and-non-goals.md`'s
