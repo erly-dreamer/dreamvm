@@ -1,5 +1,16 @@
 # JIT admission policy -- stop the net-loss on recursion/loop workloads
 
+> **SUPERSEDED (2026-07-18) -- the "JIT was a net loss / ~2.4x net loss"
+> premise this document responds to was a BENCHMARK HARNESS CONFOUND, not a real
+> JIT property.** The s3a/s3d/s3dab/live_jit seam benches drove the JIT through
+> per-iteration `call_function`, which deep-cloned the module every call and,
+> after the per-VM epoch change (`5a4dcad04`, 2026-07-13), forced a full
+> Cranelift recompile every iteration -- so the JIT leg measured compile cost,
+> not execution. With the shared-`Arc` + stable-epoch harness fix, the JIT is a
+> net WIN on these shapes (single-host; formal re-baseline owed). The net-loss
+> framing here does not stand; see `benches/live_jit.rs`'s superseded note for
+> the mechanism.
+
 - **Lever**: make the leaf JIT never SLOWER than the interpreter floor on shapes
   it cannot help (recursion, loops), so `unsafe-jit` is a strict win-or-neutral.
 - **Branch**: `perf/jit-policy`

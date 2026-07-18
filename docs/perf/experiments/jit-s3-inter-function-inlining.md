@@ -1,5 +1,21 @@
 # JIT S3 -- inter-function inlining (the dispatch-win keystone)
 
+> **SUPERSEDED (2026-07-18) -- the "net loss / K=1 slower / S3a is a NULL /
+> ~1.1us seam" verdicts in this document were a BENCHMARK HARNESS CONFOUND, not a
+> real JIT property.** The s3a/s3d/s3dab/live_jit benches drove the JIT through
+> per-iteration `call_function`, which deep-cloned the module every call (a
+> ~40us floor, present at the 2026-07-01 measurement) and, after the per-VM
+> code-load-epoch change (`5a4dcad04`, 2026-07-13), minted a fresh
+> `CodeLoadEpoch` `Arc` per call so the thread-local leaf-JIT cache saw a stale
+> epoch and Cranelift RECOMPILED the leaf every iteration -- so the JIT leg
+> measured compile/setup cost, not execution. With the shared-`Arc` +
+> stable-epoch harness fix (`benches/live_jit.rs` and the other three seam
+> benches), the JIT is a NET WIN (~flat, ~2-22x faster than the interpreter
+> across these shapes on a single host; a formal quiet-host re-baseline is owed
+> before quoting figures). Every net-loss verdict below is reversed; the per-call
+> re-entry reasoning is retained for the record, only the top-line results are
+> wrong. See `benches/live_jit.rs`'s superseded-verdict note for the mechanism.
+
 - **Lever**: compile a hot function AND its callees into ONE native region,
   entered from the interpreter seam ONCE per region call, so the per-call
   re-entry cost that made the Tier-1 leaf-via-seam a NET LOSS (~2.4x slower,

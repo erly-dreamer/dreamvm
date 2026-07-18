@@ -2,6 +2,14 @@
 
 Status: retained implementation; current work continues in the Gate-2 program
 
+> **SUPERSEDED (2026-07-18) for any "net loss" claim (e.g. the leaf-JIT-via-seam
+> "net loss" note below):** those verdicts came from the s3a/s3d/s3dab/live_jit
+> benches, which drove the JIT via per-iteration `call_function` and so measured
+> Cranelift RECOMPILE cost (per-call module clone + a fresh `CodeLoadEpoch` `Arc`
+> per call after `5a4dcad04`), not execution. The shared-`Arc` + stable-epoch
+> harness fix shows the JIT a net win on these shapes (single-host; re-baseline
+> owed). See `benches/live_jit.rs`'s superseded note for the mechanism.
+
 ## Outcome
 
 DREAM's Cranelift tier is no longer accurately described as a leaf-only,
