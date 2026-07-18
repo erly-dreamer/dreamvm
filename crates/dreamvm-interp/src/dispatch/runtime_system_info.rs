@@ -1086,12 +1086,13 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             // monotonic epoch start in native nanoseconds.
             // erl_time.h: ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units.
             //
-            // TODO(F6): these constants assume ERTS_COMPILE_TIME_MONOTONIC_TIME_UNIT
-            // = 1_000_000_000 (nanosecond resolution), which is the default for
-            // OTP 29 on x86_64 Linux/macOS. An OTP build with --enable-time-unit=us
-            // (microsecond) would produce different values. Defer fixing until a real
-            // consumer (benchmark or compat run on a non-ns OTP build) drives the
-            // divergence. See fresh-eyes-v5-findings.md F6.
+            // These constants assume ERTS_COMPILE_TIME_MONOTONIC_TIME_UNIT
+            // = 1_000_000_000 (nanosecond resolution). That is not a deferral:
+            // DREAM's runtime is nanosecond by construction, and DREAM's embedded
+            // OTP is never built with --enable-time-unit=us (microsecond), so no
+            // reachable configuration produces the microsecond values -- the only
+            // build that would differ is one DREAM does not ship. See F6 in
+            // fresh-eyes-v5-findings.md.
             const START_NS: i64 = -576_460_752_000_000_000;
             Some(Term::from(START_NS))
         }

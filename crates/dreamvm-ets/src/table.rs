@@ -1803,12 +1803,15 @@ impl Table {
         let mut arena = Arena::current();
         // Collect the in-range slice from every map (one for BTree, every shard
         // for ShardedBTree), then merge into ascending key order. Each map's
-        // `range` is already key-sorted; sort the concatenated slice to get the
-        // GLOBAL order. (A streaming k-way merge is O(N log K) vs this O(N log
-        // N); range_objects feeds `select`/`select_reverse`, which already
-        // snapshot into a Vec, so the sort is a marginal addition over the
-        // existing collect. Revisit with a heap merge if a large-range select
-        // shows hot.)
+        // `range` is already key-sorted; sort the concatenated slice by
+        // `OrderedKey` to get the GLOBAL order. The result is OTP-faithful
+        // ascending key order -- the concatenate-then-sort is a purely internal
+        // detail of the hash-partitioned sharded backend, NOT a behavioural
+        // divergence. (The remaining note is a perf tradeoff, not correctness: a
+        // streaming k-way merge is O(N log K) vs this O(N log N); range_objects
+        // feeds `select`/`select_reverse`, which already snapshot into a Vec, so
+        // the sort is a marginal addition over the existing collect. Revisit with
+        // a heap merge if a large-range select shows hot.)
         let objs = self.storage.with_all_btree_read(|view| {
             let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> = view
                 .maps()

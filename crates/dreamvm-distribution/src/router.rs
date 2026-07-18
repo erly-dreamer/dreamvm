@@ -2807,7 +2807,7 @@ pub enum RouteOutcome {
     /// the send is silently discarded.
     Dropped,
     /// The message was an unsupported opcode or a shape DREAM does not
-    /// handle at v0.3; logged and skipped.
+    /// handle; logged and skipped.
     Skipped {
         /// Human-readable reason.
         reason: &'static str,
@@ -2866,7 +2866,7 @@ pub fn route_message(
                     }
                 }
                 Err(_) => RouteOutcome::Skipped {
-                    reason: "SEND payload contains unsupported ETF shape at v0.3",
+                    reason: "SEND payload contains unsupported ETF shape",
                 },
             }
         }
@@ -2893,7 +2893,7 @@ pub fn route_message(
                     }
                 }
                 Err(_) => RouteOutcome::Skipped {
-                    reason: "SEND_SENDER payload contains unsupported ETF shape at v0.3",
+                    reason: "SEND_SENDER payload contains unsupported ETF shape",
                 },
             }
         }
@@ -2951,7 +2951,7 @@ pub fn route_message(
                     }
                 }
                 Err(_) => RouteOutcome::Skipped {
-                    reason: "REG_SEND payload contains unsupported ETF shape at v0.3",
+                    reason: "REG_SEND payload contains unsupported ETF shape",
                 },
             }
         }
@@ -3218,7 +3218,7 @@ pub fn route_message(
                     push_signal_to(table, &to, signal)
                 }
                 Err(_) => RouteOutcome::Skipped {
-                    reason: "MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
+                    reason: "MONITOR_P_EXIT reason contains unsupported ETF shape",
                 },
             }
         }
@@ -3260,7 +3260,7 @@ pub fn route_message(
                     push_signal_to(table, &to, signal)
                 }
                 Err(_) => RouteOutcome::Skipped {
-                    reason: "PAYLOAD_MONITOR_P_EXIT reason contains unsupported ETF shape at v0.3",
+                    reason: "PAYLOAD_MONITOR_P_EXIT reason contains unsupported ETF shape",
                 },
             }
         }

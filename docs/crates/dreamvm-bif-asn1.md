@@ -65,13 +65,15 @@ ASN.1 compiler-generated Erlang modules when encoding.
 
 ### Deferred from v0.4 scope
 
-- **`decode_per/3` and `encode_per/2`.** These are schema-driven PER
-  BIFs; the OTP NIF only exposes `encode_per_complete/1` (the final
-  bit-packing step) directly. The schema-driven decode lives in
-  generated Erlang code; the BIF surface it needs is `encode_per_complete`.
-  Engineering reason for deferral: no consumer in the v0.4 SSL path; C2
-  may use rustls-formatted cert/key files that bypass the ASN.1 PER path
-  entirely.
+- **`decode_per/3` and `encode_per/2` are not a BIF target (moot).** They
+  are not `asn1rt_nif` exports: schema-driven PER encode/decode runs as
+  ordinary generated Erlang (the ASN.1 compiler's `*_per`/`asn1rt_per_*`
+  output) that calls down to `encode_per_complete/1` for the final
+  bit-packing step -- the one PER NIF surface DREAM implements. There is no
+  NIF to add here; the schema-driven PER runtime already works as native
+  BEAM code over `encode_per_complete/1`. (An earlier note framed this as a
+  "no consumer in the v0.4 SSL path" deferral; that reason was misleading --
+  the target is moot, not deferred.)
 
 - **Full ASN.1 schema compilation.** The OTP ASN.1 compiler generates
   Erlang modules from ASN.1 schemas; those generated modules call into
