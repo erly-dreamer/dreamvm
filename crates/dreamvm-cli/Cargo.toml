@@ -238,6 +238,7 @@ alloc-jemalloc = ["dep:tikv-jemallocator"]
 zip = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
@@ -251,6 +252,10 @@ erly-epmd-tokio = { workspace = true }
 # ssl accept-active inheritance differential: mint a self-signed leaf cert on
 # disk so the escript can `ssl:listen` with a real `{certfile, _}` / `{keyfile, _}`.
 rcgen = { workspace = true }
+
+[[bench]]
+name = "embedded_cold_start"
+harness = false
 
 [lints]
 workspace = true

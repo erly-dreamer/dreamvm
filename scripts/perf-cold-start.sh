@@ -2,87 +2,193 @@
 #
 # perf-cold-start.sh -- Class-4 cold-start measurement rig.
 #
-# WHAT THIS IS
-#   The cold-start comparison harness named in
-#   `docs/stewardship/performance-bar.md`. It:
-#   1. Runs `cargo bench -p dreamvm --bench cold_start` (the in-process
-#      criterion rig) and extracts the `kernel_boot_to_ready` headline
-#      number -- this is the perf-bar gating figure.
-#   2. Wall-clock measures `dream erl -noshell -eval 'halt(0).'` (the
-#      user-facing binary startup time, not the bar but the honest
-#      "cold operator run" figure).
-#   3. Wall-clock measures `erl -noshell -eval 'halt(0).'` on the
-#      mise-pinned C BEAM (OTP 29.0.1) for reference.
+# The historical `cold_start/kernel_boot_to_ready` row remains the only
+# <100 ms bar input. Integrated rows use the public embedding boundary to
+# separate disk OTP boot, embedded bundle validation, and embedded OTP boot.
+# Binary wall-clock rows explicitly force disk or embedded OTP so ambient
+# `DREAM_OTP_ROOT` cannot silently change the subject.
 #
-# BAR (per performance-bar.md class 4)
-#   `kernel_boot_to_ready` < 100ms (daemon without an app).
-#   Phoenix-app bar (under 1.5x of equivalent `erl -boot`) is NOT
-#   measured here -- no acceptance Phoenix boot harness exists yet.
+# Usage:
+#   scripts/perf-cold-start.sh
+#   REPS=5 scripts/perf-cold-start.sh
+#   REPORT_OUT=/path/to/report.json scripts/perf-cold-start.sh
 #
-# HOW THE NUMBERS RELATE
-#   The criterion number (kernel_boot_to_ready) is the perf-bar number:
-#   it measures the OTP kernel boot inside the process, without binary
-#   startup noise. The binary wall-clock numbers are informational -- they
-#   include all startup overhead (Rust runtime, CLI, OTP boot via the
-#   switch interpreter), and the gap vs C BEAM mirrors the dispatch/codegen
-#   overhead the throughput rig also shows.
-#
-# USAGE
-#   scripts/perf-cold-start.sh               # build + bench
-#   REPS=5 scripts/perf-cold-start.sh        # fewer wall-clock samples
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-cold-start.sh
-#
-# ENV OVERRIDES
-#   REPS      wall-clock samples per command (default 10; median reported).
-#   DREAM_BIN path to the release `dreamvm-cli` binary (default: auto-built).
-#
-# EXIT STATUS
-#   0  criterion bench ran and the kernel_boot_to_ready number is below
-#      the 100ms bar.
-#   1  build failed, mise erl not available, or bar breached.
-#
+# `REPORT_OUT` is optional. The canonical JSON report is always printed and
+# contains exact row names plus archive, binary, toolchain, source, and host
+# provenance. This rig needs Criterion and the pinned language toolchain, but
+# it does not need perf-event privileges.
+
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
+REPORT_PY="$SCRIPT_DIR/perf_cold_start_report.py"
 REPS="${REPS:-10}"
+REPORT_OUT="${REPORT_OUT:-}"
 
 fail() { echo "perf-cold-start: $*" >&2; exit 1; }
 
-# ---------------------------------------------------------------------------
-# Tooling preflight.
-# ---------------------------------------------------------------------------
-command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the pinned erl)"
-mise exec -- erl -version >/dev/null 2>&1   || fail "mise erl not runnable; run 'mise install'"
-command -v cargo >/dev/null 2>&1            || fail "cargo not found"
+command -v mise >/dev/null 2>&1 || fail "mise not found on PATH"
+command -v cargo >/dev/null 2>&1 || fail "cargo not found"
+command -v python3 >/dev/null 2>&1 || fail "python3 not found"
+mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
+[ -f "$REPORT_PY" ] || fail "report parser not found: $REPORT_PY"
+[[ "$REPS" =~ ^[1-9][0-9]*$ ]] || fail "REPS must be a positive integer"
 
+# Resolve one pinned OTP input and force every disk/archive build to use it.
+OTP_ROOT_RAW="$(mise exec -- erl -noshell -boot no_dot_erlang -eval \
+  'io:format("~s",[code:root_dir()]),halt(0).' 2>/dev/null)" \
+  || fail "cannot query the pinned OTP root"
+[ -d "$OTP_ROOT_RAW" ] || fail "pinned OTP root is not a directory: $OTP_ROOT_RAW"
+OTP_ROOT="$(cd "$OTP_ROOT_RAW" && pwd -P)"
 OTP_REL="$(mise exec -- erl -noshell -eval \
-  'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
+  'io:format("~s",[erlang:system_info(otp_release)]),halt(0).' 2>/dev/null)" \
+  || fail "cannot query the pinned OTP release"
+OTP_PIN="$(python3 - "$ROOT/mise.toml" <<'PYEOF'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+match = re.search(r'^erlang\s*=\s*"([^"]+)"', text, re.MULTILINE)
+if match is None:
+    raise SystemExit("mise.toml has no erlang pin")
+print(match.group(1))
+PYEOF
+)" || fail "cannot read the pinned OTP version"
+OTP_VERSION="$(python3 - "$OTP_ROOT" <<'PYEOF'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+releases = root / "releases"
+fields = (releases / "start_erl.data").read_text(encoding="utf-8").split()
+release = fields[1] if len(fields) > 1 else ""
+candidates = [releases / release / "OTP_VERSION", root / "OTP_VERSION"]
+for path in candidates:
+    if path.is_file():
+        version = path.read_text(encoding="utf-8").strip().rstrip("*").strip()
+        if version:
+            print(version)
+            break
+else:
+    print(release or root.name)
+PYEOF
+)" || fail "cannot read the selected OTP version"
+[ "$OTP_VERSION" = "$OTP_PIN" ] || fail \
+  "selected OTP $OTP_VERSION at $OTP_ROOT does not match mise.toml pin $OTP_PIN"
 
-# Resolve / build the DREAM release binary.
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
-else
-  echo "perf-cold-start: building release dreamvm-cli..." >&2
-  ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
-    || fail "release build of dreamvm-cli failed"
-  TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
-    | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+# Build the binary used for the process-level wall rows. External binary
+# overrides are intentionally unsupported: the embedded row and recorded
+# archive digest must describe the same controlled source root and build tree.
+echo "perf-cold-start: building release dreamvm-cli..." >&2
+(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
+  || fail "release build of dreamvm-cli failed"
+TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")" \
+  || fail "cannot resolve Cargo target directory"
+DREAM_BIN="$TARGET_DIR/release/dreamvm"
+[ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+DREAM_BIN="$(python3 - "$DREAM_BIN" <<'PYEOF'
+import pathlib, sys
+print(pathlib.Path(sys.argv[1]).resolve(strict=True))
+PYEOF
+)" || fail "cannot canonicalize DREAM_BIN"
+
+SCRATCH="$(mktemp -d)" || fail "cannot create report scratch directory"
+trap 'rm -rf "$SCRATCH"' EXIT
+LOW_OUT="$SCRATCH/cold-start-low-level.txt"
+INTEGRATED_OUT="$SCRATCH/cold-start-integrated.txt"
+BASE_REPORT="$SCRATCH/base-report.json"
+FINAL_REPORT="$SCRATCH/report.json"
+
+echo
+echo "perf-cold-start: running historical low-level Criterion rows..."
+if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
+  cargo bench -p dreamvm --bench cold_start) >"$LOW_OUT" 2>&1; then
+  cat "$LOW_OUT" >&2
+  fail "historical cold_start bench failed"
 fi
+
+echo "perf-cold-start: running integrated disk/archive Criterion rows..."
+if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
+  cargo bench -p dreamvm-cli --bench embedded_cold_start \
+    --no-default-features --features unsafe-arena,embedded-otp) \
+    >"$INTEGRATED_OUT" 2>&1; then
+  cat "$INTEGRATED_OUT" >&2
+  fail "integrated embedded_cold_start bench failed"
+fi
+
+GIT_REVISION="$(cd "$ROOT" && git rev-parse HEAD)" || fail "cannot read git revision"
+if [ -z "$(cd "$ROOT" && git status --porcelain)" ]; then
+  GIT_DIRTY=false
+else
+  GIT_DIRTY=true
+fi
+CARGO_VERSION="$(cargo --version)" || fail "cannot read cargo version"
+RUSTC_VERSION="$(rustc --version)" || fail "cannot read rustc version"
+HOST="$(uname -srm)"
+
+SUBJECT_JSON="$(python3 - \
+  "$GIT_REVISION" "$GIT_DIRTY" "$OTP_ROOT" "$OTP_PIN" "$OTP_REL" "$OTP_VERSION" \
+  "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" <<'PYEOF'
+import hashlib, json, os, pathlib, sys
+(
+    revision, dirty, otp_root, otp_pin, otp_release, otp_version,
+    cargo, rustc, host, reps, binary,
+) = sys.argv[1:]
+binary_path = pathlib.Path(binary)
+digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
+subject = {
+    "git_revision": revision,
+    "git_dirty": dirty == "true",
+    "otp_root": otp_root,
+    "otp_pin": otp_pin,
+    "otp_release": otp_release,
+    "otp_version": otp_version,
+    "cargo_version": cargo,
+    "rustc_version": rustc,
+    "host": host,
+    "cpu_count": os.cpu_count(),
+    "criterion_profile": "bench",
+    "integrated_features": ["unsafe-arena", "embedded-otp"],
+    "integrated_default_features": False,
+    "wall_repetitions": int(reps),
+    "dream_binary": str(binary_path),
+    "dream_binary_sha256": digest,
+    "dream_binary_bytes": binary_path.stat().st_size,
+    "commands": {
+        "low_level": "cargo bench -p dreamvm --bench cold_start",
+        "integrated": "cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
+        "embedded_cli": "env -u DREAM_OTP_ROOT dreamvm erl -noshell -eval halt(0).",
+        "disk_cli": "env DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
+        "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
+    },
+}
+print(json.dumps(subject, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+PYEOF
+)" || fail "cannot assemble subject provenance"
+
+python3 "$REPORT_PY" build \
+  --bench-output "$LOW_OUT" \
+  --bench-output "$INTEGRATED_OUT" \
+  --row cold_start/scheduler_init \
+  --row cold_start/kernel_boot_to_ready \
+  --row cold_start_integrated/disk_otp_boot_to_ready \
+  --row cold_start_integrated/embedded_otp_bundle_construct \
+  --row cold_start_integrated/embedded_otp_boot_to_ready \
+  --subject-json "$SUBJECT_JSON" >"$BASE_REPORT" \
+  || { cat "$LOW_OUT" >&2; cat "$INTEGRATED_OUT" >&2; fail "Criterion report parse failed"; }
 
 ns_to_ms() { awk -v ns="$1" 'BEGIN { printf "%.1f", ns / 1000000.0 }'; }
 
 median_wall_ms() {
-  # $@ is the command to run REPS times; returns median ms as a string.
+  local label="$1"
+  shift
   local samples=() i start end
-  for (( i = 0; i < REPS; i++ )); do
-    start="$(date +%s%N)"
-    "$@" >/dev/null 2>&1 || true
-    end="$(date +%s%N)"
-    samples+=( $(( end - start )) )
+  for ((i = 0; i < REPS; i++)); do
+    start="$(date +%s%N)" || return 1
+    if ! "$@" >/dev/null 2>&1; then
+      echo "perf-cold-start: $label sample $((i + 1)) failed" >&2
+      return 1
+    fi
+    end="$(date +%s%N)" || return 1
+    samples+=("$((end - start))")
   done
   local median_ns
   median_ns="$(printf '%s\n' "${samples[@]}" | sort -n | awk '
@@ -91,102 +197,80 @@ median_wall_ms() {
       n = NR
       if (n % 2 == 1) { print a[(n+1)/2] }
       else            { print int((a[n/2]+a[n/2+1])/2) }
-    }')"
+    }')" || return 1
   ns_to_ms "$median_ns"
 }
 
-# ---------------------------------------------------------------------------
-# 1. In-process criterion bench (the bar number).
-# ---------------------------------------------------------------------------
-echo
-echo "perf-cold-start: running criterion cold_start bench (in-process; this is the bar number)..."
-BENCH_OUT="$(cd "$ROOT" && cargo bench -p dreamvm --bench cold_start 2>&1)"
+echo "perf-cold-start: measuring explicit embedded, disk, and OTP wall rows ($REPS each)..." >&2
+EMBEDDED_CLI_MS="$(median_wall_ms embedded_cli_erl_halt \
+  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
+  || fail "embedded CLI wall-clock measurement failed"
+DISK_CLI_MS="$(median_wall_ms disk_cli_erl_halt \
+  env DREAM_OTP_ROOT="$OTP_ROOT" "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
+  || fail "disk CLI wall-clock measurement failed"
+OTP_CLI_MS="$(median_wall_ms otp_cli_erl_halt \
+  mise exec -- erl -noshell -eval 'halt(0).')" \
+  || fail "OTP CLI wall-clock measurement failed"
 
-# Extract the point estimate (middle value) from criterion output.
-# criterion prints: `time:   [91.413 ms 94.145 ms 96.380 ms]`
-# Units can be ms, s, or µs (Unicode micro sign U+00B5, 2-byte UTF-8).
-# The label is a substring in the benchmark name line before the time: line.
-# Writes BENCH_OUT to a temp file and parses with python3 to avoid pipe+heredoc clash.
-BENCH_TMP="$(mktemp)"
-trap 'rm -f "$BENCH_TMP"' EXIT
+python3 "$REPORT_PY" add-wall --report "$BASE_REPORT" \
+  --row "embedded_cli_erl_halt=$EMBEDDED_CLI_MS" \
+  --row "disk_cli_erl_halt=$DISK_CLI_MS" \
+  --row "otp_cli_erl_halt=$OTP_CLI_MS" >"$FINAL_REPORT" \
+  || fail "cannot add wall-clock rows to report"
 
-printf '%s\n' "$BENCH_OUT" > "$BENCH_TMP"
-
-criterion_point_ms() {
-  local label="$1" prec="$2"
-  python3 - "$label" "$prec" "$BENCH_TMP" << 'PYEOF'
-import sys, re
-label, prec, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-found = False
-with open(path, encoding='utf-8', errors='replace') as f:
-    for line in f:
-        if label in line:
-            found = True
-            continue
-        if found and 'time:' in line:
-            m = re.search(r'\[[\d.]+ \S+ ([\d.]+) (\S+) [\d.]+ \S+\]', line)
-            if m:
-                val, unit = float(m.group(1)), m.group(2)
-                if 'µ' in unit or 'us' in unit:
-                    val /= 1000.0
-                elif unit == 's':
-                    val *= 1000.0
-                print(f'{val:.{prec}f}')
-            break
-PYEOF
+report_value() {
+  python3 "$REPORT_PY" value --report "$FINAL_REPORT" --row "$1" --precision "$2"
 }
 
-KERNEL_BOOT_MS="$(criterion_point_ms "kernel_boot_to_ready" "1")"
-SCHED_INIT_MS="$(criterion_point_ms "scheduler_init" "3")"
+SCHED_INIT_MS="$(report_value cold_start/scheduler_init 3)" || fail "missing scheduler row"
+KERNEL_BOOT_MS="$(report_value cold_start/kernel_boot_to_ready 1)" || fail "missing kernel row"
+DISK_BOOT_MS="$(report_value cold_start_integrated/disk_otp_boot_to_ready 1)" \
+  || fail "missing integrated disk row"
+BUNDLE_MS="$(report_value cold_start_integrated/embedded_otp_bundle_construct 3)" \
+  || fail "missing bundle row"
+EMBEDDED_BOOT_MS="$(report_value cold_start_integrated/embedded_otp_boot_to_ready 1)" \
+  || fail "missing integrated embedded row"
 
-if [ -z "$KERNEL_BOOT_MS" ]; then
-  echo "perf-cold-start: WARNING: could not parse kernel_boot_to_ready from bench output." >&2
-  echo "$BENCH_OUT" >&2
-  fail "criterion output parse failed"
-fi
-
-# ---------------------------------------------------------------------------
-# 2. Binary wall-clock: dream erl vs erl (informational).
-# ---------------------------------------------------------------------------
-echo "perf-cold-start: measuring binary wall-clock ($REPS runs each)..." >&2
-
-DREAM_BINARY_MS="$(median_wall_ms "$DREAM_BIN" erl -noshell -eval 'halt(0).')"
-CBEAM_BINARY_MS="$(median_wall_ms mise exec -- erl -noshell -eval 'halt(0).')"
-
-# ---------------------------------------------------------------------------
-# 3. Report.
-# ---------------------------------------------------------------------------
 BAR_MS=100.0
 VERDICT="$(awk -v v="$KERNEL_BOOT_MS" -v bar="$BAR_MS" \
   'BEGIN { if (v+0 < bar+0) print "PASS"; else print "FAIL" }')"
 
 echo
 echo "perf-cold-start: Class-4 cold-start measurement"
-echo "  DREAM build : $DREAM_BIN"
-echo "  erl         : mise OTP $OTP_REL (29.0.1 pinned)"
-echo "  host        : $(uname -sm), $(nproc) CPUs"
+echo "  DREAM binary : $DREAM_BIN"
+echo "  OTP input    : $OTP_VERSION ($OTP_ROOT)"
+echo "  host         : $HOST, $(nproc) CPUs"
 echo
-echo "--- In-process criterion (THE BAR NUMBER) ---"
-echo "  scheduler_init (bare-VM floor) : ${SCHED_INIT_MS:-?} ms"
-echo "  kernel_boot_to_ready (OTP boot): $KERNEL_BOOT_MS ms"
-echo "  Bar                            : <${BAR_MS} ms (daemon no-app)"
-echo "  Verdict                        : $VERDICT"
+echo "--- Historical low-level Criterion (bar boundary unchanged) ---"
+echo "  cold_start/scheduler_init         : $SCHED_INIT_MS ms"
+echo "  cold_start/kernel_boot_to_ready   : $KERNEL_BOOT_MS ms"
+echo "  Bar                               : <${BAR_MS} ms"
+echo "  Verdict                           : $VERDICT"
 echo
-echo "--- Binary wall-clock (informational; NOT the bar) ---"
-echo "  dream erl -noshell halt(0) : $DREAM_BINARY_MS ms  (median of $REPS runs)"
-echo "  erl   -noshell halt(0)     : $CBEAM_BINARY_MS ms  (median of $REPS runs)"
-echo "  Note: binary gap reflects the same dispatch/codegen overhead"
-echo "    the throughput rig shows on fib/gen_server -- not a separate issue."
+echo "--- Integrated public Vm::start_blocking boundary (informational) ---"
+echo "  disk_otp_boot_to_ready            : $DISK_BOOT_MS ms"
+echo "  embedded_otp_bundle_construct     : $BUNDLE_MS ms"
+echo "  embedded_otp_boot_to_ready        : $EMBEDDED_BOOT_MS ms"
+echo
+echo "--- Process wall-clock (informational; explicit source) ---"
+echo "  embedded_cli_erl_halt             : $EMBEDDED_CLI_MS ms (median of $REPS)"
+echo "  disk_cli_erl_halt                 : $DISK_CLI_MS ms (median of $REPS)"
+echo "  otp_cli_erl_halt                  : $OTP_CLI_MS ms (median of $REPS)"
+echo
+echo "--- Canonical JSON report ---"
+cat "$FINAL_REPORT"
 echo
 
-if [ "$VERDICT" = "PASS" ]; then
-  echo "perf-cold-start: PASS -- kernel_boot_to_ready ${KERNEL_BOOT_MS}ms < ${BAR_MS}ms bar."
-  echo "  Note: on a shared host, re-run to confirm; results vary 10-30% with load."
-  exit 0
-else
-  echo "perf-cold-start: FAIL -- kernel_boot_to_ready ${KERNEL_BOOT_MS}ms >= ${BAR_MS}ms bar." >&2
-  echo "  Note: on a shared host this number is elevated by OS scheduling noise." >&2
-  echo "  The range on this host is ~94-122ms (best-case passes; re-run on a" >&2
-  echo "  quiesced host for a release-gate measurement)." >&2
-  exit 1
+if [ -n "$REPORT_OUT" ]; then
+  cp "$FINAL_REPORT" "$REPORT_OUT" || fail "cannot write REPORT_OUT=$REPORT_OUT"
+  echo "perf-cold-start: wrote report to $REPORT_OUT"
 fi
+
+if [ "$VERDICT" = "PASS" ]; then
+  echo "perf-cold-start: PASS -- historical kernel row ${KERNEL_BOOT_MS}ms < ${BAR_MS}ms."
+  exit 0
+fi
+
+echo "perf-cold-start: FAIL -- historical kernel row ${KERNEL_BOOT_MS}ms >= ${BAR_MS}ms." >&2
+echo "  Re-run on a quiescent host before treating a host-sensitive miss as a regression." >&2
+exit 1

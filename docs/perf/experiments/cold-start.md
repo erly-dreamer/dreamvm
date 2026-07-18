@@ -9,32 +9,107 @@
 
 Measured **~80-122ms** depending on host load (quiesced clears ~80-94ms; loaded
 misses ~110-122ms, `status.md` "Cold start, Class-4"). Bare VM init
-(`scheduler_init`) is **~0.3ms** -- so essentially ALL the cost is OTP kernel
-boot bytecode on the switch interpreter (the dispatch cliff applied to boot, not
-a separate gap). Boot path: `BootExecutor::run`
-(`dreamvm-sched/src/controllers/boot_executor.rs:346`) drives
-`no_dot_erlang.boot` -- ~21 directives: `primLoad`/`ensure_loaded` per
-kernel+stdlib module, then `kernelProcess(application_controller,...)`, logger,
-`application:ensure_all_started(kernel)`. Rig: `scripts/perf-cold-start.sh` ->
-`crates/dreamvm/benches/cold_start.rs`. (The embedded-OTP zip re-parse that made
-embedded boot ~12s is already fixed; embedded ~= disk ~0.7s wall.)
+(`scheduler_init`) is **~0.3ms**. The historical bar row is narrower than a
+process or daemon boot: it runs a synthetic disk-backed `BootScript` containing
+the application controller, logger, and `application:ensure_all_started(kernel)`
+through `BootExecutor`. Scheduler construction is untimed batched setup. The
+process wall row separately exercises the CLI's named `no_dot_erlang.boot` path.
+
+The embedded-OTP central-directory re-parse that made archive boot much slower
+than disk is fixed. The maintained rig now keeps the historical bar boundary
+and adds matched disk/archive rows at the public `Vm::start_blocking` boundary,
+so archive construction and integrated boot can be attributed without changing
+the old threshold.
+
+## Maintainer measurement contract
+
+This is maintainer-only instrumentation. It does not define a supported startup
+latency, expose an AOT control, or justify a README or operator claim. A public
+claim requires a representative quiet-host record which passes the performance
+bar.
+
+`scripts/perf-cold-start.sh` runs two Criterion benches. Their stable row names
+and timing boundaries are:
+
+| Row | Timed work |
+| --- | --- |
+| `cold_start/scheduler_init` | Fresh scheduler, BIF inventory, and registration of already-discovered disk ebin paths. |
+| `cold_start/kernel_boot_to_ready` | Historical synthetic disk kernel boot. Fresh scheduler setup is excluded. This remains the only `<100ms` bar row. |
+| `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. |
+| `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive layout validation. |
+| `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that validated OTP bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
+
+The integrated boot rows return the running `Vm` from Criterion's timed
+routine. `BatchSize::PerIteration` ends the measurement before Criterion drops
+that value, so teardown is excluded. The disk and embedded rows cross the same
+readiness boundary. They must not be compared directly with the narrower
+historical bar row.
+
+The integrated benchmark lives in `dreamvm-cli` because that crate owns the
+production build-time archive. Run it with only the OTP payload enabled:
+
+```console
+cargo bench -p dreamvm-cli --bench embedded_cold_start \
+  --no-default-features --features unsafe-arena,embedded-otp
+```
+
+It uses the public `compiled_runtime_bundle`, `ApplicationBundle`, `VmConfig`,
+and `Vm::start_blocking` APIs. It does not reach into the CLI's private archive
+module or duplicate the runtime packer. `dreamvm-cli/build.rs` selects the
+explicit OTP root, verifies the pinned version, writes the sorted Deflate ZIP,
+and `include_bytes!` supplies those exact bytes to the benchmark.
+
+The process rows are also explicit:
+
+- `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT`, so the compiled archive is
+  authoritative;
+- `disk_cli_erl_halt` sets `DREAM_OTP_ROOT` to the same pinned root used to
+  build the archive; and
+- `otp_cli_erl_halt` invokes the `mise.toml`-pinned C BEAM.
+
+A nonzero process sample fails the rig. A failed command is never recorded as a
+startup duration.
+
+## Report and provenance
+
+The rig prints a canonical JSON report and optionally writes it through
+`REPORT_OUT`. The report records:
+
+- exact Criterion and process row names in milliseconds;
+- Git revision and dirty state;
+- canonical OTP root, configured pin, reported release, and full version;
+- Cargo and Rust compiler versions, benchmark profile and feature selection;
+- host kernel, CPU count, and repetition count;
+- the exact commands and DREAM binary path, SHA-256, and size; and
+- embedded OTP archive SHA-256, compressed size, and virtual ebin count.
+
+`scripts/perf_cold_start_report.py` parses exact Criterion name lines and
+normalizes `ns`, `us`, `µs`, `μs`, `ms`, and `s`. Missing, duplicate, malformed,
+or substring-only rows fail. Its standard-library-only tests require neither a
+benchmark build nor perf-event privileges:
+
+```console
+python3 scripts/test_perf_cold_start_report.py
+```
 
 ## Hypothesis
 
-Dispatch-bound boot bytecode, so [[jit-tier2]] + the already-landed narrow-`Term`
-help proportionally. But there are **boot-specific** levers the runtime levers
-don't touch:
-1. **Lazy / deferred module load** -- `primLoad` ensures-loaded each module up
-   front; modules not on the ready critical-path could load on first call. Risk:
-   BEAM-compat -- boot order is load-bearing.
-2. **Boot-state snapshot / AOT prebake** -- snapshot the post-`ensure_all_started
-   (kernel)` scheduler state once, restore it, skip re-executing deterministic
-   boot bytecode each cold start. The contingent work the bench header
-   (`cold_start.rs:16-18`) explicitly gates on this number. Highest payoff,
-   highest complexity; design-doc first.
-3. **Pre-resolved boot-module IR cache** -- the kernel/stdlib `.beam` set is
-   fixed + bundled (embedded-otp); cache the lowered IR so each cold start skips
-   loader+lowering. Cheaper than (2), narrower.
+The module load pipeline is the primary boot-specific target. The maintained
+rows first establish its disk/archive share, then support two bounded changes:
+
+1. **Stored boot entries A/B.** Store only the embedded modules on the boot
+   critical path without Deflate compression, then measure the binary-size and
+   inflate-time trade-off against the same archive-backed row. Do not change
+   the default format without that evidence.
+2. **Canonical pre-lowered `BootImage`.** Build a deterministic image of the
+   pinned boot module set, keyed by exact BEAM identity and compiler/runtime
+   compatibility, so startup can skip repeated disassembly and lowering while
+   retaining bytecode for fallback and compatibility checks.
+
+Further lazy/deferred `primLoad` work is closed. DREAM preserves OTP's eager
+load semantics around `kernel_load_completed`; moving additional loads past
+that boundary would change observable boot behavior rather than optimize the
+same workload.
 
 ## perf attribution -- LANDED 2026-07-02 (refines the "all dispatch" hypothesis)
 
@@ -56,32 +131,29 @@ just init-bytecode dispatch:
   hash), **ETF literal decode ~1%**.
 - Only a modest slice is `Dispatcher::run` (~2.7%) -- the actual boot init bytecode.
 
-So for a SHORT invocation the dominant cost is loading+lowering the ~150
-boot-script modules (inflate -> disasm -> lower -> intern -> md5), single-threaded,
-NOT interpreter dispatch. This re-ranks the levers: **lever 3 (pre-lowered IR
-cache) now looks like the best cost/complexity** -- it skips disasm (~10%) +
-lowering (~3%) + much of the intern/md5, and pairs naturally with the embedded-OTP
-bundle (the boot `.beam` set is fixed + shipped, so its lowered IR can be prebaked
-into the binary). The inflate ~12% is a separate, cheaper knob: shipping the
-embedded boot `.beam` set STORED (uncompressed) instead of DEFLATE trades binary
-size for the whole inflate cost. (Motivated by a user observing "100% of one core"
--- confirmed to be this single-threaded boot dominating short runs, NOT a
-parallel-scaling bug: heavy parallel work uses ~28 of 32 cores by default.)
+So for a short invocation the dominant cost is loading and lowering the boot
+modules (inflate -> disassemble -> lower -> intern -> hash), single-threaded,
+not interpreter dispatch. That evidence motivates the stored-entry A/B and the
+canonical `BootImage` above. The former targets inflate with an explicit binary
+size trade-off; the latter targets repeated decode/lowering work without
+changing OTP's load order.
 
 ## Sub-chunks
 
-- **(S)** attribution: DONE via `perf` (above). A per-directive `BootExecutor`
-  timer would still separate the escript-runtime load from the kernel boot, but
-  the load-vs-dispatch split is now known: load pipeline dominates.
-- **(M)** pre-lowered boot-module IR cache (lever 3); criterion `kernel_boot_to_ready`.
-- **(M)** lazy `primLoad` for non-critical-path modules (lever 1); differential
-  vs OTP boot order + the `phase3_otp_ac_kernelprocess_boot` test.
-- **(XL, DEFERRED, design-doc)** boot-state snapshot/restore (lever 2).
+- **(S, complete)** exact embedded measurement: matched public disk/archive
+  boot rows, isolated bundle construction, explicit process rows, and canonical
+  provenance.
+- **(S/M, candidate)** stored critical-path boot entries: bounded archive-format
+  A/B against `embedded_otp_boot_to_ready`, including compressed-size evidence.
+- **(M/L)** canonical pre-lowered `BootImage`: deterministic build artifact,
+  validation and fallback contract, then integrated startup measurement.
 
 ## Attribution target
 
-`scripts/perf-cold-start.sh` (`kernel_boot_to_ready` headline; `scheduler_init`
-floor). Per-directive timing added in the attribution chunk.
+`scripts/perf-cold-start.sh`. Preserve the historical
+`kernel_boot_to_ready`/`scheduler_init` attribution while using
+`disk_otp_boot_to_ready`, `embedded_otp_bundle_construct`, and
+`embedded_otp_boot_to_ready` for archive and `BootImage` decisions.
 
 ## Gleam multi-invocation amplification
 
@@ -94,16 +166,20 @@ boot-script-on-switch-interpreter cost, not a Gleam bug.
 
 ## Risks
 
-BEAM-compat on boot order (lazy-load + snapshot both touch observable boot
-semantics -- differential-gate hard). Host-noise dominates the straddle; the
-release-gate number needs a quiesced host.
+The stored-entry experiment trades executable size for inflate time and must
+remain scoped to the measured boot set. A `BootImage` must reject stale target,
+compiler, runtime, or BEAM identities and retain the ordinary loader as a
+fallback. Host noise dominates the historical threshold straddle; a release
+claim still needs a quiescent host.
 
 ## Dependencies / sequencing
 
-[[dispatch-levers]] + [[jit-tier2]] (shared dispatch residual), narrow-`Term`
-(landed), the embedded-OTP bundle (fixed boot module set enables the IR cache).
+First establish the integrated archive baseline and retain its exact
+provenance. The stored-entry A/B may proceed independently. The canonical
+`BootImage` follows exact BEAM source identity and the AOT compatibility
+contract; its integrated row must use the same pinned archive subject.
 
 ## Safe/unsafe
 
-Safe stable Rust. Snapshot/restore (XL) may want careful `unsafe` for state
-serialization -- defer that to its design doc under ADR 0009 if it materializes.
+Safe stable Rust. Neither measurement, archive-entry selection, nor canonical
+`BootImage` encoding requires a new unsafe path.
