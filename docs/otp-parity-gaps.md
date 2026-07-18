@@ -4,6 +4,40 @@ Every known way DREAM's behaviour differs from the pinned OTP (29.0.1), why, and
 what we intend to do about it. This is the deviation register; the per-module
 coverage snapshot is [`beam-compat-matrix.md`](beam-compat-matrix.md).
 
+## Status -- 2026-07-18
+
+The v0.8 parity push executed this register end to end (rows are marked DONE
+inline as they landed; each carries a committed differential).
+
+**Landed + differential-locked:** unix stream sockets + `socket:sendfile`;
+X448-to-default; `rand` `exs1024`; `is_alive/0`; `OTP_VERSION` packing;
+`erlang:monitor(port,_)` (full 6-step feature); the TLS post-handshake control
+substrate (`export_key_materials`/`update_keys`/`prf`, TLS1.2+1.3); `sensitive`
++ `async_dist` process flags; modern-socket recv error reasons; the stacktrace
+call-line off-by-one; the `tls.rs` verify_fun stale note.
+
+**All VERIFY targets proven already-parity** (differential-locked): inets/httpc,
+launcher flags, eunit, ftp, common_test, asn1 aligned+unaligned PER, snmp,
+megaco, eldap protocol/bind.
+
+**Register premises corrected to already-parity/already-closed** -- the audit's
+own one-liners needed the same ground-truth scrutiny as the deferrals:
+`is_alive` (overstated), `phash2`-on-resource (already fixed), the named `rand`
+algos (already bit-identical), `dets` scan, SCTP caps (NIF not built with sctp
+on this host), store-only options (kernel-write gap already closed by
+`cc69dc910`).
+
+**In flight:** SSL staged handshake (the `transport_accept` un-fold +
+`{handshake, hello}`).
+
+**One intentional deviation** flagged for the maintainer (see the section below):
+`ssl:update_keys/2` on TLS1.2 (OTP crashes; DREAM returns a clean error).
+
+**What's left:** see "Remaining work, prioritized" at the end -- all filed with
+plans/reasons, none consumer-gated. Highest-value: the **eldap boot-eval
+scheduler wedge** (a real escript bug) and the **c-backend full-parity-by-default
+flip** (ADR 0021, decided but not implemented).
+
 ## The bar (v0.8)
 
 v0.8's goal is that almost everyone's Erlang / Elixir / Gleam project **just
@@ -224,11 +258,30 @@ scoped to exclude OTP-parity surface (trigger legit for performance only), and
 API generalization only -- neither may defer parity. Both cite ADR 0005, which already
 bans the "no consumer yet"/"later" reason.
 
-## Suggested v0.8 order
+## Remaining work, prioritized
 
-1. Unix-domain sockets + `socket:sendfile` (most likely to fail a real app out of the box).
-2. Re-verify SCTP against the rebuilt pinned NIF (deferral premise is stale; a differential already fails on this host).
-3. ~~Release-layout tools.~~ **Largely DONE/clarified**: native `--release-root` boot already works; `OTP_VERSION` closed; the rest is the secondary "run `bin/<app>` directly" surface (3 backlog follow-ons).
-4. ~~Verify launcher flags accept-and-ignore; verify `inets`/`httpc`.~~ **DONE** (both differential-locked, already parity).
-5. `async_dist`/`sensitive` silent divergence; `is_alive/0`; `phash2`-on-resource.
-6. ~~Stale-doc/comment cleanup.~~ **DONE** except the `tls.rs:4346` note (rides the crypto/ssl lane).
+The original suggested order is executed (see Status). What's left, highest-value
+first -- all filed with plans/reasons in `backlog.md`, none consumer-gated:
+
+1. **eldap 2nd-op boot-eval scheduler wedge** (`dreamvm-sched` `boot_executor`) --
+   the one real remaining bug from the sweep: a 2nd sync network op in an escript
+   wedges when the run queue goes quiescent. Daemon architecturally clean;
+   escripts doing multi-op network sequences hang. Unblocked now (proc-flags freed
+   `sched`).
+2. **c-backend full-parity-by-default flip** -- ADR 0021 necessary-FFI
+   adjudication + static-link libpcre2/OpenSSL + preflight-prereq + move
+   Ed448/X448-safe to the native default. Decided (FEATURE-FLAG section +
+   `stewardship/posture.md`), not yet implemented; realizes the settled
+   full-parity-by-default policy.
+3. **Dedicated parity-feature lanes** (RED spec and/or plan filed): unix datagram
+   sockets (`#[ignore]` RED spec on main + surface map), per-socket op queues,
+   proper SCTP (`gen_sctp`), `{deliver, port}` active-mode shape.
+4. **Large / niche -- maintainer priority call:** ODBC (`odbcserver` port
+   program), `global:trans` distributed takeover, Common Test breadth
+   (`ct_peer`/`ct_master`/hooks/cover).
+5. **Small edges** (backlog): port-monitor DOWN crash-reason + demonitor-race,
+   `SO_LINGER {true,0}` RST-on-close, `rand` `uniform_real_s`/`normal_s` on
+   max-based algos, `file:sendfile/2` `#Ref`, `socket:sendfile` nowait + AF_UNIX,
+   `async_dist` `busy_dist_port` monitor-arm, release `bin/<app>`/`heart`/`run_erl`.
+6. **Genuine DEFERRED** (rustls/backend/substrate constraints) + **FEATURE-FLAG**
+   (wx needs a dedicated ADR + native `wxe` port): unchanged -- see those sections.

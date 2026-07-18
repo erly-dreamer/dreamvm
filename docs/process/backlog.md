@@ -504,6 +504,29 @@ first, and then rebuild DREAM against the result.
   concurrent same-socket ops (uncommon). Fix = per-socket per-class wait queue in
   `PrimSocketRegistry` (arm only the head, promote next on completion/cancel) -- a
   substrate addition, its own lane.
+- **eldap / boot-eval scheduler wedge (real escript bug).** A second synchronous
+  `gen_tcp`-backed op after a successful one WEDGES when the run queue goes fully
+  quiescent between round-trips ("driver wedged after run queue drained"), on the
+  escript/`-eval`/`-run` boot path ONLY -- `dreamvm-sched` `boot_executor`
+  `drive_until_exit` wedge-detection at a legitimate passive `gen_tcp:recv` park,
+  NOT the daemon's `Scheduler::run`. Found by the eldap VERIFY sweep (open+bind
+  fine; the 2nd op -- search/close -- wedges); same family as the known gen_tcp
+  boot-eval quiescence deadlock. eldap protocol/encode is parity. Escripts doing
+  multi-op network sequences hang. Daemon-clean is architecturally implied but not
+  HW-confirmed (needs post-boot dist/rpc infra). Highest-value remaining parity
+  bug; repro in the `verify-apps` project memory.
+- **c-backend full-parity-by-default flip (ADR-gated).** The settled defaults
+  policy (`stewardship/posture.md`) ships the `dreamvm` binary with full OTP
+  parity -- including the C-backed `re` (PCRE2) and `crypto` (OpenSSL) exotic
+  tails -- on by default. Decided but NOT yet implemented; it is ADR-gated work,
+  not a bare Cargo edit: (1) ADR 0021 necessary-FFI adjudication for the
+  `c-pcre2` + `c-openssl` default flip (the CLI manifest already flags the flip as
+  gated on it); (2) static-link libpcre2 + OpenSSL for the single-binary
+  distribution; (3) add them to the from-source build prerequisites + the preflight
+  check; (4) move the safe-Rust-backed algorithms to the native default first
+  (X448 done; Ed448 stays c-openssl until `ed448-goldilocks` stabilizes). The
+  `dreamvm-native` embedding crate keeps its compiles-anywhere default (C tail =
+  `full` opt-in). `--no-default-features` remains the lean/safe opt-out.
 - **`busy_dist_port` system_monitor arm vs `async_dist` (minor nuance).** The
   `async_dist` flag now correctly skips dist-busy SUSPENSION. OTP's `busy_dist_port`
   system_monitor event is suspension-linked on the main path (so it too skips for

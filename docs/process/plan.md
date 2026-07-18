@@ -18,6 +18,30 @@ characteristics while pre-1.0 changes are still inexpensive. Packaging beyond
 the representative checked workflows follows those contracts and the VM
 performance program.
 
+## OTP parity (v0.8)
+
+A second v0.8 thread runs alongside the interoperability work: making almost
+every Erlang/Elixir/Gleam project *just work out of the box* on DREAM. The
+authoritative tracker is [`otp-parity-gaps.md`](../otp-parity-gaps.md) -- the
+deviation register (complements the per-module `beam-compat-matrix.md`); its bar
+is that parity is never deferred on a "no consumer yet" basis. That register was
+executed end to end (2026-07-18): the high-value "just works" surface is closed
+and differential-locked (unix sockets + `socket:sendfile`, `erlang:monitor(port,_)`,
+the TLS post-handshake control substrate, `sensitive`/`async_dist` flags,
+modern-socket recv reasons, X448, `rand` `exs1024`, the stacktrace call-line fix,
+and the full VERIFY sweep -- inets/httpc/eunit/ftp/common_test/asn1-PER/snmp/
+megaco/eldap), and roughly six of the register's own gap-claims were corrected to
+already-parity under ground truth. Every deviation is documented with a reason;
+one intentional deviation (`ssl:update_keys/2` on TLS1.2, where OTP crashes) is
+recorded in `otp-parity-gaps.md` and `upstream-issues.md`. The remaining tail --
+prioritized in the register's "Remaining work" section and carried in
+[backlog.md](backlog.md) -- leads with the eldap boot-eval scheduler wedge (a
+real escript bug) and the c-backend full-parity-by-default flip (ADR 0021,
+decided but not implemented); SSL staged handshake is in progress. Defaults
+policy: the shipped binary is the maximally-capable full-parity build; a lean
+build is an explicit `--no-default-features` opt-out (see
+[`stewardship/posture.md`](../stewardship/posture.md)).
+
 ## Baseline
 
 v0.7.0 is tagged. The normal `just gate` now includes an external consumer
