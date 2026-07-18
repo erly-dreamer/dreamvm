@@ -170,6 +170,11 @@ reaches `SO_REUSEPORT` on supported Unix hosts: `setopts` writes it to the live
 descriptor, and `gen_tcp:listen` / `gen_udp:open` set it on the socket before
 `bind`, so two listeners or datagram sockets can share a port exactly as under
 OTP. The default no-`reuseport` open keeps the plain `bind` fast path.
+`getopts([multicast_ttl | multicast_loop])` reads the live `IP_MULTICAST_TTL` /
+`IP_MULTICAST_LOOP` values for both transports. As in OTP's inet driver -- which
+reads these at `IPPROTO_IP` with no socket-type or family branch -- the read
+succeeds on TCP and IPv6 descriptors too, returning the IPv4 defaults (TTL 1,
+loop on) rather than `{error, einval}`.
 
 ### Name, address, and interface operations
 

@@ -2840,6 +2840,13 @@ pub struct KernelOptSnapshot {
     pub only_v6: Option<bool>,
     pub recvtclass: Option<bool>,
     pub tclass: Option<u32>,
+    // IPv4 multicast controls. OTP's inet driver reads these through
+    // `IPPROTO_IP / IP_MULTICAST_{TTL,LOOP}` for every socket regardless of type
+    // or family (`inet_drv.c` `inet_fill_opts` has no family branch for these,
+    // unlike `multicast_if`), so `getopts` returns the live value even on a TCP
+    // or IPv6 socket -- default TTL 1, loop on -- rather than `{error, einval}`.
+    pub multicast_ttl: Option<u32>,
+    pub multicast_loop: Option<bool>,
 }
 
 /// Read a c_int-valued `getsockopt(2)` option, mapping a kernel error (e.g.
@@ -2890,6 +2897,13 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
         only_v6: sock.only_v6().ok(),
         recvtclass: sock.recv_tclass_v6().ok(),
         tclass: read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32),
+        // OTP reads IP_MULTICAST_{TTL,LOOP} at IPPROTO_IP for any socket; on Linux
+        // these succeed on TCP and IPv6 descriptors too, returning the IPv4
+        // defaults (TTL 1, loop on) the inet driver reports.
+        multicast_ttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
+            .map(|v| v as u32),
+        multicast_loop: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
+            .map(|v| v != 0),
     }
 }
 

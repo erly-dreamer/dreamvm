@@ -4321,6 +4321,19 @@ fn getopts_pair(
         },
         // `{tos, N}` -- IP_TOS read live (default 0).
         "tos" => Term::from(kernel.map(|k| k.tos).unwrap_or(0) as i64),
+        // `{multicast_ttl, N}` / `{multicast_loop, Bool}` -- read live from
+        // IP_MULTICAST_TTL / IP_MULTICAST_LOOP. OTP reads these at IPPROTO_IP for
+        // every socket (TCP and IPv6 included), returning the IPv4 default (TTL 1,
+        // loop on) rather than `{error, einval}`. `None` (read not applicable)
+        // omits the name, as OTP does for an unreadable option.
+        "multicast_ttl" => match kernel.and_then(|k| k.multicast_ttl) {
+            Some(ttl) => Term::from(ttl as i64),
+            None => return GetoptOutcome::Omit,
+        },
+        "multicast_loop" => match kernel.and_then(|k| k.multicast_loop) {
+            Some(on) => bool_term(on),
+            None => return GetoptOutcome::Omit,
+        },
         "delay_send" => bool_term(soft_opts.delay_send),
         // `{header, N}` -- binary-mode leading-list size (default 0).
         "header" => Term::from(soft_opts.header as i64),
