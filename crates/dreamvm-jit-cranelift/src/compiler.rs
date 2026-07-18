@@ -44,6 +44,10 @@
 // mutably borrowing sub-fields). The argument counts are a direct consequence
 // of Cranelift's builder API split.
 #![allow(clippy::too_many_arguments)]
+// Publication ownership uses Arc/Weak to retain immutable code bindings and
+// audit/break slot cycles. The JIT hook remains scheduler-thread-affine; its
+// existing unsafe-jit Send/Sync contract governs whole CompiledFunction moves.
+#![allow(clippy::arc_with_non_send_sync)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "unsafe-jit")]
@@ -62,7 +66,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 #[cfg(feature = "unsafe-jit")]
-use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame};
+use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
 use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
@@ -83,12 +87,15 @@ use dreamvm_term::fixnum::{
 use dreamvm_term::{AtomIndex, Term};
 
 use crate::context::{
-    CODE_CTX_RUNTIME_OFFSET, CODE_CTX_SLOTS_OFFSET, CodeBinding, RUNTIME_CTX_EPOCH_OFFSET,
-    register_binding, unregister_binding,
+    CODE_CTX_RUNTIME_OFFSET, CODE_CTX_SLOTS_OFFSET, CodeBinding, PublishedNativeTarget,
+    RUNTIME_CTX_EPOCH_OFFSET, register_binding, unregister_binding,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{JitCodeCtx, registered_code_ctx};
-use crate::dispatch::{DISPATCH_SLOT_ENTRY_OFFSET, DispatchSlot, DispatchTable};
+use crate::dispatch::{
+    DISPATCH_SLOT_TARGET_OFFSET, DispatchSlot, DispatchTable, NATIVE_TARGET_CODE_CTX_OFFSET,
+    NATIVE_TARGET_ENTRY_OFFSET,
+};
 
 use crate::frame::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
@@ -302,7 +309,10 @@ pub struct CompiledFunction {
     /// recursion state at an observability boundary.
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
     /// Immutable runtime/code binding passed beside the native frame.
-    code_binding: CodeBinding,
+    code_binding: Arc<CodeBinding>,
+    /// Stable immutable publication descriptor for this entry and its exact
+    /// code binding. Present whenever native execution is enabled.
+    native_target: Option<Arc<PublishedNativeTarget>>,
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -329,6 +339,32 @@ impl CompiledFunction {
                 code_ctx: self.code_binding.code_ctx(),
             })
     }
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
+fn build_native_target(
+    code_ptr: *const u8,
+    binding: &Arc<CodeBinding>,
+) -> Option<Arc<PublishedNativeTarget>> {
+    // SAFETY: `code_ptr` comes from `JITModule::get_finalized_function` for a
+    // function declared with `main_sig`, exactly the `NativeEntry` ABI.
+    let entry: NativeEntry = unsafe { std::mem::transmute(code_ptr) };
+    Some(Arc::new(PublishedNativeTarget::new(
+        NativeTarget {
+            entry,
+            code_ctx: binding.code_ctx().cast(),
+        },
+        Arc::clone(binding),
+    )))
+}
+
+#[cfg(not(feature = "unsafe-jit"))]
+fn build_native_target(
+    _code_ptr: *const u8,
+    _binding: &Arc<CodeBinding>,
+) -> Option<Arc<PublishedNativeTarget>> {
+    None
 }
 
 impl Drop for CompiledFunction {
@@ -479,9 +515,9 @@ pub struct ExtTargetView {
     pub ext_callable: bool,
     raw_fixnum: Option<ExtRawFixnumOp>,
     /// Finalized native entry for the callee, when the view's builder has one
-    /// (the hook's cache does; `ExtTargetView::new` leaves it null). Seeds an
-    /// already-compiled `ext_callable` callee into its dispatch slot at
-    /// caller-compile time.
+    /// (the hook's cache does; `ExtTargetView::new` leaves it null). The slot
+    /// resolves this through the live binding registry and retains the complete
+    /// immutable entry/context target.
     code_ptr: *const u8,
 }
 
@@ -508,7 +544,8 @@ impl ExtTargetView {
 /// Built by the leaf-JIT hook from its `JitCache` and threaded into
 /// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` resolves
 /// through the target's persistent dispatch slot, and a present + `ext_callable`
-/// target whose code is finalized is SEEDED into that slot (via `code_ptr`) at
+/// target whose code is finalized is SEEDED into that slot (via one immutable
+/// `NativeTarget` pointer) at
 /// caller-compile time so the first native call goes straight through.
 pub type ExtView = HashMap<DispatchKey, ExtTargetView>;
 
@@ -631,7 +668,10 @@ impl JitCache {
         if let Some(c) = self.compiled.remove(key) {
             // Old and current generations can coexist under one MFA. Do not
             // clear a slot that already points at the other generation.
-            self.dispatch.clear_entry_if(&key.mfa(), c.code_ptr);
+            if let Some(target) = c.native_target.as_deref() {
+                self.dispatch
+                    .clear_target_ptr_if(&key.mfa(), std::ptr::from_ref(&target.target));
+            }
             self.retired.push(c);
         }
     }
@@ -706,6 +746,14 @@ impl JitCache {
 impl Default for JitCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for JitCache {
+    fn drop(&mut self) {
+        // Break binding -> slot -> published-target -> binding cycles before
+        // Rust drops the cache fields in declaration order.
+        self.dispatch.clear_all_entries();
     }
 }
 
@@ -3738,7 +3786,8 @@ fn compile_list_filter_rem_ne_zero(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_binding: CodeBinding::inert(),
+        code_binding: Arc::new(CodeBinding::inert()),
+        native_target: None,
     })
 }
 
@@ -3865,7 +3914,8 @@ fn compile_process_one(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-        code_binding: CodeBinding::inert(),
+        code_binding: Arc::new(CodeBinding::inert()),
+        native_target: None,
     })
 }
 
@@ -3946,7 +3996,8 @@ fn compile_one_ext(
     let code_ptr = jit_module.get_finalized_function(func_id);
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
-    let code_binding = ext.code_binding();
+    let code_binding = Arc::new(ext.code_binding());
+    let native_target = build_native_target(code_ptr, &code_binding);
     let compiled = CompiledFunction {
         code_ptr,
         func_id,
@@ -3966,8 +4017,11 @@ fn compile_one_ext(
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
+        native_target,
     };
-    register_binding(code_ptr, &compiled.code_binding);
+    if let Some(target) = compiled.native_target.as_ref() {
+        register_binding(code_ptr, &compiled.code_binding, target);
+    }
     Ok(compiled)
 }
 
@@ -4122,7 +4176,8 @@ fn compile_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_binding: CodeBinding::inert(),
+            code_binding: Arc::new(CodeBinding::inert()),
+            native_target: None,
         });
     }
     Ok(compiled)
@@ -4419,7 +4474,8 @@ fn compile_fused_non_tail_direct_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
             native_recursion_sites: Arc::from(state.native_recursion_sites),
-            code_binding: CodeBinding::inert(),
+            code_binding: Arc::new(CodeBinding::inert()),
+            native_target: None,
         });
     }
     Ok(compiled)
@@ -4533,7 +4589,8 @@ fn compile_fused_non_tail_shared_scc(
             } else {
                 Arc::from(Vec::<NativeRecursionSite>::new())
             },
-            code_binding: CodeBinding::inert(),
+            code_binding: Arc::new(CodeBinding::inert()),
+            native_target: None,
         });
     }
     Ok(compiled)
@@ -4703,7 +4760,8 @@ fn compile_fused_tail_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
-            code_binding: CodeBinding::inert(),
+            code_binding: Arc::new(CodeBinding::inert()),
+            native_target: None,
         });
     }
     Ok(compiled)
@@ -8512,26 +8570,38 @@ fn emit_instrs(
                     continue;
                 }
                 let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
-                    // SLOT DISPATCH: load the callee's persistent dispatch slot
-                    // entry and call through it. The entry is either a compiled
-                    // native body or the interpreter trampoline (which returns
-                    // JITFRAME_DEOPT, taking the same fail path as any callee
-                    // deopt). The epoch guard stays per-site: it is what bounds a
-                    // cross-thread reload's observation window, and the hook's
-                    // sync/clear keeps slot contents at the caller's generation
-                    // whenever the guard passes.
+                    // SLOT DISPATCH: atomically load one pointer to the callee's
+                    // immutable NativeTarget, then load BOTH its entry and exact
+                    // code context. The target is either a compiled native pair
+                    // or the interpreter-trampoline pair (which returns
+                    // JITFRAME_DEOPT). The epoch guard stays per-site: it bounds
+                    // a reload's observation window, and sync/clear keeps slot
+                    // contents at the caller's generation whenever it passes.
                     emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
                     let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
+                    let target_addr = builder
+                        .ins()
+                        .iadd_imm(slot_addr, i64::from(DISPATCH_SLOT_TARGET_OFFSET));
+                    let target =
+                        builder
+                            .ins()
+                            .atomic_load(I64, MemFlagsData::trusted(), target_addr);
                     let entry = builder.ins().load(
                         I64,
                         MemFlagsData::trusted(),
-                        slot_addr,
-                        DISPATCH_SLOT_ENTRY_OFFSET,
+                        target,
+                        NATIVE_TARGET_ENTRY_OFFSET,
+                    );
+                    let callee_ctx = builder.ins().load(
+                        I64,
+                        MemFlagsData::trusted(),
+                        target,
+                        NATIVE_TARGET_CODE_CTX_OFFSET,
                     );
                     builder
                         .ins()
-                        .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
+                        .call_indirect(sig_ref, entry, &[frame_ptr, callee_ctx])
                 } else {
                     // Admission guarantees membership; the `None` arm is defensive.
                     builder.ins().jump(deopt_block, &[]);
@@ -8575,15 +8645,28 @@ fn emit_instrs(
                     emit_ext_epoch_guard(builder, ctx_ptr, ext.epoch0, deopt_block);
                     let sig_ref = builder.import_signature(main_sig(jit_module, None));
                     let slot_addr = emit_ext_slot_addr(builder, ctx_ptr, ordinal);
+                    let target_addr = builder
+                        .ins()
+                        .iadd_imm(slot_addr, i64::from(DISPATCH_SLOT_TARGET_OFFSET));
+                    let target =
+                        builder
+                            .ins()
+                            .atomic_load(I64, MemFlagsData::trusted(), target_addr);
                     let entry = builder.ins().load(
                         I64,
                         MemFlagsData::trusted(),
-                        slot_addr,
-                        DISPATCH_SLOT_ENTRY_OFFSET,
+                        target,
+                        NATIVE_TARGET_ENTRY_OFFSET,
+                    );
+                    let callee_ctx = builder.ins().load(
+                        I64,
+                        MemFlagsData::trusted(),
+                        target,
+                        NATIVE_TARGET_CODE_CTX_OFFSET,
                     );
                     builder
                         .ins()
-                        .call_indirect(sig_ref, entry, &[frame_ptr, ctx_ptr])
+                        .call_indirect(sig_ref, entry, &[frame_ptr, callee_ctx])
                 } else {
                     builder.ins().jump(deopt_block, &[]);
                     block_terminated = true;
@@ -14633,7 +14716,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     #[cfg(feature = "unsafe-jit")]
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_ir::{AtomLowerer, lower};
@@ -14641,6 +14724,15 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
     use dreamvm_native_code::{ArtifactFunctionSymbol, ArtifactKeyDigest};
+
+    #[cfg(feature = "unsafe-jit")]
+    static OBSERVED_EXT_CODE_CTX: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(feature = "unsafe-jit")]
+    extern "C" fn observe_ext_code_ctx(_frame: *mut NativeFrame, code_ctx: *const CodeCtx) -> u64 {
+        OBSERVED_EXT_CODE_CTX.store(code_ctx as usize, Ordering::SeqCst);
+        u64::from(JITFRAME_DEOPT)
+    }
 
     struct TableLowerer<'a>(&'a AtomTable);
 
@@ -14950,8 +15042,21 @@ mod tests {
         let rebound_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
         let mut rebound_dispatch = DispatchTable::default();
         let rebound_slot = rebound_dispatch.slot(&key, rebound_epoch.load());
-        rebound_slot.install(second.code_ptr, rebound_epoch.load());
         let rebound = CodeBinding::new(Some(Arc::clone(&rebound_epoch)), vec![rebound_slot]);
+        assert_ne!(
+            rebound.code_ctx().cast::<CodeCtx>(),
+            second
+                .native_target
+                .as_deref()
+                .expect("unsafe compile has native target")
+                .target
+                .code_ctx,
+            "caller and callee must execute with distinct code contexts",
+        );
+        rebound_dispatch
+            .get(&key)
+            .expect("rebound slot")
+            .install(second.code_ptr, rebound_epoch.load());
 
         let mut x_regs = vec![Term::nil(); X_REG_COUNT];
         let mut fcalls = 4_000;
@@ -14979,6 +15084,50 @@ mod tests {
             LeafJitOutcome::Ran(Ok(value)) => assert_eq!(value, Term::int(7)),
             _ => panic!("rebound caller must run through the replacement slot"),
         }
+
+        // Republish an instrumented target whose context differs from the
+        // caller's and prove the generated indirect call passes the context
+        // loaded from the same NativeTarget descriptor as its entry.
+        let probe_binding = Arc::new(CodeBinding::inert());
+        let probe_ctx = probe_binding.code_ctx().cast::<CodeCtx>();
+        let probe_target = Arc::new(PublishedNativeTarget::new(
+            NativeTarget {
+                entry: observe_ext_code_ctx,
+                code_ctx: probe_ctx,
+            },
+            probe_binding,
+        ));
+        rebound_dispatch
+            .get(&key)
+            .expect("rebound slot")
+            .install_target(probe_target, rebound_epoch.load());
+        OBSERVED_EXT_CODE_CTX.store(0, Ordering::SeqCst);
+        x_regs.fill(Term::nil());
+        fcalls = 4_000;
+        let outcome = execute_jit_in_epoch(
+            NativeCodeHandle {
+                code_ptr: caller.code_ptr,
+                code_ctx: rebound.code_ctx(),
+            },
+            atom_index("call"),
+            0,
+            &caller_module,
+            None,
+            &mut x_regs,
+            bif_table.as_ref(),
+            None,
+            &mut fcalls,
+            true,
+            false,
+            None,
+            None,
+            Some(&rebound_epoch),
+        );
+        assert!(matches!(outcome, LeafJitOutcome::NotCompiled));
+        assert_eq!(
+            OBSERVED_EXT_CODE_CTX.load(Ordering::SeqCst),
+            probe_ctx as usize
+        );
     }
 
     #[test]

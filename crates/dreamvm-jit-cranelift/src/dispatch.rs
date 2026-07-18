@@ -5,13 +5,13 @@
 //! direct analog of BeamAsm's `Export.dispatch.addresses[active_code_ix]`
 //! (see `docs/design/beamasm-architecture-study.md` section 5 and
 //! `docs/design/gate2-jit-program.md` A0). A compiled cross-module caller no
-//! longer bakes its callee's `FuncId` into machine code; it loads the slot's
-//! entry word and calls through it (`call_indirect`), so replacing or
-//! retiring the callee rewrites ONE word instead of invalidating every
-//! caller.
+//! longer bakes its callee's `FuncId` into machine code; it atomically loads
+//! one pointer to the callee's immutable [`NativeTarget`], then calls that
+//! target's entry with that target's exact code context. Replacing or retiring
+//! the callee publishes ONE pointer instead of invalidating every caller.
 //!
-//! The entry word always holds a callable address with the generated-function
-//! ABI (`unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`):
+//! The target pointer always names an immutable entry/context pair with the
+//! shared native ABI:
 //!
 //! - a compiled native entry (`JITModule::get_finalized_function`), installed
 //!   when the callee compiles as `ext_callable`; or
@@ -25,42 +25,51 @@
 //!   caller regions are admitted only when whole-region replay is safe.
 //!
 //! `generation` records the VM [`dreamvm_interp::CodeLoadEpoch`] value the
-//! entry was installed (or reset) under -- the code-generation signal the A0
+//! target was installed (or reset) under -- the code-generation signal the A0
 //! design names. Generated code does NOT read it: staleness at the call site
 //! is guarded by the per-site epoch guard (`emit_ext_epoch_guard`), which
 //! deopts the whole region when the global epoch has moved, and the hook's
 //! `sync_epoch` resets every slot to the trampoline before any post-reload
-//! native entry can be installed. The field makes install/replace/retire
+//! native target can be installed. The field makes install/replace/retire
 //! auditable and is asserted by the dispatch tests.
 //!
 //! A slot is deliberately generation-neutral at the module level because it
 //! resolves external calls to current code. The local JIT cache separately
 //! keys exact raw/synthetic generations. Only a body matching the live module
 //! table may install into the MFA slot; old-frame compilation remains local.
-//! Retirement uses compare-and-clear on the exact installed pointer so old
+//! Retirement uses compare-and-clear on the exact target descriptor so old
 //! activity cannot erase a newer current entry.
 //!
 //! # Lifetime invariant
 //!
 //! A [`DispatchTable`] never removes a slot -- retirement and epoch clears
-//! RESET a slot's entry to the trampoline but keep the allocation alive
+//! RESET a slot's target to the trampoline but keep the allocation alive
 //! (`Arc<DispatchSlot>` held by the table for the owning hook's lifetime).
 //! Generated code loads slot addresses by deterministic ordinal from its
 //! immutable code binding. That binding retains each referenced slot while the
 //! compiled function is executable; the table also keeps slots stable across
-//! reset and republish. The table is per-hook (per scheduler thread), like the
+//! reset and republish. A slot retains shared ownership of its published target
+//! and exact code binding until reset or replacement; cache/table drop clears
+//! all publications first to break mutual binding/slot cycles. The table is
+//! per-hook (per scheduler thread), like the
 //! `JitCache` it lives in:
 //! all reads (generated code) and writes (install/reset) happen on the owning
 //! thread; the atomics exist for shared-reference interior mutability and
 //! cross-language aliasing hygiene, not for cross-thread publication.
 
+// Slots are scheduler-thread-affine; Arc supplies stable shared ownership and
+// Weak cycle tests, not permission for concurrent Rust access.
+#![allow(clippy::arc_with_non_send_sync)]
+
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use dreamvm_native_code::{CodeCtx, NativeFrame};
+use dreamvm_native_code::{CodeCtx, NativeFrame, NativeTarget};
 use dreamvm_term::AtomIndex;
 
+use crate::context::{PublishedNativeTarget, registered_native_target};
 use crate::frame::JITFRAME_DEOPT;
 
 /// The generated-function ABI shared by compiled entries and the trampoline.
@@ -101,69 +110,112 @@ extern "C" fn dispatch_trampoline(_frame: *mut NativeFrame, _ctx: *const CodeCtx
     u64::from(JITFRAME_DEOPT)
 }
 
-fn trampoline_addr() -> u64 {
-    dispatch_trampoline as DispatchEntryFn as usize as u64
+fn trampoline_target() -> Arc<NativeTarget> {
+    Arc::new(NativeTarget {
+        entry: dispatch_trampoline as DispatchEntryFn,
+        code_ctx: std::ptr::null(),
+    })
 }
 
 /// One versioned per-MFA dispatch slot.
 ///
-/// `repr(C)` with `entry` first: generated code loads the entry word at
-/// offset `DISPATCH_SLOT_ENTRY_OFFSET` (crate-internal) from the slot address
-/// baked at compile time.
+/// `repr(C)` with `target` first: generated code atomically loads the target
+/// pointer from the slot address baked at compile time, then reads the
+/// immutable [`NativeTarget`] pair.
 #[repr(C)]
 #[derive(Debug)]
 pub struct DispatchSlot {
-    /// Callable address with the generated-function ABI: a compiled native
-    /// entry or the interpreter trampoline. Never null.
-    entry: AtomicU64,
+    /// Pointer to an immutable compiled entry/context pair or this slot's
+    /// interpreter-trampoline pair. Never null.
+    target: AtomicPtr<NativeTarget>,
     /// The `CodeLoadEpoch` value this slot's contents were installed or reset
     /// under (the code-generation signal). Not read by generated code; see
     /// the module docs for the staleness-guard division of labour.
     generation: AtomicU64,
+    /// Stable allocation used whenever this slot routes to the trampoline.
+    trampoline: Arc<NativeTarget>,
+    /// Strong owner for the currently published compiled target.
+    retained: RefCell<Option<Arc<PublishedNativeTarget>>>,
 }
 
-/// Byte offset of [`DispatchSlot`]'s entry word, for emitted loads.
-pub(crate) const DISPATCH_SLOT_ENTRY_OFFSET: i32 = std::mem::offset_of!(DispatchSlot, entry) as i32;
+/// Byte offset of [`DispatchSlot`]'s atomic target pointer, for emitted loads.
+pub(crate) const DISPATCH_SLOT_TARGET_OFFSET: i32 =
+    std::mem::offset_of!(DispatchSlot, target) as i32;
+/// Byte offset of [`NativeTarget::entry`], for emitted loads.
+pub(crate) const NATIVE_TARGET_ENTRY_OFFSET: i32 = std::mem::offset_of!(NativeTarget, entry) as i32;
+/// Byte offset of [`NativeTarget::code_ctx`], for emitted loads.
+pub(crate) const NATIVE_TARGET_CODE_CTX_OFFSET: i32 =
+    std::mem::offset_of!(NativeTarget, code_ctx) as i32;
 
 impl DispatchSlot {
     /// A fresh slot pointing at the interpreter trampoline.
     fn new(generation: u64) -> Self {
+        let trampoline = trampoline_target();
+        let target = Arc::as_ptr(&trampoline).cast_mut();
         Self {
-            entry: AtomicU64::new(trampoline_addr()),
+            target: AtomicPtr::new(target),
             generation: AtomicU64::new(generation),
+            trampoline,
+            retained: RefCell::new(None),
         }
     }
 
-    /// Install a compiled native entry for code generation `generation`.
+    /// Install the registered immutable target for `code_ptr` at `generation`.
+    ///
+    /// This preserves the raw finalized-entry API while resolving the complete
+    /// entry/context pair through the live binding registry. The slot retains
+    /// shared ownership, so safe callers cannot publish a borrowed descriptor
+    /// that dangles after this method returns.
     pub fn install(&self, code_ptr: *const u8, generation: u64) {
+        let target = registered_native_target(code_ptr)
+            .expect("dispatch publication requires a live registered JIT binding");
+        self.install_target(target, generation);
+    }
+
+    pub(crate) fn install_target(&self, target: Arc<PublishedNativeTarget>, generation: u64) {
+        let target_ptr = std::ptr::from_ref(&target.target).cast_mut();
+        let old = self.retained.borrow_mut().replace(target);
         self.generation.store(generation, Ordering::Relaxed);
-        self.entry
-            .store(code_ptr as usize as u64, Ordering::Release);
+        self.target.store(target_ptr, Ordering::Release);
+        drop(old);
     }
 
     /// Return the slot to the interpreter trampoline under code generation
     /// `generation` (a purge/retire or an epoch move).
     pub fn reset(&self, generation: u64) {
         self.generation.store(generation, Ordering::Relaxed);
-        self.entry.store(trampoline_addr(), Ordering::Release);
+        self.clear_target();
     }
 
     /// Return the slot to the interpreter trampoline without touching its
     /// generation (a same-generation retirement, e.g. deopt demotion).
-    fn clear_entry(&self) {
-        self.entry.store(trampoline_addr(), Ordering::Release);
+    fn clear_target(&self) {
+        self.target.store(self.trampoline_ptr(), Ordering::Release);
+        self.retained.borrow_mut().take();
     }
 
     /// Return the slot to the trampoline only when it still contains
-    /// `code_ptr`. Old and current module generations share this MFA slot, so
+    /// `target`. Old and current module generations share this MFA slot, so
     /// retiring an old body must not erase a newer body's installation.
-    fn clear_entry_if(&self, code_ptr: *const u8) {
-        let _ = self.entry.compare_exchange(
-            code_ptr as usize as u64,
-            trampoline_addr(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    fn clear_target_ptr_if(&self, target: *const NativeTarget) {
+        if self
+            .target
+            .compare_exchange(
+                target.cast_mut(),
+                self.trampoline_ptr(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let mut retained = self.retained.borrow_mut();
+            if retained
+                .as_ref()
+                .is_some_and(|owner| std::ptr::from_ref(&owner.target) == target)
+            {
+                retained.take();
+            }
+        }
     }
 
     /// The code generation of the current contents.
@@ -173,12 +225,21 @@ impl DispatchSlot {
 
     /// True when the slot currently routes to the interpreter trampoline.
     pub fn is_trampoline(&self) -> bool {
-        self.entry.load(Ordering::Acquire) == trampoline_addr()
+        self.target.load(Ordering::Acquire) == self.trampoline_ptr()
     }
 
     /// The slot's address, recorded in an immutable code binding.
     pub fn addr(&self) -> usize {
         std::ptr::from_ref(self) as usize
+    }
+
+    fn trampoline_ptr(&self) -> *mut NativeTarget {
+        Arc::as_ptr(&self.trampoline).cast_mut()
+    }
+
+    #[cfg(test)]
+    fn loaded_target(&self) -> *const NativeTarget {
+        self.target.load(Ordering::Acquire)
     }
 }
 
@@ -207,7 +268,7 @@ impl DispatchTable {
         )
     }
 
-    /// Install a compiled native entry for `key` under `generation`,
+    /// Install a compiled native target for `key` under `generation`,
     /// creating the slot if no caller has referenced it yet.
     pub fn install(
         &mut self,
@@ -223,10 +284,13 @@ impl DispatchTable {
         self.slots.get(key)
     }
 
-    /// Clear `key` only if its slot still points at `code_ptr`.
-    pub(crate) fn clear_entry_if(&self, key: &(AtomIndex, AtomIndex, u32), code_ptr: *const u8) {
+    pub(crate) fn clear_target_ptr_if(
+        &self,
+        key: &(AtomIndex, AtomIndex, u32),
+        target: *const NativeTarget,
+    ) {
         if let Some(slot) = self.slots.get(key) {
-            slot.clear_entry_if(code_ptr);
+            slot.clear_target_ptr_if(target);
         }
     }
 
@@ -244,7 +308,7 @@ impl DispatchTable {
     /// separately when it knows the new epoch value.
     pub fn clear_all_entries(&self) {
         for slot in self.slots.values() {
-            slot.clear_entry();
+            slot.clear_target();
         }
     }
 
@@ -259,30 +323,52 @@ impl DispatchTable {
     }
 }
 
+impl Drop for DispatchTable {
+    fn drop(&mut self) {
+        // A published target retains its CodeBinding, and that binding retains
+        // every slot referenced by its generated caller. Clear publication
+        // owners before dropping the table's slot Arcs so mutually calling
+        // module bindings cannot leave an Arc cycle behind.
+        self.clear_all_entries();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::CodeBinding;
 
-    fn code_ptr_a() -> u8 {
+    extern "C" fn entry_a(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
         1
     }
-    fn code_ptr_b() -> u8 {
+    extern "C" fn entry_b(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
         2
+    }
+
+    fn published(entry: DispatchEntryFn, code_ctx: *const CodeCtx) -> Arc<PublishedNativeTarget> {
+        Arc::new(PublishedNativeTarget::new(
+            NativeTarget { entry, code_ctx },
+            Arc::new(CodeBinding::inert()),
+        ))
+    }
+
+    fn atom(name: &str) -> AtomIndex {
+        AtomIndex::pack(name.parse().expect("atom"), 1, 0)
     }
 
     #[test]
     fn compare_clear_cannot_retire_a_different_generation() {
         let slot = DispatchSlot::new(7);
-        let old = code_ptr_a as *const () as *const u8;
-        let current = code_ptr_b as *const () as *const u8;
+        let old = published(entry_a, std::ptr::null());
+        let current = published(entry_b, std::ptr::null());
 
-        slot.install(old, 7);
-        slot.install(current, 8);
-        slot.clear_entry_if(old);
+        slot.install_target(Arc::clone(&old), 7);
+        slot.install_target(Arc::clone(&current), 8);
+        slot.clear_target_ptr_if(std::ptr::from_ref(&old.target));
         assert!(!slot.is_trampoline(), "old retirement erased current code");
         assert_eq!(slot.generation(), 8, "failed clear changed generation");
 
-        slot.clear_entry_if(current);
+        slot.clear_target_ptr_if(std::ptr::from_ref(&current.target));
         assert!(
             slot.is_trampoline(),
             "current retirement did not clear its entry"
@@ -292,5 +378,81 @@ mod tests {
             8,
             "same-generation retirement must preserve the audit generation",
         );
+    }
+
+    #[test]
+    fn publication_is_one_pointer_to_the_complete_native_target() {
+        let slot = DispatchSlot::new(3);
+        let code_ctx = std::ptr::NonNull::<CodeCtx>::dangling().as_ptr();
+        let target = published(entry_a, code_ctx);
+
+        slot.install_target(Arc::clone(&target), 4);
+
+        assert_eq!(slot.loaded_target(), std::ptr::from_ref(&target.target));
+        assert_eq!(slot.generation(), 4);
+        assert_eq!(NATIVE_TARGET_ENTRY_OFFSET, 0);
+        assert_eq!(
+            NATIVE_TARGET_CODE_CTX_OFFSET as usize,
+            std::mem::size_of::<DispatchEntryFn>()
+        );
+    }
+
+    #[test]
+    fn safe_publication_retains_the_descriptor_until_reset() {
+        let slot = DispatchSlot::new(1);
+        let target = published(entry_a, std::ptr::null());
+        let target_weak = Arc::downgrade(&target);
+
+        slot.install_target(target, 1);
+        assert!(target_weak.upgrade().is_some());
+
+        slot.reset(2);
+        assert!(target_weak.upgrade().is_none());
+        assert!(slot.is_trampoline());
+    }
+
+    #[test]
+    fn table_drop_breaks_mutual_publication_cycles() {
+        let mut table = DispatchTable::default();
+        let key_a = (atom("a"), atom("call"), 0);
+        let key_b = (atom("b"), atom("call"), 0);
+        let slot_a = table.slot(&key_a, 1);
+        let slot_b = table.slot(&key_b, 1);
+        let slot_a_weak = Arc::downgrade(&slot_a);
+        let slot_b_weak = Arc::downgrade(&slot_b);
+
+        let binding_a = Arc::new(CodeBinding::new(None, vec![Arc::clone(&slot_b)]));
+        let binding_b = Arc::new(CodeBinding::new(None, vec![Arc::clone(&slot_a)]));
+        let binding_a_weak = Arc::downgrade(&binding_a);
+        let binding_b_weak = Arc::downgrade(&binding_b);
+        let target_a = Arc::new(PublishedNativeTarget::new(
+            NativeTarget {
+                entry: entry_a,
+                code_ctx: binding_a.code_ctx().cast(),
+            },
+            binding_a,
+        ));
+        let target_b = Arc::new(PublishedNativeTarget::new(
+            NativeTarget {
+                entry: entry_b,
+                code_ctx: binding_b.code_ctx().cast(),
+            },
+            binding_b,
+        ));
+        let target_a_weak = Arc::downgrade(&target_a);
+        let target_b_weak = Arc::downgrade(&target_b);
+
+        slot_a.install_target(target_a, 1);
+        slot_b.install_target(target_b, 1);
+        drop(slot_a);
+        drop(slot_b);
+        drop(table);
+
+        assert!(target_a_weak.upgrade().is_none());
+        assert!(target_b_weak.upgrade().is_none());
+        assert!(binding_a_weak.upgrade().is_none());
+        assert!(binding_b_weak.upgrade().is_none());
+        assert!(slot_a_weak.upgrade().is_none());
+        assert!(slot_b_weak.upgrade().is_none());
     }
 }

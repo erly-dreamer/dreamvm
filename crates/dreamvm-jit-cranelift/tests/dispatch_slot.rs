@@ -272,6 +272,11 @@ fn retire_returns_slot_to_trampoline() {
         .get_compiled(&bmod_ir, &bval, 0)
         .expect("callee cached")
         .code_ptr;
+    let mut ext_view = ExtView::new();
+    ext_view.insert(
+        key.clone(),
+        dreamvm_jit_cranelift::ExtTargetView::new(true).with_code_ptr(b_code_ptr),
+    );
 
     let (amod, acall) = caller_module(&table, &bmod, &bval, true);
     let a_compiled = compiler
@@ -279,12 +284,11 @@ fn retire_returns_slot_to_trampoline() {
             &amod,
             acall.clone(),
             0,
-            &ExtView::new(),
+            &ext_view,
             &epoch,
             &mut cache.dispatch,
         )
         .expect("compile the slot caller");
-    cache.dispatch.install(&key, b_code_ptr, epoch.load());
     assert_ran_int(
         run(a_compiled.code_ptr, &acall, &amod, &bif),
         42,

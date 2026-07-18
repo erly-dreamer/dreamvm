@@ -110,18 +110,24 @@ Calls use several native shapes:
   as a strongly connected component with explicit yield and unwind state;
 - a head-level cross-module `CallExt` or `CallExtOnly` resolves through a
   versioned per-MFA dispatch slot (Gate-2 A0): the site emits the code-load
-  epoch guard, loads the slot's entry word, and calls indirectly through it.
+  epoch guard, atomically loads one immutable native-target pointer, then calls
+  its entry with that same target's exact code context.
 
-Each dispatch slot is an address-stable `{entry, generation}` pair owned by
-the hook's `DispatchTable` (inside its `JitCache`); slots are created on
-first reference and never removed, only reset. Each compiled caller also owns
-an immutable binding that retains its referenced slots and lists their
-addresses by deterministic first-IR-encounter ordinal. Generated code receives
-the current binding directly, then loads the slot address by that ordinal;
-it does not embed the allocation address. The entry is either a compiled
-`ext_callable` callee (installed when that callee compiles) or the interpreter
-trampoline, a Rust function with the generated-function ABI that returns the deopt
-status -- so a not-yet-compiled or non-`ext_callable` callee routes the
+Each dispatch slot is an address-stable `{target_pointer, generation}` pair
+owned by the hook's `DispatchTable` (inside its `JitCache`); slots are created
+on first reference and never removed, only reset. The pointer names the shared
+native ABI's immutable `{entry, code_ctx}` `NativeTarget`, so entry and context
+cannot tear across generations and a callee never receives its caller's binding.
+Each compiled caller also owns an immutable binding that retains its referenced
+slots and lists their addresses by deterministic first-IR-encounter ordinal.
+Generated code receives the current binding directly, then loads the slot address
+by that ordinal; it does not embed the allocation address. The slot retains the
+published target together with its code binding until reset or replacement.
+Cache and table drop clear publications first, breaking possible
+binding-to-slot cycles between mutually calling modules. The target is either a
+compiled `ext_callable` callee (installed when that callee compiles) or the
+interpreter trampoline, a Rust function with the generated-function ABI that
+returns the deopt status -- so a not-yet-compiled or non-`ext_callable` callee routes the
 caller through its ordinary whole-region deopt into the live interpreter,
 and the callee's own warmup later upgrades the slot in place. Caller
 admission therefore no longer depends on the callee's compile state; what

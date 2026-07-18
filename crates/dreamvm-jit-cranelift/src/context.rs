@@ -4,10 +4,17 @@
 //! Generated code reaches reload-sensitive runtime state through these layouts
 //! instead of embedding process-owned allocation addresses in executable code.
 
+// Arc/Weak provides retained publication ownership and cycle auditing. These
+// bindings remain scheduler-hook-affine even though whole CompiledFunction
+// moves have an explicit unsafe-jit contract.
+#![allow(clippy::arc_with_non_send_sync)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
+use dreamvm_native_code::{
+    AbiHeader, AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION, NativeTarget,
+};
 
 use crate::dispatch::DispatchSlot;
 
@@ -45,6 +52,30 @@ pub(crate) struct CodeBinding {
     _slot_addrs: Box<[usize]>,
     _epoch_owner: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
     _slot_owners: Box<[Arc<DispatchSlot>]>,
+}
+
+/// Retained publication owner for one immutable native target and every
+/// allocation reachable through its code context.
+pub(crate) struct PublishedNativeTarget {
+    pub(crate) target: NativeTarget,
+    _binding: Arc<CodeBinding>,
+}
+
+impl std::fmt::Debug for PublishedNativeTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishedNativeTarget")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PublishedNativeTarget {
+    pub(crate) fn new(target: NativeTarget, binding: Arc<CodeBinding>) -> Self {
+        Self {
+            target,
+            _binding: binding,
+        }
+    }
 }
 
 impl CodeBinding {
@@ -117,12 +148,23 @@ impl CodeBinding {
 // `CompiledFunction` is not `Clone`, so an entry has one binding owner. Enforce
 // that backend/lifetime invariant here rather than letting a collision overwrite
 // an owner whose `Drop` would later unregister the survivor.
-fn binding_registry() -> &'static Mutex<HashMap<usize, usize>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct RegisteredBinding {
+    code_ctx: usize,
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
+    native_target: usize,
+}
+
+fn binding_registry() -> &'static Mutex<HashMap<usize, RegisteredBinding>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, RegisteredBinding>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn register_binding(code_ptr: *const u8, binding: &CodeBinding) {
+pub(crate) fn register_binding(
+    code_ptr: *const u8,
+    binding: &CodeBinding,
+    native_target: &Arc<PublishedNativeTarget>,
+) {
     let mut registry = binding_registry()
         .lock()
         .expect("JIT binding registry poisoned");
@@ -130,7 +172,13 @@ pub(crate) fn register_binding(code_ptr: *const u8, binding: &CodeBinding) {
         drop(registry);
         panic!("live finalized JIT entry address registered twice");
     }
-    registry.insert(code_ptr as usize, binding.code_ctx() as usize);
+    registry.insert(
+        code_ptr as usize,
+        RegisteredBinding {
+            code_ctx: binding.code_ctx() as usize,
+            native_target: Arc::as_ptr(native_target) as usize,
+        },
+    );
 }
 
 pub(crate) fn unregister_binding(code_ptr: *const u8) {
@@ -147,7 +195,32 @@ pub(crate) fn registered_code_ctx(code_ptr: *const u8) -> Option<*const JitCodeC
         .expect("JIT binding registry poisoned")
         .get(&(code_ptr as usize))
         .copied()
-        .map(|addr| addr as *const JitCodeCtx)
+        .map(|binding| binding.code_ctx as *const JitCodeCtx)
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
+pub(crate) fn registered_native_target(code_ptr: *const u8) -> Option<Arc<PublishedNativeTarget>> {
+    let registry = binding_registry()
+        .lock()
+        .expect("JIT binding registry poisoned");
+    let target = registry
+        .get(&(code_ptr as usize))
+        .copied()
+        .map(|binding| binding.native_target as *const PublishedNativeTarget)?;
+    // SAFETY: the registry entry exists only while the CompiledFunction's Arc
+    // is live. The registry lock serializes this increment with unregister;
+    // the returned Arc then owns the added strong count independently.
+    unsafe { Arc::increment_strong_count(target) };
+    drop(registry);
+    // SAFETY: the increment above created one owned strong count before
+    // unregister could remove the registry entry.
+    Some(unsafe { Arc::from_raw(target) })
+}
+
+#[cfg(not(feature = "unsafe-jit"))]
+pub(crate) fn registered_native_target(_code_ptr: *const u8) -> Option<Arc<PublishedNativeTarget>> {
+    None
 }
 
 #[cfg(test)]
@@ -219,15 +292,25 @@ mod tests {
     fn compatibility_registry_rejects_collision_without_losing_first_owner() {
         let first = CodeBinding::inert();
         let second = CodeBinding::inert();
-        let fake_entry = std::ptr::NonNull::<u8>::dangling().as_ptr();
-        register_binding(fake_entry, &first);
+        let fake_entry = test_entry as *const () as *const u8;
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let first_target = Arc::new(PublishedNativeTarget::new(
+            test_target(first.as_ref()),
+            Arc::clone(&first),
+        ));
+        let second_target = Arc::new(PublishedNativeTarget::new(
+            test_target(second.as_ref()),
+            Arc::clone(&second),
+        ));
+        register_binding(fake_entry, &first, &first_target);
         assert_eq!(
             registered_code_ctx_for_test(fake_entry),
             Some(first.code_ctx())
         );
 
         let collision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            register_binding(fake_entry, &second);
+            register_binding(fake_entry, &second, &second_target);
         }));
         assert!(collision.is_err());
         assert_eq!(
@@ -240,12 +323,56 @@ mod tests {
         assert_eq!(registered_code_ctx_for_test(fake_entry), None);
     }
 
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn registered_target_clone_survives_unregister_and_owner_drop() {
+        let binding = Arc::new(CodeBinding::inert());
+        let target = Arc::new(PublishedNativeTarget::new(
+            test_target(binding.as_ref()),
+            Arc::clone(&binding),
+        ));
+        let target_weak = Arc::downgrade(&target);
+        let fake_entry = test_entry_alt as *const () as *const u8;
+        register_binding(fake_entry, binding.as_ref(), &target);
+
+        let registered = registered_native_target(fake_entry).expect("registered target");
+        unregister_binding(fake_entry);
+        drop(target);
+        drop(binding);
+
+        assert!(target_weak.upgrade().is_some());
+        assert!(!registered.target.code_ctx.is_null());
+        drop(registered);
+        assert!(target_weak.upgrade().is_none());
+    }
+
     fn registered_code_ctx_for_test(code_ptr: *const u8) -> Option<*const JitCodeCtx> {
         binding_registry()
             .lock()
             .expect("JIT binding registry poisoned")
             .get(&(code_ptr as usize))
             .copied()
-            .map(|addr| addr as *const JitCodeCtx)
+            .map(|binding| binding.code_ctx as *const JitCodeCtx)
+    }
+
+    extern "C" fn test_entry(
+        _frame: *mut dreamvm_native_code::NativeFrame,
+        _ctx: *const dreamvm_native_code::CodeCtx,
+    ) -> u64 {
+        0
+    }
+
+    extern "C" fn test_entry_alt(
+        _frame: *mut dreamvm_native_code::NativeFrame,
+        _ctx: *const dreamvm_native_code::CodeCtx,
+    ) -> u64 {
+        1
+    }
+
+    fn test_target(binding: &CodeBinding) -> NativeTarget {
+        NativeTarget {
+            entry: test_entry,
+            code_ctx: binding.code_ctx().cast(),
+        }
     }
 }

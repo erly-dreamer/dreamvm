@@ -65,8 +65,12 @@ deoptimization design that preserves the call-out's staged input arguments.
 The original increment description follows.
 
 Build the smallest persistent, code-generation-aware per-MFA dispatch table.
-A slot must support a compiled entry, an interpreter trampoline, replacement
-with a new code generation, and safe retirement or purge of an old target.
+A slot atomically publishes a pointer to one immutable native `{entry,
+code_ctx}` target, not independently mutable entry and context lanes. It must
+support a compiled target, an interpreter trampoline, replacement with a new
+code generation, and safe retirement or purge of an old target. Publication
+retains the target and its binding; reset-before-release and table-drop cleanup
+also break mutual caller/callee retention cycles.
 The existing VM code-load epoch can supply the generation signal, but the
 slot layout and trampoline ABI need an explicit design before broad wiring.
 
