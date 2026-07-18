@@ -476,7 +476,19 @@ first, and then rebuild DREAM against the result.
   4. `dream_uds_datagram_diff` (open/sockname/send-to-path/recv-from-path, passive;
      active if the reader threads cleanly). OTP surface: `open`->`{ok,Port}`,
      `sockname`->`{local,<<Path>>}`, `recv`->`{ok,{{local,Path},0,Data}}`.
-  Real use: syslog `/dev/log`, systemd sd_notify.
+  Surface map (from inet-cluster's full read): the unix socket MUST live in the
+  same `UdpSocketState`/`UdpRegistry` -- a parallel unix registry needs cross-crate
+  scheduler wiring (`set_current_udp_registry`), so the enum-inside-`UdpInner` is
+  forced. Three `UdpInner` fields become enums: `socket: Arc<TokioMutex<Option<Arc<UdpSocket>>>>`,
+  `sock_handle: Arc<UdpSocket>` (NON-optional -- used by all sync setsockopt/option
+  code; the sharpest ripple), `local_addr: Option<SocketAddr>`. Cross-file sites:
+  open-opt parse + `bind_and_register`, `send_2/3/4/5`+`resolve_send_dest`+`udp_send`,
+  `udp_recv`+`udp_recv_datagram` (nix recvmsg, inet-only)+`udp_recv_tuple`,
+  `connect_3`, `close`, the active reader (all udp.rs), PLUS `bif_sockname_1`/
+  `bif_port_1`/`try_udp_local_addr` in tcp.rs. Regression net: 354 inet lib tests +
+  4 UDP differentials (ancillary/connect_recv/getstat/ipv6_multicast). A committed
+  `#[ignore]` RED spec exists on agent-slot-1 as the starting point. Real use:
+  syslog `/dev/log`, systemd sd_notify.
 - **Socket-option residue** (after the kernel-write gap closed in `cc69dc910`):
   (a) `{deliver, port}` active-mode delivery shape -- OTP delivers `{S,{data,Data}}`,
   DREAM only models `{tcp,S,Data}`; the fix is in `dreamvm-resources`
