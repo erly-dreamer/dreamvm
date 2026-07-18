@@ -165,14 +165,6 @@ alone.
   build-time capability detection; decide whether the baselines should
   tolerate both capability shapes or the differential should snapshot the
   oracle's capabilities at runtime.
-- **`jit_call_paths` bench `jit_callext/jit` leg panics.** Pre-existing on
-  main (reproduced with main's JIT crate and bench, both dispatch modes):
-  `Vm::call` surfaces `CallError(Yielded { resume_ip: 19 })` when the
-  compiled `jit_callext_a:run/2` self-tail loop yields at the boot-eval
-  seam; the CLI daemon path runs the same loop natively end-to-end
-  (`perf-throughput.sh`). Until fixed, the Part A quiet-host runbook cannot
-  run that leg (`-- --test` panics); all other legs pass. Diagnose the
-  `Vm::call` yield-resume seam for compiled self-tail loops.
 - **Process-row end state.** Follow
   [`process-row-endstate.md`](../design/process-row-endstate.md). Both a boxed
   table and safe by-value checkout/check-in were rejected by matched message
@@ -245,6 +237,15 @@ alone.
   classify plain user sends separately from timers, signals, and monitors.
 - Re-profile the sieve `tagged::view` share before assigning work. Earlier
   type-chunk consumers measured no benefit.
+- Do not re-chase the ETS ordered `next`/`prev` `OrderedKey::detach` hoist.
+  Measured null: hoisting `detach` out of the per-shard `filter_map` is
+  int `-0.97%` / compound-key `-0.92%` instructions:u, at the noise floor. The
+  audit's "16x" was the detach *count* reduction (16 shards to 1) misread as an
+  op speedup; `next()` is dominated by 16 `RwLock` acquisitions plus 16
+  `BTreeMap` range descents, not `detach`, and for integer keys `detach` is
+  ~equal to `OrderedKey::clone`. The default single-`BTree` ordered_set (no
+  `read_concurrency`) gets exactly zero. Differential coverage exists at
+  `crates/dreamvm-ets/tests/oracle.rs:379/431/462` for a future toucher.
 - Establish report-first throughput and conversion floors for the Rust crypto,
   jiffy, and zstd NIF replacements. Compare crypto to OTP's C NIFs, jiffy to
   OTP jiffy, and zstd to its C reference; assert zero allocations for borrowed
@@ -433,26 +434,9 @@ flake means the isolation is incomplete.
 - Store `trace:system/3` monitor settings per trace session. The session-taking
   monitor BIFs now validate live handles, but their settings still share the
   VM's legacy monitor store.
-- Make `cargo xtask gen-fixtures` crash-safe: the mismatched-module path
-  deletes the target `.beam` before recompiling, so a mid-sweep failure (a
-  transient `mise exec -- erlc` exec error under load has been observed)
-  leaves a tracked fixture deleted without a replacement. Compile to a temp
-  path and swap on success, and let one fixture's transient failure retry
-  or skip-and-report instead of aborting the sweep with the tree mutated.
 - Keep `just gate`'s SDK-consumer and lint steps from mutating example
   `Cargo.lock` files in the worktree; agents currently have to restore the
   churn by hand to keep commits clean.
-- Have `cargo xtask check-preflight-prerequisites` verify a real, installed
-  UTF-8 locale (a generated `LC_CTYPE`, not just `LANG` naming an ungenerated
-  one) and fail fast with a clear message. On a host where `LANG` points to an
-  ungenerated locale (e.g. `en_US.UTF-8` present in the environment but not
-  built, so glibc falls back to latin1), the Elixir oracle emits a
-  native-name-encoding warning to stderr that DREAM does not, and stderr-diff
-  tests like
-  `dream_elixir_system_cmd_port_opts_diff::system_cmd_arg0_and_non_stdio_ports_match_elixir`
-  fail confusingly (they reproduce in isolation, so they read as a product bug).
-  Running under an installed UTF-8 locale (`LANG=C.UTF-8`) passes. A prerequisite
-  check turns that into an actionable setup error.
 - Continue moving CLI tests to `tests/support` when touching them; do not run a
   risky bulk rewrite. Replace its raw `PathBuf` temp-directory helper with a
   self-cleaning guard and migrate callers.
