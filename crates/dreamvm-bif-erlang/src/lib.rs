@@ -47,6 +47,7 @@ mod decode_packet;
 mod dispatch;
 mod dist_ctrl;
 mod dreamvm_mod;
+mod dreamvm_test;
 mod erl_debugger;
 mod erts_debug;
 mod erts_internal;
@@ -87,6 +88,7 @@ pub use dispatch::{
     AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry,
     dispatch_append_op_direct,
 };
+pub use dreamvm_test::{native_module_capability, native_module_present};
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{

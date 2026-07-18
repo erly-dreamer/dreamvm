@@ -188,6 +188,14 @@ pub struct VmRegistries {
     /// surface is absent. Gating the install here keeps `now_ns()` free of an
     /// enabled-check on production threads.
     pub virtual_clock_capable: std::sync::atomic::AtomicBool,
+    /// The construction-time test capability tags enabled for this VM (ADR
+    /// 0036), e.g. `["clock"]`. Empty on every production VM. This is the
+    /// runtime record of the same set that built the BIF table, so introspection
+    /// (`function_exported/3`, `is_builtin/3`) can report a capability-gated BIF
+    /// as present only on a VM that enabled its tag -- keeping "absent means
+    /// absent" coherent across dispatch and introspection. Set once at
+    /// construction; read on the (cold) introspection paths only.
+    pub test_capabilities: RwLock<Vec<&'static str>>,
     /// Whether this VM's node name was assigned by a remote peer.
     ///
     /// This is distinct from [`Self::is_alive`]: ordinary statically named
@@ -652,6 +660,30 @@ impl VmRegistries {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
     }
 
+    /// Record the construction-time test capability tags for this VM (ADR 0036).
+    /// Called once during scheduler construction with the same set that built
+    /// the BIF table. Idempotent per tag.
+    pub fn set_test_capabilities(&self, tags: &[&'static str]) {
+        let mut caps = self.test_capabilities.write().expect("test_capabilities");
+        for &tag in tags {
+            if !caps.contains(&tag) {
+                caps.push(tag);
+            }
+        }
+    }
+
+    /// Whether test capability `tag` is enabled on this VM (ADR 0036). Used by
+    /// the introspection paths so a capability-gated BIF reports as present only
+    /// on a VM that enabled its tag.
+    #[must_use]
+    pub fn has_test_capability(&self, tag: &str) -> bool {
+        self.test_capabilities
+            .read()
+            .expect("test_capabilities")
+            .iter()
+            .any(|&enabled| enabled == tag)
+    }
+
     /// Create registries around an explicitly owned spawn-default store.
     pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
         Self::with_spawn_defaults_and_environment(
@@ -678,6 +710,7 @@ impl VmRegistries {
             is_alive: std::sync::atomic::AtomicBool::new(false),
             virtual_clock: std::sync::Arc::new(dreamvm_timer::VirtualClock::new()),
             virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
+            test_capabilities: RwLock::new(Vec::new()),
             dynamic_node_name: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
             trace: RwLock::new(SessionMap::default()),

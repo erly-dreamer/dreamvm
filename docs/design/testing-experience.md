@@ -382,6 +382,13 @@ through every time reader) landed first. On top of it:
   that backs off 30 s between ten attempts reports exhaustion in milliseconds
   under `compress`, with no explicit `advance`. Both deterministic, ~ms rather
   than tens of seconds.
+- **BEAM veneer (pillar 3's `dreamvm_test` / `DreamVM.Test.Clock`).** The
+  BEAM-facing door landed, capability-gated per
+  [ADR 0036](decisions/0036-biftable-capability-axis.md): `dreamvm_test:freeze/0`
+  / `advance/1` / `unfreeze/0` / `compress/0` (Rust `#[bif]`s over the same
+  `VirtualClock`) plus the `DreamVM.Test.Clock` Elixir companion, absent on a
+  production VM and driving BEAM timeout tests on a clock-capable one. Design +
+  status: [beam-test-veneer.md](beam-test-veneer.md).
 
 One footgun surfaced and is worth recording: only a *bytecode* `receive ...
 after` (or `timer:sleep`) arms a wheel timer that virtual now governs. An

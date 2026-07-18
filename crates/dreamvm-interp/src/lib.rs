@@ -5552,6 +5552,13 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // `code.erl:581` head-guards `is_atom(Mod)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
             };
+            // ADR 0036 / native-module-export L2: a capability-admitted native
+            // test module (`dreamvm_test`) has no `.beam` but is present as a
+            // preloaded module on a VM that enabled its capability. Absent on
+            // production, where this falls through to the code-server `nofile`.
+            if dreamvm_bif_erlang::native_module_present(m.as_str()) {
+                return Some(Ok(tuple(vec![atom("module"), args[0].clone()])));
+            }
             let atom_table = ctx.atom_table;
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
@@ -5835,6 +5842,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // `code.erl:755` head-guards `is_atom(Mod)` -> function_clause.
                 return Some(Err(Exception::function_clause_no_interner()));
             };
+            // ADR 0036 / native-module-export L2: a capability-admitted native
+            // test module is a preloaded module on a capable VM; `false` on
+            // production (falls through to the code server, which has no entry).
+            if dreamvm_bif_erlang::native_module_present(m.as_str()) {
+                return Some(Ok(tuple(vec![atom("file"), atom("preloaded")])));
+            }
             let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
             if server.is_loaded(&m) {
@@ -16382,7 +16395,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         match (function, arity) {
-            ("ensure_loaded", 1) => Some(CodeServiceOperation::EnsureLoaded(module(&args[0])?)),
+            ("ensure_loaded", 1) => {
+                let m = module(&args[0])?;
+                // ADR 0036 / native-module-export L2: a present native test
+                // module has no `.beam` to load, so do not submit a code-service
+                // load for it. Return `None` to fall through to the synchronous
+                // `dispatch_code_bif` path, which answers `{module, M}` (capable)
+                // or `{error, nofile}` (production).
+                if dreamvm_bif_erlang::native_module_present(m.as_str()) {
+                    None
+                } else {
+                    Some(CodeServiceOperation::EnsureLoaded(m))
+                }
+            }
             ("ensure_modules_loaded", 1) => Some(CodeServiceOperation::EnsureModulesLoaded(
                 module_list(&args[0])?,
             )),

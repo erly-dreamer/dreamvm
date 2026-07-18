@@ -295,6 +295,12 @@ struct BifArgs {
     /// Tokio's tracked blocking pool when present and the bounded standard
     /// fallback otherwise.
     schedule: Schedule,
+    /// Optional capability tag (ADR 0036). `Some(tag)` gates this BIF's presence
+    /// on `tag` being in the VM's construction-time capability set, so the BIF
+    /// is absent -- not merely erroring -- on a VM without it. `None` (the
+    /// default) is an unconditional BIF. Only supported on the plain (no
+    /// `wants_env` / `wants_process`) form for now (ADR 0036 scope).
+    capability: Option<String>,
 }
 
 /// The scheduling class of a `#[bif]`, selected by the optional
@@ -326,6 +332,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut wants_process: bool = false;
     let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
+    let mut capability: Option<String> = None;
 
     for meta in &metas {
         match meta {
@@ -424,6 +431,16 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                     }
+                    "capability" => {
+                        if let Lit::Str(s) = lit {
+                            capability = Some(s.value());
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "capability must be a string literal (a tag such as \"clock\")",
+                            ));
+                        }
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             path,
@@ -474,6 +491,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         wants_process,
         wants_env,
         schedule,
+        capability,
     })
 }
 
@@ -517,6 +535,18 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "#[bif(schedule = \"dirty_*\")] is incompatible with wants_env: a dirty closure \
              crosses a thread boundary and cannot borrow the `Env` -- it carries owned args \
              + the cancel token only",
+        ));
+    }
+    // ADR 0036 scope: the capability tag is wired for the plain BifRegistration
+    // inventory only. The Env/Process inventories gain the identical field when a
+    // veneer verb first needs a tagged env- or process-shaped BIF; until then,
+    // reject the combination loudly rather than silently drop the tag.
+    if args.capability.is_some() && (args.wants_env || args.wants_process) {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(capability = \"...\")] is currently supported only on the plain form \
+             (no wants_env / wants_process). A tagged BIF that needs process context is \
+             a future extension of ADR 0036's capability axis to the Env/Process registries",
         ));
     }
 
@@ -957,6 +987,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     } else {
         let static_cost_token = args.cost.to_static_cost_token();
+        let capability_token = match &args.capability {
+            Some(tag) => quote! { ::core::option::Option::Some(#tag) },
+            None => quote! { ::core::option::Option::None },
+        };
         quote! {
             ::inventory::submit! {
                 ::dreamvm_error::BifRegistration {
@@ -966,6 +1000,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     cost: #static_cost_token,
                     cost_fn: #cost_fn_token,
                     func: #shim_name,
+                    capability: #capability_token,
                 }
             }
         }

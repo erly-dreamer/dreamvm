@@ -6178,6 +6178,15 @@ pub(crate) fn is_builtin_by_idx(
             && is_atom_named_idx(module_atom, entry.module)
             && is_atom_named_idx(function_atom, entry.function)
         {
+            // ADR 0036: a capability-gated BIF is a builtin only on a VM that
+            // enabled its tag. On a VM without it the BIF was filtered out of the
+            // dispatch table, so introspection must agree it is absent -- "absent
+            // means absent" across dispatch and `function_exported/3` alike.
+            if let Some(tag) = entry.capability
+                && !crate::vm_registries::current_or_fallback().has_test_capability(tag)
+            {
+                continue;
+            }
             return true;
         }
     }

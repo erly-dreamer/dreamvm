@@ -1,6 +1,10 @@
 # BEAM-facing test veneer (`dreamvm_test` / `DreamVM.Test`)
 
-Status: design proposal (no implementation). Reviewed before any code lands.
+Status: proposal accepted; the **pillar-3 slice is implemented** (the
+`dreamvm_test` clock verbs + `DreamVM.Test.Clock` companion, capability-gated per
+[ADR 0036](../decisions/0036-biftable-capability-axis.md)). Pillars 1/2 (cluster,
+fault) and pillar 9 (doubles) remain proposal-only. The "Implemented for pillar
+3" note at the end records what landed.
 
 The testing-experience pillars ([testing-experience.md](testing-experience.md))
 have landed their Rust foundations: hermetic in-process clusters (pillar 1),
@@ -223,6 +227,39 @@ Per the naming law (`dreamvm` is the binary and Erlang-visible spelling,
   presence. Ratified as [ADR 0036](../decisions/0036-biftable-capability-axis.md)
   (accepted; per-pillar tags, `BifTable::with_capabilities`, one construction-time
   capability set); pillar 3 is its first implementation.
+
+## Implemented for pillar 3
+
+What landed (ADR 0036 + this slice), all capability-gated on `clock`:
+
+- **Capability axis.** `#[bif(capability = "clock")]` -> `capability:
+  Option<&'static str>` on `BifRegistration`; `BifTable::with_capabilities`
+  gates `by_mfa` while keeping the `BifRef` index space full and stable; a
+  construction-time capability set on `SchedulerSeed` (threaded via
+  `Vm::enable_test_capability`, `LiveVm::start_with_virtual_clock`) drives both
+  the BIF filter, the `virtual_clock_capable` effect install, and the
+  `VmRegistries` capability record that `function_exported/3` / `is_builtin/3`
+  consult.
+- **L1 verbs.** `dreamvm_test:freeze/0`, `advance/1`, `unfreeze/0`, `compress/0`
+  -- plain BIFs reaching the current VM's `VirtualClock` through the
+  `current_or_fallback()` thread-local, running on the caller's slot.
+- **L2 advertisement.** `code:ensure_loaded/1` -> `{module, dreamvm_test}` and
+  `code:is_loaded/1` -> `{file, preloaded}` on a capable VM (via a small native
+  test-module registry the interp's code-service path consults); `{error,
+  nofile}` / `false` on production. `module_info/0,1` synthesis is not yet
+  needed (no consumer calls it) and is left to the general L2 registry.
+- **Companion.** `DreamVM.Test.Clock` (`crates/dreamvm-test/sources/` +
+  committed `.beam` fixture, compiled with the pinned `elixirc`, framework-free)
+  delegating each verb to `:dreamvm_test`.
+- **Acceptance.** `crates/dreamvm-test/tests/beam_veneer.rs`: production absence
+  (`function_exported` false, `ensure_loaded` nofile, `undef` on call) and a
+  positive end-to-end (the companion freezes/advances a compiled 30 s
+  `receive ... after` to fire in ms on a clock-capable VM).
+
+Deferred (with reasons, not "later"): the general inventory-populated native
+module registry + `module_info` synthesis (native-module-export L2, lands when a
+consumer calls it); the `capability` field on the Env/Process registration kinds
+(no env/process-shaped tagged verb yet); pillars 1/2/9 veneers.
 
 ## Relationship to existing docs
 

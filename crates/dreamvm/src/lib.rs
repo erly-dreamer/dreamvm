@@ -55,10 +55,23 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 /// Stateful operations such as ETS and code loading are dispatched through
 /// their owning runtime contexts instead of this stateless table.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
-    // BifTable::new() walks inventory::iter() to collect erlang:* BIFs and all
-    // other BIFs submitted by #[bif] in linked crates. extend() silently skips
-    // any BIF already registered; explicitly extends with any that aren't yet.
-    let mut table = dreamvm_bif_erlang::BifTable::new();
+    build_bif_table_with_capabilities(&[])
+}
+
+/// Build the BIF table admitting the unconditional BIFs plus every
+/// capability-gated BIF whose tag is in `capabilities` (ADR 0036).
+///
+/// A production table passes `&[]`, so it is byte-identical to the pre-ADR
+/// table -- no capability-tagged BIF (e.g. the `dreamvm_test` veneer) enters it.
+/// A test-capability VM passes its construction-time capability set.
+pub fn build_bif_table_with_capabilities(
+    capabilities: &[&str],
+) -> dreamvm_bif_erlang::BifTable {
+    // BifTable::with_capabilities walks inventory::iter() to collect erlang:*
+    // BIFs and all other BIFs submitted by #[bif] in linked crates (filtered to
+    // the enabled capability set). extend() silently skips any BIF already
+    // registered; explicitly extends with any that aren't yet.
+    let mut table = dreamvm_bif_erlang::BifTable::with_capabilities(capabilities);
 
     // --- lists:* ---
     table.extend(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
@@ -328,6 +341,12 @@ pub struct SchedulerSeed {
     modules: ModuleStore,
     code_path: dreamvm_code_server::CodePath,
     logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
+    /// Construction-time test capabilities (ADR 0036). Empty on every production
+    /// VM. Each tag both admits its `#[bif(capability = tag)]` verbs into the
+    /// BIF table and installs the matching scheduler-owned effect (e.g. `clock`
+    /// -> the virtual-clock install). Decided here, at construction, never
+    /// inferred from live VM state.
+    test_capabilities: Vec<&'static str>,
 }
 
 impl SchedulerSeed {
@@ -339,12 +358,23 @@ impl SchedulerSeed {
             modules: ModuleStore::new(),
             code_path: dreamvm_code_server::CodePath::default(),
             logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
+            test_capabilities: Vec::new(),
         }
     }
 
     /// Replace the code sources copied into schedulers built from this seed.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
         self.code_path = path;
+    }
+
+    /// Grant a construction-time test capability (ADR 0036) to schedulers built
+    /// from this seed. Idempotent. Empty by default, so a production seed is
+    /// unaffected. The `clock` tag admits the `dreamvm_test` clock verbs and
+    /// installs the virtual-clock effect.
+    pub fn enable_test_capability(&mut self, tag: &'static str) {
+        if !self.test_capabilities.contains(&tag) {
+            self.test_capabilities.push(tag);
+        }
     }
 
     fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
@@ -370,18 +400,22 @@ impl SchedulerSeed {
         &self,
         environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> dreamvm_sched::Scheduler {
+        // ADR 0036: the construction-time capability set gates which
+        // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
+        // so the table is byte-identical to the default there.
+        let bif_table = build_bif_table_with_capabilities(&self.test_capabilities);
         let mut sched = match environment {
             Some(environment) => {
                 dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
                     std::sync::Arc::clone(&self.atom_table),
-                    build_bif_table(),
+                    bif_table,
                     std::sync::Arc::clone(&self.logging_backend),
                     environment,
                 )
             }
             None => dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
                 std::sync::Arc::clone(&self.atom_table),
-                build_bif_table(),
+                bif_table,
                 std::sync::Arc::clone(&self.logging_backend),
             ),
         };
@@ -390,6 +424,15 @@ impl SchedulerSeed {
         }
         for (_, dream_mod) in self.modules.by_name.values() {
             sched.register_module(std::sync::Arc::new(dream_mod.clone()));
+        }
+        // ADR 0036: record the capability set on the VM so introspection
+        // (`function_exported/3`) reports the gated verbs as present only here,
+        // and install each tag's scheduler-owned effect. `clock` admits the
+        // `dreamvm_test` clock verbs (above) and installs the virtual clock so
+        // those verbs observe it.
+        sched.set_test_capabilities(&self.test_capabilities);
+        if self.test_capabilities.contains(&"clock") {
+            sched.enable_virtual_clock();
         }
         sched.init_otp_logger_ets();
         sched
@@ -481,6 +524,18 @@ impl Vm {
     #[doc(hidden)]
     pub fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
         self.seed.configure_logging(capacity, threshold);
+    }
+
+    /// Grant a construction-time test capability (ADR 0036) to persistent
+    /// schedulers built from this VM. A production VM never calls this, so its
+    /// BIF table carries no capability-gated surface. The `clock` tag admits the
+    /// `dreamvm_test` clock verbs and installs the virtual clock.
+    ///
+    /// This does not affect the synchronous [`Self::call`] / [`Self::run_scheduled`]
+    /// table (built at construction); it governs
+    /// [`build_persistent_scheduler`](Self::build_persistent_scheduler).
+    pub fn enable_test_capability(&mut self, tag: &'static str) {
+        self.seed.enable_test_capability(tag);
     }
 
     /// Load a `.beam` file into the module registry.

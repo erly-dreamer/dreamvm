@@ -59,14 +59,24 @@ dispatch alike.
    every existing BIF. A `None` registration is unconditional, exactly as today;
    the default path is byte-for-byte unchanged.
 
-2. **Filter at table build.** `BifTable::new()` admits only `capability == None`
-   registrations, so a default table carries no capability-gated surface. A new
+2. **Filter the resolution map, keep indices stable.** `BifTable::new()` admits
+   only `capability == None` registrations into `by_mfa`; a new
    `BifTable::with_capabilities(enabled)` additionally admits registrations whose
-   tag is in `enabled`. A tagged-but-not-enabled registration is skipped before
-   it reaches `by_mfa`, `entries`, or the derived classification vectors, so it
-   is invisible to `erlang:function_exported/3`, `call_ext` lowering
-   (`BifResolver`), and `dispatch_resolved_mfa` -- structurally absent, not
+   tag is in `enabled`. `by_mfa` is the name->`BifRef` map that `call_ext`
+   lowering (`BifResolver`) and `erlang:function_exported/3` consult, so a
+   tagged-but-not-enabled BIF is unresolvable -- structurally absent, not
    disabled.
+
+   The `BifRef` index space (`entries`) is assigned from the **full** inventory
+   regardless of capabilities, so every BIF's index is identical across VMs with
+   different capability sets. This is required, not cosmetic: `BifRef` is
+   resolved at lowering time, and a module lowered against one VM's table is
+   dispatched against another's (the low-level `dreamvm::Vm` lowers against an
+   empty-capability table; the persistent scheduler runs a capability-enabled
+   one). Filtering `entries` instead would shift indices and dispatch a lowered
+   `BifRef` to the wrong BIF. Because a stale ref can only be formed through
+   `by_mfa` (which excludes an unenabled tag), a capability BIF occupying a
+   stable index is never reached on a VM that did not enable it.
 
 3. **Per-pillar tags.** Capability tags are per-pillar, not one coarse `test`
    tag: `clock`, `cluster`, `fault`, `doubles`. Least privilege is the safety

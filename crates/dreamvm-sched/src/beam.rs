@@ -2481,6 +2481,14 @@ impl Scheduler {
         }
     }
 
+    /// Record this VM's construction-time test capability tags (ADR 0036) on its
+    /// registries, so introspection (`function_exported/3`, `is_builtin/3`)
+    /// reports capability-gated BIFs as present only on a VM that enabled their
+    /// tag. Call once at construction with the same set that built the BIF table.
+    pub fn set_test_capabilities(&self, tags: &[&'static str]) {
+        self.env.vm_registries.set_test_capabilities(tags);
+    }
+
     /// Return this VM's [`TestClock`] if it was constructed virtual-clock
     /// capable, else a typed [`ClockCapabilityError`].
     ///

@@ -330,18 +330,49 @@ impl BifTable {
     /// that adds a new pdict BIF surfaces at startup rather than silently
     /// passing the `is_pdict_bif` check as false.
     pub fn new() -> Self {
+        // No capabilities enabled: only unconditional (`capability: None`) BIFs
+        // are admitted, so a default/production table carries no capability-gated
+        // surface. This is the byte-identical pre-ADR-0036 table.
+        Self::with_capabilities(&[])
+    }
+
+    /// Build a BIF table admitting the unconditional BIFs plus every
+    /// capability-gated BIF whose tag is in `enabled` (ADR 0036).
+    ///
+    /// A capability-tagged BIF (`#[bif(capability = "...")]`) whose tag is not
+    /// in `enabled` is left out of `by_mfa` -- the name->`BifRef` map that
+    /// `call_ext` lowering and `function_exported/3` consult -- so it is
+    /// unresolvable and absent, not merely erroring, on a production VM (whose
+    /// enabled set is empty). Its `entries` slot is still reserved so the
+    /// `BifRef` index space is identical across VMs with different capability
+    /// sets: a `BifRef` is resolved at lowering time and dispatched against a
+    /// possibly-different VM's table, so shifting indices would misdispatch.
+    pub fn with_capabilities(enabled: &[&str]) -> Self {
+        // Assign `BifRef` indices from the FULL inventory, so every BIF's index
+        // is the same regardless of which capabilities are enabled: a module
+        // lowered against one VM's table dispatches correctly against another's
+        // (`BifRef` is resolved at lowering time). The capability filter gates
+        // only `by_mfa` -- the name->ref resolution that lowering and
+        // `function_exported/3` consult -- so a tagged-but-not-enabled BIF is
+        // unresolvable (absent) without shifting any other BIF's index.
         let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
         let mut by_mfa = HashMap::default();
         by_mfa.reserve(raw.len());
         let mut entries = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
-            let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
             let bif_ref = BifRef::new(idx as u32);
-            if by_mfa.insert(key, bif_ref).is_some() {
-                panic!(
-                    "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
-                    reg.module, reg.function, reg.arity,
-                );
+            let admitted = match reg.capability {
+                None => true,
+                Some(tag) => enabled.contains(&tag),
+            };
+            if admitted {
+                let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
+                if by_mfa.insert(key, bif_ref).is_some() {
+                    panic!(
+                        "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
+                        reg.module, reg.function, reg.arity,
+                    );
+                }
             }
             entries.push(BifRegistration {
                 module: reg.module,
@@ -350,6 +381,7 @@ impl BifTable {
                 cost: reg.cost,
                 cost_fn: reg.cost_fn,
                 func: reg.func,
+                capability: reg.capability,
             });
         }
 

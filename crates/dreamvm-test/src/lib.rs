@@ -121,6 +121,21 @@ pub use live::LiveVm;
 pub use source::Compiled;
 pub use stub::{StubServerError, stub_server};
 
+/// The `DreamVM.Test.Clock` Elixir companion source (testing-experience pillar
+/// 3). Committed alongside its compiled fixture; every call is a runtime remote
+/// call to the `dreamvm_test` native module, so it compiles with the pinned
+/// `elixirc` alone (no Hex dependency). See `docs/design/beam-test-veneer.md`.
+pub const CLOCK_COMPANION_EX: &str = include_str!("../sources/dream_vm_test_clock.ex");
+
+/// The compiled `DreamVM.Test.Clock` companion module. Load it into a
+/// clock-capable VM (`erlang:load_module/2` / `code:load_binary/3`) to drive
+/// virtual time from BEAM-side tests through `'Elixir.DreamVM.Test.Clock'`.
+pub const CLOCK_COMPANION_BEAM: &[u8] =
+    include_bytes!("../fixtures/Elixir.DreamVM.Test.Clock.beam");
+
+/// The companion's module name as BEAM code addresses it.
+pub const CLOCK_COMPANION_MODULE: &str = "Elixir.DreamVM.Test.Clock";
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
