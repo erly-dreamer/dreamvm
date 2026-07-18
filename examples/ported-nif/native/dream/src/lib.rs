@@ -1,7 +1,7 @@
 //! DREAM-native implementation of the ported NIF example.
 
-use dreamvm_native::bif::bif;
 use dreamvm_native::bif::register_nif_interception;
+use dreamvm_native::bif::{bif, bif_module};
 
 register_nif_interception! {
     package: "ported_nif",
@@ -16,32 +16,34 @@ register_nif_interception! {
     },
 }
 
-// `name` and `arity` are derived (the fn ident and signature carry them), so a
-// terse `#[bif]` reads like a Rustler `#[nif]`. `module` is named per fn here;
-// a `bif_module!` block hoists even that. `cost` is written only where it is
-// size-proportional (checksum/scale); a defaulted cost stands in for the flat
-// guesses (noop/tag).
+// `bif_module!` names the BEAM module once, `name` and `arity` derive from the
+// fn ident and signature, and `cost` defaults where it is not size-
+// proportional -- so each function is a bare `#[bif]` with an identical body to
+// its Rustler `#[nif]` counterpart in `../rustler/src/lib.rs`.
+bif_module! {
+    module: "Elixir.PortedNif.Native",
 
-#[bif(module = "Elixir.PortedNif.Native")]
-fn noop() {}
+    #[bif]
+    fn noop() {}
 
-#[bif(module = "Elixir.PortedNif.Native", cost = "len(arg1) / 16 + 1")]
-fn checksum(binary: &[u8]) -> u64 {
-    binary.iter().fold(0_u64, |sum, byte| {
-        sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
-    })
-}
+    #[bif(cost = "len(arg1) / 16 + 1")]
+    fn checksum(binary: &[u8]) -> u64 {
+        binary.iter().fold(0_u64, |sum, byte| {
+            sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
+        })
+    }
 
-#[bif(module = "Elixir.PortedNif.Native", cost = "len(arg1) / 16 + 1")]
-fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
-    values
-        .into_iter()
-        .map(|value| value.saturating_mul(factor))
-        .collect()
-}
+    #[bif(cost = "len(arg1) / 16 + 1")]
+    fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
+        values
+            .into_iter()
+            .map(|value| value.saturating_mul(factor))
+            .collect()
+    }
 
-#[bif(module = "Elixir.PortedNif.Native")]
-fn tag(label: String, number: i64) -> (String, i64) {
-    let characters = label.chars().count() as i64;
-    (format!("{label}:{number}"), characters)
+    #[bif]
+    fn tag(label: String, number: i64) -> (String, i64) {
+        let characters = label.chars().count() as i64;
+        (format!("{label}:{number}"), characters)
+    }
 }

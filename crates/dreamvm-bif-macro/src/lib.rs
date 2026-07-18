@@ -107,6 +107,7 @@ use syn::{
 };
 
 mod cost;
+mod module;
 
 use cost::CostExpr;
 
@@ -180,6 +181,39 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(ts) => rewrite_for_sdk_facade(ts).into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// Bind a BEAM `module` (and optionally an ADR 0036 `capability`) once for a
+/// group of `#[bif]` functions.
+///
+/// `bif_module!` is a *pre-processor*, not a second BIF surface: it stamps the
+/// header's `module` onto each contained `#[bif]` attribute that does not
+/// already carry one, then re-emits the items for the ordinary `#[bif]`
+/// attribute macro to expand. ADR 0003 keeps `#[bif]` as *the* canonical BIF
+/// surface; this construct only removes the per-function repetition of the
+/// module string. A function without a `#[bif]` attribute stays an ordinary
+/// function -- the block never turns a bare `fn` into a BIF, so the BEAM
+/// surface stays auditable at a glance.
+///
+/// ```ignore
+/// bif_module! {
+///     module: "Elixir.MyApp.Native",
+///
+///     #[bif]
+///     fn noop() {}
+///
+///     #[bif(cost = "len(arg1) / 16 + 1")]
+///     fn checksum(binary: &[u8]) -> u64 { /* ... */ }
+/// }
+/// ```
+///
+/// An explicit per-fn key overrides the header for that function, so a mixed-
+/// module group writes the exception on the outlier (`#[bif(module = "...")]`)
+/// and hoists the rest.
+#[proc_macro]
+pub fn bif_module(item: TokenStream) -> TokenStream {
+    let parsed = parse_macro_input!(item as module::BifModule);
+    parsed.expand().into()
 }
 
 /// Route generated runtime paths through `dreamvm-native` when it is the

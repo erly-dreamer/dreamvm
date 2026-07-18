@@ -55,6 +55,34 @@ these choices made on top of it.
   surface's relationship to ADR 0003 (`#[bif]` is *the* surface -- the module
   macro is a pre-processor emitting ordinary `#[bif]`).
 
+## Implementation status
+
+Increment 1 (module-level authoring) landed:
+
+- **Field optionality.** `name` defaults to the fn ident, `arity` derives from
+  the signature (cross-checked when declared), and `cost` defaults to `1`.
+  `module` stays required -- the one field the signature cannot imply.
+- **`cost_origin`.** `BifRegistration` carries a `CostOrigin` (`Explicit` when
+  the site wrote `cost =`, `Default` otherwise). The cost-calibration overlay
+  (increment 2) fills only `Default` entries; an `Explicit` cost is
+  authoritative and never overridden, keeping the OTP-parity trap bounds safe.
+- **`bif_module!`.** A function-like macro that stamps its header's `module`
+  (and optional `capability`) onto each contained `#[bif]` attribute lacking
+  that key, then re-emits the items for the ordinary `#[bif]` attribute macro.
+  It is a *pre-processor*, not a second surface: ADR 0003 keeps `#[bif]` as
+  *the* canonical BIF surface, and every function that becomes a BIF still
+  carries an explicit `#[bif]` (a bare `fn` in the block stays a plain fn), so
+  the BEAM surface remains auditable. A per-fn key overrides the header. The
+  chosen shape is the section-1.3 function-like block, not the crate-level
+  `bif_module!("mod")` statement floated in the decision: a bare sibling
+  statement cannot feed a separate `#[bif]` attribute (proc-macro attribute
+  isolation), and inventory is global, so a statement cannot scope which
+  registrations are "its own" -- the block sidesteps both by rewriting the
+  attribute tokens in place before expansion.
+
+Not in increment 1: the cost-calibration file/harness (section 2), the
+type-directed lint (2.6), and the Rustler shim (section 3).
+
 ## Purpose
 
 `#[bif]` requires four fields at every site -- `module`, `name`, `arity`,

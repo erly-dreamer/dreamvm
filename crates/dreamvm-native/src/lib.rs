@@ -318,6 +318,11 @@ pub mod bif {
     //! checked as an exact function set when the VM starts, so a mistyped
     //! module or omitted native function fails before the wrapper is loaded.
     //!
+    //! `name`, `arity`, and `cost` are derived when omitted, so the common case
+    //! is a bare `#[bif(module = "...")]`. [`macro@bif_module`] hoists the
+    //! `module` string too, so a group of functions carries a bare `#[bif]`
+    //! and names the module once -- authoring that reads like a Rustler NIF.
+    //!
     //! A regular BIF names ordinary codec types in its signature. Owned
     //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
     //! and `&[u8]` arguments use [`DecodeRef`](crate::codec::DecodeRef), and the
@@ -375,7 +380,7 @@ pub mod bif {
     //! Dirty work is cooperative. Poll [`CancelToken::is_cancelled`] at bounded
     //! intervals. Dropping or killing the waiting BEAM process flips the token;
     //! it cannot forcibly stop arbitrary Rust code.
-    pub use dreamvm_bif_macro::bif;
+    pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_error::Exception;
     pub use dreamvm_nif::{decode_arg, encode_return};

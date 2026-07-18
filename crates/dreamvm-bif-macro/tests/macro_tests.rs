@@ -50,3 +50,9 @@ fn derived_fields_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/derived_fields.rs");
 }
+
+#[test]
+fn bif_module_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/bif_module.rs");
+}

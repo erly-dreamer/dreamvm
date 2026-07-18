@@ -49,7 +49,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (196 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (197 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -141,7 +141,7 @@ The named modules below remain the complete facade.
 | --- | --- |
 | `EnvOps` | `dreamvm-bif-traits` |
 
-### `dreamvm_native::bif` -- tier `experimental` (8 items)
+### `dreamvm_native::bif` -- tier `experimental` (9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -150,6 +150,7 @@ The named modules below remain the complete facade.
 | `ReprView` | `dreamvm-term` |
 | `Term` | `dreamvm-term` |
 | `bif` | `dreamvm-bif-macro` |
+| `bif_module` | `dreamvm-bif-macro` |
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 | `register_nif_interception` | `dreamvm-code-server` |
