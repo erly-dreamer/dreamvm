@@ -75,13 +75,13 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    CompletionParts, ConnectedSocket, ControlOp, ControlOutcome, CountedTcp, CountingStream,
-    ExportItem, HandshakeConfig, PausedHandshake, ShutdownHow, SniFunState, SocketCounters,
-    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, bytes_to_charlist,
-    socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
-    socket_set_keepalive, socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf,
-    spawn_tls_socket_reader, tls_listener_close, tls_socket_close, tls_socket_control,
-    tls_socket_recv, tls_socket_send, tls_socket_shutdown,
+    ClientHelloSummary, CompletionParts, ConnectedSocket, ControlOp, ControlOutcome, CountedTcp,
+    CountingStream, ExportItem, HandshakeConfig, PausedHandshake, ShutdownHow, SniFunState,
+    SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
+    bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
+    socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
+    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_close, tls_socket_close,
+    tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::{trap_io, trap_io_build};
@@ -3349,6 +3349,14 @@ pub fn bif_handshake_2(
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => complete_handshake_trap(rref, None),
         // Options-list form (incl. `[]`).
         ReprView::Nil | ReprView::Cons(_, _) => {
+            // `{handshake, hello}`: pause at the ClientHello and report its parsed
+            // extensions (`{ok, Ext}`), leaving the socket handshaking for
+            // `handshake_continue/2,3`.
+            if opts_request_hello_pause(&opts_or_timeout)
+                && let Some(outcome) = try_hello_pause(&rref)
+            {
+                return outcome;
+            }
             let binary_override = parse_mode_opt(&opts_or_timeout);
             complete_handshake_trap(rref, binary_override)
         }
@@ -3389,8 +3397,76 @@ pub fn bif_handshake_3(
     if !matches!(opts_term.view(), ReprView::Nil | ReprView::Cons(_, _)) {
         return Err(function_clause());
     }
+    // `{handshake, hello}`: pause at the ClientHello, report `{ok, Ext}`.
+    if opts_request_hello_pause(&opts_term)
+        && let Some(outcome) = try_hello_pause(&rref)
+    {
+        return outcome;
+    }
     let binary_override = parse_mode_opt(&opts_term);
     complete_handshake_trap(rref, binary_override)
+}
+
+/// True if a `handshake/2,3` options list requests the staged `{handshake, hello}`
+/// pause: return the parsed ClientHello extensions and stay at the pause rather
+/// than driving the handshake to completion.
+fn opts_request_hello_pause(opts: &Term) -> bool {
+    let mut cur = opts.clone();
+    while let ReprView::Cons(head, tail) = cur.view() {
+        if let ReprView::Tuple(elems) = head.view()
+            && elems.len() == 2
+            && let ReprView::Atom(k) = elems[0].view()
+            && k.atom().as_str() == "handshake"
+            && let ReprView::Atom(v) = elems[1].view()
+            && v.atom().as_str() == "hello"
+        {
+            return true;
+        }
+        cur = tail.clone();
+    }
+    false
+}
+
+/// If `rref` is a paused (handshaking) socket, build its `{ok, Ext}` reply and
+/// leave it paused. `None` if the term is not a paused socket (already connected
+/// or not a socket) so the caller falls through to completion.
+fn try_hello_pause(rref: &dreamvm_term::ResourceRef) -> Option<Result<NativeOutcome, Exception>> {
+    let res = lookup_tls_socket_any(rref)?;
+    let summary = res
+        .with_value(|ss| ss.client_hello_summary())
+        .ok()
+        .flatten()?;
+    Some(Ok(NativeOutcome::Return(ok_tuple(build_client_hello_ext(
+        &summary,
+    )))))
+}
+
+/// Build the `{handshake, hello}` `Ext` map from a [`ClientHelloSummary`].
+///
+/// A documented bounded partial of OTP's internal extension record: DREAM
+/// provides only the fields rustls's `ClientHello` view exposes, in OTP's real
+/// shape -- `sni => {sni, Host}` (a tuple, not a bare hostname) and `alpn` as a
+/// list of protocol binaries -- and OMITS the fields it cannot faithfully derive
+/// (signature-scheme ordering, key_share bytes, client_hello_versions, and the
+/// other OTP-internal slots) rather than fabricating record tags. The
+/// transport_accept path's reply is the 2-tuple `{ok, Ext}` (the spec's 3-tuple
+/// is a doc bug for this path).
+fn build_client_hello_ext(summary: &ClientHelloSummary) -> Term {
+    let mut pairs: Vec<(Term, Term)> = Vec::new();
+    if let Some(name) = &summary.server_name {
+        // OTP shape: `sni => {sni, Host}` where `Host` is a `string()` (charlist).
+        pairs.push((
+            atom_term("sni"),
+            Term::tuple(vec![atom_term("sni"), bytes_to_charlist(name.as_bytes())]),
+        ));
+    }
+    if let Some(protocols) = &summary.alpn {
+        let list = protocols.iter().rev().fold(Term::nil(), |acc, proto| {
+            Term::cons(Term::binary(proto.clone()), acc)
+        });
+        pairs.push((atom_term("alpn"), list));
+    }
+    Term::map_from_pairs(pairs)
 }
 
 // ---------------------------------------------------------------------------
@@ -3714,12 +3790,20 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     //
     // Listener close: sync (just takes the TcpListener out of the cell; the fd
     // closes when the last Arc drops).
-    let socket_handles = registry.socket(key).and_then(|res| {
-        res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
-            .ok()
+    // A connected socket closes via its inner halves (async close_notify); a
+    // socket still paused in a staged handshake has no split stream -- drop the
+    // resource to release the raw TCP transport (the same clean close
+    // `handshake_cancel/1` performs).
+    let connected_handles = registry.socket(key).and_then(|res| {
+        res.with_value(|ss| {
+            ss.is_connected()
+                .then(|| (ss.clone_inner(), ss.delivery_id()))
+        })
+        .ok()
+        .flatten()
     });
 
-    if let Some((inner, delivery_id)) = socket_handles {
+    if let Some((inner, delivery_id)) = connected_handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
@@ -3730,6 +3814,15 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
             tls_socket_close(&inner).await;
             Term::atom(atom_ok())
         });
+    }
+
+    // A handshaking (paused) socket at this key: deregister + force-close now,
+    // dropping the `StartHandshake` and its raw TCP transport.
+    if registry.socket(key).is_some() {
+        if let Some(res) = registry.remove_socket(key) {
+            res.close();
+        }
+        return Ok(NativeOutcome::Return(Term::atom(atom_ok())));
     }
 
     let listener_info = registry.listener(key).and_then(|res| {
@@ -7326,27 +7419,17 @@ pub fn bif_prf_5(
 // ---------------------------------------------------------------------------
 //
 // The OTP 21+ staged-handshake flow: `transport_accept` then `handshake(S,
-// [{handshake, hello}])` returns `{ok, HsSocket, ClientHelloExt}`, the caller
-// inspects the extensions and derives options, then `handshake_continue(S,
-// Opts)` completes the handshake (or `handshake_cancel(S)` aborts it with a
-// USER_CANCELED alert).
+// [{handshake, hello}])` pauses at the ClientHello (DREAM returns `{ok, Ext}`
+// on the transport_accept path -- the spec's 3-tuple is a doc bug there), the
+// caller inspects the extensions and derives options, then
+// `handshake_continue(S, Opts)` completes the handshake (or
+// `handshake_cancel(S)` aborts it).
 //
-// DREAM has NO paused-handshake state machine: `ssl:handshake/1,2,3` always
-// completes the handshake inside `transport_accept` and returns the 2-tuple
-// `{ok, Socket}` (the scope doc records that the `{handshake, hello}` ->
-// `{ok, Socket, Ext}` form is unsupported). rustls's handshake driver
-// (tokio_rustls) does not expose a "pause after ClientHello, hand the
-// half-open connection back, resume later with new options" seam -- the accept
-// future runs the handshake to completion. So a DREAM caller never obtains a
-// paused `HsSocket`; the only socket reaching `handshake_continue` is an
-// already-finished connection (or a listener / bad term).
-//
-// The honest behaviour: `handshake_continue` / `handshake_cancel` cannot
-// resume or cancel a handshake that already finished, so they return
-// `{error, notsup}` for any real socket rather than silently succeeding (which
-// would imply a staged flow DREAM does not run). The list-argument /
-// timeout-guard validation matches OTP so a caller's `is_list(Opts)` /
-// timeout contract still holds before the notsup.
+// DREAM's paused socket carries the `StartHandshake`; `handshake_continue`
+// drives it to completion (`into_stream`) and swaps the same handle to
+// `Connected` in place. `handshake_cancel` drops the paused socket, closing the
+// raw TCP transport so the peer's connect fails. See `complete_handshake_trap`
+// and `cancel_handshake_socket`.
 
 /// `ssl:handshake_continue(HsSocket, Options) ->
 ///   {ok, SslSocket} | {error, Reason}`
@@ -7354,19 +7437,22 @@ pub fn bif_prf_5(
 /// Equivalent to `handshake_continue(HsSocket, Options, infinity)`.
 /// OTP: `lib/ssl/src/ssl.erl:handshake_continue/2` (line 2561).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 2, cost = 5)]
-pub fn bif_handshake_continue_2(socket_term: Term, options: Term) -> Result<Term, Exception> {
+pub fn bif_handshake_continue_2(
+    socket_term: Term,
+    options: Term,
+) -> Result<NativeOutcome, Exception> {
     bif_handshake_continue_3_inner(socket_term, options, atom_term("infinity"))
 }
 
 /// `ssl:handshake_continue(HsSocket, Options, Timeout) ->
 ///   {ok, SslSocket} | {error, Reason}`
 ///
-/// Continue a staged handshake. DREAM runs no staged handshake (see the module
-/// comment above), so this returns `{error, notsup}` for any real socket. The
-/// OTP guard `is_list(Options), ?IS_TIMEOUT(Timeout)` is honoured first: a
-/// non-list `Options` or an out-of-range `Timeout` raises `function_clause`
-/// (no matching OTP clause), so a caller's argument contract holds before the
-/// notsup.
+/// Complete a staged handshake paused at the ClientHello. The OTP guard
+/// `is_list(Options), ?IS_TIMEOUT(Timeout)` is honoured first. `Options` is
+/// merged into the completion best-effort (the `{mode, _}` payload directive is
+/// applied to the resulting socket); the rest of OTP's late-bindable TLS options
+/// are not re-applied at continue time. Returns `{ok, SslSocket}` -- the same
+/// handle, now connected.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake_continue/3` (lines 2576-2578).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 3, cost = 5)]
@@ -7374,7 +7460,7 @@ pub fn bif_handshake_continue_3(
     socket_term: Term,
     options: Term,
     timeout: Term,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // OTP guard: `is_list(Options)`.
     if !is_proper_list(&options) {
         return Err(function_clause());
@@ -7383,28 +7469,70 @@ pub fn bif_handshake_continue_3(
     if !is_timeout(&timeout) {
         return Err(function_clause());
     }
-    match classify_ssl_socket(&socket_term) {
-        // No staged handshake to continue -- honest notsup rather than a silent
-        // ok implying a paused flow DREAM never ran.
-        SslSocketKind::Connected | SslSocketKind::Listener => Ok(error_tuple(atom_term("notsup"))),
-        SslSocketKind::Other => Err(function_clause()),
-    }
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    let binary_override = parse_mode_opt(&options);
+    complete_handshake_trap(rref, binary_override)
 }
 
-/// `ssl:handshake_cancel(SslSocket) -> any()`
+/// `ssl:handshake_cancel(SslSocket) -> ok`
 ///
-/// Cancel a staged handshake with a fatal USER_CANCELED alert. DREAM runs no
-/// staged handshake, so there is nothing to cancel: it returns `{error,
-/// notsup}` for any real socket rather than implying a cancel happened. A
-/// non-socket term raises `function_clause` (OTP's spec is `#sslsocket{}`).
+/// Cancel a staged handshake. DREAM drops the paused socket, closing the raw TCP
+/// transport so the peer's mid-handshake `connect` fails.
+///
+/// FIDELITY NOTE: OTP sends a fatal `USER_CANCELED` alert; rustls'
+/// `LazyConfigAcceptor` has no seam to emit a chosen alert before the
+/// `Connection` exists, so DREAM does a clean close instead. The OBSERVABLE
+/// server-side decision (abort this handshake) and the peer-side outcome (the
+/// connect fails) are faithful; only the exact alert description the peer sees
+/// differs -- a documented bounded partial.
+///
+/// A listener returns `{error, enotconn}`; a non-socket term raises
+/// `function_clause` (OTP's spec is `#sslsocket{}`).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake_cancel/1` (line 2586).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_cancel", arity = 1, cost = 5)]
 pub fn bif_handshake_cancel_1(socket_term: Term) -> Result<Term, Exception> {
-    match classify_ssl_socket(&socket_term) {
-        SslSocketKind::Connected | SslSocketKind::Listener => Ok(error_tuple(atom_term("notsup"))),
-        SslSocketKind::Other => Err(function_clause()),
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    if cancel_handshake_socket(&rref) {
+        return Ok(Term::atom(atom_ok()));
     }
+    // Not a live socket: a listener -> {error, enotconn}; anything else has no
+    // matching OTP `#sslsocket{}` clause -> function_clause.
+    if lookup_tls_listener(&rref).is_some() {
+        Ok(error_tuple(atom_term("enotconn")))
+    } else {
+        Err(function_clause())
+    }
+}
+
+/// Cancel/close a TLS socket at `rref` (paused or connected): deregister it and
+/// force-close the resource, dropping the `StartHandshake` / stream and its raw
+/// TCP transport. Returns `true` if a live socket was found and closed.
+fn cancel_handshake_socket(rref: &dreamvm_term::ResourceRef) -> bool {
+    let registry = current_or_standalone_tls_registry();
+    let key = rref.as_ptr() as usize;
+    if registry.socket(key).is_none() {
+        return false;
+    }
+    if let Some(res) = registry.remove_socket(key) {
+        // A connected socket may have an armed active-mode reader to deregister;
+        // a paused one never does.
+        let delivery_id = res
+            .with_value(|ss| ss.is_connected().then(|| ss.delivery_id()).flatten())
+            .ok()
+            .flatten();
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
+        res.close();
+    }
+    true
 }
 
 /// True if `term` is a proper Erlang list (`[]` or a cons chain ending in nil).
@@ -15505,40 +15633,44 @@ mod tests {
         );
     }
 
-    /// `ssl:handshake_continue/2,3` + `handshake_cancel/1`: DREAM runs no staged
-    /// handshake, so these return `{error, notsup}` for a real socket. The
-    /// `handshake_continue/3` OTP guards (`is_list(Options)`,
-    /// `?IS_TIMEOUT(Timeout)`) are honoured first: a non-list Options or
-    /// out-of-range Timeout raises `function_clause`. A non-socket term raises
-    /// `function_clause`.
+    /// `ssl:handshake_continue/2,3` + `handshake_cancel/1` argument contract and
+    /// non-paused behaviour. The paused staged flow (pause -> read SNI -> continue
+    /// / cancel) is exercised end-to-end against OTP by `ssl_staged_handshake_diff`;
+    /// this locks the guards and the non-staged branches.
     #[test]
-    fn handshake_continue_and_cancel_are_honest_notsup() {
+    fn handshake_continue_guards_and_cancel_behaviour() {
         let rt = rt();
         let _g = rt.enter();
         let (server, listener) = connected_and_listener();
 
-        assert_error_atom(
-            &bif_handshake_continue_2_inner(server.clone(), nil()).unwrap(),
-            "notsup",
-        );
-        assert_error_atom(
-            &bif_handshake_continue_3_inner(server.clone(), nil(), atom_term("infinity")).unwrap(),
-            "notsup",
-        );
-        assert_error_atom(
-            &bif_handshake_continue_3_inner(listener.clone(), nil(), int(5000)).unwrap(),
-            "notsup",
-        );
         // OTP guard: non-list Options -> function_clause.
         assert!(bif_handshake_continue_3_inner(server.clone(), int(0), int(5000)).is_err());
         // OTP guard: bad Timeout (negative) -> function_clause.
         assert!(bif_handshake_continue_3_inner(server.clone(), nil(), int(-1)).is_err());
         // Non-socket term -> function_clause.
         assert!(bif_handshake_continue_2_inner(atom_term("x"), nil()).is_err());
+        // A listener is not an HsSocket -> error (no paused handshake at its key).
+        assert!(bif_handshake_continue_3_inner(listener.clone(), nil(), int(5000)).is_err());
 
-        // handshake_cancel/1.
-        assert_error_atom(&bif_handshake_cancel_1_inner(server).unwrap(), "notsup");
-        assert_error_atom(&bif_handshake_cancel_1_inner(listener).unwrap(), "notsup");
+        // continue on an already-connected socket has no paused handshake to
+        // resume -> OTP's passthrough `{ok, Socket}`.
+        let cont = term_of(
+            bif_handshake_continue_2_inner(server.clone(), nil()).expect("continue must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&cont),
+            "continue on a connected socket -> {{ok, Socket}}: {cont:?}"
+        );
+
+        // handshake_cancel/1: a live socket closes -> `ok`; a listener ->
+        // `{error, enotconn}`; a non-socket term -> function_clause.
+        assert!(is_ok_atom(
+            &bif_handshake_cancel_1_inner(server).expect("cancel must not raise")
+        ));
+        assert_error_atom(
+            &bif_handshake_cancel_1_inner(listener).expect("cancel listener must not raise"),
+            "enotconn",
+        );
         assert!(bif_handshake_cancel_1_inner(atom_term("x")).is_err());
     }
 

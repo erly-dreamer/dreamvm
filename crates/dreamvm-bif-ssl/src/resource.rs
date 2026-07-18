@@ -1145,6 +1145,18 @@ pub(crate) struct PausedHandshake {
     pub(crate) owner: Option<Pid>,
 }
 
+/// The ClientHello fields DREAM can faithfully surface to `{handshake, hello}`.
+///
+/// A bounded partial of OTP's internal extension record: only the fields
+/// rustls's `ClientHello` view exposes (`server_name`, `alpn`). See
+/// `ssl:handshake/2,3`'s BIF doc for the exact provided-vs-omitted contract.
+pub(crate) struct ClientHelloSummary {
+    /// The SNI server name the client sent, if any.
+    pub(crate) server_name: Option<String>,
+    /// The ALPN protocol list the client offered, if any.
+    pub(crate) alpn: Option<Vec<Vec<u8>>>,
+}
+
 /// The pieces a completion path moves out of a [`PausedHandshake`] to run the
 /// TLS handshake to completion off-slot.
 pub(crate) struct CompletionParts {
@@ -1244,6 +1256,23 @@ impl TlsSocketState {
             SocketLifecycle::Handshaking(_) => {
                 panic!("connected-only TLS socket accessor reached a handshaking socket")
             }
+        }
+    }
+
+    /// The ClientHello summary for a `{handshake, hello}` pause. `None` if the
+    /// socket is connected or the `StartHandshake` was already consumed.
+    pub(crate) fn client_hello_summary(&self) -> Option<ClientHelloSummary> {
+        match &self.lifecycle {
+            SocketLifecycle::Handshaking(p) => p.start.as_ref().map(|s| {
+                let ch = s.client_hello();
+                ClientHelloSummary {
+                    server_name: ch.server_name().map(|n| n.to_string()),
+                    alpn: ch
+                        .alpn()
+                        .map(|protocols| protocols.map(|proto| proto.to_vec()).collect()),
+                }
+            }),
+            SocketLifecycle::Connected(_) => None,
         }
     }
 
