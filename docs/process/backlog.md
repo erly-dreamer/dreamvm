@@ -457,6 +457,26 @@ first, and then rebuild DREAM against the result.
   `gen_sctp:open/1` returns `eprotonosupport` on OTP vs `eafnosupport` on DREAM
   (the error-atom alignment is a small bounded sub-piece; full `gen_sctp` is
   larger). Not bounded; its own lane if/when SCTP becomes a target.
+- **Unix-domain DATAGRAM sockets (`gen_udp`/`socket` `{local,Path}`).** Stream
+  `gen_tcp {local,Path}` landed; the datagram half returns `eafnosupport`. It is
+  NOT a bounded mirror of the stream case -- `udp.rs` is inet-hardcoded down to the
+  recv result type (`ReceivedDatagram = (SocketAddr,...)`, the active-mode reader,
+  `connected`/`local_addr`), a critical path with extensive existing differentials
+  (multicast/ancillary/active/connect/getstat). Own lane + full inet-UDP regression
+  run. Concrete plan:
+  1. `enum UdpBacking { Inet(Arc<UdpSocket>), Unix(Arc<UnixDatagram>) }` with
+     `send_to(&data, DatagramPeer)`, `recv_from(&mut buf)->(usize,DatagramPeer)`,
+     `local_addr()->DatagramPeer`; replace the `socket`/`sock_handle` fields.
+  2. `enum DatagramPeer { Inet(SocketAddr), Unix(PathBuf) }`;
+     `ReceivedDatagram = (DatagramPeer,...)`; `udp_recv_tuple` matches it ->
+     `{IP,Port,Data}` vs `{{local,<<Path>>},0,Data}`.
+  3. `bind_and_register_udp_socket`: branch on `{ifaddr,{local,Path}}` /
+     `{ip,{local,Path}}` (reuse `tcp::local_addr_path`) -> `UnixDatagram::bind`;
+     inet-only opts (multicast/tos/broadcast/recvmsg) error for unix.
+  4. `dream_uds_datagram_diff` (open/sockname/send-to-path/recv-from-path, passive;
+     active if the reader threads cleanly). OTP surface: `open`->`{ok,Port}`,
+     `sockname`->`{local,<<Path>>}`, `recv`->`{ok,{{local,Path},0,Data}}`.
+  Real use: syslog `/dev/log`, systemd sd_notify.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
