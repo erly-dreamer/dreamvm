@@ -477,6 +477,20 @@ first, and then rebuild DREAM against the result.
      active if the reader threads cleanly). OTP surface: `open`->`{ok,Port}`,
      `sockname`->`{local,<<Path>>}`, `recv`->`{ok,{{local,Path},0,Data}}`.
   Real use: syslog `/dev/log`, systemd sd_notify.
+- **Socket-option residue** (after the kernel-write gap closed in `cc69dc910`):
+  (a) `{deliver, port}` active-mode delivery shape -- OTP delivers `{S,{data,Data}}`,
+  DREAM only models `{tcp,S,Data}`; the fix is in `dreamvm-resources`
+  `socket_delivery.rs` (cross-crate), a real observable divergence worth closing.
+  (b) `high_watermark`/`low_watermark` busy-port send flow control -- needs a
+  busy-port backpressure model DREAM doesn't have (design-gated). (c) Modern
+  `netns` -- silent no-move; needs privileged `setns(2)` (design-gated). `buffer`
+  and `delay_send` are faithful/perf-only, not gaps.
+- **Per-socket operation queues.** OTP's esock serializes same-class ops per
+  socket (current + queue); DREAM arms readiness for all waiters so concurrent
+  same-socket readers/writers race on the nonblocking retry. Observable only under
+  concurrent same-socket ops (uncommon). Fix = per-socket per-class wait queue in
+  `PrimSocketRegistry` (arm only the head, promote next on completion/cancel) -- a
+  substrate addition, its own lane.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
