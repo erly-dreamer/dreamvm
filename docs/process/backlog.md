@@ -504,13 +504,13 @@ first, and then rebuild DREAM against the result.
   concurrent same-socket ops (uncommon). Fix = per-socket per-class wait queue in
   `PrimSocketRegistry` (arm only the head, promote next on completion/cancel) -- a
   substrate addition, its own lane.
-- **`async_dist` process flag application.** The `sensitive` flag now applies
-  (trace + process_info scrub); `async_dist` remains stored-but-not-applied. When
-  set, sends over a busy/full distribution connection should NOT suspend the
-  sender (OTP buffers/backpressures instead of blocking the process) -- see
-  `dist.c`. Hard to differential hermetically (needs a saturated dist link); prove
-  the send-path mechanism honors the flag with a targeted test. `dreamvm-process`
-  + `dreamvm-distribution` + scheduler suspend path.
+- **`busy_dist_port` system_monitor arm vs `async_dist` (minor nuance).** The
+  `async_dist` flag now correctly skips dist-busy SUSPENSION. OTP's `busy_dist_port`
+  system_monitor event is suspension-linked on the main path (so it too skips for
+  async_dist), but OTP ALSO fires it un-`ignore_busy`-gated on the fragmented-send
+  -continue path (`dist.c:3746`). DREAM gates only the suspension, not the monitor
+  arm. Niche system_monitor detail, not suspension/differential-relevant -- close
+  only if a real consumer observes it.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
