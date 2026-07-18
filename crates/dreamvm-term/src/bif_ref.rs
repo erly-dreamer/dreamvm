@@ -93,3 +93,15 @@ pub trait BifResolver {
         None
     }
 }
+
+/// Resolves a VM-local [`BifRef`] back to its canonical MFA identity.
+///
+/// Persistent artifacts must never store a `BifRef`: its numeric index belongs
+/// to one runtime's registry construction. Relocatable producers use this
+/// inverse seam to write the stable `{module, function, arity}` identity and a
+/// later VM resolves that MFA through [`BifResolver`].
+pub trait BifSymbolizer {
+    /// Return the canonical MFA for `bif`, or `None` when the handle is not a
+    /// symbolizable entry in this registry.
+    fn symbolize_bif(&self, bif: BifRef) -> Option<erly_symbols::Mfa>;
+}

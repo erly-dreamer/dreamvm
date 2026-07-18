@@ -8,6 +8,7 @@ description = "Intermediate representation shared by DREAM's BEAM interpreter an
 
 [dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-beam-disasm = { workspace = true }
 erly-etf = { workspace = true }

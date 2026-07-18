@@ -142,21 +142,57 @@ recorded path. Modules compiled without line information return no location.
 off-heap terms owned by the module. Record visibility is kept with the
 definition so external construction can enforce `-export_record`.
 
-## Relocatable module boundary (planned)
+## Relocatable module boundary
 
-ADR 0039 assigns this crate the future exhaustive wire representation of one
-relocatable `DreamModule`. The codec will use explicit tags beside every
-instruction, operand, and metadata type rather than Rust enum discriminants or
-memory layout. Atoms remain artifact-local names, direct BIFs remain MFAs, and
-terms use deterministic ETF. Derived indexes and caches are omitted and rebuilt;
-packed atom and BIF indexes, pointers, epochs, synthetic generations, and
-native entries never enter the payload.
+This crate owns the exhaustive, versioned wire representation of one lowered
+module. `encode_relocatable_module` and `decode_relocatable_module` are an
+internal artifact seam; no runtime or CLI path consumes the payload yet. They
+are intentionally not a public boot-image promise or multi-module envelope.
 
-The lowering traversal will also be able to record atom-admission attempts in
-their actual order, including atoms visited through metadata and terms. The
-planned `dreamvm-boot-image` envelope will carry that opaque payload, while the
-code server and scheduler bind it to one live VM and source. There is no codec
-or runtime consumer yet; current modules continue through ordinary lowering.
+Schema version 1 uses a fixed magic, little-endian fixed-width scalar fields,
+`u64` collection lengths, and explicit tags for every `Instruction`,
+`Operand`, register, binary command, binary segment, type fact, and optional
+value. Both instruction matches are compile-time exhaustive, so adding an IR
+variant forces an explicit schema decision in the encoder and decoder. Terms
+use deterministic, version-prefixed ETF. Atom fields use indices into a
+canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
+resolved against the destination registry.
+
+`NifStartBifIntercept` is the exception to persisted direct-BIF identity: its
+wire tag is a lowering marker tied to the containing function. Binding resolves
+that current function MFA and reconstructs the intercept when native coverage
+exists; otherwise it restores ordinary `NifStart`, allowing the compiler stub
+to retain its normal `undef` behavior.
+
+`RecordingAtomLowerer` records unique atom-admission attempts in first-attempt
+order during ordinary lowering. Successful direct-BIF lowering admits its MFA
+atoms as well as producing the live handle, so the recorded plan is sufficient
+to symbolize every serialized field. Encoding fails if any module, metadata,
+term, record, or BIF atom is absent from that plan.
+
+Decode is deliberately transactional with respect to the live atom owner. A
+first pass parses the complete payload into plan-local symbolic identities,
+checks all bounds, UTF-8, tags, ETF trees, required BIF MFAs, labels, metadata,
+and trailing bytes, and builds a structurally valid module without admitting a
+live atom. Only then does the second pass replay the plan through
+`AtomLowerer`, bind BIFs, and construct the destination `DreamModule`. A late
+corrupt instruction, dangling label, missing BIF, or trailing byte therefore
+causes zero live atom-admission attempts.
+
+The payload carries functions, instructions, exports, attributes, compile
+metadata, MD5, line maps, optional trusted type facts, and native-record
+definitions. It deliberately omits packed atom indices, numeric BIF handles,
+source identity, synthetic generation, label offsets, function/export/lambda
+indexes, select caches, call caches, JIT state, native pointers, and epochs.
+Source identity is supplied by the admitting artifact owner; all safe derived
+tables are rebuilt from decoded content.
+
+The planned layer-7 `dreamvm-boot-image` crate may carry these bytes as an
+opaque per-module payload. Directory/envelope versioning, archive pairing,
+code-path policy, fallback behavior, and runtime installation remain outside
+this crate. Because the codec is presently internal and has no user-visible
+consumer, this slice does not add an application guide; the scope contract and
+rustdoc are the appropriate documentation until an artifact workflow ships.
 
 ## Compiler-proven type facts
 
@@ -215,8 +251,9 @@ changes.
 This crate depends on:
 
 - `dreamvm-loader` for `ModuleRepr`;
+- `dreamvm-etf` for caller-bound ETF-to-term conversion;
 - `dreamvm-term` for terms, canonical in-VM atom wrappers, BIF references, and
-  `BifResolver`;
+  the BIF resolve/symbolize seams;
 - `erly-beam-disasm`, `erly-etf`, and `erly-symbols` for decoded BEAM data and
   canonical identities; and
 - `num-bigint`, `rustc-hash`, and `thiserror` for lowering support.
@@ -236,6 +273,13 @@ fixtures. The loader-to-IR test pins raw source-identity propagation and the
 synthetic default for hand-built modules. The factorial snapshot pins a stable
 internal instruction rendering; it is a regression check for DREAM's
 representation, not an OTP oracle.
+The relocatable schema corpus constructs and round-trips every current
+instruction, operand, binary command, binary segment, operand role, fact kind,
+and fact-bound shape. Focused corruption tests cover payload, instruction,
+collection, string, and ETF limits; truncation; unknown primary and secondary
+tags; dangling labels; trailing bytes; and missing required BIFs before live
+atom admission. A pinned factorial `.beam` separately proves deterministic
+bytes and rebinding across different packed atom indices.
 Behavioral compatibility is checked by executing lowered modules through the
 interpreter's differential suites.
 

@@ -1269,6 +1269,7 @@ dependencies = [
 name = "dreamvm-ir"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-etf",
  "dreamvm-loader",
  "dreamvm-term",
  "erly-beam-disasm",

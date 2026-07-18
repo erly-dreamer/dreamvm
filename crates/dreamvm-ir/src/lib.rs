@@ -18,14 +18,20 @@
 //!
 //! # Layer
 //!
-//! Layer 6. Depends on layer-4 crates (`dreamvm-loader`, `dreamvm-term`)
-//! and erly foundation crates.
+//! Layer 6. Depends on lower VM crates (`dreamvm-loader`, `dreamvm-term`,
+//! `dreamvm-etf`) and erly foundation crates.
 
 mod lower;
+mod relocatable;
 mod type_facts;
 
 pub use dreamvm_loader::BeamSourceIdentity;
 pub use lower::lower;
+pub use relocatable::{
+    AtomAdmissionPlan, DecodedRelocatableModule, RELOCATABLE_IR_SCHEMA_VERSION,
+    RecordingAtomLowerer, RelocatableCodecError, RelocatableDecodeLimits,
+    decode_relocatable_module, encode_relocatable_module,
+};
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
     project_fact,

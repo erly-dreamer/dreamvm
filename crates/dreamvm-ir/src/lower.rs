@@ -462,7 +462,7 @@ fn fuse_call_fun_last(instructions: &mut [Instruction]) {
     }
 }
 
-fn check_label_refs(
+pub(crate) fn check_label_refs(
     instructions: &[Instruction],
     label_offsets: &LabelOffsets,
 ) -> Result<(), IrError> {
@@ -3778,17 +3778,23 @@ fn require_bif(
             module,
             function,
             arity,
-        } => match bif_resolver.resolve_bif(module, function, *arity) {
-            Some(bif) => Ok(bif),
-            // Intern the names only to label the UnknownBif error. If
-            // interning itself fails on this malformed path, that is the
-            // more fundamental failure -- surface it as AtomLowering.
-            None => Err(IrError::UnknownBif {
-                module: atom_table.try_lower_atom(module)?,
-                function: atom_table.try_lower_atom(function)?,
-                arity: *arity,
-            }),
-        },
+        } => {
+            // A BifRef is only a live dispatch handle. Retain admission of
+            // its canonical MFA atoms even on the successful path so a
+            // relocatable producer can replace that handle with the stable
+            // `{module, function, arity}` identity. The same bound values
+            // label an UnknownBif error without a second admission attempt.
+            let module_index = atom_table.try_lower_atom(module)?;
+            let function_index = atom_table.try_lower_atom(function)?;
+            match bif_resolver.resolve_bif(module, function, *arity) {
+                Some(bif) => Ok(bif),
+                None => Err(IrError::UnknownBif {
+                    module: module_index,
+                    function: function_index,
+                    arity: *arity,
+                }),
+            }
+        }
         other => Err(mismatch(
             op,
             name,

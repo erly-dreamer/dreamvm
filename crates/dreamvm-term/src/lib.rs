@@ -129,7 +129,7 @@ pub use arena::{
 };
 pub use atom_index::AtomIndex;
 pub use atom_registry::{AtomEntry, AtomRegistry};
-pub use bif_ref::{BifRef, BifResolver};
+pub use bif_ref::{BifRef, BifResolver, BifSymbolizer};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use float_fmt::{format_float, format_float_scientific};

@@ -17,7 +17,7 @@
 use std::sync::LazyLock;
 
 use dreamvm_error::{BifRegistration, Exception};
-use dreamvm_term::{BifRef, BifResolver, Term};
+use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -278,6 +278,13 @@ pub struct BifTable {
     /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
     /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
     process_resolver: HashMap<(String, String, u32), BifRef>,
+    /// Canonical inverse of `process_resolver`, indexed by sentinel offset.
+    ///
+    /// Artifact symbolization must not search the hash map: iteration order is
+    /// deliberately unspecified. This vector is populated by the same ordered
+    /// registry walk that assigns sentinel offsets, so one handle has exactly
+    /// one canonical MFA or no symbol at all.
+    process_symbols: Vec<(String, String, u32)>,
     /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
     ///
     /// Populated at construction time from the inventory-registered pdict
@@ -443,6 +450,7 @@ impl BifTable {
             entries,
             ext: Vec::new(),
             process_resolver: HashMap::default(),
+            process_symbols: Vec::new(),
             pdict_bifs,
             int_fast_ops,
             wrapper_required_bifs: Vec::new(),
@@ -852,6 +860,10 @@ impl BifTable {
     /// registrations first, the `wants_env` ones appended after. The sentinel's
     /// offset IS the slot index, so the two walks must not diverge.
     pub fn extend_process_bif_resolver(&mut self) {
+        assert!(
+            self.process_symbols.is_empty(),
+            "process BIF resolver may be extended only once"
+        );
         let process = crate::process::PROCESS_BIF_REGISTRY
             .iter()
             .map(|e| (e.module, e.function, e.arity));
@@ -866,6 +878,8 @@ impl BifTable {
                 "duplicate process BIF resolver entry for {module}:{function}/{arity}",
             );
             self.process_resolver.insert(key, sentinel);
+            self.process_symbols
+                .push((module.to_string(), function.to_string(), arity));
         }
     }
 }
@@ -956,6 +970,26 @@ impl BifResolver for BifTable {
     }
 }
 
+impl BifSymbolizer for BifTable {
+    fn symbolize_bif(&self, bif: BifRef) -> Option<erly_symbols::Mfa> {
+        if let Some(entry) = self.entry_view(bif) {
+            return Some(erly_symbols::Mfa::new(
+                Atom::from_utf8(entry.module.as_bytes()).ok()?,
+                Atom::from_utf8(entry.function.as_bytes()).ok()?,
+                entry.arity,
+            ));
+        }
+
+        let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)?;
+        let (module, function, arity) = self.process_symbols.get(offset as usize)?;
+        Some(erly_symbols::Mfa::new(
+            Atom::from_utf8(module.as_bytes()).ok()?,
+            Atom::from_utf8(function.as_bytes()).ok()?,
+            *arity,
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1008,6 +1042,48 @@ mod tests {
             table.entry_view(out_of_range).is_none(),
             "entry_view() must return None for out-of-range BifRef"
         );
+    }
+
+    #[test]
+    fn static_bif_symbolization_is_the_canonical_inverse() {
+        let table = BifTable::new();
+        let plus = table.lookup("erlang", "+", 2).expect("registered BIF");
+        let mfa = table.symbolize_bif(plus).expect("symbolizable BIF");
+
+        assert_eq!(mfa.module.as_str(), "erlang");
+        assert_eq!(mfa.function.as_str(), "+");
+        assert_eq!(mfa.arity, 2);
+        assert_eq!(
+            table.resolve_bif(&mfa.module, &mfa.function, mfa.arity),
+            Some(plus)
+        );
+    }
+
+    #[test]
+    fn process_bif_symbolization_uses_registry_order_and_is_unique() {
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let mut seen = HashSet::default();
+
+        for (offset, (module, function, arity)) in table.process_symbols.iter().enumerate() {
+            let handle = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
+            let mfa = table.symbolize_bif(handle).expect("process BIF symbol");
+            assert_eq!(mfa.module.as_str(), module);
+            assert_eq!(mfa.function.as_str(), function);
+            assert_eq!(mfa.arity, *arity);
+            assert_eq!(
+                table.resolve_bif(&mfa.module, &mfa.function, mfa.arity),
+                Some(handle),
+                "process registry order and inverse symbol table diverged",
+            );
+            assert!(
+                seen.insert((module.clone(), function.clone(), *arity)),
+                "duplicate canonical process BIF identity",
+            );
+        }
+
+        let past_end = BifRef::new(PROCESS_BIF_SENTINEL_BASE + table.process_symbols.len() as u32);
+        assert!(table.symbolize_bif(past_end).is_none());
     }
 
     // -----------------------------------------------------------------------

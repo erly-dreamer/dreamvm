@@ -136,13 +136,15 @@ symbol-graph decision is exact: S3d local-native call-outs and recursion-SCC
 non-member call-outs retain earlier-batch `FuncId`s and must either close in one
 per-module object or become deterministic manifest imports.
 
-The accepted pre-lowered BootImage boundary now fixes IR-codec, envelope,
-exact-source admission, and same-source raw-fallback ownership without claiming
-a crate or runtime path. Its staged implementation is exhaustive IR codec and
-recorded atom plan, deterministic envelope, code-server admission and fallback,
-CLI generation and carrying, then fixed-boot-set differential coverage and
-measurement. It remains independent of AOT while sharing exact raw-source
-provenance.
+The accepted pre-lowered BootImage boundary fixes IR-codec, envelope,
+exact-source admission, and same-source raw-fallback ownership. Its first
+internal slice is now implemented: `dreamvm-ir` has an exhaustive versioned
+per-module codec, a lowering-recorded atom plan, symbolic MFA/ETF encoding, and
+validation-before-admission decoding. No envelope, artifact, runtime, or CLI
+path exists yet. The remaining stages are deterministic envelope, code-server
+admission and fallback, CLI generation and carrying, then fixed-boot-set
+differential coverage and measurement. It remains independent of AOT while
+sharing exact raw-source provenance.
 
 The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`

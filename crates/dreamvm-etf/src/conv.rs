@@ -72,6 +72,20 @@ pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
     etf_to_dream_with(etf, &unindexed_atom)
 }
 
+/// Convert an `erly_etf::Term` into a DREAM term with caller-owned atom
+/// binding.
+///
+/// Relocatable formats use this after replaying their explicit atom-admission
+/// plan: every atom in the ETF tree must resolve through the caller's
+/// already-bound dictionary. The callback is therefore a binding seam, not an
+/// instruction to invent a packed atom index from artifact bytes.
+pub fn etf_to_dream_with_atom(
+    etf: &EtfTerm,
+    mk_atom: &dyn Fn(&ErlAtom) -> Result<AtomIndex, EtfError>,
+) -> Result<Term, EtfError> {
+    etf_to_dream_with(etf, mk_atom)
+}
+
 /// The recursive decode core, parameterised by the atom-building strategy.
 fn etf_to_dream_with(
     etf: &EtfTerm,

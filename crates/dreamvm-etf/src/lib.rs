@@ -26,7 +26,10 @@ pub use codec::{
     binary_to_term_with_opts, intern_atoms, prescan_atoms_safe, term_to_binary,
     term_to_binary_opts,
 };
-pub use conv::{dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_unindexed};
+pub use conv::{
+    dream_to_etf, dream_to_etf_for_format, etf_to_dream, etf_to_dream_unindexed,
+    etf_to_dream_with_atom,
+};
 /// Re-exported from `erly-etf`: the ETF `minor_version` selector for
 /// [`term_to_binary_opts`].
 pub use erly_etf::MinorVersion;

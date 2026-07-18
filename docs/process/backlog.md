@@ -601,9 +601,10 @@ flake means the isolation is incomplete.
 
 - **Pre-lowered boot images.** ADR 0039 accepts the internal ownership,
   deterministic envelope, symbolic binding, exact selected-source admission,
-  and same-source raw-fallback contracts; no crate, artifact, or runtime path
-  exists yet. Implement in order: (1) exhaustive relocatable IR codec and
-  lowering-recorded atom plan, (2) bounded sans-I/O envelope, (3) code-server
+  and same-source raw-fallback contracts. Stage 1 is complete in `dreamvm-ir`:
+  the exhaustive relocatable IR codec, lowering-recorded atom plan, and
+  validation-before-live-admission binding boundary exist but have no runtime
+  consumer. Continue with (2) bounded sans-I/O envelope, (3) code-server
   validation, binding, fallback, and ordinary generation transactions, (4) CLI
   generation from the finalized runtime ZIP and generated-project carrying,
   and (5) fixed runtime boot-set differential coverage and startup/size/page-

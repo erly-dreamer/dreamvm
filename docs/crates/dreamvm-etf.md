@@ -32,6 +32,10 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 - `etf_to_dream` interns decoded atoms into a node `AtomTable`.
   `etf_to_dream_unindexed` preserves canonical atom identity without adding a
   node-local table entry.
+- `etf_to_dream_with_atom` is the low-level caller-binding seam for internal
+  formats that have already validated and admitted an explicit atom
+  dictionary. Every ETF atom must resolve through the supplied callback; the
+  converter never invents a packed index.
 - `dream_to_etf` converts DREAM terms to the generic ETF tree. Encoding reads
   atom names from their canonical identity and does not need an atom table.
 
@@ -77,6 +81,11 @@ distinct error so distribution can close a peer connection cleanly.
 
 The crate is synchronous and sans-I/O. It performs term transforms and
 byte-slice scans only.
+
+The caller-binding converter does not own artifact validation, admission
+ordering, or atom-table mutation policy. Those decisions remain with its
+internal caller; this crate only applies the supplied canonical binding while
+recursively constructing the term.
 
 ## Verification
 

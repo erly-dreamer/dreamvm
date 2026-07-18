@@ -30,6 +30,14 @@ registration for one module/function/arity. `BifTable::new` collects linked
 registrations, rejects duplicate MFAs, and assigns VM-local `BifRef` indices.
 Indices are an internal dispatch detail and are resolved again for each VM.
 
+`BifTable` also implements the inverse `BifSymbolizer` seam. Static and
+extension handles use the authoritative entry table. Process-context sentinel
+handles use a vector populated by the same ordered registry traversal that
+assigns their offsets; the inverse never depends on hash-map iteration order.
+Tests require resolve/symbolize round trips and unique canonical process MFAs.
+Internal artifacts can therefore replace every live handle with an MFA and
+require that MFA to resolve before admitting artifact atoms in another VM.
+
 Process-aware entries use a separate table because the ordinary `BifFn`
 signature cannot carry mutable scheduler state. Resolver sentinels let IR
 lowering recognize those MFAs without making them callable through the

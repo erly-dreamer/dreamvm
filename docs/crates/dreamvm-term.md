@@ -29,8 +29,8 @@ The main public types are:
   types, which implement the term-level part of BEAM bit syntax;
 - `ResourceRef`, `ErasedResource`, and `MagicPayload`, which carry opaque Rust
   resources and magic-reference payloads through BEAM terms; and
-- `BifRef` and `BifResolver`, the compact BIF operand handle used by the IR and
-  interpreter.
+- `BifRef`, `BifResolver`, and `BifSymbolizer`, the compact BIF operand handle
+  plus its stable MFA binding seams used by the IR and interpreter.
 
 `Term` represents small and large integers, floats, atoms, references and magic
 references, funs, ports, resources, pids, tuples, maps, nil, cons cells,
@@ -79,6 +79,12 @@ use the wrapper, while process-table and scheduler APIs use the canonical
 Atoms are immediate words backed by the process-wide immutable atom registry.
 Pids, ports, and references are boxed because their canonical node and creation
 data must remain available without consulting a VM-specific lookup table.
+
+`BifRef` is similarly process-local but is not a portable identity. A registry
+assigns its numeric dispatch slot at VM construction. `BifSymbolizer` maps a
+live handle back to its canonical module/function/arity for internal
+relocatable producers, and `BifResolver` binds that MFA in a destination VM.
+Persistent data must carry the MFA, never the numeric handle.
 
 ## Ownership and copying
 

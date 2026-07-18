@@ -168,6 +168,11 @@ impl OperandTypeFacts {
     pub fn len(&self) -> usize {
         self.facts.len()
     }
+
+    /// Iterate the sparse facts for deterministic internal artifact encoding.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (OperandFactKey, OperandTypeFact)> + '_ {
+        self.facts.iter().map(|(key, fact)| (*key, *fact))
+    }
 }
 
 /// Project an `erly` [`BeamType`] onto a JIT-actionable [`OperandTypeFact`], or
