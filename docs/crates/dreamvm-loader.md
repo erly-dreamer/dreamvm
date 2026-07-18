@@ -53,6 +53,12 @@ covers OTP's selected significant chunks for module compatibility, while raw
 identity changes when any input byte changes and is suitable for artifact or
 cache validation.
 
+The planned BootImage boundary in ADR 0039 references `RawBeamSha256` and
+`LoadedModuleInfo` rather than defining another source identity. The loader
+does not own that artifact envelope, its relocatable IR payload, source
+selection, or installed module generations. No BootImage parse or construction
+path exists in this crate yet.
+
 ## Validation and errors
 
 `erly-beam-format` validates the IFF container and structural chunks.
@@ -80,6 +86,7 @@ This crate owns BEAM-to-`ModuleRepr` decoding and the format-derived
 - module-name or code-path resolution;
 - installed-module lifetime, current/old version management, or concurrency;
 - IR lowering or instruction execution;
+- BootImage envelope or relocatable-IR encoding;
 - ETF encoding and decoding;
 - application resource files, boot scripts, or release assembly.
 

@@ -599,6 +599,18 @@ flake means the isolation is incomplete.
 
 ## v0.9 and pre-1.0 work
 
+- **Pre-lowered boot images.** ADR 0039 accepts the internal ownership,
+  deterministic envelope, symbolic binding, exact selected-source admission,
+  and same-source raw-fallback contracts; no crate, artifact, or runtime path
+  exists yet. Implement in order: (1) exhaustive relocatable IR codec and
+  lowering-recorded atom plan, (2) bounded sans-I/O envelope, (3) code-server
+  validation, binding, fallback, and ordinary generation transactions, (4) CLI
+  generation from the finalized runtime ZIP and generated-project carrying,
+  and (5) fixed runtime boot-set differential coverage and startup/size/page-
+  fault/RSS measurement. Defer application images, compression or mmap,
+  parallel admission, cross-version decoding, image-only runtimes, remote
+  artifact trust, snapshots, and combined AOT packaging until that evidence
+  exists.
 - **Build-time AOT.** ADR 0038 and `dreamvm-native-code` establish the internal
   native ABI, exact deterministic artifact key, target boundary, and inert
   static descriptors. Shared Cranelift lowering is backend-neutral while JIT

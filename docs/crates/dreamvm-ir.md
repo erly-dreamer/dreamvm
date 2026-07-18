@@ -142,6 +142,22 @@ recorded path. Modules compiled without line information return no location.
 off-heap terms owned by the module. Record visibility is kept with the
 definition so external construction can enforce `-export_record`.
 
+## Relocatable module boundary (planned)
+
+ADR 0039 assigns this crate the future exhaustive wire representation of one
+relocatable `DreamModule`. The codec will use explicit tags beside every
+instruction, operand, and metadata type rather than Rust enum discriminants or
+memory layout. Atoms remain artifact-local names, direct BIFs remain MFAs, and
+terms use deterministic ETF. Derived indexes and caches are omitted and rebuilt;
+packed atom and BIF indexes, pointers, epochs, synthetic generations, and
+native entries never enter the payload.
+
+The lowering traversal will also be able to record atom-admission attempts in
+their actual order, including atoms visited through metadata and terms. The
+planned `dreamvm-boot-image` envelope will carry that opaque payload, while the
+code server and scheduler bind it to one live VM and source. There is no codec
+or runtime consumer yet; current modules continue through ordinary lowering.
+
 ## Compiler-proven type facts
 
 OTP's `Type` chunk can attach proven operand types and numeric bounds to
@@ -209,6 +225,9 @@ It must remain free of scheduler ownership, process mailboxes, Tokio, I/O
 drivers, and interpreter execution. The interpreter owns opcode behavior and
 reduction costs. The JIT owns native code generation. The code server and
 module table own generation lifetime, replacement, and purge policy.
+The planned layer-7 `dreamvm-boot-image` crate may depend on this crate for the
+relocatable payload, but this crate does not own its multi-module envelope,
+archive pairing, code-path admission, or raw fallback policy.
 
 ## Verification
 

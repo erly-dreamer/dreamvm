@@ -152,6 +152,12 @@ the extracted `dreamvm-cli` build script. Rebuilding a copied or ejected project
 therefore does not rediscover an ambient language installation or repack
 different runtime bytes.
 
+ADR 0039 reserves a future separate BootImage paired with the finalized runtime
+ZIP. CLI build support and generated-project assembly will produce and carry
+that sibling artifact, while `dreamvm-boot-image` owns its envelope and the
+code server owns selection and fallback. The CLI does not currently emit, copy,
+or enable a BootImage, and no public workflow claims that capability.
+
 `doctor` hashes those carried bytes independently and compares them with the
 generated provenance. The `minimal` profile records no runtime archive, `otp`
 records the OTP archive, and `elixir` records both OTP and Elixir.

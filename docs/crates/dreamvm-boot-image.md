@@ -1,0 +1,157 @@
+# dreamvm-boot-image
+
+Status: accepted scope; the Cargo crate does not exist yet.
+
+Layer: 7 (planned; see `crates/xtask/src/main.rs::layer_map` once the crate is
+added)
+
+## Purpose
+
+`dreamvm-boot-image` will own the deterministic, versioned envelope for
+pre-lowered modules paired with an exact embedded runtime archive. It is the
+backend-neutral artifact boundary shared by build-time production and runtime
+admission. It does not lower BEAM code, resolve a code path, or install a
+module.
+
+This is an internal startup substrate, not an application-facing SDK or a
+currently usable capability. ADR 0039 defines the governing ownership,
+relocation, admission, and fallback contract.
+
+## Planned contract
+
+The crate will provide value-owned types and fallible synchronous operations
+for:
+
+- a schema-versioned `BootImage` envelope;
+- exact runtime-archive identities and normalized source-entry locators;
+- per-module raw BEAM identity, `LoadedModuleInfo`, source type-fact version,
+  atom-admission plan, and opaque relocatable IR payload;
+- deterministic canonical encoding and bounded decoding;
+- structural and integrity validation with typed errors; and
+- applicability results that distinguish an accepted image from a reason to
+  use the paired raw source.
+
+The initial envelope is a separate artifact beside the runtime ZIP. Its source
+and module tables are canonical and address-free. Counts and lengths are
+checked against both the remaining bytes and hard correctness limits before
+allocation. A checksum detects corruption but is not an authenticity claim.
+
+## Ownership boundaries
+
+This crate owns:
+
+- the multi-source, multi-module envelope and its exact schema versions;
+- deterministic source and directory ordering;
+- normalized locator, duplicate, overlap, bounds, and checksum validation;
+- the rule that persistent entries require loader-owned raw BEAM identity; and
+- value-only rejection and fallback reasons.
+
+Related owners remain separate:
+
+| Concern | Owner |
+| --- | --- |
+| BEAM parsing, raw SHA-256, and `LoadedModuleInfo` | `dreamvm-loader` |
+| Exhaustive relocatable `DreamModule`/`Instruction` codec | `dreamvm-ir` |
+| Atom admission and BIF/NIF rebinding | The VM binder using atom and BIF owners |
+| Code-path precedence and exact source selection | `dreamvm-code-server` |
+| Pending/current/old generations, `on_load`, reload, and purge | `dreamvm-code-server` and `dreamvm-sched` |
+| Runtime ZIP production and generated executable assembly | `dreamvm-cli` build and assembly support |
+| Native ABI, object manifests, emission, and execution | `dreamvm-native-code` and `dreamvm-jit-cranelift` |
+
+The crate may depend on `dreamvm-ir`, `dreamvm-loader`, and lower-layer
+value/codec crates. It must not depend on `dreamvm-code-server`, the scheduler,
+the CLI, Cranelift, Tokio, filesystem I/O, or a process-global registry. The
+later code-server dependency on this layer-7 crate must remain an acyclic
+same-layer edge.
+
+## Binding contract
+
+The artifact stores atom names and BIF MFAs, never their numeric runtime
+handles. Its atom plan is captured from the real lowering traversal rather
+than inferred from finished IR. The runtime validates a symbolic module and
+required BIF bindings before mutation, replays only that module's atoms in the
+recorded order, and decodes through already-bound identities.
+
+The image is attached to one exact embedded archive. It is considered only
+after the ordinary code path selects the matching archive entry. Rejection
+falls back to that entry's raw BEAM bytes; it never advances to a different
+source. Atom-cap exhaustion after replay starts remains a module-load failure,
+not an artifact retry.
+
+The whole BIF inventory and dynamic reduction costs are not image identity.
+Required direct calls bind by MFA, external-call caches and NIF interception
+are reconstructed, and the live BIF/NIF table remains the cost authority.
+
+## Out of scope
+
+### Out of domain
+
+- Instruction and metadata wire tags belong beside their types in
+  `dreamvm-ir`.
+- Runtime source selection, fallback I/O, module generations, and scheduler
+  publication belong to the code server and scheduler.
+- Runtime archive packing and generated-project copying belong to CLI assembly.
+- Native objects and execution contexts belong to the AOT/JIT crates.
+- Post-boot VM state, process heaps, mailboxes, timers, ports, and OS resources
+  are snapshot concerns, not boot-image contents.
+
+### Deferred
+
+- Compression, memory mapping, zero-copy decode, and custom literal storage
+  wait for size, page-fault, RSS, and boot-latency measurements.
+- Application images wait for the fixed runtime boot set to establish the
+  format and reload behavior.
+- Parallel decode/admission waits for a design that preserves deterministic VM
+  atom effects and code-load ordering.
+- Cross-version format support waits for a post-1.0 compatibility policy.
+- Remote caches and signatures wait for an explicit artifact trust model.
+- Image-only runtimes are deferred because the first format requires verified
+  raw fallback.
+
+## Definition of done
+
+- Every accepted artifact has canonical bytes independent of host paths,
+  timestamps, allocation addresses, and unordered collection iteration.
+- Malformed, truncated, oversized, duplicate, overlapping, stale, and
+  incompatible inputs produce typed errors without panics or partial output.
+- Every module is bound to one exact archive entry, raw BEAM SHA-256, OTP MD5,
+  and module identity.
+- The envelope carries no packed atom/BIF index, pointer, cache, epoch, module
+  generation, or native-code value.
+- A valid raw runtime remains usable when its optional image is rejected, and
+  the rejection is inspectable.
+- The crate remains synchronous, sans-I/O, safe Rust, and free of global
+  registration.
+- Layer checks and the workspace gate pass.
+
+## Performance budget
+
+The artifact exists to reduce cold-start representation work. Parsing and
+lookup must be linear in bounded envelope metadata and the selected module
+payload; module demand must not decode unrelated payloads or intern unrelated
+atoms. No compression, eager whole-image decode, or checksum policy becomes a
+shipping default without measuring boot-to-ready, artifact and executable
+size, hashing time, page faults, and RSS against the raw embedded path.
+
+## Test strategy
+
+- Golden and permutation tests pin canonical bytes and schema sensitivity.
+- Negative tests cover every length/count bound, unknown tag or schema,
+  truncation, checksum mismatch, duplicate locator, unsafe path, overlap, and
+  contradictory module metadata.
+- Real pinned-OTP modules prove exact raw identity and `LoadedModuleInfo`
+  propagation through an opaque IR payload.
+- Consuming IR tests own exhaustive instruction, literal, metadata, atom-plan,
+  and BIF-rebinding round trips.
+- Code-server and scheduler tests own raw fallback, path shadowing, atom-cap
+  parity, `on_load`, reload/delete/purge, stacktrace, closure, and boot-order
+  behavior.
+- Integration measurement uses the existing matched disk and embedded
+  boot-to-ready lanes. A public performance claim requires a quiet-host record.
+
+## Runtime stance
+
+Synchronous, deterministic, bounded, and sans-I/O. The crate parses and
+constructs value-owned artifact metadata only. It performs no filesystem or
+archive reads, atom admission, BIF lookup, code publication, process work,
+native invocation, or async scheduling.
