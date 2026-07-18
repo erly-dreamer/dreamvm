@@ -180,6 +180,47 @@ fn caller_and_chain(
     (module, caller)
 }
 
+/// Drive one full workload through the SAME invocation path for both legs.
+///
+/// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
+/// registered -- not by the call entry. Both share ONE `Arc<DreamModule>` (a
+/// refcount bump, not a per-call deep clone) and ONE `Arc<CodeLoadEpoch>`.
+///
+/// The shared epoch is the load-bearing part: `call_function` mints a FRESH
+/// `CodeLoadEpoch` per call, and the thread-local leaf-JIT `JitCache` keys its
+/// staleness on the epoch Arc IDENTITY (`sync_epoch`'s `Arc::ptr_eq`). A
+/// per-iteration epoch therefore clears the cache and forces a full Cranelift
+/// recompile on EVERY `b.iter` iteration -- turning a run-time measurement into
+/// a compile-time one. A stable epoch keeps the compiled leaf warm across
+/// iterations so the JIT leg measures execution, not compilation.
+#[inline]
+fn drive(
+    module: &std::sync::Arc<DreamModule>,
+    entry: &AtomIndex,
+    bif_table: &std::sync::Arc<BifTable>,
+    _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
+) -> Result<Term, dreamvm_interp::InterpError> {
+    #[cfg(feature = "unsafe-jit")]
+    {
+        dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+            std::sync::Arc::clone(_epoch),
+        )
+    }
+    #[cfg(not(feature = "unsafe-jit"))]
+    {
+        dreamvm_interp::call_function_shared(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+        )
+    }
+}
+
 fn bench_live(c: &mut Criterion) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
@@ -193,11 +234,16 @@ fn bench_live(c: &mut Criterion) {
     let (module, caller) = caller_and_chain(&atom_table, plus, n_calls, n_ops);
     let expected = Term::int(3 + 4 * n_ops as i64); // caller returns the last call's result
 
+    // Share the module + BIF table + code-load epoch across iterations (see
+    // `drive`): the JIT cache stays warm instead of recompiling every iteration.
+    let module = std::sync::Arc::new(module);
+    let bif_table = std::sync::Arc::new(bif_table);
+    let epoch = std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+
     // INTERP leg FIRST -- no factory registered, so the op_call seam is a no-op.
     c.bench_function("live_50call/n32/interp", |b| {
         b.iter(|| {
-            let r =
-                dreamvm_interp::call_function(&module, caller.clone(), black_box(&[]), &bif_table);
+            let r = drive(&module, &caller, &bif_table, &epoch);
             debug_assert_eq!(r.unwrap(), expected);
         });
     });
@@ -210,8 +256,7 @@ fn bench_live(c: &mut Criterion) {
     // warm-up runs past the hotness threshold, so the measured phase is JIT'd).
     c.bench_function("live_50call/n32/jit", |b| {
         b.iter(|| {
-            let r =
-                dreamvm_interp::call_function(&module, caller.clone(), black_box(&[]), &bif_table);
+            let r = drive(&module, &caller, &bif_table, &epoch);
             debug_assert_eq!(r.unwrap(), expected);
         });
     });

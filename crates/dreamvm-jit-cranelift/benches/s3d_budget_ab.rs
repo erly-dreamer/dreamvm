@@ -181,6 +181,52 @@ fn assert_outer_compiles(module: &DreamModule, atom_table: &AtomTable, bif: &Bif
     );
 }
 
+/// Drive one full workload through the SAME invocation path for both legs.
+///
+/// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
+/// registered -- not by the call entry. Both share one `Arc<DreamModule>` (a
+/// refcount bump, not a per-call deep clone) and a PER-MODULE `Arc<CodeLoadEpoch>`.
+///
+/// The shared epoch is load-bearing: `call_function` mints a FRESH
+/// `CodeLoadEpoch` per call, and the thread-local leaf-JIT `JitCache` keys its
+/// staleness on the epoch Arc IDENTITY (`sync_epoch`'s `Arc::ptr_eq`). A
+/// per-iteration epoch clears the cache and forces a full Cranelift recompile on
+/// EVERY `b.iter` iteration -- measuring compile time, not run time. A stable
+/// epoch keeps the compiled region warm.
+///
+/// PER-MODULE (not one global) epoch is required for correctness: every M module
+/// reuses the SAME module atom `s3dab` and the SAME cache key `(s3dab, outer, 0)`
+/// for a DIFFERENT body. A distinct epoch per M clears the cache when the bench
+/// moves from one M leg to the next, so each M compiles and measures its OWN
+/// body; within an M leg the epoch is stable so the cache stays warm.
+#[inline]
+fn drive(
+    module: &std::sync::Arc<DreamModule>,
+    entry: &AtomIndex,
+    bif_table: &std::sync::Arc<BifTable>,
+    _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
+) -> Result<Term, dreamvm_interp::InterpError> {
+    #[cfg(feature = "unsafe-jit")]
+    {
+        dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+            std::sync::Arc::clone(_epoch),
+        )
+    }
+    #[cfg(not(feature = "unsafe-jit"))]
+    {
+        dreamvm_interp::call_function_shared(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+        )
+    }
+}
+
 fn bench_s3d_budget(c: &mut Criterion) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
@@ -196,25 +242,32 @@ fn bench_s3d_budget(c: &mut Criterion) {
         "native"
     };
 
-    let modules: Vec<(usize, DreamModule, AtomIndex)> = head_sizes
+    // One module per M, each with its OWN stable epoch (see `drive`).
+    let bif_table = std::sync::Arc::new(bif_table);
+    let modules: Vec<(
+        usize,
+        std::sync::Arc<DreamModule>,
+        AtomIndex,
+        std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
+    )> = head_sizes
         .iter()
         .map(|&m| {
             let t = AtomTable::default();
             let (module, driver) = driver_outer_head(&t, plus, n_head_calls, m);
-            (m, module, driver)
+            (
+                m,
+                std::sync::Arc::new(module),
+                driver,
+                std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
+            )
         })
         .collect();
 
-    for (m, module, driver) in &modules {
+    for (m, module, driver, epoch) in &modules {
         let expected = Term::int(3 + 4 * *m as i64);
         c.bench_function(&format!("s3dab/M{m}/interp"), |b| {
             b.iter(|| {
-                let r = dreamvm_interp::call_function(
-                    module,
-                    driver.clone(),
-                    black_box(&[]),
-                    &bif_table,
-                );
+                let r = drive(module, driver, &bif_table, epoch);
                 debug_assert_eq!(r.unwrap(), expected);
             });
         });
@@ -223,18 +276,13 @@ fn bench_s3d_budget(c: &mut Criterion) {
     #[cfg(feature = "unsafe-jit")]
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
-    for (m, module, driver) in &modules {
+    for (m, module, driver, epoch) in &modules {
         #[cfg(feature = "unsafe-jit")]
         assert_outer_compiles(module, &atom_table, &bif_table);
         let expected = Term::int(3 + 4 * *m as i64);
         c.bench_function(&format!("s3dab/M{m}/jit-{mode}"), |b| {
             b.iter(|| {
-                let r = dreamvm_interp::call_function(
-                    module,
-                    driver.clone(),
-                    black_box(&[]),
-                    &bif_table,
-                );
+                let r = drive(module, driver, &bif_table, epoch);
                 debug_assert_eq!(r.unwrap(), expected);
             });
         });

@@ -203,6 +203,53 @@ fn assert_head_compiles(module: &DreamModule, atom_table: &AtomTable, bif_table:
     );
 }
 
+/// Drive one full workload through the SAME invocation path for both legs.
+///
+/// The interp and JIT legs must differ ONLY by whether the leaf-JIT factory is
+/// registered -- not by the call entry. Both share one `Arc<DreamModule>` (a
+/// refcount bump, not a per-call deep clone) and a PER-MODULE `Arc<CodeLoadEpoch>`.
+///
+/// The shared epoch is load-bearing: `call_function` mints a FRESH
+/// `CodeLoadEpoch` per call, and the thread-local leaf-JIT `JitCache` keys its
+/// staleness on the epoch Arc IDENTITY (`sync_epoch`'s `Arc::ptr_eq`). A
+/// per-iteration epoch clears the cache and forces a full Cranelift recompile on
+/// EVERY `b.iter` iteration -- measuring compile time, not run time. A stable
+/// epoch keeps the compiled region warm.
+///
+/// PER-MODULE (not one global) epoch is required for correctness: every K module
+/// reuses the SAME module atom `s3amod` and the SAME cache key `(s3amod, head, 0)`
+/// for a DIFFERENT head body. A distinct epoch per K clears the cache when the
+/// bench moves from one K leg to the next (Arc identity changes), so each K
+/// compiles and measures its OWN body; within a K leg the epoch is stable so the
+/// cache stays warm.
+#[inline]
+fn drive(
+    module: &std::sync::Arc<DreamModule>,
+    entry: &AtomIndex,
+    bif_table: &std::sync::Arc<BifTable>,
+    _epoch: &std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
+) -> Result<Term, dreamvm_interp::InterpError> {
+    #[cfg(feature = "unsafe-jit")]
+    {
+        dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+            std::sync::Arc::clone(_epoch),
+        )
+    }
+    #[cfg(not(feature = "unsafe-jit"))]
+    {
+        dreamvm_interp::call_function_shared(
+            std::sync::Arc::clone(module),
+            entry.clone(),
+            black_box(&[]),
+            bif_table,
+        )
+    }
+}
+
 fn bench_s3a(c: &mut Criterion) {
     let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
@@ -212,29 +259,37 @@ fn bench_s3a(c: &mut Criterion) {
     let n_ops = 4usize; // a small realistic leaf body
     let ks = [1usize, 2, 4, 8];
 
-    // Build one module per K. Distinct atom tables would give distinct module
-    // atoms, but sharing is fine: each K rebuilds the SAME module atom `s3amod`
-    // with a different head body; the per-K modules are independent values.
-    let modules: Vec<(usize, DreamModule, AtomIndex)> = ks
+    // Build one module per K, each with its OWN stable epoch (see `drive`).
+    // Distinct atom tables would give distinct module atoms, but sharing is fine:
+    // each K rebuilds the SAME module atom `s3amod` with a different head body;
+    // the per-K modules are independent values, kept distinct in the cache by the
+    // per-module epoch.
+    let bif_table = std::sync::Arc::new(bif_table);
+    let modules: Vec<(
+        usize,
+        std::sync::Arc<DreamModule>,
+        AtomIndex,
+        std::sync::Arc<dreamvm_interp::CodeLoadEpoch>,
+    )> = ks
         .iter()
         .map(|&k| {
             let t = AtomTable::default();
             let (m, driver) = driver_head_leaf(&t, plus, n_calls, k, n_ops);
-            (k, m, driver)
+            (
+                k,
+                std::sync::Arc::new(m),
+                driver,
+                std::sync::Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
+            )
         })
         .collect();
 
     // INTERP legs FIRST -- no factory registered, so the op_call seam is a no-op.
-    for (k, module, driver) in &modules {
+    for (k, module, driver, epoch) in &modules {
         let expected = Term::int(3 + 4 * n_ops as i64);
         c.bench_function(&format!("s3a/K{k}/interp"), |b| {
             b.iter(|| {
-                let r = dreamvm_interp::call_function(
-                    module,
-                    driver.clone(),
-                    black_box(&[]),
-                    &bif_table,
-                );
+                let r = drive(module, driver, &bif_table, epoch);
                 debug_assert_eq!(r.unwrap(), expected);
             });
         });
@@ -245,18 +300,13 @@ fn bench_s3a(c: &mut Criterion) {
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
     // JIT legs -- the seam now routes head/0 through Cranelift as an S3a region.
-    for (k, module, driver) in &modules {
+    for (k, module, driver, epoch) in &modules {
         #[cfg(feature = "unsafe-jit")]
         assert_head_compiles(module, &atom_table, &bif_table);
         let expected = Term::int(3 + 4 * n_ops as i64);
         c.bench_function(&format!("s3a/K{k}/jit"), |b| {
             b.iter(|| {
-                let r = dreamvm_interp::call_function(
-                    module,
-                    driver.clone(),
-                    black_box(&[]),
-                    &bif_table,
-                );
+                let r = drive(module, driver, &bif_table, epoch);
                 debug_assert_eq!(r.unwrap(), expected);
             });
         });
