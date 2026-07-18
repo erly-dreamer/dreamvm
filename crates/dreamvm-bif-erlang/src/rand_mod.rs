@@ -34,7 +34,7 @@
 //!
 //! ## Algorithms
 //!
-//! All eight OTP `rand` algorithms (including the `exs1024` legacy alias) are
+//! All eight OTP `rand` algorithms (including the legacy `exs1024`) are
 //! implemented to byte-stream parity with the `mise.toml`-pinned OTP (29.0.1).
 //! The math follows `lib/stdlib/src/rand.erl` exactly so a state seeded with
 //! the same value reproduces OTP's draw sequence:
@@ -48,11 +48,14 @@
 //!   skewed `(V rem N) + 1` / `trunc(V/(Max+1) * N) + 1`. DREAM does NOT
 //!   alias `exsplus` to `exsp`; the two produce different integer streams.
 //! - **`exs64`**: Xorshift64* -- single 64-bit `max`-based state.
-//! - **`exs1024s`**: Xorshift1024* -- 16-word 64-bit ring, `weak_low_bits => 3`.
-//! - **`exs1024`**: legacy alias for `exs1024s` (same algorithm, different
-//!   handler `type` atom). OTP `rand.erl` accepts both names; DREAM routes
-//!   both through the `exs1024s` implementation (the handler type emitted is
-//!   `exs1024s`).
+//! - **`exs1024s`**: Xorshift1024* -- 16-word 64-bit ring, `bits => 64,
+//!   weak_low_bits => 3`.
+//! - **`exs1024`**: the *legacy* Xorshift1024* -- distinct from `exs1024s`.
+//!   Shares `exs1024_next`/`exs1024_seed` (identical raw stream) but is
+//!   `max`-based (`max => 2^64`, OTP `mk_alg(exs1024)`), so like `exsplus` its
+//!   floats use `V / (Max+1)` and its integers the skewed `(V rem N) + 1` /
+//!   `trunc(V/(Max+1) * N) + 1`. DREAM does NOT alias `exs1024` to `exs1024s`;
+//!   the two produce different float and integer streams.
 //! - **`exro928ss`**: Xoroshiro928** -- 16-word 58-bit ring.
 //! - **`default`**: alias for `exsss` per OTP.
 //!
@@ -63,7 +66,7 @@
 //! `Process::rand_state` is `Option<Box<[u64]>>`. The 4-word slice format
 //! serves the 58-bit two-word family and the single-word `exs64`; the 18-word
 //! slice format (16 ring words + discriminant + pos) serves `exs1024s` /
-//! `exro928ss`. All seven algorithms (plus the `exs1024` alias) are supported
+//! `exro928ss` / `exs1024`. All eight algorithms are supported
 //! on the process-implicit API (`seed/1,2`, `uniform/0,1`, `bytes/1`,
 //! `uniform_real/0`, `normal/0,2`, `jump/0`). `jump/0,1` is wired for the
 //! Xorshift116 family and `exrop`; `exs64` and the ring algorithms have no
@@ -1371,6 +1374,13 @@ enum Alg {
     Exs1024s = 5,
     /// Xoroshiro928** (`exro928ss`): `bits => 58`, 16-word ring.
     Exro928ss = 6,
+    /// Legacy Xorshift1024* (`exs1024`): `max => 2^64`, 16-word ring. Shares
+    /// `exs1024_next` / `exs1024_seed` with `exs1024s` (identical `next()`
+    /// stream), but the OTP handler is `max`-based, not `bits`-based -- so its
+    /// float (`V / 2^64`) and integer-range (`(V rem N) + 1`) derivations are
+    /// the legacy skewed form, distinct from `exs1024s`. DREAM does NOT alias
+    /// `exs1024` to `exs1024s`; OTP `mk_alg(exs1024)` vs `mk_alg(exs1024s)`.
+    Exs1024 = 7,
 }
 
 impl Alg {
@@ -1381,10 +1391,12 @@ impl Alg {
             "exsp" => Some(Alg::Exsp),
             "exsplus" => Some(Alg::ExsplusLegacy),
             "exs64" => Some(Alg::Exs64),
-            // `exs1024` is the legacy name for `exs1024s` -- same algorithm,
-            // different handler `type` atom. OTP rand.erl aliases them via
-            // the `exs1024_seed/exs1024_next` functions.
-            "exs1024s" | "exs1024" => Some(Alg::Exs1024s),
+            "exs1024s" => Some(Alg::Exs1024s),
+            // `exs1024` shares `exs1024_next`/`exs1024_seed` with `exs1024s`
+            // but is a DISTINCT `max`-based handler (OTP `mk_alg(exs1024)`):
+            // its float/integer derivations use the legacy skewed form, so it
+            // is NOT an alias of `exs1024s`.
+            "exs1024" => Some(Alg::Exs1024),
             "exro928ss" => Some(Alg::Exro928ss),
             _ => None,
         }
@@ -1399,6 +1411,7 @@ impl Alg {
             Alg::Exs64 => "exs64",
             Alg::Exs1024s => "exs1024s",
             Alg::Exro928ss => "exro928ss",
+            Alg::Exs1024 => "exs1024",
         }
     }
 
@@ -1407,7 +1420,7 @@ impl Alg {
     fn bits(self) -> u32 {
         match self {
             Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy | Alg::Exro928ss => 58,
-            Alg::Exs64 | Alg::Exs1024s => 64,
+            Alg::Exs64 | Alg::Exs1024s | Alg::Exs1024 => 64,
         }
     }
 
@@ -1424,14 +1437,15 @@ impl Alg {
             Alg::Exsss | Alg::Exro928ss => 0,
             Alg::Exrop | Alg::Exsp => 1,
             Alg::Exs1024s => 3,
-            Alg::ExsplusLegacy | Alg::Exs64 => 2,
+            Alg::ExsplusLegacy | Alg::Exs64 | Alg::Exs1024 => 2,
         }
     }
 
-    /// `max`-based algorithms (`exsplus`, `exs64`) derive floats/integers
-    /// differently from `bits`-based ones (skewed, legacy density).
+    /// `max`-based algorithms (`exsplus`, `exs64`, `exs1024`) derive
+    /// floats/integers differently from `bits`-based ones (skewed, legacy
+    /// density).
     fn is_max_based(self) -> bool {
-        matches!(self, Alg::ExsplusLegacy | Alg::Exs64)
+        matches!(self, Alg::ExsplusLegacy | Alg::Exs64 | Alg::Exs1024)
     }
 }
 
@@ -1455,6 +1469,9 @@ enum RandState {
     Exs1024s(Ring16),
     /// 16-word ring: exro928ss.
     Exro928ss(Ring16),
+    /// 16-word ring: exs1024 (legacy, `max`-based). Same ring / `next` as
+    /// `Exs1024s`; only the float / integer derivation differs.
+    Exs1024(Ring16),
 }
 
 impl RandState {
@@ -1464,6 +1481,7 @@ impl RandState {
             RandState::Exs64(_) => Alg::Exs64,
             RandState::Exs1024s(_) => Alg::Exs1024s,
             RandState::Exro928ss(_) => Alg::Exro928ss,
+            RandState::Exs1024(_) => Alg::Exs1024,
         }
     }
 
@@ -1481,7 +1499,7 @@ impl RandState {
                 *r = ns;
                 out
             }
-            RandState::Exs1024s(ring) => exs1024_ring_next(ring),
+            RandState::Exs1024s(ring) | RandState::Exs1024(ring) => exs1024_ring_next(ring),
             RandState::Exro928ss(ring) => exro928ss_ring_next(ring),
         }
     }
@@ -1494,7 +1512,8 @@ impl RandState {
             // V / (Max + 1).
             match alg {
                 Alg::ExsplusLegacy => v as f64 / EXSPLUS_MAX_PLUS_1,
-                Alg::Exs64 => v as f64 / 18_446_744_073_709_551_616.0, // 2^64
+                // exs64 and exs1024 both have Max = 2^64 - 1.
+                Alg::Exs64 | Alg::Exs1024 => v as f64 / 18_446_744_073_709_551_616.0, // 2^64
                 _ => unreachable!(),
             }
         } else {
@@ -1554,6 +1573,8 @@ fn unpack(s: &[u64]) -> RandState {
         let ring = Ring16 { words, pos };
         if alg_disc == Alg::Exro928ss as u64 {
             RandState::Exro928ss(ring)
+        } else if alg_disc == Alg::Exs1024 as u64 {
+            RandState::Exs1024(ring)
         } else {
             // Alg::Exs1024s or unknown -- default to exs1024s.
             RandState::Exs1024s(ring)
@@ -1581,6 +1602,7 @@ fn repack(state: &RandState) -> Box<[u64]> {
         RandState::Small { words, alg } => pack_small(*words, *alg),
         RandState::Exs64(r) => Box::new([*r, 0, Alg::Exs64 as u64, 0]),
         RandState::Exs1024s(ring) => pack_ring(ring, Alg::Exs1024s),
+        RandState::Exs1024(ring) => pack_ring(ring, Alg::Exs1024),
         RandState::Exro928ss(ring) => pack_ring(ring, Alg::Exro928ss),
     }
 }
@@ -1696,7 +1718,7 @@ fn uniform_n_max(n: &BigUint, s: &mut RandState) -> BigUint {
     let alg = s.alg();
     let (max, max_plus_1_f): (BigUint, f64) = match alg {
         Alg::ExsplusLegacy => (BigUint::from(MASK58), EXSPLUS_MAX_PLUS_1),
-        Alg::Exs64 => (BigUint::from(MASK64), 18_446_744_073_709_551_616.0),
+        Alg::Exs64 | Alg::Exs1024 => (BigUint::from(MASK64), 18_446_744_073_709_551_616.0),
         _ => unreachable!("uniform_n_max only for max-based algorithms"),
     };
     let v = s.next_word();
@@ -1942,6 +1964,7 @@ fn seed_from_int(alg: Alg, x: u64) -> RandState {
         Alg::Exsp | Alg::ExsplusLegacy => seed_small(alg, exsplus_seed_int(x)),
         Alg::Exs64 => RandState::Exs64(exs64_seed_int(x)),
         Alg::Exs1024s => RandState::Exs1024s(exs1024_seed_int(x)),
+        Alg::Exs1024 => RandState::Exs1024(exs1024_seed_int(x)),
         Alg::Exro928ss => RandState::Exro928ss(exro928_seed_int(x)),
     }
 }
@@ -1953,6 +1976,7 @@ fn seed_from_triple(alg: Alg, a1: u64, a2: u64, a3: u64) -> RandState {
         Alg::Exsp | Alg::ExsplusLegacy => seed_small(alg, exsplus_seed_triple(a1, a2, a3)),
         Alg::Exs64 => RandState::Exs64(exs64_seed_triple(a1, a2, a3)),
         Alg::Exs1024s => RandState::Exs1024s(exs1024_seed_triple(a1, a2, a3)),
+        Alg::Exs1024 => RandState::Exs1024(exs1024_seed_triple(a1, a2, a3)),
         Alg::Exro928ss => RandState::Exro928ss(exro928_seed_triple(a1, a2, a3)),
     }
 }
@@ -2042,7 +2066,9 @@ fn alg_state_term(state: &RandState) -> Term {
     match state {
         RandState::Small { words, .. } => Term::cons(u64_term(words[0]), u64_term(words[1])),
         RandState::Exs64(r) => u64_term(*r),
-        RandState::Exs1024s(ring) | RandState::Exro928ss(ring) => ring_state_term(ring),
+        RandState::Exs1024s(ring) | RandState::Exro928ss(ring) | RandState::Exs1024(ring) => {
+            ring_state_term(ring)
+        }
     }
 }
 
@@ -2068,7 +2094,7 @@ fn randstate_to_tuple(state: &RandState) -> Term {
     if alg.is_max_based() {
         let max = match alg {
             Alg::ExsplusLegacy => Term::int((1i64 << 58) - 1),
-            Alg::Exs64 => u64_term(u64::MAX),
+            Alg::Exs64 | Alg::Exs1024 => u64_term(u64::MAX),
             _ => unreachable!(),
         };
         pairs.push((atom_named("max"), max));
@@ -2126,12 +2152,12 @@ fn decode_state_tuple(t: &Term) -> Result<RandState, Exception> {
 fn decode_alg_state(alg: Alg, t: &Term) -> Result<RandState, Exception> {
     match alg {
         Alg::Exs64 => Ok(RandState::Exs64(int_to_u64(t)?)),
-        Alg::Exs1024s | Alg::Exro928ss => {
+        Alg::Exs1024s | Alg::Exro928ss | Alg::Exs1024 => {
             let ring = decode_ring_state(t)?;
-            Ok(if alg == Alg::Exs1024s {
-                RandState::Exs1024s(ring)
-            } else {
-                RandState::Exro928ss(ring)
+            Ok(match alg {
+                Alg::Exs1024s => RandState::Exs1024s(ring),
+                Alg::Exs1024 => RandState::Exs1024(ring),
+                _ => RandState::Exro928ss(ring),
             })
         }
         _ => match t.view() {
@@ -4460,22 +4486,60 @@ mod tests {
     }
 
     #[test]
-    fn exs1024_alias_produces_same_stream_as_exs1024s() {
-        // OTP: exs1024 is a legacy name for exs1024s -- same algorithm and
-        // same draw stream, just a different handler `type` atom.
-        let mut table1 = make_table();
-        let p1 = spawn_pid(&mut table1);
-        bif_rand_seed_2_inner(&p1, atom_named("exs1024"), seed123(), &mut table1).unwrap();
-        let f_alias = match bif_rand_uniform_0_inner(&p1, &mut table1)
-            .unwrap()
-            .into_repr_owned()
-        {
-            ReprOwned::Float(f) => f,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            f_alias, 0.06907625299228148,
-            "exs1024 alias first draw matches OTP exs1024s"
+    fn exs1024_is_max_based_distinct_from_exs1024s() {
+        // OTP: `exs1024` and `exs1024s` share `exs1024_next`/`exs1024_seed`
+        // (identical raw word stream), but `exs1024` is a `max`-based handler
+        // (`max => 2^64`) while `exs1024s` is `bits`-based. So the FLOAT
+        // derivation differs -- `V / 2^64` (full precision) vs
+        // `(V >> 11) * 2^-53` (53-bit) -- and the two streams diverge from the
+        // third draw on. The first two draws coincide (the conversions round to
+        // the same f64 for those words); draw index 2 is where they part.
+        //
+        // OTP reference (`rand:seed_s(exs1024, {1,2,3})`, ten `uniform_s/1`
+        // draws), captured from the `mise.toml`-pinned OTP 29.0.1.
+        let expected: &[f64] = &[
+            0.06907625299228148,
+            0.9812752738326551,
+            0.28547484583709054,
+            0.43002727098796867,
+            0.3341027376479206,
+            0.22302376485674233,
+            0.1454727158188173,
+            0.26652859094001174,
+            0.04613040455621373,
+            0.7055480841815872,
+        ];
+        let mut s = bif_rand_seed_s_2_inner(atom_named("exs1024"), seed123())
+            .expect("seed_s/2 exs1024 must succeed");
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_s_1_inner(s).expect("uniform_s/1 must succeed");
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                panic!("draw {i} not a tuple");
+            };
+            let ReprOwned::Float(got) = parts[0].clone().into_repr_owned() else {
+                panic!("draw {i} not a float");
+            };
+            s = parts[1].clone();
+            assert_eq!(got, exp, "exs1024 draw {i}: DREAM={got} OTP={exp}");
+        }
+
+        // The distinction: exs1024s (bits-based) diverges at draw index 2.
+        let mut ss = bif_rand_seed_s_2_inner(atom_named("exs1024s"), seed123())
+            .expect("seed_s/2 exs1024s must succeed");
+        let mut third_s = 0.0;
+        for _ in 0..3 {
+            let r = bif_rand_uniform_s_1_inner(ss).expect("uniform_s/1 must succeed");
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                panic!("not a tuple");
+            };
+            if let ReprOwned::Float(f) = parts[0].clone().into_repr_owned() {
+                third_s = f;
+            }
+            ss = parts[1].clone();
+        }
+        assert_ne!(
+            third_s, expected[2],
+            "exs1024s (bits-based) must diverge from exs1024 (max-based) by draw 2"
         );
     }
 
