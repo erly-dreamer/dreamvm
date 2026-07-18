@@ -3736,10 +3736,12 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-nif",
+ "dreamvm-resources",
  "dreamvm-rustler-macros",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "tokio",
 ]
 
 [[package]]

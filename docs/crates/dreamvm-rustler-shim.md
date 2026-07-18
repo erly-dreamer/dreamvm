@@ -89,6 +89,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   not Rustler's env-threaded `Encoder`.
 - Primitives / `Vec<T>` / `String` / tuples pass straight through DREAM's own
   `Encode`/`Decode`; the shim adds no types for them.
+- Dirty NIFs: `#[nif(schedule = "DirtyCpu" | "DirtyIo")]` maps to DREAM's
+  `dirty_cpu`/`dirty_io`. An unmodified Rustler dirty body has no token
+  parameter; DREAM's dirty `#[bif]` contract requires a trailing
+  `token: CancelToken`, so the `#[nif]` lowering synthesizes and ignores it.
+  Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
+  cancellable), so the dual run holds; native `#[bif]`s keep their own
+  cancellation lever. Retrofitting cancellation into an unmodified body stays a
+  non-goal (below).
 
 Deferred (not needed by the common profile; each needs a design pass, not a
 forced mapping):

@@ -32,6 +32,14 @@ fn classify(n: i64) -> rustler::NifResult<i64> {
     }
 }
 
+// A dirty NIF: an ordinary Rustler body with a schedule flag and NO token
+// parameter (Rustler dirty NIFs are not cancellable). Unchanged, it runs on
+// both runtimes.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn heavy_sum(values: Vec<i64>) -> i64 {
+    values.iter().sum()
+}
+
 #[rustler::nif]
 fn noop() {}
 

@@ -42,9 +42,27 @@ fn classify(n: i64) -> rustler::NifResult<i64> {
     }
 }
 
+// A dirty NIF: an ordinary Rustler function with a schedule flag and NO token
+// parameter. The `#[nif]` lowering synthesizes+ignores the trailing
+// `CancelToken` DREAM's dirty `#[bif]` contract requires, so this unmodified
+// body compiles. Arity is derived from the *original* signature (1), not the
+// synthesized token.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn heavy_sum(values: Vec<i64>) -> i64 {
+    values.iter().sum()
+}
+
 #[test]
 fn init_binds_the_module_at_crate_root() {
     assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
+}
+
+#[test]
+fn dirty_nif_lowers_with_derived_metadata() {
+    assert_eq!(HEAVY_SUM_MODULE, "Elixir.Shim.Smoke");
+    assert_eq!(HEAVY_SUM_NAME, "heavy_sum");
+    // The synthesized token is NOT counted in the BEAM arity.
+    assert_eq!(HEAVY_SUM_ARITY, 1);
 }
 
 #[test]

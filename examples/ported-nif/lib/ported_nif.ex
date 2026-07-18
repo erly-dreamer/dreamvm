@@ -16,7 +16,8 @@ defmodule PortedNif do
     status_custom: :"custom.status",
     echoed_atom: :pong,
     classify_neg: :negative,
-    classify_pos: 8
+    classify_pos: 8,
+    heavy_sum: 10
   ]
 
   def corpus do
@@ -31,7 +32,8 @@ defmodule PortedNif do
       status_custom: Native.status(1),
       echoed_atom: Native.echo_atom(:pong),
       classify_neg: Native.classify(-5),
-      classify_pos: Native.classify(4)
+      classify_pos: Native.classify(4),
+      heavy_sum: Native.heavy_sum([1, 2, 3, 4])
     ]
   end
 

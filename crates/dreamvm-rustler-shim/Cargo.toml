@@ -22,6 +22,11 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # `load_nif` on-load commits (there is no `.so` basename to key on). A rustler
 # crate depends only on `rustler`, so the type is reached through this shim.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+# A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
+# `CancelToken` and tokio (the offload trap); the shim re-exports both through
+# `__private` so the facade rewrite resolves, exactly as `dreamvm-native` does.
+dreamvm-resources = { path = "../dreamvm-resources" }
+tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
@@ -35,6 +40,8 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 

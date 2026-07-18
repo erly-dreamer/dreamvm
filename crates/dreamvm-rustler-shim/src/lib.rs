@@ -291,9 +291,15 @@ pub mod __private {
     pub use dreamvm_code_server as code_server;
     pub use dreamvm_error as error;
     pub use dreamvm_nif as nif;
+    // A dirty `#[bif]`'s generated body references
+    // `::dreamvm_resources::cancel::CancelToken`; the facade rewrite routes it
+    // here, and the `#[nif]` dirty wrapper names the synthesized token param
+    // through this alias.
+    pub use dreamvm_resources as resources;
     pub use dreamvm_term as term;
     pub use erly_symbols as symbols;
     pub use inventory;
+    pub use tokio;
 }
 
 #[cfg(test)]

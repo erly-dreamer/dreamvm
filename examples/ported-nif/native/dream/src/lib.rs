@@ -1,7 +1,7 @@
 //! DREAM-native implementation of the ported NIF example.
 
 use dreamvm_native::bif::register_nif_interception;
-use dreamvm_native::bif::{Term, bif, bif_module};
+use dreamvm_native::bif::{CancelToken, Term, bif, bif_module};
 use dreamvm_native::process::{Atom, atom};
 
 register_nif_interception! {
@@ -16,6 +16,7 @@ register_nif_interception! {
         STATUS_BIF,
         ECHO_ATOM_BIF,
         CLASSIFY_BIF,
+        HEAVY_SUM_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -81,4 +82,12 @@ fn classify(n: i64) -> Term {
     } else {
         Term::int(n * 2)
     }
+}
+
+// The DREAM-native twin of the dirty Rustler `heavy_sum`. Native `#[bif]`s
+// spell out the dirty body contract's trailing `CancelToken`; the same body
+// runs to completion. Same observable result as the Rustler twin.
+#[bif(schedule = "dirty_cpu")]
+fn heavy_sum(values: Vec<i64>, _token: CancelToken) -> i64 {
+    values.iter().sum()
 }

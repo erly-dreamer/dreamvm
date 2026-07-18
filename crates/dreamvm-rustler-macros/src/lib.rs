@@ -114,13 +114,19 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         }
     }
 
-    // Faithful `Error::Atom` return: a fallible NIF's `Err(Error::Atom(s))`
-    // must RETURN the bare atom, not raise. `#[bif]`'s error arm can only raise,
-    // so the shim rewrites the body to fold the `NifResult` into a
-    // `Result<Term, Exception>` before `#[bif]` sees it. Dirty NIFs are left to
-    // `#[bif]`'s dirty contract (their result is encoded on the worker); the
-    // faithful-Atom fold for them composes with the dirty-body work.
-    if !is_dirty {
+    if is_dirty {
+        // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
+        // body contract adds a trailing `token: CancelToken`. Synthesize and
+        // ignore it: ignoring the token reproduces stock-BEAM run-to-completion
+        // (a dirty NIF is not cancellable), so the dual run holds. Native
+        // `#[bif]`s keep their own cancellation lever. The faithful `Error::Atom`
+        // fold for a dirty NIF composes on top of this and is not yet done.
+        append_ignored_cancel_token(&mut user_fn);
+    } else {
+        // Faithful `Error::Atom` return: a fallible NIF's `Err(Error::Atom(s))`
+        // must RETURN the bare atom, not raise. `#[bif]`'s error arm can only
+        // raise, so the shim rewrites the body to fold the `NifResult` into a
+        // `Result<Term, Exception>` before `#[bif]` sees it.
         rewrite_fallible_return_for_error_atom(&mut user_fn);
     }
 
@@ -132,6 +138,20 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
         #user_fn
     })
+}
+
+/// Append the trailing `token: CancelToken` parameter DREAM's dirty `#[bif]`
+/// body contract requires, ignored by the user's (unchanged) body.
+///
+/// A Rustler dirty NIF has no token parameter; `#[bif]` errors when a dirty
+/// function's parameter count is not `arity + 1`. The leading underscore keeps
+/// the ignored parameter warning-free, and the type is named through the shim's
+/// `__private::resources` alias so it resolves in a crate that only depends on
+/// `rustler`.
+fn append_ignored_cancel_token(user_fn: &mut ItemFn) {
+    user_fn.sig.inputs.push(parse_quote! {
+        _rustler_cancel_token: ::rustler::__private::resources::cancel::CancelToken
+    });
 }
 
 /// The `Ok` type of a `Result<T, _>` / `NifResult<T>` return, else `None`.

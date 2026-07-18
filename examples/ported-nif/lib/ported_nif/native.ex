@@ -17,4 +17,5 @@ defmodule PortedNif.Native do
   def status(_which), do: :erlang.nif_error(:nif_not_loaded)
   def echo_atom(_atom), do: :erlang.nif_error(:nif_not_loaded)
   def classify(_n), do: :erlang.nif_error(:nif_not_loaded)
+  def heavy_sum(_values), do: :erlang.nif_error(:nif_not_loaded)
 end
