@@ -680,8 +680,7 @@ impl VmRegistries {
         self.test_capabilities
             .read()
             .expect("test_capabilities")
-            .iter()
-            .any(|&enabled| enabled == tag)
+            .contains(&tag)
     }
 
     /// Create registries around an explicitly owned spawn-default store.
