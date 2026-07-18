@@ -15,8 +15,9 @@ these choices made on top of it.
   form forces a `#[bif_module] mod {…}` wrapper (extra nesting) or unstable
   `#![…]` inner attributes, whereas the per-fn marker keeps functions flat at
   top level; (3) it is character-identical to `#[rustler::nif]`, so a Rustler
-  developer is instantly at home and the compat shim is trivial. `name` derives
-  from the fn, `arity` from the signature, `cost` is defaulted/calibrated; an
+  developer is instantly at home and the compatibility shim can preserve the
+  same authoring shape. `name` derives from the fn, `arity` from the signature,
+  and `cost` defaults today with future calibration proposed; an
   explicit `#[bif(…)]` survives only as an override for exceptions
   (operators/keywords via `name=`, `wants_env`, dirty scheduling, a pinned
   `cost`). The module binds once per crate (`bif_module!("prim_socket")`,
@@ -25,33 +26,36 @@ these choices made on top of it.
   multi-module crates keep an explicit per-fn `module=` or a `#[bif_module] mod`
   grouping as a lower-priority internal nicety.
 
-- **Cost: the author never writes it in the common case.** Default +
-  calibration file fill it; an explicit `cost =` is the pin for the OTP-parity
-  contracts (trap bounds). Per section 2 below.
+- **Cost: a DREAM-native author does not write it in the common case.** The
+  landed default applies today; a future calibration artifact may fill eligible
+  registrations. An explicit `cost =` is the pin for OTP-parity contracts (trap
+  bounds). Rustler and dirty registrations have the stricter policy below.
 
-- **Rustler compatibility is a prioritized on-ramp, scoped to the performance
-  profile.** Not a "someday/triggered" item. The rationale is adoption: an
+- **Rustler compatibility is a prioritized on-ramp.** Not a
+  "someday/triggered" item. The rationale is adoption: an
   unmodified Rustler NIF crate should *compile and run on DREAM* (a `rustler`-
   named drop-in shim, swapped in by a `[patch]` on the DREAM build) so a team
   can run their suite against DREAM -- for the clustering/clock test
   superpowers -- while keeping BEAM in production during the transition, the
   *same* native code on both runtimes. That targets exactly the audience most
-  likely to adopt DREAM (performance-NIF authors). Scope to the common surface
-  (`#[nif]`, `init!`, `Env`/`Term`/`Binary`/`Encoder`/`Decoder`/`NifResult`,
-  `Atom`/`Error`, the primitive/`Vec`/`String`/tuple codec impls). The long
-  tail -- resources, `OwnedEnv`/arbitrary-thread send, dirty-cancellation
-  semantics, the C `erl_nif` ABI -- stays an explicit non-goal (ADR 0025).
+  likely to adopt DREAM (performance-NIF authors). Complete the high-level
+  Rustler 0.37 surface, including resources, up to the permanent semantic
+  boundaries in the [shim scope](../crates/dreamvm-rustler-shim.md). Exact
+  handleless `OwnedEnv` / arbitrary-thread send, retrofitted dirty
+  cancellation, and the general C `erl_nif` ABI remain declined.
 
 - **One substrate, two doors.** The module-BIF macro is the machinery; the
   Rustler shim is that same machinery wearing Rustler's names (`#[nif]` lowers
-  to `#[bif]`; `Binary`/`Term` are `repr(transparent)` over DREAM's codec types,
-  borrows preserved). All compile-time -- zero runtime cost; dispatch is
-  unchanged.
+  to `#[bif]`). The ordinary native codec stays authoritative for the DREAM
+  SDK; Rustler-specific conversion semantics live in shim-local traits and
+  glue. Rustler's copyable, invariant `Term<'call>` requires a safe call-scoped
+  handle arena rather than an owned `repr(transparent)` wrapper. Dispatch is
+  unchanged, but representation identity is not part of the two-door promise.
 
-- **Sequencing:** after the ADR-0036 capability axis (landed). Order: (1)
-  module-level `#[bif]` derive + `bif_module!` + `cost_origin`; (2) cost
-  calibration file/harness (section 2); (3) the Rustler common-profile shim on
-  top of (1). ADR-worthy: cost provenance/calibration, and the module-authoring
+- **Sequencing:** the ADR-0036 capability axis and module-level authoring are
+  landed. Continue the Rustler completion roadmap and land cost reporting
+  before enabling any generated overlay. ADR-worthy: cost provenance and
+  compatibility policy, and the module-authoring
   surface's relationship to ADR 0003 (`#[bif]` is *the* surface -- the module
   macro is a pre-processor emitting ordinary `#[bif]`).
 
@@ -64,8 +68,8 @@ Increment 1 (module-level authoring) landed:
   `module` stays required -- the one field the signature cannot imply.
 - **`cost_origin`.** `BifRegistration` carries a `CostOrigin` (`Explicit` when
   the site wrote `cost =`, `Default` otherwise). The cost-calibration overlay
-  (increment 2) fills only `Default` entries; an `Explicit` cost is
-  authoritative and never overridden, keeping the OTP-parity trap bounds safe.
+  (increment 2) may fill only eligible `Default` entries; an `Explicit` cost
+  is authoritative and never overridden, keeping OTP-parity trap bounds safe.
 - **`bif_module!`.** A function-like macro that stamps its header's `module`
   (and optional `capability`) onto each contained `#[bif]` attribute lacking
   that key, then re-emits the items for the ordinary `#[bif]` attribute macro.
@@ -85,18 +89,17 @@ Increment 1 (module-level authoring) landed:
   crate reads character-for-character like its Rustler counterpart.
 
 Not in increment 1: the cost-calibration file/harness (section 2), the
-type-directed lint (2.6), and the Rustler shim (section 3).
+type-directed lint (2.6), or the Rustler shim. The shim landed subsequently;
+its remaining completion work lives in the linked scope and roadmap.
 
 ## Purpose
 
-`#[bif]` requires four fields at every site -- `module`, `name`, `arity`,
-`cost` -- where a Rustler `#[nif]` requires none. Three of the four are
-derivable or guessed today, and the fourth (`cost`) is guessed badly: it is a
-round-number constant at almost every site with no measured basis. This
-document proposes making the derivable fields optional, replacing guessed
-costs with a measured calibration program, and assessing how close DREAM can
-get to Rustler-familiar authoring. It composes with -- and lands after -- the
-capability-axis work on the same macro (ADR 0036).
+Historically, `#[bif]` required `module`, `name`, `arity`, and `cost` at every
+site where Rustler's `#[nif]` required none. The landed authoring increment made
+the derivable fields optional and recorded cost provenance. This document now
+records that result, the planned measured-calibration program, and the
+relationship to the subsequently landed Rustler shim. It was designed on top
+of ADR 0036's capability-axis work on the same macro.
 
 ## Measured baseline
 
@@ -270,20 +273,19 @@ and should land last (section 4).
 
 ### Composition with the capability axis (ADR 0036)
 
-Slot3 is adding an optional `capability` field to `#[bif]` and a `BifTable`
-capability filter. Field optionality composes cleanly: `parse_bif_args` already
-accepts keys in any order with a catch-all, so adding `capability` and making
-`arity`/`name` optional are independent edits to the same parser. The
-`bif_module!` block is an *asset* to that work: a block that can stamp a shared
-`module` can stamp a shared `capability` in the same pass (a whole socket
-module is `capability: net`), removing that repetition too. The block's stamping
-list should be written to hoist any block-level default key, not `module`
-alone, so the two features reinforce rather than collide. **Land order:
-capability axis first (in flight), then field optionality, then `bif_module!`.**
+ADR 0036's optional `capability` field and `BifTable` filter, field optionality,
+and `bif_module!` all landed. Their composition follows the original design:
+the attribute parser accepts the independent keys, while the grouping macro
+can stamp shared `module` and `capability` defaults without replacing the
+canonical per-function `#[bif]` surface.
 
 ---
 
 ## 2. Cost calibration program (centerpiece)
+
+**Status:** only the `CostOrigin::{Explicit, Default}` registration metadata is
+implemented. The calibrator, artifact, overlay, runtime override, lint, pinned
+bound marker, and drift gate described below are proposed future work.
 
 ### 2.1 The problem restated in the model's terms
 
@@ -301,38 +303,53 @@ number someone felt was "a bit more than a call." Two failure modes follow:
 2. **Meaningless precision.** `cost = 5` vs `cost = 3` implies a 1.67x work
    ratio the author never measured. Scheduling decisions ride on noise.
 
-The fix is to stop hand-authoring the typical-case number and **measure it**,
+The proposed fix is to stop hand-authoring the typical-case number and
+**measure it**,
 while keeping the small set of costs that are *contracts* (trap bounds) under
 human control.
 
 ### 2.2 Where costs come from -- resolution order
 
-Costs resolve at **`BifTable::new`** (the walk over inventory `BifRegistration`s
--- the same seam ADR 0036's capability filter lives at), in this order:
+A future overlay would resolve costs at **`BifTable::new`** (the walk over
+inventory `BifRegistration`s -- the same seam ADR 0036's capability filter
+lives at), in this order:
 
 1. **Explicit-in-source** (`#[bif(cost = ...)]` present) -- **authoritative,
    never overridden.** Covers every OTP-parity contract.
-2. **Calibration file** -- a checked-in, MFA-keyed data file compiled into the
-   binary, supplying a measured constant (or, for a growing BIF, a recommended
-   proportional shape; see 2.5).
+2. **Proposed calibration file** -- a checked-in, MFA-keyed data file compiled
+   into the binary, supplying a measured constant (or, for a growing BIF, a
+   recommended proportional shape; see 2.5).
 3. **Default** -- the macro's fallback constant (`1`) when neither of the above
    applies.
 
-To make step 1-vs-2 decidable at the table, `BifRegistration` gains a
-`cost_origin` discriminator (a `bool cost_explicit` is enough, an enum is
-clearer): the macro sets it `Explicit` when the site wrote `cost = ...` and
-`Default` when it did not. The overlay fills only `Default` entries. This is a
-one-field addition next to the `capability` field slot3 is already adding, and
-touches the same struct in `dreamvm-error`.
+That proposed resolution order may apply automatically only to eligible
+DREAM-native default registrations. A normal stock-OTP NIF pays the ordinary
+call baseline unless its source explicitly calls `enif_consume_timeslice`;
+Rustler exposes
+that request as `schedule::consume_timeslice`. Silently replacing an
+unmodified Rustler NIF's default `1` with a larger measured constant changes
+BEAM-observable reductions and scheduling. Until a separate compatibility
+policy is accepted with differential evidence and an explicit opt-in, Rustler
+registrations retain source-compatible default `1`; calibration may report a
+measured recommendation but may not install it. Dirty worker bodies are also
+report-only because a descriptor cannot make one Rust function preemptible.
+This follows the compatibility constraints in
+[`reduction-cost-model.md`](reduction-cost-model.md) and
+[`beam-compatibility.md`](../stewardship/beam-compatibility.md).
 
-Runtime override: a `DREAM_BIF_COST_TABLE=<path>` (or a `dream.toml [cost]`
-key) replaces the compiled overlay with an external file, for experiments and
-for a host that wants to re-calibrate without a rebuild. Explicit source costs
-still win over an external file -- the override replaces layer 2, not layer 1.
+Step 1-vs-2 is already decidable at the table: `BifRegistration` carries the
+landed `CostOrigin::{Explicit, Default}` discriminator. The macro sets it to
+`Explicit` when the site wrote `cost = ...` and `Default` when it did not. A
+future overlay may fill only eligible `Default` entries.
 
-### 2.3 The calibration file
+One possible future runtime override is `DREAM_BIF_COST_TABLE=<path>` (or a
+`dream.toml [cost]` key) selecting an external artifact for experiments and
+host-local recalibration. It does not exist today. If accepted, explicit
+source costs must still win: the override would replace layer 2, not layer 1.
 
-- **Format:** TOML keyed by MFA, one entry per calibrated BIF:
+### 2.3 Proposed calibration artifact
+
+- **Proposed format:** TOML keyed by MFA, one entry per calibrated BIF:
   ```toml
   ["prim_socket:recv/4"]
   cost = 18            # measured constant, in reductions
@@ -340,24 +357,25 @@ still win over an external file -- the override replaces layer 2, not layer 1.
   # shape = "len(arg1)/12 + 3"   # RECOMMENDED, advisory only (see 2.5)
   # basis = "instructions:u ratio vs one-reduction, host X, 2026-07-18"
   ```
-- **Location:** a single workspace file, `crates/dreamvm-bif-traits/
-  cost-calibration.toml` (beside the type that owns `BifRegistration`'s cost
-  fields), force-added like the `.beam` fixtures. It is committed **without** a
-  measurement is baked into any harness -- same discipline as `docs/perf`
-  numbers: the generator is deterministic, the numbers are dated evidence.
-- **Compiled in:** a small `include!`-generated const table (produced by the
-  generator, or a `build.rs` that parses the TOML into a `&[(Mfa, Cost)]`), so
-  no file IO at BIF-dispatch time and no per-call lookup cost -- the overlay is
-  applied once at `BifTable::new`.
+- **Proposed location:** a single workspace file,
+  `crates/dreamvm-bif-traits/cost-calibration.toml`. No such artifact exists
+  today. If accepted, it should follow fixture discipline: the generator is
+  deterministic, numbers are dated evidence, and no measurement is baked into
+  the harness.
+- **Proposed compilation:** generate a small const table (or parse the TOML in
+  `build.rs`) so a future overlay can apply it once at `BifTable::new`, with no
+  file IO or per-call lookup at dispatch time. The exact include mechanism is
+  not selected or implemented.
 
 ### 2.4 The metric -- `instructions:u`, normalized to one reduction
 
 Wall time is not host-stable and is barred by project discipline for
-regression verdicts (hardware counters only). The calibration metric is
-`instructions:u`, which the existing `scripts/perf-counters.sh` already reports
-as "deterministic to ~0.02% under load" (`quiet-host-measurement.md`).
+regression verdicts (hardware counters only). The proposed calibration metric
+is `instructions:u`, which the existing `scripts/perf-counters.sh` already
+reports as "deterministic to ~0.02% under load"
+(`quiet-host-measurement.md`).
 
-Define the unit:
+The proposed unit is:
 
 ```
 one_reduction := instructions:u of a single plain interpreted call step
@@ -367,28 +385,31 @@ cost_raw(bif) := round( instr_u(bif_body over the sample input)
                         / instr_u(one_reduction) )
 ```
 
-Because `cost_raw` is a **ratio measured on one host in one run**, it inherits
+Because `cost_raw` would be a **ratio measured on one host in one run**, it
+would inherit
 the governor- and host-consistency the perf runbook already relies on: the
 absolute instruction count varies across hosts, the ratio does not. This is the
 same reasoning that makes the DREAM/C-BEAM ratio comparable across the
 powersave-locked box's measurements.
 
-The harness is dedicated and **not** run per-commit: a new
+The future harness should be dedicated and **not** run per-commit: a new
 `cargo xtask calibrate-costs` (sibling to the `gen-*-oracle` family), or a
-criterion-driven bench that emits ratios. It exercises each BIF through a
+criterion-driven bench that emits ratios. It would exercise each BIF through a
 minimal driver that isolates the body from dispatch overhead (subtract a
 `noop`-BIF baseline the same way boot cost is subtracted in the cross-VM
 counter rules).
 
 ### 2.5 Fit functions, not just constants
 
-For each BIF, the harness exercises it across a range of input sizes (the
-type-directed shape in 2.6 picks the size axis). Then:
+For each BIF, the future harness would exercise a range of input sizes (the
+type-directed shape in 2.6 would pick the size axis). Then it would:
 
 - **Flat** (`instr_u` roughly constant across sizes): emit a measured
-  `cost = N` constant into the file. Silent overlay is safe.
-- **Growing** (`instr_u` scales with input size): the harness fits the slope
-  and emits a **recommended DSL string** (`shape = "len(argN)/K + C"`) plus the
+  `cost = N` constant into the file. Automatic overlay would be permitted only
+  for an eligible DREAM-native default registration; Rustler and dirty
+  registrations would remain report-only under the policy above.
+- **Growing** (`instr_u` scales with input size): the harness would fit the
+  slope and emit a **recommended DSL string** (`shape = "len(argN)/K + C"`) plus the
   fitted coefficient -- but as *advice in the report and file*, not a silent
   install. The calibrator must not silently install a proportional charge:
   `reduction-cost-model.md` is explicit that a proportional charge changes GC
@@ -396,35 +417,38 @@ type-directed shape in 2.6 picks the size axis). Then:
   cost when the real missing behavior is an asynchronous gather or
   continuation." Installing a `len(argN)` charge also requires choosing which
   arg is the size driver and retaining it as a GC root -- a semantic decision an
-  author must make, not a fitter. So: **constants overlay silently; slopes are
-  advised and an author lands them.**
+  author must make, not a fitter. So: **a future overlay may install eligible
+  DREAM-native constants; slopes remain advice that an author lands.**
 
-This empirically catches the "O(n) work charged as `cost = 1`" footgun: any BIF
-whose calibration comes back *growing* while its source cost is a constant is
-flagged loud in the report. That is the single highest-value output of the
-whole program -- it turns an invisible fairness bug into a build-time finding.
+This would empirically catch the "O(n) work charged as `cost = 1`" footgun: any
+BIF whose calibration comes back *growing* while its source cost is a constant
+would be flagged loud in the report. That is the single highest-value output of
+the whole program -- it would turn an invisible fairness bug into a build-time
+finding.
 
 ### 2.6 Type-directed complexity hint
 
 The macro already inspects argument types (it rejects `Vec<u8>`, distinguishes
-borrowed vs owned, `lib.rs:672-679`). Reuse that inspection to *classify* the
-size axis: an argument that is `Vec<T>`, `&[T]`, a `String`/`&str`, or a
+borrowed vs owned, `lib.rs:672-679`). A future lint and calibrator can reuse
+that inspection to *classify* the size axis: an argument that is `Vec<T>`,
+`&[T]`, a `String`/`&str`, or a
 list-decoding codec type statically implies likely O(len) in that argument.
 Two uses:
 
-1. **Static lint** (cheap, ships with field-optionality, no measurement
-   needed): warn when a BIF has a collection-typed argument *and* a constant
+1. **Proposed static lint** (no measurement needed): warn when a BIF has a
+   collection-typed argument *and* a constant
    `cost`, pointing the author at either a DSL cost or a calibration run. This
    is a `DVM-Lxxx` entry in the existing lint pack -- it composes with that work
    rather than inventing a channel.
-2. **Calibration shape prior:** the harness varies the collection argument to
-   find the slope, and defaults the *recommended shape* to `len(<that arg>)`.
-   Calibration supplies the coefficient `K`; the type supplies the variable.
+2. **Calibration shape prior:** the future harness would vary the collection
+   argument to find the slope and default the *recommended shape* to
+   `len(<that arg>)`. Calibration would supply coefficient `K`; the type would
+   supply the variable.
 
-The type hint never *sets* a cost; it directs attention and picks the size
-axis. A BIF whose real cost is proportional to a non-argument (a resource's
-internal length) is invisible to the type hint and is caught only by 2.5's
-growing-vs-constant flag -- which is why both exist.
+The proposed type hint would never *set* a cost; it would direct attention and
+pick the size axis. A BIF whose real cost is proportional to a non-argument (a
+resource's internal length) would be invisible to the type hint and caught only
+by 2.5's growing-vs-constant flag -- which is why both are proposed.
 
 ### 2.7 The critical guardrail -- OTP-parity trap bounds
 
@@ -434,33 +458,39 @@ Some costs are **contracts**, not per-call estimates: `lists:keyfind/3` at
 tests observe (`reduction-cost-model.md` "Continuations and latency"). They
 must never be touched by calibration and must never trip the drift warning.
 
-Three properties keep them safe:
+Any future overlay must preserve three properties:
 
-1. **They are explicit-in-source** (layer 1), so the overlay never touches them
-   by construction -- the calibrator only fills `Default` entries.
+1. **They are explicit-in-source** (layer 1), so the overlay must never touch
+   them by construction -- the calibrator may only fill eligible `Default`
+   entries.
 2. **They live in continuation/intercept code, not `#[bif] cost =`** today, so
-   they are not even in the calibration file's key space.
+   they would not enter the proposed calibration artifact's key space.
 3. **For any that *are* written as a `#[bif]` constant and are deliberately
-   large bounds, mark them.** Add a `cost = pinned(N)` spelling (or a
-   `#[bif(cost_kind = bound)]` marker) that the drift warning recognizes and
-   skips. This makes "this large number is a deliberate trap bound, not a
-   mis-estimate" self-documenting, and stops the order-of-magnitude warning from
-   crying wolf on a legitimately-pinned 64000.
+   large bounds, mark them.** Add a future `cost = pinned(N)` spelling (or a
+   `#[bif(cost_kind = bound)]` marker) that the drift warning would recognize
+   and skip. This would make "this large number is a deliberate trap bound, not
+   a mis-estimate" self-documenting and stop the order-of-magnitude warning
+   from crying wolf on a legitimately pinned 64000.
 
-**The drift warning** (2.8) therefore fires only for explicit costs that are
-*not* marked as bounds and that measure an order of magnitude or more away from
-their source value -- a genuine "your guess was wrong" signal, never a false
-alarm on a pinned bound.
+**The proposed drift warning** (2.8) would therefore fire only for explicit
+costs that are *not* marked as bounds and that measure an order of magnitude or
+more away from their source value -- a genuine "your guess was wrong" signal,
+never a false alarm on a pinned bound.
 
-### 2.8 Where it lands -- staged
+### 2.8 Proposed landing stages
 
-1. **Advisory report first** (`cargo dreamvm calibrate-costs` /
-   `cargo xtask calibrate-costs`): prints, per BIF, measured cost, source cost,
-   growing-vs-constant verdict, and the drift warning. Writes the calibration
-   file. Changes nothing at runtime until the file is wired in. Lands after the
-   overlay seam (2.2) so its output has a consumer.
-2. **Overlay wired** (layer 2 active): `Default`-origin costs read the file.
-   Explicit costs unchanged.
+1. **Advisory report first** (proposed `cargo dreamvm calibrate-costs` /
+   `cargo xtask calibrate-costs`): would print, per BIF, measured cost, source
+   cost, growing-vs-constant verdict, and the drift warning, then write the
+   calibration artifact. It would change nothing at runtime. This stage could
+   report on Rustler and dirty registrations without changing their effective
+   cost. The calibrator and file are planned; only the `CostOrigin` seam exists
+   today.
+2. **Overlay wired** (layer 2 active): eligible DREAM-native `Default`-origin
+   costs would read the artifact. Explicit costs would remain unchanged.
+   Rustler registrations would remain default-1 unless the separate opt-in
+   compatibility policy above is accepted; dirty worker bodies would remain
+   report-only.
 3. **Optional drift gate later:** a `just` recipe or CI step that fails when an
    explicit non-bound cost drifts >= an order of magnitude from a fresh
    measurement. Opt-in; a quiet host is required for a trustworthy run, so this
@@ -471,132 +501,55 @@ alarm on a pinned bound.
 
 ### 2.9 Coverage caveat (stated, not hand-waved)
 
-Calibration tunes for the inputs the harness exercises -- typical sizes. It does
-**not** discover the worst-case bound a resumable BIF needs to stay
-preemptible. A BIF that must yield still needs its trap bound *designed* against
-OTP source (layer 1), then measured only to confirm the typical-case constant.
+Future calibration would tune for the inputs the harness exercises -- typical
+sizes. It would **not** discover the worst-case bound a resumable BIF needs to
+stay preemptible. A BIF that must yield still needs its trap bound *designed*
+against OTP source (layer 1), then measured only to confirm the typical-case constant.
 Calibration and trap-bound design are complementary: the former sets the fair
 per-call charge, the latter sets the safety ceiling. Never derive a yield bound
 from a typical-input measurement.
 
 ---
 
-## 3. Rustler-compat path assessment
+## 3. Rustler-compat path status
 
-### 3.1 The measured gap
+The pre-implementation assessment that originally occupied this section is
+superseded. DREAM now ships the `rustler`-named 0.37 shim: `#[nif]` lowers to
+the canonical `#[bif]`, `init!` registers a module-keyed interception, and
+`examples/ported-nif` runs one unmodified Rustler source crate on stock BEAM and
+DREAM under an ETF differential.
 
-The `ported-nif` example is the evidence: the same four functions
-(`checksum/1`, `noop/0`, `scale/2`, `tag/2`) are written for Rustler and for
-DREAM. The bodies are **character-for-character identical** across
-`native/rustler/src/lib.rs` and `native/dream/src/lib.rs`. Every difference is
-in the attribute and the registration, not the code:
+The remaining goal is not an unbounded C-API chase. It is completion of the
+high-level Rustler surface under the terminal classification rule in the
+[shim scope](../crates/dreamvm-rustler-shim.md) and
+[roadmap](../rust-interop/18-rustler-shim-roadmap.md). Resources are required;
+the safe call arena, shim-local codec, derives, load transaction, and resource
+lifecycle remain implementation work. Exact handleless `OwnedEnv`, coupled
+arbitrary-thread worker/send APIs, retrofitted dirty cancellation, and the
+general C ABI remain explicit compile-time declines with migration guidance.
 
-| Concern | Rustler | DREAM today | After section 1 |
-| --- | --- | --- | --- |
-| Attribute | `#[rustler::nif]` | `#[bif(module,name,arity,cost)]` | `#[bif]` + module from block/one key |
-| Borrowed binary | `Binary<'_>` | `&[u8]` | same |
-| Owned binary | `OwnedBinary`/`Binary` | `Bytes` | same |
-| Owned list | `Vec<i64>` | `Vec<i64>` | same |
-| String | `String` | `String` | same |
-| Tuple return | `(String, i64)` | `(String, i64)` | same |
-| Fallible | `NifResult<T>` | `Result<T, Exception>` | same |
-| Registration | `rustler::init!("Mod")` | `register_nif_interception! + *_BIF list` | same |
-
-DREAM's codec already accepts owned **or** borrowed args (`&[u8]` and
-`Vec<i64>` both decode in the example), which is exactly Rustler's
-`Decoder`-for-owned / `Binary`-for-borrowed split. This is why the bodies match:
-the type-directed decode/encode surface is already ~80% API-shaped like
-Rustler's. The remaining friction for the common case is entirely the four
-required attribute fields -- **which section 1 removes.** After section 1 a
-DREAM BIF reads:
-
-```rust
-#[bif]                      // module from the enclosing bif_module! or one key
-fn checksum(binary: &[u8]) -> u64 { ... }   // body identical to Rustler
-```
-
-which is one token off Rustler's `#[rustler::nif]`.
-
-### 3.2 Three framings, three decisions
-
-- **Rustler-FAMILIAR authoring (do now, cheap).** Section 1 gets the
-  authoring experience to "one attribute, identical body, one registration
-  block." No compatibility promise, no `rustler`-named types -- an author who
-  knows Rustler is immediately productive because the concepts map one-to-one
-  (the `README` table already teaches the mapping). **This is the recommended
-  target and it is a byproduct of section 1, not extra work.**
-
-- **Common-case compat SHIM (triggered, not now).** A `rustler`-named facade
-  crate that re-exports DREAM types under Rustler's names so an *unmodified*
-  Rustler source file compiles against DREAM:
-  - `rustler::nif` attribute -> forwards to `#[bif]` (needs module inference,
-    which `rustler::init!("Mod")` supplies at the registration site -- the shim
-    can thread the module from `init!` into the attribute expansion the way
-    `bif_module!` does).
-  - `rustler::Binary<'a>` -> newtype over `&[u8]`; `Encoder`/`Decoder` ->
-    `Encode`/`Decode`/`DecodeRef`; `NifResult<T>` -> `Result<T, Exception>`;
-    `Term`/`Env` for the call-scoped subset -> `EnvOps`.
-  - **Size estimate:** the 80% surface (the ported-nif surface plus
-    `rustler::init!`, `Atom`, `Error`, primitive/`Vec`/`String`/tuple
-    `Encoder`/`Decoder` impls, `Binary`/`OwnedBinary`) is a **small crate,
-    ~600-1000 LoC of mostly-mechanical re-exports and trait forwards**, plus a
-    thin `nif`/`init!` proc-macro pair that lower to `#[bif]` +
-    `register_nif_interception!`. It is bounded because the hard parts are
-    *excluded* (below).
-  - **This is a TRIGGERED decision:** build it when real porting demand appears
-    (someone with a Rustler NIF they want to run unmodified), not speculatively.
-    ADR 0025's curated-over-compat posture means the shim is justified by
-    demand, not by principle.
-
-- **"Any Rustler crate unmodified" (non-goal).** The long tail is a forever-
-  chase and conflicts with ADR 0025:
-  - **Resources** (`ResourceArc<T>`/`Resource`): DREAM has `Resource<T>` +
-    `#[resource]`, but lifecycle, destructor timing, and `enif_keep/release`
-    semantics differ; a source-compatible mapping is real design, not a
-    re-export.
-  - **Process-independent / arbitrary-thread env** (`OwnedEnv`, arbitrary-
-    thread `enif_send`): the `README` already documents these have *no*
-    API-compatible replacement -- model as a native process + mailbox. Cannot be
-    shimmed.
-  - **Dirty scheduling nuances:** DREAM's `dirty_cpu`/`dirty_io` take a trailing
-    `CancelToken` and require cooperative cancellation checks; Rustler's
-    `schedule = "DirtyCpu"` has no cancellation contract. Source that assumes
-    uncancellable dirty work needs a code change.
-  - **The C `erl_nif` ABI / dynamic `.so` loading:** out of scope by
-    construction -- DREAM links native code into the executable and does not load
-    a `.so` (`README`, "Differences that need a design change").
-
-### 3.3 Recommendation
-
-Ship **Rustler-familiar authoring now** (it falls out of section 1). **Hold the
-common-case shim as a triggered decision** with the ~600-1000 LoC estimate and
-the excluded long-tail named above, so when demand arrives the scope is already
-bounded. **Decline "any crate unmodified"** as a standing non-goal consistent
-with ADR 0025.
+The existing same-source oracle is the proof mechanism. A new surface is not
+called compatible merely because a similar DREAM type exists; it is complete
+only after the Rustler source compiles unchanged and its observable behavior is
+compared with stock Rustler.
 
 ---
 
 ## 4. Recommended sequencing
 
-Implementation lands **after** slot3's capability-axis work on the same macro
-(ADR 0036), which is in flight now.
+The capability axis, field optionality, `bif_module!`, and `CostOrigin` seam are
+landed. Continue in independently reviewable slices:
 
-1. **Field optionality: `arity` derive + `name` default** (one macro change,
-   the `cost_origin` field arrives with it since section 2 needs it). Additive,
-   no site churn, immediately delivers Rustler-familiar authoring for the
-   common shape.
-2. **Cost calibration seam:** `cost_origin` discriminator + `BifTable::new`
-   overlay + calibration-file plumbing (layers 2/3 of the resolution order).
-   The `pinned(N)`/`cost_kind = bound` marker for trap bounds lands here.
-3. **Calibration harness:** `cargo xtask calibrate-costs`, the metric, the
-   fit/flag logic, the type-directed size axis. Advisory report first; wire the
-   overlay once the file exists.
-4. **Type-directed static lint** (`DVM-Lxxx`): constant-cost-on-collection-arg
-   warning, into the existing lint pack.
-5. **`bif_module!` grouping block** (lowest value; the dense `bif-erlang`
-   files benefit, small files do not). Land last.
-6. **Later / triggered:** the drift gate (2.8.3), the auto-regenerate companion
-   (2.8.4), and -- on real porting demand -- the `rustler` common-case shim.
+1. Complete the Rustler surface according to its linked roadmap, keeping its
+   codec and compatibility policy local to the shim.
+2. Land any additional eligibility metadata and an advisory calibration report
+   without changing effective costs.
+3. Wire the generated overlay only for eligible DREAM-native defaults.
+   Explicit source costs and trap bounds remain authoritative; Rustler and
+   dirty registrations remain report-only under section 2.2.
+4. Add the type-directed static lint, optional drift gate, and
+   auto-regeneration companion only after the artifact and evidence model are
+   reviewable.
 
 ## ADR-worthy items
 
@@ -612,10 +565,9 @@ Implementation lands **after** slot3's capability-axis work on the same macro
   BIF declaration (ADR 0003 named `#[bif]` *the* surface from v0.2), so the
   relationship to ADR 0003 should be stated: `bif_module!` is a pre-processor
   that emits ordinary `#[bif]`, not a competing surface.
-- **`rustler` common-case shim** -- ADR-worthy **only when triggered** by real
-  porting demand; the trigger, the ~600-1000 LoC bound, and the excluded long
-  tail (resources, `OwnedEnv`, dirty cancellation, the C ABI) are recorded here
-  so the future ADR starts from a bounded scope.
+- **Rustler cost-overlay policy** -- ADR-worthy before measured costs may
+  replace a stock-compatible default. It must name the explicit opt-in and
+  differential evidence because reductions and scheduling are observable.
 
 Field optionality for `arity`/`name` is **not** ADR-worthy: it is an additive
 ergonomic change within the existing `#[bif]` surface (ADR 0003) with no

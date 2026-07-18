@@ -2,8 +2,9 @@
 
 ## Purpose
 
-A `rustler`-named drop-in compatibility shim so an **unmodified** Rustler NIF
-crate compiles and runs on DREAM. A DREAM build injects a Cargo
+A `rustler`-named drop-in compatibility shim so an **unmodified** high-level
+Rustler 0.37 NIF crate compiles and runs on DREAM, up to the permanent semantic
+boundaries below. A DREAM build injects a Cargo
 `[patch.crates-io] rustler = { path = <this crate> }`, redirecting a crate that
 depends on `rustler` to the shim. The same native source then runs on stock
 BEAM (real `rustler`) and on DREAM (this shim) -- the dual-run adoption path for
@@ -53,9 +54,12 @@ decision, recorded in `docs/stewardship/trust-model.md`: faking module `M`'s
 load is sound because `M`'s functions are the developer's own code compiled into
 this executable and confirmed present, not an untrusted `.so`; there is no
 external `.so` ABI, so a permissive version range is correct and the fake is
-narrowly triggered (a bare `init!` with no `#[nif]` still fails the load). It is
-strictly additive: the basename-keyed path and its verified version ranges are
-untouched.
+narrowly triggered. Today that check is `module_has_native_bifs`, so a bare
+`init!` with no `#[nif]` still fails the load. That is a current limitation,
+not the final contract: resource-only modules, full `init!` grammar, optional
+load callbacks, and per-load-attempt transactional state are required work
+described below. The shipped interception is strictly additive: the
+basename-keyed path and its verified version ranges are untouched.
 
 ## Type surface
 
@@ -104,8 +108,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   cancellation lever. Retrofitting cancellation into an unmodified body stays a
   non-goal (below).
 
-Deferred (not needed by the common profile; each needs a design pass, not a
-forced mapping):
+Required but not yet shipped (each needs its named design or implementation
+proof, not a forced mapping):
 
 - `Env<'a>` and call-scoped verbs -- would map onto DREAM's `EnvOps`. This also
   gates the env-taking `Atom` constructors (`from_str`/`from_bytes`).
@@ -115,14 +119,25 @@ forced mapping):
   `TermRef`-based `DecodeRef`. The blocker is trait coherence, not term
   construction: the orphan rule bars blanket-implementing DREAM's `Encode` /
   `Decode` for a foreign `T: Encoder` / `Decoder`, so the `#[nif]` lowering must
-  take over argument/return conversion from `#[bif]`, plus a `Term<'a>` phantom
-  brand for source compatibility. Primitive/`String`/`Vec`/tuple/`Bytes` values
-  already satisfy `Encode`, so they work today; a bespoke `impl Encoder for
-  MyStruct` does not. Full analysis in
-  `docs/rust-interop/18-rustler-shim-roadmap.md`.
+  take over argument/return conversion from `#[bif]`. The selected direction
+  is a safe call-scoped arena that owns incoming and constructed DREAM terms;
+  Rustler's invariant `Term<'call>` is a `Copy`, call-bound handle into that
+  storage, not an owned DREAM term with a decorative phantom lifetime.
+  Construction, decode, the user body, error encoding, and final promotion use
+  one call lifetime, and safe Rust must prevent handles and borrows escaping
+  arena destruction. Primitive/`String`/`Vec`/tuple/`Bytes` values already
+  satisfy DREAM's codec, so they work today; a bespoke `impl Encoder for
+  MyStruct` does not. Rustler-specific coercions and wire semantics belong in
+  shim-local `Encoder`/`Decoder` implementations and generated glue;
+  [`dreamvm-nif`](dreamvm-nif.md) remains the native SDK codec and is not
+  changed globally to emulate Rustler. The full analysis is in the
+  [completion roadmap](../rust-interop/18-rustler-shim-roadmap.md).
 - Faithful `Error::Term(T: Encoder)` return is gated on the Encoder bridge
   above, since its payload is an arbitrary `T`. (Faithful `Error::Atom` shipped
   via the `#[nif]` fold; see the `Error` entry.)
+- Composition of dirty scheduling with a fallible `NifResult<T>` return. The
+  token wrapper and faithful return fold each ship independently today; the
+  macro must apply both transformations when one function needs both.
 - Leaf types gated on the `Env`/`Encoder` work (roadmap 4 tail): `NewBinary`
   (`NewBinary::new(env, size)` takes an `Env`); `path`/`ErlOption`/`Truthy`
   (Rustler `Encoder`/`Decoder` impls -- `ErlOption`/`Truthy` are shim-owned so a
@@ -133,16 +148,48 @@ forced mapping):
   (needs a public pair-cursor in `dreamvm-nif` plus the loud map-**order**
   caveat -- DREAM orders map keys canonically, OTP by atom-table index, so an
   order-sensitive fold can legitimately diverge across the dual run).
+- Full `init!` parsing and optional load callbacks. Rustler registers collected
+  resource types before invoking the callback. DREAM must instead stage only
+  the candidate module generation's loaded state and resource types, invoke
+  the callback once for that load attempt, commit on `true`, and abort on
+  `false` or panic without mutating the process-global BIF inventory or an
+  earlier committed generation. This also removes the current zero-function
+  resource-only-module limitation.
+- `Resource` / `ResourceArc`. Resources are part of ADR 0025's Rust-native
+  spine and are required for shim completion, but DREAM's current
+  mutex/close-oriented `Resource<T>` is not a 1:1 facade for Rustler's
+  immutable resource identity. The design must prove one identity across Rust
+  and BEAM handles, exactly-once final payload destruction, a defined callback
+  context and panic boundary, multiple arbitrary target monitors with
+  independent demonitor, and resource-binary aliasing that keeps the
+  allocation alive. Target death invokes `down`; it does not close or destroy
+  the resource, so DREAM's single-owner close cleanup is not that mechanism.
+
+A design gate is an interim state, not a completion classification. At
+completion every public Rustler 0.37 item is either supported under the
+same-source differential oracle, supported with a source-verified caveat for
+behavior Rustler leaves unspecified, or permanently declined with a
+compile-time rejection and migration recipe. No option or callback may be
+silently ignored, and no unresolved design gate may remain. This is the
+crate-level application of
+[`scope and completeness`](../stewardship/scope-and-completeness.md).
 
 ## Non-goals
 
-The C `erl_nif` ABI / dynamic `.so` loading (ADR 0025 point 2) and `OwnedEnv` /
-arbitrary-thread send (ADR 0025 point 6) are declined by ADR 0025 itself.
-Resources / `ResourceArc` are part of the native-boundary *spine* per ADR 0025
-point 1; they are scoped out of the shim by the 2026-07-18 profile decision
-(`docs/design/bif-authoring-ergonomics.md`), not by ADR 0025. "Dirty-
-cancellation semantics" -- retrofitting cancellation into unmodified NIF bodies
--- is likewise scoped out by that decision rather than named in ADR 0025's text.
-Source that uses any of these gets a clear compile error, not silent
-misbehaviour. Revival paths and effort classes are mapped in
-`docs/rust-interop/18-rustler-shim-roadmap.md`.
+The general C `erl_nif` ABI, raw `sys` surface, dynamic `.so` loading, and C
+dynamic-resource calls are permanently declined by ADR 0025 point 2. Point 3's
+curated, allowlisted C shim remains only a future exception behind an
+un-re-authorable concrete consumer and its own ADR; this source shim does not
+authorize it.
+
+The exact handleless `OwnedEnv::new()` model, process-independent environments,
+arbitrary-thread `enif_send`, and Rustler worker APIs coupled to those semantics
+are also declined: DREAM supports multiple explicit `Vm`s in one process. Port
+that work to `Node` / `ProcessHandle`; detach retained values with
+`OffHeapTerm`. Exact `SavedTerm` APIs coupled to `OwnedEnv` are therefore
+declined, not detached terms as a concept. Retrofitting DREAM cooperative
+cancellation into an unmodified dirty body is likewise a non-goal; the shim
+preserves stock run-to-completion behavior. These surfaces must fail at compile
+time with migration guidance rather than disappear or misbehave silently.
+The detailed boundary and certification matrix lives in
+[`18-rustler-shim-roadmap.md`](../rust-interop/18-rustler-shim-roadmap.md).

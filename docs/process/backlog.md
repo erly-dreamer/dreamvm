@@ -141,11 +141,16 @@ alone.
   and [`gate2-capability-map.md`](../design/gate2-capability-map.md). The
   continuation stack remains; BeamAsm does not use stack maps. A0 (the slot
   foundation) is landed and measurement-gated PROCEED
-  ([run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). A1 is in
-  progress: the baked measurement-control mode (`DREAM_JIT_EXT_DISPATCH`) is
-  deleted, and the cross-module native path (callee-module continuation, slot
-  calls under recursion-mode bodies, widened slot-install eligibility) is the
-  remaining work.
+  ([run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). A1 is landed on
+  main with the versioned slot as the sole external-call scheme; the baked
+  measurement-control and nested baked external-dispatch machinery are
+  deleted. The safe retained boundary is explicit: cross-module calls inside a
+  recursion SCC member or non-member call-out stay interpreted because ext-call
+  argument staging is not replay-safe. Admitting them needs a deopt path that
+  preserves the call-out's inputs and remains future recursion work, not an
+  unfinished baked-dispatch cleanup. A2's general tail calls remain the next
+  named coverage increment; select work against current measurements and the
+  concurrently owned performance program.
 - **Socket differential baselines vs the rebuilt pinned OTP.** The mise
   Erlang installs on the dev host were rebuilt 2026-07-16; the fresh 29.0.1
   `socket` NIF was built WITH SCTP extension support, so live

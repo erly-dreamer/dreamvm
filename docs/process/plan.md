@@ -86,8 +86,11 @@ developer's installation paths.
 The Gate-2 JIT coverage program is active: A0's versioned per-MFA dispatch
 slots landed with a measured PROCEED verdict
 ([the A0 run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)), and A1
-(general cross-module calls) is complete on its integration branch pending
-cherry-pick. The Rust LiveView foundation is landed — the `dreamvm-liveview`
+(general cross-module calls) is on main. Versioned dispatch slots are the sole
+external-call scheme; the baked external-dispatch machinery is deleted.
+Cross-module calls inside recursion SCC members or their non-member call-outs
+remain interpreted until deoptimization can preserve the call-out's staged
+input arguments. The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`
 acceptance demo over real Phoenix channels — with the reusable mapping
 decisions in [`rust-liveview.md`](../design/rust-liveview.md). The

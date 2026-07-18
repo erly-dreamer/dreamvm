@@ -57,8 +57,10 @@ ext_call boundary alone admits 185 more Mix-corpus body-recursive functions
 (536 -> 721). The pre-A0 baked scheme was the measurement control
 (`DREAM_JIT_EXT_DISPATCH=baked`); A1 deleted it (the top-level knob and the
 `ExtDispatchMode::Baked` public variant), leaving the versioned slot as the
-sole top-level cross-module scheme. A nested `NestedBaked` resolution survives
-internally for recursion-mode call-outs until A1 lifts those onto real slots.
+sole cross-module scheme. A1 also deleted the nested baked external-dispatch
+resolution. Recursion SCC members and their non-member call-outs remain
+interpreted when they make cross-module calls; admitting those paths requires a
+deoptimization design that preserves the call-out's staged input arguments.
 
 The original increment description follows.
 
@@ -85,6 +87,20 @@ returning the slot to its trampoline, interpreter equivalence, and the
 allocation/yield bound across the call.
 
 ### A1: general cross-module calls
+
+**Status: LANDED with a narrowed safe boundary (2026-07-18).** Ordinary
+head-level external calls use the versioned slot, and all baked external-call
+dispatch machinery is gone. The first implementation retains whole-region
+replay for admitted pure callers. It deliberately leaves a recursion SCC on the
+interpreter when a member or non-member call-out makes `CallExt` /
+`CallExtOnly`: ext-call argument staging can overwrite the call-out's inputs,
+so replaying from those registers would silently pass the wrong arguments.
+Native admission for that shape is separate future work requiring input-
+preserving deoptimization; it is not part of the landed A1 claim. The current
+contract and regression coverage live in the
+[JIT crate scope](../crates/dreamvm-jit-cranelift.md).
+
+The original increment description follows.
 
 Once A0's calling convention earns its place, allow compiled callers to stay
 native across ordinary cross-module calls. The callee runs its own frame and
@@ -209,13 +225,12 @@ measured ceiling.
 
 A0's bounded measurement and ABI design is DONE and positive (see the A0
 status above and the
-[run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). The next
-structural checkpoint is A1: compiled callers staying native across ordinary
-cross-module calls, judged on real corpus activation -- which requires the
-callee-side liftings A0 deliberately did not touch (callee deopt/heap
-shortfall identifying the callee's module, slot calls under recursion-mode
-bodies, and widening what may be INSTALLED into a slot beyond today's
-`ext_callable` leaves). A1's first act should be deleting the baked
-measurement control. Independent work may continue on measured bit-syntax
-density and the process-row program, but the rejected Type-chunk expansion
-is not an active parallel lane.
+[run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). A1 is also on main
+under the narrowed status above; there is no baked external-dispatch cleanup
+left. A2's general slot-resolved tail calls are the next named coverage
+increment. The separate recursion/deopt problem remains explicit and must not
+be described as native until input-preserving replay exists. Select either
+increment against fresh corpus and counter evidence and coordinate it with the
+concurrently owned performance program. Independent measured bit-syntax
+density and process-row work may continue, but the rejected Type-chunk
+expansion is not an active parallel lane.

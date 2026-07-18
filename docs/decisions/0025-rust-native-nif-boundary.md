@@ -2,6 +2,24 @@
 
 Status: accepted (2026-07-03)
 
+Amended 2026-07-18: decision point 6's general rejection of a Rustler API
+shim was revisited on adoption evidence. DREAM now ships a high-level,
+source-compatible Rustler 0.37 shim and intends to complete that surface up to
+the permanent semantic boundaries recorded in the
+[shim scope](../crates/dreamvm-rustler-shim.md) and
+[completion roadmap](../rust-interop/18-rustler-shim-roadmap.md). This does
+not authorize process-independent `OwnedEnv::new()`, arbitrary-thread
+handleless `enif_send`, or worker APIs coupled to those semantics: DREAM
+supports multiple explicit VMs per OS process, so their migration remains
+`Node`/`ProcessHandle` plus detached `OffHeapTerm` storage. Exact `SavedTerm`
+APIs coupled to an owned environment are declined; detached terms themselves
+are not. Point 1 already makes resources part of the Rust-native spine, so
+Rustler resources are required high-level shim work rather than a C-ABI
+exception. Points 2 and 3 are unchanged: the general C ABI, raw `sys`, dynamic
+`.so` loading, and C dynamic-resource calls remain permanently out of scope,
+while a curated allowlisted C shim remains unauthorized unless an
+un-re-authorable concrete consumer triggers a separate future ADR.
+
 The NIF-0 decision gating the v0.7 NIF track
 (`docs/perf/experiments/nif-abi.md`). Builds on ADR 0003 (the `#[bif]` macro
 surface), ADR 0008 (differential oracle), ADR 0013 (narrow `Term`), ADR 0014
