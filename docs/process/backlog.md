@@ -382,6 +382,14 @@ first, and then rebuild DREAM against the result.
   integers. Revisit when the backend can represent a raw reference version;
   do not fork or locally reimplement Argon2 solely for this uncommon direct
   NIF-stub call.
+- **`rand` max-based `uniform_real_s`/`normal_s` divergence.** After the
+  `exs1024` seeded-sequence fix, `rand:uniform_s/1,2` is byte-identical to OTP 29
+  for all 8 algorithms. But `uniform_real_s/1` and `normal_s/1,2` still diverge
+  from OTP on the MAX-based algorithms (`exs64`, `exsplus`, `exs1024`): real on
+  the rare refill branch for the 64-bit-max algos, and broad for `normal_s`.
+  Pre-existing; affects the shipped `exs64`/`exsplus`, not just `exs1024`. Distinct
+  from the (now-fixed) seeded `uniform_s` item. Repro + analysis in the project
+  memory `project_rand_maxbased_real_normal_divergence`.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
