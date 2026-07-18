@@ -477,6 +477,14 @@ flake means the isolation is incomplete.
 These items have an explicit dependency, workload, or measurement trigger.
 They are not permission to leave an observable pinned-OTP success unimplemented.
 
+A dependency/workload/measurement trigger is legitimate **only for performance
+work**; it is never a valid deferral for OTP-parity surface. ADR 0005 bans
+consumer-gating: "No internal consumer yet" and "we'll get to it later" are not
+valid deferral reasons. Parity gaps against the pinned OTP belong in
+`docs/otp-parity-gaps.md` (as ADDRESS or VERIFY), not here -- do not file a
+missing OTP behaviour under this section behind a "when a workload needs it"
+trigger.
+
 - **SLH-DSA.** Add the 12 FIPS 205 families when a stable safe Rust backend is
   available. Do not add raw `openssl-sys` FFI solely for this surface.
 - **Dispatch-slot instrumentation.** After Gate-2 dispatch slots land, measure
