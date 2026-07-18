@@ -109,7 +109,7 @@ pub(crate) fn pack_tree(
             }
         }
 
-        // releases/*/{*.boot,*.script}
+        // releases/*/{*.boot,*.script,OTP_VERSION}
         let releases = root.join("releases");
         if releases.is_dir() {
             for rel in sorted_dir(&releases)? {
@@ -117,7 +117,7 @@ pub(crate) fn pack_tree(
                     continue;
                 }
                 for file in sorted_dir(&rel)? {
-                    if is_boot_artifact(&file) {
+                    if is_boot_artifact(&file) || is_release_metadata(&file) {
                         add_file(&mut zip, root, &file, &BTreeSet::new())?;
                     }
                 }
@@ -484,6 +484,13 @@ fn is_boot_artifact(path: &Path) -> bool {
         path.extension().and_then(OsStr::to_str),
         Some("boot") | Some("script")
     )
+}
+
+/// Release-directory metadata read at runtime by name (no extension). Today just
+/// `OTP_VERSION`, the full patch-level OTP version read via
+/// `file:read_file($ROOT/releases/<otp_release>/OTP_VERSION)` (OTP only).
+fn is_release_metadata(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str) == Some("OTP_VERSION")
 }
 
 fn is_native_lib(path: &Path) -> bool {
