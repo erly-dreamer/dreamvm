@@ -86,11 +86,18 @@ forced mapping):
 - The env-threaded `Encoder`/`Decoder` traits for *custom struct* (de)coding.
   Rustler's `Encoder::encode(&self, Env) -> Term` and owned-`Term`
   `Decoder::decode` do not forward 1:1 to DREAM's builder-based `Encode` /
-  `TermRef`-based `DecodeRef`; a clean mapping needs the shim's `Env` to wrap a
-  `TermBuilder`. Primitive/`String`/`Vec`/tuple/`Bytes` values already satisfy
-  `Encode`, so they work today; a bespoke `impl Encoder for MyStruct` does not.
-- Fully faithful return-shaped `Error::Atom` / `Error::Term` (needs the `#[bif]`
-  `Err` arm to be able to produce a *return*, a macro-level change).
+  `TermRef`-based `DecodeRef`. The blocker is trait coherence, not term
+  construction: the orphan rule bars blanket-implementing DREAM's `Encode` /
+  `Decode` for a foreign `T: Encoder` / `Decoder`, so the `#[nif]` lowering must
+  take over argument/return conversion from `#[bif]`, plus a `Term<'a>` phantom
+  brand for source compatibility. Primitive/`String`/`Vec`/tuple/`Bytes` values
+  already satisfy `Encode`, so they work today; a bespoke `impl Encoder for
+  MyStruct` does not. Full analysis in
+  `docs/rust-interop/18-rustler-shim-roadmap.md`.
+- Faithful return-shaped `Error::Atom` is a reachable shim-macro slice (the
+  `#[nif]` lowering matches the `NifResult` before `#[bif]` sees it, so no
+  `#[bif]` change is needed); faithful `Error::Term(T: Encoder)` is gated on the
+  Encoder bridge above, since its payload is an arbitrary `T`.
 - `Atom`, resource-free helpers.
 
 ## Non-goals
