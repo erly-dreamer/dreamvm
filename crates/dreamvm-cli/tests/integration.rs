@@ -652,7 +652,11 @@ fn run_help_exits_0() {
 
 #[test]
 fn inspect_help_exits_0() {
-    dreamvm_cli().args(["inspect", "--help"]).assert().success();
+    dreamvm_cli()
+        .args(["inspect", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("native-costs"));
 }
 
 #[test]

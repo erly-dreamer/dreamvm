@@ -320,6 +320,19 @@ $ dreamvm inspect ir example.beam example:handle/1
 `chunks` summarizes the file's IFF chunks, `atoms` prints its atom table, and
 `ir` lowers one function and prints DREAM's instruction representation.
 
+### Inspect linked native cost declarations
+
+```console
+$ dreamvm inspect native-costs
+$ dreamvm inspect native-costs --json
+```
+
+This read-only command reports the stateless, process-aware, and
+environment-aware registrations linked into the running executable. It does
+not run bodies, measure them, calibrate costs, or change a cost table. See the
+[native cost declaration census reference](reference/native-cost-census.md)
+for the JSON schema, dispositions, hashes, and coverage limits.
+
 ### Check an installation
 
 ```console

@@ -399,6 +399,11 @@ struct BifArgs {
     /// cost is authoritative, a defaulted one is eligible for overlay. `false`
     /// means `cost` is the macro's fallback constant, not an authored value.
     cost_explicit: bool,
+    /// Source-level cost shape and spelling retained for cold census tooling.
+    declared_cost_kind: DeclaredCostKind,
+    declared_cost: Option<String>,
+    /// Declaration surface; Rustler sets the private marker during lowering.
+    authoring_surface: AuthoringSurface,
     /// When `true`, the user function has `caller: &Pid` as its first
     /// parameter and `table: &mut ProcTable` as its last parameter,
     /// sandwiching the normal Erlang-arity arguments. The generated wrapper
@@ -457,6 +462,20 @@ enum ChargeOwner {
     Intercept,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredCostKind {
+    Default,
+    Literal,
+    ConstPath,
+    DynamicDsl,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthoringSurface {
+    DreamBif,
+    Rustler,
+}
+
 impl Schedule {
     fn is_dirty(self) -> bool {
         matches!(self, Schedule::DirtyCpu | Schedule::DirtyIo)
@@ -492,6 +511,9 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
     let mut cost: Option<CostExpr> = None;
+    let mut declared_cost_kind = DeclaredCostKind::Default;
+    let mut declared_cost: Option<String> = None;
+    let mut authoring_surface = AuthoringSurface::DreamBif;
     let mut wants_process: bool = false;
     let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
@@ -543,9 +565,17 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                     }
                     "cost" => {
                         cost = Some(match lit {
-                            Lit::Int(n) => CostExpr::Literal(n.base10_parse::<u32>()?),
-                            Lit::Str(s) => CostExpr::parse_dsl(&s.value())
-                                .map_err(|e| syn::Error::new_spanned(lit, e))?,
+                            Lit::Int(n) => {
+                                declared_cost_kind = DeclaredCostKind::Literal;
+                                declared_cost = Some(n.to_string());
+                                CostExpr::Literal(n.base10_parse::<u32>()?)
+                            }
+                            Lit::Str(s) => {
+                                declared_cost_kind = DeclaredCostKind::DynamicDsl;
+                                declared_cost = Some(s.value());
+                                CostExpr::parse_dsl(&s.value())
+                                    .map_err(|e| syn::Error::new_spanned(lit, e))?
+                            }
                             _ => {
                                 return Err(syn::Error::new_spanned(
                                     lit,
@@ -553,6 +583,18 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                                 ));
                             }
                         });
+                    }
+                    "__dreamvm_authoring" => {
+                        if let Lit::Str(s) = lit
+                            && s.value() == "rustler"
+                        {
+                            authoring_surface = AuthoringSurface::Rustler;
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "__dreamvm_authoring is an internal marker and must be \"rustler\"",
+                            ));
+                        }
                     }
                     "wants_process" => {
                         if let Lit::Bool(b) = lit {
@@ -660,6 +702,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                 .is_some_and(|i| i == "cost" || i == "module") =>
             {
                 if path.is_ident("cost") {
+                    declared_cost_kind = DeclaredCostKind::ConstPath;
+                    declared_cost = Some(quote! { #expr_path }.to_string().replace(' ', ""));
                     cost = Some(CostExpr::Path(expr_path.path.clone()));
                 } else {
                     module = Some(ModuleName::Path(expr_path.path.clone()));
@@ -698,6 +742,9 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         arity,
         cost,
         cost_explicit,
+        declared_cost_kind,
+        declared_cost,
+        authoring_surface,
         wants_process,
         wants_env,
         schedule,
@@ -1210,11 +1257,32 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         Schedule::DirtyCpu => quote! { ::dreamvm_error::BifSchedule::DirtyCpu },
         Schedule::DirtyIo => quote! { ::dreamvm_error::BifSchedule::DirtyIo },
     };
+    let authoring_surface_token = match args.authoring_surface {
+        AuthoringSurface::DreamBif => {
+            quote! { ::dreamvm_error::NativeAuthoringSurface::DreamBif }
+        }
+        AuthoringSurface::Rustler => {
+            quote! { ::dreamvm_error::NativeAuthoringSurface::Rustler }
+        }
+    };
+    let declared_cost_kind_token = match args.declared_cost_kind {
+        DeclaredCostKind::Default => quote! { ::dreamvm_error::DeclaredBifCostKind::Default },
+        DeclaredCostKind::Literal => quote! { ::dreamvm_error::DeclaredBifCostKind::Literal },
+        DeclaredCostKind::ConstPath => quote! { ::dreamvm_error::DeclaredBifCostKind::ConstPath },
+        DeclaredCostKind::DynamicDsl => quote! { ::dreamvm_error::DeclaredBifCostKind::DynamicDsl },
+    };
+    let declared_cost_token = match &args.declared_cost {
+        Some(spelling) => quote! { ::core::option::Option::Some(#spelling) },
+        None => quote! { ::core::option::Option::None },
+    };
     let cost_metadata_token = quote! {
-        ::dreamvm_error::BifCostMetadata::new(
+        ::dreamvm_error::BifCostMetadata::declared(
             #cost_origin_token,
             #charge_owner_token,
             #schedule_token,
+            #authoring_surface_token,
+            #declared_cost_kind_token,
+            #declared_cost_token,
         )
     };
 
@@ -1238,6 +1306,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
+                    native_impl: ::core::env!("CARGO_PKG_NAME"),
                 }
             }
         }
@@ -1263,6 +1332,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
+                    native_impl: ::core::env!("CARGO_PKG_NAME"),
                 }
             }
         }
@@ -1283,6 +1353,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     func: #shim_name,
                     cost_metadata: #cost_metadata_token,
                     capability: #capability_token,
+                    native_impl: ::core::env!("CARGO_PKG_NAME"),
+                    origin: ::core::module_path!(),
                 }
             }
         }

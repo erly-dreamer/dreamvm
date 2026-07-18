@@ -385,6 +385,8 @@ impl BifTable {
                 func: reg.func,
                 cost_metadata: reg.cost_metadata,
                 capability: reg.capability,
+                native_impl: reg.native_impl,
+                origin: reg.origin,
             });
         }
 

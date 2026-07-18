@@ -73,6 +73,8 @@ pub struct ProcessBifRegistration {
     /// when the dispatch table is built (a collision across two crates is the
     /// diagnostic this field exists to serve).
     pub origin: &'static str,
+    /// Cargo package that emitted this registration.
+    pub native_impl: &'static str,
 }
 
 inventory::collect!(ProcessBifRegistration);

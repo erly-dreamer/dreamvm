@@ -32451,6 +32451,7 @@ mod tests {
             cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
             func: bif_test_process_echo,
             origin: module_path!(),
+            native_impl: env!("CARGO_PKG_NAME"),
         }
     }
 

@@ -48,6 +48,7 @@ behavior change.
 | --- | --- |
 | `run` | Load a `.beam` file or resolve a module on the code path, call one export, and print the returned Erlang term. |
 | `inspect chunks`, `inspect atoms`, `inspect ir` | Inspect BEAM structure or DREAM's lowered IR without running the module. |
+| `inspect native-costs` | Report the native cost declarations linked into this exact executable without invoking their bodies. |
 | `daemon` | Start a long-lived VM, optionally as a distributed node, and own its process lifecycle. |
 | `erl` | Start the daemon path with the interactive Erlang shell enabled. |
 | `crashdump` | Decode a DREAM CBOR crashdump and print JSON. |
@@ -80,7 +81,9 @@ This crate owns:
   rebar3, Mix, and Gleam projects;
 - invocation of Cargo and configured BEAM build tools during assembly; and
 - the native-source lint command and the warn-only lint pass used by
-  `dreamvm build`.
+  `dreamvm build`; and
+- read-only, executable-specific composition of the stateless, process, and
+  environment native-registration inventories for `inspect native-costs`.
 
 The following concerns belong elsewhere:
 

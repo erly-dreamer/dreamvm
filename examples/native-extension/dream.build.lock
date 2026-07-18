@@ -1355,10 +1355,12 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-bif-traits",
  "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",
+ "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-interp",
@@ -1659,6 +1661,7 @@ dependencies = [
  "erly-beam-format",
  "erly-etf",
  "erly-symbols",
+ "sha2",
  "thiserror",
 ]
 

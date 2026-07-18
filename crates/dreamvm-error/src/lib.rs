@@ -1054,6 +1054,10 @@ pub struct BifRegistration {
     /// `function_exported/3`, `call_ext` lowering, and dynamic dispatch. This
     /// is how the `dreamvm_test` veneer stays absent on a production VM.
     pub capability: Option<&'static str>,
+    /// Cargo package that emitted this registration.
+    pub native_impl: &'static str,
+    /// Rust module path at the declaration site.
+    pub origin: &'static str,
 }
 
 inventory::collect!(BifRegistration);
@@ -1103,6 +1107,32 @@ pub enum BifSchedule {
     DirtyIo,
 }
 
+/// Source authoring surface that produced a native registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeAuthoringSurface {
+    /// DREAM's canonical `#[bif]` surface.
+    DreamBif,
+    /// The Rustler compatibility `#[nif]` lowering surface.
+    Rustler,
+    /// A hand-written registration predating complete declaration metadata.
+    LegacyManual,
+}
+
+/// Shape of the cost expression written at the declaration site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeclaredBifCostKind {
+    /// No cost was written; the macro supplied its fallback.
+    Default,
+    /// An integer literal was written.
+    Literal,
+    /// A Rust `u32` const path was written.
+    ConstPath,
+    /// A quoted argument-dependent cost DSL expression was written.
+    DynamicDsl,
+    /// A hand-written row has no complete authoring record.
+    LegacyIncomplete,
+}
+
 /// Cold reduction-cost metadata attached to every BIF registration.
 ///
 /// There is deliberately no [`Default`] implementation: every construction
@@ -1117,10 +1147,19 @@ pub struct BifCostMetadata {
     pub charge_owner: ReductionChargeOwner,
     /// Scheduling class declared for the BIF.
     pub schedule: BifSchedule,
+    /// Surface through which the declaration was authored.
+    pub authoring_surface: NativeAuthoringSurface,
+    /// Source shape of the declared cost.
+    pub declared_cost_kind: DeclaredBifCostKind,
+    /// Authored cost spelling, excluding the surrounding DSL quotes.
+    pub declared_cost: Option<&'static str>,
 }
 
 impl BifCostMetadata {
-    /// Construct a complete metadata record.
+    /// Construct metadata for a hand-written registration.
+    ///
+    /// The three historical fields are retained, while source spelling and
+    /// authoring-surface evidence are conservatively marked incomplete.
     pub const fn new(
         origin: CostOrigin,
         charge_owner: ReductionChargeOwner,
@@ -1130,6 +1169,28 @@ impl BifCostMetadata {
             origin,
             charge_owner,
             schedule,
+            authoring_surface: NativeAuthoringSurface::LegacyManual,
+            declared_cost_kind: DeclaredBifCostKind::LegacyIncomplete,
+            declared_cost: None,
+        }
+    }
+
+    /// Construct the complete metadata emitted by a declaration macro.
+    pub const fn declared(
+        origin: CostOrigin,
+        charge_owner: ReductionChargeOwner,
+        schedule: BifSchedule,
+        authoring_surface: NativeAuthoringSurface,
+        declared_cost_kind: DeclaredBifCostKind,
+        declared_cost: Option<&'static str>,
+    ) -> Self {
+        Self {
+            origin,
+            charge_owner,
+            schedule,
+            authoring_surface,
+            declared_cost_kind,
+            declared_cost,
         }
     }
 

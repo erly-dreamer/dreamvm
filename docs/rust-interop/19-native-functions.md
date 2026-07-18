@@ -252,6 +252,13 @@ author measured the cost. An explicit `consume_timeslice` call performs the
 additional live body charge and asks whether the NIF should return soon; a
 guessed descriptor cost is not a replacement for that cooperative request.
 
+After assembly, `dreamvm inspect native-costs` audits the declarations linked
+into that exact executable; add `--json` for the versioned machine-readable
+form. The [native cost declaration census reference](../reference/native-cost-census.md)
+defines its fields and dispositions. This is read-only declaration evidence,
+not measurement, calibration, automatic table generation, or an active cost
+overlay. Running it changes nothing.
+
 Cost metadata never makes an unbounded normal body safe. Choose the execution
 shape from the work:
 

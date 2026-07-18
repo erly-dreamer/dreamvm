@@ -44,6 +44,8 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod native_costs;
+
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/rust-interop/07`.
@@ -1427,6 +1429,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum InspectWhat {
+    /// Report the native cost declarations linked into this executable.
+    NativeCosts {
+        /// Emit the versioned JSON document.
+        #[arg(long)]
+        json: bool,
+    },
     /// List the IFF chunks in a .beam file.
     Chunks {
         /// Path to the .beam file.
@@ -2365,6 +2373,13 @@ fn cmd_run(
 
 fn cmd_inspect(what: InspectWhat) -> ExitCode {
     match what {
+        InspectWhat::NativeCosts { json } => match native_costs::write_report(json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        },
         InspectWhat::Chunks { beam_file } => cmd_inspect_chunks(beam_file),
         InspectWhat::Atoms { beam_file } => cmd_inspect_atoms(beam_file),
         InspectWhat::Ir { beam_file, mfa } => cmd_inspect_ir(beam_file, &mfa),

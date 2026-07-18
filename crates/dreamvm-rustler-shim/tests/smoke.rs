@@ -153,7 +153,9 @@ fn nif_lowers_to_bif_with_derived_metadata() {
 
 #[test]
 fn env_is_excluded_from_arity_and_selects_the_env_registration() {
-    use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+    use dreamvm_error::{
+        BifSchedule, DeclaredBifCostKind, NativeAuthoringSurface, ReductionChargeOwner,
+    };
 
     assert_eq!(CONSUME_ONCE_ARITY, 1);
     let registration = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
@@ -165,18 +167,25 @@ fn env_is_excluded_from_arity_and_selects_the_env_registration() {
         })
         .expect("normal Env NIF registration");
     assert_eq!(registration.cost, 1);
+    assert_eq!(registration.cost_metadata.schedule, BifSchedule::Normal);
     assert_eq!(
-        registration.cost_metadata,
-        BifCostMetadata::explicit(
-            ReductionChargeOwner::DispatchDescriptorAndBody,
-            BifSchedule::Normal,
-        )
+        registration.cost_metadata.charge_owner,
+        ReductionChargeOwner::DispatchDescriptorAndBody
     );
+    assert_eq!(
+        registration.cost_metadata.authoring_surface,
+        NativeAuthoringSurface::Rustler
+    );
+    assert_eq!(
+        registration.cost_metadata.declared_cost_kind,
+        DeclaredBifCostKind::Literal
+    );
+    assert_eq!(registration.cost_metadata.declared_cost, Some("1"));
 }
 
 #[test]
 fn every_rustler_registration_is_explicit_and_body_owned() {
-    use dreamvm_error::{CostOrigin, ReductionChargeOwner};
+    use dreamvm_error::{CostOrigin, NativeAuthoringSurface, ReductionChargeOwner};
 
     let plain: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>
         .into_iter()
@@ -186,6 +195,10 @@ fn every_rustler_registration_is_explicit_and_body_owned() {
     for entry in plain {
         assert_eq!(entry.cost, 1, "{}", entry.function);
         assert_eq!(entry.cost_metadata.origin, CostOrigin::Explicit);
+        assert_eq!(
+            entry.cost_metadata.authoring_surface,
+            NativeAuthoringSurface::Rustler
+        );
         assert_eq!(
             entry.cost_metadata.charge_owner,
             ReductionChargeOwner::DispatchDescriptorAndBody

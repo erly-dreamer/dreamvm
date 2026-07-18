@@ -155,7 +155,11 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     // Rustler's source-compatible baseline is fixed at one reduction and must
     // never be silently replaced by DREAM-native calibration. The body owns
     // any additional live charge requested through consume_timeslice.
-    let cost_options = [quote! { cost = 1 }, quote! { charge_owner = "body" }];
+    let cost_options = [
+        quote! { cost = 1 },
+        quote! { charge_owner = "body" },
+        quote! { __dreamvm_authoring = "rustler" },
+    ];
     let extra = name_option
         .into_iter()
         .chain(schedule_option)

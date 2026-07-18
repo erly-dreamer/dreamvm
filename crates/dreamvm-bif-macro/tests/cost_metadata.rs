@@ -3,13 +3,15 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{
-    BifCostMetadata, BifRegistration, BifSchedule, CostOrigin, ReductionChargeOwner,
+    BifCostMetadata, BifRegistration, BifSchedule, CostOrigin, DeclaredBifCostKind,
+    NativeAuthoringSurface, ReductionChargeOwner,
 };
 use dreamvm_process::{ProcessBifRegistration, ProcessTable};
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{Pid, Term};
 
 const MODULE: &str = "cost_metadata_test";
+const SHARED_COST: u32 = 9;
 
 #[bif(module = "cost_metadata_test", name = "default_descriptor", arity = 0)]
 fn default_descriptor() -> i64 {
@@ -71,6 +73,20 @@ fn dirty_io(_cancel: CancelToken) -> i64 {
     16
 }
 
+#[bif(module = "cost_metadata_test", name = "const_path", cost = SHARED_COST)]
+fn const_path() -> i64 {
+    17
+}
+
+#[bif(
+    module = "cost_metadata_test",
+    name = "dynamic",
+    cost = "len(arg1) / 4 + 1"
+)]
+fn dynamic(_value: Term) -> i64 {
+    18
+}
+
 #[bif(
     module = "cost_metadata_process_test",
     name = "process",
@@ -107,13 +123,21 @@ fn assert_metadata(
     charge_owner: ReductionChargeOwner,
     schedule: BifSchedule,
 ) {
-    assert_eq!(actual, BifCostMetadata::new(origin, charge_owner, schedule));
+    assert_eq!(actual.origin, origin);
+    assert_eq!(actual.charge_owner, charge_owner);
+    assert_eq!(actual.schedule, schedule);
+    assert_eq!(actual.authoring_surface, NativeAuthoringSurface::DreamBif);
 }
 
 #[test]
 fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     let default = registration("default_descriptor");
     assert_eq!(default.cost, 1);
+    assert_eq!(
+        default.cost_metadata.declared_cost_kind,
+        DeclaredBifCostKind::Default
+    );
+    assert_eq!(default.cost_metadata.declared_cost, None);
     assert_metadata(
         default.cost_metadata,
         CostOrigin::Default,
@@ -132,6 +156,14 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     ] {
         let reg = registration(function);
         assert_eq!(reg.cost, cost);
+        assert_eq!(
+            reg.cost_metadata.declared_cost_kind,
+            DeclaredBifCostKind::Literal
+        );
+        assert_eq!(
+            reg.cost_metadata.declared_cost,
+            Some(cost.to_string().as_str())
+        );
         assert_metadata(
             reg.cost_metadata,
             CostOrigin::Explicit,
@@ -139,6 +171,25 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
             BifSchedule::Normal,
         );
     }
+
+    let const_path = registration("const_path");
+    assert_eq!(const_path.cost, SHARED_COST);
+    assert_eq!(
+        const_path.cost_metadata.declared_cost_kind,
+        DeclaredBifCostKind::ConstPath
+    );
+    assert_eq!(const_path.cost_metadata.declared_cost, Some("SHARED_COST"));
+
+    let dynamic = registration("dynamic");
+    assert!(dynamic.cost_fn.is_some());
+    assert_eq!(
+        dynamic.cost_metadata.declared_cost_kind,
+        DeclaredBifCostKind::DynamicDsl
+    );
+    assert_eq!(
+        dynamic.cost_metadata.declared_cost,
+        Some("len(arg1) / 4 + 1")
+    );
 
     for (function, cost, schedule) in [
         ("dirty_cpu", 6, BifSchedule::DirtyCpu),
@@ -158,7 +209,7 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
         .filter(|reg| reg.module == MODULE)
         .count();
     assert_eq!(
-        module_entries, 6,
+        module_entries, 8,
         "metadata must not duplicate inventory rows"
     );
 

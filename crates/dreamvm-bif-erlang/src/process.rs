@@ -10222,6 +10222,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_2,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10234,6 +10235,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_3,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10246,6 +10248,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_2,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10258,6 +10261,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_3,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10270,6 +10274,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_0,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10282,6 +10287,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_1,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 inventory::submit! {
@@ -10294,6 +10300,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_unalias_1,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 
@@ -14600,6 +14607,7 @@ mod tests {
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: erlang_self,
                 origin: "test::erlang",
+                native_impl: "test-erlang",
             },
             ProcessBifRegistration {
                 module: "ssl",
@@ -14610,6 +14618,7 @@ mod tests {
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: foreign_bif,
                 origin: "test::ssl",
+                native_impl: "test-ssl",
             },
         ]);
 
@@ -14662,6 +14671,7 @@ mod tests {
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: a,
                 origin: "origin_alpha",
+                native_impl: "test-alpha",
             },
             ProcessBifRegistration {
                 module: "erlang",
@@ -14672,6 +14682,7 @@ mod tests {
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: b,
                 origin: "origin_beta",
+                native_impl: "test-beta",
             },
         ]);
     }
@@ -14695,6 +14706,7 @@ mod tests {
                     cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_alpha",
+                    native_impl: "test-alpha",
                 },
                 ProcessBifRegistration {
                     module: "erlang",
@@ -14705,6 +14717,7 @@ mod tests {
                     cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_beta",
+                    native_impl: "test-beta",
                 },
             ]);
         })

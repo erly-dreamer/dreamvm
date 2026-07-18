@@ -7078,6 +7078,7 @@ inventory::submit! {
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_controlling_process_2,
         origin: module_path!(),
+        native_impl: env!("CARGO_PKG_NAME"),
     }
 }
 

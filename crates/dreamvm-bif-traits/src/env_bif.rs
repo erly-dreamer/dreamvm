@@ -289,6 +289,8 @@ pub struct EnvBifRegistration {
     /// `module_path!()` at the submission site -- names both sides of a
     /// duplicate-MFA collision.
     pub origin: &'static str,
+    /// Cargo package that emitted this registration.
+    pub native_impl: &'static str,
 }
 
 inventory::collect!(EnvBifRegistration);

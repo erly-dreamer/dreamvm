@@ -109,6 +109,14 @@ called by higher-order BIF bodies during their own execution.
 (which provides a blanket impl); the duplication exists so the macro
 doesn't need to reach into `dreamvm-interp`.
 
+`EnvBifRegistration` is the link-time inventory row for a
+`#[bif(wants_env = true)]` declaration. Its function pointer and runtime cost
+fields feed process-aware dispatch. Its cold metadata, declaring Cargo package,
+and Rust module path let the executable composition root report exactly which
+environment-aware declarations were linked without invoking a body. This crate
+owns only the one inventory pole; it does not compose the executable-wide
+census.
+
 `apply_fun` (added at v0.4 P3) is the trait indirection that lets
 layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
 `foldl/3`/`foldr/3`) invoke user-supplied fun values without

@@ -1708,6 +1708,44 @@ fn cmd_check_native_extension() -> Result<(), String> {
         );
     }
 
+    let census = Command::new(example.join(&output))
+        .args(["inspect", "native-costs", "--json"])
+        .output()
+        .map_err(|error| format!("cannot run assembled native-cost census: {error}"))?;
+    if !census.status.success() {
+        return Err(format!(
+            "assembled native-cost census failed (exit {}):\n{}",
+            census.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&census.stderr)
+        ));
+    }
+    let census: serde_json::Value = serde_json::from_slice(&census.stdout)
+        .map_err(|error| format!("assembled native-cost census is not JSON: {error}"))?;
+    let entries = census["entries"]
+        .as_array()
+        .ok_or_else(|| "assembled native-cost census has no entries array".to_owned())?;
+    if !entries.iter().any(|entry| {
+        entry["native_impl"] == "native-extension-native"
+            && entry["module"] == "native_extension"
+            && entry["function"] == "add"
+            && entry["pole"] == "env"
+    }) {
+        return Err(
+            "assembled native-cost census omitted native-extension-native's env BIF".to_owned(),
+        );
+    }
+    let build_natives = census["build"]["natives"]
+        .as_array()
+        .ok_or_else(|| "assembled native-cost census omitted generated BuildInfo".to_owned())?;
+    if !build_natives
+        .iter()
+        .any(|native| native["name"] == "native-extension-native")
+    {
+        return Err(
+            "assembled native-cost census BuildInfo omitted native-extension-native".to_owned(),
+        );
+    }
+
     let eval = "{ok,_}=application:ensure_all_started(native_extension_demo), {3,7,7}=native_extension_demo:run(), io:format(\"NATIVE_EXTENSION={3,7,7}~n\"), halt(0).";
     check_source_free_erl_eval(
         &example,

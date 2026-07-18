@@ -6,6 +6,16 @@ fn explicit(owner: ReductionChargeOwner) -> BifCostMetadata {
     BifCostMetadata::explicit(owner, BifSchedule::Normal)
 }
 
+fn assert_explicit(actual: BifCostMetadata, owner: ReductionChargeOwner, context: &str) {
+    assert_eq!(
+        actual.origin,
+        dreamvm_error::CostOrigin::Explicit,
+        "{context}"
+    );
+    assert_eq!(actual.charge_owner, owner, "{context}");
+    assert_eq!(actual.schedule, BifSchedule::Normal, "{context}");
+}
+
 #[test]
 fn annotated_plain_registrations_keep_mfa_cost_and_owner() {
     let table = dreamvm::build_bif_table();
@@ -37,10 +47,10 @@ fn annotated_plain_registrations_keep_mfa_cost_and_owner() {
             view.cost, cost,
             "cost changed for {module}:{function}/{arity}"
         );
-        assert_eq!(
+        assert_explicit(
             view.cost_metadata,
-            explicit(owner),
-            "owner changed for {module}:{function}/{arity}",
+            owner,
+            &format!("owner changed for {module}:{function}/{arity}"),
         );
         assert_eq!(
             table.reduction_cost(bif_ref, &[]),
@@ -73,7 +83,7 @@ fn annotated_process_registrations_keep_mfa_cost_and_owner() {
             "expected one process registration for {module}:{function}/{arity}",
         );
         assert_eq!(matches[0].cost, cost);
-        assert_eq!(matches[0].cost_metadata, explicit(body));
+        assert_explicit(matches[0].cost_metadata, body, "process metadata changed");
 
         let slot = process_table
             .lookup(module, function, arity)

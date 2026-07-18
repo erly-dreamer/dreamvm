@@ -22,6 +22,8 @@ path = "src/main.rs"
 dreamvm = { path = "../dreamvm" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-error = { path = "../dreamvm-error" }
 # Filename-encoding override (+fnl/+fnu/+fna): the boot path installs the
 # resolved encoding so file:native_name_encoding/0 reports it.
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
@@ -240,6 +242,8 @@ zip = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-native = { path = "../dreamvm-native" }
+dreamvm-nif = { path = "../dreamvm-nif" }
+inventory = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # +fnl/+fnu native_name_encoding test: matches on NativeOutcome from the BIF shim.

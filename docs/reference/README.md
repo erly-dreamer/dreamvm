@@ -9,6 +9,7 @@ operational contracts of the current source tree. Start with a
 - [CLI reference](../dreamvm-cli-help.md)
 - [`dream.toml` schema](../dream-toml-schema.md)
 - [VM tuning](../vm-tuning-guide.md)
+- [Native cost declaration census](native-cost-census.md)
 
 ## Compatibility and support
 

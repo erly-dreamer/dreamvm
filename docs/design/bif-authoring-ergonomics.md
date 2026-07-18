@@ -317,6 +317,18 @@ The proposed fix is to stop hand-authoring the typical-case number and
 while keeping the small set of costs that are *contracts* (trap bounds) under
 human control.
 
+Before measurement, `dreamvm inspect native-costs --json` provides the
+read-only declaration census for the exact executable being studied. The CLI
+composition root joins the stateless, process-aware, and environment-aware
+link-time inventories; it does not move cross-inventory ownership into a BIF
+crate. Rows retain source cost shape and spelling, authoring surface, schedule,
+charge owner, package, module path, and conservative calibration disposition.
+The report includes recomputable semantic fingerprints and executable/build
+provenance, rejects same-pole MFA ambiguity, and explicitly lists interpreter
+runtime-intercept and opcode-owned coverage gaps. It invokes no body and has no
+runtime overlay or dispatch effect. This is evidence discovery, not the
+calibrator proposed below.
+
 ### 2.2 Where costs come from -- resolution order
 
 A future overlay would resolve costs at **`BifTable::new`** (the walk over
@@ -495,7 +507,11 @@ never a false alarm on a pinned bound.
 
 ### 2.8 Proposed landing stages
 
-1. **Advisory report first** (proposed `cargo dreamvm calibrate-costs` /
+0. **Declaration census first:** the executable-specific `dreamvm inspect
+   native-costs` report described above is the versioned input-discovery seam. It
+   records declarations and exclusions only; it does not manufacture
+   measurement evidence.
+1. **Calibration report next** (proposed `cargo dreamvm calibrate-costs` /
    `cargo xtask calibrate-costs`): would print, per BIF, measured cost, source
    cost, growing-vs-constant verdict, and the drift warning, then write the
    calibration artifact. It would change nothing at runtime. This stage could

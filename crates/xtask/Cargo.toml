@@ -10,6 +10,7 @@ description = "Repository maintenance commands for the DREAM workspace"
 cargo_metadata = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
+serde_json = { workspace = true }
 digest = { workspace = true }
 # `bif-gap-sweep` reads OTP `.beam` ImpT chunks and compares against the
 # union of DREAM's per-crate BIF registries. xtask is build-time tooling

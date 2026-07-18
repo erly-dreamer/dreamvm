@@ -105,9 +105,16 @@ report work discovered by its single traversal. Charges saturate at `u32::MAX`
 and are drained immediately after dispatch.
 
 `BifCostMetadata` is the cold audit vocabulary attached to registrations. It
-records `CostOrigin`, `ReductionChargeOwner`, and `BifSchedule` as one complete
-value with const constructors and deliberately has no `Default` implementation.
-It is descriptive: runtime accounting does not branch on it.
+records `CostOrigin`, `ReductionChargeOwner`, `BifSchedule`, the authoring
+surface, and the source cost expression's kind and spelling as one value with
+const constructors and deliberately has no `Default` implementation. Manual
+registrations that cannot supply the source evidence are marked legacy and
+incomplete. It is descriptive: runtime accounting does not branch on it.
+
+`BifRegistration` also retains its declaring Cargo package and Rust module path
+so an executable-level census can distinguish linked declarations without
+using function-pointer addresses. Cross-inventory composition belongs to the
+executable composition root, not this foundation crate.
 
 ## Other public types
 
