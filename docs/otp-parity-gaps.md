@@ -31,6 +31,29 @@ unproven -- prove with a differential) · **FEATURE-FLAG** (present, opt-in) ·
 **DEFERRED** (genuine reason, stated) · **OUT-OF-DOMAIN** (durable) ·
 **STALE-DOC** (already parity; a doc says otherwise).
 
+## Working method (per item)
+
+Work items one at a time, following the "Suggested v0.8 order" at the end unless
+evidence changes it. For each:
+
+1. **Confirm against ground truth first.** Read the behaviour in
+   `~/github/erlang/otp/` (pinned 29.0.1) and the current DREAM code before
+   assuming the register's one-liner is complete -- the register condenses a
+   larger audit and a stated reason is never trusted on its face.
+2. **Write the failing differential first** (real `.beam` / escript vs live OTP,
+   `LANG=C.UTF-8`) so the gap is proven before the fix and the fix is proven
+   after. A test that would have passed without the change proves nothing.
+3. **Fix, then `just gate`** (grep the real output; `cargo fmt --check --all` as
+   the terminal step), then commit one cohesive change. Local commits only --
+   never push (the maintainer pushes on their own cadence).
+4. **VERIFY items** may just need the differential: if it passes, the item was
+   already parity -- record that and move on; if it fails, it becomes ADDRESS.
+5. **STALE-DOC items** are doc/comment edits only, no behaviour change.
+
+Track progress by deleting/annotating rows as they land (this is a live register,
+not an archive). A landed ADDRESS item's evidence lives in its differential test
+and commit, not here.
+
 ---
 
 ## ADDRESS -- accidentally-missed or consumer-gated parity to close for v0.8
@@ -127,6 +150,7 @@ observability answer). `(*)` `observer_cli` and deep-debugger inspection below.
 | Custom `-epmd_module Mod` | `dreamvm-node` | Niche custom-registrar feature; **fails loud** (`CustomEpmdModuleUnsupported`), not a silent wrong result. |
 | `min_heap_size` post-GC floor not enforced | `dreamvm-process` | Observable only via GC-timing/`process_info` heap-size edges; behavioural impact tiny. |
 | Backward (N-1) OTP stdlib selection | `backlog.md` | Post-1.0, and about running against *older* OTP -- not a current-pinned-parity gap. |
+| `prim_inet:open/3,4` -> `{error, eafnosupport}` | `dreamvm-bif-inet` | Port-vs-resource impedance: OTP hands back an `is_port`-guarded linked driver port; a resource-returning shim wouldn't be a usable handle. High-level `gen_tcp`/`gen_udp`/`inet` paths are shadowed natively, so direct callers are rare. Genuine design reason, not consumer-gating. |
 
 ## OUT-OF-DOMAIN -- durable boundaries
 
