@@ -26,9 +26,10 @@
 //! compile-pipeline change recompiles the fixtures and updates provenance.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use digest::Digest;
 use sha2::Sha256;
@@ -105,16 +106,34 @@ pub fn cmd_gen_fixtures(force: bool) -> Result<(), String> {
     let workspace_root = workspace_root()?;
     let otp_version = read_pinned_otp_version(&workspace_root)?;
 
+    // Every location is attempted even if an earlier one reports a compile
+    // failure: one flaky fixture must not stop the rest of the sweep from
+    // regenerating cleanly. Failures are collected and reported together at
+    // the end, after every location has had a chance to run.
     let mut compiled_total = 0usize;
+    let mut location_failures: Vec<String> = Vec::new();
     for loc in fixture_locations(&workspace_root) {
-        compiled_total += gen_one_location(&loc, &workspace_root, &otp_version, force)?;
+        match gen_one_location(&loc, &workspace_root, &otp_version, force) {
+            Ok(compiled) => compiled_total += compiled,
+            Err(e) => location_failures.push(e),
+        }
     }
 
     let elapsed = start.elapsed().as_secs_f32();
     eprintln!(
         "gen-fixtures: {compiled_total} fixture(s) regenerated against OTP {otp_version} in {elapsed:.1}s"
     );
-    Ok(())
+
+    if location_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "gen-fixtures: {} location(s) had unrecovered compile failures \
+             (already-succeeded fixtures elsewhere in the sweep were still written):\n\n{}",
+            location_failures.len(),
+            location_failures.join("\n\n")
+        ))
+    }
 }
 
 fn gen_one_location(
@@ -266,22 +285,37 @@ fn gen_one_location(
     // tripping any trigger (found the day a sibling source change recompiled a
     // crate and rewrote three untouched fixtures).
     let need_compile = force || hashes_changed || otp_changed || pipeline_changed;
-    let provenance_stale = need_compile;
 
     let mut compiled = 0usize;
+    // Sources that failed to compile even after retrying transient errors.
+    // Their committed `.beam` is left exactly as it was -- `compile_erl`
+    // never touches `dest_beam` until the replacement is fully built, so a
+    // failed source simply carries forward its existing bytes untouched.
+    let mut failed: Vec<(String, String)> = Vec::new();
     if need_compile {
         // Recompile every .erl source because either the OTP compiler changed
         // (otp_changed) or at least one source hash changed. When sources are
         // identical and OTP is unchanged, skip compilation entirely, which
-        // makes a no-op gen-fixtures run produce zero git diff.
+        // makes a no-op gen-fixtures run produce zero git diff. A single
+        // source's failure does not stop the rest of the location from
+        // compiling -- it is recorded and the loop continues.
         for source in &erl_sources {
             let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
             eprintln!(
                 "gen-fixtures [{label}]: compiling {stem}.erl ...",
                 label = loc.label
             );
-            compile_erl(source, &loc.sources_dir, &loc.fixtures_dir)?;
-            compiled += 1;
+            match compile_erl_with_retry(source, &loc.sources_dir, &loc.fixtures_dir) {
+                Ok(()) => compiled += 1,
+                Err(e) => {
+                    eprintln!(
+                        "gen-fixtures [{label}]: {stem}.erl failed to compile; \
+                         its committed .beam is left untouched: {e}",
+                        label = loc.label
+                    );
+                    failed.push((stem.to_string(), e));
+                }
+            }
         }
     } else {
         eprintln!(
@@ -289,6 +323,14 @@ fn gen_one_location(
             label = loc.label
         );
     }
+
+    // Only bless provenance when every source in this location compiled.
+    // Writing provenance for a location with a failed source would record
+    // the CURRENT source hash against a `.beam` that still holds the OLD
+    // bytes (the failed source was never touched), silently claiming the
+    // fixture is current when it is stale. Leaving provenance alone means
+    // the next `gen-fixtures` run sees "hashes changed" again and retries.
+    let provenance_stale = need_compile && failed.is_empty();
 
     if provenance_stale {
         let git_commit = current_commit;
@@ -330,6 +372,12 @@ fn gen_one_location(
             "gen-fixtures [{label}]: provenance updated ({reason})",
             label = loc.label
         );
+    } else if need_compile {
+        eprintln!(
+            "gen-fixtures [{label}]: provenance left as-is ({} fixture(s) failed to compile)",
+            failed.len(),
+            label = loc.label
+        );
     } else {
         eprintln!(
             "gen-fixtures [{label}]: provenance unchanged (sources and OTP match)",
@@ -337,7 +385,22 @@ fn gen_one_location(
         );
     }
 
-    Ok(compiled)
+    if failed.is_empty() {
+        Ok(compiled)
+    } else {
+        let details = failed
+            .iter()
+            .map(|(stem, e)| format!("  {stem}.erl: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Err(format!(
+            "gen-fixtures [{}]: {} fixture(s) failed to compile (committed .beam files left \
+             untouched; {} other fixture(s) in this location compiled and were written):\n{details}",
+            loc.label,
+            failed.len(),
+            compiled
+        ))
+    }
 }
 
 /// Compute the SHA-256 of a file's bytes and return it as a lowercase hex string.
@@ -808,19 +871,102 @@ fn compile_pipeline_fingerprint() -> String {
     )
 }
 
-/// Compile a single `.erl` file into `out_dir` via `mise exec -- erlc`.
+/// Attempts a single fixture compile may make before giving up. Only a
+/// transient `mise exec -- erlc` spawn failure (the process could not even be
+/// launched -- observed under host load) is retried; a real compiler error is
+/// reported on the first attempt, since retrying will not fix a syntax error.
+const MAX_COMPILE_ATTEMPTS: u32 = 3;
+
+/// True when `err` (a [`compile_erl`] error string) is a transient spawn
+/// failure rather than a genuine `erlc` diagnostic. Matches the two
+/// `"spawning erlc"` formats produced when [`Command::output`] itself fails
+/// (process could not be launched), as distinct from `erlc` launching fine
+/// and reporting a compile error.
+fn is_transient_spawn_failure(err: &str) -> bool {
+    err.contains("spawning erlc")
+}
+
+/// [`compile_erl`], retrying a bounded number of times when the failure looks
+/// like a transient `mise exec -- erlc` spawn error. Used by `gen-fixtures`
+/// so one flaky invocation does not sacrifice an otherwise-healthy fixture.
+fn compile_erl_with_retry(
+    source_path: &Path,
+    sources_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    for attempt in 1..=MAX_COMPILE_ATTEMPTS {
+        match compile_erl(source_path, sources_dir, out_dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < MAX_COMPILE_ATTEMPTS && is_transient_spawn_failure(&e) => {
+                eprintln!(
+                    "gen-fixtures: transient erlc spawn failure for {} \
+                     (attempt {attempt}/{MAX_COMPILE_ATTEMPTS}), retrying: {e}",
+                    source_path.display()
+                );
+                std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the loop always returns on its final attempt")
+}
+
+/// Move `src` (freshly compiled, e.g. into a scratch tempdir) to `dest` via a
+/// same-directory temp file plus an atomic rename, so a crash or transient
+/// failure partway through never leaves `dest` deleted or half-written.
+/// `dest`'s previous bytes, if any, are untouched until the rename succeeds --
+/// there is no window where `dest` is missing or truncated.
+///
+/// The temp file is created in `dest`'s own directory (not `src`'s) so the
+/// final rename is guaranteed same-filesystem and therefore atomic; renaming
+/// straight from `src` would risk an EXDEV cross-device error if `src` lives
+/// on a different filesystem (e.g. `TMPDIR` outside the fixtures tree).
+fn atomic_place_beam(src: &Path, dest: &Path) -> Result<(), String> {
+    let out_dir = dest
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", dest.display()))?;
+    let bytes = std::fs::read(src).map_err(|e| format!("reading {}: {e}", src.display()))?;
+
+    let mut staged = tempfile::NamedTempFile::new_in(out_dir)
+        .map_err(|e| format!("creating swap tempfile in {}: {e}", out_dir.display()))?;
+    staged
+        .write_all(&bytes)
+        .and_then(|()| staged.flush())
+        .map_err(|e| format!("writing swap tempfile for {}: {e}", dest.display()))?;
+
+    staged
+        .persist(dest)
+        .map_err(|e| format!("swapping {} into place: {}", dest.display(), e.error))?;
+    Ok(())
+}
+
+/// Compile a single `.erl` file, landing its `.beam` in `out_dir` via
+/// `mise exec -- erlc`.
 ///
 /// The compilation is run with `sources_dir` as the working directory so
 /// that the source path passed to erlc is a simple filename, which keeps
-/// error messages clean.
+/// error messages clean. `erlc` itself is always pointed at a scratch
+/// tempdir, never at `out_dir` directly -- the result is placed into
+/// `out_dir` only via [`atomic_place_beam`], so a committed fixture is never
+/// deleted, truncated, or partially overwritten by a failed or interrupted
+/// compile.
 ///
 /// Determinism is enforced via the shared [`ERLC_FIXTURE_OPTS`] flags and the
 /// [`ERLC_SCRUBBED_ENV`] environment scrub -- both fingerprinted into provenance
-/// by [`compile_pipeline_fingerprint`].
+/// by [`compile_pipeline_fingerprint`]. `+deterministic` also means the bytes
+/// erlc produces do not depend on which directory it was told to write into,
+/// so routing through a tempdir changes nothing about the compiled output.
 fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let file_name = source_path
         .file_name()
         .ok_or_else(|| format!("source has no filename: {}", source_path.display()))?;
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("source has no stem: {}", source_path.display()))?;
+
+    let tmp = tempfile::tempdir()
+        .map_err(|e| format!("creating tempdir for {}: {e}", source_path.display()))?;
 
     let mut cmd = Command::new("mise");
     cmd.arg("exec")
@@ -828,7 +974,7 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
         .arg("erlc")
         .args(ERLC_FIXTURE_OPTS)
         .arg("-o")
-        .arg(out_dir)
+        .arg(tmp.path())
         .arg(file_name)
         .current_dir(sources_dir);
     for var in ERLC_SCRUBBED_ENV {
@@ -855,13 +1001,16 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
             stderr.trim()
         ));
     }
-    Ok(())
+
+    let tmp_beam = tmp.path().join(format!("{stem}.beam"));
+    let dest_beam = out_dir.join(format!("{stem}.beam"));
+    atomic_place_beam(&tmp_beam, &dest_beam)
 }
 
 /// Compile a `.erl` file whose `-module(Name)` declaration does not match the
 /// file stem. Copies the source to a temp file named `<module_name>.erl`,
-/// compiles it there, then renames the output to `<original_stem>.beam` in
-/// `out_dir`.
+/// compiles it there, then places the output as `<original_stem>.beam` in
+/// `out_dir` via [`atomic_place_beam`].
 ///
 /// Versioned fixtures use this when two `.beam` files must declare the same
 /// module while retaining distinct fixture names on disk.
@@ -928,15 +1077,15 @@ fn compile_erl_with_mismatched_module(
         ));
     }
 
-    // Copy `<module_name>.beam` from the temp dir to `<original_stem>.beam` in
-    // out_dir. Use copy+remove rather than rename because /tmp may be on a
-    // different filesystem (EXDEV / cross-device link error).
+    // `<module_name>.beam` sits in the tempdir; place it as
+    // `<original_stem>.beam` in out_dir. atomic_place_beam handles both the
+    // cross-filesystem rename hazard (tmp may be on a different filesystem
+    // than out_dir, e.g. TMPDIR outside the fixtures tree) and crash-safety
+    // (dest_beam is never truncated or deleted before the replacement is
+    // fully staged).
     let tmp_beam = tmp.path().join(format!("{module_name}.beam"));
     let dest_beam = out_dir.join(format!("{original_stem}.beam"));
-    std::fs::copy(&tmp_beam, &dest_beam)
-        .map_err(|e| format!("copying {tmp_beam:?} -> {dest_beam:?}: {e}"))?;
-
-    Ok(())
+    atomic_place_beam(&tmp_beam, &dest_beam)
 }
 
 /// Extract the module name from `-module(Name).` in Erlang source text.
@@ -2351,6 +2500,151 @@ arith     = \"cafebabe\"\n\
                 "new-recipe-hash",
             )
             .is_ok()
+        );
+    }
+
+    /// Happy path: `atomic_place_beam` lands the source bytes at `dest` when
+    /// `dest` does not exist yet (the common case for a brand-new fixture).
+    #[test]
+    fn atomic_place_beam_creates_a_new_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("staged.beam");
+        let dest = dir.path().join("fresh.beam");
+        std::fs::write(&src, b"new beam bytes").expect("write src");
+
+        atomic_place_beam(&src, &dest).expect("placing a new destination must succeed");
+
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"new beam bytes");
+    }
+
+    /// Crash-safety invariant: if the source can't be read, `atomic_place_beam`
+    /// fails before ever touching `dest`, so a tracked fixture's existing
+    /// bytes survive a failed swap untouched. This is the guarantee that
+    /// replaces the previous copy-that-truncates-on-open behavior.
+    #[test]
+    fn atomic_place_beam_leaves_existing_destination_untouched_on_missing_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("does-not-exist.beam");
+        let dest = dir.path().join("committed.beam");
+        std::fs::write(&dest, b"committed beam bytes").expect("write dest");
+
+        let result = atomic_place_beam(&src, &dest);
+
+        assert!(
+            result.is_err(),
+            "a missing source must be reported as an error"
+        );
+        assert_eq!(
+            std::fs::read(&dest).expect("read dest"),
+            b"committed beam bytes",
+            "a failed swap must never mutate the existing destination"
+        );
+    }
+
+    /// A successful swap fully replaces stale destination bytes -- the normal
+    /// recompile-and-update case.
+    #[test]
+    fn atomic_place_beam_replaces_stale_destination_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("staged.beam");
+        let dest = dir.path().join("committed.beam");
+        std::fs::write(&src, b"fresh bytes").expect("write src");
+        std::fs::write(&dest, b"stale bytes").expect("write dest");
+
+        atomic_place_beam(&src, &dest).expect("swap must succeed");
+
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"fresh bytes");
+    }
+
+    /// `compile_erl_with_retry` classifies a spawn failure (the process could
+    /// not even be launched) as transient and retries on it.
+    #[test]
+    fn transient_spawn_failure_is_recognized() {
+        let spawn_err = "spawning erlc for foo.erl: No such file or directory (os error 2)";
+        let compile_err = "erlc failed for foo.erl:\nfoo.erl:3: syntax error before: '.'";
+
+        assert!(is_transient_spawn_failure(spawn_err));
+        assert!(!is_transient_spawn_failure(compile_err));
+    }
+
+    /// End-to-end crash-safety invariant against the real `erlc`: one broken
+    /// source in a location must not corrupt its committed `.beam`, must not
+    /// stop the location's other sources from compiling, and must not bless
+    /// stale provenance for the location.
+    ///
+    /// Needs the `mise`-pinned OTP toolchain, so this is `#[ignore]`d like
+    /// the rest of the toolchain-dependent suite; run explicitly with
+    /// `cargo test -p xtask -- --ignored gen_one_location_survives_a_single_broken_source`.
+    #[test]
+    #[ignore = "needs the mise-pinned OTP toolchain (erlc)"]
+    fn gen_one_location_survives_a_single_broken_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources_dir = dir.path().join("sources");
+        let fixtures_dir = dir.path().join("fixtures");
+        std::fs::create_dir(&sources_dir).expect("sources dir");
+        std::fs::create_dir(&fixtures_dir).expect("fixtures dir");
+
+        std::fs::write(
+            sources_dir.join("good_one.erl"),
+            b"-module(good_one).\n-export([go/0]).\ngo() -> ok.\n",
+        )
+        .expect("write good_one.erl");
+        std::fs::write(
+            sources_dir.join("good_two.erl"),
+            b"-module(good_two).\n-export([go/0]).\ngo() -> ok.\n",
+        )
+        .expect("write good_two.erl");
+        std::fs::write(
+            sources_dir.join("broken.erl"),
+            b"-module(broken).\nthis is not valid erlang.\n",
+        )
+        .expect("write broken.erl");
+
+        // Seed a "committed" .beam for the broken source. This must survive
+        // the run byte-for-byte -- it stands in for a tracked fixture that a
+        // transient or genuine compile failure must never delete or truncate.
+        std::fs::write(
+            fixtures_dir.join("broken.beam"),
+            b"PRE-EXISTING COMMITTED BYTES",
+        )
+        .expect("seed committed beam");
+
+        let loc = FixtureLocation {
+            label: "scratch",
+            sources_dir,
+            fixtures_dir: fixtures_dir.clone(),
+        };
+        let workspace_root = workspace_root().expect("workspace root");
+        let otp_version = read_pinned_otp_version(&workspace_root).expect("pinned OTP version");
+
+        let err = gen_one_location(&loc, &workspace_root, &otp_version, true)
+            .expect_err("a broken source must be reported, not silently swallowed");
+
+        assert!(
+            err.contains("broken.erl"),
+            "error must name the failed fixture: {err}"
+        );
+        assert!(
+            err.contains("2 other"),
+            "error must note the other fixtures that still compiled: {err}"
+        );
+
+        assert_eq!(
+            std::fs::read(fixtures_dir.join("broken.beam")).expect("read broken.beam"),
+            b"PRE-EXISTING COMMITTED BYTES",
+            "a broken source must leave its committed .beam completely untouched"
+        );
+        assert!(
+            fixtures_dir.join("good_one.beam").exists(),
+            "a sibling source's failure must not stop good_one from compiling"
+        );
+        assert!(
+            fixtures_dir.join("good_two.beam").exists(),
+            "a sibling source's failure must not stop good_two from compiling"
+        );
+        assert!(
+            !fixtures_dir.join(".provenance.toml").exists(),
+            "a partial failure must not bless provenance for the location"
         );
     }
 }
