@@ -385,20 +385,30 @@ promotion execute under one higher-ranked call lifetime. The promoted result
 is lifetime-independent, so safe Rust prevents `Env<'call>`, `Term<'call>`,
 `Binary<'call>`, or a decoder borrow from escaping arena destruction.
 
-The implementation still owes proofs for stable handles while the arena grows,
-zero-copy input backing, panic cleanup, final-result ownership, and the dirty
-lane's thread movement and `Send`/`Sync` posture. This roadmap deliberately
-does not promise a chunk size, pointer layout, or unsafe implementation. The
-safe representation must be proven before the public types ship.
+The private foundation pins and proves the safe representation before the
+public types ship. It uses fixed-size chunks of `OnceLock<Term>` roots joined
+by append-only `OnceLock<Box<Chunk>>` links. Owned input or constructed roots
+move into the cells; growth therefore neither invalidates handles nor rebuilds
+binary, list, map, or other term backing. A higher-ranked scope driver supplies
+an invariant per-call brand, and a branded completion sink records only the
+selected root location. Once the body ends, consuming the arena moves that
+root into the lifetime-independent result without cloning it. Unselected roots
+drop on normal completion or panic. The private arena family is `!Send` and
+`!Sync`, preserving `dreamvm_term::Term`'s scheduler-local contract; an
+eventual dirty call creates and destroys its arena inside the worker. No
+`unsafe` or raw-pointer ownership step is involved. This is a foundation
+contract only: the public `Term`, codec traits, generated conversion path, and
+dirty integration remain work below.
 
 Three connected decisions remain:
 
-**(a) The `Term<'call>` handle and call arena.** Source compatibility needs the
-shim's `Term` to take a lifetime parameter and remain `Copy`. All term-producing
-APIs must root their result in the same arena, and final promotion must retain
-the returned term without retaining the call context. Borrowing decoders such
-as `Binary<'call>` must continue to alias the incoming call-slot backing rather
-than cloning every input merely to simplify the implementation.
+**(a) The `Term<'call>` handle and call arena.** The private representation is
+decided as above. Source compatibility still needs the shim's public `Term` to
+take a lifetime parameter and remain `Copy`. All term-producing APIs must root
+their result in the same arena, and final promotion uses the completion sink
+without retaining the call context. Borrowing decoders such as `Binary<'call>`
+must continue to alias the rooted input backing rather than cloning every
+input merely to simplify the implementation.
 
 **(b) `Env` and its verbs.** The first bounded increment has landed independently
 of (a): `#[nif]` recognizes `Env` only in the first Rust parameter, excludes it

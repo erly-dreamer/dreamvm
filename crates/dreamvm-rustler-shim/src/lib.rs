@@ -37,6 +37,9 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
+#[allow(dead_code)] // Private foundation; the public codec bridge is a later slice.
+mod call_arena;
+
 pub use dreamvm_rustler_macros::{init, nif};
 pub use dreamvm_term::Term;
 

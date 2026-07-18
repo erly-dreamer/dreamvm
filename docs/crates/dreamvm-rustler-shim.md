@@ -159,12 +159,39 @@ proof, not a forced mapping):
   is a safe call-scoped arena that owns incoming and constructed DREAM terms;
   Rustler's invariant `Term<'call>` is a `Copy`, call-bound handle into that
   storage, not an owned DREAM term with a decorative phantom lifetime.
-  Construction, decode, the user body, error encoding, and final promotion use
-  one call lifetime, and safe Rust must prevent handles and borrows escaping
-  arena destruction. Primitive/`String`/`Vec`/tuple/`Bytes` values already
-  satisfy DREAM's codec, so they work today; a bespoke `impl Encoder for
-  MyStruct` does not. Rustler-specific coercions and wire semantics belong in
-  shim-local `Encoder`/`Decoder` implementations and generated glue;
+
+  The representation is pinned before the public bridge depends on it. The
+  arena is an append-only chain of fixed-size chunks. Each chunk contains
+  `OnceLock<dreamvm_term::Term>` roots and one
+  `OnceLock<Box<next chunk>>` link. Moving a term into an unset root gives it a
+  stable address while later roots and chunks are appended. The arena does not
+  rebuild the term graph: incoming and newly constructed owned roots move into
+  their cells, so the binary, list, map, and other backing selected by
+  `dreamvm-term` remains shared exactly as it was on entry. No raw pointer or
+  `unsafe` operation participates in this ownership proof.
+
+  A higher-ranked scope driver creates a fresh invariant brand for each call.
+  Only that branded scope can create copyable handles, and the driver's return
+  type cannot mention the brand. A branded completion sink may select one
+  handle by its root location; after the higher-ranked body ends, the driver
+  consumes the arena and moves that root into a lifetime-independent result.
+  It does not clone the completed graph. All other roots drop normally,
+  including during panic unwinding. Cloned scope values retain the same call
+  identity; a fresh or nested driver has a different identity.
+
+  The arena, scope, handles, and completion sink are deliberately `!Send` and
+  `!Sync`. A raw `dreamvm_term::Term` is process-local, and the call foundation
+  must not weaken that boundary. A promoted raw term therefore remains
+  scheduler-thread-local; a later integration that needs a thread handoff must
+  use DREAM's detached ownership boundary rather than making the arena
+  transferable. Dirty lowering constructs and consumes its eventual arena
+  inside the dirty worker, never before the handoff. Construction, decode, the
+  user body, error encoding, and final promotion will use one call lifetime,
+  and safe Rust prevents handles and borrows escaping arena destruction.
+  Primitive/`String`/`Vec`/tuple/`Bytes` values already satisfy DREAM's codec,
+  so they work today; a bespoke `impl Encoder for MyStruct` does not.
+  Rustler-specific coercions and wire semantics belong in shim-local
+  `Encoder`/`Decoder` implementations and generated glue;
   [`dreamvm-nif`](dreamvm-nif.md) remains the native SDK codec and is not
   changed globally to emulate Rustler. The full analysis is in the
   [completion roadmap](../rust-interop/18-rustler-shim-roadmap.md).
