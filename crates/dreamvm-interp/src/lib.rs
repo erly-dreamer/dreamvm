@@ -29952,6 +29952,12 @@ fn build_stacktrace_term(
 
     // Helper: emit one {M, F, A, Loc} tuple for the given module + ip.
     //
+    // `ip` names the frame's function (MFA resolution). `line_ip` is the ip the
+    // `{file, line}` location is resolved against -- SEPARATE from `ip` because
+    // a return-address (caller) frame must attribute its LINE to the call site,
+    // one code unit before the saved return address (see the return-frame walk
+    // below). For the top raise-site frame the two coincide.
+    //
     // `args_override`, when `Some`, replaces the arity slot with the
     // materialised error/2 argument list (top frame only).
     //
@@ -29970,6 +29976,7 @@ fn build_stacktrace_term(
     // (`+slim`) resolve to `None`, leaving the OTP-faithful no-location slot.
     let push_frame = |m: &DreamModule,
                       ip: usize,
+                      line_ip: usize,
                       args_override: Option<&Term>,
                       extra_proplist: Option<Term>,
                       frames: &mut Vec<Term>| {
@@ -29996,7 +30003,7 @@ fn build_stacktrace_term(
                 _ => Term::int(func.arity as i64),
             };
             let base_loc = extra_proplist.unwrap_or(Term::nil());
-            let info_term = prepend_file_line(m, ip, base_loc);
+            let info_term = prepend_file_line(m, line_ip, base_loc);
             frames.push(Term::tuple(vec![
                 mod_term,
                 fun_term,
@@ -30062,8 +30069,12 @@ fn build_stacktrace_term(
     // does NOT list the tail-caller (the synthesised callee MFA above is the
     // new innermost frame). Skip the live raise-site frame in that case.
     if !omit_raise_site_frame {
+        // Top (raise-site) frame: the live `ip` is the faulting instruction
+        // itself, so the line lookup uses it directly -- no call-site
+        // adjustment. Mirrors OTP building the top frame from `s->pc` as-is.
         push_frame(
             cur_module,
+            cur_ip,
             cur_ip,
             raise_site_args,
             raise_site_extra,
@@ -30091,7 +30102,28 @@ fn build_stacktrace_term(
                 }
             }
         };
-        push_frame(m, ret_frame.return_ip, None, None, &mut frames);
+        // Return-address (caller) frame: `return_ip` is the instruction AFTER
+        // the non-tail call, but source-line info is associated with the call
+        // itself. Resolving the line at the raw `return_ip` attributes the
+        // frame to whatever line follows the call -- frequently the next source
+        // line (an off-by-one visible in every multi-frame stacktrace).
+        // Look the line up one code unit earlier, at the call site, matching
+        // OTP `gather_stacktrace` (`beam_common.c`), which decrements each saved
+        // continuation pointer before its line lookup (`- 1` byte in BEAMASM /
+        // `- sizeof(UWord)` in the threaded interpreter). MFA resolution still
+        // uses the raw `return_ip` so the `function_at_ip` FuncInfo-boundary
+        // fast path is untouched. `saturating_sub` is defensive: a real return
+        // ip is always past its function entry, and the apply-fun / tail-trace
+        // sentinels (`usize::MAX`) resolve to `None` either way.
+        let call_site_ip = ret_frame.return_ip.saturating_sub(1);
+        push_frame(
+            m,
+            ret_frame.return_ip,
+            call_site_ip,
+            None,
+            None,
+            &mut frames,
+        );
     }
 
     // A boot-rooted process (escript / -eval / -run) bottoms its stack out in
