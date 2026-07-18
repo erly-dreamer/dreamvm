@@ -441,6 +441,14 @@ first, and then rebuild DREAM against the result.
   sitting in the PortTable's pending queue from a concurrent port death
   (demonitor-AFTER-death race) isn't scavenged from that queue; flush-before-death
   (the common case) is exact. Both are `dreamvm-port`-scoped.
+- **`close` should honor `SO_LINGER {true,0}` (send RST).** A socket set with
+  `{linger, {true, 0}}` should send a TCP RST on `close`, not a graceful FIN.
+  DREAM's classic close goes through tokio's split write-half, which sends a FIN
+  on drop and ignores the linger option -- so a DREAM-to-DREAM escript can't force
+  a client RST (which is why the `econnreset` recv-reason proof is a unit test
+  driving a raw `socket2` peer, not an escript differential). `dreamvm-bif-inet`
+  scope doc documents it. Fix: honor `SO_LINGER` at close (e.g. `std::net`/`socket2`
+  setsockopt + a hard close path) so RST-on-close is observable.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
