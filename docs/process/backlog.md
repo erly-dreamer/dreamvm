@@ -237,15 +237,6 @@ alone.
   classify plain user sends separately from timers, signals, and monitors.
 - Re-profile the sieve `tagged::view` share before assigning work. Earlier
   type-chunk consumers measured no benefit.
-- Do not re-chase the ETS ordered `next`/`prev` `OrderedKey::detach` hoist.
-  Measured null: hoisting `detach` out of the per-shard `filter_map` is
-  int `-0.97%` / compound-key `-0.92%` instructions:u, at the noise floor. The
-  audit's "16x" was the detach *count* reduction (16 shards to 1) misread as an
-  op speedup; `next()` is dominated by 16 `RwLock` acquisitions plus 16
-  `BTreeMap` range descents, not `detach`, and for integer keys `detach` is
-  ~equal to `OrderedKey::clone`. The default single-`BTree` ordered_set (no
-  `read_concurrency`) gets exactly zero. Differential coverage exists at
-  `crates/dreamvm-ets/tests/oracle.rs:379/431/462` for a future toucher.
 - Establish report-first throughput and conversion floors for the Rust crypto,
   jiffy, and zstd NIF replacements. Compare crypto to OTP's C NIFs, jiffy to
   OTP jiffy, and zstd to its C reference; assert zero allocations for borrowed
