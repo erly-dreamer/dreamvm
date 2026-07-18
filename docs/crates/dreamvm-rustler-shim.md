@@ -64,7 +64,18 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 - `Binary<'a>` -- `repr(transparent)` over `&'a [u8]`, zero-copy, `DecodeRef`;
   derefs to `[u8]`. The visible lifetime makes `#[bif]` decode it as a borrow.
 - `OwnedBinary` -- owned BEAM binary over `dreamvm-nif::Bytes`, `Encode`.
-- `Term` (re-export), `NifResult<T> = Result<T, Exception>`.
+- `Term` (re-export), `NifResult<T> = Result<T, Error>`.
+- `Error` -- all five Rustler variants. `#[bif]`'s error arm is now
+  `.into()`-converted (additive: `Exception: Into<Exception>` is the identity),
+  and `Error: From -> Exception`, so a `NifResult` flows straight through. The
+  **raise** variants are faithful: `BadArg -> error:badarg`,
+  `RaiseAtom(a) -> error:a`, `RaiseTerm(t) -> error:Term`. The **return**
+  variants (`Atom`, `Term`) are a documented divergence -- Rustler *returns* the
+  atom / `{error, t}`, but DREAM cannot return from an `Err` arm, so the shim
+  raises a loud, self-labelled `error:{rustler_shim_return_error, Value}` rather
+  than silently converting a return into a raise. Use `Ok({error, reason})` for
+  the return convention (byte-identical on both runtimes). `RaiseTerm`/`Term`
+  box a DREAM `Encode` value (env-free), not Rustler's env-threaded `Encoder`.
 - Primitives / `Vec<T>` / `String` / tuples pass straight through DREAM's own
   `Encode`/`Decode`; the shim adds no types for them.
 
@@ -72,11 +83,14 @@ Deferred (not needed by the common profile; each needs a design pass, not a
 forced mapping):
 
 - `Env<'a>` and call-scoped verbs -- would map onto DREAM's `EnvOps`.
-- A Rustler-shaped `Error` enum + `Encoder`/`Decoder` traits. Rustler's
-  `Encoder::encode(&self, Env) -> Term` and `Result`-error-to-raise do not
-  forward 1:1 to DREAM's builder-based `Encode`/`Decode` and its
-  `Exception`-typed raise arm; a clean mapping needs either `Error = Exception`
-  or a `.into()` on `#[bif]`'s error arm.
+- The env-threaded `Encoder`/`Decoder` traits for *custom struct* (de)coding.
+  Rustler's `Encoder::encode(&self, Env) -> Term` and owned-`Term`
+  `Decoder::decode` do not forward 1:1 to DREAM's builder-based `Encode` /
+  `TermRef`-based `DecodeRef`; a clean mapping needs the shim's `Env` to wrap a
+  `TermBuilder`. Primitive/`String`/`Vec`/tuple/`Bytes` values already satisfy
+  `Encode`, so they work today; a bespoke `impl Encoder for MyStruct` does not.
+- Fully faithful return-shaped `Error::Atom` / `Error::Term` (needs the `#[bif]`
+  `Err` arm to be able to produce a *return*, a macro-level change).
 - `Atom`, resource-free helpers.
 
 ## Non-goals (ADR 0025)

@@ -1345,11 +1345,19 @@ fn build_shim_fn(
     //   - `Result<Term, Exception>` (is_result = true, normal): `Ok(t)` ->
     //     `Return(t)`, `Err(e)` -> `Except(e)`.
     //   - bare `Term` (is_result = false): `Return(t)`.
+    // The `Err` arm is `.into()`-converted to `Exception`, so any error type
+    // that is `Into<Exception>` works, not only `Exception` itself. This is
+    // additive: `Exception: Into<Exception>` is the identity conversion, so
+    // existing `Result<T, Exception>` bodies are unchanged. It is what lets a
+    // Rustler NIF's `Result<T, rustler::Error>` compile against the shim (whose
+    // `Error` implements `From<Error> for Exception`).
     let inner_call = if is_native_outcome {
         quote! {
             match #raw_call {
                 ::std::result::Result::Ok(__outcome) => __outcome,
-                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                ::std::result::Result::Err(__exc) => {
+                    ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                }
             }
         }
     } else if is_result {
@@ -1359,14 +1367,18 @@ fn build_shim_fn(
                     ::std::result::Result::Ok(__value) => ::dreamvm_error::NativeOutcome::Return(
                         ::dreamvm_nif::encode_owned_to_term(__value),
                     ),
-                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                    ::std::result::Result::Err(__exc) => {
+                        ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                    }
                 }
             }
         } else {
             quote! {
                 match #raw_call {
                     ::std::result::Result::Ok(__term) => ::dreamvm_error::NativeOutcome::Return(__term),
-                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                    ::std::result::Result::Err(__exc) => {
+                        ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                    }
                 }
             }
         }
@@ -1476,11 +1488,19 @@ fn build_env_shim_fn(
             #( #erlang_param_names, )*
         )
     };
+    // The `Err` arm is `.into()`-converted to `Exception`, so any error type
+    // that is `Into<Exception>` works, not only `Exception` itself. This is
+    // additive: `Exception: Into<Exception>` is the identity conversion, so
+    // existing `Result<T, Exception>` bodies are unchanged. It is what lets a
+    // Rustler NIF's `Result<T, rustler::Error>` compile against the shim (whose
+    // `Error` implements `From<Error> for Exception`).
     let inner_call = if is_native_outcome {
         quote! {
             match #raw_call {
                 ::std::result::Result::Ok(__outcome) => __outcome,
-                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                ::std::result::Result::Err(__exc) => {
+                    ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                }
             }
         }
     } else if is_result {
@@ -1490,14 +1510,18 @@ fn build_env_shim_fn(
                     ::std::result::Result::Ok(__value) => ::dreamvm_error::NativeOutcome::Return(
                         ::dreamvm_nif::encode_owned_to_term(__value),
                     ),
-                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                    ::std::result::Result::Err(__exc) => {
+                        ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                    }
                 }
             }
         } else {
             quote! {
                 match #raw_call {
                     ::std::result::Result::Ok(__term) => ::dreamvm_error::NativeOutcome::Return(__term),
-                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                    ::std::result::Result::Err(__exc) => {
+                        ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__exc))
+                    }
                 }
             }
         }
