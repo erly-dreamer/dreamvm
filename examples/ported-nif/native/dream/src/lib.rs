@@ -28,6 +28,16 @@ register_nif_interception! {
         ECHO_PID_BIF,
         ECHO_REF_BIF,
         ECHO_TERM_BIF,
+        CUSTOM_CODEC_BIF,
+        ALIAS_TERM_BIF,
+        ERROR_BADARG_BIF,
+        ERROR_ATOM_BIF,
+        ERROR_RAISE_ATOM_BIF,
+        ERROR_RAISE_TERM_BIF,
+        ERROR_TERM_BIF,
+        SELECTED_RETURN_BIF,
+        PANIC_DECODE_BIF,
+        PANIC_ENCODE_BIF,
         PANIC_WITH_TERM_BIF,
     ],
     load: already_loaded,
@@ -163,6 +173,60 @@ fn echo_ref(r: Ref) -> Ref {
 #[bif]
 fn echo_term(term: Term) -> Term {
     term
+}
+
+#[bif]
+fn custom_codec(value: i64) -> i64 {
+    value + 1
+}
+
+#[bif]
+fn alias_term(term: Term) -> Term {
+    term
+}
+
+#[bif]
+fn error_badarg() -> Result<Term, Exception> {
+    Err(Exception::badarg())
+}
+
+#[bif]
+fn error_atom() -> Term {
+    Term::atom(atom("semantic_atom"))
+}
+
+#[bif]
+fn error_raise_atom() -> Result<Term, Exception> {
+    Err(Exception::error(Term::atom(atom("semantic_raise"))))
+}
+
+#[bif]
+fn error_raise_term() -> Result<Term, Exception> {
+    Err(Exception::error(Term::int(77)))
+}
+
+#[bif]
+fn error_term() -> (Atom, i64) {
+    (atom("error"), 88)
+}
+
+#[bif]
+fn selected_return(term: Term, fail: bool) -> Term {
+    if fail {
+        Term::atom(atom("selected_error"))
+    } else {
+        term
+    }
+}
+
+#[bif]
+fn panic_decode(_term: Term) -> Result<i64, Exception> {
+    Err(Exception::error(Term::atom(atom("nif_panicked"))))
+}
+
+#[bif]
+fn panic_encode() -> Result<i64, Exception> {
+    Err(Exception::error(Term::atom(atom("nif_panicked"))))
 }
 
 #[bif]

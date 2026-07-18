@@ -10,5 +10,14 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.pass("tests/ui/nif/name_precedence.rs");
     tests.pass("tests/ui/nif/env_first.rs");
     tests.pass("tests/ui/nif/term_normal.rs");
-    tests.compile_fail("tests/ui/nif/invalid_*.rs");
+    tests.pass("tests/ui/nif/semantic_returns.rs");
+    tests.compile_fail("tests/ui/nif/invalid_control_name.rs");
+    tests.compile_fail("tests/ui/nif/invalid_default_name.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_term.rs");
+    tests.compile_fail("tests/ui/nif/invalid_env_later.rs");
+    tests.compile_fail("tests/ui/nif/invalid_final_name.rs");
+    tests.compile_fail("tests/ui/nif/invalid_multiple_env.rs");
+    tests.compile_fail("tests/ui/nif/invalid_nested_term.rs");
+    tests.compile_fail("tests/ui/nif/invalid_schedule.rs");
+    tests.compile_fail("tests/ui/nif/invalid_unknown_option.rs");
 }

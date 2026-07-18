@@ -10,7 +10,7 @@ description = "Rustler-compatible #[nif] / init! macros that lower to DREAM #[bi
 proc-macro = true
 
 [dependencies]
-syn = { workspace = true }
+syn = { workspace = true, features = ["visit-mut"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
 

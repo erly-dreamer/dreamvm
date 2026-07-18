@@ -15,6 +15,12 @@ Named embedded nodes now support multiple scheduler workers. Distribution keeps
 peer ownership on one coordinator while routing worker operations, lifecycle
 events, and migration-aware completions across the scheduler set.
 
+Normal Rustler-compatible NIFs now convert arguments and returns through
+Rustler 0.37's `Decoder`, `Encoder`, and semantic return contracts in one live
+call arena. Application codecs, return-type aliases, `NifResult<Term>`, every
+`Error` variant, `Return`, and owned-binary returns work through the shim;
+decode, body, and encode panics raise `nif_panicked` as on stock BEAM.
+
 ## [0.7.0] -- 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

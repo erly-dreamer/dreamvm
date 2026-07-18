@@ -16,9 +16,11 @@ extern crate proc_macro;
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
+use std::collections::HashSet;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
+use syn::visit_mut::{self, VisitMut};
 use syn::{
     Expr, ExprArray, ExprLit, FnArg, Ident, ItemFn, Lit, LitStr, Meta, MetaNameValue, Pat,
     ReturnType, Token, Type, parse_macro_input, parse_quote,
@@ -30,9 +32,11 @@ const MODULE_CONST: &str = "__DREAM_RUSTLER_MODULE";
 
 /// `#[rustler::nif]` -- lower a Rustler NIF to a DREAM `#[bif]`.
 ///
-/// The body is unchanged. The module comes from the crate-root const `init!`
-/// defines (via a const-path `#[bif]` module); `name`, `arity`, and `cost` are
-/// derived by `#[bif]`. Supported options mirror the Rustler common profile:
+/// Normal NIF bodies retain their source-level Rustler signature behind a
+/// call-scoped codec boundary; dirty NIF bodies are unchanged. The module
+/// comes from the crate-root const `init!` defines (via a const-path `#[bif]`
+/// module); `name`, `arity`, and `cost` are derived by `#[bif]`. Supported
+/// options mirror the Rustler common profile:
 /// `name = "..."` (a BEAM name that is not the fn ident) and
 /// `schedule = "Normal" | "DirtyCpu" | "DirtyIo"`. Repeated `name` and
 /// `schedule` options use Rustler's last-value-wins behavior. The final
@@ -124,11 +128,8 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     validate_nif_name(&exported_name, exported_name_span)?;
 
     let env_param = rustler_env_param(&user_fn)?;
-    let direct_term_call = validate_direct_term_shape(&user_fn, schedule.is_dirty())?;
-
-    if direct_term_call {
-        lower_direct_term_call(&mut user_fn, env_param.as_ref())?;
-    } else {
+    if schedule.is_dirty() {
+        validate_dirty_term_shape(&user_fn)?;
         // Faithful `Error::Atom` return applies in every scheduler class. Do
         // this before adding DREAM's dirty-only token so the captured body and
         // original return type remain exactly the Rustler function the author
@@ -136,8 +137,10 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         rewrite_fallible_return_for_error_atom(&mut user_fn);
 
         if let Some((env_pattern, env_type)) = &env_param {
-            lower_call_scoped_env(&mut user_fn, env_pattern, env_type, schedule.is_dirty());
+            lower_call_scoped_env(&mut user_fn, env_pattern, env_type, true);
         }
+    } else {
+        lower_normal_semantic_call(&mut user_fn, env_param.as_ref())?;
     }
 
     if schedule.is_dirty() {
@@ -156,8 +159,7 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let schedule_option = schedule
         .dream_schedule()
         .map(|schedule| quote! { schedule = #schedule });
-    let env_option = (!schedule.is_dirty() && (env_param.is_some() || direct_term_call))
-        .then(|| quote! { wants_env = true });
+    let env_option = (!schedule.is_dirty()).then(|| quote! { wants_env = true });
     // Rustler's source-compatible baseline is fixed at one reduction and must
     // never be silently replaced by DREAM-native calibration. The body owns
     // any additional live charge requested through consume_timeslice.
@@ -252,14 +254,10 @@ fn type_contains_term(ty: &Type) -> bool {
     }
 }
 
-/// Validate the deliberately narrow first public `Term<'call>` call shape.
-///
-/// Only normal NIFs with at least one direct by-value `Term` argument and a
-/// direct `Term` return enter the arena path. Reject every known nested or
-/// fallible spelling before the transitional fallible-return heuristic can
-/// approximate Rustler's semantic `NifReturnable` fold.
-fn validate_direct_term_shape(user_fn: &ItemFn, dirty: bool) -> syn::Result<bool> {
-    let mut direct_args = Vec::new();
+/// Keep call-scoped terms off dirty workers until a detached ownership design
+/// exists. Normal NIFs no longer need syntax classification: semantic codec
+/// bounds decide whether their complete signature is supported.
+fn validate_dirty_term_shape(user_fn: &ItemFn) -> syn::Result<()> {
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
             continue;
@@ -267,71 +265,41 @@ fn validate_direct_term_shape(user_fn: &ItemFn, dirty: bool) -> syn::Result<bool
         if is_rustler_env_type(&param.ty) {
             continue;
         }
-        if is_direct_term_type(&param.ty) {
-            direct_args.push(param);
-        } else if type_contains_term(&param.ty) {
+        if type_contains_term(&param.ty) {
             return Err(syn::Error::new_spanned(
                 &param.ty,
-                "the DREAM Rustler shim currently supports `Term<'call>` only as a direct by-value normal-NIF argument",
+                "the DREAM Rustler shim does not support call-scoped `Term` values in dirty NIFs",
             ));
         }
     }
-
-    let direct_return = matches!(
-        &user_fn.sig.output,
-        ReturnType::Type(_, ty) if is_direct_term_type(ty)
-    );
-    let return_contains_term = matches!(
-        &user_fn.sig.output,
-        ReturnType::Type(_, ty) if type_contains_term(ty)
-    );
-
-    if direct_args.is_empty() && !return_contains_term {
-        return Ok(false);
-    }
-    if dirty {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig,
-            "the DREAM Rustler shim does not yet support `Term<'call>` in dirty NIFs",
-        ));
-    }
-    if !direct_return {
+    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_term(ty)) {
         return Err(syn::Error::new_spanned(
             &user_fn.sig.output,
-            "the first DREAM Rustler `Term<'call>` slice requires a direct `Term` return; fallible and nested term returns await NifReturnable",
+            "the DREAM Rustler shim does not support call-scoped `Term` values in dirty NIF returns",
         ));
     }
-    if direct_args.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig.output,
-            "a direct `Term<'call>` return currently requires at least one direct `Term` argument from the same normal call",
-        ));
-    }
-    for param in direct_args {
-        let Pat::Ident(pattern) = param.pat.as_ref() else {
-            return Err(syn::Error::new_spanned(
-                &param.pat,
-                "a direct Rustler Term argument must use an identifier pattern",
-            ));
-        };
-        if pattern.by_ref.is_some() || pattern.subpat.is_some() {
-            return Err(syn::Error::new_spanned(
-                &param.pat,
-                "a direct Rustler Term argument must use a by-value identifier pattern",
-            ));
-        }
-    }
-    Ok(true)
+    Ok(())
 }
 
-/// Move a direct-Term NIF onto the process Env pole and put its unchanged body
-/// inside the arena's higher-ranked call lifetime.
-fn lower_direct_term_call(
+/// Move every normal NIF onto one raw-term process Env pole.
+///
+/// DREAM's `#[bif]` sees only borrowed raw terms. Rustler owns rooting,
+/// `Decoder` argument conversion, the unchanged user body, semantic
+/// `NifReturnable` conversion, promotion, and the panic boundary under one
+/// higher-ranked call lifetime. Because the macro never inspects the return
+/// type's spelling, aliases behave exactly like their resolved Rust types.
+fn lower_normal_semantic_call(
     user_fn: &mut ItemFn,
     env_param: Option<&(Pat, Type)>,
 ) -> syn::Result<()> {
+    rebind_call_lifetimes(user_fn);
     let original_body = user_fn.block.clone();
-    let mut term_bindings = Vec::new();
+    let original_output: Type = match &user_fn.sig.output {
+        ReturnType::Default => parse_quote! { () },
+        ReturnType::Type(_, ty) => (**ty).clone(),
+    };
+    let mut decode_bindings = Vec::new();
+    let mut raw_index = 0_usize;
 
     for input in &mut user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
@@ -340,22 +308,28 @@ fn lower_direct_term_call(
         if is_rustler_env_type(&param.ty) {
             continue;
         }
-        if is_direct_term_type(&param.ty) {
-            let Pat::Ident(pattern) = param.pat.as_ref() else {
-                unreachable!("direct Term patterns were validated above");
-            };
-            let ident = &pattern.ident;
-            let binding_pattern = &param.pat;
-            term_bindings.push(quote_spanned! {param.span()=>
-                let #binding_pattern = ::rustler::__private::root_term(
+        let binding_pattern = (*param.pat).clone();
+        let binding_type = (*param.ty).clone();
+        let raw_ident = Ident::new(&format!("__rustler_raw_arg_{raw_index}"), param.span());
+        raw_index += 1;
+        decode_bindings.push(quote_spanned! {param.span()=>
+            let #binding_pattern: #binding_type = match ::rustler::Decoder::decode(
+                ::rustler::__private::root_term(
                     __rustler_call_env,
-                    (*#ident).clone(),
-                );
-            });
-            *param.ty = parse_quote! {
-                &::rustler::__private::term::Term
+                    (*#raw_ident).clone(),
+                ),
+            ) {
+                ::core::result::Result::Ok(__rustler_decoded) => __rustler_decoded,
+                ::core::result::Result::Err(__rustler_error) => {
+                    return ::rustler::__private::NifReturnable::into_returned(
+                        __rustler_error,
+                        __rustler_call_env,
+                    );
+                }
             };
-        }
+        });
+        *param.pat = parse_quote! { #raw_ident };
+        *param.ty = parse_quote! { &::rustler::__private::term::Term };
     }
 
     let env_binding = env_param.map(|(pattern, _)| {
@@ -380,25 +354,19 @@ fn lower_direct_term_call(
     }
 
     *user_fn.block = parse_quote!({
-        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-            ::rustler::__private::with_process_term_call(
-                __rustler_env_ops,
-                move |__rustler_call_env| {
-                    #env_binding
-                    #(#term_bindings)*
-                    (move || #original_body)()
-                },
-            )
-        })) {
-            ::core::result::Result::Ok(__rustler_term) => {
-                ::core::result::Result::Ok(__rustler_term)
-            }
-            ::core::result::Result::Err(_payload) => {
-                ::core::result::Result::Err(
-                    ::rustler::__private::nif_panicked_exception(),
+        ::rustler::__private::with_process_nif_call(
+            __rustler_env_ops,
+            move |__rustler_call_env| {
+                #env_binding
+                #(#decode_bindings)*
+                let __rustler_returned: #original_output =
+                    (move || -> #original_output #original_body)();
+                ::rustler::__private::NifReturnable::into_returned(
+                    __rustler_returned,
+                    __rustler_call_env,
                 )
-            }
-        }
+            },
+        )
     });
     user_fn.sig.output = parse_quote! {
         -> ::core::result::Result<
@@ -407,6 +375,54 @@ fn lower_direct_term_call(
         >
     };
     Ok(())
+}
+
+/// Rebind source-declared call lifetimes to the higher-ranked Env lifetime.
+///
+/// Rustler authors commonly spell a term-preserving NIF as
+/// `fn echo<'a>(term: Term<'a>) -> Term<'a>`. The generated DREAM BIF cannot
+/// retain that outer generic: its live lifetime is introduced by the call
+/// arena closure. Replacing only lifetimes declared by the NIF (never
+/// `'static`) with `'_` lets Rust infer that one inner brand through aliases,
+/// argument types, return types, and body annotations.
+fn rebind_call_lifetimes(user_fn: &mut ItemFn) {
+    let declared = user_fn
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|parameter| match parameter {
+            syn::GenericParam::Lifetime(lifetime) => Some(lifetime.lifetime.ident.to_string()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    if declared.is_empty() {
+        return;
+    }
+
+    user_fn.sig.generics.params = user_fn
+        .sig
+        .generics
+        .params
+        .clone()
+        .into_iter()
+        .filter(|parameter| !matches!(parameter, syn::GenericParam::Lifetime(_)))
+        .collect();
+    CallLifetimeRebinder { declared }.visit_item_fn_mut(user_fn);
+}
+
+struct CallLifetimeRebinder {
+    declared: HashSet<String>,
+}
+
+impl VisitMut for CallLifetimeRebinder {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        if self.declared.contains(&lifetime.ident.to_string()) {
+            *lifetime = parse_quote!('_);
+        } else {
+            visit_mut::visit_lifetime_mut(self, lifetime);
+        }
+    }
 }
 
 /// Replace Rustler's context parameter with the execution shape `#[bif]`
@@ -756,5 +772,23 @@ mod tests {
             error.to_string(),
             "Rustler NIF name must not contain ASCII control characters; found U+000A"
         );
+    }
+
+    #[test]
+    fn normal_nif_expansion_is_semantic_and_alias_agnostic() {
+        let source: ItemFn = parse_quote! {
+            fn echo<'call>(term: rustler::Term<'call>) -> AppResult<'call> {
+                Ok(term)
+            }
+        };
+        let expanded = lower_nif(TokenStream2::new(), source)
+            .expect("normal semantic lowering")
+            .to_string();
+
+        assert!(expanded.contains("with_process_nif_call"));
+        assert!(expanded.contains("Decoder :: decode"));
+        assert!(expanded.contains("NifReturnable :: into_returned"));
+        assert!(expanded.contains("AppResult < '_ >"));
+        assert!(!expanded.contains("fn echo < 'call >"));
     }
 }

@@ -21,11 +21,12 @@
 //! Mark that function with `#[rustler::nif]` and bind the wrapper module with
 //! `rustler::init!("Elixir.MyApp.Native")`, as in an ordinary Rustler crate.
 //!
-//! The current subset includes ordinary primitive, binary, string, vector,
-//! tuple, big-integer, atom, local-pid, and reference arguments and returns;
-//! a direct [`Term`] argument and return on normal calls; [`NifResult`];
-//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
-//! call-scoped [`Env`] operation,
+//! The current subset includes Rustler's call-scoped [`Encoder`] and
+//! [`Decoder`] conversion for ordinary and application-defined types; binary,
+//! string, vector, tuple, big-integer, atom, local-pid, and reference values;
+//! [`Term`], [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal
+//! returns; `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first
+//! bounded call-scoped [`Env`] operation,
 //! [`schedule::consume_timeslice`]. Each shim type documents its own
 //! representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
@@ -36,11 +37,10 @@
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
 //! Rustler resources and `ResourceArc`, general `Env` term/message/reference
-//! operations, and custom codecs and derives are not supported yet. They are
+//! operations, and Rustler's derive macros are not supported yet. They are
 //! unfinished compatibility work, not permanently declined surfaces. The
 //! presence of a normal-call term arena and the narrow timeslice capability
-//! does not imply term construction, dirty/fallible term support, or other
-//! `Env` verbs.
+//! does not imply term construction, dirty-term support, or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -65,19 +65,24 @@ pub use dreamvm_rustler_macros::{init, nif};
 ///
 /// The handle points into a safe call-scoped root arena. It can be copied
 /// freely inside the call, but its invariant lifetime and scheduler-local
-/// backing prevent it from escaping or crossing threads. A direct `Term`
-/// argument may be returned unchanged; the generated `#[nif]` wrapper moves
-/// the selected owned root out only after the branded call scope has ended.
-///
-/// This first public increment supports direct `Term` arguments and a direct
-/// `Term` return on normal NIFs, plus [`get_env`](Self::get_env) and the
-/// same-call form of [`in_env`](Self::in_env). Dirty NIFs, fallible term
-/// returns, dynamic inspection, and env-threaded custom codecs remain
-/// unsupported.
+/// backing prevent it from escaping or crossing threads. A `Term` argument may
+/// be returned directly, through [`NifResult`], or through [`Return`]; the
+/// generated `#[nif]` wrapper moves the selected owned root out only after the
+/// branded call scope has ended. [`get_env`](Self::get_env) and the same-call
+/// form of [`in_env`](Self::in_env) are supported. Dirty NIF terms, dynamic
+/// inspection, constructors, and cross-environment copies remain unsupported.
 pub struct Term<'call> {
     root: RootHandle<'call, RawTerm>,
     env: Env<'call>,
 }
+
+// Rustler's raw `(NIF_TERM, Env)` handle is `RefUnwindSafe`, and its blanket
+// NifReturnable contract exposes that bound. DREAM's handle points into an
+// append-only OnceLock arena: a shared Term cannot mutate or invalidate an
+// initialized root, and the entire arena is discarded after an unwind. The
+// explicit marker preserves the observable Rustler bound without claiming the
+// mutable Env capability itself is generally unwind-safe.
+impl std::panic::RefUnwindSafe for Term<'_> {}
 
 impl Copy for Term<'_> {}
 
@@ -107,10 +112,9 @@ impl<'call> Term<'call> {
 
     /// Decode this term through Rustler's call-scoped codec contract.
     ///
-    /// The traits and value implementations are available as an additive codec
-    /// foundation. DREAM's generated `#[nif]` glue does not consume them yet;
-    /// until that integration lands, custom implementations do not by
-    /// themselves make a type usable in a NIF signature.
+    /// Generated normal `#[nif]` glue uses this same trait contract for every
+    /// argument, so application-defined codecs compose with the built-in value
+    /// implementations.
     #[inline]
     pub fn decode<T>(self) -> NifResult<T>
     where
@@ -236,6 +240,61 @@ fn with_term_call(
     outcome
         .promoted
         .expect("a direct-Term Rustler NIF must select one return root")
+}
+
+enum CompletedNifCall {
+    Return,
+    Raise,
+    BadArg,
+}
+
+fn with_nif_call(
+    capability: &dyn TimesliceCapability,
+    body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
+) -> Result<RawTerm, dreamvm_error::Exception> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call_arena::with_call_scope_and::<_, RawTerm, _>(
+            capability,
+            |capability, scope, completion| {
+                let env = Env {
+                    timeslice: capability,
+                    scope: Some(scope),
+                    call_id: PhantomData,
+                };
+                match body(env) {
+                    __private::NifReturned::Term(term) => {
+                        completion
+                            .promote(term.root)
+                            .expect("Rustler NIF selected more than one return root");
+                        CompletedNifCall::Return
+                    }
+                    __private::NifReturned::Raise(term) => {
+                        completion
+                            .promote(term.root)
+                            .expect("Rustler NIF selected more than one exception root");
+                        CompletedNifCall::Raise
+                    }
+                    __private::NifReturned::BadArg => CompletedNifCall::BadArg,
+                }
+            },
+        )
+    }));
+
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => return Err(__private::nif_panicked_exception()),
+    };
+    match outcome.body {
+        CompletedNifCall::Return => Ok(outcome
+            .promoted
+            .expect("Rustler return completion must promote one root")),
+        CompletedNifCall::Raise => {
+            Err(dreamvm_error::Exception::error(outcome.promoted.expect(
+                "Rustler exception completion must promote one root",
+            )))
+        }
+        CompletedNifCall::BadArg => Err(dreamvm_error::Exception::badarg()),
+    }
 }
 
 /// Rustler scheduling helpers supported by DREAM's call-scoped [`Env`].
@@ -408,6 +467,11 @@ impl OwnedBinary {
     pub fn realloc_or_copy(&mut self, size: usize) {
         self.0.resize(size, 0);
     }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
 }
 
 impl Deref for OwnedBinary {
@@ -527,10 +591,22 @@ macro_rules! atoms {
 
 /// A NIF result -- Rustler's `NifResult<T> = Result<T, Error>`.
 ///
-/// `#[bif]`'s error arm is `.into()`-converted, and [`Error`] implements
-/// `From<Error> for Exception`, so a `NifResult` (or any `Result<T, E>` with
-/// `E: Into<Exception>`) flows straight through the lowering.
+/// Generated normal `#[nif]` glue applies [`Error`]'s Rustler return/raise
+/// semantics inside the live call Env. The direct `From<Error> for Exception`
+/// implementation exists only for dirty or non-shim transitional contexts.
 pub type NifResult<T> = Result<T, Error>;
+
+/// A pre-encoded term or Rustler error returned from a NIF body.
+///
+/// This matches Rustler 0.37's public `Return<'a>` surface. Most NIFs return
+/// ordinary encodable values or [`NifResult`]; `Return` is useful when a helper
+/// has already selected either a call-scoped term or a semantic Rustler error.
+pub enum Return<'a> {
+    /// Return this term directly from the current normal call.
+    Term(Term<'a>),
+    /// Apply Rustler's semantic error conversion with the current call Env.
+    Error(Error),
+}
 
 /// Rustler's `Error` -- the ways a NIF signals failure.
 ///
@@ -545,66 +621,77 @@ pub type NifResult<T> = Result<T, Error>;
 /// `Error::Atom(name)` makes the NIF *return* the bare atom, and `Error::Term(t)`
 /// makes it *return* `{error, t}`.
 ///
-/// `Error::Atom` is faithful through the `#[nif]` lowering: it folds the
-/// `NifResult` before `#[bif]` sees it, so `Err(Error::Atom(s))` returns the
-/// bare atom (see `dreamvm-rustler-macros`). This `From` impl is the *raise*
-/// context -- `#[bif]`'s `.into()` for a `rustler::Error` that was NOT produced
-/// through the `#[nif]` fold (e.g. a native `#[bif]` returning
+/// Normal `#[nif]` glue applies every variant semantically before `#[bif]`
+/// sees a raw result. The direct `From` impl is the *raise* context --
+/// `#[bif]`'s `.into()` for a `rustler::Error` that was NOT produced through
+/// that normal semantic path (for example, a native `#[bif]` returning
 /// `Result<T, rustler::Error>` directly, which has no return arm). There the
 /// shim raises a **loud, self-labelled** `error:{rustler_shim_return_error,
 /// Value}` rather than silently converting a return into a raise.
 ///
-/// `Error::Term` is always loud here. The env-threaded `Encoder` value layer
-/// exists, but this enum still carries DREAM's differently typed payload.
-/// Faithful `{error, t}` return needs that payload retyped and encoded through
-/// semantic normal-call `NifReturnable` glue with the live `Env` (see the
-/// roadmap). A NIF that needs the convention today should return
-/// `Ok({error, reason})` explicitly, which is byte-identical on both runtimes.
-///
-/// `RaiseTerm`/`Term` carry a boxed DREAM [`Encode`](dreamvm_nif::Encode) value
-/// (env-free, builder-based) rather than Rustler's env-threaded `Encoder`; the
-/// primitive/`String`/`Vec`/tuple/`Bytes` encoders all satisfy it.
+/// Normal `#[nif]` calls apply every variant semantically inside the live call
+/// arena. `RaiseTerm` and `Term` carry Rustler's exact `Box<dyn Encoder>`
+/// payload contract. Dirty calls keep their existing bounded conversion path;
+/// call-scoped term payload errors remain normal-only until dirty term
+/// ownership has a separate design.
 pub enum Error {
     /// The NIF was called with the wrong number or type of arguments.
     BadArg,
-    /// Return the atom `name` from the NIF (a return convention). See the type
-    /// note: DREAM raises this loudly instead of returning it.
+    /// Return the atom `name` from a normal NIF.
     Atom(&'static str),
     /// Raise the atom `name` as an exception.
     RaiseAtom(&'static str),
     /// Raise the encoded term as an exception.
-    RaiseTerm(Box<dyn dreamvm_nif::Encode>),
-    /// Return `{error, term}` from the NIF (a return convention). See the type
-    /// note: DREAM raises this loudly instead of returning it.
-    Term(Box<dyn dreamvm_nif::Encode>),
+    RaiseTerm(Box<dyn Encoder>),
+    /// Return `{error, term}` from a normal NIF.
+    Term(Box<dyn Encoder>),
+}
+
+fn rustler_error_atom(name: &str) -> Result<erly_symbols::Atom, Error> {
+    let mut latin1 = Vec::with_capacity(name.len());
+    for character in name.chars() {
+        if u32::from(character) >= 256 {
+            return Err(Error::BadArg);
+        }
+        latin1.push(character as u8);
+    }
+    erly_symbols::Atom::from_latin1(&latin1).map_err(|_| Error::BadArg)
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::BadArg => write!(fmt, "{{error, badarg}}"),
+            Error::Atom(value) => write!(fmt, "{{error, {value}}}"),
+            Error::RaiseAtom(value) => write!(fmt, "throw({value})"),
+            Error::RaiseTerm(_) => write!(fmt, "throw(<term>)"),
+            Error::Term(_) => write!(fmt, "{{error, {{:error, <term>}}}}"),
+        }
+    }
 }
 
 impl From<Error> for dreamvm_error::Exception {
     fn from(error: Error) -> Self {
         use dreamvm_error::Exception;
-        let atom = |s: &str| {
-            RawTerm::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("Error atom name"))
-        };
+        let atom = |s: &str| RawTerm::atom(rustler_error_atom(s).expect("Error atom name"));
         match error {
             Error::BadArg => Exception::badarg(),
             Error::RaiseAtom(name) => Exception::error(atom(name)),
-            Error::RaiseTerm(term) => Exception::error(dreamvm_nif::encode_to_term(&*term)),
+            Error::RaiseTerm(_) | Error::Term(_) => {
+                Exception::error(atom("rustler_term_error_requires_normal_env"))
+            }
             // Return-shaped in Rustler; raised loudly here (see the type note).
             Error::Atom(name) => Exception::error(RawTerm::tuple(vec![
                 atom("rustler_shim_return_error"),
                 atom(name),
             ])),
-            Error::Term(term) => Exception::error(RawTerm::tuple(vec![
-                atom("rustler_shim_return_error"),
-                RawTerm::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&*term)]),
-            ])),
         }
     }
 }
 
-// Follow-up surface: the remaining `Env<'a>` verbs and call-arena consumers;
-// env-threaded `Encoder`/`Decoder` traits for custom struct (de)coding; and the
-// resource lifecycle. See the crate scope doc.
+// Follow-up surface: the remaining `Env<'a>` verbs and call-arena consumers,
+// missing codec families and derives, and the resource lifecycle. See the
+// crate scope doc.
 
 /// Hidden runtime re-exports the lowered `#[bif]` routes through.
 ///
@@ -615,6 +702,8 @@ impl From<Error> for dreamvm_error::Exception {
 /// attribute the `#[nif]` expansion references by path.
 #[doc(hidden)]
 pub mod __private {
+    use super::Encoder as _;
+
     pub use dreamvm_bif_macro::bif;
     pub use dreamvm_bif_traits as bif_traits;
     // `init!` submits a `ModuleNifInterception` so the wrapper's `load_nif`
@@ -632,6 +721,113 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
+
+    /// The safe DREAM analogue of Rustler's doc-hidden `NifReturned`.
+    ///
+    /// Upstream stores raw `NIF_TERM` words and therefore marks its conversion
+    /// trait unsafe. DREAM stores branded safe term handles; there is no C
+    /// pointer validity contract for an unsafe marker to express.
+    #[doc(hidden)]
+    pub enum NifReturned<'call> {
+        Term(super::Term<'call>),
+        Raise(super::Term<'call>),
+        BadArg,
+    }
+
+    /// Semantic normal-NIF return conversion.
+    ///
+    /// This deliberately mirrors Rustler 0.37's implementation set while
+    /// remaining safe: ordinary encoders, `Result<T, Error>`, `Error`,
+    /// `OwnedBinary`, and `Return<'a>` are disjoint by trait coherence.
+    #[doc(hidden)]
+    pub trait NifReturnable {
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call>;
+    }
+
+    impl<T> NifReturnable for T
+    where
+        T: super::Encoder + std::panic::RefUnwindSafe,
+    {
+        #[inline]
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
+            NifReturned::Term(self.encode(env))
+        }
+    }
+
+    impl<T> NifReturnable for Result<T, super::Error>
+    where
+        T: NifReturnable,
+    {
+        #[inline]
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
+            match self {
+                Ok(value) => value.into_returned(env),
+                Err(error) => error.into_returned(env),
+            }
+        }
+    }
+
+    impl NifReturnable for super::OwnedBinary {
+        #[inline]
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
+            NifReturned::Term(super::Term::from_raw(
+                env,
+                super::RawTerm::binary(self.into_vec()),
+            ))
+        }
+    }
+
+    impl NifReturnable for super::Error {
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
+            match self {
+                super::Error::BadArg => NifReturned::BadArg,
+                super::Error::Atom(name) => NifReturned::Term(super::Term::from_raw(
+                    env,
+                    super::RawTerm::atom(
+                        super::rustler_error_atom(name).expect("Error::Atom: bad atom"),
+                    ),
+                )),
+                super::Error::RaiseAtom(name) => NifReturned::Raise(super::Term::from_raw(
+                    env,
+                    super::RawTerm::atom(
+                        super::rustler_error_atom(name).expect("Error::RaiseAtom: bad argument"),
+                    ),
+                )),
+                super::Error::RaiseTerm(payload) => {
+                    NifReturned::Raise(payload.as_ref().encode(env))
+                }
+                super::Error::Term(payload) => {
+                    let payload = payload.as_ref().encode(env);
+                    let error =
+                        super::Atom::from_name("error").expect("the static error atom is valid");
+                    NifReturned::Term((error, payload).encode(env))
+                }
+            }
+        }
+    }
+
+    impl NifReturnable for super::Return<'_> {
+        #[inline]
+        fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
+            match self {
+                super::Return::Term(term) => NifReturned::Term(term.encode(env)),
+                super::Return::Error(error) => error.into_returned(env),
+            }
+        }
+    }
+
+    /// Run one normal NIF's decode, body, and semantic return conversion under
+    /// a single call brand and panic boundary, then promote the selected root.
+    #[doc(hidden)]
+    pub fn with_process_nif_call(
+        ops: &mut dyn dreamvm_bif_traits::EnvOps,
+        body: impl for<'call> FnOnce(super::Env<'call>) -> NifReturned<'call>,
+    ) -> Result<super::RawTerm, dreamvm_error::Exception> {
+        let capability = super::ProcessTimeslice {
+            ops: std::cell::RefCell::new(ops),
+        };
+        super::with_nif_call(&capability, body)
+    }
 
     /// Run one normal Rustler NIF body with a fresh, non-escaping call-scoped
     /// environment over the interpreter's live `EnvOps` handle.
@@ -769,7 +965,7 @@ mod tests {
     #[test]
     fn raise_term_raises_the_encoded_value() {
         let exc: Exception = Error::RaiseTerm(Box::new(42_i64)).into();
-        assert_eq!(exc.value, dreamvm_nif::encode_to_term(&42_i64));
+        assert_eq!(exc.value, atom("rustler_term_error_requires_normal_env"));
     }
 
     #[test]
@@ -782,13 +978,140 @@ mod tests {
     }
 
     #[test]
-    fn return_shaped_term_wraps_the_error_tuple_loudly() {
+    fn term_payload_without_a_normal_env_is_loudly_unsupported() {
         let exc: Exception = Error::Term(Box::new(7_i64)).into();
-        let expected = RawTerm::tuple(vec![
-            atom("rustler_shim_return_error"),
-            RawTerm::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&7_i64)]),
-        ]);
-        assert_eq!(exc.value, expected);
+        assert_eq!(exc.value, atom("rustler_term_error_requires_normal_env"));
+    }
+
+    #[test]
+    fn error_debug_matches_rustler() {
+        assert_eq!(format!("{:?}", Error::BadArg), "{error, badarg}");
+        assert_eq!(format!("{:?}", Error::Atom("missing")), "{error, missing}");
+        assert_eq!(format!("{:?}", Error::RaiseAtom("boom")), "throw(boom)");
+        assert_eq!(
+            format!("{:?}", Error::RaiseTerm(Box::new(1_i64))),
+            "throw(<term>)"
+        );
+        assert_eq!(
+            format!("{:?}", Error::Term(Box::new(1_i64))),
+            "{error, {:error, <term>}}"
+        );
+    }
+
+    #[test]
+    fn semantic_normal_returns_cover_values_results_errors_binary_and_return() {
+        use __private::NifReturnable as _;
+
+        let value = with_nif_call(&TestTimeslice, |env| 42_i64.into_returned(env)).unwrap();
+        assert_eq!(value, RawTerm::int(42));
+
+        let value = with_nif_call(&TestTimeslice, |env| {
+            Ok::<_, Error>(43_i64).into_returned(env)
+        })
+        .unwrap();
+        assert_eq!(value, RawTerm::int(43));
+
+        let binary = with_nif_call(&TestTimeslice, |env| {
+            OwnedBinary::from_vec(vec![1, 2, 3]).into_returned(env)
+        })
+        .unwrap();
+        assert!(
+            matches!(binary.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == [1, 2, 3])
+        );
+
+        let returned = with_nif_call(&TestTimeslice, |env| {
+            let term = 44_i64.encode(env);
+            Return::Term(term).into_returned(env)
+        })
+        .unwrap();
+        assert_eq!(returned, RawTerm::int(44));
+
+        let returned = with_nif_call(&TestTimeslice, |env| {
+            Return::Error(Error::Atom("returned_atom")).into_returned(env)
+        })
+        .unwrap();
+        assert_eq!(returned, atom("returned_atom"));
+    }
+
+    #[test]
+    fn semantic_normal_error_variants_match_rustler() {
+        use __private::NifReturnable as _;
+
+        let badarg =
+            with_nif_call(&TestTimeslice, |env| Error::BadArg.into_returned(env)).unwrap_err();
+        assert_eq!(badarg.value, atom("badarg"));
+
+        let returned = with_nif_call(&TestTimeslice, |env| {
+            Error::Atom("not_found").into_returned(env)
+        })
+        .unwrap();
+        assert_eq!(returned, atom("not_found"));
+
+        let raised = with_nif_call(&TestTimeslice, |env| {
+            Error::RaiseAtom("boom").into_returned(env)
+        })
+        .unwrap_err();
+        assert_eq!(raised.value, atom("boom"));
+
+        let raised = with_nif_call(&TestTimeslice, |env| {
+            Error::RaiseTerm(Box::new(45_i64)).into_returned(env)
+        })
+        .unwrap_err();
+        assert_eq!(raised.value, RawTerm::int(45));
+
+        let returned = with_nif_call(&TestTimeslice, |env| {
+            Error::Term(Box::new(46_i64)).into_returned(env)
+        })
+        .unwrap();
+        assert_eq!(
+            returned,
+            RawTerm::tuple(vec![atom("error"), RawTerm::int(46)])
+        );
+    }
+
+    #[test]
+    fn semantic_error_atoms_use_rustlers_latin1_and_length_boundary() {
+        use __private::NifReturnable as _;
+
+        let latin1 =
+            with_nif_call(&TestTimeslice, |env| Error::Atom("ÿ").into_returned(env)).unwrap();
+        assert!(
+            matches!(latin1.view(), dreamvm_term::ReprView::Atom(value) if value.atom().as_str() == "ÿ")
+        );
+
+        let max: &'static str = Box::leak("x".repeat(255).into_boxed_str());
+        assert!(with_nif_call(&TestTimeslice, |env| Error::Atom(max).into_returned(env)).is_ok());
+
+        for invalid in [
+            "Ā",
+            Box::leak("x".repeat(256).into_boxed_str()) as &'static str,
+        ] {
+            let error = with_nif_call(&TestTimeslice, |env| {
+                Error::Atom(invalid).into_returned(env)
+            })
+            .unwrap_err();
+            assert_eq!(error.value, atom("nif_panicked"));
+        }
+    }
+
+    #[test]
+    fn semantic_normal_boundary_maps_decode_body_and_encode_panics() {
+        use __private::NifReturnable as _;
+
+        struct PanicEncoder;
+        impl Encoder for PanicEncoder {
+            fn encode<'a>(&self, _env: Env<'a>) -> Term<'a> {
+                panic!("encode panic")
+            }
+        }
+
+        for error in [
+            with_nif_call(&TestTimeslice, |_env| panic!("decode panic")).unwrap_err(),
+            with_nif_call(&TestTimeslice, |_env| panic!("body panic")).unwrap_err(),
+            with_nif_call(&TestTimeslice, |env| PanicEncoder.into_returned(env)).unwrap_err(),
+        ] {
+            assert_eq!(error.value, atom("nif_panicked"));
+        }
     }
 
     #[test]

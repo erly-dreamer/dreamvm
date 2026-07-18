@@ -29,6 +29,18 @@ defmodule PortedNif do
     pid_roundtrip: true,
     ref_roundtrip: true,
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
+    custom_codec: 42,
+    custom_badarg: {:error, :badarg},
+    alias_term: {:aliased, [1, 2, 3]},
+    error_badarg: {:error, :badarg},
+    error_atom: :semantic_atom,
+    error_raise_atom: {:error, :semantic_raise},
+    error_raise_term: {:error, 77},
+    error_term: {:error, 88},
+    selected_term: {:selected, 9},
+    selected_error: :selected_error,
+    decode_panic: {:error, :nif_panicked},
+    encode_panic: {:error, :nif_panicked},
     term_panic: {:error, :nif_panicked}
   ]
 
@@ -59,6 +71,18 @@ defmodule PortedNif do
       pid_roundtrip: Native.echo_pid(self()) == self(),
       ref_roundtrip: Native.echo_ref(ref) == ref,
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
+      custom_codec: Native.custom_codec(41),
+      custom_badarg: capture_error(fn -> Native.custom_codec(:not_an_integer) end),
+      alias_term: Native.alias_term({:aliased, [1, 2, 3]}),
+      error_badarg: capture_error(fn -> Native.error_badarg() end),
+      error_atom: Native.error_atom(),
+      error_raise_atom: capture_error(fn -> Native.error_raise_atom() end),
+      error_raise_term: capture_error(fn -> Native.error_raise_term() end),
+      error_term: Native.error_term(),
+      selected_term: Native.selected_return({:selected, 9}, false),
+      selected_error: Native.selected_return(:ignored, true),
+      decode_panic: capture_error(fn -> Native.panic_decode(:anything) end),
+      encode_panic: capture_error(fn -> Native.panic_encode() end),
       term_panic:
         capture_error(fn ->
           Native.panic_with_term({:rooted, [<<9, 8>>, %{1 => :value}]})

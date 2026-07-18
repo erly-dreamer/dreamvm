@@ -13,8 +13,9 @@ use dreamvm_term::{ReprView, Term as RawTerm};
 ///
 /// This is Rustler 0.37's exact public signature. Encoded terms are rooted in
 /// DREAM's normal-call arena and therefore cannot outlive the supplied
-/// [`Env`]. The generated `#[nif]` bridge does not use this trait yet; it is the
-/// additive value layer that the later raw-argument integration will consume.
+/// [`Env`]. Generated normal `#[nif]` glue calls this trait for return values;
+/// application implementations therefore work without macro type-name
+/// recognition.
 ///
 /// A transparent application type can delegate to an existing implementation:
 ///

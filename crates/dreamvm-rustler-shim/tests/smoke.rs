@@ -30,7 +30,7 @@ fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
 
 // A fallible NIF: `Ok` returns the value, `Err(Error::Atom(_))` returns the
 // bare atom (Rustler's return semantics), other `Error` variants raise. The
-// `#[nif]` lowering folds the `NifResult` before `#[bif]` sees it. This case
+// normal semantic layer handles the `NifResult` before `#[bif]` sees it. This case
 // only has to *compile* here (no VM); the runtime bytes are proven by the
 // ported-nif differential.
 #[rustler::nif]
@@ -54,7 +54,7 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
 
 // Rustler stores one final value for each repeated option. A final `Normal`
 // must remove the earlier dirty class (and therefore must not synthesize a
-// token), while the fallible-return fold still applies.
+// token), while semantic return conversion still applies.
 #[rustler::nif(
     name = "discarded_normal_name",
     schedule = "DirtyCpu",
@@ -198,7 +198,7 @@ fn env_is_excluded_from_arity_and_selects_the_env_registration() {
 }
 
 #[test]
-fn direct_term_calls_select_the_env_pole_even_without_a_source_env() {
+fn every_normal_call_selects_the_env_pole_even_without_a_source_env() {
     assert_eq!(ECHO_TERM_ARITY, 1);
     assert_eq!(PANIC_WITH_TERM_ARITY, 1);
 
@@ -209,6 +209,10 @@ fn direct_term_calls_select_the_env_pole_even_without_a_source_env() {
         .collect();
     assert!(env_entries.contains(&"echo_term"));
     assert!(env_entries.contains(&"panic_with_term"));
+    assert!(env_entries.contains(&"checksum"));
+    assert!(env_entries.contains(&"scale_up"));
+    assert!(env_entries.contains(&"classify"));
+    assert!(env_entries.contains(&"normal_final"));
 }
 
 #[test]

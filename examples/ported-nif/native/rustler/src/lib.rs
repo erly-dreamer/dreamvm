@@ -1,6 +1,6 @@
 //! Stock-BEAM oracle for the ported NIF example.
 
-use rustler::{Atom, BigInt, Binary, LocalPid, OwnedBinary, Reference};
+use rustler::{Atom, BigInt, Binary, Decoder, Encoder, LocalPid, OwnedBinary, Reference};
 
 rustler::atoms! { ready, custom_status = "custom.status" }
 
@@ -112,6 +112,94 @@ fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
     let env = term.get_env();
     let copied = term;
     copied.in_env(env)
+}
+
+// Application codecs are the important seam: the macro must dispatch through
+// Rustler's traits, not recognize a closed set of type spellings.
+struct UserId(i64);
+
+impl Encoder for UserId {
+    fn encode<'a>(&self, env: rustler::Env<'a>) -> rustler::Term<'a> {
+        self.0.encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for UserId {
+    fn decode(term: rustler::Term<'a>) -> rustler::NifResult<Self> {
+        Ok(Self(i64::decode(term)?))
+    }
+}
+
+#[rustler::nif]
+fn custom_codec(value: UserId) -> UserId {
+    UserId(value.0 + 1)
+}
+
+type TermResult<'call> = rustler::NifResult<rustler::Term<'call>>;
+
+#[rustler::nif]
+fn alias_term(term: rustler::Term<'_>) -> TermResult<'_> {
+    Ok(term)
+}
+
+#[rustler::nif]
+fn error_badarg() -> rustler::Error {
+    rustler::Error::BadArg
+}
+
+#[rustler::nif]
+fn error_atom() -> rustler::Error {
+    rustler::Error::Atom("semantic_atom")
+}
+
+#[rustler::nif]
+fn error_raise_atom() -> rustler::Error {
+    rustler::Error::RaiseAtom("semantic_raise")
+}
+
+#[rustler::nif]
+fn error_raise_term() -> rustler::Error {
+    rustler::Error::RaiseTerm(Box::new(77_i64))
+}
+
+#[rustler::nif]
+fn error_term() -> rustler::Error {
+    rustler::Error::Term(Box::new(88_i64))
+}
+
+#[rustler::nif]
+fn selected_return(term: rustler::Term<'_>, fail: bool) -> rustler::Return<'_> {
+    if fail {
+        rustler::Return::Error(rustler::Error::Atom("selected_error"))
+    } else {
+        rustler::Return::Term(term)
+    }
+}
+
+struct PanicDecode;
+
+impl<'a> Decoder<'a> for PanicDecode {
+    fn decode(_term: rustler::Term<'a>) -> rustler::NifResult<Self> {
+        panic!("ported NIF decoder panic")
+    }
+}
+
+#[rustler::nif]
+fn panic_decode(_value: PanicDecode) -> i64 {
+    0
+}
+
+struct PanicEncode;
+
+impl Encoder for PanicEncode {
+    fn encode<'a>(&self, _env: rustler::Env<'a>) -> rustler::Term<'a> {
+        panic!("ported NIF encoder panic")
+    }
+}
+
+#[rustler::nif]
+fn panic_encode() -> PanicEncode {
+    PanicEncode
 }
 
 // Both runtimes must turn a body panic into `error:nif_panicked`, rather than

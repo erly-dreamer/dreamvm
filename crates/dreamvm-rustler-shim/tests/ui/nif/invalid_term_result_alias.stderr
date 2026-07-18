@@ -1,5 +1,0 @@
-error: the first DREAM Rustler `Term<'call>` slice requires a direct `Term` return; fallible and nested term returns await NifReturnable
- --> tests/ui/nif/invalid_term_result_alias.rs:6:47
-  |
-6 | fn invalid<'call>(term: rustler::Term<'call>) -> TermResult<'call> {
-  |                                               ^^^^^^^^^^^^^^^^^^^^

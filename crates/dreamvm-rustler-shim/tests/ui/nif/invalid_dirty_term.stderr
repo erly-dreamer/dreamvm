@@ -1,5 +1,5 @@
-error: the DREAM Rustler shim does not yet support `Term<'call>` in dirty NIFs
- --> tests/ui/nif/invalid_dirty_term.rs:4:1
+error: the DREAM Rustler shim does not support call-scoped `Term` values in dirty NIFs
+ --> tests/ui/nif/invalid_dirty_term.rs:4:25
   |
 4 | fn invalid<'call>(term: rustler::Term<'call>) -> rustler::Term<'call> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |                         ^^^^^^^^^^^^^^^^^^^^

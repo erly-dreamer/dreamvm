@@ -78,15 +78,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   derefs to `[u8]`. The visible lifetime makes `#[bif]` decode it as a borrow.
 - `OwnedBinary` -- owned BEAM binary over `dreamvm-nif::Bytes`, `Encode`.
 - `Term<'call>` -- a public `Copy`, invariant handle into the safe normal-call
-  arena, not a re-export of DREAM's owning term. The checked direct
-  pass-through shape accepts at least one by-value `Term` argument and returns
-  a direct `Term`; `get_env` and same-call `in_env` are supported. Generated
-  glue routes these calls through the live Env pole even when source omits
-  `Env`, roots cloned incoming DREAM terms, and moves the selected root out
-  after the brand ends. Body or completion panic raises Rustler's
-  `nif_panicked`. Dirty, fallible, nested, cross-environment, and
-  thread-transfer term shapes are rejected. `NifResult<T> = Result<T, Error>`
-  remains available for the separately checked non-Term paths.
+  arena, not a re-export of DREAM's owning term. `get_env` and same-call
+  `in_env` are supported. Every generated normal NIF routes raw arguments
+  through one live Env pole even when source omits `Env`; the wrapper roots
+  incoming terms, decodes through Rustler's traits, applies semantic return
+  conversion, and moves the selected root out after the brand ends. Direct,
+  `NifResult<Term>`, alias, and `Return::Term` paths are checked. Dirty,
+  cross-environment, and thread-transfer term shapes remain rejected; nested
+  shapes require the corresponding Rustler container codec.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
   `erly_symbols::Atom` (which `dreamvm-nif` gives `Encode`/`Decode`), so
   atom-typed NIF arguments and returns flow through `#[bif]`; `atoms!` mirrors
@@ -97,20 +96,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `from_bytes` remain term-producing consumers of the shipped normal-call
   arena; receiving an `Env` works, but those constructors do not yet. The
   macro uses the env-free `Atom::from_name`.
-- `Error` -- all five Rustler variants. `#[bif]`'s error arm is
-  `.into()`-converted (additive: `Exception: Into<Exception>` is the identity),
-  and `Error: From -> Exception`, so a `NifResult` flows straight through. The
-  **raise** variants are faithful: `BadArg -> error:badarg`,
-  `RaiseAtom(a) -> error:a`, `RaiseTerm(t) -> error:Term`. `Error::Atom` (a
-  *return* in Rustler -- the bare atom) is faithful too: the `#[nif]` lowering
-  folds the `NifResult` before `#[bif]` sees it, so `Err(Error::Atom(s))`
-  returns `:s`. `Error::Term` (a *return* of `{error, t}`) is still a loud,
-  self-labelled `error:{rustler_shim_return_error, Value}` raise: faithfully
-  returning it needs the payload retyped to `Box<dyn Encoder>` and encoded by
-  semantic normal-call return glue with the live `Env`. Use
-  `Ok({error, reason})` for that convention (byte-identical on both runtimes).
-  `RaiseTerm`/`Term` currently box a DREAM `Encode` value (env-free), not
-  Rustler's env-threaded `Encoder`.
+- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs match Rustler's
+  semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
+  returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`
+  raises the encoded payload; and `Term(Box<dyn Encoder>)` returns
+  `{error, payload}`. `Return::{Term,Error}`, aliases, and the `OwnedBinary`
+  special return use the same live Env. Rustler's Latin-1 atom conversion and
+  255-character boundary are preserved. Decode, body, encode, invalid error
+  atom, and completion panics all raise exact `nif_panicked`.
 - Rustler's exact env-threaded `Encoder` and `Decoder<'a>` traits, plus
   `Term::decode`, are available for direct call-scoped use. The shim-local
   value layer covers `Term`, references, sized boxes, all integer widths,
@@ -119,13 +112,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   intentionally preserves Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
   integer terms representable as `i64`, `f32` rejects non-finite narrowing,
-  and an improper list panics at Rustler's eventual NIF panic boundary.
-  Generated `#[nif]` argument and return conversion does not consume these
-  traits yet, so this is an additive value foundation rather than custom-codec
-  NIF support.
-- Primitives / `Vec<T>` / `String` / tuples pass straight through DREAM's own
-  `Encode`/`Decode` in generated NIFs today. This transitional macro path is
-  separate from the Rustler-local value implementations above.
+  and an improper list panics at Rustler's NIF panic boundary. Generated normal
+  `#[nif]` argument and return conversion consumes these traits directly, so a
+  bespoke application codec works without return-type spelling heuristics.
 - Leaf types (roadmap 4): `BigInt` (re-exported `num_bigint::BigInt`, codec
   already in `dreamvm-nif`), `LocalPid`/`Reference` (codec newtypes over
   `erly_symbols::Pid`/`Ref`; `is_alive`/`make_ref` are env verbs, deferred),
@@ -175,68 +164,16 @@ proof, not a forced mapping):
   needed by direct Term pass-through; term construction, `send`,
   `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
   constructors (`from_str`/`from_bytes`) still require their named designs.
-- Generated `#[nif]` conversion through the shipped env-threaded
-  `Encoder`/`Decoder` value layer, which is what makes a custom struct codec a
-  NIF argument or return. Rustler's `Encoder::encode(&self, Env) -> Term` and
-  owned-`Term` `Decoder::decode` do not forward 1:1 to DREAM's builder-based
-  `Encode` / `TermRef`-based `DecodeRef`. The remaining blocker is trait
-  coherence, not term construction: the orphan rule bars blanket-implementing
-  DREAM's `Encode` / `Decode` for a foreign `T: Encoder` / `Decoder`, so the
-  `#[nif]` lowering must take over argument/return conversion from `#[bif]`.
-  The shipped foundation is a safe call-scoped arena that owns incoming and
-  constructed DREAM terms; Rustler's invariant `Term<'call>` is a `Copy`,
-  call-bound handle into that storage, not an owned DREAM term with a
-  decorative phantom lifetime.
-
-  The representation now has its first public consumer. The
-  arena is an append-only chain of fixed-size chunks. Each chunk contains
-  `OnceLock<dreamvm_term::Term>` roots and one
-  `OnceLock<Box<next chunk>>` link. Moving a term into an unset root gives it a
-  stable address while later roots and chunks are appended. The arena does not
-  rebuild a term moved into a root. Direct incoming arguments must first clone
-  the owning DREAM term because the Env-pole ABI supplies an argument slice by
-  reference. Production `unsafe-arena` clones preserve shared compound
-  backing; the safe fallback may rebuild compound values. Promotion itself
-  moves the selected root without another clone. No raw pointer or `unsafe`
-  operation participates in this ownership proof.
-
-  A higher-ranked scope driver creates a fresh invariant brand for each call.
-  Only that branded scope can create copyable handles, and the driver's return
-  type cannot mention the brand. A branded completion sink may select one
-  handle by its root location; after the higher-ranked body ends, the driver
-  consumes the arena and moves that root into a lifetime-independent result.
-  It does not clone the completed graph. All other roots drop normally,
-  including during panic unwinding. Cloned scope values retain the same call
-  identity; a fresh or nested driver has a different identity.
-
-  The arena, scope, handles, and completion sink are deliberately `!Send` and
-  `!Sync`. A raw `dreamvm_term::Term` is process-local, and the call foundation
-  must not weaken that boundary. A promoted raw term therefore remains
-  scheduler-thread-local; a later integration that needs a thread handoff must
-  use DREAM's detached ownership boundary rather than making the arena
-  transferable. Dirty Term lowering remains rejected. The direct normal-call
-  argument, user body, and final promotion use one call lifetime, and safe Rust
-  prevents handles and borrows escaping arena destruction. Future
-  construction, decode, and error encoding must join that same lifetime rather
-  than opening another ownership route.
-  Primitive/`String`/`Vec`/tuple values already satisfy both the transitional
-  DREAM macro codec and the new Rustler-local value traits. A bespoke
-  `impl Encoder for MyStruct` can be used directly with a call-scoped `Env`,
-  but is not yet accepted as a generated NIF return. Rustler-specific
-  coercions and wire semantics belong in shim-local `Encoder`/`Decoder`
-  implementations and generated glue;
-  [`dreamvm-nif`](dreamvm-nif.md) remains the native SDK codec and is not
-  changed globally to emulate Rustler. The full analysis is in the
-  [completion roadmap](../rust-interop/18-rustler-shim-roadmap.md).
-- Faithful `Error::Term(T: Encoder)` return is gated on retyping its current
-  DREAM-codec payload and adding semantic normal-call `NifReturnable`/raw-Env
-  macro integration on the shipped value layer. (Faithful `Error::Atom`
-  shipped via the `#[nif]` fold; see the `Error` entry.)
-- Leaf types gated on the `Env`/`Encoder` work (roadmap 4 tail): `NewBinary`
+- Remaining Rustler-local codec families and helpers: `Option`, tagged
+  `Result`, maps, ranges, derive-generated structs/enums, and feature-gated
+  modules need exact implementations and differential cases. The generated
+  normal-NIF seam is complete enough to consume each implementation as it
+  lands; DREAM's native codec remains unchanged.
+- Leaf types gated on remaining `Env` work or their own codec (roadmap 4 tail): `NewBinary`
   (`NewBinary::new(env, size)` takes an `Env`); `path`/`ErlOption`/`Truthy`
   (Rustler `Encoder`/`Decoder` impls -- `ErlOption`/`Truthy` are shim-owned so a
   DREAM-codec reimpl is orphan-clear, but `Path`/`PathBuf` are foreign, so their
-  codec needs the remaining generated conversion seam); iolist decode
+  codec needs an explicit shim implementation); iolist decode
   (`Binary::from_iolist(env, term)` / `Term::decode_as_binary` are env/term
   threaded, though `dreamvm-nif`'s `IoData` is the substrate); and `MapIterator`
   (needs a public pair-cursor in `dreamvm-nif` plus the loud map-**order**

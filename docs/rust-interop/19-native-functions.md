@@ -162,6 +162,25 @@ fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
     term.in_env(env)
 }
 
+struct UserId(i64);
+
+impl rustler::Encoder for UserId {
+    fn encode<'a>(&self, env: rustler::Env<'a>) -> rustler::Term<'a> {
+        rustler::Encoder::encode(&self.0, env)
+    }
+}
+
+impl<'a> rustler::Decoder<'a> for UserId {
+    fn decode(term: rustler::Term<'a>) -> rustler::NifResult<Self> {
+        Ok(Self(term.decode()?))
+    }
+}
+
+#[rustler::nif]
+fn next_user(value: UserId) -> UserId {
+    UserId(value.0 + 1)
+}
+
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
@@ -179,9 +198,13 @@ The current subset includes:
   `DirtyCpu`, and `DirtyIo` scheduling;
 - primitive, string, vector, tuple, big-integer, binary, atom, local-pid, and
   reference arguments and returns;
-- a copyable, call-scoped `Term<'call>` for direct normal-NIF arguments and a
-  direct return, including `get_env` and same-call `in_env`;
-- the checked `NifResult` success, returned-atom, and raised-error paths; and
+- normal-call conversion through Rustler's `Decoder` and `Encoder`, including
+  application-defined codecs like `UserId` above;
+- a copyable, call-scoped `Term<'call>` for normal-NIF arguments and semantic
+  returns, including `get_env` and same-call `in_env`;
+- `NifResult<T>`, all five `Error` variants, `Return<'call>`, and the
+  owned-binary special return; decode, body, and encode panics raise
+  `nif_panicked`; and
 - a first bounded `Env<'call>` surface for
   `rustler::schedule::consume_timeslice`.
 
@@ -202,9 +225,10 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
 This is a narrow call-scoped scheduling capability, not general `Env` support.
 Rustler resources and `ResourceArc`, the other `Env` term/message/reference
-verbs, and custom `Encoder`/`Decoder` codecs and derives are not supported by
-the shim today. They are unfinished compatibility work. A crate that uses them
-currently needs a DREAM-native port.
+verbs, and Rustler's derive macros are not supported by the shim today. They
+are unfinished compatibility work. A crate that uses them currently needs a
+DREAM-native port. Hand-written `Encoder` and `Decoder` implementations are
+supported for normal NIF signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned
@@ -213,15 +237,21 @@ its `Env`, or a borrow from escaping the call. DREAM also keeps these handles
 off other threads, so source that sends a Rustler `Term` through scoped threads
 needs a DREAM-native owned-value design instead.
 
-The current term shape is intentionally exact and small: at least one direct
-`Term<'_>` argument and a direct `Term<'_>` return on a normal NIF. Dirty term
-calls, `NifResult<Term<'_>>`, nested containers of `Term`, cross-environment
-`in_env`, constructors, inspection helpers, and custom codecs are rejected or
-remain unavailable. A panic in the supported body raises `nif_panicked`, as it
-does under stock Rustler. Incoming rooting clones DREAM's owning term before
-moving it into the arena. The normal production arena shares compound backing;
-the safe fallback may rebuild a compound value, so treat this as value-preserving
-call scoping rather than an unconditional zero-copy promise.
+Normal NIFs use one live call arena even when the source does not name an
+`Env`. Every argument decodes through Rustler's `Decoder`; the return is then
+handled by Rustler's semantic return contract. This means a type alias for
+`NifResult<Term<'_>>` behaves like its resolved type, `Error::Term(payload)`
+returns `{:error, payload}`, `Error::RaiseTerm(payload)` raises that payload,
+and `Return::Term` selects an already-rooted term. Invalid Rustler atom names
+and panics during decode, the body, or encode all become `error:nif_panicked`
+at the same boundary as stock Rustler.
+
+Dirty term calls, nested term containers without a corresponding Rustler codec,
+cross-environment `in_env`, constructors, and inspection helpers remain
+unavailable. Incoming rooting clones DREAM's owning term before moving it into
+the arena. The normal production arena shares compound backing; the safe
+fallback may rebuild a compound value, so treat this as value-preserving call
+scoping rather than an unconditional zero-copy promise.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion

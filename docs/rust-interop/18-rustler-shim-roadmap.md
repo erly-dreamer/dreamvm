@@ -63,17 +63,17 @@ a similarly named root item exists.
 
 | Upstream path or root alias | Current state | Exact current read |
 | --- | --- | --- |
-| `rustler::{init, nif}` | **partial / design-gated** | The macros are root re-exports. The supported `#[nif]` grammar and the callback-gated `init!` grammar are itemized below; full semantic conversion, panic, and load behavior is not complete. |
+| `rustler::{init, nif}` | **partial / design-gated** | The macros are root re-exports. Normal `#[nif]` argument, semantic return, and panic conversion are implemented; dirty term/custom-codec shapes and `init!` callbacks/resources remain bounded below. |
 | `rustler::atoms!` | **partial / design-gated** | This root macro exists in the shim with the common grammar and env-free caching, but its exact accessor traits and expression behavior remain bounded as itemized below. Upstream: `rustler/src/types/atom.rs:201-242`. |
 | `rustler::{resource_impl, NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum, NifUntaggedEnum}` | **partial / design-gated** | These proc macros are root re-exports, not feature-gated module items. All are absent from the shim and itemized below. Upstream: `rustler/src/lib.rs:75-78` and `rustler_codegen/src/lib.rs:56-458`. |
 | `rustler::{Atom, Binary, OwnedBinary, BigInt, LocalPid, Reference}` | **partial / design-gated** | Specific constructors, codecs, or NIF argument/return paths are proven below; none of these names means the complete upstream type contract is supported. |
 | `rustler::TermType` | **partial / design-gated** | The root re-export and high-level enum are absent. The exact variants and dynamic inspection family are itemized below. Upstream: `rustler/src/lib.rs:52-54` and `rustler/src/dynamic.rs:9-118`. |
-| `rustler::Term` | **partial / design-gated** | A public invariant, `Copy`, arena-backed `Term<'call>` now supports checked direct normal-call argument/return pass-through, `get_env`, and same-call `in_env`. Dirty/fallible/nested/cross-environment shapes, inspection, collection helpers, hashes, and the remaining exact traits stay gated. Upstream: `rustler/src/term.rs:15-167` plus extension impls in `rustler/src/types/*` and `rustler/src/dynamic.rs`. |
+| `rustler::Term` | **partial / design-gated** | A public invariant, `Copy`, arena-backed `Term<'call>` supports normal arguments and direct, `NifResult`, alias, and `Return` outcomes, plus `get_env` and same-call `in_env`. Dirty/cross-environment shapes, inspection, collection helpers, hashes, and remaining exact traits stay gated. Upstream: `rustler/src/term.rs:15-167` plus extension impls in `rustler/src/types/*` and `rustler/src/dynamic.rs`. |
 | `rustler::Env` | **partial / design-gated** | A first-position normal `Env<'call>` carries the live timeslice capability and direct-Term arena identity; `schedule::consume_timeslice`, cross-lifetime equality for the checked call identity, and `Term::get_env` are supported. Dirty Env remains timeslice-only; all other public verbs remain gated. Upstream: `rustler/src/env.rs:29-185`, `rustler/src/types/local_pid.rs:66-89`, `rustler/src/types/reference.rs:59-63`, and `rustler/src/resource/{arc,registration}.rs`. |
-| `rustler::{Decoder, Encoder}` | **partial / design-gated** | The exact root traits and direct value implementations now exist over the call arena. Generated `#[nif]` glue still delegates ordinary argument/return conversion to DREAM codecs, so custom codecs are not yet NIF-callable. Upstream: `rustler/src/types/mod.rs:47-134`. |
+| `rustler::{Decoder, Encoder}` | **supported for implemented codec families and application impls** | The exact root traits run generated normal-NIF argument/return conversion over one call arena. The remaining gap is missing upstream codec families and derives, not a separate generated bridge. Upstream: `rustler/src/types/mod.rs:47-134`. |
 | `rustler::{ErlOption, ListIterator, MapIterator, NewBinary}` | **partial / design-gated** | Root aliases are absent and their high-level implementations remain leaf-type and codec-bridge work. Upstream alias list: `rustler/src/lib.rs:41-44`; contracts: `rustler/src/types/{erlang_option,list,map,binary}.rs`. |
 | `rustler::{Monitor, Resource, ResourceArc, ResourceInitError}` | **partial / design-gated** | Root aliases and resource behavior are absent. Resources are required completion work, not a permanent decline. Upstream: `rustler/src/lib.rs:49-50`, `rustler/src/resource/monitor.rs:3-30`, `rustler/src/resource/traits.rs:24-63`, `rustler/src/resource/arc.rs:16-260`, and `rustler/src/resource/error.rs:1-8`. |
-| `rustler::{SchedulerFlags, Error, Return, NifResult}` | **partial / design-gated** | `NifResult` exists. `Error` exists with partial return behavior. `SchedulerFlags` and `Return<'a>` are absent. Sources: `rustler/src/{schedule,error,return}.rs`. |
+| `rustler::{SchedulerFlags, Error, Return, NifResult}` | **partial / design-gated** | `Error`, `Return<'a>`, and `NifResult` exist with exact checked normal-NIF outcomes, including arbitrary encoder payloads and aliases. `SchedulerFlags` is absent; dirty term/error payload ownership remains bounded by the dirty arena decision. Sources: `rustler/src/{schedule,error,return}.rs`. |
 | `rustler::{OwnedEnv, spawn, JobSpawner, ThreadSpawner}` | **permanently declined** | These names implement the handleless process-independent environment and arbitrary-thread send model. Migrate to explicit `Vm`/`Node`/`ProcessHandle` ownership and detached `OffHeapTerm` values. Upstream: `rustler/src/env.rs:204-350` and `rustler/src/thread.rs:7-70`. |
 | `rustler::{EnifAllocator, Nif}` | **permanently declined** as direct API | Both are C-entry/ERTS infrastructure rather than the high-level source model. Use Rust's allocator and `#[nif]`/`init!`; do not construct raw NIF entries. Upstream: `rustler/src/alloc.rs:1-52` and `rustler/src/nif.rs:1-27`. |
 | `rustler::types` | **partial / design-gated** | The module is absent. Completion must reproduce its high-level modules and aliases (`atom`, `binary`, `big_int`, `list`, `map`, `tuple`, `local_pid`, `reference`, `i128`, `path`, `truthy`, `elixir_struct`, `erlang_option`, plus hidden primitive/string behavior) while deliberately rejecting raw-only paths. Upstream: `rustler/src/types/mod.rs:4-52`. |
@@ -96,7 +96,7 @@ both when neither appears (`rustler_codegen/src/context.rs:25-38,164-205`).
 
 | Surface | Upstream contract | Current state |
 | --- | --- | --- |
-| `#[rustler::nif]` | Options are `name = "..."` and `schedule` set to one of `Normal`, `DirtyCpu`, or `DirtyIo`; repeated values are overwritten by the final value; the final export name is non-control ASCII; a path type whose final segment is `Env` is accepted only as the first parameter and removed from BEAM arity. The macro decodes arguments, catches panics, and dispatches through semantic `NifReturnable`. Source: `rustler_codegen/src/nif.rs:11-218` and `rustler/src/codegen_runtime.rs:24-142`. | **partial / design-gated.** Option parsing, final-name validation, first-`Env` arity, normal/dirty selection, and tested `NifResult` cases work. Direct normal Term pass-through owns its raw conversion seam and catches body/completion panic as exact `nif_panicked`; unsupported dirty, fallible, nested, and alias-shaped Term returns are rejected before the transitional heuristic. Other conversion still uses DREAM codecs and fallibility is recognized heuristically from return-type spelling. `Return`, owned-binary special return, arbitrary custom codecs, and all error variants await the codec/NifReturnable work. |
+| `#[rustler::nif]` | Options are `name = "..."` and `schedule` set to one of `Normal`, `DirtyCpu`, or `DirtyIo`; repeated values are overwritten by the final value; the final export name is non-control ASCII; a path type whose final segment is `Env` is accepted only as the first parameter and removed from BEAM arity. The macro decodes arguments, catches panics, and dispatches through semantic `NifReturnable`. Source: `rustler_codegen/src/nif.rs:11-218` and `rustler/src/codegen_runtime.rs:24-142`. | **partial / design-gated.** Normal calls always use one raw-term Env pole, decode every argument through Rustler's `Decoder`, and dispatch ordinary values, aliases, `NifResult`, all `Error` variants, `OwnedBinary`, and `Return` semantically. One boundary maps decode/body/encode/completion panic to exact `nif_panicked`. Option parsing, final-name validation, first-`Env` arity, and normal/dirty selection are checked. Dirty call-scoped terms and custom codecs remain loudly unsupported until detached dirty ownership exists. |
 | `rustler::init!` | First input is any `syn::Lit`; the common contract is a module string, optionally followed by the deprecated explicit function array and assignment options. The first `load = callback` is used; generated init registers all collected resources before invoking `fn(Env, Term) -> bool`; unknown assignments are parsed then ignored upstream. Source: `rustler_codegen/src/init.rs:8-142`. | **partial / design-gated.** DREAM accepts a string module and optional deprecated array with the upstream warning. It deliberately rejects `load`, unknown assignments, malformed tails, and non-string modules. Strict rejection is intentional: no unsupported option may be silently ignored. Transactional resources and callback execution are section 7 work. |
 | `rustler::atoms!` | Accepts attributed identifiers with optional arbitrary string expressions, optional trailing comma; lazily initializes every sibling in one `OwnedEnv`, then returns `Copy` `Atom`s. Source: `rustler/src/types/atom.rs:201-242`. | **partial / design-gated.** Grammar and sibling caching work with env-free canonical atoms, and the checked corpus covers default/custom literals. Accessors return `Clone` rather than `Copy` handles, and arbitrary expression semantics are not yet separately certified. |
 | `#[derive(NifMap)]` | Named struct fields map to atom keys; `#[rustler(encode)]`/`decode` may select one direction. Source: `rustler_codegen/src/map.rs:8-128` and `rustler_codegen/src/context.rs:25-38`. | **partial / design-gated** on Rustler codecs and term map helpers. |
@@ -134,19 +134,19 @@ part of compatibility, not incidental conveniences.
 
 | Upstream family | Upstream source anchor | Current state |
 | --- | --- | --- |
-| `Term`, `&T`, `Box<T>` | `rustler/src/types/mod.rs:54-87` | The exact traits and direct value impls are **implemented and focused-tested**. `Box<T>` deliberately retains upstream's implicit `Sized` bound: call through `&dyn Encoder` for a boxed trait object. Generated NIF conversion remains **partial / design-gated**. |
+| `Term`, `&T`, `Box<T>` | `rustler/src/types/mod.rs:54-87` | The exact traits and value impls are **implemented and focused-tested**. `Box<T>` deliberately retains upstream's implicit `Sized` bound: call through `&dyn Encoder` for a boxed trait object. Generated normal-NIF conversion is checked. |
 | `Option<T>` (`nil`) and `Result<T,E>` (`{ok,T}` / `{error,E}`) | `rustler/src/types/mod.rs:89-134` | **partial / design-gated.** DREAM codec semantics are not a substitute; implement these in the Rustler-local bridge. |
 | `HashMap<K,V>` | `rustler/src/types/mod.rs:136-171` | **partial / design-gated** on maps/iterator; iteration-order limits must stay explicit. |
-| Signed/unsigned integers, floats, bool | `rustler/src/types/primitive.rs:4-111`; 128-bit integers in `rustler/src/types/i128.rs:1-131` | The complete direct value family is **implemented and focused-tested**, including wide-then-cast narrow integers, integer-to-`f64`, and finite-`f32` edges. Generated NIF conversion and a stock differential extension remain **partial / design-gated**. |
-| `String`, `&str` | `rustler/src/types/string.rs:1-45` | Owned and borrowed direct value codecs are **implemented and focused-tested** with UTF-8 binary semantics. The checked generated path still proves only owned `String`; custom-codec integration remains **partial / design-gated**. |
-| `Vec<T>`, slices, `ListIterator`, list term helpers | `rustler/src/types/list.rs:41-215` | `Vec<T>` decode and vector/slice encoders are **implemented and focused-tested**, including Rustler's improper-list panic. `ListIterator`, term helpers, generated conversion, and stock differential coverage remain **partial / design-gated**. |
-| Tuples of arity 0 through 7 and tuple helpers | `rustler/src/types/tuple.rs:9-85` | Direct value codecs through arity seven are **implemented and focused-tested**. Free tuple helpers, generated conversion, and expanded stock differential coverage remain **partial / design-gated**. |
+| Signed/unsigned integers, floats, bool | `rustler/src/types/primitive.rs:4-111`; 128-bit integers in `rustler/src/types/i128.rs:1-131` | The complete value family and generated normal-NIF conversion are **implemented and focused-tested**, including wide-then-cast narrow integers, integer-to-`f64`, and finite-`f32` edges. More stock differential edges remain useful. |
+| `String`, `&str` | `rustler/src/types/string.rs:1-45` | Owned and borrowed codecs and generated normal-NIF conversion are **implemented and focused-tested** with UTF-8 binary semantics. |
+| `Vec<T>`, slices, `ListIterator`, list term helpers | `rustler/src/types/list.rs:41-215` | `Vec<T>` decode and vector/slice encoders run through generated normal-NIF conversion, including Rustler's improper-list panic. `ListIterator`, term helpers, and broader stock differential coverage remain **partial / design-gated**. |
+| Tuples of arity 0 through 7 and tuple helpers | `rustler/src/types/tuple.rs:9-85` | Value codecs through arity seven and generated normal-NIF conversion are **implemented and focused-tested**. Free tuple helpers and expanded stock differential coverage remain **partial / design-gated**. |
 | `RangeInclusive<T>` | `rustler/src/types/map.rs:348-370` | **partial / design-gated**; exact Elixir.Range decode semantics (an absent `step` is accepted, a present one must equal 1) need coverage. |
 | `Path`, `PathBuf`, `&Path` | `rustler/src/types/path.rs:1-29` | **partial / design-gated** on iodata/binary and Rustler codecs. |
 | `Truthy` | `rustler/src/types/truthy.rs:1-24` | **partial / design-gated**; false and nil are falsey, everything else truthy. |
 | `ErlOption<T>` | `rustler/src/types/erlang_option.rs:49-175` | **partial / design-gated**; preserve the standard traits/conversions and `undefined` encoding. |
 | `BigInt` | `rustler/src/types/big_int.rs` plus feature export | The root generated argument/return path is **supported** and the Rustler-local direct value codec is implemented; module topology remains partial. |
-| `Error`, `NifResult`, `Return`, `NifReturnable` | `rustler/src/error.rs:9-57`, `rustler/src/return.rs:5-16`, `rustler/src/codegen_runtime.rs:24-142` | **partial / design-gated.** Checked `Ok`, `Error::Atom`, and `RaiseAtom` paths work in selected normal/dirty functions; the bounded direct-Term path also maps panic to exact `nif_panicked`. The value codec now exists. `Error::Term`, arbitrary `RaiseTerm`, exact `Debug`, aliases, the `Return::{Term,Error}` wrapper, owned-binary specialization, and the general Rustler panic boundary await payload retyping plus semantic normal-call `NifReturnable`/raw-Env-pole macro integration on that layer. |
+| `Error`, `NifResult`, `Return`, `NifReturnable` | `rustler/src/error.rs:9-57`, `rustler/src/return.rs:5-16`, `rustler/src/codegen_runtime.rs:24-142` | **supported for normal NIFs.** Exact `Debug`, aliases, every `Error` variant with `Box<dyn Encoder>`, `Return::{Term,Error}`, owned-binary specialization, Latin-1 atom bounds, and the decode/body/encode panic boundary are focused-tested and in the three-leg ETF oracle. Dirty term/payload outcomes remain bounded by dirty ownership. |
 
 ## Handle types and helpers
 
@@ -199,12 +199,12 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 | Piece | State | Where |
 | --- | --- | --- |
 | Package/[patch] identity, package `rustler` 0.37.0 | **supported** | `crates/dreamvm-rustler-shim/`; exact-pin compatibility is proven by the checked ported-NIF assembly. |
-| Bounded `#[nif]` / `init!` lowering to `#[bif]` | **partial / design-gated** | The supported grammar is checked; semantic return/panic conversion, load callbacks, and broader types remain. |
+| Bounded `#[nif]` / `init!` lowering to `#[bif]` | **partial / design-gated** | Normal semantic argument/return/panic conversion and the supported grammar are checked; load callbacks, dirty term ownership, and broader types remain. |
 | Module-keyed `load_nif` interception without `.so` | **supported** for modules with linked functions | `crates/dreamvm-code-server/src/nif_interception.rs`; resource-only modules and transactional loaded generations remain section 7 work. |
-| Selected DREAM-codec passthrough paths | **partial / design-gated** | Checked examples cover specific integer, bool, `String`, `Vec<i64>`, tuple, and unit paths. This is not Rustler-local codec or whole-family support. |
+| Rustler-local generated codec paths | **supported for implemented families** | Checked examples cover application-defined codecs plus selected integer, bool, `String`, `Vec<i64>`, tuple, unit, binary, and identity paths through Rustler's traits. Missing upstream families remain itemized above. |
 | Selected `Binary<'a>` and `OwnedBinary` paths | **partial / design-gated** | Zero-copy binary input/subbinary and written owned-binary return are checked; the complete method/trait surfaces are not. |
-| Direct normal `Term<'call>` pass-through | **supported for the checked shape** | A `Copy`, invariant arena handle accepts one or more direct arguments, exposes `get_env` and same-call `in_env`, promotes a direct return, and maps body/completion panic to `nif_panicked`. Dirty, fallible, nested, cross-environment, and thread-transfer shapes are rejected. |
-| Fallibility: `NifResult<T>` and five-variant `Error` spelling | **partial / design-gated** | Checked `Ok`, `Error::Atom`, and `RaiseAtom` paths are faithful. Arbitrary `Encoder`, `Error::Term`, `Return`, aliases, and panic semantics outside the direct-Term slice remain. |
+| Normal `Term<'call>` arena | **supported for checked semantic shapes** | A `Copy`, invariant handle accepts direct arguments, exposes `get_env` and same-call `in_env`, and returns through direct, aliased `NifResult`, and `Return` outcomes. Dirty, cross-environment, and thread-transfer shapes are rejected. |
+| Normal fallibility and return outcomes | **supported** | `NifResult<T>`, all five `Error` variants, arbitrary encoder payloads, `Return`, aliases, `OwnedBinary`, and exact panic conversion are covered by the three-leg oracle. |
 | Dirty selection: `Normal`/`DirtyCpu`/`DirtyIo` | **supported** for checked unchanged bodies and selected fallible returns | Final option wins; synthesized ignored token preserves stock run-to-completion. Dirty term/env/resource completion remains gated by the arena. |
 | Dual-run ETF differential harness | **supported as a proof mechanism** | `examples/ported-nif/`, `cargo xtask check-ported-nif`; its current corpus bounds every support claim above. |
 
@@ -215,9 +215,9 @@ from similarly shaped DREAM types:
 
 | Evidence | What it proves | What it does not prove |
 | --- | --- | --- |
-| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with the exact stock crates and with the shim; its ETF corpus covers selected binary/string/vector/tuple/unit/integer/bigint/atom/pid/reference values, ordinary and dirty calls, selected fallible paths, final-option precedence, owned-binary return, subbinary use, normal/dirty 100% timeslice observations, a nested binary/list/map direct-Term round trip through `get_env`/same-call `in_env`, and exact `nif_panicked`. The hand-written DREAM twin is a third comparison leg. | Other Term constructors, methods, traits, cross-environment or dirty/fallible/nested Term shapes, module paths, numeric edge semantics, custom codecs, derives, resources, callbacks, or Cargo features. |
-| `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui}.rs` | External-facade compile-pass/fail behavior for final name/schedule precedence, accepted `Env` placement, the direct normal Term shape, lifetime/thread/cross-call exclusion, dirty/fallible/nested/alias Term rejection, malformed/unknown NIF options, the deprecated init function list, and loud callback/unknown/malformed init rejection. | Broader runtime conversion, load transaction, or resource behavior. |
-| `crates/dreamvm-rustler-shim/tests/smoke.rs` and shim unit tests | Generated module/name/arity/cost metadata, direct-Term Env-pole selection and root promotion, dirty no-op/fallible composition, atom/binary/owned-binary helper units, and local error conversion behavior. | Stock compatibility unless the same case also appears in the ETF oracle. |
+| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with the exact stock crates and with the shim; its ETF corpus covers application codecs, aliases, every `Error` variant, both `Return` arms, owned-binary specialization, badarg, decode/body/encode panics, selected built-in values, normal/dirty calls, timeslice observations, and a nested direct-Term round trip. The hand-written DREAM twin is a third comparison leg. | Other Term constructors, methods, traits, cross-environment or dirty/nested Term shapes, missing codec families, derives, resources, callbacks, module paths, or Cargo features. |
+| `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui}.rs` | External-facade compile-pass/fail behavior for final name/schedule precedence, accepted `Env` placement, semantic normal conversion including aliases/custom codecs/`OwnedBinary`/`Return`, lifetime/thread/cross-call exclusion, dirty and codec-missing nested Term rejection, malformed/unknown NIF options, and loud init rejection. | Load transactions, resources, and codec families without a compile case. |
+| `crates/dreamvm-rustler-shim/tests/smoke.rs` and shim unit tests | Generated module/name/arity/cost metadata, one Env-pole selection and root promotion, exact normal semantic outcomes and Latin-1 limits, dirty no-op/fallible composition, and helper units. | Stock compatibility unless the same case also appears in the ETF oracle. |
 | `crates/dreamvm-interp/src/lib.rs` test `rustler_consume_timeslice_charges_the_live_process_budget` | Production Env-registration dispatch; descriptor-plus-body ownership; 100%, 90+10, four 25%, 1%, low/high clamp, and fallible normal paths against one live process budget. | A stock differential for every sequence; the current stock corpus directly checks only normal and dirty 100%. |
 
 ## Detailed dependency and design notes
@@ -264,13 +264,13 @@ still need to become term-producing consumers of section 5's shipped
 normal-call arena. Do not bypass that arena with a decorative or detached
 environment.
 
-## 2. Faithful `Error::Atom` return
+## 2. Faithful semantic normal returns
 
-State: **partial / design-gated**. `Error::Atom` is differentially covered, and
-the bounded direct-Term path maps panic to exact `nif_panicked`. The direct
-value codec is present. `Error::Term`, semantic return aliases, `Return`, and
-the general Rustler panic boundary remain gated on payload retyping and the
-semantic normal-call return/macro integration described in section 5.
+State: **supported for normal NIFs**. The same-source oracle covers ordinary
+values, aliases, `NifResult`, all five `Error` variants, `Return`,
+`OwnedBinary`, and exact `nif_panicked` conversion for decode, body, and encode
+panics. Dirty term and arbitrary payload outcomes remain gated on detached
+dirty ownership rather than sharing the scheduler-local arena.
 
 Ground truth from `rustler/src/error.rs:9-57` and
 `rustler/src/codegen_runtime.rs:24-59` (`NifReturnable::into_returned`): the
@@ -281,21 +281,14 @@ two return-shaped variants are genuine *returns*, not raises --
   `{error, s}`, which is misleading; the returned value is the atom alone.
 - `Error::Term(t)` makes the NIF return the tuple `{error, t}`.
 
-The `#[nif]` lowering now matches a `NifResult<T>` before `#[bif]` sees it:
-`Ok(v)` encodes `v`, `Err(Error::Atom(s))` returns the bare atom, and the raise
-variants flow through the exception arm. A direct `From<Error> for Exception`
-still maps a return-shaped error to a loud, self-labelled raise rather than
-silently changing it; shim-lowered NIFs take the faithful fold.
-
-`Error::Term(Box<dyn Encoder>)` is the same match arm, but the payload is an
-arbitrary Rustler encoder. The exact object-safe trait and direct value codecs
-now exist. The shim's variant is still differently typed as
-`Box<dyn dreamvm_nif::Encode>`, so source using a custom Rustler encoder cannot
-construct the upstream payload contract. Completion requires retyping the
-payload, encoding through `&dyn Encoder` in the normal call's `Env`, and
-folding the resulting raw term through semantic `NifReturnable` macro glue.
-That same generated seam must consume custom `Decoder`/`Encoder` signatures;
-the current generated path still delegates ordinary values to DREAM codecs.
+The `#[nif]` lowering hands raw arguments and a raw result to `#[bif]`, then
+owns Rustler conversion inside one higher-ranked Env scope. It decodes through
+`Decoder`, invokes the unchanged body, and calls a safe internal analogue of
+Rustler's `NifReturnable`. `Error::{RaiseTerm,Term}` carry the exact
+`Box<dyn Encoder>` payload and encode with that live Env. Return-type aliases
+need no syntax recognition. A direct `From<Error> for Exception` remains only
+for dirty/transitional non-semantic contexts and rejects term payloads loudly;
+normal shim-lowered NIFs never take that path.
 
 ## 3. Dirty NIFs: compose scheduling and fallibility
 
@@ -447,7 +440,7 @@ the `#[nif]` lowering supplies these capabilities. The first-parameter
 detection and normal `wants_env` lowering are now proven; extending the handle
 must preserve that call-only boundary.
 
-**(c) Trait bridging under coherence -- the remaining macro seam.** The shim
+**(c) Trait bridging under coherence -- landed for normal NIFs.** The shim
 now defines the exact `Encoder`/`Decoder<'a>` traits and explicit direct value
 impls for `Term`, references and sized boxes, primitive widths, strings,
 vectors/slices, tuples through arity seven, `Atom`, `Binary`, `LocalPid`,
@@ -457,38 +450,25 @@ including improper-list panic and numeric coercion edges. A blanket
 used: it would freeze DREAM codec semantics onto every type, overlap future
 exact Rustler implementations, and already gets numeric edge behavior wrong.
 Rustler-local primitive and container families need explicit implementations
-and differential cases. The *reverse* direction is also a trap: `#[bif]`'s
-generated glue converts arguments and returns via DREAM's
-`Decode`/`Encode` bounds, and the orphan rule forbids the shim from
-blanket-implementing those foreign traits for `T: Decoder` (uncovered type
-parameter), while the dependency direction forbids `dreamvm-nif` from naming
-the shim's traits. So a user's bespoke `impl Encoder for MyStruct` can never
-satisfy the bounds `#[bif]` asks for. The consequence: the `#[nif]` lowering
-must stop delegating argument/return conversion to `#[bif]`'s trait bounds and
-generate its own conversion glue against the shim traits -- hand `#[bif]` raw
-term-typed arguments and a term-typed return, and do `Decoder`-based decode /
-`Encoder`-based encode inside the generated body. That is a macro-architecture
-decision (it moves the conversion seam from `#[bif]` into the shim for
-shim-lowered functions only), and it is the reason this item is a design pass
-rather than a patch. Rustler-specific coercions, errors, and wire semantics
-stay in these shim-local traits and glue. The ordinary
+and differential cases. The reverse direction remains an orphan-rule trap, so
+the landed `#[nif]` lowering no longer asks `#[bif]` to decode or encode normal
+NIF values. It gives `#[bif]` raw term arguments and a raw result, then runs
+`Decoder` argument conversion and semantic `NifReturnable` conversion inside
+one live call arena. Application-defined codecs consequently compose without
+the macro inspecting type names. Rustler-specific coercions, errors, and wire
+semantics stay in these shim-local traits and glue. The ordinary
 [`dreamvm-nif` codec](../crates/dreamvm-nif.md) remains DREAM's native SDK
 contract; generally useful low-level term cursors may be added there, but it is
 not globally changed to emulate Rustler.
 
-Selected primitive, `String`, `Vec`, tuple, and binary generated paths still
-flow through DREAM's codec today. That is transitional coverage, not the
-purpose boundary of this bridge. The next slice moves generated argument and
-return conversion onto the Rustler-local traits. Option/Result data codecs,
-error/return folding, additional containers and helpers, bespoke impls, and
-everything section 6 generates remain subsequent consumers of that seam.
+Option/Result data codecs, additional containers and helpers, and everything
+section 6 generates remain subsequent consumers of the landed seam.
 
 ## 6. The derive ecosystem
 
-State: **partial / design-gated by inheritance** -- the derives are bounded work,
-but every one of them generates impls of the section 5 traits, so they are
-gated on that design decision. Effort once the codec-trait bridge lands: roughly one to
-two weeks for the full set with per-derive differential fixtures.
+State: **partial / implementation-gated** -- the derives are bounded work and
+can now target the landed section 5 traits. Effort remains roughly one to two
+weeks for the full set with per-derive differential fixtures.
 
 This is the **highest-value remaining piece**. Real Rustler crates lean on the
 derives for their argument and return types far more than on hand-written
@@ -645,10 +625,10 @@ crate by definition has Rust source.
 
 ## Suggested sequencing
 
-The dependency structure is: section 5's landed arena and direct codec value
-layer support the remaining generated conversion seam. That seam unlocks the
-derives (section 6), the faithful `Error::Term` tail of section 2, and the
-codec face of resources (section 7). Transactional load/resource work is
+The dependency structure is: section 5's call arena, Rustler-local value layer,
+and generated normal conversion seam have landed. They unlock the derives
+(section 6), remaining codec families, and the codec face of resources
+(section 7). Transactional load/resource work is
 otherwise a separate large track. `OwnedEnv` is a certification and migration
 item, not an implementation step.
 
@@ -656,21 +636,20 @@ item, not an implementation step.
    with the fallible-return fold, the public macro grammar rejects unsupported
    options instead of swallowing them, and the Rustler 0.37 matrix and
    same-source oracle cover the resulting behavior.
-2. **The safe call arena and direct codec layer** (section 5): the bounded
+2. **The safe call arena and semantic codec layer (landed)** (section 5): the bounded
    public `Term<'call>` handle, `Env` lowering, lifetime-independent promotion,
-   exact traits, and first value families are proven. Extend that substrate
-   with generated Rustler-local argument/return conversion and its remaining
-   arena consumers.
+   exact traits, first value families, generated normal argument/return
+   conversion, all `Error` outcomes, aliases, `Return`, `OwnedBinary`, and the
+   unified panic boundary are proven. Extend it with remaining codec families
+   and arena consumers.
 3. **Derives** (section 6), in the table's order -- `NifMap`/`NifTuple` first
    as the template-provers, `NifTaggedEnum` last. This is where the adoption
    payoff concentrates: with derives, the common "structs in, structs out"
    Rustler crate runs unmodified.
-4. **Faithful `Error::Term`** builds on the semantic return seam; land it with
-   the derives' fixture wave.
-5. **Transactional load and resources** (section 7): design and land the
+4. **Transactional load and resources** (section 7): design and land the
    per-attempt transaction plus faithful identity, lifecycle, monitor, and
    callback semantics. Its codec face consumes section 5.
-6. **Certification:** every matrix row reaches a terminal classification.
+5. **Certification:** every matrix row reaches a terminal classification.
    Compile-reject the `OwnedEnv` family with the section 8 migration, and keep
    the same-source stock-BEAM/DREAM oracle as the support proof.
 
