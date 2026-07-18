@@ -13,7 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-use dreamvm_test::{Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, LiveVm, Term, TestVmError, Vm};
+use dreamvm_test::{
+    Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, LiveVm, Term, TestVmError, Vm,
+};
 
 /// A compiled monitor: announce `armed` (so the test can fence on it), then park
 /// on a 30-second `receive ... after` and report the timeout. The announce and

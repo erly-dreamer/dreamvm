@@ -64,9 +64,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// A production table passes `&[]`, so it is byte-identical to the pre-ADR
 /// table -- no capability-tagged BIF (e.g. the `dreamvm_test` veneer) enters it.
 /// A test-capability VM passes its construction-time capability set.
-pub fn build_bif_table_with_capabilities(
-    capabilities: &[&str],
-) -> dreamvm_bif_erlang::BifTable {
+pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
     // BifTable::with_capabilities walks inventory::iter() to collect erlang:*
     // BIFs and all other BIFs submitted by #[bif] in linked crates (filtered to
     // the enabled capability set). extend() silently skips any BIF already
