@@ -40,6 +40,11 @@ a pointer into storage that a later write reclaims.
 interpreter applies the active scheduling multiplier. Point operations report
 no extra work beyond ordinary BIF dispatch.
 
+The static fallback registrations classify their reduction charge owner as
+`RuntimeIntercept`. `dreamvm::build_bif_table` uses the structured extension
+path so that cold metadata survives aggregation; the live intercept remains the
+only component that performs runtime accounting.
+
 ## Compatibility details
 
 - Missing `get/1` keys raise bare `badarg`, matching

@@ -605,6 +605,7 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
     name = "binary_to_term",
     arity = 1,
     cost = 1,
+    charge_owner = "body",
     wants_process = true
 )]
 pub fn bif_binary_to_term_1(
@@ -674,6 +675,7 @@ pub fn bif_binary_to_term_1(
     name = "binary_to_term",
     arity = 2,
     cost = 1,
+    charge_owner = "body",
     wants_process = true
 )]
 pub fn bif_binary_to_term_2(

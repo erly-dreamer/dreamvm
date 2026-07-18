@@ -226,6 +226,8 @@ pub struct ExtBifEntry {
     /// Optional size-proportional cost function (K3 Gap B); see
     /// [`dreamvm_error::BifRegistration::cost_fn`].
     pub cost_fn: Option<dreamvm_error::BifCostFn>,
+    /// Cold authoring metadata for cost audit and calibration tooling.
+    pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The BIF body function pointer (via per-arity shim).
     pub func: BifFn,
 }
@@ -381,7 +383,7 @@ impl BifTable {
                 cost: reg.cost,
                 cost_fn: reg.cost_fn,
                 func: reg.func,
-                cost_origin: reg.cost_origin,
+                cost_metadata: reg.cost_metadata,
                 capability: reg.capability,
             });
         }
@@ -592,8 +594,30 @@ impl BifTable {
                 // size-proportional cost is authored via `#[bif(cost = "...")]`
                 // and arrives through inventory, not `extend`.
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func,
             });
+        }
+    }
+
+    /// Extend the dispatch table with fully structured BIF entries.
+    ///
+    /// This is the metadata-preserving counterpart to the legacy five-tuple
+    /// [`Self::extend`] API. It has the same insert-or-skip behavior, but keeps
+    /// an entry's dynamic cost callback and cold cost metadata intact.
+    pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = ExtBifEntry>) {
+        for entry in entries {
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
+            if self.by_mfa.contains_key(&key) {
+                continue;
+            }
+            let idx = self.entries.len() + self.ext.len();
+            self.by_mfa.insert(key, BifRef::new(idx as u32));
+            self.ext.push(entry);
         }
     }
 
@@ -633,6 +657,7 @@ impl BifTable {
                 // size-proportional cost is authored via `#[bif(cost = "...")]`
                 // and arrives through inventory, not `extend`.
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func,
             });
         }
@@ -668,6 +693,7 @@ impl BifTable {
                 arity: e.arity,
                 cost: e.cost,
                 cost_fn: e.cost_fn,
+                cost_metadata: e.cost_metadata,
                 func: e.func,
             })
         } else {
@@ -679,6 +705,7 @@ impl BifTable {
                 arity: e.arity,
                 cost: e.cost,
                 cost_fn: e.cost_fn,
+                cost_metadata: e.cost_metadata,
                 func: e.func,
             })
         }
@@ -861,6 +888,8 @@ pub struct BifEntryView<'a> {
     pub cost: u32,
     /// Optional size-proportional cost function (K3 Gap B).
     pub cost_fn: Option<dreamvm_error::BifCostFn>,
+    /// Cold authoring metadata for cost audit and calibration tooling.
+    pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The BIF body function pointer.
     pub func: BifFn,
 }
@@ -1048,6 +1077,72 @@ mod tests {
         assert_eq!(view.function, "get");
         assert_eq!(view.arity, 2);
         assert_eq!(view.cost, 3);
+        assert_eq!(
+            view.cost_metadata,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "the legacy five-tuple API has conservative explicit/descriptor/normal metadata",
+        );
+    }
+
+    #[test]
+    fn inventory_registration_metadata_reaches_entry_view_unchanged() {
+        let table = BifTable::new();
+        let bif_ref = table
+            .lookup("erlang", "+", 2)
+            .expect("erlang:+/2 inventory registration");
+        let registration = table.entry(bif_ref).expect("inventory entry");
+        let view = table.entry_view(bif_ref).expect("inventory entry view");
+
+        assert_eq!(view.cost, registration.cost);
+        match (view.cost_fn, registration.cost_fn) {
+            (Some(view_fn), Some(registration_fn)) => {
+                assert!(std::ptr::fn_addr_eq(view_fn, registration_fn));
+            }
+            (None, None) => {}
+            _ => panic!("entry view changed the inventory cost callback"),
+        }
+        assert_eq!(view.cost_metadata, registration.cost_metadata);
+        assert!(std::ptr::fn_addr_eq(view.func, registration.func));
+    }
+
+    fn dynamic_test_cost(_args: &[Term]) -> u32 {
+        9
+    }
+
+    #[test]
+    fn structured_extension_preserves_metadata_callback_dispatch_and_cost() {
+        let mut table = BifTable::new();
+        let metadata = dreamvm_error::BifCostMetadata::defaulted(
+            dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndContinuation,
+            dreamvm_error::BifSchedule::DirtyIo,
+        );
+        table.extend_entries([ExtBifEntry {
+            module: "metadata_test",
+            function: "structured",
+            arity: 1,
+            cost: 0,
+            cost_fn: Some(dynamic_test_cost),
+            cost_metadata: metadata,
+            func: dummy_bif,
+        }]);
+
+        let bif_ref = table
+            .lookup("metadata_test", "structured", 1)
+            .expect("structured extension resolves");
+        let view = table.entry_view(bif_ref).expect("structured entry view");
+        assert_eq!(view.cost_metadata, metadata);
+        assert!(view.cost_fn.is_some_and(|cost_fn| std::ptr::fn_addr_eq(
+            cost_fn,
+            dynamic_test_cost as dreamvm_error::BifCostFn
+        )));
+
+        let arg = Term::from(42i64);
+        assert_eq!(table.reduction_cost(bif_ref, std::slice::from_ref(&arg)), 9);
+        let result = table
+            .dispatch(bif_ref, std::slice::from_ref(&arg))
+            .into_sync_result()
+            .expect("structured metadata must not alter dispatch");
+        assert_eq!(result, arg);
     }
 
     #[test]

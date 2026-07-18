@@ -834,7 +834,13 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
 /// `erlang:phash2/1` -- portable hash masked to `0 .. 2^27 - 1`.
 ///
 /// OTP source: `bif.c` `phash2_1`: `make_small(make_hash2(T) & ((1<<27)-1))`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "phash2", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "phash2",
+    arity = 1,
+    cost = 1,
+    charge_owner = "body"
+)]
 pub fn bif_phash2_1(term: Term) -> Result<Term, Exception> {
     let (hash, nodes) = make_hash2_counted(&term);
     dreamvm_error::extra_reductions::charge_extra_reductions(nodes / PHASH2_NODES_PER_REDUCTION);
@@ -853,7 +859,13 @@ pub fn bif_phash2_1(term: Term) -> Result<Term, Exception> {
 /// OTP source: `bif.c` `phash2_2`: rejects `Range == 0`, `Range >= 2^32`
 /// (except the `2^32` special case), and non-integers with `badarg`; then
 /// `final_hash = hash % range` (range 0 meaning the full 2^32).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "phash2", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "phash2",
+    arity = 2,
+    cost = 1,
+    charge_owner = "body"
+)]
 pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
     // Decode Range. Accept a non-negative integer in 1 ..= 2^32.
     // 2^32 is the documented special case meaning "no modulus" (full hash).

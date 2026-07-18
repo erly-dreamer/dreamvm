@@ -104,6 +104,11 @@ inventory vocabulary. `extra_reductions` lets a synchronous whole-term walk
 report work discovered by its single traversal. Charges saturate at `u32::MAX`
 and are drained immediately after dispatch.
 
+`BifCostMetadata` is the cold audit vocabulary attached to registrations. It
+records `CostOrigin`, `ReductionChargeOwner`, and `BifSchedule` as one complete
+value with const constructors and deliberately has no `Default` implementation.
+It is descriptive: runtime accounting does not branch on it.
+
 ## Other public types
 
 `AppEnvLookupError` preserves a concrete runtime source without exposing

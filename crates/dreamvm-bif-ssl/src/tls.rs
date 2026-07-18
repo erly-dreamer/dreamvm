@@ -7075,6 +7075,7 @@ inventory::submit! {
         arity: 2,
         cost: 5,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_controlling_process_2,
         origin: module_path!(),
     }
@@ -9909,6 +9910,31 @@ mod tests {
 
         let _ = t_close_1(server);
         let _ = t_close_1(listener);
+    }
+
+    #[test]
+    fn controlling_process_keeps_plain_and_process_registration_costs_distinct() {
+        let plain = inventory::iter::<dreamvm_error::BifRegistration>()
+            .find(|reg| {
+                reg.module == "ssl" && reg.function == "controlling_process" && reg.arity == 2
+            })
+            .expect("plain ssl:controlling_process/2 registration");
+        let process = inventory::iter::<dreamvm_process::ProcessBifRegistration>()
+            .find(|reg| {
+                reg.module == "ssl" && reg.function == "controlling_process" && reg.arity == 2
+            })
+            .expect("process-aware ssl:controlling_process/2 registration");
+
+        assert_eq!(plain.cost, 3);
+        assert_eq!(process.cost, 5);
+        assert_eq!(
+            plain.cost_metadata,
+            dreamvm_error::BifCostMetadata::legacy()
+        );
+        assert_eq!(
+            process.cost_metadata,
+            dreamvm_error::BifCostMetadata::legacy()
+        );
     }
 
     #[test]

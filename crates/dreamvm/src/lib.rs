@@ -116,14 +116,16 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
     }));
 
     // --- persistent_term:* ---
-    table.extend(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
-        (
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-        )
+    table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_bif_erlang::ExtBifEntry {
+            module: e.module,
+            function: e.function,
+            arity: e.arity,
+            cost: e.cost,
+            cost_fn: None,
+            cost_metadata: e.cost_metadata,
+            func: e.func as dreamvm_bif_erlang::BifFn,
+        }
     }));
 
     // --- asn1rt_nif:* ---
@@ -1649,9 +1651,19 @@ mod tests {
     #[test]
     fn merged_table_resolves_persistent_term_get() {
         let table = build_bif_table();
-        assert!(
-            table.lookup("persistent_term", "get", 1).is_some(),
-            "persistent_term:get/1 must resolve in the merged BIF table"
+        let bif_ref = table
+            .lookup("persistent_term", "get", 1)
+            .expect("persistent_term:get/1 must resolve in the merged BIF table");
+        assert_eq!(
+            table
+                .entry_view(bif_ref)
+                .expect("persistent_term:get/1 entry view")
+                .cost_metadata,
+            dreamvm_error::BifCostMetadata::explicit(
+                dreamvm_error::ReductionChargeOwner::RuntimeIntercept,
+                dreamvm_error::BifSchedule::Normal,
+            ),
+            "structured aggregation must preserve runtime-intercept metadata",
         );
     }
 

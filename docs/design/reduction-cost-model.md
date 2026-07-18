@@ -126,6 +126,13 @@ Operations implemented directly at the interpreter or scheduler boundary do
 not borrow a cost from a fallback registry entry. The component that performs
 the operation reports the work it can observe.
 
+Registrations describe this ownership in cold `BifCostMetadata`: descriptor,
+descriptor-plus-body, descriptor-plus-continuation, or runtime intercept, along
+with cost origin and normal/dirty schedule. The metadata exists for census,
+audit, and future calibration only. Runtime accounting remains authoritative in
+the descriptor, body channel, continuation, or intercept named by the existing
+implementation and never branches on the metadata.
+
 Examples include:
 
 - old-code frame scans, charged to the process whose frames are inspected;

@@ -165,6 +165,9 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 /// - `wants_process = true` -- use the lower component process/table form.
 /// - `schedule = "dirty_cpu" | "dirty_io"` -- decode owned arguments and run
 ///   blocking work through the dirty scheduler contract.
+/// - `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`
+///   -- record which component owns reduction accounting. Defaults to
+///   `"descriptor"`; this is cold audit metadata and does not change dispatch.
 /// - `capability = "<tag>"` -- gate the BIF on a VM construction-time
 ///   capability (ADR 0036); plain form only.
 ///
@@ -421,6 +424,10 @@ struct BifArgs {
     /// Tokio's tracked blocking pool when present and the bounded standard
     /// fallback otherwise.
     schedule: Schedule,
+    /// Which component owns reduction charging beyond ordinary descriptor
+    /// dispatch. This is registration metadata only; generated runtime paths
+    /// never branch on it.
+    charge_owner: ChargeOwner,
     /// Optional capability tag (ADR 0036). `Some(tag)` gates this BIF's presence
     /// on `tag` being in the VM's construction-time capability set, so the BIF
     /// is absent -- not merely erroring -- on a VM without it. `None` (the
@@ -439,6 +446,15 @@ enum Schedule {
     DirtyCpu,
     /// Dirty-IO: a blocking-IO body offloaded to the blocking pool.
     DirtyIo,
+}
+
+/// Reduction charge owner selected by the optional `charge_owner` attribute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChargeOwner {
+    Descriptor,
+    Body,
+    Continuation,
+    Intercept,
 }
 
 impl Schedule {
@@ -479,6 +495,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut wants_process: bool = false;
     let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
+    let mut charge_owner: Option<ChargeOwner> = None;
     let mut capability: Option<String> = None;
 
     for meta in &metas {
@@ -578,6 +595,37 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                     }
+                    "charge_owner" => {
+                        if charge_owner.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `charge_owner`",
+                            ));
+                        }
+                        if let Lit::Str(s) = lit {
+                            charge_owner = Some(match s.value().as_str() {
+                                "descriptor" => ChargeOwner::Descriptor,
+                                "body" => ChargeOwner::Body,
+                                "continuation" => ChargeOwner::Continuation,
+                                "intercept" => ChargeOwner::Intercept,
+                                other => {
+                                    return Err(syn::Error::new_spanned(
+                                        lit,
+                                        format!(
+                                            "charge_owner must be \"descriptor\", \"body\", \
+                                             \"continuation\", or \"intercept\", got {other:?}"
+                                        ),
+                                    ));
+                                }
+                            });
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "charge_owner must be a string literal (\"descriptor\", \
+                                 \"body\", \"continuation\", or \"intercept\")",
+                            ));
+                        }
+                    }
                     "capability" => {
                         if let Lit::Str(s) = lit {
                             capability = Some(s.value());
@@ -653,6 +701,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         wants_process,
         wants_env,
         schedule,
+        charge_owner: charge_owner.unwrap_or(ChargeOwner::Descriptor),
         capability,
     })
 }
@@ -1135,6 +1184,40 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         quote! { ::core::option::Option::None }
     };
 
+    // Complete cold cost metadata shared by all three registration poles.
+    // Runtime dispatch/accounting never reads this record.
+    let cost_origin_token = if args.cost_explicit {
+        quote! { ::dreamvm_error::CostOrigin::Explicit }
+    } else {
+        quote! { ::dreamvm_error::CostOrigin::Default }
+    };
+    let charge_owner_token = match args.charge_owner {
+        ChargeOwner::Descriptor => {
+            quote! { ::dreamvm_error::ReductionChargeOwner::DispatchDescriptor }
+        }
+        ChargeOwner::Body => {
+            quote! { ::dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody }
+        }
+        ChargeOwner::Continuation => {
+            quote! { ::dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndContinuation }
+        }
+        ChargeOwner::Intercept => {
+            quote! { ::dreamvm_error::ReductionChargeOwner::RuntimeIntercept }
+        }
+    };
+    let schedule_token = match args.schedule {
+        Schedule::Normal => quote! { ::dreamvm_error::BifSchedule::Normal },
+        Schedule::DirtyCpu => quote! { ::dreamvm_error::BifSchedule::DirtyCpu },
+        Schedule::DirtyIo => quote! { ::dreamvm_error::BifSchedule::DirtyIo },
+    };
+    let cost_metadata_token = quote! {
+        ::dreamvm_error::BifCostMetadata::new(
+            #cost_origin_token,
+            #charge_owner_token,
+            #schedule_token,
+        )
+    };
+
     let inventory_submit = if args.wants_env {
         // Env-holding BIFs register against `dreamvm_bif_traits::
         // EnvBifRegistration` -- a distinct inventory from the `wants_process`
@@ -1152,6 +1235,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     arity: #arity_val,
                     cost: #static_cost_token,
                     cost_fn: #cost_fn_token,
+                    cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
                 }
@@ -1176,6 +1260,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     arity: #arity_val,
                     cost: #static_cost_token,
                     cost_fn: #cost_fn_token,
+                    cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
                 }
@@ -1187,13 +1272,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Some(tag) => quote! { ::core::option::Option::Some(#tag) },
             None => quote! { ::core::option::Option::None },
         };
-        // Record whether the author pinned the cost. A calibration overlay
-        // reads this to fill only defaulted costs, never an explicit one.
-        let cost_origin_token = if args.cost_explicit {
-            quote! { ::dreamvm_error::CostOrigin::Explicit }
-        } else {
-            quote! { ::dreamvm_error::CostOrigin::Default }
-        };
         quote! {
             ::inventory::submit! {
                 ::dreamvm_error::BifRegistration {
@@ -1203,7 +1281,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     cost: #static_cost_token,
                     cost_fn: #cost_fn_token,
                     func: #shim_name,
-                    cost_origin: #cost_origin_token,
+                    cost_metadata: #cost_metadata_token,
                     capability: #capability_token,
                 }
             }

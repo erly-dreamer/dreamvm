@@ -26,12 +26,16 @@ fn add(left: u64, right: u64) -> u64 {
 The macro decodes the two BEAM arguments as `u64` values and encodes the return
 value. A conversion failure raises `error:badarg` before `add` runs.
 
-The required attributes are:
+The module is supplied either at the site or once through `bif_module!`:
 
 - `module = "..."`: BEAM module name.
-- `name = "..."`: BEAM function name.
-- `arity = N`: number of BEAM arguments.
-- `cost = ...`: an integer, a `u32` constant path, or a quoted cost expression.
+
+The derivable attributes are optional overrides:
+
+- `name = "..."`: defaults to the Rust function name.
+- `arity = N`: derived from the signature and cross-checked when present.
+- `cost = ...`: an integer, a `u32` constant path, or a quoted cost expression;
+  defaults to one reduction.
 
 The optional attributes select a different execution context:
 
@@ -40,6 +44,9 @@ The optional attributes select a different execution context:
 - `wants_process = true`: use the lower-level caller and process-table form.
 - `schedule = "dirty_cpu"` or `schedule = "dirty_io"`: move blocking work to
   the dirty BIF path.
+- `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`:
+  classify which component owns reduction charging for audit and calibration;
+  defaults to `descriptor` and does not alter runtime accounting.
 
 `wants_env`, `wants_process`, and dirty scheduling are mutually exclusive.
 The macro rejects incompatible combinations and parameter-count mismatches.
@@ -200,6 +207,12 @@ Inventory registration follows the function form:
 
 The runtime builds its dispatch tables from those inventories. Process-aware
 BIFs are not maintained in a separate hand-written registry.
+
+All three registration forms carry the same cold `BifCostMetadata`. The macro
+derives cost origin from whether `cost` was written, derives scheduling class
+from `schedule`, and records the selected charge owner. Runtime dispatch and
+reduction accounting use the existing cost fields and never consult this
+metadata.
 
 Every form also submits one `BifDeclaration` to a shared metadata inventory.
 This does not participate in dispatch. It gives wrapper interception checks one

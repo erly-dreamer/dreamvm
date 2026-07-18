@@ -4790,7 +4790,13 @@ pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
 /// is scalar state. Invalid input and non-byte-aligned match contexts fail
 /// before any continuation is installed, matching OTP's up-front bitstring
 /// validation.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 0)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_list",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
 pub fn bif_binary_to_list(binary: Term) -> Result<NativeOutcome, Exception> {
     let binary = match binary.view() {
         ReprView::Binary(_) => binary,

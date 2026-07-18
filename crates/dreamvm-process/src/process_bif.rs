@@ -63,6 +63,8 @@ pub struct ProcessBifRegistration {
     pub cost: u32,
     /// Optional cost callback evaluated against the live BEAM arguments.
     pub cost_fn: Option<dreamvm_error::BifCostFn>,
+    /// Cold authoring metadata for cost audit and calibration tooling.
+    pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The process-aware BIF body (via the per-BIF shim the macro generates,
     /// or a hand-written shim of the same signature).
     pub func: ProcessBifFn,

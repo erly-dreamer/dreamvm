@@ -22,7 +22,9 @@ Port BIF calls need a mutable VM-owned table and, for I/O, the current Tokio
 runtime. The interpreter therefore routes them through its scheduler-aware port
 intercept. `BIF_REGISTRY` keeps the core MFAs visible to the aggregate resolver;
 its context-free function pointers are defensive stubs rather than the live
-dispatch path.
+dispatch path. Those registrations carry cold `RuntimeIntercept` cost-owner
+metadata; live port accounting does not read the metadata or borrow a charge
+from the fallback descriptor.
 
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port

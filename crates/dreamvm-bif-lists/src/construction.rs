@@ -223,7 +223,13 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 /// `CELLS_PER_RED = 40` and traps with the remaining input plus accumulated
 /// output. DREAM retains those terms in a process-owned continuation and
 /// bounds each activation to one 4,000-reduction slice (160,000 cells).
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "reverse",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
 pub fn bif_reverse_2(list: Term, tail: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_reverse(list, tail))
 }
@@ -341,7 +347,13 @@ impl YieldingBifContinuation for ReverseContinuation {
 ///
 /// Inputs of two or more cells delegate to the same bounded state machine as
 /// `reverse/2`, after preserving these Erlang clause-specific edge cases.
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "reverse",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
 pub fn bif_reverse_1(list: Term) -> Result<NativeOutcome, Exception> {
     // Clause 1: reverse([]) -> [].
     let (first, rest) = match list.into_repr_owned() {
@@ -814,7 +826,13 @@ pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
 /// checks per reduction) in a process-owned continuation. Both input spines are
 /// fully validated before a result is exposed, and every retained term remains
 /// visible to process GC between scheduler turns.
-#[dreamvm_bif_macro::bif(module = "lists", name = "subtract", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "subtract",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
 pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<NativeOutcome, Exception> {
     if !matches!(list1.view(), ReprView::Nil | ReprView::Cons(_, _))
         || !matches!(list2.view(), ReprView::Nil | ReprView::Cons(_, _))

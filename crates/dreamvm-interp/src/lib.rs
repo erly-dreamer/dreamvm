@@ -32308,6 +32308,7 @@ mod tests {
             arity: 1,
             cost: 0,
             cost_fn: Some(bif_test_process_echo_cost),
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
             func: bif_test_process_echo,
             origin: module_path!(),
         }

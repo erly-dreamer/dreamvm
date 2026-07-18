@@ -761,6 +761,7 @@ fn bif_list_to_pid_proc(
     name = "send",
     arity = 2,
     cost = 0,
+    charge_owner = "body",
     wants_process = true
 )]
 fn bif_send(
@@ -789,6 +790,7 @@ fn bif_send(
     name = "!",
     arity = 2,
     cost = 0,
+    charge_owner = "body",
     wants_process = true
 )]
 fn bif_bang(
@@ -908,6 +910,7 @@ fn deliver_send(
     name = "send",
     arity = 3,
     cost = 0,
+    charge_owner = "body",
     wants_process = true
 )]
 fn bif_send_3(
@@ -10216,6 +10219,7 @@ inventory::submit! {
         arity: 2,
         cost: EXIT2_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_2,
         origin: module_path!(),
     }
@@ -10227,6 +10231,7 @@ inventory::submit! {
         arity: 3,
         cost: EXIT2_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_3,
         origin: module_path!(),
     }
@@ -10238,6 +10243,7 @@ inventory::submit! {
         arity: 2,
         cost: EXIT_SIGNAL_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_2,
         origin: module_path!(),
     }
@@ -10249,6 +10255,7 @@ inventory::submit! {
         arity: 3,
         cost: EXIT_SIGNAL_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_3,
         origin: module_path!(),
     }
@@ -10260,6 +10267,7 @@ inventory::submit! {
         arity: 0,
         cost: ALIAS_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_0,
         origin: module_path!(),
     }
@@ -10271,6 +10279,7 @@ inventory::submit! {
         arity: 1,
         cost: ALIAS_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_1,
         origin: module_path!(),
     }
@@ -10282,6 +10291,7 @@ inventory::submit! {
         arity: 1,
         cost: UNALIAS_COST,
         cost_fn: None,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_unalias_1,
         origin: module_path!(),
     }
@@ -14587,6 +14597,7 @@ mod tests {
                 arity: 0,
                 cost: 1,
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: erlang_self,
                 origin: "test::erlang",
             },
@@ -14596,6 +14607,7 @@ mod tests {
                 arity: 2,
                 cost: 5,
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: foreign_bif,
                 origin: "test::ssl",
             },
@@ -14647,6 +14659,7 @@ mod tests {
                 arity: 0,
                 cost: 1,
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: a,
                 origin: "origin_alpha",
             },
@@ -14656,6 +14669,7 @@ mod tests {
                 arity: 0,
                 cost: 1,
                 cost_fn: None,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: b,
                 origin: "origin_beta",
             },
@@ -14678,6 +14692,7 @@ mod tests {
                     arity: 0,
                     cost: 1,
                     cost_fn: None,
+                    cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_alpha",
                 },
@@ -14687,6 +14702,7 @@ mod tests {
                     arity: 0,
                     cost: 1,
                     cost_fn: None,
+                    cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_beta",
                 },

@@ -66,10 +66,17 @@ Increment 1 (module-level authoring) landed:
 - **Field optionality.** `name` defaults to the fn ident, `arity` derives from
   the signature (cross-checked when declared), and `cost` defaults to `1`.
   `module` stays required -- the one field the signature cannot imply.
-- **`cost_origin`.** `BifRegistration` carries a `CostOrigin` (`Explicit` when
-  the site wrote `cost =`, `Default` otherwise). The cost-calibration overlay
-  (increment 2) may fill only eligible `Default` entries; an `Explicit` cost
-  is authoritative and never overridden, keeping OTP-parity trap bounds safe.
+- **Complete cold cost metadata.** Plain, environment-aware, and process-aware
+  registrations carry `BifCostMetadata`: `origin` is `Explicit` when the site
+  wrote `cost =` and `Default` otherwise; `charge_owner` distinguishes the
+  descriptor-only, body-extra, continuation-extra, and runtime-intercept
+  accounting shapes; and `schedule` records normal, dirty-CPU, or dirty-I/O.
+  `#[bif]` derives origin and schedule and accepts an exceptional
+  `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`
+  override. This metadata is cold: runtime accounting does not read it.
+  Legacy five-tuple extensions receive the conservative
+  explicit/descriptor/normal classification, while the structured extension
+  path preserves complete metadata.
 - **`bif_module!`.** A function-like macro that stamps its header's `module`
   (and optional `capability`) onto each contained `#[bif]` attribute lacking
   that key, then re-emits the items for the ordinary `#[bif]` attribute macro.
@@ -88,8 +95,8 @@ Increment 1 (module-level authoring) landed:
   shim's `init!` + `__DREAM_RUSTLER_MODULE`, so a DREAM-native single-module
   crate reads character-for-character like its Rustler counterpart.
 
-Not in increment 1: the cost-calibration file/harness (section 2), the
-type-directed lint (2.6), or the Rustler shim. The shim landed subsequently;
+Not yet implemented: the cost-calibration file/harness (section 2), generated
+overlay, or type-directed lint (2.6). The Rustler shim landed subsequently;
 its remaining completion work lives in the linked scope and roadmap.
 
 ## Purpose
@@ -283,8 +290,10 @@ canonical per-function `#[bif]` surface.
 
 ## 2. Cost calibration program (centerpiece)
 
-**Status:** only the `CostOrigin::{Explicit, Default}` registration metadata is
-implemented. The calibrator, artifact, overlay, runtime override, lint, pinned
+**Status:** the complete cold registration metadata foundation is implemented:
+origin, charge owner, and schedule reach plain, environment-aware,
+process-aware, and structured fallback registrations without changing runtime
+accounting. The calibrator, artifact, overlay, runtime override, lint, pinned
 bound marker, and drift gate described below are proposed future work.
 
 ### 2.1 The problem restated in the model's terms
@@ -337,10 +346,13 @@ This follows the compatibility constraints in
 [`reduction-cost-model.md`](reduction-cost-model.md) and
 [`beam-compatibility.md`](../stewardship/beam-compatibility.md).
 
-Step 1-vs-2 is already decidable at the table: `BifRegistration` carries the
-landed `CostOrigin::{Explicit, Default}` discriminator. The macro sets it to
-`Explicit` when the site wrote `cost = ...` and `Default` when it did not. A
-future overlay may fill only eligible `Default` entries.
+Step 1-vs-2 is already decidable at the table:
+`BifRegistration::cost_metadata.origin` carries the landed
+`CostOrigin::{Explicit, Default}` discriminator. The same metadata record says
+whether the descriptor, body, continuation, or runtime intercept owns charging
+and records the declared scheduling class. A future overlay may fill only
+eligible `Default` entries and can exclude dirty or non-descriptor-owned work
+without source-body inference.
 
 One possible future runtime override is `DREAM_BIF_COST_TABLE=<path>` (or a
 `dream.toml [cost]` key) selecting an external artifact for experiments and
@@ -463,8 +475,10 @@ Any future overlay must preserve three properties:
 1. **They are explicit-in-source** (layer 1), so the overlay must never touch
    them by construction -- the calibrator may only fill eligible `Default`
    entries.
-2. **They live in continuation/intercept code, not `#[bif] cost =`** today, so
-   they would not enter the proposed calibration artifact's key space.
+2. **Their charge owner is explicit metadata.** Continuation-backed sites use
+   `charge_owner = "continuation"`; synchronous whole-term walks use `"body"`;
+   persistent-term and port registrations are `RuntimeIntercept`. They need no
+   source-body inference and must remain outside descriptor-only calibration.
 3. **For any that *are* written as a `#[bif]` constant and are deliberately
    large bounds, mark them.** Add a future `cost = pinned(N)` spelling (or a
    `#[bif(cost_kind = bound)]` marker) that the drift warning would recognize
@@ -484,8 +498,8 @@ never a false alarm on a pinned bound.
    cost, growing-vs-constant verdict, and the drift warning, then write the
    calibration artifact. It would change nothing at runtime. This stage could
    report on Rustler and dirty registrations without changing their effective
-   cost. The calibrator and file are planned; only the `CostOrigin` seam exists
-   today.
+   cost. The calibrator and file are planned; the complete cold metadata seam
+   exists today.
 2. **Overlay wired** (layer 2 active): eligible DREAM-native `Default`-origin
    costs would read the artifact. Explicit costs would remain unchanged.
    Rustler registrations would remain default-1 unless the separate opt-in
@@ -537,12 +551,12 @@ compared with stock Rustler.
 
 ## 4. Recommended sequencing
 
-The capability axis, field optionality, `bif_module!`, and `CostOrigin` seam are
-landed. Continue in independently reviewable slices:
+The capability axis, field optionality, `bif_module!`, and complete cold cost
+metadata seam are landed. Continue in independently reviewable slices:
 
 1. Complete the Rustler surface according to its linked roadmap, keeping its
    codec and compatibility policy local to the shim.
-2. Land any additional eligibility metadata and an advisory calibration report
+2. Land an advisory calibration report over the existing eligibility metadata
    without changing effective costs.
 3. Wire the generated overlay only for eligible DREAM-native defaults.
    Explicit source costs and trap bounds remain authoritative; Rustler and

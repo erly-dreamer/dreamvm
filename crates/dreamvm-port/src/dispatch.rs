@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifCostMetadata, BifSchedule, Exception, ReductionChargeOwner};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
@@ -43,11 +43,16 @@ pub struct BifEntry {
     /// Legacy inventory cost. Live port dispatch accounts reductions at the
     /// interpreter intercept and does not consult this field.
     pub cost: u32,
+    /// Cold metadata recording that the live runtime intercept owns charging.
+    pub cost_metadata: BifCostMetadata,
     /// BIF body stub.
     ///
     /// Defensive stub. Scheduled calls use the interpreter's port intercept.
     pub func: BifFn,
 }
+
+const RUNTIME_INTERCEPT_COST_METADATA: BifCostMetadata =
+    BifCostMetadata::explicit(ReductionChargeOwner::RuntimeIntercept, BifSchedule::Normal);
 
 // ---------------------------------------------------------------------------
 // Defensive stub bodies; real dispatch carries scheduler context.
@@ -71,6 +76,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "open_port",
         arity: 2,
         cost: 5,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
     BifEntry {
@@ -78,6 +84,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_close",
         arity: 1,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
     BifEntry {
@@ -85,6 +92,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_command",
         arity: 2,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
     BifEntry {
@@ -92,6 +100,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_connect",
         arity: 2,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
     BifEntry {
@@ -99,6 +108,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_info",
         arity: 1,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
     BifEntry {
@@ -106,6 +116,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_info",
         arity: 2,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: stub_badarg,
     },
 ];
@@ -195,6 +206,13 @@ mod tests {
     #[test]
     fn registry_has_six_entries() {
         assert_eq!(BIF_REGISTRY.len(), 6);
+        assert!(BIF_REGISTRY.iter().all(|entry| {
+            entry.cost_metadata
+                == BifCostMetadata::explicit(
+                    ReductionChargeOwner::RuntimeIntercept,
+                    BifSchedule::Normal,
+                )
+        }));
     }
 
     #[test]

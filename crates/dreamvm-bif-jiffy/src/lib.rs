@@ -101,7 +101,13 @@ pub use encode::ENCODE_COST;
 ///
 /// The option-bearing variant is `jiffy:encode/2` (see
 /// [`bif_encode2_dispatch`]).
-#[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 1, cost = 10)]
+#[dreamvm_bif_macro::bif(
+    module = "jiffy",
+    name = "encode",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
 pub fn bif_encode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, Exception> {
     Ok(encode::start(term, options::EncodeOptions::default()))
 }
@@ -124,7 +130,13 @@ pub fn bif_encode_inner(term: Term) -> Result<Term, Exception> {
 /// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. Encode
 /// yields between slices using the same 4,000-reduction iteration size as
 /// jiffy. An unrecognised option raises `error:badarg`. See `crate::options`.
-#[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 2, cost = 10)]
+#[dreamvm_bif_macro::bif(
+    module = "jiffy",
+    name = "encode",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
 pub fn bif_encode2_dispatch(
     term: Term,
     opts: Term,
@@ -165,7 +177,13 @@ pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
 /// ## Options
 ///
 /// The option-bearing variant is `jiffy:decode/2` (see `bif_decode2_dispatch`).
-#[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 1, cost = 10)]
+#[dreamvm_bif_macro::bif(
+    module = "jiffy",
+    name = "decode",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
 pub fn bif_decode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, Exception> {
     decode::start(term, options::DecodeOptions::default())
 }
@@ -191,7 +209,13 @@ pub fn bif_decode_inner(term: Term) -> Result<Term, Exception> {
 /// unrecognised option raises `error:badarg`. Decode resumes between bounded
 /// parser slices using the same 4,000-reduction iteration size as jiffy. See
 /// `crate::options`.
-#[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 2, cost = 10)]
+#[dreamvm_bif_macro::bif(
+    module = "jiffy",
+    name = "decode",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
 pub fn bif_decode2_dispatch(
     term: Term,
     opts: Term,

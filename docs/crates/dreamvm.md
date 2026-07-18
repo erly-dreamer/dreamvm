@@ -76,7 +76,10 @@ modules, code path, logging state, and optional environment.
 `build_bif_table` begins with inventory registrations, then explicitly extends
 the table with linked BIF families. Explicit extension protects the runtime
 from linker dead stripping while insert-or-skip behavior avoids duplicate
-registrations.
+registrations. The historical five-tuple extension remains conservative
+explicit/descriptor/normal metadata; families with meaningful cold metadata,
+currently `persistent_term`, use the structured extension path so it survives
+aggregation.
 
 Not every BEAM function belongs in this table. ETS operations need the owning
 process context, code operations need the code server, and host-backed services

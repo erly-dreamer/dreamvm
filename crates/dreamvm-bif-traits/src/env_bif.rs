@@ -282,6 +282,8 @@ pub struct EnvBifRegistration {
     pub cost: u32,
     /// Optional cost callback evaluated against the live BEAM arguments.
     pub cost_fn: Option<dreamvm_error::BifCostFn>,
+    /// Cold authoring metadata for cost audit and calibration tooling.
+    pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The body, via the shim `#[bif]` generates.
     pub func: EnvBifFn,
     /// `module_path!()` at the submission site -- names both sides of a

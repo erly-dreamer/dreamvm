@@ -32,6 +32,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
@@ -173,9 +174,14 @@ pub struct BifEntry {
     pub arity: u32,
     /// Reduction cost hint (used by `xtask bif-gap-sweep`).
     pub cost: u32,
+    /// Cold metadata recording that the live runtime intercept owns charging.
+    pub cost_metadata: BifCostMetadata,
     /// Empty-table fallback BIF body (Path 2: proc_ctx absent).
     pub func: BifFn,
 }
+
+const RUNTIME_INTERCEPT_COST_METADATA: BifCostMetadata =
+    BifCostMetadata::explicit(ReductionChargeOwner::RuntimeIntercept, BifSchedule::Normal);
 
 /// Static `persistent_term` BIF registry (seven entries).
 ///
@@ -190,6 +196,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "erase",
         arity: 1,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_erase_1,
     },
     BifEntry {
@@ -197,6 +204,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "get",
         arity: 0,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_get_0,
     },
     BifEntry {
@@ -204,6 +212,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "get",
         arity: 1,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_get_1,
     },
     BifEntry {
@@ -211,6 +220,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "get",
         arity: 2,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_get_2,
     },
     BifEntry {
@@ -218,6 +228,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "info",
         arity: 0,
         cost: 1,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_info_0,
     },
     BifEntry {
@@ -225,6 +236,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "put",
         arity: 2,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_put_2,
     },
     BifEntry {
@@ -232,6 +244,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "put_new",
         arity: 2,
         cost: 2,
+        cost_metadata: RUNTIME_INTERCEPT_COST_METADATA,
         func: fallback_put_new_2,
     },
 ];
@@ -302,5 +315,22 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fallback_registration_names_the_runtime_intercept_as_owner() {
+        assert_eq!(BIF_REGISTRY.len(), 7);
+        assert!(BIF_REGISTRY.iter().all(|entry| {
+            entry.cost_metadata
+                == BifCostMetadata::explicit(
+                    ReductionChargeOwner::RuntimeIntercept,
+                    BifSchedule::Normal,
+                )
+        }));
     }
 }

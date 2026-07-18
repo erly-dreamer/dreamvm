@@ -46,7 +46,13 @@ use crate::construction::{false_term, true_term, value_atom_term};
 /// tail into the continuation. This avoids an up-front length walk and avoids
 /// cloning the entire unvisited suffix at a yield boundary; no intermediate
 /// vector is materialized.
-#[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "member",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
 pub fn bif_member_2(elem: Term, list: Term) -> Result<NativeOutcome, Exception> {
     Ok(start_member(elem, list))
 }
@@ -172,7 +178,13 @@ impl YieldingBifContinuation for MemberContinuation {
 /// term roots, while the validated position is scalar state. OTP charges the
 /// full context only when that bound is exhausted, so completed partial slices
 /// retain the BIF's fixed cost.
-#[dreamvm_bif_macro::bif(module = "lists", name = "keyfind", arity = 3, cost = 3)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keyfind",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
 pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keyfind(key, n_int, list))
@@ -284,7 +296,13 @@ impl YieldingBifContinuation for KeyfindContinuation {
 /// continuation. Only the key and remaining list are term roots; the validated
 /// position is scalar state. The `{value, Tuple}` wrapper is allocated only
 /// after the first match.
-#[dreamvm_bif_macro::bif(module = "lists", name = "keysearch", arity = 3, cost = 3)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keysearch",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
 pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keysearch(key, n_int, list))
@@ -395,7 +413,13 @@ impl YieldingBifContinuation for KeysearchContinuation {
 /// continuation. Only the key and remaining list are term roots; the validated
 /// position is scalar state. A first match returns `true`, and a proper-list
 /// miss returns `false` without allocating an intermediate collection.
-#[dreamvm_bif_macro::bif(module = "lists", name = "keymember", arity = 3, cost = 3)]
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "keymember",
+    arity = 3,
+    cost = 3,
+    charge_owner = "continuation"
+)]
 pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<NativeOutcome, Exception> {
     let n_int = extract_key_pos(&n)?;
     Ok(start_keymember(key, n_int, list))
