@@ -1,12 +1,24 @@
 //! Stock-BEAM oracle for the ported NIF example.
 
-use rustler::Binary;
+use rustler::{Atom, Binary};
+
+rustler::atoms! { ready, custom_status = "custom.status" }
 
 #[rustler::nif]
 fn checksum(binary: Binary<'_>) -> u64 {
     binary.iter().fold(0_u64, |sum, byte| {
         sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
     })
+}
+
+#[rustler::nif]
+fn status(which: i64) -> Atom {
+    if which == 0 { ready() } else { custom_status() }
+}
+
+#[rustler::nif]
+fn echo_atom(a: Atom) -> Atom {
+    a
 }
 
 #[rustler::nif]

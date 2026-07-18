@@ -2,12 +2,13 @@
 
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{bif, bif_module};
+use dreamvm_native::process::{Atom, atom};
 
 register_nif_interception! {
     package: "ported_nif",
     modules: ["Elixir.PortedNif.Native"],
     library: "libported_nif",
-    functions: [CHECKSUM_BIF, NOOP_BIF, SCALE_BIF, TAG_BIF],
+    functions: [CHECKSUM_BIF, NOOP_BIF, SCALE_BIF, TAG_BIF, STATUS_BIF, ECHO_ATOM_BIF],
     load: already_loaded,
     verified: {
         min: "0.1.0",
@@ -46,4 +47,18 @@ fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
 fn tag(label: String, number: i64) -> (String, i64) {
     let characters = label.chars().count() as i64;
     (format!("{label}:{number}"), characters)
+}
+
+#[bif]
+fn status(which: i64) -> Atom {
+    if which == 0 {
+        atom("ready")
+    } else {
+        atom("custom.status")
+    }
+}
+
+#[bif]
+fn echo_atom(a: Atom) -> Atom {
+    a
 }

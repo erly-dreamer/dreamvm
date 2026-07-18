@@ -14,4 +14,6 @@ defmodule PortedNif.Native do
   def noop(), do: :erlang.nif_error(:nif_not_loaded)
   def scale(_values, _factor), do: :erlang.nif_error(:nif_not_loaded)
   def tag(_label, _number), do: :erlang.nif_error(:nif_not_loaded)
+  def status(_which), do: :erlang.nif_error(:nif_not_loaded)
+  def echo_atom(_atom), do: :erlang.nif_error(:nif_not_loaded)
 end

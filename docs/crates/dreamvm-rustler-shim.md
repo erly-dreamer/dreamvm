@@ -65,6 +65,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   derefs to `[u8]`. The visible lifetime makes `#[bif]` decode it as a borrow.
 - `OwnedBinary` -- owned BEAM binary over `dreamvm-nif::Bytes`, `Encode`.
 - `Term` (re-export), `NifResult<T> = Result<T, Error>`.
+- `Atom` and the `atoms!` macro. `Atom` wraps the env-free
+  `erly_symbols::Atom` (which `dreamvm-nif` gives `Encode`/`Decode`), so
+  atom-typed NIF arguments and returns flow through `#[bif]`; `atoms!` mirrors
+  Rustler's shared-cell + accessor shape but interns env-free (no `OwnedEnv`).
+  Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
+  `Arc<str>`, so the shim's is `Clone` -- the `atoms!` common case (an accessor
+  per use site) is unaffected. The env-taking `Atom::from_str(env, s)` /
+  `from_bytes` land with the `Env` design pass (unreachable until a NIF can
+  receive an `Env`); the macro uses the env-free `Atom::from_name`.
 - `Error` -- all five Rustler variants. `#[bif]`'s error arm is now
   `.into()`-converted (additive: `Exception: Into<Exception>` is the identity),
   and `Error: From -> Exception`, so a `NifResult` flows straight through. The
@@ -82,7 +91,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 Deferred (not needed by the common profile; each needs a design pass, not a
 forced mapping):
 
-- `Env<'a>` and call-scoped verbs -- would map onto DREAM's `EnvOps`.
+- `Env<'a>` and call-scoped verbs -- would map onto DREAM's `EnvOps`. This also
+  gates the env-taking `Atom` constructors (`from_str`/`from_bytes`).
 - The env-threaded `Encoder`/`Decoder` traits for *custom struct* (de)coding.
   Rustler's `Encoder::encode(&self, Env) -> Term` and owned-`Term`
   `Decoder::decode` do not forward 1:1 to DREAM's builder-based `Encode` /
@@ -98,7 +108,6 @@ forced mapping):
   `#[nif]` lowering matches the `NifResult` before `#[bif]` sees it, so no
   `#[bif]` change is needed); faithful `Error::Term(T: Encoder)` is gated on the
   Encoder bridge above, since its payload is an arbitrary `T`.
-- `Atom`, resource-free helpers.
 
 ## Non-goals
 

@@ -100,6 +100,99 @@ impl dreamvm_nif::Encode for OwnedBinary {
     }
 }
 
+/// A BEAM atom -- Rustler's `Atom`.
+///
+/// Wraps the canonical, env-free [`erly_symbols::Atom`], which `dreamvm-nif`
+/// already gives `Encode`/`Decode`, so an atom-typed NIF argument or return
+/// value flows through `#[bif]` unchanged.
+///
+/// Fidelity note: Rustler's `Atom` is `Copy` (a `NIF_TERM` handle); DREAM's
+/// atom identity is an `Arc<str>`, so this newtype is `Clone`, not `Copy`.
+/// Source that moves an atom into two positions needs a `.clone()`. The common
+/// case -- calling an `atoms!` accessor at each use site -- is unaffected, since
+/// each call returns a fresh value.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Atom(erly_symbols::Atom);
+
+impl Atom {
+    /// Intern an atom from a name, env-free.
+    ///
+    /// This is the DREAM-native constructor the `atoms!` macro uses. Rustler's
+    /// env-taking `Atom::from_str(env, s)` / `from_bytes(env, b)` arrive with
+    /// the `Env` work (they are unreachable until a NIF can receive an `Env`).
+    /// Fails for non-UTF-8 bytes or an atom past OTP's 255-char cap.
+    #[inline]
+    pub fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
+        erly_symbols::Atom::from_utf8(name.as_bytes()).map(Atom)
+    }
+
+    /// The atom's text.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl dreamvm_nif::Encode for Atom {
+    #[inline]
+    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+        self.0.encode(builder);
+    }
+}
+
+impl dreamvm_nif::Decode for Atom {
+    #[inline]
+    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
+        erly_symbols::Atom::decode(term).map(Atom)
+    }
+}
+
+impl PartialEq<Term> for Atom {
+    fn eq(&self, other: &Term) -> bool {
+        matches!(other.view(), dreamvm_term::ReprView::Atom(a) if a.atom() == &self.0)
+    }
+}
+
+/// Rustler's `atoms!` -- generate cached atom accessors.
+///
+/// `atoms! { ok, error, custom = "custom.name" }` expands to `pub fn ok()`,
+/// `pub fn error()`, `pub fn custom()`, each returning the interned [`Atom`].
+/// Same shape as Rustler's macro (a shared `RustlerAtoms` cell + per-atom
+/// accessor), but interning is env-free, so no `OwnedEnv` is needed.
+#[macro_export]
+macro_rules! atoms {
+    {
+        $(
+            $( #[$attr:meta] )*
+            $name:ident $( = $str:expr )?
+        ),* $(,)?
+    } => {
+        #[allow(non_snake_case)]
+        struct RustlerAtoms {
+            $( $name: $crate::Atom ),*
+        }
+        impl RustlerAtoms {
+            fn get() -> &'static Self {
+                use ::std::sync::OnceLock;
+                static RUSTLER_ATOMS: OnceLock<RustlerAtoms> = OnceLock::new();
+                RUSTLER_ATOMS.get_or_init(|| RustlerAtoms {
+                    $( $name: $crate::atoms!(@make $name $( = $str )?) ),*
+                })
+            }
+        }
+        $(
+            $( #[$attr] )*
+            pub fn $name() -> $crate::Atom {
+                RustlerAtoms::get().$name.clone()
+            }
+        )*
+    };
+    (@make $name:ident) => { $crate::atoms!(@make $name = ::core::stringify!($name)) };
+    (@make $name:ident = $str:expr) => {
+        $crate::Atom::from_name($str).expect("rustler::atoms!: bad atom string")
+    };
+}
+
 /// A NIF result -- Rustler's `NifResult<T> = Result<T, Error>`.
 ///
 /// `#[bif]`'s error arm is `.into()`-converted, and [`Error`] implements
@@ -240,5 +333,40 @@ mod tests {
             Term::tuple(vec![atom("error"), dreamvm_nif::encode_to_term(&7_i64)]),
         ]);
         assert_eq!(exc.value, expected);
+    }
+
+    #[test]
+    fn atom_round_trips_through_the_codec() {
+        let a = Atom::from_name("ready").unwrap();
+        let term = atom("ready");
+        assert_eq!(dreamvm_nif::encode_to_term(&a), term);
+        let decoded =
+            <Atom as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
+        assert_eq!(decoded, a);
+    }
+
+    #[test]
+    fn atom_partial_eq_term() {
+        let a = Atom::from_name("ready").unwrap();
+        assert!(a == atom("ready"));
+        assert!(a != atom("waiting"));
+        assert!(a != Term::int(1));
+    }
+
+    #[test]
+    fn atom_rejects_invalid_names() {
+        assert!(Atom::from_name(&"x".repeat(256)).is_err());
+    }
+
+    mod atoms_macro {
+        crate::atoms! { ready, custom = "custom.name" }
+
+        #[test]
+        fn generates_named_env_free_accessors() {
+            assert_eq!(ready().as_str(), "ready");
+            assert_eq!(custom().as_str(), "custom.name");
+            // Cached: repeated calls return equal atoms.
+            assert_eq!(ready(), ready());
+        }
     }
 }

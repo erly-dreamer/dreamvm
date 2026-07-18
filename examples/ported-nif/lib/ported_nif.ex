@@ -11,7 +11,10 @@ defmodule PortedNif do
     checksum_utf8: 4_307_530_107,
     noop: {},
     scaled: [6, 0, -8],
-    tagged: {"héllo:7", 5}
+    tagged: {"héllo:7", 5},
+    status_ready: :ready,
+    status_custom: :"custom.status",
+    echoed_atom: :pong
   ]
 
   def corpus do
@@ -21,7 +24,10 @@ defmodule PortedNif do
       checksum_utf8: Native.checksum("héllo"),
       noop: Native.noop(),
       scaled: Native.scale([-3, 0, 4], -2),
-      tagged: Native.tag("héllo", 7)
+      tagged: Native.tag("héllo", 7),
+      status_ready: Native.status(0),
+      status_custom: Native.status(1),
+      echoed_atom: Native.echo_atom(:pong)
     ]
   end
 
