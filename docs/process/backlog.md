@@ -409,6 +409,19 @@ first, and then rebuild DREAM against the result.
 - **`run_erl`/`to_erl` detached-console PTY.** FIFO + PTY plumbing for the
   detached-console path; the existing `--pipe-to` run_erl-shaped FIFO wrapper is
   the seam to build on. Needs PTY/unsafe consideration. Substrate item.
+- **`socket:sendfile` nowait + AF_UNIX follow-on.** The blocking `socket:sendfile`
+  path landed (`prim_socket:sendfile/5`, differential-locked). Remaining: the
+  nowait/`{select,_}` async path (`prim_socket:sendfile/4`) with a partial-send
+  continuation over inet's PrimSocketRegistry select machinery; and `sendfile`
+  over a modern `socket:open(local,...)` AF_UNIX socket (which needs modern-socket
+  AF_UNIX support first -- itself unimplemented, distinct from the landed classic
+  `gen_tcp {local,Path}`).
+- **`file:sendfile/2` over a gen_tcp socket -> `#Ref` case-clause.** Incidental
+  finding from the socket:sendfile lane (not yet chased): classic `file:sendfile/2`
+  over a `gen_tcp` socket hits "no case clause matching `#Ref`" in `file.erl`'s
+  `sendfile/8` fallback. Assess whether it shares the `#Ref`-shaped-file-handle
+  root cause with the (now-fixed) `internal_get_nif_resource` path; add a
+  differential.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
