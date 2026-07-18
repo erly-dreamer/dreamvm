@@ -141,6 +141,7 @@ fn nif_plus_fillers(n_fillers: usize) -> dreamvm_loader::ModuleRepr {
     }
 
     dreamvm_loader::ModuleRepr {
+        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
         name: module,
         atoms: vec![],
         exports: vec![],

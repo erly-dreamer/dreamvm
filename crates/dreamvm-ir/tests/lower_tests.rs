@@ -67,6 +67,7 @@ fn one_function_module(
     use std::str::FromStr;
 
     dreamvm_loader::ModuleRepr {
+        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
         name: Atom::from_str(module_name).unwrap(),
         atoms: vec![
             Atom::from_str(module_name).unwrap(),
@@ -1969,6 +1970,15 @@ fn lower_populates_metadata_from_real_beam_fixture() {
     let module = parse_beam(bytes).unwrap();
     let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
 
+    assert_eq!(
+        dm.metadata.source_identity, module.source_identity,
+        "lowering must preserve exact raw BEAM identity verbatim",
+    );
+    assert!(matches!(
+        dm.metadata.source_identity,
+        dreamvm_loader::BeamSourceIdentity::RawBeam(_)
+    ));
+
     // md5: lifted from `ParsedBeam::module_md5()`. A real `.beam` file
     // always produces a non-zero hash -- the all-zeros sentinel means
     // "not preserved" per `ModuleMetadata::md5`'s contract.
@@ -1980,6 +1990,18 @@ fn lower_populates_metadata_from_real_beam_fixture() {
     assert_eq!(
         dm.metadata.md5, module.md5,
         "DreamModule.metadata.md5 must equal ModuleRepr.md5 verbatim",
+    );
+
+    let synthetic = DreamModule::with_defaults(
+        dm.name.clone(),
+        Vec::new(),
+        Vec::new(),
+        dreamvm_ir::LabelOffsets::new(),
+    );
+    assert_eq!(
+        synthetic.metadata.source_identity,
+        dreamvm_loader::BeamSourceIdentity::Synthetic,
+        "hand-built modules must not invent a raw BEAM digest",
     );
 
     // compile_info: every OTP-compiled module has a CInf chunk. The

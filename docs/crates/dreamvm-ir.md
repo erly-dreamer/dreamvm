@@ -82,6 +82,7 @@ reconstruct allocation intent from later instructions.
 - the module name and functions in code order;
 - a flat instruction vector and dense `LabelOffsets` table;
 - reflection metadata from `ExpT`, `Attr`, `CInf`, and the module digest;
+- cold source identity copied verbatim from the loader;
 - sparse source locations from the `Line` chunk;
 - trusted compiler-proven operand facts from supported `Type` chunks; and
 - native-record definitions from the OTP 29 `Recs` chunk.
@@ -121,9 +122,13 @@ empty.
 
 ## Reflection and source metadata
 
-`ModuleMetadata` carries the exports, attributes, compile information, and MD5
-used by module reflection. Exports are emitted in function-definition order,
-matching OTP's runtime function table rather than the on-disk `ExpT` order.
+`ModuleMetadata` carries the exports, attributes, compile information, OTP MD5,
+and cold `BeamSourceIdentity`. Lowering copies raw source identity verbatim;
+`DreamModule::with_defaults` and other hand-built modules remain explicitly
+`Synthetic`. Source identity is artifact provenance, not an OTP reflection
+field, and is semantically separate from the module MD5. Exports are emitted in
+function-definition order, matching OTP's runtime function table rather than
+the on-disk `ExpT` order.
 
 `LineMap` stores only source-location changes. The module's own source is
 reported as `<module>.erl`, while named files from the line chunk retain their
@@ -204,8 +209,10 @@ module table own generation lifetime, replacement, and purge policy.
 ## Verification
 
 The crate's tests combine constructed operand-shape cases with real `.beam`
-fixtures. The factorial snapshot pins a stable internal instruction rendering;
-it is a regression check for DREAM's representation, not an OTP oracle.
+fixtures. The loader-to-IR test pins raw source-identity propagation and the
+synthetic default for hand-built modules. The factorial snapshot pins a stable
+internal instruction rendering; it is a regression check for DREAM's
+representation, not an OTP oracle.
 Behavioral compatibility is checked by executing lowered modules through the
 interpreter's differential suites.
 

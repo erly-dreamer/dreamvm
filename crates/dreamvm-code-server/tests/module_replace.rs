@@ -27,9 +27,11 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{CodeServer, LoadResult};
-use dreamvm_ir::{DreamModule, FunctionIr, Label};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label, lower};
+use dreamvm_loader::{BeamSourceIdentity, ModuleRepr, parse_beam};
+use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -38,6 +40,34 @@ use erly_symbols::Atom;
 
 fn make_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid ascii atom")
+}
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("test atom table cap")
+    }
+}
+
+fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = source.to_vec();
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out.extend(std::iter::repeat_n(0, (4 - payload.len() % 4) % 4));
+    let form_size = u32::try_from(out.len() - 8).expect("test BEAM fits IFF length");
+    out[4..8].copy_from_slice(&form_size.to_be_bytes());
+    out
+}
+
+fn lower_fixture(bytes: &[u8]) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
+    let repr = Arc::new(parse_beam(bytes).expect("fixture variant parses"));
+    let atoms = AtomTable::default();
+    let module = Arc::new(
+        lower(&repr, &TableLowerer(&atoms), &BifTable::new()).expect("fixture variant lowers"),
+    );
+    (module, repr)
 }
 
 /// Build a minimal but distinguishable `DreamModule` + `ModuleRepr` pair.
@@ -61,6 +91,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         dreamvm_ir::LabelOffsets::new(),
     ));
     let repr = Arc::new(ModuleRepr {
+        source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
         name: atom,
         atoms: vec![],
         exports: vec![],
@@ -156,6 +187,68 @@ fn reload_same_module_replaces_curr_no_duplication() {
     assert_ne!(
         dm_v1_ptr, dm_v2_ptr,
         "v1 and v2 must be distinct Arc allocations (test setup invariant)"
+    );
+}
+
+#[test]
+fn raw_source_identity_moves_with_pending_current_and_old_generations() {
+    let source = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let variant = with_ignored_chunk(source, *b"DvID", b"generation-two");
+    let (first_module, first_repr) = lower_fixture(source);
+    let (second_module, second_repr) = lower_fixture(&variant);
+
+    assert_eq!(first_repr.md5, second_repr.md5);
+    assert_ne!(first_repr.source_identity, second_repr.source_identity);
+    assert!(matches!(
+        first_repr.source_identity,
+        BeamSourceIdentity::RawBeam(_)
+    ));
+
+    let name = first_repr.name.clone();
+    let first_identity = first_repr.source_identity;
+    let second_identity = second_repr.source_identity;
+    let mut server = CodeServer::new();
+    assert_eq!(
+        server.load_module(first_module, first_repr),
+        LoadResult::Loaded
+    );
+
+    let token = server
+        .stage_module(second_module, second_repr, None)
+        .expect("upgrade candidate stages");
+    let pending = server
+        .pending_module(&name)
+        .expect("candidate remains pending");
+    assert_eq!(pending.repr().source_identity, second_identity);
+    assert_eq!(pending.module().metadata.source_identity, second_identity);
+    assert_eq!(
+        server
+            .lookup_current(&name)
+            .expect("first generation remains current")
+            .metadata
+            .source_identity,
+        first_identity
+    );
+
+    assert_eq!(server.commit_staged_module(token), Ok(LoadResult::Upgraded));
+    let entry = server
+        .entry(&name)
+        .expect("committed generations remain paired");
+    assert_eq!(
+        entry.repr.as_ref().unwrap().source_identity,
+        second_identity
+    );
+    assert_eq!(
+        entry.curr.as_ref().unwrap().metadata.source_identity,
+        second_identity
+    );
+    assert_eq!(
+        entry.repr_old.as_ref().unwrap().source_identity,
+        first_identity
+    );
+    assert_eq!(
+        entry.old.as_ref().unwrap().metadata.source_identity,
+        first_identity
     );
 }
 

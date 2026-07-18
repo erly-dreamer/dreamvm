@@ -1656,6 +1656,7 @@ dependencies = [
  "erly-beam-format",
  "erly-etf",
  "erly-symbols",
+ "sha2",
  "thiserror",
 ]
 

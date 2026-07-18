@@ -24,6 +24,7 @@ crates behind one small DREAM-facing API.
 - decoded functions and their source locations;
 - literals, attributes, compile information, and line information;
 - the `Type` chunk version used by IR lowering's trust decision;
+- a typed SHA-256 identity of the exact complete accepted `.beam` byte stream;
 - the module digest used by `beam_lib:md5/1` and `code:module_md5/1`;
 - OTP 29 native-record definitions from the `Recs` chunk.
 
@@ -33,6 +34,15 @@ index zero and out-of-range indices return `None`.
 
 The public representation owns its data. Callers may drop the source bytes as
 soon as parsing returns.
+
+`RawBeamSha256` and `BeamSourceIdentity::{RawBeam, Synthetic}` are the
+canonical source-provenance types. `parse_beam` computes one `RawBeam` identity
+after every fallible decode succeeds, over the caller's complete accepted input
+slice. `Synthetic` is reserved for hand-built representations that have no raw
+byte stream. Raw SHA-256 is intentionally separate from OTP's module MD5: MD5
+covers OTP's selected significant chunks for module compatibility, while raw
+identity changes when any input byte changes and is suitable for artifact or
+cache validation.
 
 ## Validation and errors
 
@@ -84,8 +94,10 @@ the bytes in their runtime and call `parse_beam`, as
 ## Tests
 
 The crate tests real modules from `dreamvm-test-fixtures` for module identity,
-tables, function bodies, optional metadata, MD5 stability, and OTP 29 native
-records. Its committed differential oracle projects module names, exports, and
+tables, function bodies, optional metadata, exact raw SHA-256, MD5 stability,
+and OTP 29 native records. A valid ignored-chunk variant proves that two inputs
+may share OTP module MD5 while retaining different raw identities. Its
+committed differential oracle projects module names, exports, and
 function metadata from pinned OTP's `beam_disasm:file/1`, then compares each
 field with `ModuleRepr`. `cargo xtask gen-loader-oracle` is the authoritative
 way to refresh that projection.
@@ -104,6 +116,7 @@ arbitrary bytes. Any panic is a bug; malformed input should return an error.
 - `erly-etf`: terms stored in literals, attributes, compile information, and
   native-record defaults.
 - `erly-symbols`: canonical atom identity.
+- `sha2`: exact complete-input source identity.
 - `thiserror`: typed error reporting.
 
 The crate has no dependency on another DREAM runtime crate.

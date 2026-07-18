@@ -1356,6 +1356,7 @@ mod tests {
         ));
         // Build a minimal ModuleRepr. These tests only need `name`.
         let repr = Arc::new(ModuleRepr {
+            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
             name: atom,
             atoms: vec![],
             exports: vec![],

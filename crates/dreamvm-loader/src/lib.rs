@@ -16,12 +16,14 @@
 mod records;
 pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
 
+use std::fmt;
 use std::path::Path;
 
 use erly_beam_disasm::{Disassembly, Function};
 use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::Atom;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 // Re-export disassembler types that appear in the public API so callers
@@ -32,11 +34,59 @@ pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
 // Public types
 // ---------------------------------------------------------------------------
 
+/// SHA-256 of the exact complete byte slice accepted by [`parse_beam`].
+///
+/// This is deliberately distinct from OTP's module MD5. The OTP digest covers
+/// a selected set of semantically significant chunks; this digest identifies
+/// every input byte for build artifacts and cache validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RawBeamSha256([u8; 32]);
+
+impl RawBeamSha256 {
+    /// Borrow the canonical 32-byte digest.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Return the canonical 32-byte digest.
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl fmt::Display for RawBeamSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Provenance of one executable module's source representation.
+///
+/// Modules produced by [`parse_beam`] are [`Self::RawBeam`]. Modules built by
+/// hand or by an internal synthetic producer use [`Self::Synthetic`] rather
+/// than inventing a digest for bytes that never existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BeamSourceIdentity {
+    /// Exact identity of a successfully parsed complete `.beam` byte stream.
+    RawBeam(RawBeamSha256),
+    /// No raw `.beam` byte stream exists for this module.
+    #[default]
+    Synthetic,
+}
+
 /// In-memory representation of a loaded BEAM module.
 ///
 /// Produced by [`load_beam`] or [`parse_beam`] and consumed by `dreamvm-ir`.
 #[derive(Debug, Clone)]
 pub struct ModuleRepr {
+    /// Identity of the exact source representation.
+    ///
+    /// [`parse_beam`] always sets this to [`BeamSourceIdentity::RawBeam`].
+    /// Hand-built representations used by focused tests are synthetic.
+    pub source_identity: BeamSourceIdentity,
     /// The module's name (atom-table index 1 per OTP convention).
     pub name: Atom,
     /// Full atom table, stored 0-based (wire indices are 1-based;
@@ -183,7 +233,7 @@ pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
         return Err(LoaderError::ObsoleteAtomTable);
     }
 
-    build_module_repr(&beam)
+    build_module_repr(&beam, bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,7 +246,7 @@ pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
 /// chunks, then drives `erly-beam-disasm::disassemble` for the `Code`
 /// chunk. Errors from either layer propagate through the matching
 /// `LoaderError` variant.
-fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
+fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleRepr, LoaderError> {
     // Atom table (pre-decoded by ParsedBeam::parse; we just take the slice).
     let atoms: Vec<Atom> = beam.atoms().to_vec();
 
@@ -250,7 +300,16 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
         None => Vec::new(),
     };
 
+    // Compute the raw identity only after every fallible decode above has
+    // succeeded. Hash the caller's complete accepted slice, including the IFF
+    // header and padding, rather than a selected chunk set; artifact identity
+    // must change when any supplied byte changes. This is separate from
+    // `module_md5()`.
+    let source_identity =
+        BeamSourceIdentity::RawBeam(RawBeamSha256(Sha256::digest(complete_input).into()));
+
     Ok(ModuleRepr {
+        source_identity,
         name,
         atoms,
         exports,
@@ -275,6 +334,21 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
 mod tests {
     use super::*;
 
+    /// Append a well-formed unknown IFF chunk and update the enclosing form
+    /// length. BEAM readers ignore unknown chunks, while the exact input bytes
+    /// (and therefore raw source identity) change.
+    fn with_ignored_chunk(source: &[u8], id: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        assert_eq!(&source[..4], b"FOR1");
+        let mut out = source.to_vec();
+        out.extend_from_slice(&id);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out.extend(std::iter::repeat_n(0, (4 - payload.len() % 4) % 4));
+        let form_size = u32::try_from(out.len() - 8).expect("test BEAM fits IFF length");
+        out[4..8].copy_from_slice(&form_size.to_be_bytes());
+        out
+    }
+
     // -----------------------------------------------------------------------
     // Real-fixture tests
     // -----------------------------------------------------------------------
@@ -284,6 +358,37 @@ mod tests {
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
         assert_eq!(module.name.as_str(), "factorial");
+    }
+
+    #[test]
+    fn factorial_raw_source_identity_pins_complete_fixture_bytes() {
+        let module = parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("factorial.beam must parse cleanly");
+        let BeamSourceIdentity::RawBeam(digest) = module.source_identity else {
+            panic!("parse_beam must never label accepted raw bytes synthetic");
+        };
+        assert_eq!(
+            digest.to_string(),
+            "55725fbe96239865cfc7b2cfc92130e3203cc3d77a403b7e93bf702d47073e1c"
+        );
+    }
+
+    #[test]
+    fn raw_identity_distinguishes_bytes_that_share_otp_module_md5() {
+        let source = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let variant = with_ignored_chunk(source, *b"DvID", b"raw-source-identity");
+
+        let original = parse_beam(source).expect("original factorial fixture parses");
+        let modified = parse_beam(&variant).expect("ignored-chunk variant remains valid BEAM");
+
+        assert_eq!(
+            original.md5, modified.md5,
+            "OTP module MD5 deliberately excludes an unknown chunk"
+        );
+        assert_ne!(
+            original.source_identity, modified.source_identity,
+            "exact source identity must cover ignored chunks and all other input bytes"
+        );
     }
 
     #[test]

@@ -258,6 +258,7 @@ mod tests {
             dreamvm_ir::LabelOffsets::new(),
         ));
         let repr = Arc::new(ModuleRepr {
+            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
             name: make_atom(name),
             atoms: vec![],
             exports: vec![],

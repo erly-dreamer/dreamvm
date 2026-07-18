@@ -273,6 +273,7 @@ pub fn lower(
     };
 
     let metadata = ModuleMetadata {
+        source_identity: module.source_identity,
         exports,
         attributes,
         compile,

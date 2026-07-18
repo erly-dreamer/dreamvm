@@ -2854,6 +2854,10 @@ impl BsConstructSegment {
 /// reflection field.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleMetadata {
+    /// Identity of the exact raw `.beam` input, or `Synthetic` for modules
+    /// constructed without a loader pass. This is cold artifact provenance;
+    /// it is not part of OTP module reflection and remains distinct from MD5.
+    pub source_identity: dreamvm_loader::BeamSourceIdentity,
     /// Exported functions (the subset of [`DreamModule::functions`] that
     /// the `.beam` `ExpT` chunk lists). Preserves chunk order, which is
     /// what OTP's `module_info(exports)` returns.
@@ -3128,8 +3132,8 @@ impl DreamModule {
     /// Build a [`DreamModule`] with default (empty) reflection metadata.
     ///
     /// Convenience constructor for hand-synthesised test modules that do
-    /// not need real `.beam`-sourced metadata (attributes / compile info
-    /// / md5 / exports). The real loader path goes through [`crate::lower`],
+    /// not need real `.beam`-sourced metadata (source identity / attributes /
+    /// compile info / md5 / exports). The real loader path goes through [`crate::lower`],
     /// which populates [`ModuleMetadata`] from [`dreamvm_loader::ModuleRepr`].
     ///
     /// Why this exists: ~50 test sites across the workspace synthesise a

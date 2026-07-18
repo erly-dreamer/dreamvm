@@ -33414,6 +33414,7 @@ mod tests {
         )));
 
         let metadata = ModuleMetadata {
+            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
             exports,
             attributes,
             compile: None,
@@ -44797,6 +44798,7 @@ mod tests {
             dreamvm_ir::LabelOffsets::new(),
         ));
         let repr = Arc::new(ModuleRepr {
+            source_identity: dreamvm_loader::BeamSourceIdentity::Synthetic,
             name: eatom,
             atoms: vec![],
             exports: vec![],
