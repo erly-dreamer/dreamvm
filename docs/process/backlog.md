@@ -432,6 +432,15 @@ first, and then rebuild DREAM against the result.
   already pauses at ClientHello on the VM -- so precedent exists, but the general
   staged API is a separate, larger accept-path surface. Used by SNI-based cert
   selection and mid-handshake gating.
+- **Port-monitor DOWN edge fidelity.** `erlang:monitor(port,_)` landed with exact
+  common-case DOWN behaviour. Two edges remain: (1) the DOWN `Reason` is delivered
+  as `normal` for port close + child-EOF (OTP-correct: a child's nonzero exit
+  rides a separate `{Port,{exit_status,N}}` message), but an owner-process CRASH
+  reason (e.g. `boom`) is not threaded to the port DOWN -- DREAM delivers `normal`
+  there too. (2) `demonitor(Ref,[flush])` sweeps the mailbox, but a DOWN already
+  sitting in the PortTable's pending queue from a concurrent port death
+  (demonitor-AFTER-death race) isn't scavenged from that queue; flush-before-death
+  (the common case) is exact. Both are `dreamvm-port`-scoped.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
