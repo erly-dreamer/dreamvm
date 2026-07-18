@@ -361,8 +361,22 @@ claims that the behavior is permanently out of scope.
   calling processes behind the current reader, writer, or acceptor. DREAM does
   not yet model those per-socket operation queues; concurrent readers can all
   receive readiness notifications and race when they retry.
-- Receive failures can be collapsed to `closed`, losing a more precise error
-  reason or partial-data result.
+- Stream receive failures now report OTP's specific reason: an orderly peer
+  shutdown is `{error, closed}`, while a read error carries the mapped errno
+  (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some
+  bytes before the terminal condition reports the partial-data shape
+  `{error, {Reason, Data}}` (`try_read_now` / `recv_terminal`, mirroring
+  `unix_socket_syncio.c` `recv_check_result` / `socket.erl` `recv_error/2`).
+  Two residuals remain: a `Length > 0` receive that reads a partial chunk,
+  would-blocks, then reads more bytes and hits an errno in a *single*
+  subsequent NIF call can report the errno for that call's own bytes but wrap
+  the earlier would-block chunk one level deeper than OTP -- a bounded edge of
+  an already-pathological interleaving. And a peer that is itself a DREAM
+  process can only drive a graceful FIN (`{error, closed}`) on `close`, never a
+  RST: tokio's split write half sends `shutdown(SHUT_WR)` on drop, so DREAM's
+  `close` ignores `SO_LINGER {true, 0}` (should send RST). Fixing the latter
+  needs the split write half to skip its FIN-on-drop under an abortive close --
+  a separate `close` follow-on, tracked in the parity register.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as

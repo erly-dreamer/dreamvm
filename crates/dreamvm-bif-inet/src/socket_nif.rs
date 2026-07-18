@@ -2134,12 +2134,19 @@ pub fn bif_ps_recv_4(
                 .read_success(bytes.len());
             Ok(NativeOutcome::Return(ok_tuple(Term::binary(bytes))))
         }
-        ReadNow::Closed => {
+        ReadNow::Eof(partial) => {
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
                 .read_fails += 1;
-            Ok(NativeOutcome::Return(err_atom("closed")))
+            Ok(NativeOutcome::Return(recv_terminal("closed", partial)))
+        }
+        ReadNow::Error(reason, partial) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            Ok(NativeOutcome::Return(recv_terminal(reason, partial)))
         }
         ReadNow::WouldBlock(partial) => match select_handle(&recvref) {
             // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
@@ -2164,12 +2171,34 @@ enum ReadNow {
     /// The requested data (all of `Length`, or whatever was available for
     /// `Length == 0`).
     Data(Vec<u8>),
-    /// EOF / peer close (or a read error, reported as closed -- a bounded gap
-    /// vs OTP's `{error, {Reason, PartialBin}}`).
-    Closed,
+    /// Orderly peer shutdown: `recv(2)` returned 0. OTP maps a stream EOF to
+    /// `{error, closed}` (`recv_check_result` in `unix_socket_syncio.c`). The
+    /// vector carries any bytes read before the FIN on a `Length > 0` receive,
+    /// for OTP's `{error, {closed, Data}}` partial-data shape.
+    Eof(Vec<u8>),
+    /// A read error: `recv(2)` returned -1 with a mapped errno atom (e.g.
+    /// `econnreset`, `etimedout`). The vector carries any partial bytes read
+    /// before the error, for OTP's `{error, {Reason, Data}}` shape
+    /// (`recv_check_fail` / `socket.erl` `recv_error/2`).
+    Error(&'static str, Vec<u8>),
     /// Would block; carries any partial bytes already read (only non-empty for
     /// a `Length > 0` short read).
     WouldBlock(Vec<u8>),
+}
+
+/// Build a terminal receive error the way `socket.erl` does: the bare
+/// `{error, Reason}` when nothing arrived, and the partial-data shape
+/// `{error, {Reason, Data}}` when some bytes were received before the terminal
+/// condition on a `Length > 0` receive (`socket.erl` `recv_error/2`).
+fn recv_terminal(reason: &str, partial: Vec<u8>) -> Term {
+    if partial.is_empty() {
+        err_atom(reason)
+    } else {
+        Term::tuple(vec![
+            atom("error"),
+            Term::tuple(vec![atom(reason), Term::binary(partial)]),
+        ])
+    }
 }
 
 /// Build a `select` / `timeout` return, degrading to the 2-tuple `{Tag, Bin}`
@@ -2210,18 +2239,18 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
         .map(std::net::TcpStream::from)
     {
         Ok(stream) => stream,
-        Err(_) => return ReadNow::Closed,
+        Err(ref e) => return ReadNow::Error(io_reason(e), Vec::new()),
     };
     if want == 0 {
         let mut buf = vec![0u8; 65536];
         return match direct.read(&mut buf) {
-            Ok(0) => ReadNow::Closed,
+            Ok(0) => ReadNow::Eof(Vec::new()),
             Ok(n) => {
                 buf.truncate(n);
                 ReadNow::Data(buf)
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => ReadNow::WouldBlock(Vec::new()),
-            Err(_) => ReadNow::Closed,
+            Err(ref e) => ReadNow::Error(io_reason(e), Vec::new()),
         };
     }
     let mut out: Vec<u8> = Vec::with_capacity(want);
@@ -2229,7 +2258,7 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
     loop {
         let remaining = want - out.len();
         match direct.read(&mut tmp[..remaining]) {
-            Ok(0) => return ReadNow::Closed,
+            Ok(0) => return ReadNow::Eof(out),
             Ok(n) => {
                 out.extend_from_slice(&tmp[..n]);
                 if out.len() >= want {
@@ -2239,7 +2268,7 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 return ReadNow::WouldBlock(out);
             }
-            Err(_) => return ReadNow::Closed,
+            Err(ref e) => return ReadNow::Error(io_reason(e), out),
         }
     }
 }
@@ -5187,6 +5216,89 @@ mod tests {
     fn ref_key_roundtrips_through_mint() {
         let (t, key) = mint_ref();
         assert_eq!(ref_key(&t), Some(key));
+    }
+
+    /// `recv_terminal` mirrors `socket.erl` `recv_error/2`: the bare
+    /// `{error, Reason}` when nothing arrived, and the partial-data shape
+    /// `{error, {Reason, Data}}` when bytes preceded the terminal condition.
+    #[test]
+    fn recv_terminal_shapes_match_socket_erl() {
+        assert_eq!(
+            recv_terminal("econnreset", Vec::new()),
+            err_atom("econnreset")
+        );
+        assert_eq!(recv_terminal("closed", Vec::new()), err_atom("closed"));
+        assert_eq!(
+            recv_terminal("closed", b"ab".to_vec()),
+            Term::tuple(vec![
+                atom("error"),
+                Term::tuple(vec![atom("closed"), Term::binary(b"ab".to_vec())]),
+            ])
+        );
+    }
+
+    /// A real peer RST must surface on the modern stream read as the specific
+    /// errno atom (`econnreset`), not the bare `closed` DREAM collapsed every
+    /// read failure to before this fix. The RST is driven by a plain `socket2`
+    /// client with `SO_LINGER 0`: unlike tokio's split write half (which sends a
+    /// graceful FIN on drop), a `socket2` socket's abortive close issues a
+    /// genuine RST, so `try_read_now`'s `recv(2)` sees `ECONNRESET` and
+    /// `io_reason` maps it -- matching OTP's `recv_check_fail` (`{error,
+    /// econnreset}`).
+    #[test]
+    fn try_read_now_maps_peer_reset_to_econnreset() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("listener address");
+
+        let client = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("client socket");
+        client.connect(&addr.into()).expect("client connect");
+        let (accepted, _peer) = listener.accept().expect("accept");
+        accepted.set_nonblocking(true).expect("server nonblocking");
+        let server = TcpStream::from_std(accepted).expect("tokio server stream");
+        let (rd, _wr) = server.into_split();
+        let rd = Arc::new(tokio::sync::Mutex::new(rd));
+
+        // Abortive close: SO_LINGER 0 makes close(2) send RST, not FIN.
+        client.set_linger(Some(Duration::ZERO)).expect("linger 0");
+        drop(client);
+
+        // The RST is near-instant on loopback, but poll a bounded number of
+        // times so a slow scheduler cannot flake the test into the pre-RST
+        // WouldBlock window.
+        let mut last = None;
+        for _ in 0..100 {
+            match try_read_now(&rd, 0) {
+                ReadNow::WouldBlock(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                other => {
+                    last = Some(other);
+                    break;
+                }
+            }
+        }
+        match last {
+            Some(ReadNow::Error(reason, partial)) => {
+                assert_eq!(
+                    reason, "econnreset",
+                    "a peer RST must map to econnreset, not a bare closed"
+                );
+                assert!(partial.is_empty(), "no bytes were sent before the RST");
+            }
+            Some(ReadNow::Eof(_)) => {
+                panic!("peer RST collapsed to EOF/closed instead of econnreset")
+            }
+            Some(ReadNow::Data(_)) => panic!("unexpected data on a reset connection"),
+            _ => panic!("no terminal read result observed within the RST poll window"),
+        }
     }
 
     #[test]
