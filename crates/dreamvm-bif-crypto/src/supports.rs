@@ -155,7 +155,9 @@ fn cipher_atoms() -> Vec<Term> {
     // AEAD (crypto_one_time_aead only):
     //   aes_{128,192,256}_gcm, aes_gcm, sm4_gcm, chacha20_poly1305: GCM
     //   aes_{128,192,256}_ccm, aes_ccm, sm4_ccm: CCM
-    // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,ofb,gcm,ccm}
+    // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,gcm,ccm}. The
+    // `aes_ofb` alias is a DREAM extension (ADR 0037), appended below only under
+    // the `dream_extensions` capability -- OTP 29.0.1 has no generic OFB alias.
     // TLS-1.3 gate atom: `aes_gcm` (tls_record:sufficient_crypto_support).
     //
     // This list is built directly (no per-atom OnceLock): `supports` is a cold
@@ -196,7 +198,10 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_ecb",
         "aes_cfb8",
         "aes_cfb128",
-        "aes_ofb",
+        // NOTE: the generic `aes_ofb` length-alias is a DREAM extension (ADR
+        // 0037), appended below only when `dream_extensions` is enabled. OTP
+        // 29.0.1 omits it from `supports(ciphers)` (it provides only the keyed
+        // `aes_{128,192,256}_ofb` above), so a default VM omits it too.
         "rc4",
         "des_ede3_cbc",
         // Legacy block ciphers.
@@ -217,10 +222,17 @@ fn cipher_atoms() -> Vec<Term> {
         "sm4_gcm",
         "sm4_ccm",
     ];
-    NAMES
+    let mut atoms: Vec<Term> = NAMES
         .iter()
         .map(|n| Term::atom(Atom::from_utf8(n.as_bytes()).expect("ascii atom")))
-        .collect()
+        .collect();
+    // The generic `aes_ofb` alias is a DREAM extension (ADR 0037): advertised
+    // only on a VM that enabled `dream_extensions`. OTP 29.0.1 omits it, so a
+    // default VM omits it too -- byte-identical `supports(ciphers)`.
+    if crate::extensions::dream_extensions_enabled() {
+        atoms.push(Term::atom(Atom::from_utf8(b"aes_ofb").expect("ascii atom")));
+    }
+    atoms
 }
 
 fn mac_atoms() -> Vec<Term> {

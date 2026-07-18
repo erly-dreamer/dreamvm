@@ -53,6 +53,17 @@ Keep `supports/0,1`, the accepted option parser, and the backend implementation
 in lockstep. Advertising an algorithm that later returns `notsup` is a
 compatibility bug.
 
+The generic `aes_ofb` length-alias is the one cipher surface here that *exceeds*
+the pinned OTP: OTP 29.0.1 provides only the keyed `aes_{128,192,256}_ofb` forms
+and rejects `aes_ofb` at its provider lookup. It is a DREAM extension gated
+behind the `dream_extensions` capability (ADR 0037): a default VM omits it from
+`supports(ciphers)` and rejects it from `crypto_one_time` / `crypto_init` with
+OTP's exact `{badarg,{"api_ng.c",244},"Unknown cipher"}`, and only a VM
+constructed with the capability advertises and resolves it. The read path is
+`crate::extensions::dream_extensions_enabled` over the per-VM `VmSettings` flag;
+see `tests/aes_ofb_dream_extension.rs` for the OTP-faithful default differential
+and the enabled-path KAT.
+
 ## Backends and features
 
 The default build uses `ring` and RustCrypto crates. It contains no crate-local

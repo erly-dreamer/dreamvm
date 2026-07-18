@@ -1396,12 +1396,20 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         "aes_128_ofb" => Ok(CipherKind::Aes128Ofb),
         "aes_192_ofb" => Ok(CipherKind::Aes192Ofb),
         "aes_256_ofb" => Ok(CipherKind::Aes256Ofb),
-        "aes_ofb" => match key_len {
+        // Generic `aes_ofb` length-alias: a DREAM extension (ADR 0037). OTP
+        // 29.0.1 has no such provider, so a default VM rejects it exactly as OTP
+        // does -- `{badarg,{"api_ng.c",244},"Unknown cipher"}` (the
+        // `one_time_impl` path propagates this directly; the `crypto_init` path
+        // remaps any resolve error to the same tuple). Enabled -> resolve by key
+        // length as a convenience. Keyed `aes_{128,192,256}_ofb` above are
+        // OTP-supported and stay unconditional.
+        "aes_ofb" if crate::extensions::dream_extensions_enabled() => match key_len {
             16 => Ok(CipherKind::Aes128Ofb),
             24 => Ok(CipherKind::Aes192Ofb),
             32 => Ok(CipherKind::Aes256Ofb),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
+        "aes_ofb" => Err(crypto_api_error("badarg", 244, "Unknown cipher")),
         // AEAD ciphers (GCM + CCM + ChaCha20-Poly1305). The streaming paths
         // (`crypto_init` / `crypto_one_time`) reject these with `badarg`
         // (OTP's `AEAD_CIPHER` guard). AEAD runs through `crypto_one_time_aead`.
@@ -1481,8 +1489,18 @@ fn cipher_key_len_is_valid(name: &str, key_len: usize) -> Option<bool> {
         | "aes_192_ofb" | "aes_192_gcm" | "aes_192_ccm" => key_len == 24,
         "aes_256_cbc" | "aes_256_ctr" | "aes_256_ecb" | "aes_256_cfb8" | "aes_256_cfb128"
         | "aes_256_ofb" | "aes_256_gcm" | "aes_256_ccm" => key_len == 32,
-        "aes_cbc" | "aes_ctr" | "aes_ecb" | "aes_cfb8" | "aes_cfb128" | "aes_ofb" | "aes_gcm"
-        | "aes_ccm" => matches!(key_len, 16 | 24 | 32),
+        "aes_cbc" | "aes_ctr" | "aes_ecb" | "aes_cfb8" | "aes_cfb128" | "aes_gcm" | "aes_ccm" => {
+            matches!(key_len, 16 | 24 | 32)
+        }
+        // `aes_ofb` is the one generic AES length-alias OTP 29.0.1 does NOT
+        // provide (it exposes only keyed `aes_{128,192,256}_ofb`). It is a DREAM
+        // extension (ADR 0037): off by default, so the provider lookup returns
+        // `None` and the caller raises `{badarg,{"api_ng.c",244},"Unknown
+        // cipher"}` byte-identically to OTP. Enabled -> resolve by key length.
+        "aes_ofb" if crate::extensions::dream_extensions_enabled() => {
+            matches!(key_len, 16 | 24 | 32)
+        }
+        "aes_ofb" => return None,
         "chacha20" | "chacha20_poly1305" => key_len == 32,
         "des_ede3_cbc" | "des3_cbc" | "des_ede3_cfb" => key_len == 24,
         "des_cbc" | "des_ecb" | "des_cfb" => key_len == 8,

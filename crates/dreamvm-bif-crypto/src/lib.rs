@@ -24,6 +24,7 @@ mod cacerts;
 mod cipher;
 mod dispatch;
 mod exor;
+mod extensions;
 mod generate_key;
 mod hash;
 mod hash_equals;

@@ -12,7 +12,9 @@
 //! - `aes_{128,192,256}_ofb`: Output Feedback Mode encrypt + decrypt.
 //! - `aes_{128,192,256}_ccm`: CCM AEAD (encrypt + tag, bad-tag rejection,
 //!   decrypt round-trip, tag-length variation).
-//! - `aes_cfb8` / `aes_cfb128` / `aes_ofb`: generic key-length alias.
+//! - `aes_cfb8` / `aes_cfb128`: generic key-length alias. (The generic
+//!   `aes_ofb` alias is a DREAM extension OTP lacks -- ADR 0037 -- covered in
+//!   tests/aes_ofb_dream_extension.rs.)
 //! - Streaming init/update/final for CFB8 and CFB128 (round-trip equals
 //!   one-shot).
 //! - Error shapes: wrong key/IV length -> `badarg`; AEAD cipher through
@@ -288,12 +290,11 @@ fn ofb_vectors() -> Vec<(&'static str, &'static [u8], &'static str)> {
             K256,
             "dc7e84bfda79164b7ecd8486985d38604febdc6740d20b3ac88f6ad82a4fb08d",
         ),
-        // Generic alias: aes_ofb with 128-bit key
-        (
-            "aes_ofb",
-            K128,
-            "3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed825",
-        ),
+        // The generic `aes_ofb` length-alias is a DREAM extension (ADR 0037);
+        // OTP 29.0.1 has no such provider. A default VM rejects it, so its KAT
+        // (and the default-VM rejection differential) live in
+        // tests/aes_ofb_dream_extension.rs, not here. The keyed forms above are
+        // OTP-supported and stay unconditional.
     ]
 }
 
@@ -946,7 +947,6 @@ fn supports_ciphers_includes_new_modes() {
         "aes_256_ccm",
         "aes_cfb8",
         "aes_cfb128",
-        "aes_ofb",
         "aes_ccm",
     ] {
         assert!(
@@ -954,4 +954,12 @@ fn supports_ciphers_includes_new_modes() {
             "supports(ciphers) must include {needed}"
         );
     }
+
+    // The generic `aes_ofb` alias is a DREAM extension (ADR 0037): OTP 29.0.1
+    // omits it, so a default VM must too. Membership under the extension is
+    // proven in tests/aes_ofb_dream_extension.rs.
+    assert!(
+        !names.contains(&"aes_ofb".to_string()),
+        "default VM must omit the aes_ofb extension from supports(ciphers), matching OTP 29.0.1"
+    );
 }
