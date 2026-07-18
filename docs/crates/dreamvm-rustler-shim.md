@@ -93,8 +93,15 @@ forced mapping):
   `Err` arm to be able to produce a *return*, a macro-level change).
 - `Atom`, resource-free helpers.
 
-## Non-goals (ADR 0025)
+## Non-goals
 
-Resources / `ResourceArc`, `OwnedEnv` / arbitrary-thread send, dirty-
-cancellation semantics, and the C `erl_nif` ABI / dynamic `.so` loading. Source
-that uses these gets a clear compile error, not silent misbehaviour.
+The C `erl_nif` ABI / dynamic `.so` loading (ADR 0025 point 2) and `OwnedEnv` /
+arbitrary-thread send (ADR 0025 point 6) are declined by ADR 0025 itself.
+Resources / `ResourceArc` are part of the native-boundary *spine* per ADR 0025
+point 1; they are scoped out of the shim by the 2026-07-18 profile decision
+(`docs/design/bif-authoring-ergonomics.md`), not by ADR 0025. "Dirty-
+cancellation semantics" -- retrofitting cancellation into unmodified NIF bodies
+-- is likewise scoped out by that decision rather than named in ADR 0025's text.
+Source that uses any of these gets a clear compile error, not silent
+misbehaviour. Revival paths and effort classes are mapped in
+`docs/rust-interop/18-rustler-shim-roadmap.md`.
