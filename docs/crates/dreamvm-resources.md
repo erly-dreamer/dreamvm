@@ -111,7 +111,9 @@ Independent or recreated VMs receive independent instances:
 
 - `env_store`: the environment used by `os:*` BIFs and spawned children;
 - `vm_settings`: filename, standard-I/O, printable-range, warning, and
-  error-logger policies;
+  error-logger policies, plus the `dream_extensions` capability flag (ADR 0037)
+  the scheduler installs at construction and BEAM-visible extension paths (e.g.
+  the `aes_ofb` cipher alias) read to stay OTP-faithful by default;
 - `cacerts_cache`: raw DER snapshots for `public_key:cacerts_*`;
 - `os_monitor`: CPU baseline generations, service start flags, and
   memsup/disksup configuration;

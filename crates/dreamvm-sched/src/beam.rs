@@ -2489,6 +2489,19 @@ impl Scheduler {
         self.env.vm_registries.set_test_capabilities(tags);
     }
 
+    /// Enable this VM's `dream_extensions` capability (ADR 0037).
+    ///
+    /// Call this at VM construction. It sets the `dream_extensions` flag on the
+    /// VM's [`VmSettings`](dreamvm_resources::vm_settings::VmSettings) -- the
+    /// effect gate the extension BIF paths (e.g. the generic `aes_ofb` cipher
+    /// alias) read to expose their BEAM-visible extras. A production/default VM
+    /// never calls this, so its behaviour on pure-BEAM input matches the pinned
+    /// OTP. This is the compatibility analogue of [`Self::enable_virtual_clock`]
+    /// for the test-veneer axis. See ADR 0037.
+    pub fn enable_dream_extensions(&self) {
+        self.env.vm_registries.settings.set_dream_extensions(true);
+    }
+
     /// Return this VM's [`TestClock`] if it was constructed virtual-clock
     /// capable, else a typed [`ClockCapabilityError`].
     ///

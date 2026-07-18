@@ -345,6 +345,15 @@ pub struct SchedulerSeed {
     /// -> the virtual-clock install). Decided here, at construction, never
     /// inferred from live VM state.
     test_capabilities: Vec<&'static str>,
+    /// Whether schedulers built from this seed enable the `dream_extensions`
+    /// capability (ADR 0037). `false` on every production/default VM, so the
+    /// default VM is OTP-faithful for pure-BEAM code. Distinct from
+    /// [`Self::test_capabilities`]: that carries the test-veneer "absent means
+    /// absent" posture (ADR 0036), this carries the "OTP-faithful default"
+    /// compat posture. Both feed the one construction-time capability set that
+    /// builds the BIF table; this one additionally sets the `VmSettings`
+    /// extensions effect gate.
+    dream_extensions: bool,
 }
 
 impl SchedulerSeed {
@@ -357,6 +366,7 @@ impl SchedulerSeed {
             code_path: dreamvm_code_server::CodePath::default(),
             logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
             test_capabilities: Vec::new(),
+            dream_extensions: false,
         }
     }
 
@@ -373,6 +383,28 @@ impl SchedulerSeed {
         if !self.test_capabilities.contains(&tag) {
             self.test_capabilities.push(tag);
         }
+    }
+
+    /// Enable the `dream_extensions` capability (ADR 0037) on schedulers built
+    /// from this seed. Idempotent. Off by default, so a production seed stays
+    /// OTP-faithful. Threads the `dream_extensions` tag into the BIF table's
+    /// capability set (for future whole-BIF extensions) and sets the VM's
+    /// `VmSettings` extensions flag (the effect gate the `aes_ofb` alias and
+    /// other argument-level extensions read).
+    pub fn enable_dream_extensions(&mut self) {
+        self.dream_extensions = true;
+    }
+
+    /// The full construction-time capability set (ADR 0036) that builds this
+    /// seed's BIF table: the test-veneer tags plus, when enabled, the
+    /// `dream_extensions` tag (ADR 0037). `BifRef` indices come from the full
+    /// inventory regardless, so adding a tag shifts no index.
+    fn capability_tags(&self) -> Vec<&'static str> {
+        let mut tags = self.test_capabilities.clone();
+        if self.dream_extensions {
+            tags.push("dream_extensions");
+        }
+        tags
     }
 
     fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
@@ -400,8 +432,10 @@ impl SchedulerSeed {
     ) -> dreamvm_sched::Scheduler {
         // ADR 0036: the construction-time capability set gates which
         // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
-        // so the table is byte-identical to the default there.
-        let bif_table = build_bif_table_with_capabilities(&self.test_capabilities);
+        // so the table is byte-identical to the default there. ADR 0037 adds the
+        // `dream_extensions` tag to this same set when enabled.
+        let capability_tags = self.capability_tags();
+        let bif_table = build_bif_table_with_capabilities(&capability_tags);
         let mut sched = match environment {
             Some(environment) => {
                 dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
@@ -431,6 +465,13 @@ impl SchedulerSeed {
         sched.set_test_capabilities(&self.test_capabilities);
         if self.test_capabilities.contains(&"clock") {
             sched.enable_virtual_clock();
+        }
+        // ADR 0037: the `dream_extensions` tag's effect gate -- set the VM's
+        // extensions flag so argument-level extensions (e.g. the generic
+        // `aes_ofb` cipher alias) expose their surface. Off by default keeps the
+        // VM OTP-faithful.
+        if self.dream_extensions {
+            sched.enable_dream_extensions();
         }
         sched.init_otp_logger_ets();
         sched
@@ -534,6 +575,20 @@ impl Vm {
     /// [`build_persistent_scheduler`](Self::build_persistent_scheduler).
     pub fn enable_test_capability(&mut self, tag: &'static str) {
         self.seed.enable_test_capability(tag);
+    }
+
+    /// Enable the `dream_extensions` capability (ADR 0037) on persistent
+    /// schedulers built from this VM. A default/production VM never calls this,
+    /// so its behaviour on pure-BEAM input matches the pinned OTP: every
+    /// BEAM-visible surface that diverges-from-or-exceeds OTP (e.g. the generic
+    /// `aes_ofb` cipher alias) stays off. Enabling opts the VM into DREAM's
+    /// extras.
+    ///
+    /// This governs [`build_persistent_scheduler`](Self::build_persistent_scheduler);
+    /// like [`Self::enable_test_capability`] it does not affect the synchronous
+    /// [`Self::call`] table built at construction.
+    pub fn enable_dream_extensions(&mut self) {
+        self.seed.enable_dream_extensions();
     }
 
     /// Load a `.beam` file into the module registry.
