@@ -1,6 +1,13 @@
 //! Stock-BEAM oracle for the ported NIF example.
 
-use rustler::{Atom, BigInt, Binary, Decoder, Encoder, LocalPid, OwnedBinary, Reference};
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+use rustler::{
+    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, OwnedBinary,
+    Reference,
+};
 
 rustler::atoms! { ready, custom_status = "custom.status" }
 
@@ -82,6 +89,18 @@ fn big_double(n: BigInt) -> BigInt {
 fn subrange_sum(binary: Binary<'_>, offset: usize, length: usize) -> rustler::NifResult<u64> {
     let sub = binary.make_subbinary(offset, length)?;
     Ok(sub.iter().map(|&b| u64::from(b)).sum())
+}
+
+// Returned separately from the byte-identical value corpus so the harness can
+// pin the known backing-allocation difference with
+// binary:referenced_byte_size/1.
+#[rustler::nif]
+fn make_subbinary<'a>(
+    binary: Binary<'a>,
+    offset: usize,
+    length: usize,
+) -> rustler::NifResult<Binary<'a>> {
+    binary.make_subbinary(offset, length)
 }
 
 // Allocates a mutable owned binary, writes into it, returns it.
@@ -207,6 +226,202 @@ fn panic_encode() -> PanicEncode {
 #[rustler::nif]
 fn panic_with_term(_term: rustler::Term<'_>) -> rustler::Term<'_> {
     panic!("ported NIF term panic")
+}
+
+// Ordinary container codecs preserve Rustler's source-verified tag and
+// precedence rules. In particular, `nil` decodes as `Some(nil)` for
+// `Option<Atom>` because Rustler tries T before its absence atom.
+#[rustler::nif]
+fn option_atom_is_some(value: Option<Atom>) -> bool {
+    value.is_some()
+}
+
+#[rustler::nif]
+fn option_none() -> Option<i64> {
+    None
+}
+
+#[rustler::nif]
+fn tagged_result(value: Result<i64, String>) -> Result<i64, String> {
+    value
+        .map(|number| number + 1)
+        .map_err(|error| format!("seen:{error}"))
+}
+
+#[rustler::nif]
+fn map_codec(value: HashMap<i64, String>) -> HashMap<i64, String> {
+    let mut value = value;
+    value.insert(3, "three".to_owned());
+    value
+}
+
+// Exercise every order-independent map helper. `enif_make_map_from_arrays`
+// rejects duplicate exact BEAM keys; the three error probes below pin that
+// less-obvious contract separately.
+#[rustler::nif]
+fn map_helpers<'a>(
+    env: rustler::Env<'a>,
+    map: rustler::Term<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let empty = rustler::Term::map_new(env);
+    let empty_free = rustler::types::map::map_new(env);
+    let arrays = rustler::Term::map_from_arrays(env, &["a", "b"], &[1_i64, 2])?;
+    let keys = ["a".encode(env), "b".encode(env)];
+    let values = [1_i64.encode(env), 2_i64.encode(env)];
+    let term_arrays = rustler::Term::map_from_term_arrays(env, &keys, &values)?;
+    let pairs = rustler::Term::map_from_pairs(env, &[("a", 1_i64), ("b", 2)])?;
+
+    let got = map.map_get("a")?;
+    let size = map.map_size()?;
+    let put = map.map_put("c", 3_i64)?;
+    let updated = put.map_update("a", 10_i64)?;
+    let removed = updated.map_remove("b")?;
+
+    Ok((
+        (empty, empty_free, arrays, term_arrays, pairs),
+        (got, size, put, updated, removed),
+    )
+        .encode(env))
+}
+
+#[rustler::nif]
+fn map_duplicate_arrays(env: rustler::Env<'_>) -> rustler::NifResult<rustler::Term<'_>> {
+    rustler::Term::map_from_arrays(env, &[1_i64, 1], &[10_i64, 20])
+}
+
+#[rustler::nif]
+fn map_duplicate_term_arrays(env: rustler::Env<'_>) -> rustler::NifResult<rustler::Term<'_>> {
+    let keys = [1_i64.encode(env), 1_i64.encode(env)];
+    let values = [10_i64.encode(env), 20_i64.encode(env)];
+    rustler::Term::map_from_term_arrays(env, &keys, &values)
+}
+
+#[rustler::nif]
+fn map_duplicate_pairs(env: rustler::Env<'_>) -> rustler::NifResult<rustler::Term<'_>> {
+    rustler::Term::map_from_pairs(env, &[(1_i64, 10_i64), (1, 20)])
+}
+
+#[rustler::nif]
+fn range_bounds(value: RangeInclusive<i64>) -> (i64, i64) {
+    (*value.start(), *value.end())
+}
+
+#[rustler::nif]
+fn path_from_iolist(value: &Path) -> PathBuf {
+    value.to_owned()
+}
+
+#[cfg(unix)]
+#[rustler::nif]
+fn non_utf8_path() -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    PathBuf::from(OsString::from_vec(vec![0xff]))
+}
+
+#[rustler::nif]
+fn truthy(value: rustler::types::truthy::Truthy) -> rustler::types::truthy::Truthy {
+    value
+}
+
+#[rustler::nif]
+fn erl_option_atom_is_some(value: ErlOption<Atom>) -> bool {
+    value.is_some()
+}
+
+#[rustler::nif]
+fn erl_option_none() -> ErlOption<i64> {
+    ErlOption::none()
+}
+
+#[rustler::nif]
+fn list_helpers<'a>(
+    env: rustler::Env<'a>,
+    list: rustler::Term<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let decoded: rustler::NifResult<Vec<i64>> = list
+        .into_list_iterator()?
+        .map(|term| term.decode())
+        .collect();
+    let length = list.list_length()?;
+    let (head, tail) = list.list_get_cell()?;
+    let reversed = list.list_reverse()?;
+    let prepended = list.list_prepend(0_i64);
+    let empty = rustler::Term::list_new_empty(env);
+    Ok((decoded?, length, head, tail, reversed, prepended, empty).encode(env))
+}
+
+#[rustler::nif]
+fn list_iterator_sum(list: ListIterator<'_>) -> rustler::NifResult<i64> {
+    list.map(|term| term.decode::<i64>()).sum()
+}
+
+#[rustler::nif]
+fn tuple_helpers<'a>(
+    env: rustler::Env<'a>,
+    tuple: rustler::Term<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let terms = rustler::types::tuple::get_tuple(tuple)?;
+    Ok(rustler::types::tuple::make_tuple(env, &terms))
+}
+
+#[rustler::nif]
+fn binary_helpers<'a>(
+    env: rustler::Env<'a>,
+    iolist: rustler::Term<'a>,
+    binary: Binary<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let flattened = Binary::from_iolist(iolist)?;
+    let decoded = iolist.decode_as_binary()?;
+    let from_term = Binary::from_term(binary.to_term(env))?;
+    let into_binary = binary.to_term(env).into_binary()?;
+    let from_owned = Binary::from_owned(OwnedBinary::from_unowned(&binary).unwrap(), env);
+    let released = binary.to_owned().unwrap().release(env);
+    let collected: OwnedBinary = [120_u8, 121, 122].into_iter().collect();
+    let collected = collected.release(env);
+    Ok((
+        flattened,
+        decoded,
+        from_term,
+        into_binary,
+        from_owned,
+        released,
+        collected,
+    )
+        .encode(env))
+}
+
+#[rustler::nif]
+fn inspect_term(
+    term: rustler::Term<'_>,
+) -> (
+    String,
+    String,
+    (bool, bool, bool, bool, bool, bool),
+    (bool, bool, bool, bool, bool, bool, bool),
+) {
+    (
+        format!("{:?}", term.get_type()),
+        format!("{:?}", rustler::dynamic::get_type(term)),
+        (
+            term.is_atom(),
+            term.is_binary(),
+            term.is_empty_list(),
+            term.is_fun(),
+            term.is_list(),
+            term.is_map(),
+        ),
+        (
+            term.is_number(),
+            term.is_pid(),
+            term.is_port(),
+            term.is_ref(),
+            term.is_tuple(),
+            term.is_float(),
+            term.is_integer(),
+        ),
+    )
 }
 
 #[rustler::nif]

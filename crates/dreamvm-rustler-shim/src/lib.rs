@@ -23,10 +23,12 @@
 //!
 //! The current subset includes Rustler's call-scoped [`Encoder`] and
 //! [`Decoder`] conversion for ordinary and application-defined types; binary,
-//! string, vector, tuple, big-integer, atom, local-pid, and reference values;
-//! [`Term`], [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal
-//! returns; `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first
-//! bounded call-scoped [`Env`] operation,
+//! string, vector, tuple, map, option, result, range, path, big-integer, atom,
+//! local-pid, reference, [`types::Truthy`], and [`ErlOption`] values; safe
+//! list, tuple, map, binary, iodata, and term-inspection helpers; [`Term`],
+//! [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal returns;
+//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
+//! call-scoped [`Env`] operation,
 //! [`schedule::consume_timeslice`]. Each shim type documents its own
 //! representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
@@ -36,11 +38,11 @@
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! Rustler resources and `ResourceArc`, general `Env` term/message/reference
-//! operations, and Rustler's derive macros are not supported yet. They are
-//! unfinished compatibility work, not permanently declined surfaces. The
-//! presence of a normal-call term arena and the narrow timeslice capability
-//! does not imply term construction, dirty-term support, or other `Env` verbs.
+//! Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`, general
+//! `Env` term/message/reference operations, and Rustler's derive macros are
+//! not supported yet. They are unfinished compatibility work, not permanently
+//! declined surfaces. The normal-call arena supports the documented safe term
+//! helpers, but does not imply dirty-term support or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -49,17 +51,24 @@
 //! boundary.
 
 use std::cell::RefCell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
 mod call_arena;
 mod codec;
+#[doc(hidden)]
+pub mod dynamic;
+pub mod types;
 
 use call_arena::{CallScope, RootHandle};
 use dreamvm_term::Term as RawTerm;
 
 pub use codec::{Decoder, Encoder};
 pub use dreamvm_rustler_macros::{init, nif};
+pub use dynamic::TermType;
+pub use types::{ErlOption, ListIterator};
 
 /// A copyable handle to one BEAM term for the duration of a normal NIF call.
 ///
@@ -69,8 +78,17 @@ pub use dreamvm_rustler_macros::{init, nif};
 /// be returned directly, through [`NifResult`], or through [`Return`]; the
 /// generated `#[nif]` wrapper moves the selected owned root out only after the
 /// branded call scope has ended. [`get_env`](Self::get_env) and the same-call
-/// form of [`in_env`](Self::in_env) are supported. Dirty NIF terms, dynamic
-/// inspection, constructors, and cross-environment copies remain unsupported.
+/// form of [`in_env`](Self::in_env) are supported. Inspection and the safe
+/// list, tuple, map, binary, and iodata helpers live on this type. Dirty NIF
+/// terms, general constructors, and cross-environment copies remain
+/// unsupported.
+///
+/// Equality is exact BEAM-term equality. Ordering adds an exact tie-breaker
+/// where stock Rustler's coercing `enif_compare` treats values such as `1` and
+/// `1.0` as equal, keeping this type's `Eq`/`Ord` contract sound. `Debug` is a
+/// DREAM representation diagnostic rather than ERTS's printed-term format,
+/// and `Hash` is stable only as a Rust hash input: neither runtime promises
+/// identical hash values or distribution across implementations.
 pub struct Term<'call> {
     root: RootHandle<'call, RawTerm>,
     env: Env<'call>,
@@ -89,6 +107,43 @@ impl Copy for Term<'_> {}
 impl Clone for Term<'_> {
     fn clone(&self) -> Self {
         *self
+    }
+}
+
+impl fmt::Debug for Term<'_> {
+    #[inline]
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.raw().fmt(formatter)
+    }
+}
+
+impl PartialEq for Term<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.raw() == other.raw()
+    }
+}
+
+impl Eq for Term<'_> {}
+
+impl PartialOrd for Term<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Term<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.raw().cmp(other.raw())
+    }
+}
+
+impl Hash for Term<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.raw().hash(state);
     }
 }
 
@@ -153,12 +208,13 @@ impl<'call> Term<'call> {
 
 /// The call-scoped Rustler environment accepted by supported `#[nif]` bodies.
 ///
-/// This first increment is deliberately narrower than Rustler's general
-/// environment surface: it carries only the live scheduling capability needed
-/// by [`schedule::consume_timeslice`]. The `#[nif]` macro constructs it for the
-/// duration of one call; application code cannot construct or retain one.
-/// Term construction, messaging, and the other Rustler `Env` verbs remain
-/// unsupported until their own call-arena designs land.
+/// This surface is deliberately narrower than Rustler's general environment:
+/// it carries the live call arena used by the documented term helpers and the
+/// scheduling capability needed by [`schedule::consume_timeslice`]. The
+/// `#[nif]` macro constructs it for one call; application code cannot construct
+/// or retain one. Messaging, references, process lookup, arbitrary term
+/// construction, and the other Rustler `Env` verbs remain unsupported until
+/// their own call-arena designs land.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -363,32 +419,100 @@ impl dreamvm_nif::Decode for Reference {
 
 /// A borrowed BEAM binary -- Rustler's `Binary<'a>`.
 ///
-/// Zero-copy: it aliases the argument term's byte backing, exactly like
-/// `rustler::Binary`. The visible lifetime makes `#[bif]` decode it as a
-/// borrowed argument (via [`DecodeRef`](dreamvm_nif::DecodeRef)), so the term's
-/// storage is never copied. Derefs to `[u8]`, so `binary.iter()`,
-/// `binary.len()`, indexing, and slice methods work unchanged.
-#[repr(transparent)]
+/// A directly decoded binary aliases its call-scoped term backing. An iolist
+/// is flattened into separately rooted call-scoped bytes for inspection while
+/// retaining the original iolist term, matching Rustler: [`to_term`](Self::to_term)
+/// and normal encoding reproduce that original shape. This type dereferences
+/// to `[u8]`, so `binary.iter()`, `binary.len()`, indexing, and slice methods
+/// work unchanged.
 #[derive(Clone, Copy)]
-pub struct Binary<'a>(&'a [u8]);
+pub struct Binary<'a> {
+    bytes: &'a [u8],
+    term: Term<'a>,
+}
 
 impl<'a> Binary<'a> {
-    /// The underlying byte slice (aliasing the term backing).
+    /// Transfer an [`OwnedBinary`] into the current call arena.
     #[inline]
-    pub fn as_slice(&self) -> &'a [u8] {
-        self.0
+    pub fn from_owned(owned: OwnedBinary, env: Env<'a>) -> Self {
+        let term = Term::from_raw(env, RawTerm::binary(owned.into_vec()));
+        Self::from_term(term).expect("a freshly rooted binary is a binary")
     }
 
-    /// A zero-copy sub-binary of `length` bytes at `offset` -- Rustler's
-    /// `Binary::make_subbinary`. `badarg` when the range is out of bounds. On
-    /// DREAM this is a subslice, aliasing the same backing, so no `Env` is
-    /// needed (unlike stock BEAM's `enif_make_sub_binary`).
+    /// Copy this borrowed binary into independently owned mutable storage.
+    #[inline]
+    pub fn to_owned(&self) -> Option<OwnedBinary> {
+        OwnedBinary::from_unowned(self)
+    }
+
+    /// Inspect a term as one binary, rejecting lists and other term shapes.
+    #[inline]
+    pub fn from_term(term: Term<'a>) -> Result<Self, Error> {
+        let bytes = term.raw().as_binary().ok_or(Error::BadArg)?;
+        Ok(Binary { bytes, term })
+    }
+
+    /// Flatten a binary or iolist into a call-scoped binary.
+    ///
+    /// DREAM delegates the shape walk to its OTP-pinned iodata decoder. The
+    /// flattened bytes are rooted in this call's arena before the borrow is
+    /// returned, including for nested lists and a binary improper tail.
+    #[inline]
+    pub fn from_iolist(term: Term<'a>) -> Result<Self, Error> {
+        let iodata = <dreamvm_nif::IoData as dreamvm_nif::Decode>::decode(
+            dreamvm_nif::TermRef::new(term.raw()),
+        )
+        .map_err(|_| Error::BadArg)?;
+        let flattened = Term::from_raw(term.get_env(), RawTerm::binary(iodata.into_vec()));
+        let bytes = flattened
+            .raw()
+            .as_binary()
+            .expect("a freshly rooted flattened iolist is a binary");
+        // Rustler's Binary keeps `term` as the original iolist even though its
+        // inspected byte pointer addresses the flattened temporary binary.
+        // `Encoder`/`to_term` therefore reproduce the original iolist shape.
+        Ok(Binary { bytes, term })
+    }
+
+    /// Return this binary as a term in the supplied call environment.
+    #[inline]
+    pub fn to_term<'other>(&self, env: Env<'other>) -> Term<'other> {
+        self.term.in_call_env(env)
+    }
+
+    /// The inspected bytes, either borrowed directly or from a rooted iolist
+    /// flattening in the same call arena.
+    #[inline]
+    pub fn as_slice(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// A checked sub-binary of `length` bytes at `offset` -- Rustler's
+    /// `Binary::make_subbinary`. `badarg` when the range is out of bounds.
+    ///
+    /// DREAM currently copies and roots the selected bytes because ordinary
+    /// binaries do not yet carry a window over shared backing. The returned
+    /// value and bounds behavior match Rustler, but
+    /// `binary:referenced_byte_size/1` reports `length` on DREAM where ERTS
+    /// reports the retained parent allocation size. Treat this method as
+    /// representation-partial until DREAM's offset-sharing binary work lands.
+    /// The unsafe unchecked variant is intentionally absent under DREAM's
+    /// safe-Rust policy.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
-        self.0
+        let bytes = self
+            .bytes
             .get(offset..offset.checked_add(length).ok_or(Error::BadArg)?)
-            .map(Binary)
-            .ok_or(Error::BadArg)
+            .ok_or(Error::BadArg)?;
+        let term = Term::from_raw(self.term.get_env(), RawTerm::binary(bytes.to_vec()));
+        Binary::from_term(term)
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for Binary<'_> {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -397,19 +521,25 @@ impl Deref for Binary<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.0
+        self.bytes
     }
 }
 
-impl<'term, 'borrow> dreamvm_nif::DecodeRef<'term> for Binary<'borrow>
-where
-    'term: 'borrow,
-{
+impl Hash for Binary<'_> {
     #[inline]
-    fn decode_ref(term: dreamvm_nif::TermRef<'term>) -> Result<Self, dreamvm_nif::ConvError> {
-        <&[u8] as dreamvm_nif::DecodeRef<'term>>::decode_ref(term).map(Binary)
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
     }
 }
+
+impl PartialEq for Binary<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Binary<'_> {}
 
 /// An owned, mutable BEAM binary buffer -- Rustler's `OwnedBinary`.
 ///
@@ -441,6 +571,12 @@ impl OwnedBinary {
         OwnedBinary(bytes.to_vec())
     }
 
+    /// Copy a borrowed binary into independently owned mutable storage.
+    #[inline]
+    pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
+        Some(OwnedBinary(src.as_slice().to_vec()))
+    }
+
     /// View the bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
@@ -468,6 +604,12 @@ impl OwnedBinary {
         self.0.resize(size, 0);
     }
 
+    /// Transfer this owned buffer into the supplied call environment.
+    #[inline]
+    pub fn release(self, env: Env<'_>) -> Binary<'_> {
+        Binary::from_owned(self, env)
+    }
+
     #[inline]
     fn into_vec(self) -> Vec<u8> {
         self.0
@@ -480,6 +622,64 @@ impl Deref for OwnedBinary {
     #[inline]
     fn deref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnedBinary {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for OwnedBinary {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::borrow::BorrowMut<[u8]> for OwnedBinary {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Hash for OwnedBinary {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl PartialEq for OwnedBinary {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OwnedBinary {}
+
+impl PartialEq<Binary<'_>> for OwnedBinary {
+    #[inline]
+    fn eq(&self, other: &Binary<'_>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<OwnedBinary> for Binary<'_> {
+    #[inline]
+    fn eq(&self, other: &OwnedBinary) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl FromIterator<u8> for OwnedBinary {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = u8>>(iter: T) -> Self {
+        OwnedBinary(iter.into_iter().collect())
     }
 }
 
@@ -690,8 +890,8 @@ impl From<Error> for dreamvm_error::Exception {
 }
 
 // Follow-up surface: the remaining `Env<'a>` verbs and call-arena consumers,
-// missing codec families and derives, and the resource lifecycle. See the
-// crate scope doc.
+// generated codecs and derives, iterators/builders that need new ownership
+// designs, and the resource lifecycle. See the crate scope doc.
 
 /// Hidden runtime re-exports the lowered `#[bif]` routes through.
 ///
@@ -1151,17 +1351,21 @@ mod tests {
 
     #[test]
     fn make_subbinary_slices_or_badargs() {
-        let binary = Binary(b"hello");
-        assert_eq!(binary.make_subbinary(1, 3).ok().unwrap().as_slice(), b"ell");
-        assert_eq!(
-            binary.make_subbinary(0, 5).ok().unwrap().as_slice(),
-            b"hello"
-        );
-        assert!(matches!(binary.make_subbinary(3, 5), Err(Error::BadArg)));
-        assert!(matches!(
-            binary.make_subbinary(usize::MAX, 1),
-            Err(Error::BadArg)
-        ));
+        let _ = with_term_call(&TestTimeslice, |env| {
+            let term = __private::root_term(env, RawTerm::binary(b"hello".to_vec()));
+            let binary = Binary::from_term(term).unwrap();
+            assert_eq!(binary.make_subbinary(1, 3).ok().unwrap().as_slice(), b"ell");
+            assert_eq!(
+                binary.make_subbinary(0, 5).ok().unwrap().as_slice(),
+                b"hello"
+            );
+            assert!(matches!(binary.make_subbinary(3, 5), Err(Error::BadArg)));
+            assert!(matches!(
+                binary.make_subbinary(usize::MAX, 1),
+                Err(Error::BadArg)
+            ));
+            term
+        });
     }
 
     #[test]

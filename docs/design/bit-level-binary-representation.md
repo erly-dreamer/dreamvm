@@ -109,9 +109,10 @@ references, ports, and node names is not involved.
 
 `Boxed::Binary` has shared bytes but no offset and length fields. A
 byte-aligned sub-binary therefore copies its selected slice unless it spans the
-entire backing allocation. This is behaviorally correct, but it misses OTP's
-zero-copy sub-binary behavior and means `binary:referenced_byte_size/1` cannot
-report a larger retained backing allocation.
+entire backing allocation. The binary value is correct, but the representation
+is observably incompatible with OTP: it misses zero-copy sub-binary behavior
+and `binary:referenced_byte_size/1` cannot report a larger retained backing
+allocation.
 
 The B-2 backlog item owns that performance work. It needs a benchmark and
 differential coverage for matching, `binary:part`, `split_binary`, ETF, NIFs,

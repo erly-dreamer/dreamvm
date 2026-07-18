@@ -74,18 +74,31 @@ basename-keyed path and its verified version ranges are untouched.
 
 Shipped (the common performance-NIF profile the ported NIFs use):
 
-- `Binary<'a>` -- `repr(transparent)` over `&'a [u8]`, zero-copy, `DecodeRef`;
-  derefs to `[u8]`. The visible lifetime makes `#[bif]` decode it as a borrow.
-- `OwnedBinary` -- owned BEAM binary over `dreamvm-nif::Bytes`, `Encode`.
+- `Binary<'a>` -- a call-scoped byte view plus its rooted source term. Direct
+  binary decoding borrows the term backing. Iodata decoding roots flattened
+  bytes for inspection but retains the original iolist for `to_term` and
+  encoding, matching Rustler. It dereferences to `[u8]` and supports the safe
+  conversion, ownership, equality, hash, and borrow helpers. Checked subbinary
+  content/bounds are supported, but backing retention is representation-partial:
+  DREAM copies the slice, so `binary:referenced_byte_size/1` reports the slice
+  length rather than ERTS's retained parent allocation size.
+- `OwnedBinary` -- an owned mutable BEAM binary with the safe Rustler
+  allocation, resize, conversion, release, collection, borrow, equality, and
+  hash surface. Raw construction is declined; unchecked subbinary construction
+  is absent under the safe-Rust policy.
 - `Term<'call>` -- a public `Copy`, invariant handle into the safe normal-call
-  arena, not a re-export of DREAM's owning term. `get_env` and same-call
-  `in_env` are supported. Every generated normal NIF routes raw arguments
+  arena, not a re-export of DREAM's owning term. `get_env`, same-call
+  `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
+  binary, and iodata helpers are supported. Every generated normal NIF routes raw arguments
   through one live Env pole even when source omits `Env`; the wrapper roots
   incoming terms, decodes through Rustler's traits, applies semantic return
   conversion, and moves the selected root out after the brand ends. Direct,
   `NifResult<Term>`, alias, and `Return::Term` paths are checked. Dirty,
-  cross-environment, and thread-transfer term shapes remain rejected; nested
-  shapes require the corresponding Rustler container codec.
+  cross-environment, and thread-transfer term shapes remain rejected.
+  `Debug` is a DREAM representation diagnostic, and Rust hash values are not
+  portable between DREAM and ERTS. DREAM ordering exact-tiebreaks values such
+  as integer `1` and float `1.0`, where Rustler's coercing comparison reports a
+  tie, so `Eq` and `Ord` remain a sound Rust pair.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
   `erly_symbols::Atom` (which `dreamvm-nif` gives `Encode`/`Decode`), so
   atom-typed NIF arguments and returns flow through `#[bif]`; `atoms!` mirrors
@@ -108,19 +121,22 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Term::decode`, are available for direct call-scoped use. The shim-local
   value layer covers `Term`, references, sized boxes, all integer widths,
   `bool`, `f32`/`f64`, UTF-8 strings, vectors/slices, unit and tuples through
-  arity seven, `Atom`, `Binary`, `LocalPid`, `Reference`, and `BigInt`. It
+  arity seven, `Option` (`nil`), tagged `Result`, `HashMap`, inclusive ranges,
+  `Path`/`PathBuf`, `Truthy`, `ErlOption` (`undefined`), `Atom`, `Binary`,
+  `LocalPid`, `Reference`, and `BigInt`. It
   intentionally preserves Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
   integer terms representable as `i64`, `f32` rejects non-finite narrowing,
   and an improper list panics at Rustler's NIF panic boundary. Generated normal
   `#[nif]` argument and return conversion consumes these traits directly, so a
   bespoke application codec works without return-type spelling heuristics.
-- Leaf types (roadmap 4): `BigInt` (re-exported `num_bigint::BigInt`, codec
-  already in `dreamvm-nif`), `LocalPid`/`Reference` (codec newtypes over
-  `erly_symbols::Pid`/`Ref`; `is_alive`/`make_ref` are env verbs, deferred),
-  `Binary::make_subbinary` (env-free zero-copy subslice), and `OwnedBinary`
-  mutation (`new` + zeroed alloc, `as_mut_slice`, `realloc`/`realloc_or_copy`)
-  over an owned growable buffer.
+- Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
+  the safe binary/owned-binary surface; `TermType` and term predicates; list
+  iteration/construction/length/cell/reverse/prepend; tuple get/make; exact
+  map construction/get/size/put/remove/update; and binary/iodata conversion.
+  Map constructors reject duplicate exact BEAM keys. A `HashMap<K, V>` decoder
+  can still be lossy when distinct BEAM keys decode to the same custom Rust
+  key; the last visited value wins, and map visitation order is not portable.
 - Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
   the dirty classes to DREAM's `dirty_cpu`/`dirty_io` and leaves `Normal` on
   the scheduler. An unmodified Rustler dirty body has no token
@@ -144,8 +160,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   post-charge yield state is returned. A dirty call constructs a no-op `Env`
   inside the worker and returns `false`, matching
   `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
-  is stored in TLS or retained after the body returns. This does not make term
-  construction or the other `Env` verbs available.
+  is stored in TLS or retained after the body returns. The documented term
+  helpers consume this same arena; general construction and the other `Env`
+  verbs remain unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -164,21 +181,22 @@ proof, not a forced mapping):
   needed by direct Term pass-through; term construction, `send`,
   `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
   constructors (`from_str`/`from_bytes`) still require their named designs.
-- Remaining Rustler-local codec families and helpers: `Option`, tagged
-  `Result`, maps, ranges, derive-generated structs/enums, and feature-gated
-  modules need exact implementations and differential cases. The generated
-  normal-NIF seam is complete enough to consume each implementation as it
-  lands; DREAM's native codec remains unchanged.
-- Leaf types gated on remaining `Env` work or their own codec (roadmap 4 tail): `NewBinary`
-  (`NewBinary::new(env, size)` takes an `Env`); `path`/`ErlOption`/`Truthy`
-  (Rustler `Encoder`/`Decoder` impls -- `ErlOption`/`Truthy` are shim-owned so a
-  DREAM-codec reimpl is orphan-clear, but `Path`/`PathBuf` are foreign, so their
-  codec needs an explicit shim implementation); iolist decode
-  (`Binary::from_iolist(env, term)` / `Term::decode_as_binary` are env/term
-  threaded, though `dreamvm-nif`'s `IoData` is the substrate); and `MapIterator`
+- Remaining generated/feature codec surfaces: derive-generated structs/enums
+  and feature-gated modules need exact implementations and differential cases.
+  The generated normal-NIF seam consumes ordinary codec implementations
+  directly; DREAM's native codec remains unchanged.
+- Leaf types gated on an ownership design (roadmap 4 tail): `NewBinary`
+  (`NewBinary::new(env, size)` needs an arena-backed mutable-then-frozen
+  builder), and `MapIterator`
   (needs a public pair-cursor in `dreamvm-nif` plus the loud map-**order**
   caveat -- DREAM orders map keys canonically, OTP by atom-table index, so an
   order-sensitive fold can legitimately diverge across the dual run).
+- Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
+  bounds, and error behavior, but copies today. The ported-NIF representation
+  probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for
+  `{byte_size(Sub), referenced_byte_size(Sub),
+  referenced_byte_size(binary:copy(Sub))}`. The B-2 backlog item owns the
+  shared-window representation and its cross-runtime coverage.
 - Full `init!` parsing and optional load callbacks. Rustler registers collected
   resource types before invoking the callback. DREAM must instead stage only
   the candidate module generation's loaded state and resource types, invoke

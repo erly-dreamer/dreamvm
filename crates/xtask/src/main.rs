@@ -1852,7 +1852,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         )
     })?;
 
-    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus)))";
+    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\")";
     let oracle = Command::new("mise")
         .current_dir(&example)
         .env("MIX_ENV", "dev")
@@ -1869,8 +1869,13 @@ fn cmd_check_ported_nif() -> Result<(), String> {
     }
     let oracle_stdout = String::from_utf8(oracle.stdout)
         .map_err(|error| format!("Rustler oracle output was not UTF-8: {error}"))?;
-    let expected = oracle_stdout.trim();
-    if !expected.starts_with("PORTED_NIF=") || expected.lines().count() != 1 {
+    let mut oracle_lines = oracle_stdout.lines();
+    let expected = oracle_lines.next().unwrap_or_default();
+    let stock_subbinary = oracle_lines.next().unwrap_or_default();
+    if !expected.starts_with("PORTED_NIF=")
+        || stock_subbinary != "PORTED_NIF_SUBBINARY=128/1048576/128"
+        || oracle_lines.next().is_some()
+    {
         return Err(format!(
             "unexpected Rustler oracle output: {oracle_stdout:?}"
         ));
@@ -1910,13 +1915,14 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         return Err("ported-NIF generated dependency is not application-relative".to_owned());
     }
 
-    let eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), Encoded=base64:encode(term_to_binary(Corpus)), io:format(\"PORTED_NIF=~s~n\", [Encoded]), halt(0).";
+    let eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Encoded=base64:encode(term_to_binary(Corpus)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~n\", [Encoded,Bytes,Referenced,Copied]), halt(0).";
+    let dream_expected = format!("{expected}\nPORTED_NIF_SUBBINARY=128/128/128");
     check_source_free_erl_eval(
         &example,
         &output,
         "ported-nif",
         eval,
-        expected,
+        &dream_expected,
         "ported NIF",
     )?;
 
@@ -1974,7 +1980,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         &rustler_output,
         "ported-nif-rustler",
         eval,
-        expected,
+        &dream_expected,
         "ported NIF (Rustler through DREAM)",
     )?;
 

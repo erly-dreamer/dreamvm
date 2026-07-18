@@ -3,9 +3,11 @@
 This example checks the Rustler source subset used by one Elixir NIF wrapper
 and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
-pids, references, a custom codec, semantic return and error variants, aliases,
-bad arguments, decode/body/encode panics, a nested direct-Term round trip, and
-normal/dirty timeslice observations):
+pids, references, options, tagged results, maps, ranges, paths, truthiness,
+Erlang-style options, list/tuple/map/binary/iodata helpers, term inspection, a
+custom codec, semantic return and error variants, aliases, bad arguments,
+decode/body/encode panics, a nested direct-Term round trip, and normal/dirty
+timeslice observations):
 
 1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -62,12 +64,14 @@ The shim path and the hand-written port are different migration choices:
 | --- | --- | --- |
 | `#[rustler::nif]` and `rustler::init!` | Keep the Rustler declarations unchanged | Declare `#[bif]` functions and the wrapper's NIF interception |
 | `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
+| `Option`, tagged `Result`, `HashMap`, `RangeInclusive`, paths, `Truthy`, and `ErlOption` | Keep Rustler's ordinary value signatures and exact BEAM shapes | Use the corresponding DREAM codec types or spell the wire shape explicitly |
 | `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
 | `NifResult`, `Error`, `Return`, and aliases | Keep the Rustler return shapes; the corpus covers every `Error` variant, a term/result alias, and both `Return` arms | Return the intended value directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
+| Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 
 Choose the shim when an existing crate stays within the supported subset and
 keeping one source file for stock BEAM and DREAM is useful. Choose a
@@ -87,18 +91,35 @@ is not available.
 The fixture exercises the narrow call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
 the same call on dirty work returns `false`. General `Env` term, message, and
-reference verbs are still unsupported. Rustler resources, `ResourceArc`, and
-derives are also unfinished compatibility work, so crates that use them
-currently need a hand-written port. Hand-written custom codecs are supported
-for normal NIF signatures. A timeslice request asks
+reference verbs are still unsupported. Rustler resources, `ResourceArc`,
+`NewBinary`, `MapIterator`, and derives are also unfinished compatibility work,
+so crates that use them currently need a hand-written port. Hand-written custom
+codecs are supported for normal NIF signatures. A timeslice request asks
 whether the NIF should return soon; do not replace it with a guessed BIF cost.
 
 It also exercises the normal-call arena through direct and aliased fallible
 `Term<'call>` returns, `Return`, and application codecs. Dirty,
-nested-container-without-codec, cross-environment, and cross-thread Term shapes
-are not part of this checked surface. DREAM roots a clone of the incoming
+cross-environment, and cross-thread Term shapes are not part of this checked
+surface. DREAM roots a clone of the incoming
 owning term; production arena builds share compound backing, while the safe
 fallback may rebuild it. The observable value remains the same on both paths.
+
+The corpus also pins representation-sensitive edges. `Binary::from_iolist`
+exposes flattened bytes but encodes back to the original iolist shape. Map
+constructors reject duplicate exact BEAM keys; decoding a map into a custom
+Rust key type may be lossy if distinct BEAM keys decode equal, and visitation
+order is not portable. `Term` debug text and hash values are runtime
+diagnostics, not interchange formats, and DREAM exact-tiebreaks term ordering
+where ERTS's coercing comparison ties values that are not exactly equal. The
+unsafe unchecked subbinary helper remains absent under DREAM's safe-Rust
+policy.
+
+The check runs one deliberately non-identical representation probe beside the
+byte-identical value corpus. A 128-byte checked subbinary of a 1 MiB parent has
+`{byte_size, referenced_byte_size, copied_referenced_byte_size}` of
+`{128, 1_048_576, 128}` on stock ERTS and `{128, 128, 128}` on both DREAM paths.
+This pins the current copy rather than presenting content equality as complete
+subbinary compatibility; the offset-sharing binary backlog owns the fix.
 
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
 not have an API-compatible replacement. Model long-lived or callback-driven

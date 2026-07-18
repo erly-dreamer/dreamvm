@@ -1,0 +1,452 @@
+//! Rustler-compatible value types and call-scoped term helpers.
+
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+
+use dreamvm_term::{ReprView, Term as RawTerm};
+
+use crate::{Binary, Decoder, Encoder, Env, Error, NifResult, Term};
+
+/// Rustler's Erlang-style option, encoding absence as `undefined`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ErlOption<T>(Option<T>);
+
+impl<T> ErlOption<T> {
+    /// Wrap `Some(value)`.
+    #[inline]
+    pub fn some(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    /// Construct the absent value.
+    #[inline]
+    pub fn none() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> Default for ErlOption<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> From<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn from(value: Option<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> From<ErlOption<T>> for Option<T> {
+    #[inline]
+    fn from(value: ErlOption<T>) -> Self {
+        value.0
+    }
+}
+
+impl<T> AsRef<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn as_ref(&self) -> &Option<T> {
+        &self.0
+    }
+}
+
+impl<T> AsMut<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut Option<T> {
+        &mut self.0
+    }
+}
+
+impl<T> Deref for ErlOption<T> {
+    type Target = Option<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for ErlOption<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T: PartialEq> PartialEq<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn eq(&self, other: &Option<T>) -> bool {
+        &self.0 == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<ErlOption<T>> for Option<T> {
+    #[inline]
+    fn eq(&self, other: &ErlOption<T>) -> bool {
+        self == &other.0
+    }
+}
+
+impl<T: PartialOrd> PartialOrd<Option<T>> for ErlOption<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Option<T>) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(other)
+    }
+}
+
+impl<T: PartialOrd> PartialOrd<ErlOption<T>> for Option<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &ErlOption<T>) -> Option<std::cmp::Ordering> {
+        self.partial_cmp(&other.0)
+    }
+}
+
+/// A value using Elixir truthiness: only `false` and `nil` decode as false.
+pub struct Truthy(pub(crate) bool);
+
+/// An iterator over the cells of a BEAM list.
+///
+/// Construct it by decoding a term or calling [`Term::into_list_iterator`].
+/// Like Rustler 0.37, reaching an improper tail panics at the NIF boundary.
+pub struct ListIterator<'a> {
+    term: Term<'a>,
+}
+
+impl<'a> ListIterator<'a> {
+    #[inline]
+    fn new(term: Term<'a>) -> Option<Self> {
+        term.is_list().then_some(Self { term })
+    }
+}
+
+impl<'a> Iterator for ListIterator<'a> {
+    type Item = Term<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let env = self.term.get_env();
+        match self.term.raw().view() {
+            ReprView::Cons(head, tail) => {
+                let head = Term::from_raw(env, head.clone());
+                self.term = Term::from_raw(env, tail.clone());
+                Some(head)
+            }
+            ReprView::Nil => None,
+            _ => panic!("list iterator found improper list"),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for ListIterator<'a> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(Error::BadArg)
+    }
+}
+
+#[inline]
+fn raw_map_pairs(term: Term<'_>) -> Option<Vec<(RawTerm, RawTerm)>> {
+    match term.raw().view() {
+        ReprView::Map(map) => Some(map.iter().cloned().collect()),
+        ReprView::HamtMap(map) => Some(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+#[inline]
+fn raw_map_get<'a>(map: &'a RawTerm, key: &RawTerm) -> Option<&'a RawTerm> {
+    match map.view() {
+        ReprView::Map(map) => map
+            .iter()
+            .find_map(|(candidate, value)| (candidate == key).then_some(value)),
+        ReprView::HamtMap(map) => map.get(key),
+        _ => None,
+    }
+}
+
+#[inline]
+fn map_from_exact_pairs<'a>(env: Env<'a>, pairs: Vec<(RawTerm, RawTerm)>) -> NifResult<Term<'a>> {
+    // `enif_make_map_from_arrays` rejects duplicate BEAM keys. Detect against
+    // exact term equality before DREAM's ordinary map constructor can
+    // canonicalize and de-duplicate them.
+    let mut seen = HashSet::with_capacity(pairs.len());
+    for (key, _) in &pairs {
+        if !seen.insert(key) {
+            return Err(Error::BadArg);
+        }
+    }
+    Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+}
+
+impl<'a> Term<'a> {
+    /// Decode a binary directly or flatten an iolist into one binary.
+    #[inline]
+    pub fn decode_as_binary(self) -> NifResult<Binary<'a>> {
+        if self.is_binary() {
+            Binary::from_term(self)
+        } else {
+            Binary::from_iolist(self)
+        }
+    }
+
+    /// Inspect this term as a binary without accepting iodata.
+    #[inline]
+    pub fn into_binary(self) -> NifResult<Binary<'a>> {
+        Binary::from_term(self)
+    }
+
+    /// Construct the empty list in `env`.
+    #[inline]
+    pub fn list_new_empty(env: Env<'a>) -> Term<'a> {
+        Term::from_raw(env, RawTerm::nil())
+    }
+
+    /// Iterate over this list's cells.
+    #[inline]
+    pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
+        ListIterator::new(self).ok_or(Error::BadArg)
+    }
+
+    /// Return a proper list's length, or `BadArg` for another shape or an
+    /// improper tail.
+    #[inline]
+    pub fn list_length(self) -> NifResult<usize> {
+        let mut cursor = self.raw();
+        let mut length = 0_usize;
+        loop {
+            match cursor.view() {
+                ReprView::Nil => return Ok(length),
+                ReprView::Cons(_, tail) => {
+                    length = length.checked_add(1).ok_or(Error::BadArg)?;
+                    cursor = tail;
+                }
+                _ => return Err(Error::BadArg),
+            }
+        }
+    }
+
+    /// Split one cons cell into its head and tail.
+    #[inline]
+    pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
+        match self.raw().view() {
+            ReprView::Cons(head, tail) => {
+                let env = self.get_env();
+                Ok((
+                    Term::from_raw(env, head.clone()),
+                    Term::from_raw(env, tail.clone()),
+                ))
+            }
+            _ => Err(Error::BadArg),
+        }
+    }
+
+    /// Reverse a proper list.
+    #[inline]
+    pub fn list_reverse(self) -> NifResult<Term<'a>> {
+        let mut reversed = RawTerm::nil();
+        let mut cursor = self.raw();
+        loop {
+            match cursor.view() {
+                ReprView::Nil => return Ok(Term::from_raw(self.get_env(), reversed)),
+                ReprView::Cons(head, tail) => {
+                    reversed = RawTerm::cons(head.clone(), reversed);
+                    cursor = tail;
+                }
+                _ => return Err(Error::BadArg),
+            }
+        }
+    }
+
+    /// Prepend one encoded head, permitting either a proper or improper tail.
+    #[inline]
+    pub fn list_prepend(self, head: impl Encoder) -> Term<'a> {
+        let env = self.get_env();
+        let head = head.encode(env);
+        Term::from_raw(env, RawTerm::cons(head.raw().clone(), self.raw().clone()))
+    }
+
+    /// Construct an empty map in `env`.
+    #[inline]
+    pub fn map_new(env: Env<'a>) -> Term<'a> {
+        Term::from_raw(env, RawTerm::map_from_pairs(Vec::new()))
+    }
+
+    /// Construct a map from parallel key/value arrays.
+    #[inline]
+    pub fn map_from_arrays(
+        env: Env<'a>,
+        keys: &[impl Encoder],
+        values: &[impl Encoder],
+    ) -> NifResult<Term<'a>> {
+        if keys.len() != values.len() {
+            return Err(Error::BadArg);
+        }
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|key| key.encode(env).raw().clone())
+            .collect();
+        let values: Vec<_> = values
+            .iter()
+            .map(|value| value.encode(env).raw().clone())
+            .collect();
+        map_from_exact_pairs(env, keys.into_iter().zip(values).collect())
+    }
+
+    /// Construct a map from already encoded parallel term arrays.
+    #[inline]
+    pub fn map_from_term_arrays(
+        env: Env<'a>,
+        keys: &[Term<'a>],
+        values: &[Term<'a>],
+    ) -> NifResult<Term<'a>> {
+        if keys.len() != values.len() {
+            return Err(Error::BadArg);
+        }
+        map_from_exact_pairs(
+            env,
+            keys.iter()
+                .zip(values)
+                .map(|(key, value)| (key.raw().clone(), value.raw().clone()))
+                .collect(),
+        )
+    }
+
+    /// Construct a map from encoded pairs.
+    #[inline]
+    pub fn map_from_pairs(
+        env: Env<'a>,
+        pairs: &[(impl Encoder, impl Encoder)],
+    ) -> NifResult<Term<'a>> {
+        let pairs = pairs
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.encode(env).raw().clone(),
+                    value.encode(env).raw().clone(),
+                )
+            })
+            .collect();
+        map_from_exact_pairs(env, pairs)
+    }
+
+    /// Return the value for an exact map key.
+    #[inline]
+    pub fn map_get(self, key: impl Encoder) -> NifResult<Term<'a>> {
+        let env = self.get_env();
+        let key = key.encode(env);
+        raw_map_get(self.raw(), key.raw())
+            .cloned()
+            .map(|value| Term::from_raw(env, value))
+            .ok_or(Error::BadArg)
+    }
+
+    /// Return this map's number of entries.
+    #[inline]
+    pub fn map_size(self) -> NifResult<usize> {
+        match self.raw().view() {
+            ReprView::Map(map) => Ok(map.len()),
+            ReprView::HamtMap(map) => Ok(map.len()),
+            _ => Err(Error::BadArg),
+        }
+    }
+
+    /// Return a map with `key` inserted or replaced.
+    #[inline]
+    pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Term<'a>> {
+        let env = self.get_env();
+        let key = key.encode(env).raw().clone();
+        let value = value.encode(env).raw().clone();
+        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        pairs.retain(|(candidate, _)| candidate != &key);
+        pairs.push((key, value));
+        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+    }
+
+    /// Return a map without `key`; a missing key leaves the same map value.
+    #[inline]
+    pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
+        let env = self.get_env();
+        let key = key.encode(env).raw().clone();
+        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        pairs.retain(|(candidate, _)| candidate != &key);
+        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+    }
+
+    /// Replace an existing map key, returning `BadArg` when it is absent.
+    #[inline]
+    pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Term<'a>> {
+        let env = self.get_env();
+        let key = key.encode(env).raw().clone();
+        let value = new_value.encode(env).raw().clone();
+        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        let Some((_, current)) = pairs.iter_mut().find(|(candidate, _)| candidate == &key) else {
+            return Err(Error::BadArg);
+        };
+        *current = value;
+        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+    }
+}
+
+/// List-specific compatibility paths.
+pub mod list {
+    pub use super::ListIterator;
+}
+
+/// Map construction compatibility paths.
+pub mod map {
+    use crate::{Env, Term};
+
+    /// Construct an empty map in `env`.
+    #[inline]
+    pub fn map_new(env: Env<'_>) -> Term<'_> {
+        Term::map_new(env)
+    }
+}
+
+/// Tuple inspection and construction helpers.
+pub mod tuple {
+    use crate::{Env, Error, Term};
+
+    /// Decode a tuple into call-scoped term handles.
+    pub fn get_tuple(term: Term<'_>) -> Result<Vec<Term<'_>>, Error> {
+        let values = term.raw().as_tuple().ok_or(Error::BadArg)?;
+        let env = term.get_env();
+        Ok(values
+            .iter()
+            .map(|value| Term::from_raw(env, value.clone()))
+            .collect())
+    }
+
+    /// Construct a tuple from call-scoped terms.
+    pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
+        Term::from_raw(
+            env,
+            dreamvm_term::Term::tuple(terms.iter().map(|term| term.raw().clone()).collect()),
+        )
+    }
+}
+
+/// Path codec compatibility path.
+pub mod path {}
+
+/// Truthiness codec compatibility path.
+pub mod truthy {
+    pub use super::Truthy;
+}
+
+/// Erlang-style option compatibility path.
+pub mod erlang_option {
+    pub use super::ErlOption;
+}
+
+/// Binary compatibility paths. `NewBinary` remains deliberately absent until
+/// its mutable environment-owned allocation contract is available.
+pub mod binary {
+    pub use crate::{Binary, OwnedBinary};
+}

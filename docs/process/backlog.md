@@ -258,7 +258,10 @@ alone.
   roots and caused a use-after-free. The contract is in the
   [`dreamvm-gc` scope](../crates/dreamvm-gc.md).
 - Add offset-sharing byte-aligned refc sub-binaries behind a benchmark;
-  `binary:part` and `split_binary` currently copy.
+  `binary:part`, `split_binary`, and Rustler `Binary::make_subbinary` currently
+  copy. The ported-NIF large-parent probe durably pins the resulting
+  `binary:referenced_byte_size/1` divergence until the shared-window
+  representation lands.
 - Reconfirm the process inbox hot path with
   `dreamvm-process/benches/inbox_recv.rs`; add real-BEAM arrival-order fixtures
   only where the existing signal-order coverage is insufficient.

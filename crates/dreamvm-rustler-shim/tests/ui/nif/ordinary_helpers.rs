@@ -1,0 +1,74 @@
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+rustler::init!("Elixir.Nif.OrdinaryHelpers");
+
+#[rustler::nif]
+fn option(value: Option<i64>) -> Option<i64> {
+    value
+}
+
+#[rustler::nif]
+fn optional_term(
+    value: Option<rustler::Term<'_>>,
+) -> Option<rustler::Term<'_>> {
+    value
+}
+
+#[rustler::nif]
+fn tagged(value: Result<i64, String>) -> Result<i64, String> {
+    value
+}
+
+#[rustler::nif]
+fn map_codec(value: HashMap<i64, String>) -> HashMap<i64, String> {
+    value
+}
+
+#[rustler::nif]
+fn range(value: RangeInclusive<i64>) -> (i64, i64) {
+    (*value.start(), *value.end())
+}
+
+#[rustler::nif]
+fn path(value: &Path) -> PathBuf {
+    value.to_owned()
+}
+
+#[rustler::nif]
+fn truthy(value: rustler::types::truthy::Truthy) -> rustler::types::truthy::Truthy {
+    value
+}
+
+#[rustler::nif]
+fn erl_option(value: rustler::ErlOption<i64>) -> rustler::ErlOption<i64> {
+    value
+}
+
+#[rustler::nif]
+fn helpers<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustler::NifResult<rustler::Term<'a>> {
+    let map = rustler::types::map::map_new(env).map_put("key", 1_i64)?;
+    let map = map.map_update("key", 2_i64)?.map_remove("missing")?;
+    let _ = map.map_get("key")?;
+    let _ = map.map_size()?;
+    let _ = rustler::Term::map_from_arrays(env, &["a"], &[1_i64])?;
+    let _ = rustler::Term::map_from_pairs(env, &[("a", 1_i64)])?;
+
+    let _ = term.get_type();
+    let _ = rustler::dynamic::get_type(term);
+    let _ = term.is_atom() || term.is_binary() || term.is_list() || term.is_tuple();
+
+    let list = term.list_prepend(0_i64);
+    let _ = list.list_get_cell()?;
+    let _ = list.into_list_iterator()?;
+    let tuple = rustler::types::tuple::make_tuple(env, &[term, map]);
+    let _ = rustler::types::tuple::get_tuple(tuple)?;
+
+    let binary = term.decode_as_binary()?;
+    let owned = binary.to_owned().ok_or(rustler::Error::BadArg)?;
+    let binary = owned.release(env);
+    Ok(binary.to_term(env))
+}
+
+fn main() {}

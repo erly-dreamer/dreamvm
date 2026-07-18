@@ -21,8 +21,9 @@ answer.
 - an aligned view into part of the allocation copies its byte slice; and
 - an unaligned view is repacked into a new offset-zero binary.
 
-This is behaviorally correct. The remaining work is to avoid the copy for the
-second case.
+The byte value is correct, but `binary:referenced_byte_size/1` makes the backing
+representation observable. The remaining work is therefore BEAM-compatibility
+work as well as avoiding the copy in the second case.
 
 ## Proposed representation
 

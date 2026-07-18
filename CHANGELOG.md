@@ -20,6 +20,11 @@ Rustler 0.37's `Decoder`, `Encoder`, and semantic return contracts in one live
 call arena. Application codecs, return-type aliases, `NifResult<Term>`, every
 `Error` variant, `Return`, and owned-binary returns work through the shim;
 decode, body, and encode panics raise `nif_panicked` as on stock BEAM.
+The ordinary compatibility surface now also covers options, tagged results,
+maps, ranges, paths, truthiness, Erlang-style options, safe binary ownership
+and iodata conversion, term inspection, and list/tuple/map helpers. The
+three-leg stock-BEAM/shim/native oracle pins exact map duplicate behavior and
+Rustler's original-iolist re-encoding rule.
 
 ## [0.7.0] -- 2026-07-11
 

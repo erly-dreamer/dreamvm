@@ -41,7 +41,41 @@ defmodule PortedNif do
     selected_error: :selected_error,
     decode_panic: {:error, :nif_panicked},
     encode_panic: {:error, :nif_panicked},
-    term_panic: {:error, :nif_panicked}
+    term_panic: {:error, :nif_panicked},
+    option_atom_nil_is_some: true,
+    option_none: nil,
+    tagged_result_ok: {:ok, 5},
+    tagged_result_error: {:error, "seen:bad"},
+    tagged_result_bad_tag: {:error, :badarg},
+    map_codec: %{1 => "one", 2 => "two", 3 => "three"},
+    map_helpers:
+      {{%{}, %{}, %{"a" => 1, "b" => 2}, %{"a" => 1, "b" => 2}, %{"a" => 1, "b" => 2}},
+       {1, 2, %{"a" => 1, "b" => 2, "c" => 3}, %{"a" => 10, "b" => 2, "c" => 3},
+        %{"a" => 10, "c" => 3}}},
+    map_duplicate_arrays: {:error, :badarg},
+    map_duplicate_term_arrays: {:error, :badarg},
+    map_duplicate_pairs: {:error, :badarg},
+    range_bounds: {2, 5},
+    range_without_step: {2, 5},
+    descending_range: {:error, :badarg},
+    path_from_iolist: "tmp/file",
+    non_utf8_path: nil,
+    truthy_nil: false,
+    truthy_false: false,
+    truthy_zero: true,
+    erl_option_undefined_is_some: true,
+    erl_option_none: :undefined,
+    list_helpers: {[1, 2, 3], 3, 1, [2, 3], [3, 2, 1], [0, 1, 2, 3], []},
+    list_iterator_sum: 6,
+    improper_list_iterator: {:error, :nif_panicked},
+    tuple_helpers: {:one, [2, 3]},
+    binary_helpers: {["ab", 99 | "de"], ["ab", 99 | "de"], "raw", "raw", "raw", "raw", "xyz"},
+    inspect_atom:
+      {"Atom", "Atom", {true, false, false, false, false, false},
+       {false, false, false, false, false, false, false}},
+    inspect_partial_bits:
+      {"Binary", "Binary", {false, false, false, false, false, false},
+       {false, false, false, false, false, false, false}}
   ]
 
   def corpus do
@@ -86,7 +120,34 @@ defmodule PortedNif do
       term_panic:
         capture_error(fn ->
           Native.panic_with_term({:rooted, [<<9, 8>>, %{1 => :value}]})
-        end)
+        end),
+      option_atom_nil_is_some: Native.option_atom_is_some(nil),
+      option_none: Native.option_none(),
+      tagged_result_ok: Native.tagged_result({:ok, 4}),
+      tagged_result_error: Native.tagged_result({:error, "bad"}),
+      tagged_result_bad_tag: capture_error(fn -> Native.tagged_result({:other, 4}) end),
+      map_codec: Native.map_codec(%{1 => "one", 2 => "two"}),
+      map_helpers: Native.map_helpers(%{"a" => 1, "b" => 2}),
+      map_duplicate_arrays: capture_error(fn -> Native.map_duplicate_arrays() end),
+      map_duplicate_term_arrays: capture_error(fn -> Native.map_duplicate_term_arrays() end),
+      map_duplicate_pairs: capture_error(fn -> Native.map_duplicate_pairs() end),
+      range_bounds: Native.range_bounds(2..5),
+      range_without_step: Native.range_bounds(%{__struct__: Range, first: 2, last: 5}),
+      descending_range: capture_error(fn -> Native.range_bounds(5..2//-1) end),
+      path_from_iolist: Native.path_from_iolist([<<"tmp">> | <<"/file">>]),
+      non_utf8_path: Native.non_utf8_path(),
+      truthy_nil: Native.truthy(nil),
+      truthy_false: Native.truthy(false),
+      truthy_zero: Native.truthy(0),
+      erl_option_undefined_is_some: Native.erl_option_atom_is_some(:undefined),
+      erl_option_none: Native.erl_option_none(),
+      list_helpers: Native.list_helpers([1, 2, 3]),
+      list_iterator_sum: Native.list_iterator_sum([1, 2, 3]),
+      improper_list_iterator: capture_error(fn -> Native.list_iterator_sum([1 | 2]) end),
+      tuple_helpers: Native.tuple_helpers({:one, [2, 3]}),
+      binary_helpers: Native.binary_helpers([<<"ab">>, 99 | <<"de">>], <<"raw">>),
+      inspect_atom: Native.inspect_term(:hello),
+      inspect_partial_bits: Native.inspect_term(<<1::1>>)
     ]
   end
 
@@ -96,6 +157,18 @@ defmodule PortedNif do
     catch
       :error, reason -> {:error, reason}
     end
+  end
+
+  @doc false
+  def subbinary_representation_probe do
+    parent = :binary.copy(<<0>>, 1024 * 1024)
+    subbinary = Native.make_subbinary(parent, 123, 128)
+
+    {
+      byte_size(subbinary),
+      :binary.referenced_byte_size(subbinary),
+      subbinary |> :binary.copy() |> :binary.referenced_byte_size()
+    }
   end
 
   def verify! do

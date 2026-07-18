@@ -184,6 +184,34 @@ fn next_user(value: UserId) -> UserId {
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
+Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
+an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is
+different from `NifResult<T>`, whose error arm controls how the NIF itself
+fails:
+
+```rust
+use std::collections::HashMap;
+
+#[rustler::nif]
+fn find(scores: HashMap<String, i64>, name: String) -> Option<i64> {
+    scores.get(&name).copied()
+}
+
+#[rustler::nif]
+fn validate(score: i64) -> Result<i64, &'static str> {
+    (score >= 0).then_some(score).ok_or("negative")
+}
+```
+
+BEAM callers see the usual values:
+
+```elixir
+42 = PortedNif.Native.find(%{"Ada" => 42}, "Ada")
+nil = PortedNif.Native.find(%{}, "Ada")
+{:ok, 42} = PortedNif.Native.validate(42)
+{:error, "negative"} = PortedNif.Native.validate(-1)
+```
+
 The existing Elixir wrapper calls the function in the usual way:
 
 ```elixir
@@ -196,12 +224,14 @@ The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
   `DirtyCpu`, and `DirtyIo` scheduling;
-- primitive, string, vector, tuple, big-integer, binary, atom, local-pid, and
-  reference arguments and returns;
+- primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
+  inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
+  atom, local-pid, and reference arguments and returns;
 - normal-call conversion through Rustler's `Decoder` and `Encoder`, including
   application-defined codecs like `UserId` above;
 - a copyable, call-scoped `Term<'call>` for normal-NIF arguments and semantic
-  returns, including `get_env` and same-call `in_env`;
+  returns, including `get_env`, same-call `in_env`, `TermType` inspection, and
+  safe list, tuple, map, binary, and iodata helpers;
 - `NifResult<T>`, all five `Error` variants, `Return<'call>`, and the
   owned-binary special return; decode, body, and encode panics raise
   `nif_panicked`; and
@@ -223,12 +253,13 @@ whether that process should yield after the charge. In a dirty NIF it is an OTP
 compatible no-op returning `false`. Return promptly when it reports `true`;
 the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
-This is a narrow call-scoped scheduling capability, not general `Env` support.
-Rustler resources and `ResourceArc`, the other `Env` term/message/reference
-verbs, and Rustler's derive macros are not supported by the shim today. They
-are unfinished compatibility work. A crate that uses them currently needs a
-DREAM-native port. Hand-written `Encoder` and `Decoder` implementations are
-supported for normal NIF signatures.
+This is a bounded call-scoped arena and scheduling capability, not general
+`Env` support. Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`,
+the other `Env` term/message/reference verbs, and Rustler's derive macros are
+not supported by the shim today. They are unfinished compatibility work. A
+crate that uses them currently needs a DREAM-native port. Hand-written
+`Encoder` and `Decoder` implementations are supported for normal NIF
+signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned
@@ -246,12 +277,34 @@ and `Return::Term` selects an already-rooted term. Invalid Rustler atom names
 and panics during decode, the body, or encode all become `error:nif_panicked`
 at the same boundary as stock Rustler.
 
-Dirty term calls, nested term containers without a corresponding Rustler codec,
-cross-environment `in_env`, constructors, and inspection helpers remain
-unavailable. Incoming rooting clones DREAM's owning term before moving it into
-the arena. The normal production arena shares compound backing; the safe
-fallback may rebuild a compound value, so treat this as value-preserving call
-scoping rather than an unconditional zero-copy promise.
+Dirty term calls, cross-environment `in_env`, raw C-handle operations, and
+general constructors remain unavailable. Incoming rooting clones DREAM's
+owning term before moving it into the arena. The normal production arena
+shares compound backing; the safe fallback may rebuild a compound value, so
+treat this as value-preserving call scoping rather than an unconditional
+zero-copy promise.
+
+Three compatibility details matter when code observes representation rather
+than value. A `Binary` made from iodata exposes flattened bytes to Rust, but
+encoding that `Binary` reproduces the original iolist term, just as Rustler
+does. Map helpers use exact BEAM keys and reject duplicate keys at construction;
+decoding into a custom `HashMap<K, V>` can still collapse distinct BEAM keys
+that decode to the same `K`, with a non-portable last-visited winner. Finally,
+`Term`'s `Debug` and Rust hash values are diagnostics rather than cross-runtime
+formats. DREAM exact-tiebreaks its ordering where ERTS comparison considers,
+for example, integer `1` and float `1.0` tied, preserving Rust's `Eq`/`Ord`
+contract.
+
+One checked binary helper remains representation-partial.
+`Binary::make_subbinary` returns the right bytes and `badarg` bounds behavior,
+but DREAM currently copies the selected bytes. On stock ERTS a sufficiently
+large, non-heap-copied subbinary can retain its large parent, so
+`binary:referenced_byte_size/1` reports
+the parent's allocation; DREAM reports the selected length. Use the helper
+when ordinary NIF code only consumes the returned bytes; that path is portable.
+Code relying on retained-backing size or its memory-accounting consequences is
+not exact yet and should keep stock/DREAM coverage. Offset-sharing ordinary
+binaries are tracked as runtime work rather than hidden by the shim.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion

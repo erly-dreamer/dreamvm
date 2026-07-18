@@ -1,8 +1,10 @@
 //! DREAM-native implementation of the ported NIF example.
 
+use std::collections::HashMap;
+
 use dreamvm_native::bif::register_nif_interception;
-use dreamvm_native::bif::{CancelToken, Exception, Term, bif, bif_module};
-use dreamvm_native::codec::{BigInt, Bytes};
+use dreamvm_native::bif::{CancelToken, Exception, ReprView, Term, bif, bif_module};
+use dreamvm_native::codec::{BigInt, Bytes, IoData};
 use dreamvm_native::env::EnvOps;
 use dreamvm_native::process::{Atom, Pid, Ref, atom};
 
@@ -24,6 +26,7 @@ register_nif_interception! {
         DIRTY_CONSUME_FULL_TIMESLICE_BIF,
         BIG_DOUBLE_BIF,
         SUBRANGE_SUM_BIF,
+        MAKE_SUBBINARY_BIF,
         BUILD_BYTES_BIF,
         ECHO_PID_BIF,
         ECHO_REF_BIF,
@@ -39,6 +42,25 @@ register_nif_interception! {
         PANIC_DECODE_BIF,
         PANIC_ENCODE_BIF,
         PANIC_WITH_TERM_BIF,
+        OPTION_ATOM_IS_SOME_BIF,
+        OPTION_NONE_BIF,
+        TAGGED_RESULT_BIF,
+        MAP_CODEC_BIF,
+        MAP_HELPERS_BIF,
+        MAP_DUPLICATE_ARRAYS_BIF,
+        MAP_DUPLICATE_TERM_ARRAYS_BIF,
+        MAP_DUPLICATE_PAIRS_BIF,
+        RANGE_BOUNDS_BIF,
+        PATH_FROM_IOLIST_BIF,
+        NON_UTF8_PATH_BIF,
+        TRUTHY_BIF,
+        ERL_OPTION_ATOM_IS_SOME_BIF,
+        ERL_OPTION_NONE_BIF,
+        LIST_HELPERS_BIF,
+        LIST_ITERATOR_SUM_BIF,
+        TUPLE_HELPERS_BIF,
+        BINARY_HELPERS_BIF,
+        INSPECT_TERM_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -156,6 +178,13 @@ fn subrange_sum(binary: &[u8], offset: usize, length: usize) -> u64 {
 }
 
 #[bif]
+fn make_subbinary(binary: &[u8], offset: usize, length: usize) -> Result<Bytes, Exception> {
+    let end = offset.checked_add(length).ok_or_else(Exception::badarg)?;
+    let bytes = binary.get(offset..end).ok_or_else(Exception::badarg)?;
+    Ok(Bytes::from(bytes.to_vec()))
+}
+
+#[bif]
 fn build_bytes(n: i64) -> Bytes {
     Bytes::from((0..n).map(|i| i as u8).collect::<Vec<u8>>())
 }
@@ -232,4 +261,280 @@ fn panic_encode() -> Result<i64, Exception> {
 #[bif]
 fn panic_with_term(_term: Term) -> Result<Term, Exception> {
     Err(Exception::error(Term::atom(atom("nif_panicked"))))
+}
+
+#[bif]
+fn option_atom_is_some(_value: Term) -> bool {
+    // Rustler tries the Atom decoder before treating `nil` as absence.
+    true
+}
+
+#[bif]
+fn option_none() -> Term {
+    Term::atom(atom("nil"))
+}
+
+#[bif]
+fn tagged_result(value: Term) -> Result<Term, Exception> {
+    let ReprView::Tuple(parts) = value.view() else {
+        return Err(Exception::badarg());
+    };
+    let [tag, payload] = parts else {
+        return Err(Exception::badarg());
+    };
+    let ReprView::Atom(tag) = tag.view() else {
+        return Err(Exception::badarg());
+    };
+    match tag.atom().as_str() {
+        "ok" => match payload.view() {
+            ReprView::Int(number) => Ok(Term::tuple(vec![
+                Term::atom(atom("ok")),
+                Term::int(number + 1),
+            ])),
+            _ => Err(Exception::badarg()),
+        },
+        "error" => match payload.view() {
+            ReprView::Binary(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(|_| Exception::badarg())?;
+                Ok(Term::tuple(vec![
+                    Term::atom(atom("error")),
+                    Term::binary(format!("seen:{text}").into_bytes()),
+                ]))
+            }
+            _ => Err(Exception::badarg()),
+        },
+        _ => Err(Exception::badarg()),
+    }
+}
+
+#[bif]
+fn map_codec(value: HashMap<i64, String>) -> HashMap<i64, String> {
+    let mut value = value;
+    value.insert(3, "three".to_owned());
+    value
+}
+
+#[bif]
+fn map_helpers(
+    map: HashMap<String, i64>,
+) -> (
+    (
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+    ),
+    (
+        i64,
+        usize,
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+    ),
+) {
+    let empty = HashMap::new();
+    let made = HashMap::from([("a".to_owned(), 1_i64), ("b".to_owned(), 2)]);
+    let mut put = map.clone();
+    put.insert("c".to_owned(), 3);
+    let mut updated = put.clone();
+    updated.insert("a".to_owned(), 10);
+    let mut removed = updated.clone();
+    removed.remove("b");
+    (
+        (empty.clone(), empty, made.clone(), made.clone(), made),
+        (map["a"], map.len(), put, updated, removed),
+    )
+}
+
+#[bif]
+fn map_duplicate_arrays() -> Result<Term, Exception> {
+    Err(Exception::badarg())
+}
+
+#[bif]
+fn map_duplicate_term_arrays() -> Result<Term, Exception> {
+    Err(Exception::badarg())
+}
+
+#[bif]
+fn map_duplicate_pairs() -> Result<Term, Exception> {
+    Err(Exception::badarg())
+}
+
+fn map_text_field<'a>(map: &'a Term, name: &str) -> Option<&'a Term> {
+    match map.view() {
+        ReprView::Map(map) => map.iter().find_map(|(key, value)| {
+            matches!(key.view(), ReprView::Atom(atom) if atom.atom().as_str() == name)
+                .then_some(value)
+        }),
+        ReprView::HamtMap(map) => map.iter().find_map(|(key, value)| {
+            matches!(key.view(), ReprView::Atom(atom) if atom.atom().as_str() == name)
+                .then_some(value)
+        }),
+        _ => None,
+    }
+}
+
+#[bif]
+fn range_bounds(value: Term) -> Result<(i64, i64), Exception> {
+    let field = |name| map_text_field(&value, name).ok_or_else(Exception::badarg);
+    let ReprView::Atom(struct_name) = field("__struct__")?.view() else {
+        return Err(Exception::badarg());
+    };
+    if struct_name.atom().as_str() != "Elixir.Range" {
+        return Err(Exception::badarg());
+    }
+    let ReprView::Int(first) = field("first")?.view() else {
+        return Err(Exception::badarg());
+    };
+    let ReprView::Int(last) = field("last")?.view() else {
+        return Err(Exception::badarg());
+    };
+    if let Some(step) = map_text_field(&value, "step")
+        && !matches!(step.view(), ReprView::Int(1))
+    {
+        return Err(Exception::badarg());
+    }
+    Ok((first, last))
+}
+
+#[bif]
+fn path_from_iolist(value: IoData) -> Bytes {
+    value.into_bytes()
+}
+
+#[bif]
+fn non_utf8_path() -> Term {
+    Term::atom(atom("nil"))
+}
+
+#[bif]
+fn truthy(value: Term) -> bool {
+    !matches!(value.view(), ReprView::Atom(value) if matches!(value.atom().as_str(), "false" | "nil"))
+}
+
+#[bif]
+fn erl_option_atom_is_some(_value: Term) -> bool {
+    // Rustler tries the Atom decoder before treating `undefined` as absence.
+    true
+}
+
+#[bif]
+fn erl_option_none() -> Term {
+    Term::atom(atom("undefined"))
+}
+
+#[bif]
+fn list_helpers(
+    values: Vec<i64>,
+) -> (Vec<i64>, usize, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+    let mut reversed = values.clone();
+    reversed.reverse();
+    let mut prepended = values.clone();
+    prepended.insert(0, 0);
+    (
+        values.clone(),
+        values.len(),
+        values[0],
+        values[1..].to_vec(),
+        reversed,
+        prepended,
+        Vec::new(),
+    )
+}
+
+#[bif]
+fn list_iterator_sum(value: Term) -> Result<i64, Exception> {
+    fn sum_list(term: &Term) -> Option<i64> {
+        let mut cursor = term;
+        let mut sum = 0_i64;
+        loop {
+            match cursor.view() {
+                ReprView::Nil => return Some(sum),
+                ReprView::Cons(head, tail) => match head.view() {
+                    ReprView::Int(value) => {
+                        sum += value;
+                        cursor = tail;
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+    sum_list(&value).ok_or_else(|| Exception::error(Term::atom(atom("nif_panicked"))))
+}
+
+#[bif]
+fn tuple_helpers(tuple: Term) -> Result<Term, Exception> {
+    if tuple.is_tuple() {
+        Ok(tuple)
+    } else {
+        Err(Exception::badarg())
+    }
+}
+
+#[bif]
+fn binary_helpers(iolist: Term, binary: Bytes) -> Term {
+    let binary = Term::binary(binary.into_vec());
+    Term::tuple(vec![
+        iolist.clone(),
+        iolist,
+        binary.clone(),
+        binary.clone(),
+        binary.clone(),
+        binary,
+        Term::binary(b"xyz".to_vec()),
+    ])
+}
+
+fn term_type_name(term: &Term) -> &'static str {
+    match term.view() {
+        ReprView::Atom(_) => "Atom",
+        ReprView::Binary(_) | ReprView::BitBinary(_) => "Binary",
+        ReprView::Fun(_) => "Fun",
+        ReprView::Nil | ReprView::Cons(_, _) => "List",
+        ReprView::Map(_) | ReprView::HamtMap(_) => "Map",
+        ReprView::Int(_) | ReprView::BigInt(_) => "Integer",
+        ReprView::Float(_) => "Float",
+        ReprView::Pid(_) => "Pid",
+        ReprView::Port(_) => "Port",
+        ReprView::Ref(_) => "Ref",
+        ReprView::Tuple(_) => "Tuple",
+        _ => "Unknown",
+    }
+}
+
+#[bif]
+fn inspect_term(
+    term: Term,
+) -> (
+    String,
+    String,
+    (bool, bool, bool, bool, bool, bool),
+    (bool, bool, bool, bool, bool, bool, bool),
+) {
+    let name = term_type_name(&term).to_owned();
+    (
+        name.clone(),
+        name,
+        (
+            term.is_atom(),
+            term.is_binary(),
+            matches!(term.view(), ReprView::Nil),
+            term.is_fun(),
+            term.is_list(),
+            term.is_map(),
+        ),
+        (
+            term.is_number(),
+            term.is_pid(),
+            term.is_port(),
+            term.is_reference(),
+            term.is_tuple(),
+            term.is_float(),
+            term.is_integer(),
+        ),
+    )
 }
