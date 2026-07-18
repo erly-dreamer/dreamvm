@@ -2465,6 +2465,12 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-nif-derive",
         "dreamvm-liveview-macro",
         "dreamvm-acceptance",
+        // Rustler compatibility shim + its macro crate: compile-time compat
+        // tooling that lowers to `#[bif]`, outside the runtime layer graph.
+        // The facade's package name is `rustler` (required for the Cargo
+        // `[patch]` swap); the directory is `crates/dreamvm-rustler-shim`.
+        "rustler",
+        "dreamvm-rustler-macros",
     ]
     .iter()
     .copied()

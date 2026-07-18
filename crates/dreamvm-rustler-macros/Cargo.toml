@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-rustler-macros"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Rustler-compatible #[nif] / init! macros that lower to DREAM #[bif]"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[lints]
+workspace = true

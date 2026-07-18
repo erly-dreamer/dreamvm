@@ -1,0 +1,33 @@
+[package]
+name = "rustler"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+description = "Rustler-compatible drop-in shim: an unmodified Rustler NIF crate compiles and runs on DREAM"
+
+[dependencies]
+dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }
+dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+erly-symbols = { workspace = true }
+inventory = { workspace = true }
+
+# The smoke test uses this crate's own `#[nif]`/`init!`. Because it is this
+# crate's own integration test, `#[bif]`'s facade rewrite resolves the crate as
+# `FoundCrate::Itself` and emits absolute `::dreamvm_*` paths (the real facade
+# rewrite is exercised by an EXTERNAL crate in the ported-nif differential), so
+# the test crate must name those component crates directly.
+[dev-dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+erly-symbols = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

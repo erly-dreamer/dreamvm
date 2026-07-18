@@ -95,6 +95,12 @@ members = [
     # dreamvm-bif-erlang scatter so the BIF surface, interp, and sched share one
     # home.
     "crates/dreamvm-trace",
+    # Rustler drop-in compatibility shim (package name `rustler`) + its macro
+    # crate. A DREAM build patches an unmodified Rustler NIF crate to resolve
+    # `rustler` here, so the same native source runs on stock BEAM and DREAM.
+    # Compat crates, exempt from the layer map like the other proc-macro crates.
+    "crates/dreamvm-rustler-macros",
+    "crates/dreamvm-rustler-shim",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
