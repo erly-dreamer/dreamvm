@@ -732,6 +732,28 @@ fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
     initial_active_from_opts(opts)
 }
 
+/// Whether the option proplist requests `{reuseport, true}`.
+///
+/// Used to route the classic open path through the before-bind SO_REUSEPORT
+/// construction ([`crate::resource::reuseport_bound_tcp_listener`]) instead of
+/// the default std fast bind, so two listeners can share a port as under OTP.
+pub(crate) fn opts_request_reuseport(opts: &Term) -> bool {
+    let mut cur = opts;
+    while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+        if let ReprView::Tuple(elems) = cell_h.view()
+            && elems.len() == 2
+            && let ReprView::Atom(key) = elems[0].view()
+            && key.atom().as_str() == "reuseport"
+            && let ReprView::Atom(val) = elems[1].view()
+            && val.atom().as_str() == "true"
+        {
+            return true;
+        }
+        cur = cell_t;
+    }
+    false
+}
+
 /// The address family selected by `inet:tcp_module/1` for `listen/2`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ListenFamily {
@@ -953,7 +975,14 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     // later used in an async context (accept/recv); we fetch + report it
     // here for the same "graceful fail" stance as before.
     let _handle = tokio_handle()?;
-    let std_listener_result = std::net::TcpListener::bind(addr);
+    // `{reuseport, true}` must reach SO_REUSEPORT *before* bind for two listeners
+    // to share a port, as they do under OTP. The default path keeps the untouched
+    // std fast bind; only a reuseport listen takes the socket2 before-bind route.
+    let std_listener_result = if opts_request_reuseport(&opts) {
+        crate::resource::reuseport_bound_tcp_listener(addr)
+    } else {
+        std::net::TcpListener::bind(addr)
+    };
     let listener_result = std_listener_result.and_then(|std_listener| {
         std_listener.set_nonblocking(true)?;
         TcpListener::from_std(std_listener)
@@ -3164,6 +3193,16 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), (
             "broadcast" => {
                 if let ReprView::Atom(v) = elems[1].view() {
                     socket_set_broadcast(fd, v.atom().as_str() == "true");
+                }
+            }
+            // `{reuseport, Bool}` -> SO_REUSEPORT. OTP: prim_inet.erl:1712, type
+            // bool, `inet_drv.c INET_OPT_REUSEPORT`. On a live fd this only stores
+            // the flag (getsockopt round-trips it); the before-bind write that
+            // enables port sharing happens in the open path. Passed by
+            // ranch/cowboy/Thousand Island SO_REUSEPORT acceptor pools.
+            "reuseport" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    crate::resource::socket_set_reuse_port(fd, v.atom().as_str() == "true");
                 }
             }
             "ipv6_v6only" => {

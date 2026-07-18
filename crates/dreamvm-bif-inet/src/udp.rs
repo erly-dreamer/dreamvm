@@ -633,6 +633,9 @@ fn parse_bind_port(t: &Term) -> Result<u16, Exception> {
 struct OpenOpts {
     bind_ip: IpAddr,
     inet6: bool,
+    /// `{reuseport, true}` -- set SO_REUSEPORT before bind so two UDP sockets can
+    /// share the port, as under OTP.
+    reuseport: bool,
     recbuf: Option<usize>,
     sndbuf: Option<usize>,
     priority: Option<i32>,
@@ -651,6 +654,7 @@ impl Default for OpenOpts {
         Self {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             inet6: false,
+            reuseport: false,
             recbuf: None,
             sndbuf: None,
             priority: None,
@@ -736,6 +740,16 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                 }
                 "broadcast" => {
                     o.broadcast = match elems[1].view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(badarg()),
+                        },
+                        _ => return Err(badarg()),
+                    };
+                }
+                "reuseport" => {
+                    o.reuseport = match elems[1].view() {
                         ReprView::Atom(a) => match a.atom().as_str() {
                             "true" => true,
                             "false" => false,
@@ -925,8 +939,15 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
 
     // Bind synchronously via std then hand to tokio, avoiding nested block_on.
     // Return `{error, Reason}` (not a raised exception) on bind failure,
-    // matching OTP's `gen_udp:open` error convention.
-    match std::net::UdpSocket::bind(addr) {
+    // matching OTP's `gen_udp:open` error convention. `{reuseport, true}` must
+    // reach SO_REUSEPORT before bind for two sockets to share the port; the
+    // default path keeps the untouched std fast bind.
+    let bind_result = if o.reuseport {
+        crate::resource::reuseport_bound_udp_socket(addr)
+    } else {
+        std::net::UdpSocket::bind(addr)
+    };
+    match bind_result {
         Ok(std_socket) => bind_and_register_udp_socket(std_socket, o),
         Err(e) => Ok(error_tuple(io_error_term(&e))),
     }
@@ -2531,6 +2552,19 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     if crate::resource::socket_set_priority(&*inner.sock_handle, priority).is_err()
                     {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    }
+                    Ok(None)
+                }
+                // `{reuseport, Bool}` -> SO_REUSEPORT on the live UDP fd. On an
+                // already-bound socket this only stores the flag (getsockopt
+                // round-trips it); the before-bind write that enables port
+                // sharing happens in the open path. OTP: prim_inet.erl:1712.
+                "reuseport" => {
+                    if let ReprView::Atom(v) = elems[1].view() {
+                        let on = v.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| {
+                            crate::resource::socket_set_reuse_port(fd, on)
+                        });
                     }
                     Ok(None)
                 }

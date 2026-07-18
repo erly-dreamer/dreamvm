@@ -165,7 +165,11 @@ options pass through to `setsockopt(2)` and `getsockopt(2)`. On Linux,
 `priority` changes the live `SO_PRIORITY` value for TCP connections, listeners,
 accepted connections, and UDP sockets. Host-rejected values return
 `{error, einval}` without changing the prior value, and later `tos` changes
-retain the selected priority as they do in OTP's inet driver.
+retain the selected priority as they do in OTP's inet driver. `{reuseport, _}`
+reaches `SO_REUSEPORT` on supported Unix hosts: `setopts` writes it to the live
+descriptor, and `gen_tcp:listen` / `gen_udp:open` set it on the socket before
+`bind`, so two listeners or datagram sockets can share a port exactly as under
+OTP. The default no-`reuseport` open keeps the plain `bind` fast path.
 
 ### Name, address, and interface operations
 

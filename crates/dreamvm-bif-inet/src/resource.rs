@@ -2546,6 +2546,106 @@ pub fn socket_set_broadcast(fd: impl AsFd, val: bool) {
     let _ = socket2::SockRef::from(&fd).set_broadcast(val);
 }
 
+/// Apply `SO_REUSEPORT` to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `reuseport` -> `SOL_SOCKET / SO_REUSEPORT`
+/// (`prim_inet.erl:1712`, `inet_drv.c INET_OPT_REUSEPORT`). Ranch, cowboy, and
+/// Thousand Island pass `{reuseport, true}` to open SO_REUSEPORT acceptor pools.
+///
+/// On an already-bound/connected fd this no longer affects the current bind, but
+/// the syscall still succeeds and `getsockopt` round-trips the value -- matching
+/// OTP, where `setopts` on a live socket likewise just stores the flag. The
+/// before-bind write that actually enables port sharing happens in the open path
+/// (`reuseport_bound_tcp_listener` / `reuseport_bound_udp_socket`).
+///
+/// Platforms without `SO_REUSEPORT` (Solaris/illumos/cygwin, non-Unix) have no
+/// `socket2` setter; the call is a no-op there, matching the getopts side that
+/// reports the option absent.
+#[cfg(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+))]
+pub fn socket_set_reuse_port(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_reuse_port(val);
+}
+
+/// No-op `SO_REUSEPORT` setter for targets without the option.
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+)))]
+pub fn socket_set_reuse_port(_fd: impl AsFd, _val: bool) {}
+
+/// Build a TCP listener with `SO_REUSEPORT` set *before* `bind`, then `listen`.
+///
+/// The default classic-listen path binds via `std::net::TcpListener::bind`,
+/// which does `socket(2)` + `bind(2)` + `listen(2)` atomically -- so a
+/// `{reuseport, true}` write in the post-bind option loop is too late to enable
+/// port sharing. OTP applies `SO_REUSEPORT` at open, before its own bind
+/// (`inet_drv.c inet_set_opts` runs at `INET_REQ_OPEN`), so two listeners on the
+/// same port both bind. This helper reproduces that ordering with `socket2`,
+/// keeping the common no-reuseport path on the untouched std fast path.
+///
+/// The listen backlog matches Rust std's `TcpListener::bind` (`128`); it is not
+/// observable in the differential surface and preserves the prior queue depth.
+///
+/// On targets without `SO_REUSEPORT` there is nothing to set before bind, so the
+/// helper falls back to a plain bind, matching the no-op setter above.
+#[cfg(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+))]
+pub fn reuseport_bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_port(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// Plain-bind fallback for targets without `SO_REUSEPORT`.
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+)))]
+pub fn reuseport_bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(addr)
+}
+
+/// Build a UDP socket with `SO_REUSEPORT` set *before* `bind`.
+///
+/// The datagram analogue of [`reuseport_bound_tcp_listener`]: the default open
+/// path binds via `std::net::UdpSocket::bind` before applying options, so
+/// `SO_REUSEPORT` must be set on a pre-bind `socket2` socket for two UDP sockets
+/// to share the port as they do under OTP.
+#[cfg(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+))]
+pub fn reuseport_bound_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_port(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// Plain-bind fallback for targets without `SO_REUSEPORT`.
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+)))]
+pub fn reuseport_bound_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    std::net::UdpSocket::bind(addr)
+}
+
 /// Apply `IP_TTL` (IPv4 time-to-live) to the underlying socket.
 ///
 /// OTP: `prim_inet:setopts` option `ttl` -> `IPPROTO_IP / IP_TTL`.
