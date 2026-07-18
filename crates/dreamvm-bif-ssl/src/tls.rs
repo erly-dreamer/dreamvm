@@ -75,12 +75,12 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    CountedTcp, CountingStream, ShutdownHow, SniFunState, SocketCounters, TlsListenerCell,
-    TlsListenerState, TlsSocketInner, TlsSocketState, bytes_to_charlist, socket_get_keepalive,
-    socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf, socket_set_keepalive,
-    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_tls_socket_reader,
-    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_recv, tls_socket_send,
-    tls_socket_shutdown,
+    ControlOp, ControlOutcome, CountedTcp, CountingStream, ExportItem, ShutdownHow, SniFunState,
+    SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
+    bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
+    socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
+    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
+    tls_socket_close, tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::{trap_io, trap_io_build};
@@ -6716,21 +6716,22 @@ fn term_debug(term: &Term) -> String {
 // These all require the live rustls `Connection` *after* the handshake
 // completes. DREAM splits the `tokio_rustls::TlsStream` into read/write halves
 // via `tokio::io::split` once the handshake finishes (so a parked `recv` does
-// not block a concurrent `send`); `tokio::io::split` consumes the stream and
-// hides the inner rustls `Connection`, which is therefore unreachable for the
-// post-handshake control operations these BIFs perform (rustls
-// `export_keying_material` / `refresh_traffic_keys` need `&` / `&mut` on the
-// live `Connection`). The session metadata DREAM *does* surface
-// (`connection_information`, `negotiated_protocol`, `peercert`) was captured
-// into `TlsSessionInfo` at handshake-complete time, before the split.
+// not block a concurrent `send`), which hides the inner rustls `Connection`.
 //
-// Where rustls / the architecture makes the real result unreachable, the BIF
-// returns the honest architectural-limit error: `{error, notsup}` for cases
-// where OTP succeeds (`prf/5` canonical form, `export_key_materials/4`) but
-// DREAM's Connection is consumed post-split. `renegotiate/1` on TLS-1.3 returns
-// `{error, notsup}` matching OTP's TLS-1.3 behaviour exactly. A listener socket
-// returns `{error, enotconn}`. The argument validation (`update_keys/2` Type)
-// matches OTP so a caller's shape assertions hold.
+// `export_key_materials/4`, `prf/5`, and `update_keys/2` reach the live
+// `Connection` again through the reader-mediated control substrate (Design A,
+// see `resource::tls_socket_control`): the BIF traps, enqueues a `ControlOp`,
+// and the party that owns the read half (the active-mode reader, a parked
+// `recv`, or the control future itself when the socket is idle) briefly
+// `unsplit`s the stream, runs the op, and re-splits. `export_key_materials`
+// (RFC 5705, both TLS-1.2/1.3) and `prf/5` (canonical form) are read-only on
+// the `Connection`; `update_keys/2` mutates it (rustls `refresh_traffic_keys`)
+// and flushes the queued `KeyUpdate`.
+//
+// `renegotiate/1` still returns `{error, notsup}` -- rustls implements no
+// renegotiation at any version, matching OTP's TLS-1.3 behaviour exactly. A
+// listener socket returns `{error, enotconn}`; a non-socket term raises
+// `function_clause`.
 // ---------------------------------------------------------------------------
 
 /// Resolve a socket term to one of: a connected TLS socket, a listener, or
@@ -6753,6 +6754,162 @@ fn classify_ssl_socket(socket_term: &Term) -> SslSocketKind {
         SslSocketKind::Listener
     } else {
         SslSocketKind::Other
+    }
+}
+
+/// Resolve a connected-socket term to a cloned `TlsSocketInner` plus its
+/// negotiated TLS version string (`"tlsv1.2"` / `"tlsv1.3"`), for a control
+/// trap. The caller has already classified the term as
+/// [`SslSocketKind::Connected`], so a miss here is a lost-race close -> `badarg`.
+fn connected_socket_inner(
+    socket_term: &Term,
+) -> Result<(crate::resource::TlsSocketInner, &'static str), Exception> {
+    let ReprView::Resource(r) = socket_term.view() else {
+        return Err(badarg());
+    };
+    let rref = r.clone();
+    lookup_tls_socket(&rref)
+        .ok_or_else(badarg)?
+        .with_value(|ss| (ss.clone_inner(), ss.session_info().protocol))
+        .map_err(|_| badarg())
+}
+
+/// Parse an Erlang proper list of binaries into `Vec<Vec<u8>>`. `None` on any
+/// non-binary element or an improper list.
+fn parse_binary_list(list: &Term) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut current = list;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Binary(b) => out.push(b.to_vec()),
+                    _ => return None,
+                }
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse an Erlang list of RFC 5705 contexts: each element is a binary
+/// (`Some(bytes)`) or the atom `no_context` (`None`). `None` (outer) on a
+/// malformed element or improper list.
+fn parse_context_list(list: &Term) -> Option<Vec<Option<Vec<u8>>>> {
+    let mut out = Vec::new();
+    let mut current = list;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Binary(b) => out.push(Some(b.to_vec())),
+                    ReprView::Atom(a) if a.atom().as_str() == "no_context" => out.push(None),
+                    _ => return None,
+                }
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse an Erlang list of non-negative integers into `Vec<usize>`. `None` on a
+/// negative/non-integer element or improper list.
+fn parse_length_list(list: &Term) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut current = list;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(n) if n >= 0 => out.push(n as usize),
+                    _ => return None,
+                }
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse `export_key_materials/4`'s three parallel lists into per-material
+/// `(label, context, wanted_length)` triples. `None` on a malformed list or a
+/// length mismatch (OTP's `bad_input`).
+fn parse_export_items(
+    labels: &Term,
+    contexts: &Term,
+    wanted_lengths: &Term,
+) -> Option<Vec<ExportItem>> {
+    let labels = parse_binary_list(labels)?;
+    let contexts = parse_context_list(contexts)?;
+    let lengths = parse_length_list(wanted_lengths)?;
+    if labels.len() != contexts.len() || labels.len() != lengths.len() {
+        return None;
+    }
+    Some(
+        labels
+            .into_iter()
+            .zip(contexts)
+            .zip(lengths)
+            .map(|((l, c), n)| (l, c, n))
+            .collect(),
+    )
+}
+
+/// Parse `prf/5`'s canonical form -- `prf(Socket, master_secret, Label,
+/// [client_random, server_random | Context], WantedLength)` -- into the single
+/// `export_key_materials` triple OTP delegates to. `None` for any non-canonical
+/// shape (the legacy testing-only clause).
+fn parse_prf_canonical(
+    secret: &Term,
+    label: &Term,
+    seed: &Term,
+    wanted_length: &Term,
+) -> Option<ExportItem> {
+    // Secret must be the atom `master_secret`.
+    match secret.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "master_secret" => {}
+        _ => return None,
+    }
+    let label = match label.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return None,
+    };
+    let len = match wanted_length.view() {
+        ReprView::Int(n) if n >= 0 => n as usize,
+        _ => return None,
+    };
+    // Seed is `[client_random, server_random]` (no_context) or
+    // `[client_random, server_random, Context]` (binary context).
+    let mut elems = Vec::new();
+    let mut current = seed;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                elems.push(head.clone());
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+    let is_atom =
+        |t: &Term, name: &str| matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name);
+    match elems.as_slice() {
+        [cr, sr] if is_atom(cr, "client_random") && is_atom(sr, "server_random") => {
+            Some((label, None, len))
+        }
+        [cr, sr, ctx] if is_atom(cr, "client_random") && is_atom(sr, "server_random") => {
+            match ctx.view() {
+                ReprView::Binary(b) => Some((label, Some(b.to_vec()), len)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -6785,38 +6942,53 @@ pub fn bif_renegotiate_1(socket_term: Term) -> Result<Term, Exception> {
 /// `{error, {illegal_parameter, Type}}`; a listener (or any non-connection
 /// socket) returns `{error, not_supported}`.
 ///
-/// DREAM cannot drive rustls's `refresh_traffic_keys/0` after the handshake:
-/// `tokio::io::split` has consumed the rustls `Connection`, so there is no
-/// `&mut Connection` to issue the KeyUpdate on. For a valid (`write` /
-/// `read_write`) request on a live socket DREAM therefore returns
-/// `{error, not_supported}` rather than a silent `ok` that would falsely claim
-/// the keys rolled. The `Type`-validation and listener branches match OTP
-/// exactly, so a caller's error-shape assertions on a bad `Type` hold; only
-/// the would-be-`ok` path degrades to the honest `not_supported`.
+/// DREAM drives rustls's `refresh_traffic_keys` via the control substrate: the
+/// BIF traps, enqueues a `Refresh`, and the read-half owner runs it against the
+/// live `Connection` and flushes the queued `KeyUpdate` to the wire. A valid
+/// (`write` / `read_write`) request on a live TLS-1.3 socket returns `ok`; on a
+/// pre-TLS-1.3 socket rustls refuses the `KeyUpdate` and DREAM returns
+/// `{error, not_supported}`, matching OTP's non-1.3 result.
+///
+/// One faithful-but-approximate edge: rustls's public API only sends the
+/// `update_requested` variant (it always asks the peer to also rotate), so
+/// DREAM's `write` behaves at the wire like `read_write` -- a benign
+/// over-request. The Erlang-observable result (`ok`, data keeps flowing) is
+/// identical for both; only the on-wire `request_update` byte differs for
+/// `write`. `UpdateNotRequested` is `pub(crate)` in rustls 0.23.40; sending it
+/// exactly needs a rustls-upstream API.
+///
+/// The `Type`-validation and listener branches match OTP exactly.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:update_keys/2` (lines 3566-3577).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "update_keys", arity = 2, cost = 5)]
-pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<Term, Exception> {
+pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<NativeOutcome, Exception> {
     let type_atom = match type_term.view() {
         ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
         _ => None,
     };
     match classify_ssl_socket(&socket_term) {
         SslSocketKind::Connected => match type_atom.as_deref() {
-            // Valid request -- but the live Connection is unreachable post-split,
-            // so report honestly rather than a silent (false) ok.
-            Some("write") | Some("read_write") => Ok(error_tuple(atom_term("not_supported"))),
+            Some("write") | Some("read_write") => {
+                let (inner, _protocol) = connected_socket_inner(&socket_term)?;
+                trap_io(async move {
+                    match tls_socket_control(&inner, ControlOp::Refresh).await {
+                        ControlOutcome::Refreshed => Term::atom(atom_ok()),
+                        ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
+                        ControlOutcome::Export(_) => error_tuple(atom_term("not_supported")),
+                    }
+                })
+            }
             // OTP: a bad Type on a connected socket -> {error, {illegal_parameter, Type}}.
-            _ => Ok(error_tuple(Term::tuple(vec![
+            _ => Ok(NativeOutcome::Return(error_tuple(Term::tuple(vec![
                 atom_term("illegal_parameter"),
                 type_term,
-            ]))),
+            ])))),
         },
         // OTP's catch-all `update_keys(_, _) -> {error, not_supported}` covers
         // a listener and any non-`#sslsocket{}` term.
-        SslSocketKind::Listener | SslSocketKind::Other => {
-            Ok(error_tuple(atom_term("not_supported")))
-        }
+        SslSocketKind::Listener | SslSocketKind::Other => Ok(NativeOutcome::Return(error_tuple(
+            atom_term("not_supported"),
+        ))),
     }
 }
 
@@ -6824,27 +6996,75 @@ pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<Term, Exc
 ///   {ok, [binary()]} | {error, Reason}` (RFC 5705 keying-material exporter,
 /// OTP 27+).
 ///
-/// OTP derives the requested keying material from the live connection's master
-/// secret. DREAM's `tokio::io::split` consumes the rustls `Connection` once the
-/// handshake finishes, so `Connection::export_keying_material/3` is unreachable
-/// after connect (it needs `&Connection`, and the keying material is
-/// parameterised by the caller-supplied `Labels` / `Contexts` / lengths, so it
-/// cannot be precomputed at handshake time either). DREAM therefore returns the
-/// honest `{error, notsup}` on a connected socket rather than fabricating key
-/// bytes. A listener returns `{error, enotconn}` (OTP's `listener_config`
-/// clause); a non-socket term raises `function_clause`.
+/// OTP derives the requested keying material from the live connection using the
+/// RFC 5705 exporter (a PRF pre-TLS-1.3, HKDF in TLS-1.3). DREAM reaches the
+/// live rustls `Connection` via the control substrate and calls
+/// `Connection::export_keying_material` per `(Label, Context, WantedLength)`
+/// triple -- correct for both TLS-1.2 and TLS-1.3 (rustls selects the right
+/// derivation internally). `no_context` maps to `None` (RFC 5705 "no context"),
+/// a binary context to `Some(bytes)`; the two differ pre-TLS-1.3 and coincide in
+/// TLS-1.3, exactly as OTP documents. Because the exporter is symmetric, DREAM's
+/// output is byte-identical to the OTP peer's on the same connection.
+///
+/// Malformed argument lists (non-binary label, bad context element, negative
+/// length, or mismatched list lengths) yield `{error, bad_input}`. A listener
+/// returns `{error, enotconn}`; a non-socket term raises `function_clause`.
+///
+/// Return-shape parity with OTP is version-dependent (verified against OTP
+/// 29.0.1 and its source):
+/// - **TLS-1.3** (`tls_gen_connection_1_3.erl`): `{ok, [Binary, ...]}` -- one
+///   binary per requested triple, any count.
+/// - **TLS-1.2** (`tls_dtls_gen_connection.erl:389`): the handler matches only a
+///   single `[Label], [Context], [WantedLength]` and replies `{ok, Binary}` (a
+///   bare binary, not a list). A multi- or empty-request crashes the OTP caller;
+///   DREAM returns `{error, notsup}` rather than crash (resilience).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:export_key_materials/4,5` (lines 3593-3629).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "export_key_materials", arity = 4, cost = 5)]
 pub fn bif_export_key_materials_4(
     socket_term: Term,
-    _labels: Term,
-    _contexts: Term,
-    _wanted_lengths: Term,
-) -> Result<Term, Exception> {
+    labels: Term,
+    contexts: Term,
+    wanted_lengths: Term,
+) -> Result<NativeOutcome, Exception> {
     match classify_ssl_socket(&socket_term) {
-        SslSocketKind::Connected => Ok(error_tuple(atom_term("notsup"))),
-        SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
+        SslSocketKind::Connected => {
+            let items = match parse_export_items(&labels, &contexts, &wanted_lengths) {
+                Some(items) => items,
+                None => {
+                    return Ok(NativeOutcome::Return(error_tuple(atom_term("bad_input"))));
+                }
+            };
+            let (inner, protocol) = connected_socket_inner(&socket_term)?;
+            // TLS-1.2 returns a bare `{ok, Binary}` and supports only a single
+            // triple; a multi/empty request has no OTP-faithful shape (OTP
+            // crashes the caller), so decline it up front.
+            let bare = protocol == "tlsv1.2";
+            if bare && items.len() != 1 {
+                return Ok(NativeOutcome::Return(error_tuple(atom_term("notsup"))));
+            }
+            trap_io(async move {
+                match tls_socket_control(&inner, ControlOp::Export { items }).await {
+                    ControlOutcome::Export(materials) => {
+                        if bare {
+                            match materials.into_iter().next() {
+                                Some(m) => ok_tuple(Term::binary(m)),
+                                None => error_tuple(atom_term("bad_input")),
+                            }
+                        } else {
+                            let list = materials
+                                .into_iter()
+                                .rev()
+                                .fold(Term::nil(), |tail, m| Term::cons(Term::binary(m), tail));
+                            ok_tuple(list)
+                        }
+                    }
+                    ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
+                    ControlOutcome::Refreshed => error_tuple(atom_term("bad_input")),
+                }
+            })
+        }
+        SslSocketKind::Listener => Ok(NativeOutcome::Return(error_tuple(atom_term("enotconn")))),
         SslSocketKind::Other => Err(function_clause()),
     }
 }
@@ -6860,39 +7080,50 @@ pub fn bif_export_key_materials_4(
 /// attempts a `connection_information` lookup and raises `error:badarg` when the
 /// pattern fails. A listener returns `{error, enotconn}`.
 ///
-/// DREAM cannot implement the canonical form: `tokio::io::split` consumes the
-/// rustls `Connection` once the handshake finishes, so
-/// `Connection::export_keying_material/3` is structurally unreachable after the
-/// accept/connect trap returns (the live Connection handle is gone). The honest
-/// answer for a connected DREAM socket is therefore `{error, notsup}` -- not
-/// `error:badarg`, which would falsely imply bad arguments rather than an
-/// architectural limit. A listener returns `{error, enotconn}`; a non-socket
-/// term raises `function_clause`.
+/// DREAM implements the canonical form via the control substrate: it maps
+/// `prf(Socket, master_secret, Label, [client_random, server_random | Context],
+/// N)` onto a single `export_key_materials` triple (`[Label]`, `[no_context]` or
+/// `[Context]`, `[N]`) and unwraps the single-element `{ok, [Bytes]}` to
+/// `{ok, Bytes}` -- exactly OTP's delegation. `no_context` (the 2-element seed)
+/// and an explicit binary `Context` (the 3-element seed) differ pre-TLS-1.3 and
+/// coincide in TLS-1.3, as RFC 5705 specifies.
 ///
-/// Note: this BIF is deprecated in OTP 28 with the note "Use
-/// export_key_materials/4 instead." `export_key_materials/4` has the same
-/// architectural limit on DREAM (see its doc comment) and returns
-/// `{error, notsup}` for the same reason.
+/// The legacy non-canonical clause (arbitrary user `Secret`/`Seed` fed to
+/// `tls_v1:prf`, which OTP's own source flags as "makes no sense ... does not
+/// really test the correct thing") is not implemented: DREAM returns
+/// `{error, notsup}` for it. This BIF is deprecated in favour of
+/// `export_key_materials/4`. A listener returns `{error, enotconn}`; a
+/// non-socket term raises `function_clause`.
 ///
-/// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686). The probe that
-/// originally documented `badarg` on TLS 1.3 was incorrect; OTP routes the
-/// canonical `master_secret + [client_random, server_random]` seed through
-/// `export_key_materials` and succeeds.
+/// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3688).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "prf", arity = 5, cost = 5)]
 pub fn bif_prf_5(
     socket_term: Term,
-    _secret: Term,
-    _label: Term,
-    _seed: Term,
-    _wanted_length: Term,
-) -> Result<Term, Exception> {
+    secret: Term,
+    label: Term,
+    seed: Term,
+    wanted_length: Term,
+) -> Result<NativeOutcome, Exception> {
     match classify_ssl_socket(&socket_term) {
-        // OTP returns {ok, Bytes} for the canonical master_secret form (via
-        // export_key_materials). DREAM's live Connection is consumed post-split, so
-        // the PRF is unreachable. {error, notsup} is the honest architectural limit
-        // (not badarg, which would imply argument invalidity rather than capability).
-        SslSocketKind::Connected => Ok(error_tuple(atom_term("notsup"))),
-        SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
+        SslSocketKind::Connected => {
+            let item = match parse_prf_canonical(&secret, &label, &seed, &wanted_length) {
+                Some(item) => item,
+                // Non-canonical (legacy testing-only) form: honest notsup.
+                None => return Ok(NativeOutcome::Return(error_tuple(atom_term("notsup")))),
+            };
+            let (inner, _protocol) = connected_socket_inner(&socket_term)?;
+            trap_io(async move {
+                match tls_socket_control(&inner, ControlOp::Export { items: vec![item] }).await {
+                    ControlOutcome::Export(mut materials) if materials.len() == 1 => {
+                        ok_tuple(Term::binary(materials.remove(0)))
+                    }
+                    ControlOutcome::Export(_) => error_tuple(atom_term("bad_input")),
+                    ControlOutcome::Err(reason) => error_tuple(atom_term(reason)),
+                    ControlOutcome::Refreshed => error_tuple(atom_term("bad_input")),
+                }
+            })
+        }
+        SslSocketKind::Listener => Ok(NativeOutcome::Return(error_tuple(atom_term("enotconn")))),
         SslSocketKind::Other => Err(function_clause()),
     }
 }
@@ -7873,6 +8104,21 @@ mod tests {
 
     fn list(items: Vec<Term>) -> Term {
         items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
+    }
+
+    /// Collect a proper list of binaries into a `Vec<Vec<u8>>`. Panics on a
+    /// non-binary element (test helper: the caller asserts the shape).
+    fn collect_binaries(t: &Term) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        while let ReprView::Cons(head, tail) = cur.view() {
+            match head.view() {
+                ReprView::Binary(b) => out.push(b.to_vec()),
+                other => panic!("expected binary list element, got {other:?}"),
+            }
+            cur = tail.clone();
+        }
+        out
     }
 
     /// Collect a proper list of atoms into a `Vec<String>` of their names.
@@ -14856,28 +15102,42 @@ mod tests {
         assert!(t_shutdown_2(atom_term("not_a_socket"), atom_term("write")).is_err());
     }
 
-    /// `ssl:update_keys/2`: OTP validates `Type` first. On a connected socket a
-    /// valid `write` / `read_write` would be `ok` in OTP, but DREAM cannot reach
-    /// the live rustls Connection post-split, so it returns the honest
-    /// `{error, not_supported}`. A bad `Type` returns
+    /// Resolve a trapping BIF `_inner` result to its `Term`. Off-slot (unit
+    /// tests, under an `rt().enter()` guard) `trap_io` drives the future to
+    /// completion synchronously and returns `NativeOutcome::Return`, so
+    /// [`term_of`] extracts the term directly. The caller MUST hold the runtime
+    /// enter guard (`trap_io` needs a current `Handle`, else it returns badarg).
+    fn drive_native(o: Result<NativeOutcome, Exception>) -> Term {
+        term_of(o.expect("BIF inner raised unexpectedly"))
+    }
+
+    /// `ssl:update_keys/2`: OTP validates `Type` first. On a live TLS-1.3 socket a
+    /// valid `write` / `read_write` returns `ok` (DREAM drives rustls
+    /// `refresh_traffic_keys` via the control substrate). A bad `Type` returns
     /// `{error, {illegal_parameter, Type}}` (matching OTP exactly). A listener
     /// returns `{error, not_supported}` (OTP's catch-all clause).
     #[test]
-    fn update_keys_type_validation_and_honest_notsupported() {
+    fn update_keys_type_validation_and_rekey() {
         let rt = rt();
         let _g = rt.enter();
         let (server, listener) = connected_and_listener();
-        // Valid Type on a live socket -> honest not_supported (live conn gone).
-        assert_error_atom(
-            &bif_update_keys_2_inner(server.clone(), atom_term("write")).unwrap(),
-            "not_supported",
+        // Valid Type on a live TLS-1.3 socket -> ok (keys rolled + flushed).
+        assert!(
+            is_ok_atom(&drive_native(bif_update_keys_2_inner(
+                server.clone(),
+                atom_term("write")
+            ))),
+            "ssl:update_keys(Socket, write) on a live TLS-1.3 socket must return ok"
         );
-        assert_error_atom(
-            &bif_update_keys_2_inner(server.clone(), atom_term("read_write")).unwrap(),
-            "not_supported",
+        assert!(
+            is_ok_atom(&drive_native(bif_update_keys_2_inner(
+                server.clone(),
+                atom_term("read_write")
+            ))),
+            "ssl:update_keys(Socket, read_write) on a live TLS-1.3 socket must return ok"
         );
         // Bad Type on a connected socket -> {error, {illegal_parameter, Type}}.
-        let bad = bif_update_keys_2_inner(server, atom_term("badtype")).unwrap();
+        let bad = drive_native(bif_update_keys_2_inner(server, atom_term("badtype")));
         match bad.view() {
             ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == "error" => match e[1].view() {
                 ReprView::Tuple(inner)
@@ -14891,38 +15151,62 @@ mod tests {
         }
         // Listener -> not_supported (OTP catch-all).
         assert_error_atom(
-            &bif_update_keys_2_inner(listener, atom_term("write")).unwrap(),
+            &drive_native(bif_update_keys_2_inner(listener, atom_term("write"))),
             "not_supported",
         );
     }
 
-    /// `ssl:export_key_materials/4`: OTP returns `{ok, [Binary]}` on a connected
-    /// socket. DREAM cannot reach the live rustls Connection post-split, so it
-    /// returns the honest `{error, notsup}`; a listener returns
+    /// `ssl:export_key_materials/4`: on a live socket DREAM derives the RFC 5705
+    /// keying material via the control substrate and returns `{ok, [Binary]}`
+    /// (one binary per requested triple, each of the requested length). A
+    /// malformed argument list yields `{error, bad_input}`; a listener returns
     /// `{error, enotconn}` (OTP's `listener_config` clause); a non-socket term
-    /// raises `function_clause`.
+    /// raises `function_clause`. (Byte-identity against OTP is proven by the
+    /// `ssl_export_key_materials_diff` cross-implementation differential.)
     #[test]
-    fn export_key_materials_honest_notsup() {
+    fn export_key_materials_derives_material() {
         let rt = rt();
         let _g = rt.enter();
         let (server, listener) = connected_and_listener();
         let labels = list(vec![binary(b"EXPORTER-test")]);
         let contexts = list(vec![atom_term("no_context")]);
         let lengths = list(vec![int(16)]);
+        // Live socket -> {ok, [<<16 bytes>>]}.
+        let ok = drive_native(bif_export_key_materials_4_inner(
+            server.clone(),
+            labels.clone(),
+            contexts.clone(),
+            lengths.clone(),
+        ));
+        match ok.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == "ok" => {
+                let mats = collect_binaries(&e[1]);
+                assert_eq!(mats.len(), 1, "one label -> one material");
+                assert_eq!(mats[0].len(), 16, "material must be the requested length");
+            }
+            other => panic!("unexpected export_key_materials result: {other:?}"),
+        }
+        // Malformed lengths (non-integer) -> bad_input, no trap.
         assert_error_atom(
-            &bif_export_key_materials_4_inner(
+            &drive_native(bif_export_key_materials_4_inner(
                 server,
-                labels.clone(),
-                contexts.clone(),
-                lengths.clone(),
-            )
-            .unwrap(),
-            "notsup",
+                labels,
+                contexts,
+                list(vec![atom_term("sixteen")]),
+            )),
+            "bad_input",
         );
+        // Listener -> enotconn.
         assert_error_atom(
-            &bif_export_key_materials_4_inner(listener, labels, contexts, lengths).unwrap(),
+            &drive_native(bif_export_key_materials_4_inner(
+                listener,
+                list(vec![binary(b"L")]),
+                list(vec![atom_term("no_context")]),
+                list(vec![int(16)]),
+            )),
             "enotconn",
         );
+        // Non-socket term -> function_clause.
         assert!(
             bif_export_key_materials_4_inner(
                 atom_term("x"),
@@ -14934,46 +15218,56 @@ mod tests {
         );
     }
 
-    /// `ssl:prf/5` (deprecated): OTP returns `{ok, Bytes}` for the canonical
-    /// `(Socket, master_secret, Label, [client_random, server_random], N)` form on
-    /// both TLS 1.2 and TLS 1.3 (routed through `export_key_materials` internally).
-    /// DREAM cannot reach the live rustls Connection post-split, so the BIF returns
-    /// `{error, notsup}` -- the honest architectural limit, not `badarg` (which
-    /// would imply bad arguments rather than a capability gap). A listener returns
-    /// `{error, enotconn}`; a non-socket term raises `function_clause`.
+    /// `ssl:prf/5` (deprecated): DREAM implements the canonical
+    /// `(Socket, master_secret, Label, [client_random, server_random], N)` form
+    /// by delegating to `export_key_materials` and returns `{ok, Bytes}` (a bare
+    /// binary of the requested length). The legacy non-canonical form returns
+    /// `{error, notsup}`. A listener returns `{error, enotconn}`; a non-socket
+    /// term raises `function_clause`.
     ///
-    /// OTP ref: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686). The claim that OTP
-    /// raises `badarg` on TLS 1.3 was incorrect; OTP routes the canonical seed form
-    /// through `export_key_materials` and succeeds on both TLS versions.
+    /// OTP ref: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3688).
     #[test]
-    fn prf_notsup_connected_enotconn_listener() {
+    fn prf_canonical_derives_material() {
         let rt = rt();
         let _g = rt.enter();
         let (server, listener) = connected_and_listener();
-        // Connected socket: DREAM returns {error, notsup} (architectural limit).
-        // OTP returns {ok, Bytes} for the canonical form; DREAM cannot replicate
-        // this post-split. notsup is the honest architectural-limit answer.
+        // Canonical form on a live socket -> {ok, <<16 bytes>>}.
+        let ok = drive_native(bif_prf_5_inner(
+            server.clone(),
+            atom_term("master_secret"),
+            binary(b"label"),
+            list(vec![atom_term("client_random"), atom_term("server_random")]),
+            int(16),
+        ));
+        match ok.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == "ok" => match e[1].view() {
+                ReprView::Binary(b) => {
+                    assert_eq!(b.len(), 16, "prf output is the requested length")
+                }
+                other => panic!("prf ok payload not a binary: {other:?}"),
+            },
+            other => panic!("unexpected prf result: {other:?}"),
+        }
+        // Non-canonical secret -> honest notsup (legacy testing-only clause).
         assert_error_atom(
-            &bif_prf_5_inner(
+            &drive_native(bif_prf_5_inner(
                 server,
-                atom_term("master_secret"),
+                binary(b"raw_secret"),
                 binary(b"label"),
                 list(vec![atom_term("client_random"), atom_term("server_random")]),
                 int(16),
-            )
-            .unwrap(),
+            )),
             "notsup",
         );
         // Listener: {error, enotconn} -- matches OTP's listener_config clause.
         assert_error_atom(
-            &bif_prf_5_inner(
+            &drive_native(bif_prf_5_inner(
                 listener,
                 atom_term("master_secret"),
                 binary(b"label"),
-                list(vec![]),
+                list(vec![atom_term("client_random"), atom_term("server_random")]),
                 int(16),
-            )
-            .unwrap(),
+            )),
             "enotconn",
         );
         // Non-socket term: function_clause.

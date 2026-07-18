@@ -62,6 +62,7 @@ use rustls::ServerConfig;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
@@ -712,6 +713,74 @@ pub(crate) struct TlsSocketInner {
     /// `setopts({mode, _})` takes effect on the next read -- the same convention
     /// as `dreamvm_bif_inet`'s `SocketInner::binary_mode`.
     pub(crate) binary_mode: Arc<AtomicBool>,
+    /// Post-handshake control substrate for `ssl:export_key_materials/4`,
+    /// `ssl:prf/5`, and `ssl:update_keys/2` -- the reader-mediated control path
+    /// (Design A). These operations need the live rustls `Connection`, which
+    /// `tokio::io::split` hid behind the read/write halves. The party that owns
+    /// the read half (the active-mode reader task, a parked passive `recv`, or a
+    /// control BIF when the socket is idle) services requests here by briefly
+    /// [`ReadHalf::unsplit`]-ing the stream, running the op against the live
+    /// `Connection`, and re-splitting. See [`tls_socket_control`].
+    pub(crate) control: Arc<ControlChannel>,
+}
+
+/// One RFC 5705 export request: `(label, context, wanted_length)`. `context ==
+/// None` is OTP's `no_context`; `Some(bytes)` an explicit context (distinct
+/// pre-TLS-1.3, identical in TLS-1.3, matching RFC 5705 as rustls implements it).
+pub(crate) type ExportItem = (Vec<u8>, Option<Vec<u8>>, usize);
+
+/// A post-handshake control operation against the live rustls `Connection`.
+///
+/// Built by the control BIFs (`ssl:export_key_materials/4`, `ssl:prf/5`,
+/// `ssl:update_keys/2`) and serviced by whoever owns the socket's read half.
+pub(crate) enum ControlOp {
+    /// RFC 5705 keying-material export (`ssl:export_key_materials/4`, `prf/5`).
+    /// One [`ExportItem`] per requested material.
+    Export { items: Vec<ExportItem> },
+    /// TLS-1.3 explicit key update (`ssl:update_keys/2`): queue a `KeyUpdate` and
+    /// flush it to the wire so the peer rotates its receive keys.
+    Refresh,
+}
+
+/// The result of a [`ControlOp`], sent back over the request's oneshot channel.
+pub(crate) enum ControlOutcome {
+    /// Exported keying material, one binary per requested triple (in order).
+    Export(Vec<Vec<u8>>),
+    /// A `Refresh` completed and the `KeyUpdate` was flushed.
+    Refreshed,
+    /// The op could not run; the `&'static str` is the OTP error atom
+    /// (`"not_supported"`, `"bad_input"`, `"closed"`).
+    Err(&'static str),
+}
+
+/// One queued control request: the op plus a oneshot for its result.
+pub(crate) struct ControlReq {
+    pub(crate) op: ControlOp,
+    pub(crate) reply: oneshot::Sender<ControlOutcome>,
+}
+
+/// Per-socket control channel (Design A).
+///
+/// A control BIF enqueues a [`ControlReq`] and wakes the read-half owner via
+/// `notify`; that owner drains and services the queue between reads. `notify` is
+/// `notify_one` so a request raised in the window after the owner acquires the
+/// read half but before it parks in `select!` is not lost (the permit is stored
+/// and consumed on the next `notified()` poll).
+pub(crate) struct ControlChannel {
+    pub(crate) tx: mpsc::UnboundedSender<ControlReq>,
+    pub(crate) rx: TokioMutex<mpsc::UnboundedReceiver<ControlReq>>,
+    pub(crate) notify: Notify,
+}
+
+impl ControlChannel {
+    fn new() -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            tx,
+            rx: TokioMutex::new(rx),
+            notify: Notify::new(),
+        })
+    }
 }
 
 /// Per-socket byte and packet counters for `ssl:getstat/1,2`.
@@ -898,6 +967,7 @@ impl TlsSocketState {
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 counters: Arc::clone(&counters),
                 binary_mode: Arc::new(AtomicBool::new(binary_mode)),
+                control: ControlChannel::new(),
             },
             peer_addr,
             local_addr,
@@ -962,6 +1032,7 @@ impl TlsSocketState {
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 counters: Arc::clone(&counters),
                 binary_mode: Arc::new(AtomicBool::new(binary_mode)),
+                control: ControlChannel::new(),
             },
             peer_addr,
             local_addr,
@@ -1081,6 +1152,186 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     list
 }
 
+/// The outcome of one `select!` iteration over a socket's read half: a
+/// pending control request, a completed read, or (reader task only) a shutdown
+/// signal. Returning a plain value from the `select!` scopes the read future's
+/// borrow of the half to the `select!` expression, so the control arm can then
+/// `take` the half to `unsplit` it. See [`service_control_requests`].
+enum HalfEv {
+    /// The active-mode reader was asked to stop.
+    Shutdown,
+    /// A control request is queued; service it, then resume reading.
+    Control,
+    /// A read completed (or errored / hit EOF).
+    Read(std::io::Result<usize>),
+}
+
+/// Run one post-handshake control op against the live rustls `Connection`,
+/// consuming and returning the unsplit stream.
+///
+/// `export_keying_material` is read-only (`&Connection`); `refresh_traffic_keys`
+/// mutates (`&mut Connection`) and only *queues* the `KeyUpdate`, so this then
+/// flushes the stream to push the record onto the wire (rustls' own
+/// `maybe_refresh_traffic_keys` defers the send to the next write/flush).
+async fn run_control_op(
+    mut stream: TlsStreamWrapper,
+    op: &ControlOp,
+) -> (ControlOutcome, TlsStreamWrapper) {
+    use tokio::io::AsyncWriteExt;
+
+    let outcome = match op {
+        ControlOp::Export { items } => {
+            let mut materials = Vec::with_capacity(items.len());
+            let mut failed: Option<&'static str> = None;
+            for (label, context, len) in items {
+                if *len == 0 {
+                    // rustls rejects a zero-length output buffer; OTP derives an
+                    // empty binary. Produce it directly to match.
+                    materials.push(Vec::new());
+                    continue;
+                }
+                let out = vec![0u8; *len];
+                let ctx = context.as_deref();
+                let result = match &stream {
+                    TlsStreamWrapper::Server(s) => {
+                        s.get_ref().1.export_keying_material(out, label, ctx)
+                    }
+                    TlsStreamWrapper::Client(s) => {
+                        s.get_ref().1.export_keying_material(out, label, ctx)
+                    }
+                };
+                match result {
+                    Ok(km) => materials.push(km),
+                    Err(_) => {
+                        // Handshake incomplete or bad input -- OTP's `bad_input`.
+                        failed = Some("bad_input");
+                        break;
+                    }
+                }
+            }
+            match failed {
+                Some(reason) => ControlOutcome::Err(reason),
+                None => ControlOutcome::Export(materials),
+            }
+        }
+        ControlOp::Refresh => {
+            let queued = match &mut stream {
+                TlsStreamWrapper::Server(s) => s.get_mut().1.refresh_traffic_keys(),
+                TlsStreamWrapper::Client(s) => s.get_mut().1.refresh_traffic_keys(),
+            };
+            match queued {
+                Ok(()) => {
+                    // Push the queued KeyUpdate onto the wire. Best-effort: the
+                    // record is already queued in rustls, so a transient flush
+                    // error still leaves it to go out on the next write.
+                    let _ = stream.flush().await;
+                    ControlOutcome::Refreshed
+                }
+                // rustls refuses a KeyUpdate on a pre-TLS-1.3 connection; OTP's
+                // update_keys returns `{error, not_supported}` for the same.
+                Err(_) => ControlOutcome::Err("not_supported"),
+            }
+        }
+    };
+    (outcome, stream)
+}
+
+/// Drain and service every queued control request, given ownership of the read
+/// half. Returns the (possibly re-split) read half for the caller to restore.
+///
+/// The caller must own the read half (the reader task holds it as a local; a
+/// parked `recv` or the idle-socket control path holds it via the read-half
+/// mutex guard). Holding it is what makes this the sole party able to
+/// `unsplit` and reach the `Connection`, so control ops never race a read.
+async fn service_control_requests(
+    mut rh: TlsReadHalf,
+    write_half: &Arc<TokioMutex<Option<TlsWriteHalf>>>,
+    control: &ControlChannel,
+) -> TlsReadHalf {
+    let mut rx = control.rx.lock().await;
+    while let Ok(req) = rx.try_recv() {
+        // Reclaim the write half so the stream can be unsplit. A concurrent
+        // `ssl:send` waits on this guard for the duration of the op.
+        let mut wg = write_half.lock().await;
+        let wh = match wg.take() {
+            Some(w) => w,
+            None => {
+                let _ = req.reply.send(ControlOutcome::Err("closed"));
+                continue;
+            }
+        };
+        let stream = rh.unsplit(wh);
+        let (outcome, stream) = run_control_op(stream, &req.op).await;
+        let (nrh, nwh) = tokio::io::split(stream);
+        *wg = Some(nwh);
+        rh = nrh;
+        let _ = req.reply.send(outcome);
+    }
+    rh
+}
+
+/// Enqueue a post-handshake control op and await its result (Design A).
+///
+/// The op needs the live rustls `Connection`, reachable only by unsplitting the
+/// read/write halves -- so it is serviced by whoever currently owns the read
+/// half:
+///
+/// - **active mode**: the reader task owns the half (the mutex holds `None`);
+///   it services the request between reads via its `select!`.
+/// - **passive, a `recv` parked**: the parked `recv` owns the half; it services
+///   the request between reads (so an infinite `recv` never wedges a control op).
+/// - **passive, idle**: no one owns the half; this future acquires it directly
+///   and services the request itself.
+///
+/// The request is enqueued once; `self_service_control` races the reply so that
+/// whichever of the above applies makes progress. `notify_one` covers the
+/// lost-wakeup window for the reader/`recv` cases.
+pub async fn tls_socket_control(inner: &TlsSocketInner, op: ControlOp) -> ControlOutcome {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if inner
+        .control
+        .tx
+        .send(ControlReq {
+            op,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return ControlOutcome::Err("closed");
+    }
+    // Wake a parked reader / recv so it services the request between reads.
+    inner.control.notify.notify_one();
+
+    tokio::select! {
+        biased;
+        r = reply_rx => r.unwrap_or(ControlOutcome::Err("closed")),
+        outcome = self_service_control(inner) => outcome,
+    }
+}
+
+/// The idle-socket half of [`tls_socket_control`]: try to own the read half and
+/// service the queue directly. When the reader task or a parked `recv` owns the
+/// half instead, this parks (the reply arrives via the other `select!` arm).
+async fn self_service_control(inner: &TlsSocketInner) -> ControlOutcome {
+    let mut guard = inner.read_half.lock().await;
+    match guard.take() {
+        Some(rh) => {
+            // Passive and idle: we own the half. Service the queue (including our
+            // own request, whose reply flows via its oneshot), then restore it.
+            let back = service_control_requests(rh, &inner.write_half, &inner.control).await;
+            *guard = Some(back);
+            // Our reply is delivered over the oneshot; yield to that arm.
+            std::future::pending().await
+        }
+        None => {
+            // The reader task owns the half (active mode) and will service the
+            // request via its `select!`. Yield to the reply arm.
+            drop(guard);
+            std::future::pending().await
+        }
+    }
+}
+
 /// Spawn a tokio reader task pumping the TLS socket's read half into the
 /// active-mode delivery channel.
 ///
@@ -1107,6 +1358,8 @@ pub fn spawn_tls_socket_reader(
     let shutdown = Arc::clone(&inner.shutdown);
     let counters = Arc::clone(&inner.counters);
     let binary_mode = Arc::clone(&inner.binary_mode);
+    let write_half = Arc::clone(&inner.write_half);
+    let control = Arc::clone(&inner.control);
     handle.spawn(async move {
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
@@ -1120,12 +1373,28 @@ pub fn spawn_tls_socket_reader(
 
         let mut buf = vec![0u8; 4096];
         loop {
-            // Race one read against the shutdown notify. Neither branch holds
-            // a mutex: the read half is owned directly by this task.
-            let read_result = tokio::select! {
+            // Race one read against the shutdown notify and the control channel.
+            // The `select!` yields a plain `HalfEv` so the read future's borrow of
+            // `read_half` ends here, letting the control arm move the half into
+            // `service_control_requests` (which must `unsplit` it). Neither branch
+            // holds a mutex across the read: the half is owned by this task.
+            let ev = tokio::select! {
                 biased;
-                _ = shutdown.notified() => break,
-                r = read_half.read(&mut buf) => r,
+                _ = shutdown.notified() => HalfEv::Shutdown,
+                _ = control.notify.notified() => HalfEv::Control,
+                r = read_half.read(&mut buf) => HalfEv::Read(r),
+            };
+            let read_result = match ev {
+                HalfEv::Shutdown => break,
+                HalfEv::Control => {
+                    // Service post-handshake control requests (export/update_keys)
+                    // between reads, then resume. The reader is the sole owner of
+                    // the read half in active mode, so it is the only party able to
+                    // reach the live `Connection`.
+                    read_half = service_control_requests(read_half, &write_half, &control).await;
+                    continue;
+                }
+                HalfEv::Read(r) => r,
             };
             match read_result {
                 Ok(0) => {
@@ -1210,48 +1479,107 @@ pub async fn tls_socket_recv(
     length: usize,
 ) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut rh = inner.read_half.lock().await;
-    match &mut *rh {
-        Some(s) => {
-            if length == 0 {
-                // First read blocks until at least one byte (or EOF) arrives.
-                let mut out = vec![0u8; 4096];
-                let n = s.read(&mut out).await?;
-                if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed",
-                    ));
-                }
-                out.truncate(n);
-
-                // Drain any further bytes the TLS stream has already decrypted
-                // into its plaintext buffer. A zero-duration timeout polls the
-                // read once: ready bytes are appended, a pending read (no more
-                // buffered data) ends the drain without waiting on the network.
-                let mut chunk = vec![0u8; 4096];
-                loop {
-                    match tokio::time::timeout(std::time::Duration::ZERO, s.read(&mut chunk)).await
-                    {
-                        Ok(Ok(0)) => break, // EOF -- nothing more buffered.
-                        Ok(Ok(m)) => out.extend_from_slice(&chunk[..m]),
-                        Ok(Err(e)) => return Err(e), // Real read error.
-                        Err(_elapsed) => break,      // No more immediately-ready bytes.
-                    }
-                }
-                inner.counters.record_recv(out.len() as u64);
-                Ok(out)
-            } else {
-                let mut buf = vec![0u8; length];
-                s.read_exact(&mut buf).await?;
-                inner.counters.record_recv(length as u64);
-                Ok(buf)
-            }
-        }
-        None => Err(std::io::Error::new(
+    // Hold the read-half guard for the whole recv so concurrent recvs serialize
+    // (as before). While parked on a read we also `select!` over the control
+    // channel: a queued `ssl:export_key_materials` / `update_keys` is serviced
+    // between reads by briefly taking the half out, so even an infinite `recv`
+    // never wedges a control op (Design A). `read` is cancel-safe, so dropping
+    // the read future to service control loses no bytes.
+    let mut guard = inner.read_half.lock().await;
+    if guard.is_none() {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "socket is closed",
-        )),
+        ));
+    }
+
+    if length == 0 {
+        // First read blocks until at least one byte (or EOF) arrives, servicing
+        // control requests while parked.
+        let mut out = vec![0u8; 4096];
+        let n = loop {
+            let ev = {
+                let rh = guard.as_mut().expect("read half present");
+                tokio::select! {
+                    biased;
+                    _ = inner.control.notify.notified() => HalfEv::Control,
+                    r = rh.read(&mut out) => HalfEv::Read(r),
+                }
+            };
+            match ev {
+                HalfEv::Control => {
+                    let rh = guard.take().expect("read half present");
+                    let back =
+                        service_control_requests(rh, &inner.write_half, &inner.control).await;
+                    *guard = Some(back);
+                }
+                HalfEv::Read(r) => break r?,
+                HalfEv::Shutdown => unreachable!("recv does not select on shutdown"),
+            }
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        out.truncate(n);
+
+        // Drain any further bytes the TLS stream has already decrypted into its
+        // plaintext buffer. A zero-duration timeout polls the read once: ready
+        // bytes are appended, a pending read (no more buffered data) ends the
+        // drain without waiting on the network. No control servicing here -- the
+        // drain never parks, and any request raised meanwhile is picked up once
+        // this recv releases the read half.
+        let mut chunk = vec![0u8; 4096];
+        loop {
+            let rh = guard.as_mut().expect("read half present");
+            match tokio::time::timeout(std::time::Duration::ZERO, rh.read(&mut chunk)).await {
+                Ok(Ok(0)) => break, // EOF -- nothing more buffered.
+                Ok(Ok(m)) => out.extend_from_slice(&chunk[..m]),
+                Ok(Err(e)) => return Err(e), // Real read error.
+                Err(_elapsed) => break,      // No more immediately-ready bytes.
+            }
+        }
+        inner.counters.record_recv(out.len() as u64);
+        Ok(out)
+    } else {
+        // Read exactly `length` bytes, servicing control between reads. Manual
+        // loop over cancel-safe `read` (not `read_exact`, which is not
+        // cancel-safe under `select!`).
+        let mut buf = vec![0u8; length];
+        let mut filled = 0;
+        while filled < length {
+            let ev = {
+                let rh = guard.as_mut().expect("read half present");
+                tokio::select! {
+                    biased;
+                    _ = inner.control.notify.notified() => HalfEv::Control,
+                    r = rh.read(&mut buf[filled..]) => HalfEv::Read(r),
+                }
+            };
+            match ev {
+                HalfEv::Control => {
+                    let rh = guard.take().expect("read half present");
+                    let back =
+                        service_control_requests(rh, &inner.write_half, &inner.control).await;
+                    *guard = Some(back);
+                }
+                HalfEv::Read(r) => {
+                    let m = r?;
+                    if m == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "connection closed",
+                        ));
+                    }
+                    filled += m;
+                }
+                HalfEv::Shutdown => unreachable!("recv does not select on shutdown"),
+            }
+        }
+        inner.counters.record_recv(length as u64);
+        Ok(buf)
     }
 }
 
@@ -1272,6 +1600,15 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
     // lock (see `dreamvm_bif_inet::resource::socket_close`). `notify_one`
     // latches so the signal is not lost to a race.
     inner.shutdown.notify_one();
+    // Fail any queued post-handshake control requests: once the halves drop, no
+    // party can reach the `Connection` to service them, so a caller parked on
+    // `tls_socket_control` would otherwise hang. Draining here replies `closed`.
+    {
+        let mut rx = inner.control.rx.lock().await;
+        while let Ok(req) = rx.try_recv() {
+            let _ = req.reply.send(ControlOutcome::Err("closed"));
+        }
+    }
     // Shut down the write half to emit close_notify, then take both halves so
     // the underlying stream drops (closing the TCP fd). This is the
     // deterministic drop-hook path; an implicit drop of the last `Arc` clone of
