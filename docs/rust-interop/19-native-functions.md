@@ -1,0 +1,256 @@
+# Write Rust functions that BEAM code can call
+
+You can expose Rust as ordinary `module:function/arity` calls in Erlang,
+Elixir, or Gleam. Choose one of two authoring doors:
+
+| Door | Start here when | Rust dependency |
+| --- | --- | --- |
+| DREAM-native | You control the Rust source and want DREAM's typed codec, resources, call context, and scheduling choices | `dreamvm-native` |
+| Rustler compatibility | You already have a high-level Rustler 0.37 crate and its source stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
+
+Both doors compile the Rust crate into the application executable. DREAM does
+not dynamically load its `.so`.
+
+## Start with the checked examples
+
+The [native-extension example](../../examples/native-extension/) is the
+DREAM-native path. It gives BEAM code a typed Rust resource and reads the live
+OTP application environment. From the repository root, check it with:
+
+```console
+cargo xtask check-native-extension
+```
+
+The [ported-NIF example](../../examples/ported-nif/) runs one checked Rustler
+source file on stock BEAM and through DREAM's compatibility shim, then compares
+both with a hand-written DREAM port:
+
+```console
+just ported-nif
+```
+
+Use the first example to learn DREAM's full native API. Use the second to
+decide whether an existing Rustler crate fits the shim or needs a port.
+
+## Door A: write a DREAM-native function
+
+A native crate depends on the `dreamvm-native` facade. DREAM calls a
+runtime-implemented BEAM call a BIF, or built-in function. Name its BEAM module
+once with `bif_module!`, then mark each callable function with `#[bif]`:
+
+```rust
+use dreamvm_native::bif::{bif, bif_module};
+
+bif_module!("native_math");
+
+#[bif]
+fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
+    values
+        .into_iter()
+        .map(|value| value.saturating_mul(factor))
+        .collect()
+}
+
+#[bif(cost = "len(arg1) / 16 + 1")]
+fn checksum(binary: &[u8]) -> u64 {
+    binary.iter().fold(0_u64, |sum, byte| {
+        sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
+    })
+}
+```
+
+The bodies and signatures are taken from the checked ported-NIF implementation;
+the module-once form is also compile-pass checked. DREAM derives each BEAM
+function name from the Rust identifier and derives its arity from the typed
+parameters. Write `name` or `arity` only when overriding or asserting those
+derived values.
+
+BEAM code calls the functions normally:
+
+```erlang
+[6, 0, -8] = native_math:scale([-3, 0, 4], -2),
+1410 = native_math:checksum(<<0, 1, 2, 255>>).
+```
+
+Add the native crate to the application's assembly manifest so its
+registrations are linked into the executable. [Building a mixed
+application](07-assembly.md#link-native-rust-crates) covers path, registry, and
+Git crate entries.
+
+### Use typed values and resources
+
+`#[bif]` decodes arguments and encodes the return value through DREAM's normal
+term codec. Scalars, strings, lists, tuples, maps, binaries, pids, references,
+and derived application types can appear directly in the signature. A decode
+failure raises `badarg` before the body runs. Return `Result<T, Exception>` when
+the body needs to raise a specific BEAM exception.
+
+A Rust resource gives BEAM an opaque, reference-counted handle to Rust state.
+This shape is condensed from the checked native-extension example:
+
+```rust
+use dreamvm_native::resources::{Resource, resource};
+
+#[resource(name = "native_counter")]
+struct Counter {
+    value: u64,
+}
+
+#[bif]
+fn new(initial: u64) -> Resource<Counter> {
+    Resource::new(Counter { value: initial })
+}
+```
+
+The corresponding BEAM term is opaque:
+
+```erlang
+Counter = native_math:new(0).
+```
+
+Pass that term back to another typed BIF to reach the same Rust allocation.
+DREAM resources are local handles; they cannot cross Erlang distribution.
+See [Terms and the codec](02-terms-and-codec.md) for derived types and wire
+shapes.
+
+### Borrow only for the duration of a normal call
+
+Borrowed `&[u8]` and `&str` arguments can refer directly to the incoming BEAM
+term. Rust's lifetime checker keeps that view inside the call. Use `Bytes`,
+`String`, another owned codec type, or `OwnedTerm` when data must move into a
+dirty worker, trap, or process.
+
+An environment-aware BIF can set `wants_env = true` and take
+`&mut dyn EnvOps` first. That context provides short, non-suspending VM effects.
+It does not make blocking or waiting safe inside a normal BIF. See
+[Environment and suspension](03-env-and-suspend.md) for the call-context rules.
+
+## Door B: keep supported Rustler source
+
+Rustler calls a native function a NIF. For a high-level Rustler 0.37 crate, set
+`rustler_shim = true` on its native crate entry:
+
+```toml
+[runtime]
+profile = "elixir"
+
+[[beam_projects]]
+kind = "mix"
+
+[native]
+crates = [
+  { name = "ported-nif-rustler", path = "native/rustler", rustler_shim = true },
+]
+```
+
+The generated Cargo project patches that crate's `rustler` dependency to
+DREAM's shim. Source inside the supported subset keeps its Rustler declarations:
+
+```rust
+use rustler::Binary;
+
+#[rustler::nif]
+fn checksum(binary: Binary<'_>) -> u64 {
+    binary.iter().fold(0_u64, |sum, byte| {
+        sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
+    })
+}
+
+rustler::init!("Elixir.PortedNif.Native");
+```
+
+The existing Elixir wrapper calls the function in the usual way:
+
+```elixir
+1410 = PortedNif.Native.checksum(<<0, 1, 2, 255>>)
+```
+
+The current subset includes:
+
+- `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
+  `DirtyCpu`, and `DirtyIo` scheduling;
+- primitive, string, vector, tuple, big-integer, binary, atom, local-pid, and
+  reference arguments and returns; and
+- the checked `NifResult` success, returned-atom, and raised-error paths.
+
+Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
+stock-BEAM test as the reference and run the same calls through DREAM. The
+ported-NIF check compares the resulting Erlang external term format (ETF)
+corpus byte for byte; extend that corpus when adopting another supported type
+or return path.
+
+### Know the current Rustler limits
+
+Rustler resources and `ResourceArc`, call-scoped `Env` operations including
+`rustler::schedule::consume_timeslice`, and custom `Encoder`/`Decoder` codecs
+and derives are not supported by the shim today. They are unfinished
+compatibility work. A crate that uses them currently needs a DREAM-native port.
+
+An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
+wrapper ignores its synthesized token, so the Rustler body runs to completion
+as it does on stock BEAM. A hand-written DREAM dirty BIF may instead accept and
+cooperatively check `CancelToken`.
+
+DREAM permanently declines these compatibility shapes:
+
+- the general C `erl_nif` ABI and dynamic `.so` loading;
+- handleless `OwnedEnv` and arbitrary-thread send patterns; and
+- retrofitting DREAM cancellation into an unchanged Rustler dirty body.
+
+Port those designs to DREAM-native functions or processes, or place the native
+component behind a separate OS-process boundary.
+
+## Understand what BEAM is calling
+
+A NIF is a native function exposed through the Erlang NIF convention. A BIF is
+a function implemented by the runtime. DREAM's `#[bif]` is the common linked
+registration surface: DREAM-native authors use it directly, while the Rustler
+shim lowers supported `#[rustler::nif]` declarations to it. BEAM callers still
+see an ordinary module, function, and arity.
+
+The call belongs to the calling BEAM process. A normal function body runs on
+that process's scheduler thread and does not gain a new pid, mailbox, failure
+boundary, or supervision policy. That is why a native call fits short work but
+is not a substitute for a stateful service.
+
+## Account for reductions and keep normal work bounded
+
+Reductions are the scheduler's cooperative work budget. DREAM charges the
+calling process for a BIF so other runnable processes get opportunities to run.
+The charge is accounting, not preemption: reaching the budget does not stop a
+Rust function in the middle of its body.
+
+Current `#[bif]` cost behavior is exact:
+
+- Omitting `cost` charges `1`.
+- `cost = 5` or `cost = SOME_U32_CONST` declares a constant cost.
+- A string expression such as `cost = "len(arg1) / 16 + 1"` declares a dynamic
+  cost. `len(argN)` observes the live term: list cells, binary bytes, tuple
+  arity, or map entries. Other term shapes contribute `1`. The DSL supports
+  non-negative integers, `+`, `-`, `*`, `/`, parentheses, and `len(argN)`.
+- An explicit constant or dynamic expression is authoritative. Base it on the
+  operation's source-defined accounting or its algorithmic work rather than a
+  guess.
+
+There is no automatic cost-calibration or overlay command today. Measurements
+can inform a review, but no suggestion silently changes an explicit cost or a
+Rustler function's scheduling semantics. In particular, a guessed BIF cost is
+not a replacement for Rustler's unsupported `consume_timeslice`: that call asks
+whether the NIF should return soon.
+
+Cost metadata never makes an unbounded normal body safe. Choose the execution
+shape from the work:
+
+| Shape | Use it for |
+| --- | --- |
+| Normal BIF | Short, bounded, non-blocking work that finishes in the current call |
+| Dirty CPU or I/O BIF | One bounded call that must leave the scheduler thread; DREAM-native dirty functions use owned inputs and cooperative cancellation |
+| Trap | Asynchronous continuation where the caller must park and later resume; dirty scheduling uses this machinery, and lower-level runtime integrations can return traps |
+| Native process or typed service | Long-lived work, owned state, a mailbox, backpressure, a separate failure lifecycle, or supervision |
+
+Do not block a scheduler thread while waiting for another process, a condition
+variable, or I/O. For a long-lived async operation, a native process is usually
+clearer than repeatedly offloading dirty calls. [Performance at the Rust and
+BEAM boundary](15-performance.md) explains the measurement and scheduling
+tradeoffs; [Failures and cancellation](05-lifecycle.md) covers the observable
+failure contracts.

@@ -29,10 +29,12 @@ adds the concepts and options needed to adapt it.
 
 ## Write BEAM-callable Rust
 
+- [Choose a native-function authoring path](../rust-interop/19-native-functions.md)
+  for DREAM-native Rust or an existing Rustler crate.
 - [Write a DREAM-native extension](../../examples/native-extension/) when you
   control the Rust source and want DREAM's native API.
-- [Port a Rustler NIF](../../examples/ported-nif/) when you need one Rust source
-  tree to build for both stock BEAM and DREAM.
+- [Check Rustler source compatibility](../../examples/ported-nif/) when you need
+  one supported Rust source tree to build for both stock BEAM and DREAM.
 - Use the [Rust interop cookbook](../rust-interop/cookbook.md) for focused
   process, messaging, and embedding recipes.
 

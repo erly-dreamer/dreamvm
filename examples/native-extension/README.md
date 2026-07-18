@@ -23,6 +23,10 @@ small Erlang caller in
 [`src/native_extension_demo.erl`](src/native_extension_demo.erl) shows the
 terms seen on the other side.
 
+The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
+places this DREAM-native path beside the Rustler compatibility path and
+explains reductions, ownership, and scheduling choices.
+
 ## Run it
 
 Assembly needs a distribution build of `dreamvm` on `PATH` and Rust. DREAM

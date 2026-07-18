@@ -106,7 +106,9 @@ boundary for each operation family.
 `TypedGenServer` is usually the easiest starting point for a service. The three
 `ProcessSpec` constructors create the same kind of process in different
 execution homes. A BIF is different: it runs as part of its BEAM caller and
-does not receive a new pid or mailbox.
+does not receive a new pid or mailbox. [Writing native
+functions](19-native-functions.md) covers the DREAM-native and Rustler
+authoring paths.
 
 ## Choose an example
 
@@ -135,6 +137,8 @@ For mixed Rust and BEAM applications:
 
 For extensions and tests:
 
+- [Native functions](19-native-functions.md) starts with the two checked paths
+  and explains their scheduling and compatibility contracts.
 - [Native extension](../../examples/native-extension/) defines BEAM-callable
   Rust functions and resource-backed state.
 - [Ported NIF](../../examples/ported-nif/) keeps an Elixir NIF wrapper intact,
@@ -153,6 +157,7 @@ Every example above uses the public SDK and has automated coverage.
 - [Messaging](04-messaging.md)
 - [Failures and cancellation](05-lifecycle.md)
 - [Calling BEAM from Rust](06-imports.md)
+- [Writing native functions](19-native-functions.md)
 - [Rust process recipes](cookbook.md)
 - [Performance at the boundary](15-performance.md)
 - [Known limitations](../known-limitations.md)

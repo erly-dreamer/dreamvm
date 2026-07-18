@@ -31,8 +31,9 @@ task requires.
 
 - [Environment and suspension](../rust-interop/03-env-and-suspend.md) explains
   how a BEAM call gives Rust access to VM services and asynchronous work.
-- [The ported NIF example](../../examples/ported-nif/) demonstrates the checked
-  common Rustler path alongside a DREAM-native implementation.
+- [Native functions from Rust or Rustler](../rust-interop/19-native-functions.md)
+  explains the two authoring doors, typed boundary, scheduler budget, and
+  compatibility limits.
 - [Performance and scheduling](../rust-interop/15-performance.md) explains the
   scheduler consequences of work that crosses the native boundary.
 

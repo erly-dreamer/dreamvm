@@ -95,6 +95,11 @@ running VM; `Rejected` retains the typed `AtomTableError` when the name cannot
 be admitted. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
 failures become the BEAM `system_limit` exception.
 
+When a short Rust operation should be callable directly from BEAM, follow
+[Writing native functions](19-native-functions.md). It introduces the
+`dreamvm-native` BIF surface, typed resources, reductions, and the alternative
+Rustler compatibility path.
+
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
 request, a typed cast, and an automated test.
 
@@ -361,4 +366,5 @@ upgrade strategy.
 - [Embedding DREAM](14-embedding.md)
 - [Building a mixed application](07-assembly.md)
 - [Calling BEAM from Rust](06-imports.md)
+- [Writing native functions](19-native-functions.md)
 - [Performance at the boundary](15-performance.md)

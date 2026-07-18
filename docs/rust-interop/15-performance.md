@@ -29,6 +29,9 @@ Batching can help a chatty protocol when it preserves the required failure and
 latency behavior. Prefer a request that carries a useful unit of work over many
 requests that each move one field, byte, or counter.
 
+For the authoring APIs and exact reduction-cost syntax, start with [Writing
+native functions](19-native-functions.md).
+
 ## Inline work
 
 A synchronous BIF runs on the calling process's scheduler thread. Keep it

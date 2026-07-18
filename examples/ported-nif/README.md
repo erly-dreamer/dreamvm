@@ -15,6 +15,10 @@ pids, and references):
 All three produce byte-identical corpus ETF. This proves the source exercised
 here, not compatibility with every Rustler API.
 
+The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
+uses this fixture as the Rustler door and explains when to keep the shim path
+or choose the DREAM-native door.
+
 Start with these files:
 
 - [`lib/ported_nif/native.ex`](lib/ported_nif/native.ex) is the unchanged

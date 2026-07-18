@@ -245,12 +245,16 @@ hand-written DREAM implementation against the same corpus. Review [Known
 limitations](../known-limitations.md) before porting an application that
 depends on native extensions, distribution, or deep runtime inspection.
 
+[Writing native functions](19-native-functions.md) shows both authoring doors,
+including the `rustler_shim = true` manifest, supported Rustler subset, typed
+DREAM-native alternative, and scheduler-cost rules.
+
 ## Continue from here
 
 - [Testing Erlang and Rust together](../../examples/interop-testing/)
 - [Erlang and Rust in one executable](../../examples/erlang-interop/)
 - [Supervised counter](../../examples/supervised-counter/)
-- [Port a Rustler NIF](../../examples/ported-nif/)
+- [Write native functions or use the Rustler shim](19-native-functions.md)
 - [Messaging](04-messaging.md)
 - [Calling Erlang and Elixir from Rust](06-imports.md)
 - [Failures and cancellation](05-lifecycle.md)
