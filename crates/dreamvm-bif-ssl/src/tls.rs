@@ -75,12 +75,13 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ControlOp, ControlOutcome, CountedTcp, CountingStream, ExportItem, ShutdownHow, SniFunState,
-    SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
-    bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
-    socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
-    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
-    tls_socket_close, tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
+    CompletionParts, ConnectedSocket, ControlOp, ControlOutcome, CountedTcp, CountingStream,
+    ExportItem, HandshakeConfig, PausedHandshake, ShutdownHow, SniFunState, SocketCounters,
+    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, bytes_to_charlist,
+    socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
+    socket_set_keepalive, socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf,
+    spawn_tls_socket_reader, tls_listener_close, tls_socket_close, tls_socket_control,
+    tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::{trap_io, trap_io_build};
@@ -977,7 +978,21 @@ fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsL
     current_or_standalone_tls_registry().listener(key)
 }
 
+/// Look up a *connected* TLS socket by `rref`. A socket still paused in a staged
+/// handshake (post-`transport_accept`, pre-`handshake`) is deliberately NOT
+/// returned here, so every connected-socket BIF (recv/send/getopts/close/...)
+/// treats it as "not a connected socket" -- its OTP-appropriate error path --
+/// and the connected-only `TlsSocketState` accessors never see a paused socket.
+/// The staged-handshake BIFs use [`lookup_tls_socket_any`].
 fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
+    lookup_tls_socket_any(rref)
+        .filter(|res| res.with_value(|ss| ss.is_connected()).unwrap_or(false))
+}
+
+/// Look up a TLS socket by `rref` regardless of lifecycle (handshaking or
+/// connected). Only the staged-handshake BIFs (`handshake/*`,
+/// `handshake_continue/*`, `handshake_cancel/1`) need the paused arm.
+fn lookup_tls_socket_any(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_tls_registry().socket(key)
 }
@@ -2084,60 +2099,6 @@ fn resolve_sni_config(
     }
 }
 
-/// Accept a TCP connection and drive the TLS handshake through a dynamic
-/// `{sni_fun, F}`: pause at the ClientHello, apply `F(SNIHostname)` on the VM
-/// via the native-callback `handle`, build the per-SNI `ServerConfig`, resume.
-///
-/// All awaits run on the accept trap's tokio task, OFF the scheduler thread:
-/// the `handle.apply_fun` await parks on a one-shot the scheduler fulfils when
-/// the transient applier (running `F` under `catch`) exits -- no scheduler
-/// thread blocks (ADR 0012 amendment / resilience discipline).
-///
-/// OTP: `ssl:transport_accept/1` + `ssl_gen_statem:update_ssl_options_from_sni/2`.
-pub async fn tls_listener_accept_sni(
-    cell: &TlsListenerCell,
-    sni: &SniFunState,
-    handle: &NativeCallbackHandle,
-    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
-    // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
-    let listener_arc = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let listener = listener_arc.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotConnected, "listener is closed")
-    })?;
-
-    let (tcp_stream, peer_addr) = listener.accept().await?;
-
-    // Pause the handshake at the parsed ClientHello (a normal tokio await). Wrap
-    // the raw TCP stream so every encrypted wire byte feeds the node-wide
-    // `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
-    let lazy = LazyConfigAcceptor::new(
-        rustls::server::Acceptor::default(),
-        CountingStream::new(tcp_stream, io_accounting),
-    );
-    tokio::pin!(lazy);
-    let start = lazy.as_mut().await?;
-    let server_name: Option<String> = start.client_hello().server_name().map(|s| s.to_string());
-
-    let config: Arc<ServerConfig> = match server_name {
-        // No SNI in the ClientHello: OTP does not call sni_fun; use the default.
-        None => Arc::clone(&sni.default_config),
-        Some(name) => {
-            // Apply F(SNIHostname) on the VM and await the outcome off-slot.
-            let arg = etf_charlist(&name);
-            let outcome = handle
-                .apply_fun(sni.fun.clone(), vec![arg])
-                .await
-                .map_err(|e| sni_io_err(&format!("sni_fun apply failed: {e}")))?;
-            resolve_sni_config(&outcome, sni)?
-        }
-    };
-
-    // Resume: complete the TLS handshake with the chosen config.
-    let tls_stream = start.into_stream(config).await?;
-    Ok((tls_stream, peer_addr))
-}
-
 /// Build a `rustls::ServerConfig` with SNI-based certificate dispatch.
 ///
 /// Called by `bif_listen_2` when `{sni_hosts, [{HostName, HostOpts}]}` is
@@ -2703,6 +2664,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     let listener_state = TlsListenerState::new(
         listener,
         acceptor,
+        Arc::clone(&config_arc),
         owner,
         binary_mode,
         listen_active,
@@ -3015,12 +2977,15 @@ fn sockname_term(addr: SocketAddr) -> Term {
 
 /// `ssl:transport_accept(ListenSocket) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// Accept the TCP connection and drive the TLS handshake.
+/// `ssl:transport_accept(ListenSocket) -> {ok, HsSocket} | {error, Reason}`
 ///
-/// OTP splits this into `transport_accept/1` (TCP accept) followed by
-/// `handshake/1` (TLS handshake). DREAM currently completes both phases in
-/// this trapped operation and keeps `handshake/1,2,3` as completed-socket
-/// validation and option application.
+/// Accept a TCP connection and pause at the parsed ClientHello (the OTP-faithful
+/// un-fold: `transport_accept` no longer completes the TLS handshake). The
+/// returned handle is a *handshaking* socket; `ssl:handshake/1,2,3` drives it to
+/// completion (or, after a `{handshake, hello}` pause, `handshake_continue/2,3`;
+/// `handshake_cancel/1` aborts it). Reading the ClientHello here (rather than in
+/// `handshake` as OTP does) lets `{handshake, hello}` report the parsed
+/// extensions with no further round trip.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 100)]
@@ -3029,96 +2994,298 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
         ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
     };
+    staged_transport_accept(&rref, None)
+}
 
-    let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, io_accounting, listener_binary_mode, listen_active, sni_state) =
-        listener_res
-            .with_value(|ls| {
-                let (cell, acceptor, io_accounting) = ls.clone_inner();
-                (
-                    cell,
-                    acceptor,
-                    io_accounting,
-                    ls.binary_mode(),
-                    ls.listen_active(),
-                    ls.sni_fun(),
-                )
-            })
-            .map_err(|_| badarg())?;
+/// Shared staged (TCP accept + ClientHello pause) implementation for
+/// `transport_accept/1,2`. `timeout_ms` bounds the accept + ClientHello read;
+/// `None` is `infinity`. On success it registers a *paused* socket and returns
+/// `{ok, HsSocket}`.
+fn staged_transport_accept(
+    rref: &dreamvm_term::ResourceRef,
+    timeout_ms: Option<u64>,
+) -> Result<NativeOutcome, Exception> {
+    let (cell, io_accounting, listener_binary_mode, listen_active, hs_config) =
+        capture_accept_state(rref)?;
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
     let owner = async_bif::owning_pid_attribution();
     let tls_registry = current_or_standalone_tls_registry();
-    // Grab the native-callback handle on-slot (the per-slot thread-local) so the
-    // dynamic `sni_fun` accept path can apply the fun on the VM from the trap
-    // task. `None` off-slot -> the static accept path (a listener carrying a
-    // `sni_fun` is only ever created on-slot with a handle installed).
-    let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
-    // K1: trap via NativeOutcome::Trap (the TCP accept + TLS handshake is the
+    // K1: trap via NativeOutcome::Trap (the TCP accept + ClientHello read is the
     // multi-round-trip wait that would otherwise wedge the scheduler). The
-    // driver task registers the new TLS socket + builds the result on
-    // completion. Shares the inet trap helper.
+    // driver task registers the paused socket and returns its handle.
     trap_io(async move {
-        // Dynamic `{sni_fun, F}` -> LazyConfigAcceptor + per-ClientHello VM
-        // callback; otherwise the static single-config accept.
-        let accept_result = match (sni_state, native_handle) {
-            (Some(sni), Some(handle)) => {
-                tls_listener_accept_sni(&cell, &sni, &handle, Arc::clone(&io_accounting)).await
+        let accepted = match timeout_ms {
+            None => accept_to_paused(&cell, Arc::clone(&io_accounting)).await,
+            Some(ms) => {
+                let duration = std::time::Duration::from_millis(ms);
+                match tokio::time::timeout(
+                    duration,
+                    accept_to_paused(&cell, Arc::clone(&io_accounting)),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                }
             }
-            _ => tls_listener_accept(&cell, &acceptor, Arc::clone(&io_accounting)).await,
         };
-        match accept_result {
-            Ok((tls_stream, peer_addr)) => {
-                // Extract the peer certificate DER bytes from the handshake state.
+        match accepted {
+            Ok((start, peer_addr)) => {
+                let paused = PausedHandshake {
+                    start: Some(start),
+                    peer_addr,
+                    config: hs_config,
+                    binary_mode: listener_binary_mode,
+                    listen_active,
+                    owner,
+                };
+                let (_key, rref) = register_tls_socket(
+                    &tls_registry,
+                    Resource::new_unregistered(TlsSocketState::new_paused(paused)),
+                );
+                ok_tuple(Term::resource(rref))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            // A TCP-accept / ClientHello-read failure (a bare transport drop)
+            // falls back to `closed`, matching OTP's `transport_accept` error
+            // shape. OTP: `lib/ssl/src/tls_socket.erl` accept path.
+            Err(e) => handshake_error_tuple(&e),
+        }
+    })
+}
+
+/// Snapshot the listener state a staged accept needs, on the scheduler slot:
+/// the listener cell, io-accounting, inherited `binary`/`{active,_}` modes, and
+/// the [`HandshakeConfig`] to complete an accepted handshake with (static
+/// single-cert / `sni_hosts`, or a dynamic `sni_fun`). `badarg` if the term is
+/// not a live TLS listener.
+fn capture_accept_state(
+    rref: &dreamvm_term::ResourceRef,
+) -> Result<
+    (
+        TlsListenerCell,
+        Arc<dreamvm_resources::io_accounting::IoAccounting>,
+        bool,
+        ActiveMode,
+        HandshakeConfig,
+    ),
+    Exception,
+> {
+    let listener_res = lookup_tls_listener(rref).ok_or_else(badarg)?;
+    listener_res
+        .with_value(|ls| {
+            let (cell, _acceptor, io_accounting) = ls.clone_inner();
+            let hs_config = match ls.sni_fun() {
+                Some(sni) => HandshakeConfig::SniFun(sni),
+                None => HandshakeConfig::Static(ls.config()),
+            };
+            (
+                cell,
+                io_accounting,
+                ls.binary_mode(),
+                ls.listen_active(),
+                hs_config,
+            )
+        })
+        .map_err(|_| badarg())
+}
+
+/// Accept a TCP connection off `cell` and drive a `LazyConfigAcceptor` up to the
+/// parsed ClientHello, returning the paused [`StartHandshake`] and peer address.
+///
+/// The raw TCP stream is wrapped in a [`CountingStream`] so every encrypted wire
+/// byte (handshake + records) feeds the node-wide `statistics(io)` aggregate,
+/// matching C BEAM's `inet_drv` count. The `std::sync::Mutex` on the listener
+/// cell is never held across an `.await`.
+async fn accept_to_paused(
+    cell: &TlsListenerCell,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+) -> Result<(tokio_rustls::server::StartHandshake<CountedTcp>, SocketAddr), std::io::Error> {
+    let listener_arc: Option<Arc<TcpListener>> =
+        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let listener = listener_arc.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "listener is closed")
+    })?;
+
+    let (tcp_stream, peer_addr) = listener.accept().await?;
+    let lazy = LazyConfigAcceptor::new(
+        rustls::server::Acceptor::default(),
+        CountingStream::new(tcp_stream, io_accounting),
+    );
+    tokio::pin!(lazy);
+    let start = lazy.as_mut().await?;
+    Ok((start, peer_addr))
+}
+
+/// Drive a paused [`StartHandshake`] to a completed `ServerTlsStream`.
+///
+/// For a static listener this is `into_stream(config)`. For a dynamic
+/// `{sni_fun, F}` listener it first reads the SNI from the parsed ClientHello,
+/// applies `F(SNIHostname)` on the VM through the on-slot native-callback
+/// `handle` (awaited off-slot), and resolves the per-SNI config -- the same
+/// decision OTP makes in `ssl_gen_statem:update_ssl_options_from_sni/2`, now run
+/// at handshake-completion time rather than folded into `transport_accept`.
+async fn drive_handshake_completion(
+    start: tokio_rustls::server::StartHandshake<CountedTcp>,
+    config: HandshakeConfig,
+    native_handle: Option<NativeCallbackHandle>,
+) -> Result<ServerTlsStream<CountedTcp>, std::io::Error> {
+    let cfg: Arc<ServerConfig> = match config {
+        HandshakeConfig::Static(cfg) => cfg,
+        HandshakeConfig::SniFun(sni) => {
+            // `server_name()` borrows `start`; take an owned copy before the move
+            // into `into_stream`.
+            let server_name = start.client_hello().server_name().map(|n| n.to_string());
+            match server_name {
+                // No SNI in the ClientHello: OTP does not call sni_fun -> default.
+                None => Arc::clone(&sni.default_config),
+                Some(name) => {
+                    let handle = native_handle.ok_or_else(|| {
+                        sni_io_err("sni_fun completion requires an on-slot native-callback handle")
+                    })?;
+                    let arg = etf_charlist(&name);
+                    let outcome = handle
+                        .apply_fun(sni.fun.clone(), vec![arg])
+                        .await
+                        .map_err(|e| sni_io_err(&format!("sni_fun apply failed: {e}")))?;
+                    resolve_sni_config(&outcome, &sni)?
+                }
+            }
+        }
+    };
+    start.into_stream(cfg).await
+}
+
+/// Accept a TCP connection and drive the TLS handshake to completion in one
+/// operation -- the deprecated combined `ssl:accept/1,2` semantics (OTP's
+/// `transport_accept` + `handshake`).
+async fn accept_and_complete(
+    cell: TlsListenerCell,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    config: HandshakeConfig,
+    native_handle: Option<NativeCallbackHandle>,
+) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
+    let (start, peer_addr) = accept_to_paused(&cell, io_accounting).await?;
+    let tls_stream = drive_handshake_completion(start, config, native_handle).await?;
+    Ok((tls_stream, peer_addr))
+}
+
+/// Full accept + `sni_fun`-driven handshake in one call.
+///
+/// Retained as the scheduler integration test's end-to-end entry point
+/// (`dreamvm-sched/tests/sni_fun_dynamic.rs`); the production accept path is the
+/// un-folded staged flow (`accept_to_paused` in `transport_accept`, then
+/// `drive_handshake_completion` in `handshake/*`). Both share the same
+/// `LazyConfigAcceptor` pause and `sni_fun` resolution.
+pub async fn tls_listener_accept_sni(
+    cell: &TlsListenerCell,
+    sni: &SniFunState,
+    handle: &NativeCallbackHandle,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
+    let (start, peer_addr) = accept_to_paused(cell, io_accounting).await?;
+    let tls_stream = drive_handshake_completion(
+        start,
+        HandshakeConfig::SniFun(sni.clone()),
+        Some(handle.clone()),
+    )
+    .await?;
+    Ok((tls_stream, peer_addr))
+}
+
+/// Complete the paused staged handshake at `rref`: run the handshake to
+/// completion (resolving a dynamic `sni_fun` config), swap the resource in place
+/// to `Connected`, and return `{ok, HsSocket}` -- the SAME handle, so the `rref`
+/// recv/send/close look up stays stable across the pause->connect transition.
+///
+/// A term that is already a connected socket is OTP's `handshake` passthrough
+/// (`{ok, Socket}`); a non-socket term is `badarg`. `binary_override` applies a
+/// `{mode, _}` / `binary` / `list` directive from a `handshake/2,3` options list
+/// to the completed socket's payload mode (`None` inherits the listener's mode).
+fn complete_handshake_trap(
+    rref: dreamvm_term::ResourceRef,
+    binary_override: Option<bool>,
+) -> Result<NativeOutcome, Exception> {
+    let res = lookup_tls_socket_any(&rref).ok_or_else(badarg)?;
+    let parts = match res.with_value_mut(|ss| ss.take_for_completion()) {
+        Ok(Some(parts)) => parts,
+        // `None`: already connected (OTP passthrough) or a completion already in
+        // flight (lost race). A connected socket returns `{ok, Socket}`, honouring
+        // a `{mode, _}` directive against the live socket (matching a
+        // `handshake/2,3` options list applied to an established connection); an
+        // in-flight one is not yet connected -> honest `closed`.
+        Ok(None) => {
+            let connected = res.with_value(|ss| ss.is_connected()).unwrap_or(false);
+            return if connected {
+                if let Some(binary) = binary_override {
+                    let _ = res.with_value(|ss| ss.set_binary_mode(binary));
+                }
+                Ok(NativeOutcome::Return(ok_tuple(Term::resource(rref))))
+            } else {
+                Ok(NativeOutcome::Return(error_tuple(atom_term("closed"))))
+            };
+        }
+        Err(_) => return Err(badarg()),
+    };
+
+    // Grab the native-callback handle on-slot (per-slot thread-local) for a
+    // dynamic `sni_fun` completion; `None` off-slot / for a static listener.
+    let native_handle = dreamvm_node_substrate::current_native_callback_handle();
+    let CompletionParts {
+        start,
+        peer_addr,
+        config,
+        binary_mode,
+        listen_active,
+        owner,
+    } = parts;
+    let binary_mode = binary_override.unwrap_or(binary_mode);
+
+    trap_io(async move {
+        match drive_handshake_completion(start, config, native_handle).await {
+            Ok(tls_stream) => {
                 let peer_cert_der = tls_stream
                     .get_ref()
                     .1
                     .peer_certificates()
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
-
-                let state = TlsSocketState::new(
-                    tls_stream,
-                    peer_addr,
-                    peer_cert_der,
-                    owner,
-                    listener_binary_mode,
-                );
-                // Inherit the listener's `{active, _}`: park it so the
-                // scheduler arms the accepted socket's reader on trap resume (the
-                // same `set_pending_active` + `arm_pending_connect_active` seam
-                // the connect path uses -- the trap task runs on a tokio worker
-                // with no installed socket-delivery registry, so it cannot arm
-                // here). A passive listener leaves it parked-None -> recv-driven.
+                let connected =
+                    ConnectedSocket::new(tls_stream, peer_addr, peer_cert_der, owner, binary_mode);
+                // Inherit the listener's `{active, _}`: park it so the scheduler
+                // arms the reader on trap resume (the trap task runs on a tokio
+                // worker with no installed socket-delivery registry).
                 if listen_active.is_active() {
-                    state.set_pending_active(listen_active);
+                    connected.set_pending_active(listen_active);
                 }
-                let (_key, rref) =
-                    register_tls_socket(&tls_registry, Resource::new_unregistered(state));
+                // Swap in place -- the resource allocation (and `rref`) is stable.
+                let _ = res.with_value_mut(|ss| ss.install_connected(connected));
                 ok_tuple(Term::resource(rref))
             }
-            // A handshake-phase failure (e.g. the client's cert is rejected
-            // under `{verify, verify_peer}`) surfaces as
-            // `{error, {tls_alert, {Atom, Desc}}}` like OTP's server-side
-            // `ssl:handshake/1`; a bare transport drop falls back to `closed`.
-            // OTP: `lib/ssl/src/ssl_gen_statem.erl` handshake alert path.
+            // A handshake-phase failure (e.g. the client's cert is rejected under
+            // `{verify, verify_peer}`, or a `sni_fun` rejection) surfaces as
+            // `{error, {tls_alert, {Atom, Desc}}}` like OTP's `ssl:handshake/*`;
+            // a bare transport drop falls back to `closed`.
             Err(e) => handshake_error_tuple(&e),
         }
     })
 }
 
-/// `ssl:transport_accept(ListenSocket, Timeout) -> {ok, SslSocket} | {error, Reason}`
+/// `ssl:transport_accept(ListenSocket, Timeout) -> {ok, HsSocket} | {error, Reason}`
 ///
-/// The OTP 21+ accept idiom passes an explicit accept timeout. DREAM collapses
-/// the TCP accept + TLS handshake into one call (see `transport_accept/1`), so
-/// the subsequent `ssl:handshake/2` (negotiate) is a passthrough; the timeout
-/// is applied to the combined accept-then-handshake here, matching the bound
-/// `ssl:accept/2` enforces. This is the arity the inets `httpd` acceptor drives
-/// over a `{socket_type, {ssl, _}}` server (`http_transport:accept/3` ->
-/// `ssl:transport_accept(ListenSocket, Timeout)`); without it the acceptor
-/// loop raises `undef` and never serves a TLS connection.
+/// The OTP 21+ accept idiom passes an explicit accept timeout. Like
+/// `transport_accept/1`, this only accepts the TCP connection and pauses at the
+/// ClientHello (the handshake completes in `ssl:handshake/*`); the timeout
+/// bounds the accept + ClientHello read. This is the arity the inets `httpd`
+/// acceptor drives over a `{socket_type, {ssl, _}}` server
+/// (`http_transport:accept/3` -> `ssl:transport_accept(ListenSocket, Timeout)`);
+/// without it the acceptor loop raises `undef` and never serves a TLS
+/// connection.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 2, cost = 100)]
@@ -3126,67 +3293,80 @@ pub fn bif_transport_accept_2(
     listener_term: Term,
     timeout_term: Term,
 ) -> Result<NativeOutcome, Exception> {
-    bif_accept_2_inner(listener_term, timeout_term)
+    let timeout_ms: Option<u64> = match timeout_term.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u64),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => return Err(function_clause()),
+    };
+    let rref = match listener_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    staged_transport_accept(&rref, timeout_ms)
 }
 
 // ---------------------------------------------------------------------------
 // ssl:handshake/1,2
 // ---------------------------------------------------------------------------
 
-/// `ssl:handshake(Socket) -> {ok, SslSocket} | {error, Reason}`
+/// `ssl:handshake(HsSocket) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// The handshake is already completed inside `transport_accept/1`.
-/// This BIF is a no-op passthrough that returns `{ok, Socket}` unchanged,
-/// matching the shape OTP programs expect.
+/// Drive the paused TLS handshake (from `transport_accept`) to completion and
+/// return the SAME handle, now connected. On an already-connected socket this is
+/// OTP's passthrough `{ok, Socket}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 1, cost = 5)]
-pub fn bif_handshake_1(socket_term: Term) -> Result<Term, Exception> {
-    match socket_term.view() {
-        ReprView::Resource(_) => Ok(ok_tuple(socket_term)),
-        _ => Err(function_clause()),
-    }
+pub fn bif_handshake_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    complete_handshake_trap(rref, None)
 }
 
-/// `ssl:handshake(Socket, OptionsOrTimeout) -> {ok, SslSocket} | {error, Reason}`
+/// `ssl:handshake(HsSocket, OptionsOrTimeout) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// OTP's `handshake/2` second argument is either a `timeout()` (the
-/// already-handshaked `#sslsocket{}` form) or a list of server options (the
-/// `handshake(ListenSocket, SslOptions)` form, equivalent to
-/// `handshake(HsSocket, Options, infinity)`). DREAM completes the TLS handshake
-/// inside `transport_accept/1`, so this BIF only validates the argument, applies
-/// any post-handshake socket options (`active`, `{mode, _}` / `binary` / `list`)
-/// from an options list, and returns `{ok, Socket}`.
+/// OTP's `handshake/2` second argument is either a `timeout()` or a server
+/// options list (equivalent to `handshake(HsSocket, Options, infinity)`). Either
+/// way DREAM drives the paused handshake to completion, honouring a `{mode, _}`
+/// / `binary` / `list` payload directive from an options list. Returns
+/// `{ok, Socket}` (the same handle).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 2, cost = 5)]
-pub fn bif_handshake_2(socket_term: Term, opts_or_timeout: Term) -> Result<Term, Exception> {
-    if !matches!(socket_term.view(), ReprView::Resource(_)) {
-        return Err(function_clause());
-    }
+pub fn bif_handshake_2(
+    socket_term: Term,
+    opts_or_timeout: Term,
+) -> Result<NativeOutcome, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
     match opts_or_timeout.view() {
-        // Timeout form: validated, ignored (handshake already done).
-        ReprView::Int(n) if n >= 0 => Ok(ok_tuple(socket_term)),
-        ReprView::Atom(a) if a.atom().as_str() == "infinity" => Ok(ok_tuple(socket_term)),
+        // Timeout form: validated, ignored (the completion is driven either way).
+        ReprView::Int(n) if n >= 0 => complete_handshake_trap(rref, None),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => complete_handshake_trap(rref, None),
         // Options-list form (incl. `[]`).
         ReprView::Nil | ReprView::Cons(_, _) => {
-            apply_handshake_opts(&socket_term, &opts_or_timeout)?;
-            Ok(ok_tuple(socket_term))
+            let binary_override = parse_mode_opt(&opts_or_timeout);
+            complete_handshake_trap(rref, binary_override)
         }
         _ => Err(function_clause()),
     }
 }
 
-/// `ssl:handshake(Socket, Options, Timeout) -> {ok, SslSocket} | {error, Reason}`
+/// `ssl:handshake(HsSocket, Options, Timeout) -> {ok, SslSocket} | {error, Reason}`
 ///
 /// The OTP 21+ server-side accept idiom: `transport_accept/1` then
-/// `handshake(HsSocket, Options, Timeout)`. DREAM completes the handshake in
-/// `transport_accept/1`, so this validates the args, applies any `active` /
-/// `{mode, _}` socket options from `Options`, and returns `{ok, Socket}`.
+/// `handshake(HsSocket, Options, Timeout)`. Drives the paused handshake to
+/// completion, honouring a `{mode, _}` / `binary` / `list` payload directive.
 ///
-/// (The `{handshake, hello}` `{ok, Socket, Ext}` paused-handshake form is not
-/// supported -- DREAM has no paused-handshake state machine; absent that
-/// option OTP returns the 2-tuple `{ok, Socket}`, which DREAM matches.)
+/// `{active, _}` in a `handshake/2,3` options list is deliberately NOT applied:
+/// OTP builds the connection's emulated socket options from the listener's
+/// option tracker (`tls_socket:get_all_opts`), NOT from the passed options, so
+/// the accepted socket's active mode is the one inherited at accept. A later
+/// `ssl:setopts/2` is the way to change it.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/3`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 3, cost = 5)]
@@ -3194,10 +3374,11 @@ pub fn bif_handshake_3(
     socket_term: Term,
     opts_term: Term,
     timeout_term: Term,
-) -> Result<Term, Exception> {
-    if !matches!(socket_term.view(), ReprView::Resource(_)) {
-        return Err(function_clause());
-    }
+) -> Result<NativeOutcome, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
     // Validate the timeout shape.
     match timeout_term.view() {
         ReprView::Int(n) if n >= 0 => {}
@@ -3208,30 +3389,8 @@ pub fn bif_handshake_3(
     if !matches!(opts_term.view(), ReprView::Nil | ReprView::Cons(_, _)) {
         return Err(function_clause());
     }
-    apply_handshake_opts(&socket_term, &opts_term)?;
-    Ok(ok_tuple(socket_term))
-}
-
-/// Apply the post-handshake socket options OTP honours from a
-/// `handshake/2,3` options list: the payload `{mode, _}` / `binary` / `list`
-/// directive. Other options (config-time TLS parameters) are no-ops
-/// post-handshake, matching OTP's behaviour for a `#sslsocket{}` whose
-/// connection is already established.
-///
-/// `{active, _}` in a `handshake/2,3` options list is deliberately NOT applied:
-/// OTP's `handshake/3` builds the connection's emulated socket options from the
-/// listener's option tracker (`tls_socket:get_all_opts` ->
-/// `emulated_socket_options`, `lib/ssl/src/ssl.erl:2517`), NOT from the passed
-/// options, so the accepted socket's active mode is the one inherited at accept
-/// and a handshake-time `{active, _}` neither arms a passive socket
-/// nor disarms an inherited-active one. Verified against OTP 29.0.1: a passive
-/// listener with `handshake([{active,true}])` stays passive, and an active
-/// listener with `handshake([{active,false}])` then `recv` yields
-/// `{error, einval}` (still active). A later `ssl:setopts/2` is the way to
-/// change it.
-fn apply_handshake_opts(socket_term: &Term, opts_term: &Term) -> Result<(), Exception> {
-    apply_mode_opt(socket_term, opts_term)?;
-    Ok(())
+    let binary_override = parse_mode_opt(&opts_term);
+    complete_handshake_trap(rref, binary_override)
 }
 
 // ---------------------------------------------------------------------------
@@ -3241,19 +3400,24 @@ fn apply_handshake_opts(socket_term: &Term, opts_term: &Term) -> Result<(), Exce
 /// `ssl:accept(ListenSocket) -> {ok, SslSocket} | {error, Reason}`
 ///
 /// Deprecated in OTP >= 21 (replaced by `transport_accept/1` + `handshake/1`),
-/// but still widely called in older Phoenix versions.  Delegates to
-/// `transport_accept/1` for compatibility.
+/// but still widely called in older Phoenix versions. Unlike `transport_accept`,
+/// `accept` is the COMBINED accept-plus-handshake: it accepts the TCP connection
+/// AND drives the TLS handshake to completion, returning a connected socket.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 100)]
 pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
-    bif_transport_accept_1_inner(listener_term)
+    let rref = match listener_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    combined_accept(&rref, None)
 }
 
 /// `ssl:accept(ListenSocket, Timeout) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// Accept with timeout. The timeout is respected at the TCP layer
-/// via tokio's `timeout` wrapper; the TLS handshake is not separately bounded.
+/// Combined accept-plus-handshake with a timeout that bounds the whole
+/// accept-then-handshake operation.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 100)]
@@ -3263,51 +3427,38 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
         _ => return Err(function_clause()),
     };
-
     let rref = match listener_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
     };
+    combined_accept(&rref, timeout_ms)
+}
 
-    let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, io_accounting, listener_binary_mode, listen_active, sni_state) =
-        listener_res
-            .with_value(|ls| {
-                let (cell, acceptor, io_accounting) = ls.clone_inner();
-                (
-                    cell,
-                    acceptor,
-                    io_accounting,
-                    ls.binary_mode(),
-                    ls.listen_active(),
-                    ls.sni_fun(),
-                )
-            })
-            .map_err(|_| badarg())?;
+/// Shared combined accept-plus-handshake for the deprecated `ssl:accept/1,2`:
+/// accept the TCP connection, drive the TLS handshake to completion (resolving a
+/// dynamic `sni_fun` config), register a connected socket, and return
+/// `{ok, SslSocket}`. `timeout_ms` bounds the whole operation.
+fn combined_accept(
+    rref: &dreamvm_term::ResourceRef,
+    timeout_ms: Option<u64>,
+) -> Result<NativeOutcome, Exception> {
+    let (cell, io_accounting, listener_binary_mode, listen_active, hs_config) =
+        capture_accept_state(rref)?;
 
-    // Capture the accepting pid on the scheduler slot (see transport_accept/1).
     let owner = async_bif::owning_pid_attribution();
     let tls_registry = current_or_standalone_tls_registry();
-    // Native-callback handle for the dynamic `sni_fun` path (see transport_accept/1).
+    // Native-callback handle for a dynamic `sni_fun` completion (see
+    // `drive_handshake_completion`). Grabbed on-slot.
     let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
     // K1: trap via NativeOutcome::Trap (timeout applied inside the driver future).
     trap_io(async move {
-        // Static vs dynamic-sni_fun accept, chosen once and reused by both the
-        // bounded and unbounded branch.
-        let accept = || async {
-            match (&sni_state, &native_handle) {
-                (Some(sni), Some(handle)) => {
-                    tls_listener_accept_sni(&cell, sni, handle, Arc::clone(&io_accounting)).await
-                }
-                _ => tls_listener_accept(&cell, &acceptor, Arc::clone(&io_accounting)).await,
-            }
-        };
+        let fut = accept_and_complete(cell, io_accounting, hs_config, native_handle);
         let result = match timeout_ms {
-            None => accept().await,
+            None => fut.await,
             Some(ms) => {
                 let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, accept()).await {
+                match tokio::time::timeout(duration, fut).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
@@ -3328,8 +3479,8 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                     owner,
                     listener_binary_mode,
                 );
-                // Inherit the listener's `{active, _}`; see the
-                // matching park in `bif_transport_accept_1`.
+                // Inherit the listener's `{active, _}`; see the matching park in
+                // `complete_handshake_trap`.
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
@@ -3340,8 +3491,6 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
-            // `ssl:accept/1,2` (deprecated combined accept+handshake) reports
-            // a handshake-phase alert the same as `transport_accept/1`.
             Err(e) => handshake_error_tuple(&e),
         }
     })
@@ -3740,6 +3889,21 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome
 // Owner-EOL cleanup (process exit)
 // ---------------------------------------------------------------------------
 
+/// A TLS socket victim of the owner-EOL sweep, snapshotted under the registry
+/// lock: connected sockets close via their inner halves; staged-handshake
+/// sockets drop the resource to release the raw TCP transport.
+enum SocketVictim {
+    Connected {
+        key: usize,
+        inner: TlsSocketInner,
+        delivery_id: Option<u64>,
+    },
+    Handshaking {
+        key: usize,
+        res: Resource<TlsSocketState>,
+    },
+}
+
 /// Close and deregister every TLS socket and listener owned by `owner`,
 /// returning the number of resources released.
 ///
@@ -3783,17 +3947,30 @@ pub fn close_owned_sockets_for_owner(
     // spawn a fire-and-forget close task for the async close_notify. The
     // process is already dead; there is no caller to resume, so fire-and-forget
     // is the correct shape (no trap_io -- that needs a live process slot).
-    let socket_victims: Vec<(usize, TlsSocketInner, Option<u64>)> = registry
+    let socket_victims: Vec<SocketVictim> = registry
         .sockets
         .lock()
         .expect("tls socket registry poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|ss| {
-                if ss.owner().as_ref() == Some(owner) {
-                    Some((*key, ss.clone_inner(), ss.delivery_id()))
+                if ss.owner().as_ref() != Some(owner) {
+                    return None;
+                }
+                // A connected socket is torn down via its inner halves; a socket
+                // still paused in a staged handshake has no split stream -- drop
+                // the resource (closing the raw TCP transport / `StartHandshake`).
+                if ss.is_connected() {
+                    Some(SocketVictim::Connected {
+                        key: *key,
+                        inner: ss.clone_inner(),
+                        delivery_id: ss.delivery_id(),
+                    })
                 } else {
-                    None
+                    Some(SocketVictim::Handshaking {
+                        key: *key,
+                        res: res.clone(),
+                    })
                 }
             })
             .ok()
@@ -3801,16 +3978,32 @@ pub fn close_owned_sockets_for_owner(
         })
         .collect();
 
-    for (key, inner, delivery_id) in socket_victims {
-        if let Some(id) = delivery_id {
-            socket_delivery::deregister(id);
+    for victim in socket_victims {
+        match victim {
+            SocketVictim::Connected {
+                key,
+                inner,
+                delivery_id,
+            } => {
+                if let Some(id) = delivery_id {
+                    socket_delivery::deregister(id);
+                }
+                registry.remove_socket(key);
+                // Fire-and-forget: the process is dead; we just need the
+                // close_notify to eventually go on the wire. The `inner` Arc
+                // keeps the halves alive until the spawned task finishes.
+                handle.spawn(async move { tls_socket_close(&inner).await });
+                closed += 1;
+            }
+            SocketVictim::Handshaking { key, res } => {
+                registry.remove_socket(key);
+                // Force-close drops the `PausedHandshake` (and its
+                // `StartHandshake`) now, releasing the raw TCP fd rather than
+                // waiting on the last GC-held `ResourceRef`.
+                res.close();
+                closed += 1;
+            }
         }
-        registry.remove_socket(key);
-        // Fire-and-forget: the process is dead; we just need the close_notify
-        // to eventually go on the wire. The `inner` Arc keeps the halves alive
-        // until the spawned task finishes.
-        handle.spawn(async move { tls_socket_close(&inner).await });
-        closed += 1;
     }
 
     // Listeners: same shape, no delivery registration to clear.
@@ -8072,6 +8265,19 @@ mod tests {
     fn t_shutdown_2(socket: Term, how: Term) -> Result<Term, dreamvm_error::Exception> {
         bif_shutdown_2_inner(socket, how).map(term_of)
     }
+    fn t_handshake_1(socket: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_handshake_1_inner(socket).map(term_of)
+    }
+    fn t_handshake_2(socket: Term, opts: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_handshake_2_inner(socket, opts).map(term_of)
+    }
+    fn t_handshake_3(
+        socket: Term,
+        opts: Term,
+        timeout: Term,
+    ) -> Result<Term, dreamvm_error::Exception> {
+        bif_handshake_3_inner(socket, opts, timeout).map(term_of)
+    }
 
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -8644,9 +8850,8 @@ mod tests {
         // 4. Wait for client to signal handshake done.
         ready_rx.recv().expect("client must signal ready");
 
-        // 5. Handshake passthrough (already complete inside accept).
-        let hs_result =
-            bif_handshake_1_inner(server_rref_t.clone()).expect("handshake must not raise");
+        // 5. Handshake passthrough (already complete inside accept/1).
+        let hs_result = t_handshake_1(server_rref_t.clone()).expect("handshake must not raise");
         assert!(
             is_ok_tuple(&hs_result),
             "handshake must return {{ok, SslSocket}}"
@@ -8934,7 +9139,7 @@ mod tests {
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
-        let hs = bif_handshake_3_inner(server_rref_t.clone(), nil(), int(5000))
+        let hs = t_handshake_3(server_rref_t.clone(), nil(), int(5000))
             .expect("handshake/3 must not raise");
         assert!(
             is_ok_tuple(&hs),
@@ -8964,7 +9169,7 @@ mod tests {
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
-        let hs = bif_handshake_3_inner(
+        let hs = t_handshake_3(
             server_rref_t.clone(),
             list(vec![Term::tuple(vec![
                 atom_term("mode"),
@@ -9000,7 +9205,7 @@ mod tests {
         let listener_rref_t = rref_term(&listen_result);
 
         let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
-        let hs = bif_handshake_2_inner(server_rref_t.clone(), nil())
+        let hs = t_handshake_2(server_rref_t.clone(), nil())
             .expect("handshake/2 with [] must not raise");
         assert!(
             is_ok_tuple(&hs),
@@ -9239,7 +9444,7 @@ mod tests {
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
 
-        let hs = bif_handshake_2_inner(server_rref_t.clone(), atom_term("infinity"))
+        let hs = t_handshake_2(server_rref_t.clone(), atom_term("infinity"))
             .expect("handshake/2 must not raise");
         assert!(
             is_ok_tuple(&hs),
@@ -11341,7 +11546,8 @@ mod tests {
         let server_config =
             load_server_config(&cert_path, &key_path, None, &[], &VersionFilter::Both)
                 .expect("server config from self-signed");
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let config_arc = Arc::new(server_config);
+        let acceptor = TlsAcceptor::from(Arc::clone(&config_arc));
 
         let listener = rt()
             .block_on(async {
@@ -11355,6 +11561,7 @@ mod tests {
         let state = Resource::new_unregistered(TlsListenerState::new(
             listener,
             acceptor,
+            config_arc,
             Some(owner),
             true,
             ActiveMode::Passive,
@@ -11454,7 +11661,11 @@ mod tests {
         let NativeOutcome::Trap(mut future) = outcome else {
             panic!("transport_accept must trap in-slot");
         };
-        ready_rx.recv().expect("client handshake ready");
+        // `transport_accept` now PAUSES at the ClientHello (the un-fold): the
+        // trap resolves once the ClientHello is read, WITHOUT completing the
+        // handshake, so the client is still mid-connect here. The handshake is
+        // driven to completion below (proving the same handle transitions
+        // pause->connect in place).
         let accepted = rt.block_on(async {
             loop {
                 let polled = std::future::poll_fn(|cx| {
@@ -11483,6 +11694,16 @@ mod tests {
         );
         set_current_tls_registry(Arc::clone(&vm_a));
         assert!(tls_socket_in_table(&accepted));
+        // Complete the paused handshake on the SAME handle -- the pause->connect
+        // swap keeps the resource identity, so the client's connect finishes.
+        let hs = t_handshake_1(accepted.clone()).expect("handshake completes the paused socket");
+        assert!(is_ok_tuple(&hs), "handshake -> {{ok, Socket}}: {hs:?}");
+        assert_eq!(
+            rref_term(&hs),
+            accepted,
+            "the completed socket is the same handle transport_accept returned"
+        );
+        ready_rx.recv().expect("client handshake ready");
         let _ = t_close_1(accepted);
         let _ = t_close_1(listener);
         drop(data_tx);

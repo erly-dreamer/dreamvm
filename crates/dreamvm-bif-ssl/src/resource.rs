@@ -65,6 +65,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::server::StartHandshake;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
 // ---------------------------------------------------------------------------
@@ -283,6 +284,10 @@ pub struct TlsListenerState {
     /// The TLS acceptor (Arc<ServerConfig> internally). Immutable after
     /// construction; stored separately so `tls_listener_close` never touches it.
     acceptor: TlsAcceptor,
+    /// The shared `ServerConfig` the acceptor was built from. Handed to
+    /// `StartHandshake::into_stream` to complete a staged handshake with the
+    /// listener's certificate (`TlsAcceptor` does not expose its inner config).
+    config: Arc<ServerConfig>,
     /// Local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
     /// The owning process pid -- the process that called `ssl:listen/2`.
@@ -328,6 +333,7 @@ impl TlsListenerState {
     pub fn new(
         listener: TcpListener,
         acceptor: TlsAcceptor,
+        config: Arc<ServerConfig>,
         owner: Option<Pid>,
         binary_mode: bool,
         listen_active: dreamvm_resources::socket_delivery::ActiveMode,
@@ -339,6 +345,7 @@ impl TlsListenerState {
         Self {
             inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
             acceptor,
+            config,
             local_addr,
             owner,
             binary_mode,
@@ -404,6 +411,13 @@ impl TlsListenerState {
         self.owner = Some(owner);
     }
 
+    /// The shared `ServerConfig` for completing a staged handshake accepted off
+    /// this listener (`StartHandshake::into_stream`). Cloned on-slot into the
+    /// paused socket's [`HandshakeConfig::Static`].
+    pub(crate) fn config(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.config)
+    }
+
     /// Clone the inner `TlsListenerCell` and the `TlsAcceptor` for driving
     /// accept or close outside a `Resource::with_value` closure boundary.
     pub(crate) fn clone_inner(
@@ -419,65 +433,6 @@ impl TlsListenerState {
             Arc::clone(&self.io_accounting),
         )
     }
-}
-
-/// Accept a TCP connection and complete the TLS handshake.
-///
-/// Clones the inner `Arc<TcpListener>` and the `TlsAcceptor` under a brief
-/// `std::sync::Mutex` lock, drops the lock, then awaits `accept()` on the
-/// cloned reference. The std mutex is never held across an `.await`.
-///
-/// OTP: `ssl:transport_accept/1` + `ssl:handshake/1` --
-/// `lib/ssl/src/ssl.erl:transport_accept/1` and
-/// `lib/ssl/src/ssl.erl:handshake/1`.
-pub async fn tls_listener_accept(
-    cell: &TlsListenerCell,
-    acceptor: &TlsAcceptor,
-    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
-    // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
-    let listener_arc: Option<Arc<TcpListener>> =
-        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let listener = match listener_arc {
-        Some(l) => l,
-        None => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "listener is closed",
-            ));
-        }
-    };
-
-    // Await the TCP accept outside the lock.
-    let (tcp_stream, peer_addr) = listener.accept().await?;
-    tracing::trace!(
-        target: "dreamvm_bif_ssl::tls_accept",
-        peer = %peer_addr,
-        "tls_accept_tcp_ok",
-    );
-
-    // Drive the TLS handshake outside the listener lock. Wrap the raw TCP
-    // stream so every encrypted wire byte (handshake + records) feeds the
-    // node-wide `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
-    let tls_result = acceptor
-        .accept(CountingStream::new(tcp_stream, io_accounting))
-        .await;
-    match &tls_result {
-        Ok(_) => tracing::trace!(
-            target: "dreamvm_bif_ssl::tls_accept",
-            peer = %peer_addr,
-            "tls_accept_tls_ok",
-        ),
-        Err(e) => tracing::trace!(
-            target: "dreamvm_bif_ssl::tls_accept",
-            peer = %peer_addr,
-            kind = ?e.kind(),
-            error = %e,
-            "tls_accept_tls_err",
-        ),
-    }
-    let tls_stream = tls_result?;
-    Ok((tls_stream, peer_addr))
 }
 
 /// Close the listener synchronously via a cloned `TlsListenerCell`.
@@ -864,11 +819,12 @@ impl SocketCounters {
     }
 }
 
-/// Resource state for a connected TLS socket (server-side or client-side).
+/// The connected-socket arm of a [`TlsSocketState`]: a completed TLS
+/// connection (server-side or client-side).
 ///
 /// OTP: `ssl:send/2`, `ssl:recv/2,3`, `ssl:close/1` --
 /// `lib/ssl/src/ssl.erl`.
-pub struct TlsSocketState {
+pub(crate) struct ConnectedSocket {
     /// Shared, async-lockable socket halves + fd dup. Cheap to clone.
     inner: TlsSocketInner,
     /// Remote address, captured at construction.
@@ -912,12 +868,12 @@ pub struct TlsSocketState {
     pub(crate) counters: Arc<SocketCounters>,
 }
 
-impl TlsSocketState {
-    /// Wrap a server-side `TlsStream` in `TlsSocketState`.
+impl ConnectedSocket {
+    /// Wrap a server-side `TlsStream` in a `ConnectedSocket`.
     ///
-    /// Called by `ssl:transport_accept/1` / `ssl:accept/1,2` after the TLS
-    /// handshake completes. Captures session metadata and the fd dup before
-    /// splitting.
+    /// Called by `ssl:handshake/1,2,3` / `handshake_continue/2,3` (and the
+    /// deprecated `ssl:accept/1,2`) once the TLS handshake completes. Captures
+    /// session metadata and the fd dup before splitting.
     ///
     /// `peer_cert_der` is the DER-encoded client certificate (from
     /// `peer_certificates()` on the rustls state), if the client presented one.
@@ -1137,6 +1093,252 @@ impl TlsSocketState {
         self.inner
             .binary_mode
             .store(binary, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PausedHandshake -- the staged-handshake arm
+// ---------------------------------------------------------------------------
+
+/// How to build the `ServerConfig` that completes a staged handshake.
+///
+/// Captured on-slot at `transport_accept` time. `Clone` so the completing BIF
+/// can lift the config out of the paused state (leaving the paused arm intact
+/// until `into_stream` consumes the `StartHandshake`).
+#[derive(Clone)]
+pub(crate) enum HandshakeConfig {
+    /// A static single-cert / `sni_hosts` listener: complete with this config.
+    Static(Arc<ServerConfig>),
+    /// A dynamic `{sni_fun, F}` listener: apply `F(SNIHostname)` at completion
+    /// to pick the config. The non-`Send` native-callback handle is grabbed
+    /// on-slot by the completing BIF, not stored here.
+    SniFun(SniFunState),
+}
+
+/// A server-side handshake paused at the ClientHello.
+///
+/// `ssl:transport_accept/1,2` accepts the TCP connection and drives a
+/// `LazyConfigAcceptor` up to the parsed ClientHello (`StartHandshake`), then
+/// registers the socket in this state and hands back the handle. The TLS
+/// handshake itself has NOT completed: `ssl:handshake/1,2,3` (or, after a
+/// `{handshake, hello}` pause, `ssl:handshake_continue/2,3`) drives it to
+/// completion via [`StartHandshake::into_stream`]; `ssl:handshake_cancel/1`
+/// drops it (closing the TCP transport).
+///
+/// OTP: `ssl:transport_accept/1` is TCP-only and the TLS handshake happens in
+/// `ssl:handshake/*` (`lib/ssl/src/ssl.erl`); DREAM reads the ClientHello
+/// eagerly in `transport_accept` so `{handshake, hello}` can report the parsed
+/// extensions without a further round trip.
+pub(crate) struct PausedHandshake {
+    /// The rustls staged-handshake state. `Some` while paused; `None` once a
+    /// completion path has taken it by value to run `into_stream`.
+    pub(crate) start: Option<StartHandshake<CountedTcp>>,
+    /// Remote peer address, captured at TCP accept time.
+    pub(crate) peer_addr: SocketAddr,
+    /// The certificate/config source to complete the handshake with.
+    pub(crate) config: HandshakeConfig,
+    /// The `binary` / `list` payload mode inherited from the listener.
+    pub(crate) binary_mode: bool,
+    /// The `{active, _}` mode the completed socket inherits from the listener.
+    pub(crate) listen_active: dreamvm_resources::socket_delivery::ActiveMode,
+    /// The accepting process pid, for the owner-EOL sweep.
+    pub(crate) owner: Option<Pid>,
+}
+
+/// The pieces a completion path moves out of a [`PausedHandshake`] to run the
+/// TLS handshake to completion off-slot.
+pub(crate) struct CompletionParts {
+    pub(crate) start: StartHandshake<CountedTcp>,
+    pub(crate) peer_addr: SocketAddr,
+    pub(crate) config: HandshakeConfig,
+    pub(crate) binary_mode: bool,
+    pub(crate) listen_active: dreamvm_resources::socket_delivery::ActiveMode,
+    pub(crate) owner: Option<Pid>,
+}
+
+// ---------------------------------------------------------------------------
+// TlsSocketState (lifecycle: Handshaking -> Connected)
+// ---------------------------------------------------------------------------
+
+/// Resource state for a server-/client-side TLS socket across its lifecycle.
+///
+/// A handle handed back by `ssl:transport_accept` starts [`Handshaking`]; the
+/// handshake-completion BIFs swap it in place to [`Connected`] WITHOUT changing
+/// the resource identity, so the `T` handle recv/send/close/getopts look up by
+/// `rref` stays stable across the pause->connect transition. A client-side
+/// `ssl:connect` socket is born [`Connected`].
+///
+/// [`Handshaking`]: SocketLifecycle::Handshaking
+/// [`Connected`]: SocketLifecycle::Connected
+pub struct TlsSocketState {
+    lifecycle: SocketLifecycle,
+}
+
+enum SocketLifecycle {
+    /// A staged handshake paused at (or in flight from) the ClientHello. Boxed:
+    /// the `StartHandshake` (rustls `Accepted` state) is large, and this arm is
+    /// short-lived relative to the `Connected` arm every live socket carries.
+    Handshaking(Box<PausedHandshake>),
+    /// A completed TLS connection. Boxed to keep the enum's variants balanced
+    /// (see `Handshaking`).
+    Connected(Box<ConnectedSocket>),
+}
+
+impl TlsSocketState {
+    /// Wrap a completed server-side `TlsStream` (handshake done).
+    pub fn new(
+        stream: ServerTlsStream<CountedTcp>,
+        peer_addr: SocketAddr,
+        peer_cert_der: Option<Vec<u8>>,
+        owner: Option<Pid>,
+        binary_mode: bool,
+    ) -> Self {
+        Self {
+            lifecycle: SocketLifecycle::Connected(Box::new(ConnectedSocket::new(
+                stream,
+                peer_addr,
+                peer_cert_der,
+                owner,
+                binary_mode,
+            ))),
+        }
+    }
+
+    /// Wrap a completed client-side `TlsStream`.
+    pub fn new_client(
+        stream: ClientTlsStream<CountedTcp>,
+        peer_addr: SocketAddr,
+        owner: Option<Pid>,
+        sni_hostname: Option<String>,
+        binary_mode: bool,
+    ) -> Self {
+        Self {
+            lifecycle: SocketLifecycle::Connected(Box::new(ConnectedSocket::new_client(
+                stream,
+                peer_addr,
+                owner,
+                sni_hostname,
+                binary_mode,
+            ))),
+        }
+    }
+
+    /// Wrap a paused (post-`transport_accept`, pre-handshake) socket.
+    pub(crate) fn new_paused(paused: PausedHandshake) -> Self {
+        Self {
+            lifecycle: SocketLifecycle::Handshaking(Box::new(paused)),
+        }
+    }
+
+    /// `true` once the TLS handshake has completed.
+    pub(crate) fn is_connected(&self) -> bool {
+        matches!(self.lifecycle, SocketLifecycle::Connected(_))
+    }
+
+    /// The connected arm. Reached only via `lookup_tls_socket` (which filters
+    /// to connected sockets), so a handshaking socket here is an invariant
+    /// violation.
+    fn connected(&self) -> &ConnectedSocket {
+        match &self.lifecycle {
+            SocketLifecycle::Connected(c) => c,
+            SocketLifecycle::Handshaking(_) => {
+                panic!("connected-only TLS socket accessor reached a handshaking socket")
+            }
+        }
+    }
+
+    /// Move the staged-handshake pieces out for off-slot completion. Leaves the
+    /// arm `Handshaking` with `start = None` so a lost-race second completion
+    /// (or cancel) is a no-op. `None` if already connected or already taken.
+    pub(crate) fn take_for_completion(&mut self) -> Option<CompletionParts> {
+        match &mut self.lifecycle {
+            SocketLifecycle::Handshaking(p) => {
+                let start = p.start.take()?;
+                Some(CompletionParts {
+                    start,
+                    peer_addr: p.peer_addr,
+                    config: p.config.clone(),
+                    binary_mode: p.binary_mode,
+                    listen_active: p.listen_active,
+                    owner: p.owner.clone(),
+                })
+            }
+            SocketLifecycle::Connected(_) => None,
+        }
+    }
+
+    /// Swap the lifecycle to `Connected` after the handshake completed. Keeps
+    /// the resource allocation (and thus the `rref`) stable.
+    pub(crate) fn install_connected(&mut self, connected: ConnectedSocket) {
+        self.lifecycle = SocketLifecycle::Connected(Box::new(connected));
+    }
+
+    /// The current controlling process pid. Defined for both arms so the
+    /// owner-EOL sweep reaps a paused socket owned by a dying process.
+    pub(crate) fn owner(&self) -> Option<Pid> {
+        match &self.lifecycle {
+            SocketLifecycle::Connected(c) => c.owner(),
+            SocketLifecycle::Handshaking(p) => p.owner.clone(),
+        }
+    }
+
+    /// Set the controlling process pid. Only reached for connected sockets
+    /// (`ssl:controlling_process/2` looks the socket up through the
+    /// connected-only `lookup_tls_socket`).
+    pub(crate) fn set_owner(&self, pid: Pid) {
+        self.connected().set_owner(pid);
+    }
+
+    // --- connected-only delegating accessors -------------------------------
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.connected().peer_addr()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.connected().local_addr()
+    }
+
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.connected().alpn_protocol()
+    }
+
+    pub(crate) fn session_info(&self) -> &TlsSessionInfo {
+        self.connected().session_info()
+    }
+
+    pub(crate) fn clone_inner(&self) -> TlsSocketInner {
+        self.connected().clone_inner()
+    }
+
+    pub(crate) fn delivery_id(&self) -> Option<u64> {
+        self.connected().delivery_id()
+    }
+
+    pub(crate) fn set_delivery_id(&self, id: u64) {
+        self.connected().set_delivery_id(id);
+    }
+
+    pub(crate) fn set_pending_active(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
+        self.connected().set_pending_active(mode);
+    }
+
+    pub(crate) fn take_pending_active(
+        &self,
+    ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
+        self.connected().take_pending_active()
+    }
+
+    pub(crate) fn counters(&self) -> Arc<SocketCounters> {
+        self.connected().counters()
+    }
+
+    pub(crate) fn binary_mode(&self) -> bool {
+        self.connected().binary_mode()
+    }
+
+    pub(crate) fn set_binary_mode(&self, binary: bool) {
+        self.connected().set_binary_mode(binary);
     }
 }
 
