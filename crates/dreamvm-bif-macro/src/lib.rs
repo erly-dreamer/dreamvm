@@ -120,6 +120,14 @@ use cost::CostExpr;
 /// the site opts out of both the default and the overlay.
 const DEFAULT_BIF_COST: u32 = 1;
 
+/// The crate-root const the statement form of `bif_module!` defines and a
+/// module-less `#[bif]` defaults to. A one-module-per-crate convention (the
+/// native twin of the Rustler shim's `__DREAM_RUSTLER_MODULE`): the name is
+/// fixed so `#[bif]` bakes `module = crate::__BIF_MODULE` at its own expansion
+/// without reading the sibling statement -- sidestepping proc-macro attribute
+/// isolation the same way the shim does.
+pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -210,8 +218,39 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// An explicit per-fn key overrides the header for that function, so a mixed-
 /// module group writes the exception on the outlier (`#[bif(module = "...")]`)
 /// and hoists the rest.
+///
+/// ## Statement form (one-module-per-crate)
+///
+/// For the common single-module crate, a name-only statement is terser and lets
+/// the functions stay flat at top level -- character-identical to a Rustler
+/// crate's `init!` + top-level `#[nif]`s:
+///
+/// ```ignore
+/// bif_module!("prim_socket");
+///
+/// #[bif]
+/// fn recv(sock: SockRef, len: usize) -> ... { /* ... */ }
+/// ```
+///
+/// It emits a crate-root `const __BIF_MODULE`, and a `#[bif]` with no `module`
+/// defaults to `module = crate::__BIF_MODULE`. They compose through the fixed
+/// const name (a convention), not by the attribute reading the statement, so
+/// each `#[bif]` bakes its own module at its own expansion.
 #[proc_macro]
 pub fn bif_module(item: TokenStream) -> TokenStream {
+    // Statement form `bif_module!("mod");` opens with a string literal; the
+    // block form `bif_module! { module: ..., <items> }` opens with the `module`
+    // ident. Discriminate on the first token.
+    let is_statement = matches!(
+        TokenStream2::from(item.clone()).into_iter().next(),
+        Some(TokenTree::Literal(_))
+    );
+    if is_statement {
+        return match syn::parse::<module::StatementModule>(item) {
+            Ok(sm) => sm.expand().into(),
+            Err(e) => e.to_compile_error().into(),
+        };
+    }
     let parsed = parse_macro_input!(item as module::BifModule);
     parsed.expand().into()
 }
@@ -587,13 +626,17 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         }
     }
 
-    // `module` is the one field the macro cannot derive: nothing in the
-    // signature implies the BEAM module, and a proc-macro attribute cannot read
-    // its enclosing `mod` or file. `name`, `arity`, and `cost` are optional and
-    // resolved in `expand_bif` (name defaults to the fn ident, arity derives
-    // from the signature, cost defaults to a constant).
-    let module = module
-        .ok_or_else(|| syn::Error::new(Span::call_site(), "#[bif] requires `module = \"...\"`"))?;
+    // `module` is the one field the macro cannot derive from the signature.
+    // When omitted it defaults to the crate-root convention const
+    // `crate::__BIF_MODULE`, which the statement form `bif_module!("mod");`
+    // defines -- one module per crate. A crate that neither writes `module =`
+    // nor declares `bif_module!` gets a clear "cannot find value `__BIF_MODULE`"
+    // from the missing const. (`name`, `arity`, `cost` are resolved in
+    // `expand_bif`.)
+    let module = module.unwrap_or_else(|| {
+        let const_ident = Ident::new(NATIVE_BIF_MODULE_CONST, Span::call_site());
+        ModuleName::Path(syn::parse_quote!(crate::#const_ident))
+    });
 
     // An absent `cost` defaults to the macro's fallback constant. `cost_explicit`
     // records which case applied so `expand_bif` can stamp the registration's

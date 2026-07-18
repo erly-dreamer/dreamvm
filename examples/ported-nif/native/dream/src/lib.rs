@@ -16,34 +16,34 @@ register_nif_interception! {
     },
 }
 
-// `bif_module!` names the BEAM module once, `name` and `arity` derive from the
-// fn ident and signature, and `cost` defaults where it is not size-
-// proportional -- so each function is a bare `#[bif]` with an identical body to
-// its Rustler `#[nif]` counterpart in `../rustler/src/lib.rs`.
-bif_module! {
-    module: "Elixir.PortedNif.Native",
+// `bif_module!` names the BEAM module once (statement form), `name` and `arity`
+// derive from the fn ident and signature, and `cost` defaults where it is not
+// size-proportional -- so each function is a flat, top-level bare `#[bif]` with
+// an identical body to its Rustler `#[nif]` counterpart in
+// `../rustler/src/lib.rs`. This DREAM-native module reads character-for-
+// character like its Rustler twin: one module line, then the functions.
+bif_module!("Elixir.PortedNif.Native");
 
-    #[bif]
-    fn noop() {}
+#[bif]
+fn noop() {}
 
-    #[bif(cost = "len(arg1) / 16 + 1")]
-    fn checksum(binary: &[u8]) -> u64 {
-        binary.iter().fold(0_u64, |sum, byte| {
-            sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
-        })
-    }
+#[bif(cost = "len(arg1) / 16 + 1")]
+fn checksum(binary: &[u8]) -> u64 {
+    binary.iter().fold(0_u64, |sum, byte| {
+        sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
+    })
+}
 
-    #[bif(cost = "len(arg1) / 16 + 1")]
-    fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
-        values
-            .into_iter()
-            .map(|value| value.saturating_mul(factor))
-            .collect()
-    }
+#[bif(cost = "len(arg1) / 16 + 1")]
+fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
+    values
+        .into_iter()
+        .map(|value| value.saturating_mul(factor))
+        .collect()
+}
 
-    #[bif]
-    fn tag(label: String, number: i64) -> (String, i64) {
-        let characters = label.chars().count() as i64;
-        (format!("{label}:{number}"), characters)
-    }
+#[bif]
+fn tag(label: String, number: i64) -> (String, i64) {
+    let characters = label.chars().count() as i64;
+    (format!("{label}:{number}"), characters)
 }

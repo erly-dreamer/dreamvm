@@ -62,3 +62,9 @@ fn module_path_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/module_path.rs");
 }
+
+#[test]
+fn bif_module_statement_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/bif_module_statement.rs");
+}

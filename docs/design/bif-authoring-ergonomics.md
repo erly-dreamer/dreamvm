@@ -73,12 +73,16 @@ Increment 1 (module-level authoring) landed:
   *the* canonical BIF surface, and every function that becomes a BIF still
   carries an explicit `#[bif]` (a bare `fn` in the block stays a plain fn), so
   the BEAM surface remains auditable. A per-fn key overrides the header. The
-  chosen shape is the section-1.3 function-like block, not the crate-level
-  `bif_module!("mod")` statement floated in the decision: a bare sibling
-  statement cannot feed a separate `#[bif]` attribute (proc-macro attribute
-  isolation), and inventory is global, so a statement cannot scope which
-  registrations are "its own" -- the block sidesteps both by rewriting the
-  attribute tokens in place before expansion.
+  block form is the section-1.3 function-like block for multi-module crates. A
+  statement form `bif_module!("mod");` also landed: it emits a crate-root
+  `const __BIF_MODULE`, and a module-less `#[bif]` defaults to
+  `module = crate::__BIF_MODULE`. This composes through the fixed const name (a
+  convention), not by the attribute reading the statement -- each `#[bif]` bakes
+  its own module at its own expansion, sidestepping the proc-macro
+  attribute-isolation and global-inventory-scoping walls that ruled out a
+  statement feeding the attribute directly. It is the native twin of the Rustler
+  shim's `init!` + `__DREAM_RUSTLER_MODULE`, so a DREAM-native single-module
+  crate reads character-for-character like its Rustler counterpart.
 
 Not in increment 1: the cost-calibration file/harness (section 2), the
 type-directed lint (2.6), and the Rustler shim (section 3).
