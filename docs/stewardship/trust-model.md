@@ -67,6 +67,19 @@ close semantics prevent a caught panic from exposing partially mutated state.
 The crate that owns a native resource is responsible for documenting any
 additional thread-safety or reentrancy requirements.
 
+The `rustler` drop-in shim's module-keyed `load_nif` interception is a native
+Rust boundary, not a code-loading one. When an unmodified Rustler wrapper calls
+`erlang:load_nif(Basename, _)`, DREAM has no `.so` to load; the wrapper's
+functions are `#[bif]`s compiled into this executable. `init!` registers a
+`ModuleNifInterception` keyed on the module, and DREAM answers the load with
+`ok` only when the calling module actually has linked `#[bif]`s. Faking the load
+is sound because those functions are the developer's own compiled-in code,
+confirmed present before the fake fires -- not an untrusted `.so`. No shared
+object is opened, no bytes from outside the build are trusted, and a
+registration with no `#[nif]` functions still gets the honest
+`{error, {load, not_supported}}`. It is additive to the curated basename-keyed
+interceptions, whose verified version ranges are unchanged.
+
 ## Sandboxing and multiple VMs
 
 VM ownership is useful for lifecycle, namespaces, testing, and application

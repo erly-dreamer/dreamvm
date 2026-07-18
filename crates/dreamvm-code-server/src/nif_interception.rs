@@ -297,6 +297,69 @@ pub fn by_module(module: &str) -> Option<&'static NifInterception> {
     all().find(|i| i.modules.contains(&module))
 }
 
+/// A module-keyed NIF interception -- the drop-in-shim counterpart to
+/// [`NifInterception`].
+///
+/// A basename-keyed [`NifInterception`] answers `load_nif` for a `.so` whose
+/// name AND full `#[bif]` function set are known at registration time: the
+/// curated OTP-NIF replacements, and `register_nif_interception!` declarations
+/// that list every generated `*_BIF`. The `rustler` drop-in shim can supply
+/// neither. `rustler::init!("Mod")` names only the BEAM module -- there is no
+/// `.so` basename (nothing is loaded) and no enumerated function list.
+///
+/// So this variant keys purely on the MODULE. It is intentionally EXEMPT from
+/// the exact function-coverage check [`NifInterception`] undergoes
+/// (`validate_function_coverage`): the module's functions are the `#[bif]`s the
+/// shim's `#[nif]` lowering compiled into this DREAM build, discovered from the
+/// linked [`BifDeclaration`](dreamvm_error::BifDeclaration) inventory at load
+/// time (see [`module_has_native_bifs`]) rather than enumerated here.
+///
+/// ## Trust model (this is a trust-boundary decision)
+///
+/// Faking module `M`'s `load_nif` is sound because `M`'s functions are natively
+/// registered `#[bif]`s compiled INTO this DREAM executable -- the developer's
+/// own code, confirmed present before the fake fires -- not an untrusted `.so`
+/// being loaded. Consequences:
+///
+/// - No `.so` loads, so the `.so` basename is irrelevant (a curated
+///   [`NifInterception`] keys on it precisely because a real `.so` exists on
+///   stock BEAM; here there is nothing to key on).
+/// - A permissive version range is correct: this is the user's own crate built
+///   in the same compilation, not a curated stand-in for a third-party OTP NIF
+///   whose ABI could drift, so there is no external version to range-check.
+/// - The fake is NARROWLY TRIGGERED: only a module that actually has linked
+///   `#[bif]`s is reported loaded. A registration with no `#[nif]` functions
+///   gets the honest `{error, {load, not_supported}}`.
+///
+/// See `docs/stewardship/trust-model.md` ("Native Rust boundary").
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleNifInterception {
+    /// The BEAM module whose `load_nif` on-load commit is faked.
+    pub module: &'static str,
+    /// The crate that registered this interception. Its `#[nif]` -> `#[bif]`
+    /// functions supply the module's native implementation.
+    pub native_impl: &'static str,
+    /// The package version(s) the shim consumer declared. Advisory only for a
+    /// module-keyed interception (nothing external to range-check).
+    pub verified_against: VerifiedAgainst,
+}
+
+inventory::collect!(ModuleNifInterception);
+
+/// The module-keyed interception for `module`, if a drop-in shim registered one.
+pub fn module_interception(module: &str) -> Option<&'static ModuleNifInterception> {
+    inventory::iter::<ModuleNifInterception>().find(|i| i.module == module)
+}
+
+/// Whether any linked `#[bif]` is registered under `module`.
+///
+/// The narrow trigger for a module-keyed `load_nif` fake (see
+/// [`ModuleNifInterception`]): DREAM reports a module's NIF as loaded only when
+/// the module actually has native functions compiled in.
+pub fn module_has_native_bifs(module: &str) -> bool {
+    inventory::iter::<dreamvm_error::BifDeclaration>().any(|decl| decl.module == module)
+}
+
 /// An invalid link-time interception declaration.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum RegistryError {
@@ -374,7 +437,51 @@ pub(crate) fn validate() -> Result<(), RegistryError> {
         .copied()
         .collect();
     functions.sort_unstable();
-    validate_function_coverage(linked_entries, &functions)
+    validate_function_coverage(linked_entries, &functions)?;
+
+    validate_module_interceptions(inventory::iter::<ModuleNifInterception>(), all())
+}
+
+/// Check module-keyed interceptions for uniqueness and non-overlap with the
+/// basename-keyed set.
+///
+/// Two shims claiming the same module, or a module claimed by both a
+/// basename-keyed and a module-keyed interception, is a linked-application
+/// configuration error: DREAM must never silently choose one native
+/// implementation over another for the same module.
+fn validate_module_interceptions(
+    module_entries: impl IntoIterator<Item = &'static ModuleNifInterception>,
+    basename_entries: impl IntoIterator<Item = &'static NifInterception>,
+) -> Result<(), RegistryError> {
+    use std::collections::BTreeMap;
+
+    let mut basename_modules: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for entry in basename_entries {
+        for module in entry.modules {
+            basename_modules.insert(module, entry.native_impl);
+        }
+    }
+
+    let mut seen: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for entry in module_entries {
+        if let Some(first) = basename_modules.get(entry.module) {
+            return Err(RegistryError::Duplicate {
+                kind: "wrapper module",
+                value: entry.module,
+                first,
+                second: entry.native_impl,
+            });
+        }
+        if let Some(first) = seen.insert(entry.module, entry.native_impl) {
+            return Err(RegistryError::Duplicate {
+                kind: "module interception",
+                value: entry.module,
+                first,
+                second: entry.native_impl,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_entries(
@@ -715,6 +822,69 @@ mod tests {
                 .to_string()
                 .contains("add its generated *_BIF constant")
         );
+    }
+
+    static SHIM_ONE: ModuleNifInterception = ModuleNifInterception {
+        module: "Elixir.Ported.Native",
+        native_impl: "first-shim",
+        verified_against: VerifiedAgainst {
+            provenance: "shim 1.0.0",
+            min: "1.0.0",
+            max: "1.0.0",
+        },
+    };
+
+    #[test]
+    fn disjoint_module_interception_is_valid() {
+        validate_module_interceptions([&SHIM_ONE], [&COVERED]).unwrap();
+    }
+
+    #[test]
+    fn module_interception_colliding_with_basename_module_fails() {
+        static COLLIDING: ModuleNifInterception = ModuleNifInterception {
+            module: "Elixir.Covered.Native",
+            native_impl: "shim-crate",
+            ..SHIM_ONE
+        };
+
+        let error = validate_module_interceptions([&COLLIDING], [&COVERED]).unwrap_err();
+        assert_eq!(
+            error,
+            RegistryError::Duplicate {
+                kind: "wrapper module",
+                value: "Elixir.Covered.Native",
+                first: "covered-native",
+                second: "shim-crate",
+            }
+        );
+    }
+
+    #[test]
+    fn two_shims_claiming_the_same_module_fail() {
+        static SECOND: ModuleNifInterception = ModuleNifInterception {
+            native_impl: "second-shim",
+            ..SHIM_ONE
+        };
+
+        let error = validate_module_interceptions([&SHIM_ONE, &SECOND], [&COVERED]).unwrap_err();
+        assert_eq!(
+            error,
+            RegistryError::Duplicate {
+                kind: "module interception",
+                value: "Elixir.Ported.Native",
+                first: "first-shim",
+                second: "second-shim",
+            }
+        );
+    }
+
+    #[test]
+    fn module_native_bif_probe_has_no_false_positive() {
+        // A module name no linked #[bif] could carry -> the narrow trigger stays
+        // shut, so a bare `init!` with no `#[nif]` never gets a faked load.
+        assert!(!module_has_native_bifs(
+            "Elixir.Definitely.Not.A.Native.Module.XYZ"
+        ));
     }
 
     #[test]

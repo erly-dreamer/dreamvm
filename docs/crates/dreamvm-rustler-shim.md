@@ -24,13 +24,38 @@ Two crates, one substrate:
 - `dreamvm-rustler-macros` (proc-macro): `#[nif]` lowers a Rustler NIF to a
   DREAM `#[bif]` (module from the crate-root const, name/arity/cost derived);
   `init!` binds the BEAM module once via a crate-root `__DREAM_RUSTLER_MODULE`
-  const. This works because a Rustler crate is one module per crate. ADR 0003
-  keeps `#[bif]` as *the* BIF surface -- these macros are a pre-processor
-  emitting ordinary `#[bif]`, wearing Rustler's names.
+  const *and* registers a module-keyed `ModuleNifInterception` (below) so the
+  wrapper's `-on_load` commits. This works because a Rustler crate is one module
+  per crate. ADR 0003 keeps `#[bif]` as *the* BIF surface -- these macros are a
+  pre-processor emitting ordinary `#[bif]`, wearing Rustler's names.
 - `rustler` (this facade): re-exports the macros, the codec types, and a hidden
   `__private` module of runtime re-exports that `#[bif]`'s facade rewrite routes
   generated paths through (a Rustler crate depends only on `rustler`, never on
-  `dreamvm-native`).
+  `dreamvm-native`). It depends on `dreamvm-code-server` so `init!` can register
+  the module-keyed interception; a rustler crate reaches that registry only
+  through this shim.
+
+## Module-keyed load_nif interception (a trust-boundary path)
+
+Stock BEAM runs a Rustler crate by loading its `.so`; the wrapper's `-on_load`
+calls `erlang:load_nif(Basename, _)` and commits only when it returns `ok`.
+DREAM loads no `.so` -- the functions are `#[bif]`s compiled into the build --
+so it must answer that `load_nif` some other way. The curated OTP-NIF
+replacements register a basename-keyed `NifInterception` that lists every
+`*_BIF` and is answered by `.so` basename. The shim cannot: `init!("Mod")`
+supplies neither a basename (nothing loads) nor a function list.
+
+So `init!` registers a `ModuleNifInterception` keyed purely on the module. At
+`load_nif` time, when no basename interception matches, DREAM keys on the module
+executing the call and reports `ok` -- but only when that module actually has
+linked `#[bif]`s (`module_has_native_bifs`). This is a deliberate trust
+decision, recorded in `docs/stewardship/trust-model.md`: faking module `M`'s
+load is sound because `M`'s functions are the developer's own code compiled into
+this executable and confirmed present, not an untrusted `.so`; there is no
+external `.so` ABI, so a permissive version range is correct and the fake is
+narrowly triggered (a bare `init!` with no `#[nif]` still fails the load). It is
+strictly additive: the basename-keyed path and its verified version ranges are
+untouched.
 
 ## Type surface
 

@@ -29,6 +29,7 @@ pub(crate) fn dispatch_code_loading_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
+    caller_module: Option<&str>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -497,24 +498,37 @@ pub(crate) fn dispatch_code_loading_bif(
             // holds the per-package rationale (crypto's ssh-kex rollback, the
             // password libs' raising `-on_load`, zstd's bang-match, prim_tty's
             // reload arm) and the `verified_against` provenance.
+            use dreamvm_code_server::nif_interception;
             let nif_base = path.as_deref().map(nif_basename);
-            let response = match nif_base
-                .and_then(dreamvm_code_server::nif_interception::by_basename)
-            {
-                Some(entry) => match entry.fake_load {
-                    dreamvm_code_server::nif_interception::FakeLoad::AlreadyLoaded => atom("ok"),
-                    dreamvm_code_server::nif_interception::FakeLoad::Reload => {
+            let response = if let Some(entry) = nif_base.and_then(nif_interception::by_basename) {
+                match entry.fake_load {
+                    nif_interception::FakeLoad::AlreadyLoaded => atom("ok"),
+                    nif_interception::FakeLoad::Reload => {
                         // {error, {reload, Module}}
                         let inner = Term::tuple(vec![atom("reload"), atom(entry.modules[0])]);
                         Term::tuple(vec![atom("error"), inner])
                     }
-                },
-                None => {
-                    // {error, {load, not_supported}} -- callers that hard-match
-                    // on `ok` reject this loudly, the right BEAM signal.
-                    let inner = Term::tuple(vec![atom("load"), atom("not_supported")]);
-                    Term::tuple(vec![atom("error"), inner])
                 }
+            } else if caller_module.is_some_and(|module| {
+                // MODULE-KEYED fallback (the `rustler` drop-in shim). The shim's
+                // `init!("Mod")` registers only the CALLING module -- it has no
+                // `.so` basename to key on -- so a wrapper whose basename was not
+                // intercepted above is matched here by the module executing the
+                // `load_nif` call. Faking the load is sound because `Mod`'s
+                // functions are `#[bif]`s compiled into THIS DREAM build (the
+                // developer's own code, confirmed present by
+                // `module_has_native_bifs`), not an untrusted `.so`. NARROW: a
+                // registration with no linked `#[bif]` still fails load normally.
+                // See `ModuleNifInterception`'s trust note.
+                nif_interception::module_interception(module).is_some()
+                    && nif_interception::module_has_native_bifs(module)
+            }) {
+                atom("ok")
+            } else {
+                // {error, {load, not_supported}} -- callers that hard-match
+                // on `ok` reject this loudly, the right BEAM signal.
+                let inner = Term::tuple(vec![atom("load"), atom("not_supported")]);
+                Term::tuple(vec![atom("error"), inner])
             };
             Some(Ok(response))
         }

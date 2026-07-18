@@ -7689,6 +7689,12 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
 struct RuntimeBifCaller<'a> {
     pid: &'a erly_symbols::Pid,
     current_slot_reductions: u64,
+    /// The module whose code is currently executing this call, if known. The
+    /// `load_nif/2` handler uses it to answer the drop-in `rustler` shim's
+    /// module-keyed interception (the shim's `init!` registers only the module,
+    /// with no `.so` basename). `None` in the rare paths that lack a current
+    /// module (constructed / test entry points).
+    module: Option<&'a str>,
 }
 
 /// A scheduler-state intercept's value plus any work it performed beyond the
@@ -7784,12 +7790,12 @@ fn dispatch_runtime_bif(
             });
         }
     }
-    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver).map(|result| {
-        RuntimeBifDispatch {
+    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver, caller.module).map(
+        |result| RuntimeBifDispatch {
             result,
             extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
-        }
-    })
+        },
+    )
 }
 
 /// Fixed work hidden by an Erlang wrapper that DREAM intercepts directly.
@@ -7818,6 +7824,7 @@ fn dispatch_erlang_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
+    caller_module: Option<&str>,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7828,6 +7835,7 @@ fn dispatch_erlang_runtime_bif(
         args,
         ctx,
         bif_resolver,
+        caller_module,
     ) {
         return Some(r);
     }
@@ -9788,6 +9796,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         pid: self.pid.inner(),
                         current_slot_reductions: (P::SLOT_BUDGET as i64 - self.fcalls as i64).max(0)
                             as u64,
+                        module: self.module.as_ref().map(|m| m.name.atom().as_str()),
                     },
                 )
             {
@@ -17955,6 +17964,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         let caller_pid = self.process.pid.inner().clone();
+        // Borrows `self.cur_module` disjointly from the `self.proc_ctx` borrow
+        // below; the load_nif handler keys the drop-in shim's interception on it.
+        let caller_module = self.cur_module.name.atom().as_str();
         let rt_dispatch = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_runtime_bif(
                 module_name,
@@ -17967,6 +17979,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     pid: &caller_pid,
                     current_slot_reductions: (P::SLOT_BUDGET as i64 - self.process.fcalls as i64)
                         .max(0) as u64,
+                    module: Some(caller_module),
                 },
             )
         })?;

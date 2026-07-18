@@ -127,6 +127,10 @@ pub type NifResult<T> = Result<T, dreamvm_error::Exception>;
 pub mod __private {
     pub use dreamvm_bif_macro::bif;
     pub use dreamvm_bif_traits as bif_traits;
+    // `init!` submits a `ModuleNifInterception` so the wrapper's `load_nif`
+    // on-load commits; the shim reaches the registry so a rustler crate that
+    // depends only on `rustler` still registers it.
+    pub use dreamvm_code_server as code_server;
     pub use dreamvm_error as error;
     pub use dreamvm_nif as nif;
     pub use dreamvm_term as term;
