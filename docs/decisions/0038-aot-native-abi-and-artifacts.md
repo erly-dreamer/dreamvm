@@ -286,15 +286,34 @@ The address-removal audit for step 3 is now exact:
 Deterministic artifact-local definition names now derive from the exact
 artifact digest, entry label, and typed role; JIT recompilation uses a separate
 process-unique batch namespace. All SCC member, fused, and wrapper/body edges
-are declared together. The two remaining cross-batch local edges are the S3d
-native callee compiled before its head and a recursion SCC's non-member native
-call-out compiled before the SCC. Object emission must explicitly choose
-whether those edges close inside one per-module object or become deterministic
-manifest imports. No object backend is added until those two earlier-batch
-edges have an explicit object symbol-graph decision.
+are declared together. The artifact symbol graph now closes the two paths that
+remain cross-batch in the live JIT: an S3d native callee compiled before its
+head and a recursion SCC's non-member native call-out compiled before the SCC.
+Both are definitions in the same canonical per-module artifact plan, never
+manifest imports. A context edge resolves an entry label through the plan's
+canonical catalog identity, so it points at the actual callable role (for
+example a fused or tail entry), not an assumed ordinary-entry role.
 
-Those edges are blockers to reusable objects, not reasons to add an object
-backend before the symbol graph exists.
+Artifact planning is value-only and independent of live JIT ownership. It
+orders roots and SCC members canonically, deduplicates definitions by typed
+identity, classifies runtime catalog entries separately from internal bodies,
+and validates that every local context edge names a closed definition. Its
+admission policy is fixed to the versioned artifact policy; the JIT's
+benchmark-only environment controls cannot change a persistent graph. No
+production plan can be built from a digest alone: it retains the complete
+`PersistentArtifactKey` and rejects synthetic modules or an exact raw-source
+mismatch before planning. No object backend, manifest product, or runtime
+registry is added by this step.
+The next object-emission slice consumes this closed plan rather than
+rediscovering definitions from JIT compilation order.
+
+An initial object adapter can deliberately accept only an ordinary leaf whose
+plan needs no additional recipe data. SCC, fused, tail-body, and wrapper object
+emission remains blocked until each definition carries an explicit value-only
+emission recipe with canonical member order and entry/body relationships. The
+object adapter must not rerun recursion analysis or reconstruct that recipe
+from the role discriminant; the artifact plan remains the single definition-
+graph authority.
 
 ## Consequences
 

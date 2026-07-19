@@ -49,7 +49,7 @@
 // existing unsafe-jit Send/Sync contract governs whole CompiledFunction moves.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(feature = "unsafe-jit")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -65,11 +65,12 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+use dreamvm_native_code::{
+    ArtifactFunctionSymbol, ArtifactKeyDigest, NativeFunctionIdentity, NativeFunctionRole,
+    NativeHelper, PersistentArtifactKey, RuntimeHelperBinding,
+};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
-use dreamvm_native_code::{
-    NativeFunctionIdentity, NativeFunctionRole, NativeHelper, RuntimeHelperBinding,
-};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
 
@@ -1409,8 +1410,8 @@ struct NativeCalleeEdge {
 type NativeMap = HashMap<u32, NativeCalleeEdge>;
 
 /// JIT-only ownership paired with the backend-neutral local-call edges used by
-/// lowering. Persistent planning can consume identities and ordinals without
-/// acquiring a live binding or compiled-function owner.
+/// lowering. Artifact planning consumes identities and ordinals only; it never
+/// acquires a live binding or compiled-function owner.
 #[derive(Default)]
 struct JitNativeCalleePlan {
     edges: NativeMap,
@@ -1418,6 +1419,474 @@ struct JitNativeCalleePlan {
 }
 
 type RecursionCallOutPlan = (JitNativeCalleePlan, Vec<CompiledFunction>);
+
+/// One value-only definition in the canonical per-module artifact graph.
+///
+/// `local_contexts` is the dense context-ordinal projection for direct local
+/// callees. It names stable definition identities, never Cranelift `FuncId`s or
+/// live JIT bindings. Catalog classification is deliberately separate from the
+/// definition role: internal bodies and callable entries can share the same
+/// symbol vocabulary without sharing link-retention policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+struct ArtifactDefinitionPlan {
+    identity: NativeFunctionIdentity,
+    symbol: String,
+    catalog_entry: bool,
+    local_contexts: Vec<NativeFunctionIdentity>,
+}
+
+/// Exact persistent identity retained by a production artifact plan.
+///
+/// Digest-only construction exists solely for focused synthetic graph tests;
+/// the variant does not exist in a non-test build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArtifactPlanKey {
+    Persistent(Box<PersistentArtifactKey>),
+    #[cfg(test)]
+    TestDigest(ArtifactKeyDigest),
+}
+
+impl ArtifactPlanKey {
+    fn digest(&self) -> ArtifactKeyDigest {
+        match self {
+            Self::Persistent(key) => key.digest(),
+            #[cfg(test)]
+            Self::TestDigest(digest) => *digest,
+        }
+    }
+}
+
+/// Why a module cannot produce a persistent artifact definition plan.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum ArtifactPlanError {
+    /// The module has no complete raw BEAM representation to key.
+    #[error("synthetic modules cannot produce persistent native artifacts")]
+    SyntheticSource,
+    /// The key names different complete BEAM bytes than the lowered module.
+    #[error("artifact key BEAM identity does not match the module's exact raw source")]
+    SourceMismatch { module: [u8; 32], key: [u8; 32] },
+}
+
+/// Canonical closed native definition graph for one exact BEAM module.
+///
+/// The graph is build-time planning only. It contains no object backend,
+/// manifest, runtime registration, executable pointer, or context layout. Its
+/// fixed lowering policy is the persistent counterpart of the live JIT's
+/// benchmark-tunable policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+struct ArtifactModulePlan {
+    artifact_key: ArtifactPlanKey,
+    definitions: BTreeMap<NativeFunctionIdentity, ArtifactDefinitionPlan>,
+    rejected_entries: BTreeSet<u32>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+impl ArtifactModulePlan {
+    fn new(
+        module: &DreamModule,
+        key: &PersistentArtifactKey,
+        bif_table: &BifTable,
+    ) -> Result<Self, ArtifactPlanError> {
+        match module.metadata.source_identity {
+            dreamvm_ir::BeamSourceIdentity::Synthetic => {
+                return Err(ArtifactPlanError::SyntheticSource);
+            }
+            dreamvm_ir::BeamSourceIdentity::RawBeam(module_source)
+                if module_source != key.beam() =>
+            {
+                return Err(ArtifactPlanError::SourceMismatch {
+                    module: module_source.into_bytes(),
+                    key: key.beam().into_bytes(),
+                });
+            }
+            dreamvm_ir::BeamSourceIdentity::RawBeam(_) => {}
+        }
+        let roots = module.functions.iter().map(|function| function.entry.0);
+        Ok(Self::build(
+            module,
+            ArtifactPlanKey::Persistent(Box::new(key.clone())),
+            bif_table,
+            roots,
+        ))
+    }
+
+    #[cfg(test)]
+    fn from_roots(
+        module: &DreamModule,
+        artifact: ArtifactKeyDigest,
+        bif_table: &BifTable,
+        roots: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        Self::build(
+            module,
+            ArtifactPlanKey::TestDigest(artifact),
+            bif_table,
+            roots,
+        )
+    }
+
+    fn build(
+        module: &DreamModule,
+        artifact_key: ArtifactPlanKey,
+        bif_table: &BifTable,
+        roots: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        let artifact = artifact_key.digest();
+        let mut planner = ArtifactModulePlanner {
+            module,
+            artifact,
+            bif_table,
+            definitions: BTreeMap::new(),
+            rejected_entries: BTreeSet::new(),
+            visiting_entries: BTreeSet::new(),
+            catalog_identities: BTreeMap::new(),
+        };
+        let canonical_roots: BTreeSet<u32> = roots.into_iter().collect();
+        for root in canonical_roots {
+            planner.plan_entry(root);
+        }
+        planner.validate_contexts();
+        Self {
+            artifact_key,
+            definitions: planner.definitions,
+            rejected_entries: planner.rejected_entries,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+struct ArtifactModulePlanner<'a> {
+    module: &'a DreamModule,
+    artifact: ArtifactKeyDigest,
+    bif_table: &'a BifTable,
+    definitions: BTreeMap<NativeFunctionIdentity, ArtifactDefinitionPlan>,
+    rejected_entries: BTreeSet<u32>,
+    visiting_entries: BTreeSet<u32>,
+    catalog_identities: BTreeMap<u32, NativeFunctionIdentity>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // First object-emitter consumer is next AOT slice.
+impl ArtifactModulePlanner<'_> {
+    fn plan_entry(&mut self, entry_label: u32) -> Option<NativeFunctionIdentity> {
+        if self.rejected_entries.contains(&entry_label) {
+            return None;
+        }
+        if let Some(identity) = self.catalog_identities.get(&entry_label) {
+            return Some(*identity);
+        }
+        if !self.visiting_entries.insert(entry_label) {
+            return None;
+        }
+
+        let Some(function) = self
+            .module
+            .functions
+            .iter()
+            .find(|function| function.entry.0 == entry_label)
+            .cloned()
+        else {
+            self.reject(entry_label);
+            return None;
+        };
+
+        if let Some(mut members) = recursion_scc(self.module, &function, self.bif_table) {
+            members.sort_by_key(|member| member.func_ir.entry.0);
+            self.plan_scc(&members);
+        } else {
+            self.plan_ordinary(&function);
+        }
+        self.visiting_entries.remove(&entry_label);
+        self.catalog_identities.get(&entry_label).copied()
+    }
+
+    fn plan_ordinary(&mut self, function: &FunctionIr) {
+        let (start, end) = function_instruction_range(self.module, function);
+        let instrs = &self.module.instructions[start..end];
+        if instrs.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            ) && !is_static_append_call_ext(instruction)
+                && !is_never_returning_error_call(instruction)
+        }) {
+            self.reject(function.entry.0);
+            return;
+        }
+
+        let label_map: HashMap<u32, &FunctionIr> = self
+            .module
+            .functions
+            .iter()
+            .map(|candidate| (candidate.entry.0, candidate))
+            .collect();
+        let fully_inlinable = {
+            let mut stack = vec![(function.name.clone(), function.arity)];
+            let mut budget = NativeLoweringPolicy::ARTIFACT.inline_budget;
+            region_inlinable(
+                self.module,
+                &label_map,
+                instrs,
+                &mut stack,
+                &mut budget,
+                &HashSet::new(),
+                false,
+                false,
+                self.bif_table,
+            )
+            .is_ok()
+        };
+
+        let mut local_labels = Vec::new();
+        if !fully_inlinable {
+            let native = match plan_native_targets(
+                self.module,
+                &label_map,
+                instrs,
+                (&function.name, function.arity),
+                NativeLoweringPolicy::ARTIFACT,
+                self.bif_table,
+            ) {
+                Ok(native) => native,
+                Err(_) => {
+                    self.reject(function.entry.0);
+                    return;
+                }
+            };
+            let tails = plan_tail_targets(
+                self.module,
+                &label_map,
+                instrs,
+                (&function.name, function.arity),
+                function.entry.0,
+                NativeLoweringPolicy::ARTIFACT,
+                self.bif_table,
+            );
+            let targets: HashSet<u32> = native.union(&tails).copied().collect();
+            let mut stack = vec![(function.name.clone(), function.arity)];
+            let mut budget = NativeLoweringPolicy::ARTIFACT.inline_budget;
+            if region_inlinable(
+                self.module,
+                &label_map,
+                instrs,
+                &mut stack,
+                &mut budget,
+                &targets,
+                false,
+                false,
+                self.bif_table,
+            )
+            .is_err()
+            {
+                self.reject(function.entry.0);
+                return;
+            }
+            local_labels = ordered_local_targets(instrs, &targets);
+        }
+
+        let mut local_contexts = Vec::with_capacity(local_labels.len());
+        for callee in local_labels {
+            let Some(identity) = self.plan_entry(callee) else {
+                self.reject(function.entry.0);
+                return;
+            };
+            local_contexts.push(identity);
+        }
+        let identity = NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry);
+        self.insert_definition(identity, true, local_contexts);
+        self.catalog_identities.insert(function.entry.0, identity);
+    }
+
+    fn plan_scc(&mut self, members: &[SccMember]) {
+        let member_labels: BTreeSet<u32> = members
+            .iter()
+            .map(|member| member.func_ir.entry.0)
+            .collect();
+        // This mirrors `plan_recursion_call_outs`: only a nonmember `Call`
+        // can be a single-shot call-out. `recursion_admit` rejects every
+        // nonmember `CallOnly`, so no tail-call edge class reaches this plan.
+        let callout_labels: BTreeSet<u32> = members
+            .iter()
+            .flat_map(|member| {
+                let (start, end) = function_instruction_range(self.module, &member.func_ir);
+                self.module.instructions[start..end]
+                    .iter()
+                    .filter_map(|instruction| match instruction {
+                        Instruction::Call { label, .. } if !member_labels.contains(&label.0) => {
+                            Some(label.0)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let mut callouts = Vec::with_capacity(callout_labels.len());
+        for &callout in &callout_labels {
+            let Some(callee) = self
+                .module
+                .functions
+                .iter()
+                .find(|function| function.entry.0 == callout)
+            else {
+                for &member in &member_labels {
+                    self.reject(member);
+                }
+                return;
+            };
+            if !self.recursion_callout_is_single_shot(callee) {
+                for &member in &member_labels {
+                    self.reject(member);
+                }
+                return;
+            }
+            let Some(identity) = self.plan_entry(callout) else {
+                for &member in &member_labels {
+                    self.reject(member);
+                }
+                return;
+            };
+            callouts.push(identity);
+        }
+
+        let tail_return_calls = members.iter().all(|member| member.cache_guarded_x_operands);
+        if tail_return_calls && fused_tail_cycle_admitted(self.module, members) {
+            for member in members {
+                let identity = NativeFunctionIdentity::new(
+                    member.func_ir.entry.0,
+                    NativeFunctionRole::FusedTail,
+                );
+                // Fused-tail member jumps select another label inside the
+                // same emitted definition context. Only nonmember call-outs
+                // consume local-context ordinals.
+                self.insert_definition(identity, true, callouts.clone());
+                self.catalog_identities
+                    .insert(identity.entry_label(), identity);
+            }
+        } else if !tail_return_calls && fused_non_tail_scc_admitted(self.module, members) {
+            if members.len() == 1 {
+                let identity = NativeFunctionIdentity::new(
+                    members[0].func_ir.entry.0,
+                    NativeFunctionRole::FusedCall,
+                );
+                self.insert_definition(identity, true, callouts);
+                self.catalog_identities
+                    .insert(identity.entry_label(), identity);
+            } else {
+                let body = canonical_fused_body_identity(members);
+                self.insert_definition(body, false, callouts);
+                for member in members {
+                    let entry = NativeFunctionIdentity::new(
+                        member.func_ir.entry.0,
+                        NativeFunctionRole::FusedEntry,
+                    );
+                    self.insert_definition(entry, true, vec![body]);
+                    self.catalog_identities.insert(entry.entry_label(), entry);
+                }
+            }
+        } else {
+            let body_role = if tail_return_calls {
+                NativeFunctionRole::TailBody
+            } else {
+                NativeFunctionRole::Entry
+            };
+            let member_bodies: Vec<_> = members
+                .iter()
+                .map(|member| NativeFunctionIdentity::new(member.func_ir.entry.0, body_role))
+                .collect();
+            let mut contexts = callouts;
+            contexts.extend(member_bodies.iter().copied());
+            for body in &member_bodies {
+                self.insert_definition(*body, !tail_return_calls, contexts.clone());
+                if !tail_return_calls {
+                    self.catalog_identities.insert(body.entry_label(), *body);
+                }
+            }
+            if tail_return_calls {
+                for (member, body) in members.iter().zip(member_bodies) {
+                    let entry = NativeFunctionIdentity::new(
+                        member.func_ir.entry.0,
+                        NativeFunctionRole::TailEntry,
+                    );
+                    self.insert_definition(entry, true, vec![body]);
+                    self.catalog_identities.insert(entry.entry_label(), entry);
+                }
+            }
+        }
+
+        for &member in &member_labels {
+            self.visiting_entries.remove(&member);
+        }
+    }
+
+    /// Static counterpart of the live JIT's post-compile
+    /// `callee_is_single_shot` check. Artifact planning has no executable owner
+    /// to inspect, so it applies the same shape constraints before closing a
+    /// recursion call-out into the graph.
+    fn recursion_callout_is_single_shot(&self, callee: &FunctionIr) -> bool {
+        let (start, end) = function_instruction_range(self.module, callee);
+        let instrs = &self.module.instructions[start..end];
+        if list_filter_rem_ne_zero_plan(callee, instrs, self.bif_table).is_some() {
+            return true;
+        }
+        if instrs.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            )
+        }) {
+            return false;
+        }
+        recursion_scc(self.module, callee, self.bif_table).is_none()
+            && !has_self_tail_backedge(self.module, callee)
+    }
+
+    fn insert_definition(
+        &mut self,
+        identity: NativeFunctionIdentity,
+        catalog_entry: bool,
+        local_contexts: Vec<NativeFunctionIdentity>,
+    ) {
+        let definition = ArtifactDefinitionPlan {
+            identity,
+            symbol: NativeSymbolNamespace::Artifact(self.artifact).function_name(identity),
+            catalog_entry,
+            local_contexts,
+        };
+        if let Some(existing) = self.definitions.get(&identity) {
+            assert_eq!(
+                existing, &definition,
+                "one artifact identity must have one canonical definition"
+            );
+        } else {
+            self.definitions.insert(identity, definition);
+        }
+    }
+
+    fn reject(&mut self, entry_label: u32) {
+        self.rejected_entries.insert(entry_label);
+        self.visiting_entries.remove(&entry_label);
+    }
+
+    fn validate_contexts(&self) {
+        let catalog: BTreeSet<_> = self.catalog_identities.values().copied().collect();
+        for definition in self.definitions.values() {
+            for context in &definition.local_contexts {
+                let target = self
+                    .definitions
+                    .get(context)
+                    .expect("every local context identity must name a closed definition");
+                if catalog.contains(context) {
+                    assert!(
+                        target.catalog_entry,
+                        "resolved BEAM callee contexts must name catalog entries"
+                    );
+                }
+            }
+        }
+    }
+}
 
 fn ordered_local_targets(instrs: &[Instruction], targets: &HashSet<u32>) -> Vec<u32> {
     let mut ordered = Vec::with_capacity(targets.len());
@@ -1678,6 +2147,10 @@ fn encode_get_list_dst(dst: Register) -> u32 {
 const S3_INLINE_BUDGET: usize = 256;
 
 /// Compile-time choices that can change the native definition graph.
+///
+/// The live JIT keeps its benchmark-only environment controls. Persistent
+/// artifacts use [`Self::ARTIFACT`], whose values are fixed inputs to the
+/// versioned lowering/admission policy rather than ambient process state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NativeLoweringPolicy {
     inline_budget: usize,
@@ -1685,6 +2158,11 @@ struct NativeLoweringPolicy {
 }
 
 impl NativeLoweringPolicy {
+    const ARTIFACT: Self = Self {
+        inline_budget: S3_INLINE_BUDGET,
+        force_inline_only: false,
+    };
+
     fn jit() -> Self {
         Self {
             inline_budget: s3_inline_budget(),
@@ -3223,6 +3701,28 @@ impl JitSymbolNamespace {
     }
 }
 
+/// Backend-selected symbol namespace for one closed native definition graph.
+///
+/// The JIT variant remains process-unique so its long-lived module can compile
+/// the same BEAM generation repeatedly. The artifact variant is stable and
+/// value-derived; constructing it neither declares nor emits an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSymbolNamespace {
+    Jit(JitSymbolNamespace),
+    Artifact(ArtifactKeyDigest),
+}
+
+impl NativeSymbolNamespace {
+    fn function_name(self, function: NativeFunctionIdentity) -> String {
+        match self {
+            Self::Jit(namespace) => namespace.function_name(function),
+            Self::Artifact(artifact) => {
+                ArtifactFunctionSymbol::new(artifact, function).linker_name()
+            }
+        }
+    }
+}
+
 /// Declare a native function with a symbol supplied by the backend adapter.
 ///
 /// The declaration mechanism is backend-neutral. The JIT supplies a
@@ -3257,7 +3757,7 @@ fn declare_jit_function_identity(
     function: NativeFunctionIdentity,
     call_conv: Option<CallConv>,
 ) -> Result<FuncId, JitError> {
-    let symbol_name = namespace.function_name(function);
+    let symbol_name = NativeSymbolNamespace::Jit(namespace).function_name(function);
     declare_native_function(module_backend, &symbol_name, Linkage::Local, call_conv)
 }
 
@@ -14641,7 +15141,10 @@ mod tests {
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
-    use dreamvm_native_code::{ArtifactFunctionSymbol, ArtifactKeyDigest};
+    use dreamvm_native_code::{
+        ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactSchemaVersions,
+        CodegenPolicy, CompilerIdentity, Fingerprint, RuntimeIdentity, TargetSpec,
+    };
 
     #[test]
     fn every_catalog_helper_lowers_indirectly_without_an_external_declaration() {
@@ -14845,6 +15348,71 @@ mod tests {
         )
     }
 
+    fn recursion_with_yielding_callout_module() -> DreamModule {
+        synthetic_module(
+            "artifact_yielding_callout",
+            vec![
+                (
+                    "loop",
+                    0,
+                    2,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(4),
+                        },
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(2),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+                (
+                    "yielding",
+                    0,
+                    4,
+                    vec![Instruction::CallOnly {
+                        arity: 0,
+                        label: Label(4),
+                    }],
+                ),
+            ],
+        )
+    }
+
+    fn fused_pair_module() -> DreamModule {
+        synthetic_module(
+            "artifact_fused_pair",
+            vec![
+                (
+                    "left",
+                    0,
+                    2,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(4),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+                (
+                    "right",
+                    0,
+                    4,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(2),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+            ],
+        )
+    }
+
     fn capture_compile(module: &DreamModule, entry_label: u32) -> Vec<String> {
         let function = module
             .functions
@@ -14858,6 +15426,192 @@ mod tests {
         compiled.expect("test shape must compile");
         definitions.sort();
         definitions
+    }
+
+    fn persistent_test_key(source: dreamvm_ir::BeamSourceIdentity) -> PersistentArtifactKey {
+        PersistentArtifactKey::try_new(
+            source,
+            ArtifactDimensions {
+                schemas: ArtifactSchemaVersions {
+                    native_abi: dreamvm_native_code::NATIVE_ABI_VERSION,
+                    manifest: 1,
+                    lowering: 1,
+                    helper: 1,
+                    dispatch: 1,
+                    admission: 1,
+                    deopt: 1,
+                    continuation: 1,
+                    cost: 1,
+                },
+                compiler: CompilerIdentity {
+                    backend: "cranelift".to_owned(),
+                    version: "test".to_owned(),
+                    shared_flags: BTreeMap::new(),
+                },
+                target: TargetSpec::baseline_x86_64_linux(),
+                codegen: CodegenPolicy::initial_static_object(),
+                runtime: RuntimeIdentity {
+                    otp_release: "test".to_owned(),
+                    runtime_profile: "test".to_owned(),
+                    runtime_archives: BTreeMap::new(),
+                    features: BTreeSet::new(),
+                    capabilities: BTreeSet::new(),
+                    helper_abi: Fingerprint::new([0x81; 32]),
+                    bif_abi: Fingerprint::new([0x82; 32]),
+                },
+            },
+        )
+        .expect("real fixture source must admit a persistent test key")
+    }
+
+    fn lowered_fixture_module(name: &str, bif_table: &BifTable) -> DreamModule {
+        let atoms = AtomTable::default();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("committed fixture must parse");
+        lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
+    }
+
+    #[test]
+    fn artifact_plan_retains_an_exact_matching_persistent_key() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_callext_b", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let plan = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("the exact raw module/key pair must plan");
+
+        assert_eq!(
+            plan.artifact_key,
+            ArtifactPlanKey::Persistent(Box::new(key.clone()))
+        );
+        assert_eq!(plan.artifact_key.digest(), key.digest());
+    }
+
+    #[test]
+    fn artifact_plan_rejects_a_mismatched_raw_source_key() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_callext_b", &bif_table);
+        let foreign = parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("foreign committed fixture must parse")
+            .source_identity;
+        let key = persistent_test_key(foreign);
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(module_source) =
+            module.metadata.source_identity
+        else {
+            panic!("lowered fixture must retain raw source identity");
+        };
+
+        assert_eq!(
+            ArtifactModulePlan::new(&module, &key, &bif_table),
+            Err(ArtifactPlanError::SourceMismatch {
+                module: module_source.into_bytes(),
+                key: key.beam().into_bytes(),
+            })
+        );
+    }
+
+    #[test]
+    fn artifact_plan_rejects_a_synthetic_module_before_planning() {
+        let bif_table = BifTable::new();
+        let raw = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
+            .expect("committed fixture must parse")
+            .source_identity;
+        let key = persistent_test_key(raw);
+
+        assert_eq!(
+            ArtifactModulePlan::new(&s3d_graph_module(), &key, &bif_table),
+            Err(ArtifactPlanError::SyntheticSource)
+        );
+    }
+
+    #[test]
+    fn artifact_plan_is_canonical_and_closes_s3d_contexts_once() {
+        let module = s3d_graph_module();
+        let artifact = ArtifactKeyDigest::new([0x42; 32]);
+        let bif_table = BifTable::new();
+        let forward = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [2, 4, 2]);
+        let reverse = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [4, 2]);
+        let complete = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [2, 4]);
+
+        assert_eq!(forward, reverse);
+        assert_eq!(forward, complete);
+        assert!(complete.rejected_entries.is_empty());
+        assert_eq!(complete.definitions.len(), 2);
+        let head = NativeFunctionIdentity::new(2, NativeFunctionRole::Entry);
+        let callee = NativeFunctionIdentity::new(4, NativeFunctionRole::Entry);
+        assert_eq!(complete.definitions[&head].local_contexts, [callee]);
+        assert!(complete.definitions[&head].catalog_entry);
+        assert!(complete.definitions[&callee].catalog_entry);
+        assert!(complete.definitions.values().all(|definition| {
+            definition.symbol
+                == ArtifactFunctionSymbol::new(artifact, definition.identity).linker_name()
+        }));
+    }
+
+    #[test]
+    fn artifact_plan_closes_recursion_callout_with_resolved_catalog_identity() {
+        let module = recursion_callout_module();
+        let artifact = ArtifactKeyDigest::new([0x24; 32]);
+        let plan = ArtifactModulePlan::from_roots(&module, artifact, &BifTable::new(), [2, 4]);
+
+        assert!(plan.rejected_entries.is_empty());
+        let callout = NativeFunctionIdentity::new(4, NativeFunctionRole::Entry);
+        let loop_entry = plan
+            .definitions
+            .values()
+            .find(|definition| definition.identity.entry_label() == 2 && definition.catalog_entry)
+            .expect("recursion loop must have one canonical catalog entry");
+        assert_eq!(loop_entry.local_contexts, [callout]);
+        assert_eq!(
+            plan.definitions
+                .keys()
+                .filter(|identity| identity.entry_label() == 4)
+                .count(),
+            1,
+            "the nonmember callout is one closed per-module definition"
+        );
+        assert!(plan.definitions[&callout].catalog_entry);
+    }
+
+    #[test]
+    fn artifact_plan_rejects_a_non_single_shot_recursion_callout() {
+        let module = recursion_with_yielding_callout_module();
+        let plan = ArtifactModulePlan::from_roots(
+            &module,
+            ArtifactKeyDigest::new([0x25; 32]),
+            &BifTable::new(),
+            [2, 4],
+        );
+
+        assert!(plan.rejected_entries.contains(&2));
+        assert!(
+            !plan
+                .definitions
+                .keys()
+                .any(|identity| identity.entry_label() == 2)
+        );
+    }
+
+    #[test]
+    fn fused_plan_and_shared_clif_are_head_order_independent() {
+        let module = fused_pair_module();
+        let artifact = ArtifactKeyDigest::new([0x66; 32]);
+        let bif_table = BifTable::new();
+        let left_first = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [2, 4]);
+        let right_first = ArtifactModulePlan::from_roots(&module, artifact, &bif_table, [4, 2]);
+        assert_eq!(left_first, right_first);
+        assert!(left_first.rejected_entries.is_empty());
+        let body = NativeFunctionIdentity::new(2, NativeFunctionRole::FusedBody);
+        assert!(!left_first.definitions[&body].catalog_entry);
+        for entry in [2, 4] {
+            let identity = NativeFunctionIdentity::new(entry, NativeFunctionRole::FusedEntry);
+            assert_eq!(left_first.definitions[&identity].local_contexts, [body]);
+        }
+
+        let left_clif = capture_compile(&module, 2);
+        let repeated_clif = capture_compile(&module, 2);
+        assert_eq!(left_clif, repeated_clif);
+        assert_eq!(left_clif.len(), 3, "shared body plus two entry wrappers");
     }
 
     #[test]

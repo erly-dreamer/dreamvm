@@ -642,13 +642,19 @@ flake means the isolation is incomplete.
   indirectly. Private helper symbols and addresses no longer enter imports or
   reusable text.
   Deterministic artifact-local symbols now use the exact artifact digest,
-  entry label, and typed role; the JIT keeps a separate reload namespace. Close
-  the two remaining earlier-batch
-  local edges (S3d callees and SCC non-member call-outs) inside the per-module
-  object or as explicit deterministic manifest imports; then emit per-module
-  `cranelift-object` objects and manifests; link and retain them in generated
-  `dreamvm build` executables; and bind only exact committed generations through
-  the existing slots. Bytecode and IR remain for deopt and tracing. Initial
+  entry label, and typed role; the JIT keeps a separate reload namespace. The
+  canonical value-only per-module artifact plan closes S3d callees and SCC
+  non-member call-outs inside one definition graph, resolves BEAM entry labels
+  to their actual callable roles, and classifies catalog entries separately
+  from internal bodies. Its fixed artifact policy is immune to JIT benchmark
+  environment controls. Next, emit per-module `cranelift-object` objects and
+  manifests from that graph. The first adapter may gate on an ordinary leaf;
+  before admitting SCC, fused, tail-body, or wrapper definitions, add their
+  canonical value-only emission recipes to the plan rather than rediscovering
+  recursion structure in the adapter. Then link and retain artifacts in
+  generated `dreamvm build` executables, and bind only exact committed
+  generations through the existing slots. Bytecode and IR remain for deopt and
+  tracing. Initial
   artifacts are static build inputs, not runtime-loaded sidecars. Supporting
   multiple OTP versions still requires a per-version compatibility program;
   AOT only changes startup cost.

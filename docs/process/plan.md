@@ -140,10 +140,14 @@ the live generation may publish through the current-code MFA dispatch slot;
 committed old/current real-BEAM coverage pins concurrent post-reload warming.
 Deterministic artifact-local definition names now use the exact artifact
 digest, entry label, and typed role, while JIT reload keeps a separate process
-namespace. The remaining
-symbol-graph decision is exact: S3d local-native call-outs and recursion-SCC
-non-member call-outs retain earlier-batch `FuncId`s and must either close in one
-per-module object or become deterministic manifest imports.
+namespace. A canonical value-only per-module artifact plan now closes S3d
+local-native call-outs and recursion-SCC non-member call-outs as definitions in
+the same graph. Entry-label edges resolve to their actual catalog identity,
+including fused and tail roles; internal body retention remains separately
+classified. Artifact admission uses a fixed versioned policy and cannot vary
+with JIT benchmark environment controls. The next AOT increment is an object
+adapter and inspection coverage consuming this graph; no object product or
+runtime registration exists yet.
 
 The accepted pre-lowered BootImage boundary fixes IR-codec, envelope,
 exact-source admission, and same-source raw-fallback ownership. Its two

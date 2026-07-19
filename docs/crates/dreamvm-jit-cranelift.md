@@ -325,13 +325,34 @@ global counters never enter persistent symbols. The JIT adapter separately
 adds a process-unique batch namespace so recompilation and hot reload can keep
 declaring definitions in its long-lived module.
 
-Two direct local-call paths still retain a `FuncId` from an earlier JIT batch:
-the S3d local-native call-out compiled before its head, and a recursion SCC's
-non-member native call-out compiled before the SCC. All member-to-member,
-wrapper-to-body, and fused edges are declared in one closed batch. Object
-emission must decide whether the two earlier-batch edges join the same
-per-module object or become explicit deterministic manifest imports; that
-symbol-graph choice remains deliberately unresolved.
+The live JIT still compiles two direct local-call paths in an earlier batch:
+the S3d local-native call-out before its head, and a recursion SCC's non-member
+native call-out before the SCC. Artifact planning does not preserve that
+incidental order. It builds one canonical, value-only per-module definition
+graph and closes both paths as local definitions in that graph. Entry-label
+edges resolve through the canonical catalog identity, which preserves fused,
+tail, and ordinary callable roles. Runtime catalog classification is separate
+from definition identity so internal shared bodies remain retained without
+becoming callable BEAM entries.
+
+The artifact plan reuses the JIT's admission and local-edge analysis under a
+fixed artifact policy, rather than the JIT's benchmark-only environment knobs.
+Production construction retains the complete `PersistentArtifactKey` and
+rejects a synthetic module or an exact raw-source mismatch before traversing
+the definition graph; digest-only subset construction is test-only.
+Lowering hands every completed CLIF body to one backend-neutral definition
+seam with its already-declared `FuncId`; JIT binding ownership remains a
+separate adapter concern. This closes the symbol-graph prerequisite for an
+object adapter, but no object backend, manifest, runtime registry, or AOT
+product is present yet.
+
+The first object adapter may admit an explicitly narrow ordinary-leaf recipe.
+Before SCC, fused, tail-body, or wrapper definitions become object-eligible,
+the artifact plan must carry their complete value-only emission recipe,
+including canonical member order and selected entry/body relationships. An
+object adapter must not rerun SCC discovery or infer that recipe from a role:
+doing so would create a second definition-graph authority that can drift from
+planning.
 
 Documentation effect: this is internal AOT/JIT architecture work and does not
 make AOT a user-visible capability, so public guides, CLI help, and examples
