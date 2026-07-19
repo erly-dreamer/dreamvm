@@ -7,6 +7,10 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-bif-traits.md`.
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use dreamvm_error::{AppEnvLookupError, Exception};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -22,6 +26,66 @@ pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
+
+/// Opaque identity shared by every process table in one VM.
+///
+/// Rustler's `LocalPid` is an ERTS-owned handle, so two otherwise-identical
+/// local pid values from different in-process VMs cannot alias. DREAM carries
+/// this lightweight allocation identity alongside retained local pids to
+/// preserve that rule. Holding a clone retains no process table, registry, or
+/// other VM state.
+#[derive(Clone)]
+pub struct LocalPidDomain(Arc<()>);
+
+impl LocalPidDomain {
+    /// Create the identity for one independently constructed VM.
+    #[doc(hidden)]
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    /// Whether two capabilities belong to the same VM.
+    #[doc(hidden)]
+    pub fn same_vm(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl PartialEq for LocalPidDomain {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_vm(other)
+    }
+}
+
+impl Eq for LocalPidDomain {}
+
+impl PartialOrd for LocalPidDomain {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LocalPidDomain {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.identity().cmp(&other.identity())
+    }
+}
+
+impl Hash for LocalPidDomain {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
+impl fmt::Debug for LocalPidDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LocalPidDomain(..)")
+    }
+}
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
@@ -217,6 +281,24 @@ pub trait BifProcess {
     /// reference allocator and must not fabricate an identity.
     fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
         unimplemented!("BifProcess::make_ref has no VM reference allocator on a stub process")
+    }
+
+    /// Return the opaque identity of the VM that owns local pids in this call.
+    ///
+    /// A stub cannot fabricate this identity: retained `LocalPid` values use
+    /// it to reject cross-VM encoding and delivery.
+    fn local_pid_domain(&mut self, _ctx: &mut Self::Ctx<'_>) -> LocalPidDomain {
+        unimplemented!("BifProcess::local_pid_domain has no VM identity on a stub process")
+    }
+
+    /// Rustler's normal-call `enif_send(env, pid, NULL, message)` operation.
+    ///
+    /// Unlike BEAM `!`, this accepts only a concrete local pid and reports
+    /// whether delivery actually won the target-exit race. It also rejects an
+    /// exiting caller and carries the `am_undefined` sequence token used by
+    /// ERTS's null-message-environment branch. Default false for stubs.
+    fn nif_send(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid, _msg: Term) -> bool {
+        false
     }
 
     /// BEAM `!`: deliver `msg` to `to`. A structurally invalid target is

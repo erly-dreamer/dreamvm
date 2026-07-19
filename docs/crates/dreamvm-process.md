@@ -44,6 +44,7 @@ scheduler state.
 Sibling tables in one VM share the state that must have node-wide meaning:
 
 - `PidGenerator` and the atom table;
+- the opaque local-pid identity domain used by retained Rustler handles;
 - registered-name and alias registries;
 - the live-pid set and inbox directory;
 - process spawn defaults and pending-work limits;
@@ -73,6 +74,8 @@ public surface covers:
 - spawn and spawn-link, including configured process limits, defaults, and
   checked per-process pending-work constraints;
 - local and routed sends;
+- exact normal-NIF local-pid delivery, including target/sender exit admission
+  and trace-before-payload reservation/commit;
 - link, unlink, monitor, demonitor, and exit propagation;
 - local registered names and aliases;
 - suspension, resume, hibernation, flags, and process introspection;
@@ -120,6 +123,13 @@ a request, either the target serves it or exit cleanup supplies the dead-target
 answer (`undefined`, or `false` for an old-code frame scan). A record in
 `Exiting` remains present while cleanup unwinds but rejects new requests; it can
 no longer run the interpreter slot that would serve them.
+
+Every transition into `Exiting` or `Exited` first closes the process inbox's
+cross-scheduler admission. An already-admitted NIF send owns a short-lived
+reservation: exit waits for its payload commit (or reservation drop), while a
+later send fails even if it retained a stale producer or directory entry. The
+reservation releases the producer mutex while ordinary tracing runs, allowing
+the target to be its own tracer while preserving trace-before-payload order.
 
 `ProcessTable::exit_process` is the table-local cascade, not the complete VM
 termination API. Public low-level consumers can use it when they own only a

@@ -9070,6 +9070,46 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .expect("fresh process ref: valid node + counter words")
     }
 
+    fn local_pid_domain(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+    ) -> dreamvm_bif_traits::LocalPidDomain {
+        ctx.table.local_pid_domain()
+    }
+
+    fn nif_send(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        target: &erly_symbols::Pid,
+        msg: Term,
+    ) -> bool {
+        let caller = self.pid.inner().clone();
+        let Some(prepared) = ctx.table.prepare_nif_send(&caller, target) else {
+            return false;
+        };
+
+        // ERTS traces a successful enif_send before queueing its payload. The
+        // prepared sibling route holds a liveness reservation rather than the
+        // producer mutex, so the tracer may safely be the receiver itself.
+        use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
+        use dreamvm_trace::flags::TRACE_SEND;
+
+        let (flags, tracer) = process_trace_pair(ctx.table, &caller);
+        if flags & TRACE_SEND != 0
+            && let Some(tracer) = tracer
+        {
+            emit_send_event(
+                ctx.table,
+                &caller,
+                &tracer,
+                msg.clone(),
+                Term::pid(dreamvm_term::Pid::new(target.clone())),
+            );
+        }
+        ctx.table.commit_nif_send(prepared, &msg);
+        true
+    }
+
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
         // An UNREGISTERED name is `badarg` on BEAM (`RegName ! Msg` and
         // `erlang:send(RegName, Msg)` both raise; only DEAD PIDS drop
@@ -33357,6 +33397,154 @@ mod tests {
         );
 
         dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(prev_tracer);
+    }
+
+    #[test]
+    fn rustler_nif_send_emits_process_trace_but_not_sequence_trace() {
+        use dreamvm_process::inbox_directory::InboxDirectory;
+        use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken, SpawnOpts};
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+        use dreamvm_trace::flags::TRACE_SEND;
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let mut receiver_table = ProcessTable::with_arc_pid_gen(
+            process_table.arc_pid_gen(),
+            std::sync::Arc::clone(&atom_table),
+        );
+        receiver_table.share_local_pid_domain_with(&process_table);
+        let receiver = receiver_table.spawn(SpawnOpts::default());
+        // A process may trace to the receiver itself. This is the case that
+        // would deadlock if prepare held the receiver's producer mutex across
+        // trace routing, and it makes the required trace-before-payload order
+        // directly observable in one mailbox.
+        let process_tracer = receiver.clone();
+        let sequence_tracer = process_table.spawn(SpawnOpts::default());
+        let directory = std::sync::Arc::new(InboxDirectory::new());
+        directory.set(
+            receiver.clone(),
+            1,
+            receiver_table
+                .get(&receiver)
+                .expect("receiver")
+                .inbox
+                .producer(),
+        );
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
+        let receiver_home = receiver.clone();
+        process_table.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(move |pid| usize::from(pid == &receiver_home)),
+        );
+        process_table.install_inbox_directory(directory);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller.clone()));
+        let token = SeqTraceToken {
+            label: Term::int(42),
+            serial_prev: 6,
+            serial_curr: 7,
+            send: true,
+            ..SeqTraceToken::default()
+        };
+        {
+            let caller_process = process_table.get_mut(&caller).unwrap();
+            caller_process.flags.trace_flags = TRACE_SEND;
+            caller_process.flags.tracer = Some(process_tracer.clone());
+            caller_process.flags.seq_trace_token = Some(token.clone());
+        }
+        let previous =
+            dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(Some(sequence_tracer.clone()));
+
+        let delivered = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
+            env.nif_send(&receiver, Term::int(99))
+        };
+        assert!(delivered);
+        receiver_table.ingest(&receiver);
+        let received = receiver_table.get(&receiver).unwrap().inbox.peek_all();
+        assert_eq!(received.len(), 2, "trace plus NIF payload");
+        let ReprView::Tuple(trace) = received[0].view() else {
+            panic!(
+                "first receiver message is not a trace tuple: {:?}",
+                received[0]
+            );
+        };
+        assert!(
+            matches!(trace.get(2).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "send"),
+            "ordinary send trace must be visible before the NIF payload"
+        );
+        assert_eq!(received[1], Term::int(99));
+        assert!(
+            process_table
+                .get(&sequence_tracer)
+                .unwrap()
+                .inbox
+                .message_is_empty(),
+            "Rustler's NULL message environment emits no seq_trace SEND event"
+        );
+        assert_eq!(
+            process_table.get(&caller).unwrap().flags.seq_trace_token,
+            Some(token),
+            "the sender sequence serial is not advanced"
+        );
+        let receiver_process = receiver_table.get_mut(&receiver).unwrap();
+        assert_eq!(
+            receiver_process.consume_current_msg_token(),
+            MsgToken::Undefined,
+            "ordinary trace delivery carries no sequence token"
+        );
+        assert_eq!(
+            receiver_process.consume_current_msg_token(),
+            MsgToken::Undefined
+        );
+
+        dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(previous);
+    }
+
+    #[test]
+    fn rustler_nif_send_failure_emits_no_process_trace() {
+        use dreamvm_process::{ExitStatusReason, ProcessTable, SpawnOpts};
+        use dreamvm_trace::flags::TRACE_SEND;
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller = table.spawn(SpawnOpts::default());
+        let target = table.spawn(SpawnOpts::default());
+        let tracer = table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller.clone()));
+        {
+            let caller_process = table.get_mut(&caller).unwrap();
+            caller_process.flags.trace_flags = TRACE_SEND;
+            caller_process.flags.tracer = Some(tracer.clone());
+        }
+
+        let ghost = erly_symbols::Pid::new(table.local_node().clone(), 99_999, 0, 0);
+        {
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &process_bif_table, &atom_table);
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
+            assert!(!env.nif_send(&ghost, Term::int(1)));
+        }
+        assert!(table.get(&tracer).unwrap().inbox.message_is_empty());
+
+        table
+            .get_mut(&target)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        {
+            let mut ctx = ProcessBifCtx::for_test(&mut table, &process_bif_table, &atom_table);
+            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller.clone());
+            assert!(!env.nif_send(&target, Term::int(2)));
+        }
+        assert!(
+            table.get(&tracer).unwrap().inbox.message_is_empty(),
+            "dead or exiting targets emit no successful-send trace"
+        );
     }
 
     // C6 (dist wraps): a native `env.send` to a remote `{Name, Node}` or a

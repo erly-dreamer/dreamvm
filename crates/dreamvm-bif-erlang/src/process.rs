@@ -13204,7 +13204,7 @@ mod tests {
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
         if let Some(proc) = pt.get_mut(&target_erl) {
-            proc.status = ProcessStatus::Exiting(
+            proc.transition_to_exiting(
                 dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
             );
         }
@@ -13258,7 +13258,7 @@ mod tests {
     fn make_exiting_pid(pt: &mut ProcessTable) -> ErlPid {
         let target = pt.spawn(SpawnOpts::default());
         if let Some(proc) = pt.get_mut(&target) {
-            proc.status = ProcessStatus::Exiting(
+            proc.transition_to_exiting(
                 dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
             );
         }

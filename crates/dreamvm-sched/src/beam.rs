@@ -1149,6 +1149,7 @@ impl Scheduler {
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.table.pending_work_defaults_store(),
         );
+        table.share_local_pid_domain_with(&self.kernel.table);
         table.share_process_admission_with(&self.kernel.table);
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.table.export_lookup() {

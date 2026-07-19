@@ -43,6 +43,16 @@ fn whereis_pid_contract<'a>(
     env.whereis_pid(name_or_pid)
 }
 
+fn local_pid_env_contract<'a>(
+    env: Env<'a>,
+    pid: LocalPid,
+    message: rustler::Term<'a>,
+) -> Result<bool, rustler::env::SendError> {
+    let alive = env.is_process_alive(pid.clone());
+    env.send(&pid, message)?;
+    Ok(alive)
+}
+
 fn generic_aliases<'a, T: Decoder<'a> + Encoder>(
     value: T,
     option: ErlOption<T>,
@@ -79,15 +89,18 @@ fn module_paths_compile() {
 
 fn main() {
     fn assert_copy<T: Copy>() {}
+    fn assert_send_error_traits<T: Clone + Copy + std::fmt::Debug>() {}
 
     let _ = root_aliases;
     let _ = type_aliases;
     let _ = reference_contract;
     let _ = binary_into_term;
     let _ = whereis_pid_contract;
+    let _ = local_pid_env_contract;
     let _ = generic_aliases::<i64>;
     module_paths_compile();
     assert_copy::<Reference<'static>>();
+    assert_send_error_traits::<rustler::env::SendError>();
 
     assert_eq!(SchedulerFlags::Normal as isize, 0);
     assert_eq!(rustler::schedule::SchedulerFlags::DirtyCpu as isize, 1);

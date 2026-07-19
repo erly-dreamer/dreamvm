@@ -57,17 +57,17 @@ evidence attached to every Rustler row.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
   atom text conversion, fresh reference creation, process-name lookup, and
-  `error_tuple` are shipped; send, ETF conversion, and other itemized verbs
-  remain.
+  `error_tuple` plus normal-call local-pid `send` are shipped; ETF conversion
+  and other itemized verbs remain.
 - [ ] Support dirty NIF arguments and results that require call-scoped terms,
   custom codecs, or term-producing `Env` operations without making scheduler
   threads or VM state unsound.
 - [ ] Finish the representation-partial `Atom`, `Binary`, and `LocalPid`
   contracts. The safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation
-  boundaries. `LocalPid` still needs a VM-domain token before cross-VM retained
-  values can be re-encoded safely; other exact traits and helpers remain
-  itemized in the ledger.
+  boundaries. `LocalPid` now carries an opaque VM-domain token, rejecting
+  cross-VM retained-value encoding, liveness, and send; other exact traits and
+  helpers remain itemized in the ledger.
 - [x] Ship exact ordinary-call `Reference<'a>` and `Env::make_ref`: the
   call-scoped `Copy` term wrapper, conversions, codecs, same-call `in_env`, and
   VM-owned creation all have compile and three-leg differential evidence.
@@ -75,6 +75,13 @@ evidence attached to every Rustler row.
   liveness, atoms resolve only live registered processes, missing/dead names,
   registered ports, and other shapes return `None`, and Rustler's remote-pid
   unwrap panic is preserved. The same-source oracle covers the public method.
+- [x] Ship exact normal-call `Env::send` and `env::SendError` through the
+  local-pid-only NIF delivery seam. Dead/exiting targets and exiting senders
+  report failure, sibling admission is serialized with exit, waiting targets
+  wake, ordinary send tracing precedes payload publication even when the
+  receiver is its own sibling-scheduler tracer, and the null-message-env
+  sequence-token behavior is preserved. The same-source oracle covers live,
+  self, and dead delivery.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
   surface and `SerdeTerm`. The 0.37.4 `serde` spelling/dependency and the whole
   safe feature graph now have feature-unified external-consumer coverage; the

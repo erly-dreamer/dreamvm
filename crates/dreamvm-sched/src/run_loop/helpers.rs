@@ -142,12 +142,10 @@ pub(super) fn max_heap_size_do_kill(
     _limit: usize,
     _atom_table: &AtomTable,
 ) -> bool {
-    use dreamvm_process::ProcessStatus;
-
     // Transition immediately to Exiting. The caller (run_one) is responsible
     // for driving the exit cascade via ProcessTable::exit_process once the
     // `proc` borrow is released.
-    proc.status = ProcessStatus::Exiting(dreamvm_process::ExitStatusReason { is_normal: false });
+    proc.transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: false });
     // Cancel any blocking-I/O trap so the driver task is not left dangling.
     proc.pending_trap = None;
 

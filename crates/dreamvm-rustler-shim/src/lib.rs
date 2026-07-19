@@ -53,10 +53,11 @@
 //! callback; false, panic, or registration failure vetoes the load. This is
 //! registration only: `ResourceArc`, resource codecs, destructor/down
 //! execution, monitoring, and resource-backed binaries are unfinished.
-//! General `Env` message operations and reference operations beyond
-//! [`Env::make_ref`] are still unfinished. The
-//! process and atom operations above are available only in an ordinary NIF
-//! call. Reference creation currently shares that ordinary-call capability.
+//! Normal-call [`Env::send`] supports same-VM [`LocalPid`] delivery with exact
+//! dead/exiting failure; general send targets and reference operations beyond
+//! [`Env::make_ref`] are still unfinished. The process and atom operations
+//! above are available only in an ordinary NIF call. Reference creation
+//! currently shares that ordinary-call capability.
 //! Initialization already has a private term arena but fails loudly until it
 //! gains a narrow VM reference-mint capability; dirty environments still need
 //! both that capability and a term arena. The normal-call arena supports the documented
@@ -81,7 +82,7 @@ mod codec;
 pub mod dynamic;
 /// Call-scoped environment compatibility path.
 pub mod env {
-    pub use crate::Env;
+    pub use crate::{Env, SendError};
 }
 /// NIF error compatibility path.
 pub mod error {
@@ -287,6 +288,14 @@ impl<'other> PartialEq<Env<'other>> for Env<'_> {
 
 impl Eq for Env<'_> {}
 
+/// Rustler's opaque failure from [`Env::send`].
+///
+/// Upstream intentionally exposes no reason field: a normal-process send
+/// fails when ERTS cannot admit delivery, including a dead local target or an
+/// exiting current process.
+#[derive(Clone, Copy, Debug)]
+pub struct SendError;
+
 impl<'call> Env<'call> {
     #[inline]
     fn consume_timeslice(self, percent: i32) -> bool {
@@ -311,8 +320,13 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
-    fn is_process_alive(self, pid: &erly_symbols::Pid) -> bool {
+    fn is_local_process_alive(self, pid: &erly_symbols::Pid) -> bool {
         self.process_capability().is_process_alive(pid)
+    }
+
+    #[inline]
+    fn local_pid_domain(self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.process_capability().local_pid_domain()
     }
 
     /// Return the pid of the process executing this ordinary NIF call.
@@ -322,7 +336,17 @@ impl<'call> Env<'call> {
     /// boundary instead of fabricating an identity.
     #[inline]
     pub fn pid(self) -> LocalPid {
-        LocalPid(self.process_capability().pid())
+        let process = self.process_capability();
+        LocalPid::bound(process.pid(), process.local_pid_domain())
+    }
+
+    /// Check whether a local process is alive in this VM.
+    ///
+    /// A retained pid from another in-process DREAM VM is never considered
+    /// alive, even when its visible pid bits collide with a local process.
+    #[inline]
+    pub fn is_process_alive(self, pid: LocalPid) -> bool {
+        pid.belongs_to(&self.local_pid_domain()) && self.is_local_process_alive(&pid.0)
     }
 
     /// Create a fresh BEAM reference in this environment.
@@ -369,7 +393,32 @@ impl<'call> Env<'call> {
         let name = name_or_pid.decode::<Atom>().ok()?;
         let pid = process.whereis(&name.0)?;
         let pid = process.canonical_local_pid(&pid)?;
-        process.is_process_alive(&pid).then_some(LocalPid(pid))
+        process
+            .is_process_alive(&pid)
+            .then(|| LocalPid::bound(pid, process.local_pid_domain()))
+    }
+
+    /// Send a message to a local process from this normal NIF call.
+    ///
+    /// The message is encoded in this call's environment. `Err(SendError)` is
+    /// returned when the retained pid belongs to another DREAM VM, when the
+    /// destination has exited before delivery admission, or when the current
+    /// sender is exiting. This is Rustler/ERTS `enif_send` behavior, not BEAM
+    /// `!`'s success-on-dead-pid contract.
+    #[inline]
+    pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
+        // Gate load/dirty environments before encoding, matching Rustler's
+        // normal-scheduler Env check.
+        let process = self.process_capability();
+        let message = message.encode(self);
+        let domain = process.local_pid_domain();
+        if !pid.belongs_to(&domain) {
+            return Err(SendError);
+        }
+        process
+            .nif_send(&pid.0, message.raw().clone())
+            .then_some(())
+            .ok_or(SendError)
     }
 
     /// Build Rustler's conventional `{error, reason}` return tuple.
@@ -420,6 +469,8 @@ trait TimesliceCapability {
 trait ProcessCapability {
     fn pid(&self) -> erly_symbols::Pid;
     fn make_ref(&self) -> erly_symbols::Ref;
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
@@ -453,6 +504,16 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
     fn make_ref(&self) -> erly_symbols::Ref {
         self.ops.borrow_mut().make_ref()
+    }
+
+    #[inline]
+    fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.ops.borrow_mut().local_pid_domain()
+    }
+
+    #[inline]
+    fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool {
+        self.ops.borrow_mut().nif_send(target, msg)
     }
 
     #[inline]
@@ -648,13 +709,12 @@ pub use num_bigint::BigInt;
 /// are `BadArg`.
 ///
 /// Fidelity note: upstream Rustler's raw pid handle is `Copy`. DREAM owns the
-/// canonical node atom inside the pid, so this type is intentionally `Clone`,
-/// not `Copy`. Clone it before calling consuming helpers when it is needed
-/// again. The checked compatibility contract is call-local: until the shim
-/// carries a VM-domain token, do not retain a `LocalPid` in static Rust state
-/// and encode it from a different DREAM VM in the same host process.
+/// canonical node atom and a lightweight VM-domain identity, so this type is
+/// intentionally `Clone`, not `Copy`. The identity lets retained values reject
+/// accidental reuse by another in-process DREAM VM without retaining its
+/// process table or registries.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct LocalPid(erly_symbols::Pid);
+pub struct LocalPid(erly_symbols::Pid, dreamvm_bif_traits::LocalPidDomain);
 
 impl PartialOrd for LocalPid {
     #[inline]
@@ -665,6 +725,8 @@ impl PartialOrd for LocalPid {
 
 impl Ord for LocalPid {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Different in-process VMs are distinct identity domains even when
+        // both expose the same `nonode@nohost` pid bits. Within a VM,
         // `enif_compare_pids` is `enif_compare(pid1, pid2)`. OTP's
         // `utils.c::pid_common` orders serial, then number, then node atom and
         // creation. `erly_symbols::Pid` derives a representation-oriented
@@ -672,37 +734,35 @@ impl Ord for LocalPid {
         // when serials differ. Normal decoding canonicalizes local pids (same
         // node/creation), while the full suffix keeps Ord consistent with Eq
         // even for an internally obtained noncanonical value.
-        self.0
-            .serial()
-            .cmp(&other.0.serial())
-            .then_with(|| self.0.id().cmp(&other.0.id()))
-            .then_with(|| self.0.node().cmp(other.0.node()))
-            .then_with(|| self.0.creation().cmp(&other.0.creation()))
+        self.1.cmp(&other.1).then_with(|| {
+            self.0
+                .serial()
+                .cmp(&other.0.serial())
+                .then_with(|| self.0.id().cmp(&other.0.id()))
+                .then_with(|| self.0.node().cmp(other.0.node()))
+                .then_with(|| self.0.creation().cmp(&other.0.creation()))
+        })
     }
 }
 
 impl LocalPid {
+    #[inline]
+    fn bound(pid: erly_symbols::Pid, domain: dreamvm_bif_traits::LocalPidDomain) -> Self {
+        Self(pid, domain)
+    }
+
+    #[inline]
+    fn belongs_to(&self, domain: &dreamvm_bif_traits::LocalPidDomain) -> bool {
+        self.1.same_vm(domain)
+    }
+
     /// Whether this local pid is alive as observed by the ordinary NIF call.
     ///
     /// The receiver matches Rustler's consuming signature. Because DREAM's
     /// representation is not `Copy`, clone it first when it is needed again.
     #[inline]
     pub fn is_alive(self, env: Env<'_>) -> bool {
-        env.is_process_alive(&self.0)
-    }
-}
-
-impl dreamvm_nif::Encode for LocalPid {
-    #[inline]
-    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
-        self.0.encode(builder);
-    }
-}
-
-impl dreamvm_nif::Decode for LocalPid {
-    #[inline]
-    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
-        erly_symbols::Pid::decode(term).map(LocalPid)
+        env.is_process_alive(self)
     }
 }
 
@@ -2037,8 +2097,13 @@ mod tests {
     #[test]
     fn local_pid_order_matches_enif_serial_then_number_order() {
         let node = erly_symbols::Atom::known("nonode@nohost");
-        let lower_serial_higher_number = LocalPid(erly_symbols::Pid::new(node.clone(), 10, 0, 0));
-        let higher_serial_lower_number = LocalPid(erly_symbols::Pid::new(node, 1, 1, 0));
+        let domain = dreamvm_bif_traits::LocalPidDomain::new();
+        let lower_serial_higher_number = LocalPid::bound(
+            erly_symbols::Pid::new(node.clone(), 10, 0, 0),
+            domain.clone(),
+        );
+        let higher_serial_lower_number =
+            LocalPid::bound(erly_symbols::Pid::new(node, 1, 1, 0), domain);
 
         assert!(lower_serial_higher_number < higher_serial_lower_number);
     }
@@ -2146,6 +2211,32 @@ mod tests {
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.whereis_pid(42_i64);
+                true
+            },
+        ));
+    }
+
+    #[test]
+    fn send_is_loudly_gated_in_current_dirty_and_init_environments() {
+        let pid = LocalPid::bound(
+            erly_symbols::Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0),
+            dreamvm_bif_traits::LocalPidDomain::new(),
+        );
+        let dirty = std::panic::catch_unwind(|| {
+            __private::with_dirty_env(|env| {
+                let _ = env.send(&pid, 1_i64);
+            });
+        });
+        assert!(dirty.is_err());
+
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let _ = env.send(&pid, 1_i64);
                 true
             },
         ));

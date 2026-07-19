@@ -75,6 +75,12 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
+Each sibling `ProcessTable` also clones the primary table's lightweight opaque
+local-pid domain token. This lets a retained Rustler `LocalPid` address any
+scheduler shard in the same VM while independent VMs remain distinct even when
+their visible pid bits collide. The token retains no scheduler or registry
+state.
+
 Environment construction takes the immutable cost overlay retained by the
 stateless BIF table and uses that same value to build the process and
 environment poles. Each table stores resolved executable models before the

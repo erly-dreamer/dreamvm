@@ -42,6 +42,7 @@ defmodule PortedNif.Native do
   def echo_pid(_pid), do: :erlang.nif_error(:nif_not_loaded)
   def env_atom_helpers(_pid), do: :erlang.nif_error(:nif_not_loaded)
   def whereis_pid(_name_or_pid), do: :erlang.nif_error(:nif_not_loaded)
+  def send_message(_pid, _message), do: :erlang.nif_error(:nif_not_loaded)
   def local_pid_order(_left, _right), do: :erlang.nif_error(:nif_not_loaded)
   def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
   def make_reference(), do: :erlang.nif_error(:nif_not_loaded)

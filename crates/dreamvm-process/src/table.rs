@@ -52,10 +52,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::inbox::{StagedEntry, StagedSignal};
+use crate::inbox::{NifSendReservation, StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::{ExportLookup, NativeSpawner};
+use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, NativeSpawner};
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
@@ -1492,6 +1492,26 @@ pub enum FastSend {
     DeliveredPreflipped(ErlPid, ProcessPriority),
 }
 
+/// A Rustler NIF send that has won target-liveness admission.
+///
+/// The value is intentionally opaque. The interpreter may emit the sender's
+/// ordinary process-trace event after preparation, then must pass it back to
+/// [`ProcessTable::commit_nif_send`] exactly once. Cross-scheduler preparation
+/// owns a producer reservation, so target exit waits for commit (or drop)
+/// without exposing the payload before its trace.
+pub struct PreparedNifSend {
+    target: ErlPid,
+    route: PreparedNifSendRoute,
+}
+
+enum PreparedNifSendRoute {
+    Resident,
+    Sibling {
+        home: usize,
+        reservation: NifSendReservation,
+    },
+}
+
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
 /// `erly_symbols::Pid`.
 ///
@@ -1667,6 +1687,11 @@ pub struct ProcessTable {
     /// below: a pure counter is not runtime state, so ADR 0014's
     /// by-value-table rule is unaffected.
     pid_gen: Arc<PidGenerator>,
+    /// Opaque identity shared by every table shard in this VM.
+    ///
+    /// A retained Rustler `LocalPid` clones only this zero-payload allocation,
+    /// never a registry or process table.
+    local_pid_domain: LocalPidDomain,
     /// Wire-visible name for a VM whose process identities were minted before
     /// distribution established its public identity.
     ///
@@ -2232,6 +2257,7 @@ impl ProcessTable {
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
             pid_gen: Arc::new(PidGenerator::local()),
+            local_pid_domain: LocalPidDomain::new(),
             wire_node_alias: None,
             atom_table,
             spawn_defaults,
@@ -2347,6 +2373,7 @@ impl ProcessTable {
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
             pid_gen,
+            local_pid_domain: LocalPidDomain::new(),
             wire_node_alias: None,
             atom_table,
             spawn_defaults,
@@ -2422,6 +2449,22 @@ impl ProcessTable {
             "process admission can only be shared by an empty table"
         );
         self.process_admission = Arc::clone(&owner.process_admission);
+    }
+
+    /// Join another empty table's VM-local pid identity domain.
+    #[doc(hidden)]
+    pub fn share_local_pid_domain_with(&mut self, owner: &Self) {
+        assert!(
+            self.processes.is_empty(),
+            "local pid identity can only be shared by an empty table"
+        );
+        self.local_pid_domain = owner.local_pid_domain.clone();
+    }
+
+    /// Return the lightweight identity attached to Rustler local-pid handles.
+    #[doc(hidden)]
+    pub fn local_pid_domain(&self) -> LocalPidDomain {
+        self.local_pid_domain.clone()
     }
 
     /// Return a cloneable handle for reserving helper-process slots before an
@@ -3609,6 +3652,95 @@ impl ProcessTable {
         self.atom_table
             .intern(atom.as_str())
             .unwrap_or_else(|_| AtomIndex::pack(atom.clone(), 0, 0))
+    }
+
+    /// Reserve Rustler's normal-call `enif_send(env, pid, NULL, message)`.
+    ///
+    /// This is intentionally not the BEAM `!` path. ERTS reports failure when
+    /// the concrete local target is gone or the current sender is exiting, and
+    /// its null message-environment branch attaches `am_undefined`: preserve a
+    /// receiver's current sequence token without advancing the sender token or
+    /// emitting a sequence-trace SEND event. A successful reservation keeps a
+    /// sibling target's exit cleanup behind the later commit, allowing the
+    /// ordinary process-trace event to be emitted first without holding the
+    /// producer mutex (the tracer may equal the receiver).
+    pub fn prepare_nif_send(
+        &mut self,
+        caller: &ErlPid,
+        target: &ErlPid,
+    ) -> Option<PreparedNifSend> {
+        let caller_can_send = self.processes.get(caller).is_some_and(|process| {
+            !matches!(
+                process.status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            )
+        });
+        if !caller_can_send || !self.is_local_node(target.node()) {
+            return None;
+        }
+
+        let target = self.localize_pid_for_lookup(target).into_owned();
+
+        if self.processes.contains_key(&target) {
+            if matches!(
+                self.processes.get(&target).map(|process| &process.status),
+                Some(ProcessStatus::Exiting(_) | ProcessStatus::Exited)
+            ) {
+                return None;
+            }
+            if self.inbox_directory.is_some() {
+                self.ingest(&target);
+            }
+            return Some(PreparedNifSend {
+                target,
+                route: PreparedNifSendRoute::Resident,
+            });
+        }
+
+        // A sibling-owned target is admitted directly through its stable inbox
+        // producer. The producer lock serializes admission with exit closure,
+        // giving this operation the boolean result ordinary routed sends do not
+        // need. A missing directory entry is already-dead, not a handled drop.
+        let (home, producer) = self
+            .inbox_directory
+            .as_ref()
+            .and_then(|directory| directory.get(&target))?;
+        self.cross_sched.as_ref()?;
+        let reservation = producer.reserve_nif_send()?;
+        Some(PreparedNifSend {
+            target,
+            route: PreparedNifSendRoute::Sibling { home, reservation },
+        })
+    }
+
+    /// Publish and wake a previously admitted NIF send.
+    ///
+    /// This is infallible with respect to target liveness: resident ownership
+    /// cannot change between prepare and commit on this scheduler thread, while
+    /// the sibling reservation makes exit wait until its payload is staged.
+    pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
+        match prepared.route {
+            PreparedNifSendRoute::Resident => {
+                let delivered =
+                    self.send_msg_token_prio(&prepared.target, msg, MsgToken::Undefined, false);
+                debug_assert!(delivered, "prepared resident NIF target disappeared");
+                self.pending_wakeups.push(prepared.target);
+            }
+            PreparedNifSendRoute::Sibling { home, reservation } => {
+                reservation.commit(msg, MsgToken::Undefined, false);
+                let outbox = self
+                    .cross_sched
+                    .as_ref()
+                    .expect("prepared sibling NIF send lost its outbox");
+                outbox.record_activity();
+                outbox.senders[home].send(CrossSchedSignal::Wake {
+                    target: Pid::new(prepared.target),
+                });
+                if let Some(wake) = &outbox.wake_home {
+                    wake(home);
+                }
+            }
+        }
     }
 
     /// Resolve a send target and route the message.
@@ -7527,7 +7659,7 @@ impl ProcessTable {
                 Some(p) => p,
                 None => return, // already gone
             };
-            proc.status = ProcessStatus::Exiting(reason.as_exit_status());
+            proc.transition_to_exiting(reason.as_exit_status());
             // Capture the dying process's active seq_trace token for its exit
             // signal, with the serial bump OTP's `send_gen_exit_signal` applies
             // (`erl_proc_sig_queue.c:1700-1703`: `seq_trace = c_p &&
@@ -8194,7 +8326,7 @@ impl ProcessTable {
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
-            proc.status = ProcessStatus::Exited;
+            proc.transition_to_exited();
         }
         if self.processes.remove(pid).is_some() {
             self.process_admission.release();
@@ -8241,7 +8373,7 @@ impl ProcessTable {
                 Some(p) => p,
                 None => return,
             };
-            proc.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+            proc.transition_to_exiting(ExitStatusReason { is_normal: true });
             // The monitor/link cluster lives behind the lazy rare box. A
             // process with no monitors (common) has `rare_opt() == None` and
             // we collect empties without forcing the allocation.
@@ -8321,7 +8453,7 @@ impl ProcessTable {
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
-            proc.status = ProcessStatus::Exited;
+            proc.transition_to_exited();
         }
         if self.processes.remove(pid).is_some() {
             self.process_admission.release();
@@ -9499,6 +9631,14 @@ mod tests {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
 
+    fn nif_send(table: &mut ProcessTable, caller: &ErlPid, target: &ErlPid, msg: &Term) -> bool {
+        let Some(prepared) = table.prepare_nif_send(caller, target) else {
+            return false;
+        };
+        table.commit_nif_send(prepared, msg);
+        true
+    }
+
     fn make_ref(n: u32) -> ErlRef {
         let node = "nonode@nohost"
             .parse::<Atom>()
@@ -10177,6 +10317,99 @@ mod tests {
         let ghost = ErlPid::new(node, 9999, 9999, 0);
         let ok = t.send(&ghost, Term::from(1i64));
         assert!(!ok, "send to dead PID must return false");
+    }
+
+    #[test]
+    fn nif_send_reports_delivery_and_preserves_sequence_trace_state() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let sender_token = SeqTraceToken {
+            serial_prev: 3,
+            serial_curr: 4,
+            send: true,
+            ..SeqTraceToken::default()
+        };
+        let receiver_token = SeqTraceToken {
+            serial_prev: 8,
+            serial_curr: 9,
+            ..SeqTraceToken::default()
+        };
+        t.get_mut(&caller).unwrap().flags.seq_trace_token = Some(sender_token.clone());
+        t.get_mut(&target).unwrap().flags.seq_trace_token = Some(receiver_token.clone());
+        t.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+
+        assert!(nif_send(&mut t, &caller, &target, &Term::from(42_i64)));
+        assert_eq!(t.take_pending_wakeups(), vec![target.clone()]);
+        assert_eq!(
+            t.get(&caller).unwrap().flags.seq_trace_token,
+            Some(sender_token),
+            "the NULL message-env path must not advance the sender token"
+        );
+        let target_process = t.get_mut(&target).unwrap();
+        assert_eq!(
+            target_process.inbox.peek_current(),
+            Some(&Term::from(42_i64))
+        );
+        assert_eq!(
+            target_process.consume_current_msg_token(),
+            MsgToken::Undefined
+        );
+        assert_eq!(
+            target_process.flags.seq_trace_token,
+            Some(receiver_token),
+            "am_undefined preserves the receiver's active token"
+        );
+    }
+
+    #[test]
+    fn nif_send_rejects_dead_or_exiting_participants() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let ghost = ErlPid::new(t.local_node().clone(), 9999, 0, 0);
+
+        assert!(!nif_send(&mut t, &caller, &ghost, &Term::from(1_i64)));
+
+        t.get_mut(&target)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        assert!(!nif_send(&mut t, &caller, &target, &Term::from(2_i64)));
+        assert!(t.get(&target).unwrap().inbox.message_is_empty());
+
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&caller)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        assert!(!nif_send(&mut t, &caller, &target, &Term::from(3_i64)));
+        assert!(t.get(&target).unwrap().inbox.message_is_empty());
+    }
+
+    #[test]
+    fn local_pid_domains_are_independent_until_tables_join_one_vm() {
+        let owner = table();
+        let mut sibling = table();
+        assert!(
+            !owner
+                .local_pid_domain()
+                .same_vm(&sibling.local_pid_domain())
+        );
+
+        sibling.share_local_pid_domain_with(&owner);
+        assert!(
+            owner
+                .local_pid_domain()
+                .same_vm(&sibling.local_pid_domain())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "local pid identity can only be shared by an empty table")]
+    fn local_pid_domain_refuses_to_move_a_resident_table_between_vms() {
+        let owner = table();
+        let mut occupied = table();
+        occupied.spawn(SpawnOpts::default());
+        occupied.share_local_pid_domain_with(&owner);
     }
 
     // -----------------------------------------------------------------------
@@ -14003,6 +14236,70 @@ mod tests {
     }
 
     #[test]
+    fn cross_scheduler_nif_send_reports_producer_admission_and_exit_race() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        sched_b.share_local_pid_domain_with(&sched_a);
+        let caller = sched_a.spawn(SpawnOpts::default());
+        let target = sched_b.spawn(SpawnOpts::default());
+        let producer = sched_b.get(&target).unwrap().inbox.producer();
+        let directory = Arc::new(InboxDirectory::new());
+        directory.set(target.clone(), 1, Arc::clone(&producer));
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+        let target_for_home = target.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(move |pid| usize::from(pid == &target_for_home)),
+        );
+        sched_a.install_inbox_directory(directory);
+
+        assert!(nif_send(&mut sched_a, &caller, &target, &Term::from(7_i64)));
+        assert!(matches!(
+            b_rx.drain().as_slice(),
+            [CrossSchedSignal::Wake { target: wake }] if wake.inner() == &target
+        ));
+        sched_b.ingest(&target);
+        let process = sched_b.get_mut(&target).unwrap();
+        assert_eq!(process.inbox.peek_current(), Some(&Term::from(7_i64)));
+        assert_eq!(process.consume_current_msg_token(), MsgToken::Undefined);
+
+        // Model target exit winning the producer-admission lock while a stale
+        // directory clone still exists. Unlike BEAM's routed send, NIF send
+        // must return false and must not post a wake.
+        sched_b
+            .get_mut(&target)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        assert!(!nif_send(
+            &mut sched_a,
+            &caller,
+            &target,
+            &Term::from(8_i64)
+        ));
+        assert!(b_rx.drain().is_empty());
+
+        // Halt removal drops the process while this test deliberately retains
+        // both the directory entry and a cloned producer. Neither stale handle
+        // may re-open admission or produce a wake.
+        sched_b.remove_process_halted(&target);
+        assert!(sched_b.get(&target).is_none());
+        assert!(producer.reserve_nif_send().is_none());
+        assert!(!nif_send(
+            &mut sched_a,
+            &caller,
+            &target,
+            &Term::from(9_i64)
+        ));
+        assert!(b_rx.drain().is_empty());
+    }
+
+    #[test]
     fn monitor_losing_admission_to_closed_sibling_delivers_noproc_down() {
         use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
@@ -14821,8 +15118,10 @@ mod tests {
         let mut table = table();
         let requester = table.spawn(SpawnOpts::default());
         let target = table.spawn(SpawnOpts::default());
-        table.get_mut(&target).unwrap().status =
-            ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+        table
+            .get_mut(&target)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
         let reply = IntrospectReply::new();
 
         assert!(!table.push_pending_introspect(

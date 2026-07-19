@@ -87,6 +87,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal-process `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
+| `Env::send` + `env::SendError` | Send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
@@ -109,16 +110,20 @@ is not available.
 
 The fixture exercises the call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
-the same call on dirty work returns `false`. General `Env` term and message
-verbs, and reference verbs beyond `make_ref`, are still unsupported. Normal
+the same call on dirty work returns `false`. Normal-call `Env::send` is
+supported for same-VM local pids and reports a dead destination; general term
+verbs and reference verbs beyond `make_ref` are still unsupported. Normal
 calls additionally expose the caller pid, local-pid liveness,
 registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`; those process operations are not available in dirty or load
 environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
 currently stages it on the ordinary-call VM capability and term arena, so
 dirty/load use remains loudly unavailable until those environments gain a
-narrow reference allocator and suitable arena. DREAM's `Atom` and `LocalPid` are `Clone`, not upstream `Copy`,
-because they own canonical identities. `NewBinary` is supported for normal
+narrow reference allocator and suitable arena. DREAM's `Atom` and `LocalPid`
+are `Clone`, not upstream `Copy`, because they own canonical identities.
+Retained `LocalPid` values also carry a lightweight originating-VM identity, so
+cross-VM encoding, liveness, and send are rejected rather than colliding.
+`NewBinary` is supported for normal
 calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;

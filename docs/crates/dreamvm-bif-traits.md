@@ -156,7 +156,10 @@ observed process liveness, and process-only registered-name lookup. They remain
 capability methods here because the shim cannot reach upward into the
 interpreter's atom or process tables. Rustler `Env::whereis_pid` composes the
 existing `whereis`, canonical-local-pid, and liveness verbs; it does not add a
-second registry seam.
+second registry seam. Rustler `Env::send` uses two additional narrow verbs: an
+opaque local-pid VM domain and local-pid-only NIF delivery. It deliberately
+does not reuse the general BEAM-send verb, whose success-on-dead and sequence
+trace semantics differ from `enif_send`.
 
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because

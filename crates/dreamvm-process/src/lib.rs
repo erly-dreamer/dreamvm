@@ -111,6 +111,6 @@ pub use table::{
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
     PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
-    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
-    ProcessTable, RegName, SendError, SpawnLimitError,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, PreparedNifSend,
+    ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
 };

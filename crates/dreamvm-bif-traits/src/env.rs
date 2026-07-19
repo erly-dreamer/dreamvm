@@ -167,6 +167,14 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.make_ref(&mut *self.ctx)
     }
 
+    /// Return the opaque identity used to bind retained Rustler local pids to
+    /// this VM.
+    #[doc(hidden)]
+    #[inline]
+    pub fn local_pid_domain(&mut self) -> crate::LocalPidDomain {
+        self.proc.local_pid_domain(&mut *self.ctx)
+    }
+
     /// The executing process's group leader, with the BEAM self fallback for
     /// a process that has not been assigned one explicitly.
     #[inline]
@@ -208,6 +216,17 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     #[inline]
     pub fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception> {
         self.proc.send(&mut *self.ctx, to, msg)
+    }
+
+    /// Deliver through Rustler's normal-call `enif_send` semantics.
+    ///
+    /// This deliberately differs from [`Self::send`]: it accepts only a local
+    /// pid and returns false when either the caller is exiting or the target
+    /// is gone at delivery admission.
+    #[doc(hidden)]
+    #[inline]
+    pub fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {
+        self.proc.nif_send(&mut *self.ctx, target, msg)
     }
 
     /// Link the executing process to `target`. Returns whether a link was

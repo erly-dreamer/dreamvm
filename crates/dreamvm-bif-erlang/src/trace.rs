@@ -638,7 +638,7 @@ thread_local! {
     /// The emit sites (this crate, L6) build the trace term and know the tracee,
     /// but the `IpTracerPort` (its framing engine + socket) lives in the
     /// scheduler's `PortTable` (L8). This thread-local is the seam: the emit
-    /// path pushes `(port_id, term)` here instead of `deliver_external`, and the
+    /// path pushes `(port_id, term)` here instead of routed mailbox delivery, and the
     /// scheduler -- which owns both the `VmRegistries` and the `PortTable` --
     /// drains it post-slot. This keeps L6 free of any `dreamvm-port` dependency
     /// while routing the live trace stream to the port driver.
@@ -670,10 +670,10 @@ pub fn has_module_tracers() -> bool {
 
 /// Route a built trace term to its tracer: a port tracer (queued for the
 /// scheduler's post-slot IP-tracer drain) when the tracee has one installed,
-/// otherwise the process tracer's mailbox via `deliver_external`.
+/// otherwise the process tracer's mailbox via routed local-pid delivery.
 ///
 /// This is the single deliver-site fork the IP-tracer live-wiring adds: every
-/// `emit_*` helper routes through here instead of calling `deliver_external`
+/// `emit_*` helper routes through here instead of calling a table delivery door
 /// directly. `tracee` selects the port-tracer association; `tracer` is the
 /// already-resolved process tracer used for the mailbox path.
 ///
@@ -693,8 +693,11 @@ fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid,
     if let Some(port) = port_tracer_for(tracee) {
         PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
     } else {
-        // Use `deliver_external` so a Waiting tracer process is woken up.
-        table.deliver_external(tracer, msg);
+        // A tracer may live on a sibling scheduler (including when the traced
+        // send's receiver is also its tracer). Route through the stable inbox
+        // directory so the trace event is delivered and woken wherever that
+        // process currently resides.
+        table.deliver_routed(tracer, msg);
     }
 }
 
@@ -4946,7 +4949,7 @@ mod tests {
     // ---------------------------------------------------------------------------
     //
     // These tests exercise the message shape produced by each emit_* function.
-    // They use a real ProcessTable with two processes so `deliver_external` can
+    // They use a real ProcessTable with two processes so routed delivery can
     // land the message in the tracer's mailbox.
 
     use dreamvm_atom_table::AtomTable;

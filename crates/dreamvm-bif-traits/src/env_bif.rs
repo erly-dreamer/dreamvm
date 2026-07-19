@@ -14,7 +14,8 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::pole::Pole;
 use crate::{
-    BifProcess, Env, MemoryStats, NativeSpawner, Priority, ProcessSummary, RegisterError, Sig,
+    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawner, Priority, ProcessSummary,
+    RegisterError, Sig,
 };
 
 /// Non-suspending VM operations available to a native BIF body.
@@ -37,6 +38,9 @@ pub trait EnvOps {
     fn should_yield(&self) -> bool;
     /// See [`Env::make_ref`].
     fn make_ref(&mut self) -> Ref;
+    /// See [`Env::local_pid_domain`].
+    #[doc(hidden)]
+    fn local_pid_domain(&mut self) -> LocalPidDomain;
     /// See [`Env::group_leader`].
     fn group_leader(&mut self) -> Pid;
     /// See [`Env::apply`].
@@ -46,6 +50,9 @@ pub trait EnvOps {
 
     /// See [`Env::send`].
     fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception>;
+    /// See [`Env::nif_send`].
+    #[doc(hidden)]
+    fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
     /// See [`Env::link`].
     fn link(&mut self, target: &Pid) -> bool;
     /// See [`Env::unlink`].
@@ -150,6 +157,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         Env::make_ref(self)
     }
     #[inline]
+    fn local_pid_domain(&mut self) -> LocalPidDomain {
+        Env::local_pid_domain(self)
+    }
+    #[inline]
     fn group_leader(&mut self) -> Pid {
         Env::group_leader(self)
     }
@@ -160,6 +171,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     #[inline]
     fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception> {
         Env::send(self, to, msg)
+    }
+    #[inline]
+    fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {
+        Env::nif_send(self, target, msg)
     }
     #[inline]
     fn link(&mut self, target: &Pid) -> bool {

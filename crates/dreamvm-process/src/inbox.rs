@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use dreamvm_term::{Ref, ReprView, Term};
 
@@ -569,17 +569,27 @@ pub struct InboxProducer {
     /// Set when the owner begins exit. Relationship admission checks this under
     /// the staging lock, serializing admission with exit cleanup.
     closed: AtomicBool,
+    /// NIF sends that won admission but have not published their payload yet.
+    ///
+    /// A reservation lets the caller emit the ordinary send trace before the
+    /// payload becomes visible without holding `staged` across trace routing
+    /// (the tracer may itself be this inbox). Exit closes admission and waits
+    /// for this count to reach zero before taking the staged queue.
+    nif_send_reservations: AtomicUsize,
+    nif_send_reservations_drained: Condvar,
 }
 
 impl InboxProducer {
     /// A fresh, empty producer handle.
-    fn new() -> Arc<Self> {
+    fn new(closed: bool) -> Arc<Self> {
         Arc::new(Self {
             staged: Mutex::new(Vec::new()),
             staged_len: AtomicUsize::new(0),
             staged_messages: AtomicUsize::new(0),
             staged_signals: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
+            closed: AtomicBool::new(closed),
+            nif_send_reservations: AtomicUsize::new(0),
+            nif_send_reservations_drained: Condvar::new(),
         })
     }
 
@@ -628,6 +638,23 @@ impl InboxProducer {
             token,
             priority,
         );
+    }
+
+    /// Reserve one NIF-send admission slot while the target is still alive.
+    ///
+    /// The caller emits its ordinary process trace after this succeeds and then
+    /// commits the payload. The staging mutex is deliberately released between
+    /// those steps: a process is allowed to trace to the receiver itself.
+    pub(crate) fn reserve_nif_send(self: &Arc<Self>) -> Option<NifSendReservation> {
+        let _guard = self.staged.lock().expect("inbox producer poisoned");
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.nif_send_reservations.fetch_add(1, Ordering::Relaxed);
+        Some(NifSendReservation {
+            producer: Arc::clone(self),
+            active: true,
+        })
     }
 
     /// Stage a message already detached by a cross-thread transport envelope.
@@ -713,10 +740,32 @@ impl InboxProducer {
         std::mem::take(&mut *guard)
     }
 
-    /// Close relationship admission and take every entry admitted first.
-    fn close_and_take_staged(&self) -> Vec<StagedEntry> {
+    /// Close new relationship and NIF-send admission.
+    ///
+    /// Any NIF send that reserved first is allowed to publish. Waiting uses a
+    /// condition variable that releases `staged`, so trace routing back to this
+    /// same inbox cannot deadlock.
+    pub(crate) fn close_admission(&self) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         self.closed.store(true, Ordering::Relaxed);
+        while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
+            guard = self
+                .nif_send_reservations_drained
+                .wait(guard)
+                .expect("inbox producer poisoned");
+        }
+    }
+
+    /// Close admission and take every entry admitted first.
+    pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        self.closed.store(true, Ordering::Relaxed);
+        while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
+            guard = self
+                .nif_send_reservations_drained
+                .wait(guard)
+                .expect("inbox producer poisoned");
+        }
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
@@ -733,6 +782,56 @@ impl InboxProducer {
     /// scheduler-owned inbox yet.
     fn signal_len(&self) -> usize {
         self.staged_signals.load(Ordering::Acquire)
+    }
+}
+
+/// An admitted cross-scheduler NIF send whose trace must precede publication.
+pub(crate) struct NifSendReservation {
+    producer: Arc<InboxProducer>,
+    active: bool,
+}
+
+impl NifSendReservation {
+    /// Publish the payload after its ordinary send trace has been emitted.
+    pub(crate) fn commit(mut self, term: &Term, token: MsgToken, priority: bool) {
+        // Detach before taking the shared staging lock. If allocation unwinds,
+        // this reservation's Drop can still release admission without a
+        // poisoned mutex or an exit thread stranded on the condition variable.
+        let term = dreamvm_term::OffHeapTerm::detach(term);
+        let token = StagedMsgToken::detach(token);
+        let producer = Arc::clone(&self.producer);
+        let mut guard = producer.staged.lock().expect("inbox producer poisoned");
+        guard.push(StagedEntry::Message {
+            term,
+            token,
+            priority,
+        });
+        producer.staged_messages.fetch_add(1, Ordering::Release);
+        producer.staged_len.store(guard.len(), Ordering::Release);
+        Self::finish(&producer, &mut self.active);
+    }
+
+    fn finish(producer: &InboxProducer, active: &mut bool) {
+        debug_assert!(*active);
+        *active = false;
+        let previous = producer
+            .nif_send_reservations
+            .fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(previous > 0);
+        if previous == 1 {
+            producer.nif_send_reservations_drained.notify_all();
+        }
+    }
+}
+
+impl Drop for NifSendReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let producer = Arc::clone(&self.producer);
+        let _guard = producer.staged.lock().expect("inbox producer poisoned");
+        Self::finish(&producer, &mut self.active);
     }
 }
 
@@ -841,6 +940,9 @@ pub struct Inbox {
     /// created, and created lazily because `+S 1` never publishes producer
     /// handles into the cross-scheduler inbox directory.
     producer: OnceLock<Arc<InboxProducer>>,
+    /// Closed before the lifecycle status becomes `Exiting` or `Exited`.
+    /// This also covers the race where no producer has been created yet.
+    admission_closed: AtomicBool,
 }
 
 impl Inbox {
@@ -856,6 +958,7 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
             producer: OnceLock::new(),
+            admission_closed: AtomicBool::new(false),
         }
     }
 
@@ -867,7 +970,16 @@ impl Inbox {
     /// moves with the process). The sharded `pid -> Arc<InboxProducer>`
     /// addressing directory (a later sub-chunk) hands these out at spawn.
     pub fn producer(&self) -> Arc<InboxProducer> {
-        Arc::clone(self.producer.get_or_init(InboxProducer::new))
+        let producer = Arc::clone(
+            self.producer
+                .get_or_init(|| InboxProducer::new(self.admission_closed.load(Ordering::Acquire))),
+        );
+        // Close wins even if it raced the OnceLock initialization between its
+        // flag store and its best-effort `get()`.
+        if self.admission_closed.load(Ordering::Acquire) {
+            producer.close_admission();
+        }
+        producer
     }
 
     /// Take this inbox's staged cross-scheduler entries (FIFO), leaving the
@@ -885,8 +997,17 @@ impl Inbox {
             .map_or_else(Vec::new, |producer| producer.take_staged())
     }
 
+    /// Close cross-scheduler admission without consuming staged work.
+    pub(crate) fn close_admission(&self) {
+        self.admission_closed.store(true, Ordering::Release);
+        if let Some(producer) = self.producer.get() {
+            producer.close_admission();
+        }
+    }
+
     /// Close cross-scheduler relationship admission and take prior work.
     pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
+        self.admission_closed.store(true, Ordering::Release);
         self.producer
             .get()
             .map_or_else(Vec::new, |producer| producer.close_and_take_staged())
@@ -2943,6 +3064,83 @@ mod tests {
             .collect();
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn producer_close_waits_for_admitted_nif_send_commit_and_rejects_late_reserve() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let reservation = producer.reserve_nif_send().expect("live admission");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer = {
+            let producer = Arc::clone(&producer);
+            std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                producer.close_admission();
+                closed_tx.send(()).unwrap();
+            })
+        };
+
+        entered_rx.recv().unwrap();
+        while !producer.closed.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(
+            closed_rx.try_recv().is_err(),
+            "close must wait for the reservation"
+        );
+        assert!(
+            producer.reserve_nif_send().is_none(),
+            "admission closes before the earlier reservation commits"
+        );
+
+        reservation.commit(&int(7), MsgToken::Undefined, false);
+        closed_rx.recv().unwrap();
+        closer.join().unwrap();
+        inbox.ingest();
+        assert_eq!(inbox.peek_all(), vec![int(7)]);
+    }
+
+    #[test]
+    fn producer_close_waits_for_dropped_nif_send_reservation() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let reservation = producer.reserve_nif_send().expect("live admission");
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer = {
+            let producer = Arc::clone(&producer);
+            std::thread::spawn(move || {
+                producer.close_admission();
+                closed_tx.send(()).unwrap();
+            })
+        };
+
+        while !producer.closed.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(closed_rx.try_recv().is_err());
+        drop(reservation);
+        closed_rx.recv().unwrap();
+        closer.join().unwrap();
+        assert_eq!(producer.message_len(), 0);
+    }
+
+    #[test]
+    fn nif_send_reservation_keeps_trace_shaped_message_before_payload() {
+        let mut inbox = Inbox::new();
+        let producer = inbox.producer();
+        let reservation = producer.reserve_nif_send().expect("live admission");
+
+        producer.stage_message(int(1), None);
+        reservation.commit(&int(2), MsgToken::Undefined, false);
+        inbox.ingest();
+
+        assert_eq!(
+            inbox.peek_all(),
+            vec![int(1), int(2)],
+            "trace publication precedes the reserved payload"
+        );
     }
 
     /// `signal_floor` must stay a valid lower bound (no Signal below it) across

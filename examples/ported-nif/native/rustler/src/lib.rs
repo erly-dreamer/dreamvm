@@ -247,6 +247,11 @@ fn whereis_pid<'a>(env: rustler::Env<'a>, name_or_pid: rustler::Term<'a>) -> Opt
 }
 
 #[rustler::nif]
+fn send_message<'a>(env: rustler::Env<'a>, pid: LocalPid, message: rustler::Term<'a>) -> bool {
+    env.send(&pid, message).is_ok()
+}
+
+#[rustler::nif]
 fn local_pid_order(left: LocalPid, right: LocalPid) -> i64 {
     match left.cmp(&right) {
         std::cmp::Ordering::Less => -1,

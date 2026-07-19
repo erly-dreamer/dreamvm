@@ -42,6 +42,7 @@ defmodule PortedNif do
     remote_pid_badarg: {:error, :badarg},
     env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
     whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
+    env_send: {true, true, true, true, true},
     local_pid_serial_order: -1,
     ref_roundtrip: true,
     reference_helpers: {true, true, true},
@@ -177,6 +178,7 @@ defmodule PortedNif do
       remote_pid_badarg: capture_error(fn -> Native.echo_pid(remote_pid()) end),
       env_atom_helpers: Native.env_atom_helpers(self()),
       whereis_pid: whereis_pid_report(),
+      env_send: env_send_report(),
       local_pid_serial_order:
         Native.local_pid_order(
           :erlang.list_to_pid(~c"<0.10.0>"),
@@ -324,6 +326,45 @@ defmodule PortedNif do
       unregister_if_owned(:ported_nif_whereis_live, registered)
       send(registered, :stop)
     end
+  end
+
+  defp env_send_report do
+    parent = self()
+
+    receiver =
+      spawn(fn ->
+        receive do
+          message -> send(parent, {:ported_nif_delivered, self(), message})
+        end
+      end)
+
+    live_result = Native.send_message(receiver, {:from_nif, 42})
+
+    live_delivered =
+      receive do
+        {:ported_nif_delivered, ^receiver, {:from_nif, 42}} -> true
+      after
+        1_000 -> false
+      end
+
+    dead = spawn(fn -> :ok end)
+    monitor = Process.monitor(dead)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^dead, _reason} -> :ok
+    end
+
+    dead_rejected = Native.send_message(dead, :too_late) == false
+    self_result = Native.send_message(self(), :ported_nif_self_send)
+
+    self_delivered =
+      receive do
+        :ported_nif_self_send -> true
+      after
+        1_000 -> false
+      end
+
+    {live_result, live_delivered, dead_rejected, self_result, self_delivered}
   end
 
   defp whereis_pid_report_with_dead_process(registered) do

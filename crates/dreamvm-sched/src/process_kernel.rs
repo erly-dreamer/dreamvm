@@ -861,7 +861,7 @@ impl ProcessKernel {
             return false;
         }
         if let Some(process) = self.table.get_mut(pid) {
-            process.status = ProcessStatus::Exiting(ExitStatusReason {
+            process.transition_to_exiting(ExitStatusReason {
                 is_normal: reason.is_normal(),
             });
         } else {
@@ -884,7 +884,7 @@ impl ProcessKernel {
     /// does not send a second terminal event.
     pub(crate) fn mark_hosted_exit(&mut self, pid: &ErlPid, reason: &ExitReason) {
         if let Some(process) = self.table.get_mut(pid) {
-            process.status = ProcessStatus::Exiting(ExitStatusReason {
+            process.transition_to_exiting(ExitStatusReason {
                 is_normal: reason.is_normal(),
             });
         }

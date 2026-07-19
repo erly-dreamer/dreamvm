@@ -216,7 +216,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
   compile error, matching Rustler 0.37.4 codegen. A normal call carries a fresh,
   invariant-lifetime arena identity and capability over the live `EnvOps`.
-  `Env::pid`, `LocalPid::is_alive`, local-only pid decoding,
+  `Env::pid`, `Env::is_process_alive`, `LocalPid::is_alive`, local-only pid decoding,
   `Env::error_tuple`, and the atom operations above use that process
   capability. `Env::make_ref` currently rides the same `EnvOps` route for a
   narrower VM-level service: it takes the canonical node from the live process
@@ -233,11 +233,20 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rustler's direct remote-pid path
   unwraps failed `LocalPid` decoding and therefore raises `nif_panicked`; the
   shim preserves and differentially checks that surprising edge.
-  `LocalPid` has exact equality and ordering, but is `Clone`
-  rather than upstream's `Copy` because DREAM owns its canonical node atom.
-  Its comparator follows OTP `enif_compare_pids`/`pid_common`: serial, process
-  number, node atom, then creation; it does not reuse the canonical pid type's
-  representation-oriented derived order.
+  Normal-call `Env::send(&LocalPid, message)` encodes in the call Env and
+  returns the opaque `env::SendError` on a dead target, exiting sender, or
+  foreign-VM retained pid. Its local-pid-only runtime seam wakes resident and
+  sibling targets, reports producer admission across the target-exit race,
+  carries ERTS's `am_undefined` message token, emits ordinary process send
+  tracing, and neither advances nor emits sequence tracing. It does not accept
+  names or inherit BEAM `!`'s success-on-dead rule.
+  `LocalPid` retains a lightweight opaque VM-domain allocation, so colliding
+  visible pid values from independent in-process DREAM VMs remain distinct for
+  equality, hashing, ordering, liveness, encoding, and sending. Holding it
+  retains no process table or registry. Within one domain its comparator
+  follows OTP `enif_compare_pids`/`pid_common`: serial, process number, node
+  atom, then creation. It is `Clone` rather than upstream's `Copy` because
+  DREAM owns its canonical node atom and domain identity.
   For `schedule::consume_timeslice`, release OTP's
   `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
   post-charge yield state is returned. A dirty call constructs a no-op `Env`
@@ -247,8 +256,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   helpers consume this same arena. Process/atom operations invoked in a dirty
   or initialization environment fail loudly. `make_ref` also fails loudly
   there under the current staged implementation, rather than implying that
-  upstream needs process identity. `whereis_pid` is likewise ordinary-only in
-  the current shim. General message, ETF, and remaining reference verbs remain
+  upstream needs process identity. `whereis_pid` and `send` are likewise
+  ordinary-only in the current shim. ETF and remaining reference verbs remain
   unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
@@ -266,15 +275,8 @@ proof, not a forced mapping):
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
-  fresh reference creation, process-name lookup, and `error_tuple`; `send` and
-  `binary_to_term` still require their named designs.
-- Cross-VM retained `LocalPid` identity. Decode, `Env::pid`, liveness,
-  ordering, and re-encode are exact within one ordinary call. A linked Rust
-  module may be shared by multiple DREAM VMs in one host process, however, and
-  the owned wrapper does not yet carry a VM-domain token. Prove and implement
-  that token before claiming that a pid retained in static Rust state can be
-  safely encoded by a later call from another VM; the later send/whereis slice
-  is the natural forcing consumer.
+  fresh reference creation, process-name lookup, local-pid NIF delivery, and
+  `error_tuple`; `binary_to_term` still requires its named design.
 - Remaining feature codec surfaces: the safe 0.37.4 feature spellings and
   dependency graph resolve exactly, but high-level modules such as
   `rustler::serde` still need exact implementations and differential cases.

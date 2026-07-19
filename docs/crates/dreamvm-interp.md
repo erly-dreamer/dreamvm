@@ -73,6 +73,16 @@ Process-aware native BIFs send exit signals through the ordinary queued BEAM
 signal path. They never remove another process from `ProcessTable` directly;
 the target's scheduler drains the signal and owns terminal cleanup.
 
+Rustler's normal-call `Env::send` uses the distinct `BifProcess::nif_send`
+route. `ProcessImpl` supplies the current caller, delegates exact local-pid
+admission to `ProcessTable`, emits ordinary process send tracing only after a
+successful admission and before publishing the payload, then commits delivery.
+The cross-scheduler reservation does not hold the receiver's producer lock
+while tracing, so the receiver can itself be the tracer without deadlock. This
+route deliberately does not invoke the general BEAM-send sequence-trace path:
+Rustler passes a null message environment, for which OTP uses an undefined
+message token and emits no sequence SEND event.
+
 `InitArgs` also carries values consumed through `-configfd`. The
 `init:get_configfd/1` and `init:set_configfd/2` serve that VM-local cache to
 OTP's application controller, while `init:script_name/0` supplies the concrete

@@ -518,17 +518,47 @@ types are intentionally `Clone`, not `Copy`. The consuming method signatures
 still match Rustler; clone first when the value is used afterward, as the
 example does. This difference is caught at compile time rather than hidden.
 
-Keep shim `LocalPid` values call-local for now. A host process can run multiple
-DREAM VMs while linked Rust code shares static state, and the current owned pid
-wrapper does not carry the originating VM's domain token. Returning or using a
-pid during the call that decoded or created it is checked; storing it globally
-and encoding it from a later call into another VM is not yet a supported
-contract.
+You may retain a shim `LocalPid` across calls. DREAM carries a lightweight,
+opaque originating-VM identity beside the visible pid, without retaining the
+VM's process table or registries. A later call in the same VM can encode, test,
+or send to it. A call in another in-process DREAM VM treats it as foreign:
+liveness is false, send returns `SendError`, and encoding fails loudly instead
+of letting colliding `nonode@nohost` pid bits address the wrong process.
 
 These process operations require an ordinary NIF call. A dirty NIF and a
 module load callback have no ordinary caller capability; invoking `pid`, atom
-table operations, pid decoding/liveness, or similar process helpers there
-fails loudly.
+table operations, pid decoding/liveness, `send`, or similar process helpers
+there fails loudly.
+
+### Send a message to a local process
+
+Use `Env::send` when a normal Rustler NIF already has a `LocalPid`:
+
+```rust
+#[rustler::nif]
+fn notify<'a>(
+    env: rustler::Env<'a>,
+    recipient: rustler::LocalPid,
+    message: rustler::Term<'a>,
+) -> Result<(), rustler::env::SendError> {
+    env.send(&recipient, message)
+}
+```
+
+The message is encoded in this call's environment. Success means delivery won
+the target-exit race; a dead target or an exiting sender returns the opaque
+`SendError`. This differs from the BEAM `recipient ! message` operator, which
+deliberately reports success for a dead pid. The Rustler method accepts only a
+local pid, not a registered name or another send-target shape.
+
+DREAM preserves the less visible ERTS details too: a successful send wakes a
+waiting process on the same or another scheduler and remains visible to
+ordinary process tracing, with the send trace published before the payload even
+when the receiver is itself the tracer. Because Rustler passes a null message
+environment, it does not advance or emit sequence tracing and the receiver
+preserves its existing sequence token. Initialization and dirty `Env::send`
+remain gated; they need separately owned capabilities rather than a fabricated
+caller.
 
 ### Find a local process by name or pid
 

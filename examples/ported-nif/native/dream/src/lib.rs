@@ -33,6 +33,7 @@ register_nif_interception! {
         ECHO_PID_BIF,
         ENV_ATOM_HELPERS_BIF,
         WHEREIS_PID_BIF,
+        SEND_MESSAGE_BIF,
         LOCAL_PID_ORDER_BIF,
         ECHO_REF_BIF,
         MAKE_REFERENCE_BIF,
@@ -275,6 +276,11 @@ fn whereis_pid(env: &mut dyn EnvOps, name_or_pid: Term) -> Result<Option<Pid>, E
         }
         _ => Ok(None),
     }
+}
+
+#[bif(wants_env = true)]
+fn send_message(env: &mut dyn EnvOps, pid: Pid, message: Term) -> bool {
+    env.nif_send(&pid, message)
 }
 
 #[bif(wants_env = true)]

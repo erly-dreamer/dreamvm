@@ -3079,6 +3079,23 @@ pub struct CodePin {
 }
 
 impl Process {
+    /// Begin process exit and close cross-scheduler admission first.
+    ///
+    /// Every lifecycle path must use this transition rather than assigning the
+    /// status directly. Closing first makes an `Exiting` process incapable of
+    /// accepting a later relationship operation or Rustler NIF send, including
+    /// through a stale producer clone retained by a sibling scheduler.
+    pub fn transition_to_exiting(&mut self, reason: ExitStatusReason) {
+        self.inbox.close_admission();
+        self.status = ProcessStatus::Exiting(reason);
+    }
+
+    /// Complete process exit, preserving the admission-closed invariant.
+    pub fn transition_to_exited(&mut self) {
+        self.inbox.close_admission();
+        self.status = ProcessStatus::Exited;
+    }
+
     /// Approximate total bytes this process holds -- the heap arenas plus the
     /// message queue -- matching `process_info(Pid, memory)`
     /// (`erl_bif_info.c` `ERTS_PI_IX_MEMORY` -> `erts_process_memory`).
