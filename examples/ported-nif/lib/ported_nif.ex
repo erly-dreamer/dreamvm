@@ -50,6 +50,20 @@ defmodule PortedNif do
     derived_struct: {PortedNif.DerivedStruct, 5, "struct"},
     derived_struct_module_error: {:error, :invalid_struct},
     derived_exception: {PortedNif.DerivedException, true, "boom", 6},
+    derived_unit: :http_ready,
+    derived_unit_error: {:error, :invalid_variant},
+    derived_tagged_unit: :idle,
+    derived_tagged_tuple: {:pair, 7, "tagged"},
+    derived_tagged_named: {:detail, 8, "named", [:code, :label]},
+    derived_tagged_arity_error: {:error, "The tuple must have 3 elements, but it has 2"},
+    derived_tagged_position_error: {:error, "Could not decode field on position 1"},
+    derived_tagged_map_error: {:error, "The second element of the tuple must be a map"},
+    derived_tagged_field_error: {:error, "Could not decode field 'code' on Enum 'ProductTagged'"},
+    derived_tagged_variant_error: {:error, :invalid_variant},
+    derived_untagged_signed: {:untagged_signed, 7},
+    derived_untagged_unsigned: {:untagged_unsigned, 9_223_372_036_854_775_808},
+    derived_untagged_text: {:untagged_text, "untagged"},
+    derived_untagged_error: {:error, :invalid_variant},
     alias_term: {:aliased, [1, 2, 3]},
     error_badarg: {:error, :badarg},
     error_atom: :semantic_atom,
@@ -111,6 +125,12 @@ defmodule PortedNif do
         code: 6
       })
 
+    {:detail, tagged_fields} =
+      Native.derived_tagged_echo({:detail, %{code: 8, label: "named", extra: :dropped}})
+
+    %{code: tagged_code, label: tagged_label} = tagged_fields
+    tagged_keys = tagged_fields |> Map.keys() |> Enum.sort()
+
     [
       checksum_empty: Native.checksum(<<>>),
       checksum_bytes: Native.checksum(<<0, 1, 2, 255>>),
@@ -155,6 +175,27 @@ defmodule PortedNif do
       derived_exception:
         {derived_exception.__struct__, derived_exception.__exception__, derived_exception.message,
          derived_exception.code},
+      derived_unit: Native.derived_unit_echo(:http_ready),
+      derived_unit_error: capture_error(fn -> Native.derived_unit_echo(:unknown_unit) end),
+      derived_tagged_unit: Native.derived_tagged_echo(:idle),
+      derived_tagged_tuple: Native.derived_tagged_echo({:pair, 7, "tagged"}),
+      derived_tagged_named: {:detail, tagged_code, tagged_label, tagged_keys},
+      derived_tagged_arity_error: capture_error(fn -> Native.derived_tagged_echo({:pair, 7}) end),
+      derived_tagged_position_error:
+        capture_error(fn -> Native.derived_tagged_echo({:pair, "seven", "tagged"}) end),
+      derived_tagged_map_error:
+        capture_error(fn -> Native.derived_tagged_echo({:detail, :not_a_map}) end),
+      derived_tagged_field_error:
+        capture_error(fn ->
+          Native.derived_tagged_echo({:detail, %{code: "eight", label: "named"}})
+        end),
+      derived_tagged_variant_error:
+        capture_error(fn -> Native.derived_tagged_echo({:unknown_tag, 1}) end),
+      derived_untagged_signed: Native.derived_untagged_select(7),
+      derived_untagged_unsigned: Native.derived_untagged_select(9_223_372_036_854_775_808),
+      derived_untagged_text: Native.derived_untagged_select("untagged"),
+      derived_untagged_error:
+        capture_error(fn -> Native.derived_untagged_select([:no, :matching, :decoder]) end),
       alias_term: Native.alias_term({:aliased, [1, 2, 3]}),
       error_badarg: capture_error(fn -> Native.error_badarg() end),
       error_atom: Native.error_atom(),

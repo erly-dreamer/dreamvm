@@ -1,14 +1,17 @@
-//! Compile contracts for Rustler 0.37's product-shape derives.
+//! Compile contracts for Rustler 0.37's product and enum derives.
 //!
 //! Regenerate snapshots after an intentional diagnostic change with
 //! `TRYBUILD=overwrite cargo test -p rustler --test derive_ui`.
 
 #[test]
-fn product_derives_preserve_valid_source_and_reject_invalid_declarations() {
+fn derives_preserve_valid_source_and_reject_invalid_declarations() {
     let tests = trybuild::TestCases::new();
     tests.pass("tests/ui/derive/product_shapes.rs");
     tests.pass("tests/ui/derive/directional.rs");
     tests.pass("tests/ui/derive/generics.rs");
+    tests.pass("tests/ui/derive/enum_shapes.rs");
+    tests.pass("tests/ui/derive/enum_directional.rs");
+    tests.pass("tests/ui/derive/enum_generics.rs");
 
     for case in [
         "invalid_map_target",
@@ -26,6 +29,13 @@ fn product_derives_preserve_valid_source_and_reject_invalid_declarations() {
         "malformed_module",
         "unknown_option",
         "malformed_rustler_attribute",
+        "invalid_unit_enum_target",
+        "invalid_unit_enum_variant",
+        "invalid_tagged_enum_target",
+        "invalid_untagged_enum_target",
+        "invalid_untagged_enum_unit",
+        "invalid_untagged_enum_named",
+        "invalid_untagged_enum_multi",
     ] {
         tests.compile_fail(format!("tests/ui/derive/{case}.rs"));
     }

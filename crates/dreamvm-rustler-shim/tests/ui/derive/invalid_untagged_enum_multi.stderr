@@ -1,0 +1,5 @@
+error: NifUntaggedEnum requires every variant to have exactly one unnamed field
+ --> tests/ui/derive/invalid_untagged_enum_multi.rs:3:5
+  |
+3 |     Value(i64, i64),
+  |     ^^^^^^^^^^^^^^^

@@ -30,6 +30,11 @@ derives now keep their upstream product shapes, directional selection, generic
 and borrowed bounds, field errors, and exception-marker asymmetry. Invalid
 derive declarations receive stable diagnostics, and unknown options are never
 silently swallowed.
+Rustler's `NifUnitEnum`, `NifTaggedEnum`, and `NifUntaggedEnum` derives now
+preserve upstream atom and tuple/map shapes, snake-case names, directional and
+generic bounds, field failures, and declaration-order first-success decoding.
+The same-source stock-BEAM/shim/native oracle covers overlapping untagged
+decoders and canonicalizes only Rustler-unspecified map visitation order.
 
 ## [0.7.0] -- 2026-07-11
 

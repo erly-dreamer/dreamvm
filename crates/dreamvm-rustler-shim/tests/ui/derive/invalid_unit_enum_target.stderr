@@ -1,0 +1,5 @@
+error: NifUnitEnum can only be derived for an enum
+ --> tests/ui/derive/invalid_unit_enum_target.rs:2:1
+  |
+2 | struct Invalid;
+  | ^^^^^^^^^^^^^^^

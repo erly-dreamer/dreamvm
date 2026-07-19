@@ -1,0 +1,305 @@
+use std::collections::BTreeMap;
+
+use proc_macro2::{Span, TokenStream};
+use quote::{quote, quote_spanned};
+use syn::{Data, Fields, FieldsNamed, FieldsUnnamed, Ident, Variant, spanned::Spanned};
+
+use crate::context::Context;
+
+pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast)?;
+    let variants = match &ast.data {
+        Data::Enum(_) => ctx.variants.as_deref().unwrap_or_default(),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                ast,
+                "NifTaggedEnum can only be derived for an enum",
+            ));
+        }
+    };
+
+    // Rustler deduplicates atom declarations shared by variants and named
+    // fields. A BTreeMap retains that behavior without HashMap iteration
+    // nondeterminism in the expansion.
+    let mut atom_defs = BTreeMap::new();
+    for variant in variants {
+        for field in variant.fields.iter() {
+            if let Some(ident) = &field.ident {
+                atom_defs.insert(
+                    Context::ident_to_atom_name(ident),
+                    Context::ident_to_atom_fun(ident),
+                );
+            }
+        }
+        atom_defs.insert(
+            Context::ident_to_atom_name(&variant.ident),
+            Context::ident_to_atom_fun(&variant.ident),
+        );
+    }
+    let atoms = atom_defs.into_iter().map(|(atom_name, atom_fun)| {
+        quote! {
+            #atom_fun = #atom_name,
+        }
+    });
+
+    let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    let decoder = if ctx.decode() {
+        gen_decoder(&ctx, variants, &atoms_module_name)?
+    } else {
+        TokenStream::new()
+    };
+    let encoder = if ctx.encode() {
+        gen_encoder(&ctx, variants, &atoms_module_name)?
+    } else {
+        TokenStream::new()
+    };
+
+    Ok(quote! {
+        #[allow(non_snake_case)]
+        mod #atoms_module_name {
+            ::rustler::atoms! {
+                #(#atoms)*
+            }
+        }
+
+        #decoder
+        #encoder
+    })
+}
+
+fn gen_decoder(
+    ctx: &Context<'_>,
+    variants: &[&Variant],
+    atoms_module_name: &Ident,
+) -> syn::Result<TokenStream> {
+    let enum_name = ctx.ident;
+    let unit_decoders = variants
+        .iter()
+        .filter(|variant| matches!(variant.fields, Fields::Unit))
+        .map(|variant| {
+            let variant_ident = &variant.ident;
+            let atom_fun = Context::ident_to_atom_fun(variant_ident);
+            quote_spanned! { variant.span() =>
+                if unit == #atom_fun() {
+                    return Ok(#enum_name::#variant_ident);
+                }
+            }
+        });
+
+    let mut payload_decoders = Vec::new();
+    for variant in variants {
+        let variant_ident = &variant.ident;
+        let atom_fun = Context::ident_to_atom_fun(variant_ident);
+        match &variant.fields {
+            Fields::Unit => {}
+            Fields::Unnamed(fields) => payload_decoders.push(gen_unnamed_decoder(
+                enum_name,
+                fields,
+                variant_ident,
+                atom_fun,
+            )),
+            Fields::Named(fields) => payload_decoders.push(gen_named_decoder(
+                enum_name,
+                fields,
+                variant_ident,
+                atom_fun,
+            )?),
+        }
+    }
+
+    Ok(crate::encode_decode_templates::decoder(
+        ctx,
+        quote! {
+            use #atoms_module_name::*;
+
+            fn try_decode_field<'a, T>(
+                term: ::rustler::Term<'a>,
+                field: ::rustler::Atom,
+            ) -> ::rustler::NifResult<T>
+            where
+                T: ::rustler::Decoder<'a>,
+            {
+                match ::rustler::Decoder::decode(term.map_get(&field)?) {
+                    Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                        "Could not decode field :{:?} on %{{}}",
+                        field
+                    )))),
+                    Ok(value) => Ok(value),
+                }
+            }
+
+            if let Ok(unit) = ::rustler::types::atom::Atom::from_term(term) {
+                #(#unit_decoders)*
+            } else if let Ok(tuple) = ::rustler::types::tuple::get_tuple(term) {
+                let name = tuple
+                    .first()
+                    .and_then(|&first| ::rustler::types::atom::Atom::from_term(first).ok())
+                    .ok_or(::rustler::Error::RaiseAtom("invalid_variant"))?;
+                #(#payload_decoders)*
+            }
+
+            Err(::rustler::Error::RaiseAtom("invalid_variant"))
+        },
+    ))
+}
+
+fn gen_encoder(
+    ctx: &Context<'_>,
+    variants: &[&Variant],
+    atoms_module_name: &Ident,
+) -> syn::Result<TokenStream> {
+    let enum_name = ctx.ident;
+    let mut variant_encoders = Vec::with_capacity(variants.len());
+    for variant in variants {
+        let variant_ident = &variant.ident;
+        let atom_fun = Context::ident_to_atom_fun(variant_ident);
+        variant_encoders.push(match &variant.fields {
+            Fields::Unit => quote_spanned! { variant.span() =>
+                #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atom_fun(), env),
+            },
+            Fields::Unnamed(fields) => {
+                gen_unnamed_encoder(enum_name, fields, variant_ident, atom_fun)
+            }
+            Fields::Named(fields) => gen_named_encoder(enum_name, fields, variant_ident, atom_fun)?,
+        });
+    }
+
+    Ok(crate::encode_decode_templates::encoder(
+        ctx,
+        quote! {
+            use #atoms_module_name::*;
+
+            match self {
+                #(#variant_encoders)*
+            }
+        },
+    ))
+}
+
+fn gen_unnamed_decoder(
+    enum_name: &Ident,
+    fields: &FieldsUnnamed,
+    variant_ident: &Ident,
+    atom_fun: Ident,
+) -> TokenStream {
+    let decoded_fields = fields.unnamed.iter().enumerate().map(|(index, field)| {
+        let tuple_index = index + 1;
+        let ty = &field.ty;
+        quote_spanned! { field.span() =>
+            <#ty as ::rustler::Decoder>::decode(tuple[#tuple_index]).map_err(|_| {
+                ::rustler::Error::RaiseTerm(Box::new(format!(
+                    "Could not decode field on position {}",
+                    #tuple_index
+                )))
+            })?
+        }
+    });
+    let payload_len = fields.unnamed.len();
+
+    quote! {
+        if name == #atom_fun() {
+            if tuple.len() - 1 != #payload_len {
+                return Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                    "The tuple must have {} elements, but it has {}",
+                    #payload_len + 1,
+                    tuple.len()
+                ))));
+            }
+            return Ok(#enum_name::#variant_ident(#(#decoded_fields),*));
+        }
+    }
+}
+
+fn gen_named_decoder(
+    enum_name: &Ident,
+    fields: &FieldsNamed,
+    variant_ident: &Ident,
+    atom_fun: Ident,
+) -> syn::Result<TokenStream> {
+    let mut assignments = Vec::with_capacity(fields.named.len());
+    let mut field_defs = Vec::with_capacity(fields.named.len());
+    for (index, field) in fields.named.iter().enumerate() {
+        let ident = field.ident.as_ref().ok_or_else(|| {
+            syn::Error::new_spanned(field, "tagged enum named fields require identifiers")
+        })?;
+        let field_atom = Context::field_to_atom_fun(field)?;
+        let variable = Context::escape_ident_with_index(&ident.to_string(), index, "map");
+        let field_name = ident.to_string();
+        let enum_name_string = enum_name.to_string();
+        assignments.push(quote_spanned! { field.span() =>
+            let #variable = try_decode_field(tuple[1], #field_atom()).map_err(|_| {
+                ::rustler::Error::RaiseTerm(Box::new(format!(
+                    "Could not decode field '{}' on Enum '{}'",
+                    #field_name,
+                    #enum_name_string
+                )))
+            })?;
+        });
+        field_defs.push(quote! { #ident: #variable });
+    }
+
+    Ok(quote! {
+        if tuple.len() == 2 && name == #atom_fun() {
+            let _map_size = tuple[1].map_size().map_err(|_| {
+                ::rustler::Error::RaiseTerm(Box::new(
+                    "The second element of the tuple must be a map"
+                ))
+            })?;
+            #(#assignments)*
+            return Ok(#enum_name::#variant_ident { #(#field_defs),* });
+        }
+    })
+}
+
+fn gen_unnamed_encoder(
+    enum_name: &Ident,
+    fields: &FieldsUnnamed,
+    variant_ident: &Ident,
+    atom_fun: Ident,
+) -> TokenStream {
+    let inners = (0..fields.unnamed.len())
+        .map(|index| Ident::new(&format!("inner{index}"), Span::call_site()))
+        .collect::<Vec<_>>();
+    quote! {
+        #enum_name::#variant_ident(#(#inners),*) => {
+            ::rustler::Encoder::encode(&(#atom_fun(), #(#inners),*), env)
+        }
+    }
+}
+
+fn gen_named_encoder(
+    enum_name: &Ident,
+    fields: &FieldsNamed,
+    variant_ident: &Ident,
+    atom_fun: Ident,
+) -> syn::Result<TokenStream> {
+    let field_idents = fields
+        .named
+        .iter()
+        .map(|field| {
+            field.ident.as_ref().ok_or_else(|| {
+                syn::Error::new_spanned(field, "tagged enum named fields require identifiers")
+            })
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+    let keys = fields
+        .named
+        .iter()
+        .map(Context::field_to_atom_fun)
+        .collect::<syn::Result<Vec<_>>>()?;
+
+    Ok(quote! {
+        #enum_name::#variant_ident { #(#field_idents),* } => {
+            let map = ::rustler::Term::map_from_term_arrays(
+                env,
+                &[#(::rustler::Encoder::encode(&#keys(), env)),*],
+                &[#(::rustler::Encoder::encode(&#field_idents, env)),*],
+            )
+            .expect("Failed to create map");
+            ::rustler::types::tuple::make_tuple(
+                env,
+                &[::rustler::Encoder::encode(&#atom_fun(), env), map],
+            )
+        }
+    })
+}

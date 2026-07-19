@@ -2,7 +2,7 @@
 //!
 //! These are the macro half of the `rustler` compatibility shim: `#[nif]`
 //! rewrites a Rustler NIF into a `#[bif]`, `init!` binds the BEAM module once
-//! at the crate root, and Rustler's product derives generate ordinary
+//! at the crate root, and Rustler's product and enum derives generate ordinary
 //! [`Encoder`](https://docs.rs/rustler/0.37/rustler/trait.Encoder.html) and
 //! [`Decoder`](https://docs.rs/rustler/0.37/rustler/trait.Decoder.html)
 //! implementations. They emit ordinary DREAM constructs -- ADR 0003
@@ -21,7 +21,10 @@ mod encode_decode_templates;
 mod ex_struct;
 mod map;
 mod record;
+mod tagged_enum;
 mod tuple;
+mod unit_enum;
+mod untagged_enum;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -110,6 +113,33 @@ pub fn nif_struct(input: TokenStream) -> TokenStream {
 pub fn nif_exception(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as syn::DeriveInput);
     ex_struct::transcoder_decorator(&ast, true)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's atom-union codec for an enum containing only unit variants.
+#[proc_macro_derive(NifUnitEnum, attributes(rustler))]
+pub fn nif_unit_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    unit_enum::transcoder_decorator(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's atom/tuple codec for a mixed-shape enum.
+#[proc_macro_derive(NifTaggedEnum, attributes(rustler))]
+pub fn nif_tagged_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    tagged_enum::transcoder_decorator(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's first-matching codec for a newtype-only enum.
+#[proc_macro_derive(NifUntaggedEnum, attributes(rustler))]
+pub fn nif_untagged_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    untagged_enum::transcoder_decorator(&ast)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

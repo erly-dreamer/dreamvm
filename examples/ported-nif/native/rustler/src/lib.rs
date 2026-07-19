@@ -9,7 +9,13 @@ use rustler::{
     Reference,
 };
 
-rustler::atoms! { ready, custom_status = "custom.status" }
+rustler::atoms! {
+    ready,
+    custom_status = "custom.status",
+    untagged_signed,
+    untagged_unsigned,
+    untagged_text,
+}
 
 #[rustler::nif]
 fn checksum(binary: Binary<'_>) -> u64 {
@@ -212,6 +218,51 @@ fn derived_struct_echo(value: ProductStruct) -> ProductStruct {
 #[rustler::nif]
 fn derived_exception_echo(value: ProductException) -> ProductException {
     value
+}
+
+// Enum derives cover Rustler's three sum-type representations. Tagged named
+// maps deliberately receive an extra key in the shared corpus: decoding drops
+// it and encoding rebuilds the declared shape. Untagged decoding is ordered,
+// so a positive integer selects Signed before the also-compatible Unsigned.
+#[derive(rustler::NifUnitEnum)]
+enum ProductUnit {
+    HttpReady,
+    NeedsWork,
+}
+
+#[derive(rustler::NifTaggedEnum)]
+enum ProductTagged {
+    Idle,
+    Pair(i64, String),
+    Detail { code: i64, label: String },
+    EmptyTuple(),
+    EmptyMap {},
+}
+
+#[derive(rustler::NifUntaggedEnum)]
+enum ProductUntagged {
+    Signed(i64),
+    Unsigned(u64),
+    Text(String),
+}
+
+#[rustler::nif]
+fn derived_unit_echo(value: ProductUnit) -> ProductUnit {
+    value
+}
+
+#[rustler::nif]
+fn derived_tagged_echo(value: ProductTagged) -> ProductTagged {
+    value
+}
+
+#[rustler::nif]
+fn derived_untagged_select(value: ProductUntagged) -> (Atom, ProductUntagged) {
+    match value {
+        ProductUntagged::Signed(inner) => (untagged_signed(), ProductUntagged::Signed(inner)),
+        ProductUntagged::Unsigned(inner) => (untagged_unsigned(), ProductUntagged::Unsigned(inner)),
+        ProductUntagged::Text(inner) => (untagged_text(), ProductUntagged::Text(inner)),
+    }
 }
 
 type TermResult<'call> = rustler::NifResult<rustler::Term<'call>>;

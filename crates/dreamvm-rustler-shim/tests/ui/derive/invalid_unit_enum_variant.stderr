@@ -1,0 +1,5 @@
+error: NifUnitEnum requires every variant to be a unit variant
+ --> tests/ui/derive/invalid_unit_enum_variant.rs:3:5
+  |
+3 |     Value(i64),
+  |     ^^^^^^^^^^

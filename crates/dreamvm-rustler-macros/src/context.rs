@@ -1,7 +1,7 @@
 use heck::ToSnakeCase;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::{Data, Field, Fields, Ident, Lifetime, TypeParam};
+use syn::{Data, Field, Fields, Ident, Lifetime, TypeParam, Variant};
 
 use crate::RustlerAttr;
 
@@ -12,6 +12,7 @@ pub(crate) struct Context<'a> {
     pub generics: &'a syn::Generics,
     pub lifetimes: Vec<Lifetime>,
     pub type_parameters: Vec<TypeParam>,
+    pub variants: Option<Vec<&'a Variant>>,
     pub struct_fields: Option<Vec<&'a Field>>,
     pub is_tuple_struct: bool,
 }
@@ -35,6 +36,10 @@ impl<'a> Context<'a> {
             attrs.push(RustlerAttr::Decode);
         }
 
+        let variants = match &ast.data {
+            Data::Enum(data_enum) => Some(data_enum.variants.iter().collect()),
+            _ => None,
+        };
         let struct_fields = match &ast.data {
             Data::Struct(data_struct) => Some(data_struct.fields.iter().collect()),
             _ => None,
@@ -68,6 +73,7 @@ impl<'a> Context<'a> {
             generics: &ast.generics,
             lifetimes,
             type_parameters,
+            variants,
             struct_fields,
             is_tuple_struct,
         })
@@ -135,10 +141,14 @@ impl<'a> Context<'a> {
         )
     }
 
-    fn ident_to_atom_fun(ident: &Ident) -> Ident {
-        let ident_string = ident.to_string().to_snake_case();
-        let atom_name = Self::remove_raw(&ident_string);
+    pub fn ident_to_atom_fun(ident: &Ident) -> Ident {
+        let atom_name = ident.to_string().to_snake_case();
+        let atom_name = Self::remove_raw(&atom_name);
         Ident::new(&format!("atom_{atom_name}"), Span::call_site())
+    }
+
+    pub fn ident_to_atom_name(ident: &Ident) -> String {
+        ident.to_string().to_snake_case()
     }
 
     fn remove_raw(ident: &str) -> &str {

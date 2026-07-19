@@ -28,7 +28,8 @@
 //! list, tuple, map, binary, iodata, and term-inspection helpers; [`Term`],
 //! [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal returns;
 //! product-shape derives [`NifMap`], [`NifTuple`], [`NifRecord`],
-//! [`NifStruct`], and [`NifException`];
+//! [`NifStruct`], and [`NifException`]; enum derives [`NifUnitEnum`],
+//! [`NifTaggedEnum`], and [`NifUntaggedEnum`];
 //! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
 //! call-scoped [`Env`] operation,
 //! [`schedule::consume_timeslice`]. Each shim type documents its own
@@ -40,11 +41,11 @@
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`, general
-//! `Env` term/message/reference operations, and Rustler's enum derives are not
-//! supported yet. They are unfinished compatibility work, not permanently
-//! declined surfaces. The normal-call arena supports the documented safe term
-//! helpers, but does not imply dirty-term support or other `Env` verbs.
+//! Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`, and general
+//! `Env` term/message/reference operations are not supported yet. They are
+//! unfinished compatibility work, not permanently declined surfaces. The
+//! normal-call arena supports the documented safe term helpers, but does not
+//! imply dirty-term support or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -68,7 +69,10 @@ use call_arena::{CallScope, RootHandle};
 use dreamvm_term::Term as RawTerm;
 
 pub use codec::{Decoder, Encoder};
-pub use dreamvm_rustler_macros::{NifException, NifMap, NifRecord, NifStruct, NifTuple, init, nif};
+pub use dreamvm_rustler_macros::{
+    NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum,
+    NifUntaggedEnum, init, nif,
+};
 pub use dynamic::TermType;
 pub use types::{ErlOption, ListIterator};
 

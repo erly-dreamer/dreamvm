@@ -5,7 +5,7 @@ and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
 pids, references, options, tagged results, maps, ranges, paths, truthiness,
 Erlang-style options, list/tuple/map/binary/iodata helpers, term inspection, a
-custom codec, product-shape derives, semantic return and error variants,
+custom codec, product and enum derives, semantic return and error variants,
 aliases, bad arguments,
 decode/body/encode panics, a nested direct-Term round trip, and normal/dirty
 timeslice observations):
@@ -69,6 +69,7 @@ The shim path and the hand-written port are different migration choices:
 | `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
 | `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, `NifException` | Keep Rustler's product derives, direction attributes, tags, and modules | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
+| `NifUnitEnum`, `NifTaggedEnum`, `NifUntaggedEnum` | Keep Rustler's atom, tagged, and first-matching newtype enum codecs | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
 | `NifResult`, `Error`, `Return`, and aliases | Keep the Rustler return shapes; the corpus covers every `Error` variant, a term/result alias, and both `Return` arms | Return the intended value directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
@@ -94,10 +95,10 @@ The fixture exercises the narrow call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
 the same call on dirty work returns `false`. General `Env` term, message, and
 reference verbs are still unsupported. Rustler resources, `ResourceArc`,
-`NewBinary`, `MapIterator`, and the enum derives are also unfinished
-compatibility work, so crates that use them currently need a hand-written port.
-The product derives and hand-written custom codecs are supported for normal NIF
-signatures. A timeslice request asks
+`NewBinary`, and `MapIterator` are also unfinished compatibility work, so
+crates that use them currently need a hand-written port. The product and enum
+derives and hand-written custom codecs are supported for normal NIF signatures.
+A timeslice request asks
 whether the NIF should return soon; do not replace it with a guessed BIF cost.
 
 It also exercises the normal-call arena through direct and aliased fallible

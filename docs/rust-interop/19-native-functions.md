@@ -252,6 +252,9 @@ Choose the derive by the value BEAM code already uses:
 | `NifRecord` with `#[tag = "name"]` | `{:name, field1, field2}` |
 | `NifStruct` with `#[module = "MyApp.Value"]` | `%MyApp.Value{...}` |
 | `NifException` with `#[module = "MyApp.Error"]` | `%MyApp.Error{...}` with `__exception__: true` when encoded |
+| `NifUnitEnum` | snake-case atoms such as `:http_ready` |
+| `NifTaggedEnum` | atoms, tagged tuples, or `{tag, map}` according to the variant |
+| `NifUntaggedEnum` | the selected variant's inner value, with no tag |
 
 `NifTuple` and `NifRecord` accept named, tuple, newtype, and unit structs.
 `NifMap`, `NifStruct`, and `NifException` accept named or unit structs. The
@@ -270,6 +273,29 @@ DREAM rejects unknown or malformed `#[rustler(...)]` derive options. Rustler
 0.37 can accidentally swallow such parser errors, but silently ignoring an
 author's requested behavior is not a safe compatibility contract.
 
+Enums use the same Rust declaration as the shape contract. A unit enum is the
+smallest form:
+
+```rust
+#[derive(rustler::NifUnitEnum)]
+enum ServiceState {
+    HttpReady,
+    NeedsWork,
+}
+```
+
+BEAM sees `:http_ready` or `:needs_work`. `NifTaggedEnum` keeps a tag when a
+variant carries data: `Pair(i64, String)` becomes `{:pair, number, text}`, and
+`Detail { code: i64 }` becomes `{:detail, %{code: number}}`. Extra keys in a
+named variant's map are accepted during decode and disappear when the Rust
+value is encoded again.
+
+`NifUntaggedEnum` is intentionally different: every variant has exactly one
+unnamed field, and the BEAM value carries no variant tag. Its decoder tries
+the Rust variants from top to bottom and takes the first successful decoder.
+Put the most specific or preferred interpretation first when two field types
+can both decode the same term.
+
 The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
@@ -279,8 +305,8 @@ The current subset includes:
   atom, local-pid, and reference arguments and returns;
 - normal-call conversion through Rustler's `Decoder` and `Encoder`, including
   application-defined codecs like `UserId` above;
-- `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and `NifException` product
-  derives with directional selection and generic/lifetime bounds;
+- all five product derives and `NifUnitEnum`, `NifTaggedEnum`, and
+  `NifUntaggedEnum`, with directional selection and generic/lifetime bounds;
 - a copyable, call-scoped `Term<'call>` for normal-NIF arguments and semantic
   returns, including `get_env`, same-call `in_env`, `TermType` inspection, and
   safe list, tuple, map, binary, and iodata helpers;
@@ -307,11 +333,11 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
 This is a bounded call-scoped arena and scheduling capability, not general
 `Env` support. Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`,
-the other `Env` term/message/reference verbs, and the unit/tagged/untagged enum
-derives are not supported by the shim today. They are unfinished compatibility
-work. A crate that uses them currently needs a DREAM-native port. Hand-written
-`Encoder` and `Decoder` implementations and the product derives above are
-supported for normal NIF signatures.
+and the other `Env` term/message/reference verbs are not supported by the shim
+today. They are unfinished compatibility work. A crate that uses them
+currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
+implementations and all eight derives above are supported for normal NIF
+signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

@@ -37,6 +37,9 @@ register_nif_interception! {
         DERIVED_RECORD_ECHO_BIF,
         DERIVED_STRUCT_ECHO_BIF,
         DERIVED_EXCEPTION_ECHO_BIF,
+        DERIVED_UNIT_ECHO_BIF,
+        DERIVED_TAGGED_ECHO_BIF,
+        DERIVED_UNTAGGED_SELECT_BIF,
         ALIAS_TERM_BIF,
         ERROR_BADARG_BIF,
         ERROR_ATOM_BIF,
@@ -346,6 +349,96 @@ fn derived_exception_echo(value: Term) -> Result<Term, Exception> {
         &[("message", false), ("code", true)],
         true,
     )
+}
+
+fn invalid_variant() -> Exception {
+    Exception::error(Term::atom(atom("invalid_variant")))
+}
+
+#[bif]
+fn derived_unit_echo(value: Term) -> Result<Term, Exception> {
+    match value.view() {
+        ReprView::Atom(atom_value)
+            if matches!(atom_value.atom().as_str(), "http_ready" | "needs_work") =>
+        {
+            Ok(value)
+        }
+        ReprView::Atom(_) => Err(invalid_variant()),
+        _ => Err(Exception::badarg()),
+    }
+}
+
+#[bif]
+fn derived_tagged_echo(value: Term) -> Result<Term, Exception> {
+    if matches!(value.view(), ReprView::Atom(value) if value.atom().as_str() == "idle") {
+        return Ok(value);
+    }
+
+    let ReprView::Tuple(parts) = value.view() else {
+        return Err(invalid_variant());
+    };
+    let Some(tag) = parts.first() else {
+        return Err(invalid_variant());
+    };
+    let ReprView::Atom(tag) = tag.view() else {
+        return Err(invalid_variant());
+    };
+    match tag.atom().as_str() {
+        "pair" => {
+            if parts.len() != 3 {
+                return Err(derived_field_error(&format!(
+                    "The tuple must have 3 elements, but it has {}",
+                    parts.len()
+                )));
+            }
+            if !matches!(parts[1].view(), ReprView::Int(_)) {
+                return Err(derived_field_error("Could not decode field on position 1"));
+            }
+            if !matches!(parts[2].view(), ReprView::Binary(_)) {
+                return Err(derived_field_error("Could not decode field on position 2"));
+            }
+            Ok(value)
+        }
+        "detail" if parts.len() == 2 => {
+            if !matches!(parts[1].view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+                return Err(derived_field_error(
+                    "The second element of the tuple must be a map",
+                ));
+            }
+            let code = derived_map_value(&parts[1], "code").map_err(|_| {
+                derived_field_error("Could not decode field 'code' on Enum 'ProductTagged'")
+            })?;
+            if !matches!(code.view(), ReprView::Int(_)) {
+                return Err(derived_field_error(
+                    "Could not decode field 'code' on Enum 'ProductTagged'",
+                ));
+            }
+            let label = derived_map_value(&parts[1], "label").map_err(|_| {
+                derived_field_error("Could not decode field 'label' on Enum 'ProductTagged'")
+            })?;
+            if !matches!(label.view(), ReprView::Binary(_)) {
+                return Err(derived_field_error(
+                    "Could not decode field 'label' on Enum 'ProductTagged'",
+                ));
+            }
+            Ok(Term::tuple(vec![
+                Term::atom(atom("detail")),
+                derived_atom_map(&[("code", code), ("label", label)]),
+            ]))
+        }
+        _ => Err(invalid_variant()),
+    }
+}
+
+#[bif]
+fn derived_untagged_select(value: Term) -> Result<Term, Exception> {
+    let selected = match value.view() {
+        ReprView::Int(_) => atom("untagged_signed"),
+        ReprView::BigInt(_) => atom("untagged_unsigned"),
+        ReprView::Binary(_) => atom("untagged_text"),
+        _ => return Err(invalid_variant()),
+    };
+    Ok(Term::tuple(vec![Term::atom(selected), value]))
 }
 
 #[bif]
