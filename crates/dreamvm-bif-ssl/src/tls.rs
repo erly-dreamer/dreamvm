@@ -10527,7 +10527,14 @@ mod tests {
         assert_eq!(process.cost_model.constant(), Some(5));
         assert_eq!(
             plain.cost_metadata,
-            dreamvm_error::BifCostMetadata::legacy()
+            dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Explicit,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::Normal,
+                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_error::DeclaredBifCostKind::Literal,
+                Some("3"),
+            )
         );
         assert_eq!(
             process.cost_metadata,
