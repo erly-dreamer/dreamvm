@@ -57,7 +57,11 @@ _guard-cargo-target:
 gate: _guard-cargo-target
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p rustler --features serde --all-targets -- -D warnings
     cargo --config 'build.rustdocflags=["-D","warnings"]' doc --workspace --lib --no-deps
+    cargo --config 'build.rustdocflags=["-D","warnings"]' doc -p rustler --features serde --lib --no-deps
+    cargo test -p rustler --test nif_ui
+    cargo test -p rustler --features serde
     cargo xtask check-layers
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers

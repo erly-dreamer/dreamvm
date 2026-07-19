@@ -53,9 +53,8 @@ inventory = { workspace = true }
 
 # These safe source-compatibility spellings and their chaining exactly match
 # Rustler 0.37.4. The NIF-version features are minimum/capability markers for
-# source resolution on DREAM; they do not select a C ABI. `serde` admits the
-# upstream spelling and dependency now, while its high-level module remains a
-# separately tracked implementation slice.
+# source resolution on DREAM; they do not select a C ABI. `serde` enables the
+# source-compatible high-level conversion module and root `SerdeTerm` wrapper.
 [features]
 big_integer = ["dep:num-bigint"]
 default = ["nif_version_2_15"]

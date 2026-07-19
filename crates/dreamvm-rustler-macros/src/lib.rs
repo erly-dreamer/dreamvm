@@ -510,12 +510,17 @@ fn validate_dirty_term_shape(user_fn: &ItemFn) -> syn::Result<()> {
 /// atom-admission capability. Canonical host identity alone cannot charge a
 /// particular VM's atom quota.
 fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
+    const SERDE_DIAGNOSTIC: &str = "dirty Rustler SerdeTerm arguments and returns require DREAM's owned dirty VM atom-admission capability; use `schedule = \"Normal\"` for now";
+
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
             continue;
         };
         if is_rustler_env_type(&param.ty) {
             continue;
+        }
+        if type_contains_named_path(&param.ty, &["SerdeTerm"]) {
+            return Err(syn::Error::new_spanned(&param.ty, SERDE_DIAGNOSTIC));
         }
         if type_contains_named_path(&param.ty, &["Atom"]) {
             return Err(syn::Error::new_spanned(
@@ -526,6 +531,12 @@ fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
     }
 
     if let ReturnType::Type(_, ty) = &user_fn.sig.output {
+        if type_contains_named_path(ty, &["SerdeTerm"]) {
+            return Err(syn::Error::new_spanned(
+                &user_fn.sig.output,
+                SERDE_DIAGNOSTIC,
+            ));
+        }
         if is_top_level_result(ty) {
             return Err(syn::Error::new_spanned(
                 &user_fn.sig.output,

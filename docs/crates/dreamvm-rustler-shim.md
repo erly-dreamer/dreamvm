@@ -207,9 +207,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   behavior. The safe Cargo graph matches Rustler 0.37.4: defaults chain through
   `nif_version_2_15` to `nif_version_2_14`; `2_17` chains through `2_16` and
   `2_15`; `big_integer` and `serde` enable their optional dependencies; and
-  the empty historical `derive` spelling is accepted. The version spellings
-  are compatibility/minimum markers, not selectors for an ERTS C ABI. The
-  `serde` module itself remains unfinished. `Term::get_erl_type` remains
+  the empty historical `derive` spelling is accepted. The feature-gated
+  `rustler::serde` module and root `SerdeTerm` implement Rustler 0.37.4's
+  complete high-level conversion table for normal calls, including borrowed
+  strings/bytes, detailed errors, and exact wrapper panic behavior. Dirty
+  `SerdeTerm` remains loudly gated on D2 atom admission; direct initialization
+  conversion supports only shapes that do not require process atom authority.
+  The version spellings are compatibility/minimum markers, not selectors for
+  an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the
   permanently declined C ABI; use `Term::get_type` and `TermType` instead. A
   compile-fail proof keeps that migration visible. The raw-ERTS `allocator` feature is
@@ -323,11 +328,6 @@ proof, not a forced mapping):
   `error_tuple`, plus portable ETF decoding in ordinary and initialization
   environments. Dirty term-producing operations and VM-local ETF identities
   and exact export-entry lifecycle remain itemized separately.
-- Remaining feature codec surfaces: the safe 0.37.4 feature spellings and
-  dependency graph resolve exactly, but high-level modules such as
-  `rustler::serde` still need exact implementations and differential cases.
-  The generated normal-NIF seam consumes ordinary codec implementations
-  directly; DREAM's native codec remains unchanged.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
   bounds, and error behavior, but copies today. The ported-NIF representation
   probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for

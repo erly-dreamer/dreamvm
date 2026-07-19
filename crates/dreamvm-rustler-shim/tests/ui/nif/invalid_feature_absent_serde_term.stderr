@@ -1,0 +1,13 @@
+error[E0425]: cannot find type `SerdeTerm` in crate `rustler`
+ --> tests/ui/nif/invalid_feature_absent_serde_term.rs:1:44
+  |
+1 | fn requires_optional_serde(value: rustler::SerdeTerm<String>) -> usize {
+  |                                            ^^^^^^^^^ not found in `rustler`
+  |
+note: found an item that was configured out
+ --> src/lib.rs
+  |
+  | #[cfg(feature = "serde")]
+  |       ----------------- the item is gated behind the `serde` feature
+  | pub use serde::SerdeTerm;
+  |                ^^^^^^^^^

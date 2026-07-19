@@ -101,10 +101,11 @@ evidence attached to every Rustler row.
   and dirty rejection. Completion remains open on VM-local `LOCAL_EXT` and
   OTP's loaded-import/staging export-entry lifecycle; those are explicit core
   parity rows rather than a claim that the whole ETF family is complete.
-- [ ] Finish feature-gated high-level modules, including Rustler's `serde`
-  surface and `SerdeTerm`. The 0.37.4 `serde` spelling/dependency and the whole
-  safe feature graph now have feature-unified external-consumer coverage; the
-  module behavior remains open.
+- [x] Finish Rustler's feature-gated high-level `serde` module and root
+  `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
+  wrapper panics, same-source normal-call evidence, feature absence/unification,
+  a checked initialization binary round trip with an explicit atom-capability
+  boundary, and a loud dirty D2 gate are shipped.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.
@@ -112,11 +113,13 @@ evidence attached to every Rustler row.
   DirtyCpu, DirtyIo, module-load callback, and unmanaged/off-slot observations.
   Keep it independent of the permanently declined worker-spawn family and do
   not classify resource destructor/down callbacks before they are executable.
-- [ ] Close capability-bearing, feature, and resource topology that cannot be
-  represented by an empty path alone, including `serde` and resources.
-  `types::elixir_struct` and the standalone scheduler-thread query are shipped
-  with their exact construction/inspection and callback-context behavior.
-  NIF-version spellings now resolve in
+- [ ] Close the remaining capability-bearing resource and callback topology
+  that cannot be represented by an empty path alone: destructors, down
+  callbacks and monitors, resource-backed binaries, and the other itemized
+  resource APIs. Normal `ResourceArc`, `serde`, `types::elixir_struct`, and the
+  standalone scheduler-thread query are shipped with their checked
+  construction, conversion, and callback-context behavior. NIF-version
+  spellings now resolve in
   the exact upstream chain as compatibility/minimum markers rather than C-ABI
   selectors; keep raw C-facing paths in the permanent-boundary section below.
 

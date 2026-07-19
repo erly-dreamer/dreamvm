@@ -43,6 +43,9 @@
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
 //! documents its own representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
+//! With the `serde` feature, `SerdeTerm` and the `serde` module provide Rustler
+//! 0.37.4's high-level normal-call conversion table; see the module rustdoc for
+//! shapes, errors, borrowing, and the current dirty/initialization boundary.
 //!
 //! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
 //! generated wrapper ignores DREAM's synthesized cancellation token, so the
@@ -182,6 +185,8 @@ mod init_resource_allocation {
     }
 }
 mod resource;
+#[cfg(feature = "serde")]
+pub mod serde;
 /// Call-scoped environment compatibility path.
 pub mod env {
     pub use crate::{Env, SendError};
@@ -219,6 +224,8 @@ pub use dreamvm_rustler_macros::{
 pub use dynamic::TermType;
 pub use resource::ResourceArc;
 pub use schedule::SchedulerFlags;
+#[cfg(feature = "serde")]
+pub use serde::SerdeTerm;
 pub use types::{ErlOption, ListIterator, MapIterator};
 
 /// A copyable handle to one BEAM term for the duration of a normal NIF call.
@@ -466,6 +473,21 @@ impl Eq for Env<'_> {}
 pub struct SendError;
 
 impl<'call> Env<'call> {
+    #[inline]
+    fn make_badarg_term(self) -> Term<'call> {
+        let scope = self
+            .scope
+            .expect("Rustler enif_make_badarg compatibility requires a term environment");
+        scope.mark_badarg();
+        // ERTS marks the environment's pending exception and returns a
+        // non-value. Safe Rustler code still expects a branded Term, so keep a
+        // private placeholder rooted in the call. The sticky marker turns an
+        // ordinary generated-NIF term return into badarg; a later explicit
+        // raise can replace it, and initialization callbacks use their own
+        // bool/panic contract, matching ERTS in both cases.
+        Term::from_raw(self, RawTerm::nil())
+    }
+
     #[inline]
     fn consume_timeslice(self, percent: i32) -> bool {
         self.timeslice.consume_timeslice(percent)
@@ -860,8 +882,12 @@ fn with_nif_call_capabilities(
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
-                match body(env) {
+                let returned = body(env);
+                match returned {
                     __private::NifReturned::Term(term) => {
+                        if scope.badarg_marked() {
+                            return CompletedNifCall::BadArg;
+                        }
                         completion
                             .promote(term.root)
                             .expect("Rustler NIF selected more than one return root");
@@ -1806,8 +1832,6 @@ pub mod __private {
             // defines no supported result here. Mask an outer normal NIF's
             // exact-generation capability so a re-entrant DREAM load callback
             // cannot allocate against that unrelated committed generation.
-            // The sticky scope also vetoes the load if callback code catches
-            // the constructor panic and returns `true`.
             let (accepted, allocation_attempted) =
                 super::init_resource_allocation::with_scope(|| {
                     dreamvm_resources::with_loaded_resource_call(None, || {
@@ -2150,6 +2174,39 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_float_encoders_preserve_enif_make_double_badarg_semantics() {
+        use __private::NifReturnable as _;
+
+        for returned in [
+            with_nif_call(&TestTimeslice, |env| f64::NAN.into_returned(env)),
+            with_nif_call(&TestTimeslice, |env| f64::INFINITY.into_returned(env)),
+            with_nif_call(&TestTimeslice, |env| f64::NEG_INFINITY.into_returned(env)),
+            with_nif_call(&TestTimeslice, |env| f32::NAN.into_returned(env)),
+            with_nif_call(&TestTimeslice, |env| f32::INFINITY.into_returned(env)),
+            with_nif_call(&TestTimeslice, |env| f32::NEG_INFINITY.into_returned(env)),
+        ] {
+            assert_eq!(returned.unwrap_err().value, atom("badarg"));
+        }
+
+        assert_eq!(
+            with_nif_call(&TestTimeslice, |env| 1.5_f64.into_returned(env)).unwrap(),
+            RawTerm::float(1.5)
+        );
+        assert_eq!(
+            with_nif_call(&TestTimeslice, |env| 2.5_f32.into_returned(env)).unwrap(),
+            RawTerm::float(2.5)
+        );
+
+        let process = AdmissionProcess::new(4);
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            let _discarded = f32::NAN.encode(env);
+            Error::RaiseAtom("after_nonfinite").into_returned(env)
+        })
+        .unwrap_err();
+        assert_eq!(raised.value, atom("after_nonfinite"));
+    }
+
+    #[test]
     fn semantic_normal_error_variants_match_rustler() {
         use __private::NifReturnable as _;
 
@@ -2436,6 +2493,209 @@ mod tests {
         });
         assert_eq!(unicode, atom("λ"));
         assert!(unicode_vm.contains("λ"));
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde_tests {
+        use super::*;
+        use ::serde::de::{MapAccess, Visitor};
+        use ::serde::ser::SerializeStruct;
+        use ::serde::{Deserialize, Serialize};
+        use std::collections::BTreeMap;
+        use std::fmt;
+
+        #[derive(Debug, PartialEq)]
+        struct Profile<'a> {
+            name: &'a str,
+            scores: Vec<u64>,
+        }
+
+        impl Serialize for Profile<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: ::serde::Serializer,
+            {
+                let mut state = serializer.serialize_struct("Elixir.Profile", 2)?;
+                state.serialize_field("name", self.name)?;
+                state.serialize_field("scores", &self.scores)?;
+                state.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Profile<'de> {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                struct ProfileVisitor;
+
+                impl<'de> Visitor<'de> for ProfileVisitor {
+                    type Value = Profile<'de>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("an Elixir.Profile struct")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        let mut name = None;
+                        let mut scores = None;
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                "name" => name = Some(map.next_value()?),
+                                "scores" => scores = Some(map.next_value()?),
+                                _ => {
+                                    let _: ::serde::de::IgnoredAny = map.next_value()?;
+                                }
+                            }
+                        }
+                        Ok(Profile {
+                            name: name.ok_or_else(|| ::serde::de::Error::missing_field("name"))?,
+                            scores: scores
+                                .ok_or_else(|| ::serde::de::Error::missing_field("scores"))?,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_struct(
+                    "Elixir.Profile",
+                    &["name", "scores"],
+                    ProfileVisitor,
+                )
+            }
+        }
+
+        struct BorrowedBytes<'a>(&'a [u8]);
+
+        impl<'de> Deserialize<'de> for BorrowedBytes<'de> {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                struct BytesVisitor;
+
+                impl<'de> Visitor<'de> for BytesVisitor {
+                    type Value = BorrowedBytes<'de>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a borrowed BEAM binary")
+                    }
+
+                    fn visit_borrowed_bytes<E>(self, value: &'de [u8]) -> Result<Self::Value, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok(BorrowedBytes(value))
+                    }
+                }
+
+                deserializer.deserialize_bytes(BytesVisitor)
+            }
+        }
+
+        #[test]
+        fn high_level_serde_table_round_trips_normal_call_shapes_and_borrows() {
+            let process = AdmissionProcess::new(16);
+            with_term_call_capabilities(&TestTimeslice, Some(&process), |env| {
+                for name in ["Elixir.Profile", "name", "scores", "ok"] {
+                    Atom::from_bytes(env, name.as_bytes()).unwrap();
+                }
+
+                let profile = Profile {
+                    name: "Ada",
+                    scores: vec![3, 5, 8],
+                };
+                let profile_term = crate::serde::to_term(env, &profile).unwrap();
+                assert_eq!(
+                    crate::serde::from_term::<Profile<'_>>(profile_term).unwrap(),
+                    profile
+                );
+
+                let result_term = crate::serde::to_term(env, Ok::<_, String>(21_u64)).unwrap();
+                assert_eq!(
+                    crate::serde::from_term::<Result<u64, String>>(result_term).unwrap(),
+                    Ok(21)
+                );
+
+                let map = BTreeMap::from([("left".to_owned(), 1_u64), ("right".to_owned(), 2)]);
+                let map_term = crate::serde::to_term(env, &map).unwrap();
+                assert_eq!(
+                    crate::serde::from_term::<BTreeMap<String, u64>>(map_term).unwrap(),
+                    map
+                );
+
+                let none_term = crate::serde::to_term(env, None::<u64>).unwrap();
+                assert_eq!(
+                    crate::serde::from_term::<Option<u64>>(none_term).unwrap(),
+                    None
+                );
+
+                let text_term = crate::serde::to_term(env, "borrowed").unwrap();
+                let borrowed: &str = crate::serde::from_term(text_term).unwrap();
+                assert_eq!(borrowed, "borrowed");
+                let bytes: BorrowedBytes<'_> = crate::serde::from_term(text_term).unwrap();
+                assert_eq!(bytes.0, b"borrowed");
+
+                profile_term
+            });
+        }
+
+        #[test]
+        fn serde_errors_and_wrapper_panics_match_rustler() {
+            let process = AdmissionProcess::new(8);
+            with_term_call_capabilities(&TestTimeslice, Some(&process), |env| {
+                assert!(matches!(
+                    crate::serde::to_term(env, f64::NAN),
+                    Err(crate::serde::Error::NonFiniteFloat)
+                ));
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::SerdeTerm(f64::INFINITY).encode(env)
+                    }))
+                    .is_err()
+                );
+
+                let invalid = __private::root_term(env, RawTerm::binary(b"not-a-number".to_vec()));
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        <crate::SerdeTerm<u64>>::decode(invalid)
+                    }))
+                    .is_err()
+                );
+
+                0_u64.encode(env)
+            });
+        }
+
+        #[test]
+        fn serde_nonfinite_float_taxonomy_matches_nif_return_conversion() {
+            use crate::__private::NifReturnable as _;
+
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let error = with_nif_call(&TestTimeslice, |env| {
+                    crate::SerdeTerm(value).into_returned(env)
+                })
+                .unwrap_err();
+                assert_eq!(error.value, atom("badarg"));
+            }
+
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let error = with_nif_call(&TestTimeslice, |env| {
+                    crate::SerdeTerm(value).into_returned(env)
+                })
+                .unwrap_err();
+                assert_eq!(error.value, atom("nif_panicked"));
+            }
+
+            let error = with_nif_call(&TestTimeslice, |env| {
+                let _discarded = f32::NAN.encode(env);
+                crate::SerdeTerm(f64::NAN).into_returned(env)
+            })
+            .unwrap_err();
+            assert_eq!(error.value, atom("nif_panicked"));
+        }
     }
 
     mod invalid_atoms_macro_evaluation {
@@ -2818,6 +3078,24 @@ mod tests {
             &mut external_term,
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
+        ));
+        assert!(!thread::is_scheduler_thread());
+    }
+
+    #[test]
+    fn init_callback_ignores_a_discarded_badarg_when_it_accepts_the_load() {
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
+        assert!(__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            &mut external_term,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let _discarded = f32::NAN.encode(env);
+                true
+            },
         ));
         assert!(!thread::is_scheduler_thread());
     }

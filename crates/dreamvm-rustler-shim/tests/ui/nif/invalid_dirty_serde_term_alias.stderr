@@ -1,0 +1,19 @@
+error[E0277]: `SerdeTerm<std::string::String>` cannot be decoded from a term
+ --> tests/ui/nif/invalid_dirty_serde_term_alias.rs:3:1
+  |
+3 | #[rustler::nif(schedule = "DirtyCpu")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a `Decode` type
+  |
+  = help: the trait `dreamvm_nif::Decode` is not implemented for `SerdeTerm<std::string::String>`
+  = note: derive it with `#[derive(Decode)]`, or decode a type that already implements `Decode` (scalars, `String`, `Vec<u8>`, atoms, resources)
+  = help: the following other types implement trait `dreamvm_nif::Decode`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+  = note: this error originates in the attribute macro `::rustler::__private::bif` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -18,6 +18,12 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.compile_fail("tests/ui/nif/invalid_dirty_map_iterator.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_atom.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_nested_atom.rs");
+    #[cfg(feature = "serde")]
+    tests.compile_fail("tests/ui/nif/invalid_dirty_serde_term.rs");
+    #[cfg(feature = "serde")]
+    tests.compile_fail("tests/ui/nif/invalid_dirty_serde_term_alias.rs");
+    #[cfg(not(feature = "serde"))]
+    tests.compile_fail("tests/ui/nif/invalid_feature_absent_serde_term.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_fallible.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_result_value.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_resource_arc.rs");

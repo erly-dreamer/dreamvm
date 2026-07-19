@@ -340,7 +340,11 @@ impl_cast_integer!(usize, u64);
 impl Encoder for f64 {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        root(env, RawTerm::float(*self))
+        if self.is_finite() {
+            root(env, RawTerm::float(*self))
+        } else {
+            env.make_badarg_term()
+        }
     }
 }
 

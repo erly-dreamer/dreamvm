@@ -42,6 +42,7 @@ struct StableRootArena<T> {
     identity: CallIdentity,
     head: Chunk<T>,
     next_root: Cell<usize>,
+    badarg: Cell<bool>,
     // A raw DREAM term is scheduler-local. Keep the generic foundation local
     // too, even when a test payload happens to implement Send + Sync.
     _not_send_sync: PhantomData<Rc<()>>,
@@ -53,6 +54,7 @@ impl<T> StableRootArena<T> {
             identity: CallIdentity(0),
             head: Chunk::new(),
             next_root: Cell::new(0),
+            badarg: Cell::new(false),
             _not_send_sync: PhantomData,
         }
     }
@@ -169,6 +171,16 @@ impl<'call, T> CallScope<'call, T> {
 
     pub(crate) fn same_call(self, other: CallScope<'_, T>) -> bool {
         std::ptr::eq(&self.arena.identity, &other.arena.identity)
+    }
+
+    /// Record the sticky exception raised by OTP's `enif_make_badarg`.
+    pub(crate) fn mark_badarg(self) {
+        self.arena.badarg.set(true);
+    }
+
+    /// Whether any encoder raised `badarg` while constructing this call's term.
+    pub(crate) fn badarg_marked(self) -> bool {
+        self.arena.badarg.get()
     }
 
     /// Rebrand a handle only when `self` names the same arena.

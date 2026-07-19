@@ -37,6 +37,11 @@ owned and borrowed arguments, and opaque BEAM handles. Start with
 [Using Rustler resources](20-rustler-resources.md) for the smallest complete
 example, ownership model, and current callback/dirty limits.
 
+Existing Serde models can use Rustler's feature-gated `SerdeTerm<T>` wrapper or
+the fallible `rustler::serde::{from_term, to_term}` functions. See
+[Using Serde in a Rustler-compatible NIF](21-rustler-serde.md) for the term
+shapes, borrowed-value lifetime, atom policy, and dirty-call boundary.
+
 ## Door A: write a DREAM-native function
 
 A native crate depends on the `dreamvm-native` facade. DREAM calls a
@@ -818,8 +823,8 @@ contract.
 The shim's Cargo package and stock oracle are pinned to Rustler 0.37.4.
 `big_integer` gates both the optional dependency and `BigInt` exports;
 `default` and `nif_version_2_14` through `nif_version_2_17` preserve upstream's
-feature chain; and `serde` enables its optional dependency while the
-high-level `rustler::serde` module remains unfinished. These NIF-version names
+feature chain; and `serde` enables the high-level `rustler::serde` module and
+root `SerdeTerm` wrapper described above. These NIF-version names
 record source compatibility and a minimum capability level on DREAM; they do
 not select a C ABI. Rustler's `allocator` feature is intentionally unavailable
 because it installs an ERTS-backed global allocator. Keep Rust's allocator or

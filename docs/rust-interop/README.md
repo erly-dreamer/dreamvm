@@ -159,6 +159,7 @@ Every example above uses the public SDK and has automated coverage.
 - [Calling BEAM from Rust](06-imports.md)
 - [Writing native functions](19-native-functions.md)
 - [Using Rustler resources](20-rustler-resources.md)
+- [Using Serde in a Rustler-compatible NIF](21-rustler-serde.md)
 - [Rust process recipes](cookbook.md)
 - [Performance at the boundary](15-performance.md)
 - [Known limitations](../known-limitations.md)

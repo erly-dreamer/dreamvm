@@ -6,6 +6,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use rustler::{
     Atom, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator, NewBinary,
     OwnedBinary, Reference,
@@ -24,9 +26,27 @@ static AUTO_REREGISTRATION_REJECTED: AtomicBool = AtomicBool::new(false);
 static MANUAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static LOAD_ETF_OK: AtomicBool = AtomicBool::new(false);
+static LOAD_SERDE_OK: AtomicBool = AtomicBool::new(false);
 // 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
 // A boolean could not distinguish an omitted callback from a false result.
 static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename = "Elixir.PortedNif.SerdeProfile")]
+struct SerdeProfile {
+    name: String,
+    scores: Vec<u64>,
+    labels: std::collections::BTreeMap<String, u64>,
+    note: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+enum SerdeMode {
+    Idle,
+    Named(String),
+    Pair(u8, u8),
+    Detail { enabled: bool },
+}
 
 struct AutomaticResource;
 
@@ -61,6 +81,10 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         return false;
     };
     LOAD_INFO.store(load_info, Ordering::Relaxed);
+    let serde_init_ok = rustler::serde::to_term(env, "init-serde")
+        .and_then(rustler::serde::from_term::<String>)
+        .is_ok_and(|decoded| decoded == "init-serde");
+    LOAD_SERDE_OK.store(serde_init_ok, Ordering::Relaxed);
 
     // Rustler registers inventory resources before calling this function. OTP
     // treats an exact repeated CREATE as idempotent, while the register=false
@@ -80,11 +104,11 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         .into_iter()
         .all(|passed| passed);
     LOAD_ETF_OK.store(load_etf_ok, Ordering::Relaxed);
-    manual_registered && is_scheduler_thread && load_etf_ok
+    manual_registered && is_scheduler_thread && load_etf_ok && serde_init_ok
 }
 
 #[rustler::nif]
-fn init_report() -> (i64, bool, bool, bool, i64, bool) {
+fn init_report() -> (i64, bool, bool, bool, i64, bool, bool) {
     (
         LOAD_INFO.load(Ordering::Relaxed),
         AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
@@ -92,6 +116,7 @@ fn init_report() -> (i64, bool, bool, bool, i64, bool) {
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
         LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
         LOAD_ETF_OK.load(Ordering::Relaxed),
+        LOAD_SERDE_OK.load(Ordering::Relaxed),
     )
 }
 
@@ -1105,6 +1130,58 @@ fn inspect_term(
             term.is_integer(),
         ),
     )
+}
+
+#[rustler::nif]
+fn serde_profile_echo(
+    rustler::SerdeTerm(profile): rustler::SerdeTerm<SerdeProfile>,
+) -> rustler::SerdeTerm<SerdeProfile> {
+    rustler::SerdeTerm(profile)
+}
+
+#[rustler::nif]
+fn serde_mode_echo(
+    rustler::SerdeTerm(mode): rustler::SerdeTerm<SerdeMode>,
+) -> rustler::SerdeTerm<SerdeMode> {
+    rustler::SerdeTerm(mode)
+}
+
+#[rustler::nif]
+fn serde_direct_probe<'a>(
+    env: rustler::Env<'a>,
+    text: rustler::Term<'a>,
+) -> rustler::NifResult<(rustler::Term<'a>, usize, bool)> {
+    let borrowed: &str = rustler::serde::from_term(text)?;
+    let encoded = rustler::serde::to_term(env, borrowed.to_uppercase())?;
+    let rejected = matches!(
+        rustler::serde::to_term(env, f64::NAN),
+        Err(rustler::serde::Error::NonFiniteFloat)
+    );
+    Ok((encoded, borrowed.len(), rejected))
+}
+
+#[rustler::nif]
+fn serde_nonfinite_f32(which: u8) -> rustler::SerdeTerm<f32> {
+    rustler::SerdeTerm(match which {
+        0 => f32::NAN,
+        1 => f32::INFINITY,
+        _ => f32::NEG_INFINITY,
+    })
+}
+
+#[rustler::nif]
+fn serde_nonfinite_f64(which: u8) -> rustler::SerdeTerm<f64> {
+    rustler::SerdeTerm(match which {
+        0 => f64::NAN,
+        1 => f64::INFINITY,
+        _ => f64::NEG_INFINITY,
+    })
+}
+
+#[rustler::nif]
+fn serde_badarg_then_raise(env: rustler::Env<'_>) -> rustler::NifResult<()> {
+    let _discarded = f32::NAN.encode(env);
+    Err(rustler::Error::RaiseAtom("after_nonfinite"))
 }
 
 #[rustler::nif]

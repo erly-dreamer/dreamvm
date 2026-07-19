@@ -8,6 +8,11 @@ defmodule PortedNif.DerivedException do
   defexception [:message, :code]
 end
 
+defmodule PortedNif.SerdeProfile do
+  @moduledoc false
+  defstruct [:name, :scores, :labels, :note]
+end
+
 defmodule PortedNif do
   @moduledoc """
   A small corpus shared by the Rustler and DREAM-native implementations.
@@ -502,6 +507,58 @@ defmodule PortedNif do
     true = dirty_io
     {true, false} = dirty_child
     {normal, dirty_cpu, dirty_io, dirty_child}
+  end
+
+  @doc false
+  def rustler_serde_probe do
+    # Ensure Rustler's existing-atom policy sees every enum tag. Unknown names
+    # deliberately serialize as binaries instead of creating permanent atoms.
+    _tags = [:Idle, :Named, :Pair, :Detail, :enabled]
+
+    profile = %PortedNif.SerdeProfile{
+      name: "Ada",
+      scores: [3, 5, 8],
+      labels: %{"left" => 1, "right" => 2},
+      note: nil
+    }
+
+    echoed_profile = Native.serde_profile_echo(profile)
+
+    echoed_modes =
+      Enum.map(
+        [:Idle, {:Named, "beam"}, {:Pair, 2, 3}, %{__struct__: :Detail, enabled: true}],
+        &Native.serde_mode_echo/1
+      )
+
+    [idle, named, pair, %{__struct__: detail, enabled: enabled}] = echoed_modes
+
+    nonfinite_f32 =
+      Enum.map(0..2, fn which ->
+        capture_error(fn -> Native.serde_nonfinite_f32(which) end)
+      end)
+
+    nonfinite_f64 =
+      Enum.map(0..2, fn which ->
+        capture_error(fn -> Native.serde_nonfinite_f64(which) end)
+      end)
+
+    [{:error, :badarg}, {:error, :badarg}, {:error, :badarg}] = nonfinite_f32
+
+    [{:error, :nif_panicked}, {:error, :nif_panicked}, {:error, :nif_panicked}] =
+      nonfinite_f64
+
+    badarg_then_raise = capture_error(fn -> Native.serde_badarg_then_raise() end)
+    {:error, :after_nonfinite} = badarg_then_raise
+
+    # Normalize maps before the ETF comparison. C BEAM and DREAM may preserve
+    # a different internal map order while exposing the same map semantics.
+    {
+      {echoed_profile.name, echoed_profile.scores, Enum.sort(echoed_profile.labels),
+       echoed_profile.note},
+      [idle, named, pair, {detail, enabled}],
+      Native.serde_direct_probe("héllo"),
+      {nonfinite_f32, nonfinite_f64, badarg_then_raise}
+    }
   end
 
   @doc false

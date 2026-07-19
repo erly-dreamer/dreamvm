@@ -18,6 +18,14 @@ The Rustler-only comparison additionally checks
 `thread::is_scheduler_thread()` in normal, dirty CPU, dirty I/O, and module-load
 callback contexts. A child host thread spawned inside dirty work reports false,
 showing that scheduler context does not leak through thread creation.
+It also checks the feature-gated high-level Serde surface across a load-callback
+binary, borrowed text, an Elixir struct, maps, lists, options, every enum
+variant shape, and non-finite-float rejection. The non-finite rows call real
+generated NIFs and pin Rustler/OTP's exact asymmetry: `SerdeTerm<f32>` raises
+`badarg`, while `SerdeTerm<f64>` panics during wrapper encoding and raises
+`nif_panicked`. A generated precedence row discards the pending `f32` badarg
+and then raises `after_nonfinite`, proving that an explicit later exception
+wins on both runtimes.
 
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -96,6 +104,7 @@ The shim path and the hand-written port are different migration choices:
 | `NifResult`, `Error`, `Return`, and aliases | Keep the Rustler return shapes; the corpus covers every `Error` variant, a term/result alias, and both `Return` arms | Return the intended value directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `thread::is_scheduler_thread` | Query the current Rustler callback context; normal, both dirty classes, and the load callback report true | No hand-written twin is needed; this is a Rustler source-compatibility query rather than a BEAM value protocol |
+| `serde` + `SerdeTerm<T>` | Keep Serde derives and the wrapper for normal NIF arguments/results, or use fallible `from_term`/`to_term`; the Rustler-only probe compares the stock and shim term shapes | Use DREAM's native codec derives for a new port; no hand-written twin is needed for this compatibility-only proof |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal-process `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
@@ -150,6 +159,11 @@ unfinished. Dirty environments also cannot construct
 `NewBinary` because DREAM has no call-scoped term arena there; the shim fails
 loudly instead, and dirty `ResourceArc` signatures receive a focused compile
 error. Crates that need those surfaces currently require a hand-written port.
+Dirty `SerdeTerm` is likewise compile-gated until the worker owns VM atom
+admission. The load-callback probe checks a direct binary round trip. Other
+initialization conversions work only when they avoid `Env` atom creation or
+lookup; encoding unit/`None` and named struct/enum conversion belongs in a
+normal NIF with the process capability.
 The product and enum derives and hand-written custom codecs are supported for
 normal NIF signatures. A timeslice request asks whether the NIF should return
 soon; do not replace it with a guessed BIF cost.

@@ -107,4 +107,10 @@ defmodule PortedNif.Native do
   def tuple_helpers(_value), do: :erlang.nif_error(:nif_not_loaded)
   def binary_helpers(_iolist, _binary), do: :erlang.nif_error(:nif_not_loaded)
   def inspect_term(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_profile_echo(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_mode_echo(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_direct_probe(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_nonfinite_f32(_which), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_nonfinite_f64(_which), do: :erlang.nif_error(:nif_not_loaded)
+  def serde_badarg_then_raise(), do: :erlang.nif_error(:nif_not_loaded)
 end

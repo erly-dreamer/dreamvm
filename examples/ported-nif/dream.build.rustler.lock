@@ -3467,6 +3467,7 @@ name = "ported-nif-rustler"
 version = "0.1.0"
 dependencies = [
  "rustler",
+ "serde",
 ]
 
 [[package]]
@@ -3804,6 +3805,7 @@ dependencies = [
  "inventory",
  "num-bigint",
  "num-traits",
+ "serde",
  "tokio",
 ]
 
