@@ -68,6 +68,18 @@ fn helpers<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustler::NifRe
     let _ = term.get_type();
     let _ = rustler::dynamic::get_type(term);
     let _ = term.is_atom() || term.is_binary() || term.is_list() || term.is_tuple();
+    let _external = term.to_binary();
+    let _internal = term.hash_internal(17);
+    let _portable = term.hash_phash2();
+    let _truthy = rustler::types::atom::is_truthy(term);
+    let ready = rustler::types::atom::ok();
+    let _one_way_equality = ready == term;
+
+    let structure = rustler::types::elixir_struct::make_ex_struct(
+        env,
+        "Elixir.Nif.OrdinaryHelpers",
+    )?;
+    let _module = rustler::types::elixir_struct::get_ex_struct_name(structure)?;
 
     let list = term.list_prepend(0_i64);
     let _ = list.list_get_cell()?;

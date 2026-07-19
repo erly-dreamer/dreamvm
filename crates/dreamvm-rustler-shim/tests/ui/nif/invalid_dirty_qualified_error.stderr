@@ -1,0 +1,11 @@
+error: dirty Rustler Result/NifResult returns require DREAM's worker-local semantic codec arena; return an infallible scalar/owned value or use `schedule = "Normal"` for now
+ --> tests/ui/nif/invalid_dirty_qualified_error.rs:4:29
+  |
+4 | fn dirty_result(value: i64) -> Result<i64, rustler::Error> {
+  |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = "Normal"` for now
+ --> tests/ui/nif/invalid_dirty_qualified_error.rs:9:18
+  |
+9 | fn dirty_error() -> rustler::Error {
+  |                  ^^^^^^^^^^^^^^^^^

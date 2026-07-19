@@ -24,13 +24,11 @@ defmodule PortedNif do
     tagged: {"héllo:7", 5},
     status_ready: :ready,
     status_custom: :"custom.status",
-    echoed_atom: :pong,
+    echoed_atom: :λ,
     classify_neg: :negative,
     classify_pos: 8,
     heavy_sum: 10,
-    dirty_fallible_ok: 9,
-    dirty_fallible_atom: :dirty_zero,
-    dirty_fallible_raise: {:error, :dirty_negative},
+    dirty_io_triple: 9,
     consume_full_timeslice: true,
     dirty_consume_full_timeslice: false,
     scheduler_flags: {0, 1, 2},
@@ -160,13 +158,11 @@ defmodule PortedNif do
       tagged: Native.tag("héllo", 7),
       status_ready: Native.status(0),
       status_custom: Native.status(1),
-      echoed_atom: Native.echo_atom(:pong),
+      echoed_atom: Native.echo_atom(:λ),
       classify_neg: Native.classify(-5),
       classify_pos: Native.classify(4),
       heavy_sum: Native.heavy_sum([1, 2, 3, 4]),
-      dirty_fallible_ok: Native.dirty_fallible(3),
-      dirty_fallible_atom: Native.dirty_fallible(0),
-      dirty_fallible_raise: capture_error(fn -> Native.dirty_fallible(-1) end),
+      dirty_io_triple: Native.dirty_io_triple(3),
       consume_full_timeslice: Native.consume_full_timeslice(),
       dirty_consume_full_timeslice: Native.dirty_consume_full_timeslice(),
       scheduler_flags: Native.scheduler_flags(),
@@ -442,6 +438,56 @@ defmodule PortedNif do
 
   @doc false
   def rustler_init_report_probe, do: Native.init_report()
+
+  @doc false
+  def rustler_leaf_probe do
+    ready = normalize_rustler_leaf(:ready)
+    falsey = normalize_rustler_leaf(false)
+    empty_list = normalize_rustler_leaf([])
+    large_map = normalize_rustler_leaf(Map.new(1..33, &{&1, &1 * 10}))
+    struct_edges = Native.rustler_elixir_struct_edges()
+    evaluated_raw = Native.evaluated_atoms_report()
+    {first_expression, second_expression, _, _} = evaluated_raw
+
+    evaluated =
+      {evaluated_raw,
+       {:erlang.binary_to_existing_atom("first.expression") == first_expression,
+        :erlang.binary_to_existing_atom("second.expression") == second_expression}}
+
+    first_failure = capture_error(fn -> Native.invalid_atoms_attempt() end)
+    second_failure = capture_error(fn -> Native.invalid_atoms_attempt() end)
+
+    {
+      ready,
+      falsey,
+      empty_list,
+      large_map,
+      struct_edges,
+      evaluated,
+      {first_failure, second_failure, Native.invalid_atoms_counts()}
+    }
+  end
+
+  defp normalize_rustler_leaf(term) do
+    {{builtins, ready_matches, truthy, structure, structure_name},
+     {external, internal_repeat, hash_trait_matches, portable_hash}} =
+      Native.rustler_leaf_helpers(term)
+
+    {
+      builtins,
+      ready_matches,
+      truthy,
+      structure,
+      structure_name,
+      if(is_map(term),
+        do: :erlang.binary_to_term(external) === term,
+        else: external == :erlang.term_to_binary(term)
+      ),
+      internal_repeat,
+      hash_trait_matches,
+      portable_hash == :erlang.phash2(term)
+    }
+  end
 
   defp normalize_load_nif_error({:error, {reason, text}}), do: {reason, is_list(text)}
   defp normalize_load_nif_error(other), do: other

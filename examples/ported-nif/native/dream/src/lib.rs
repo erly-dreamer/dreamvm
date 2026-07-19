@@ -21,7 +21,7 @@ register_nif_interception! {
         ECHO_ATOM_BIF,
         CLASSIFY_BIF,
         HEAVY_SUM_BIF,
-        DIRTY_FALLIBLE_BIF,
+        DIRTY_IO_TRIPLE_BIF,
         CONSUME_FULL_TIMESLICE_BIF,
         DIRTY_CONSUME_FULL_TIMESLICE_BIF,
         SCHEDULER_FLAGS_BIF,
@@ -153,16 +153,11 @@ fn heavy_sum(values: Vec<i64>, _token: CancelToken) -> i64 {
     values.iter().sum()
 }
 
-// Hand-written twin of the Rustler fallible dirty-IO NIF. The native surface
-// keeps DREAM's explicit token contract, while producing the same success,
-// returned-atom, and raised-atom observations.
+// Hand-written twin of the Rustler scalar dirty-IO NIF. The native surface
+// keeps DREAM's explicit token contract and produces the same result.
 #[bif(schedule = "dirty_io")]
-fn dirty_fallible(n: i64, _token: CancelToken) -> Result<Term, Exception> {
-    match n.cmp(&0) {
-        std::cmp::Ordering::Less => Err(Exception::error(Term::atom(atom("dirty_negative")))),
-        std::cmp::Ordering::Equal => Ok(Term::atom(atom("dirty_zero"))),
-        std::cmp::Ordering::Greater => Ok(Term::int(n * 3)),
-    }
+fn dirty_io_triple(n: i64, _token: CancelToken) -> i64 {
+    n * 3
 }
 
 // DREAM-native twins of Rustler consume_timeslice's normal and dirty

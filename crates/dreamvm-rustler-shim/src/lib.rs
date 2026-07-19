@@ -25,7 +25,9 @@
 //! [`Decoder`] conversion for ordinary and application-defined types; binary,
 //! string, vector, tuple, map, option, result, range, path, big-integer, atom,
 //! local-pid, reference, [`types::Truthy`], and [`ErlOption`] values; safe
-//! list, tuple, map, binary, iodata, and term-inspection helpers; [`Term`],
+//! list, tuple, map, binary, iodata, and term-inspection helpers, including
+//! option-free ETF encoding, VM-local internal hashing, portable `phash2`,
+//! built-in atoms, truthiness, and Elixir-struct helpers; [`Term`],
 //! [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal returns;
 //! product-shape derives [`NifMap`], [`NifTuple`], [`NifRecord`],
 //! [`NifStruct`], and [`NifException`]; enum derives [`NifUnitEnum`],
@@ -45,6 +47,12 @@
 //! generated wrapper ignores DREAM's synthesized cancellation token, so the
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
+//! Current unchanged dirty signatures are limited to infallible scalar/owned
+//! arguments and results. A syntactic top-level `Result`/`NifResult` is
+//! compile-gated on the D1 worker-local semantic codec arena; recursive
+//! [`Atom`] values and direct Rustler [`Error`] returns are separately gated on
+//! D2's owned dirty VM atom-admission capability. Scheduling either shape as
+//! `Normal` is the current migration.
 //!
 //! `NewBinary` is supported for normal calls. Resource types may implement
 //! [`Resource`], use [`resource_impl`], register manually through
@@ -67,7 +75,9 @@
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
 //! and retrofitting cooperative cancellation into unchanged Rustler dirty NIF
-//! bodies. Those designs require a DREAM-native port or a different process
+//! bodies. That raw boundary includes `Term::get_erl_type`, whose return type
+//! is the C-facing `sys::ErlNifTermType`; use the safe [`Term::get_type`]
+//! instead. Those designs require a DREAM-native port or a different process
 //! boundary.
 
 use std::cell::RefCell;
@@ -123,8 +133,10 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// where stock Rustler's coercing `enif_compare` treats values such as `1` and
 /// `1.0` as equal, keeping this type's `Eq`/`Ord` contract sound. `Debug` is a
 /// DREAM representation diagnostic rather than ERTS's printed-term format,
-/// and `Hash` is stable only as a Rust hash input: neither runtime promises
-/// identical hash values or distribution across implementations.
+/// and the internal hash is stable only inside one runtime: neither runtime
+/// promises identical internal hash values or distribution across
+/// implementations. [`hash_phash2`](Self::hash_phash2) is the portable BEAM
+/// hash when a cross-runtime value is required.
 pub struct Term<'call> {
     root: RootHandle<'call, RawTerm>,
     env: Env<'call>,
@@ -179,7 +191,7 @@ impl Ord for Term<'_> {
 impl Hash for Term<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.raw().hash(state);
+        state.write_u32(self.hash_internal(0));
     }
 }
 
@@ -224,6 +236,47 @@ impl<'call> Term<'call> {
             dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
             _ => Err(Error::BadArg),
         }
+    }
+
+    /// Encode this term in Erlang's external term format.
+    ///
+    /// This is Rustler's option-free `Term::to_binary`: the returned binary is
+    /// independently owned and includes the external-format version byte.
+    /// Decoding it reconstructs the same value. Raw bytes are not a portable
+    /// canonical form for large maps: OTP may emit its internal HAMT order,
+    /// while DREAM deliberately emits BEAM term order.
+    /// Encoding failure is an implementation failure and therefore panics, as
+    /// the upstream wrapper does when `enif_term_to_binary` fails.
+    #[inline]
+    pub fn to_binary(self) -> OwnedBinary {
+        OwnedBinary(
+            dreamvm_etf::term_to_binary(self.raw())
+                .expect("rustler::Term::to_binary failed to encode a term"),
+        )
+    }
+
+    /// Hash this term using the VM-local Rustler hash contract.
+    ///
+    /// Equal terms and equal salts produce the same value throughout one
+    /// DREAM VM. Like ERTS's internal hash, the numeric result is deliberately
+    /// not a cross-runtime, cross-version, or persistence format. Use
+    /// [`hash_phash2`](Self::hash_phash2) when portable BEAM semantics matter.
+    #[inline]
+    pub fn hash_internal(&self, salt: u32) -> u32 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hasher.write_u32(salt);
+        self.raw().hash(&mut hasher);
+        hasher.finish() as u32
+    }
+
+    /// Return the portable 27-bit `erlang:phash2/1` value for this term.
+    ///
+    /// DREAM and C BEAM produce the same value for the same supported BEAM
+    /// term. This method intentionally reuses DREAM's differential-tested BIF
+    /// implementation instead of maintaining a second hash algorithm.
+    #[inline]
+    pub fn hash_phash2(&self) -> u32 {
+        dreamvm_bif_erlang::phash2(self.raw())
     }
 
     #[inline]
@@ -472,6 +525,7 @@ trait ProcessCapability {
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
     fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
+    fn intern_atom(&self, name: &str) -> Result<RawTerm, ()>;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
     fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
@@ -519,6 +573,11 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
         self.ops.borrow_mut().whereis(name)
+    }
+
+    #[inline]
+    fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        self.ops.borrow_mut().intern_atom(name).map_err(|_| ())
     }
 
     #[inline]
@@ -1241,9 +1300,10 @@ impl dreamvm_nif::Encode for OwnedBinary {
 
 /// A BEAM atom -- Rustler's `Atom`.
 ///
-/// Wraps the canonical, env-free [`erly_symbols::Atom`], which `dreamvm-nif`
-/// already gives `Encode`/`Decode`, so an atom-typed NIF argument or return
-/// value flows through `#[bif]` unchanged.
+/// Wraps the canonical, env-free [`erly_symbols::Atom`]. Decoding preserves
+/// that identity; encoding first admits its name through the ordinary call's
+/// VM atom table, so an accessor may be shared across VMs without bypassing
+/// either VM's atom quota.
 ///
 /// Fidelity note: Rustler's `Atom` is `Copy` (a `NIF_TERM` handle); DREAM's
 /// atom identity is an `Arc<str>`, so this newtype is `Clone`, not `Copy`.
@@ -1341,23 +1401,16 @@ impl fmt::Debug for Atom {
     }
 }
 
-impl dreamvm_nif::Encode for Atom {
-    #[inline]
-    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
-        self.0.encode(builder);
-    }
-}
-
-impl dreamvm_nif::Decode for Atom {
-    #[inline]
-    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
-        erly_symbols::Atom::decode(term).map(Atom)
-    }
-}
-
 impl PartialEq<RawTerm> for Atom {
     fn eq(&self, other: &RawTerm) -> bool {
         matches!(other.view(), dreamvm_term::ReprView::Atom(a) if a.atom() == &self.0)
+    }
+}
+
+impl PartialEq<Term<'_>> for Atom {
+    #[inline]
+    fn eq(&self, other: &Term<'_>) -> bool {
+        self == other.raw()
     }
 }
 
@@ -1366,7 +1419,10 @@ impl PartialEq<RawTerm> for Atom {
 /// `atoms! { ok, error, custom = "custom.name" }` expands to `pub fn ok()`,
 /// `pub fn error()`, `pub fn custom()`, each returning the interned [`Atom`].
 /// Same shape as Rustler's macro (a shared `RustlerAtoms` cell + per-atom
-/// accessor), but interning is env-free, so no `OwnedEnv` is needed.
+/// accessor), but interning is env-free, so no `OwnedEnv` is needed. Custom
+/// expressions are evaluated once in declaration order during the shared
+/// initialization. Names must fit Rustler's Latin-1 and 255-codepoint limits;
+/// a failed initialization panics and the next access retries it.
 #[macro_export]
 macro_rules! atoms {
     {
@@ -1375,7 +1431,7 @@ macro_rules! atoms {
             $name:ident $( = $str:expr )?
         ),* $(,)?
     } => {
-        #[allow(non_snake_case)]
+        #[allow(non_snake_case, dead_code)]
         struct RustlerAtoms {
             $( $name: $crate::Atom ),*
         }
@@ -1396,9 +1452,21 @@ macro_rules! atoms {
         )*
     };
     (@make $name:ident) => { $crate::atoms!(@make $name = ::core::stringify!($name)) };
-    (@make $name:ident = $str:expr) => {
-        $crate::Atom::from_name($str).expect("rustler::atoms!: bad atom string")
-    };
+    (@make $name:ident = $str:expr) => {{
+        // Rustler evaluates each expression once, then interns it through
+        // `Atom::from_str`, whose public contract is Latin-1 plus OTP's
+        // 255-codepoint atom-name limit. Keep DREAM's shared all-at-once cache
+        // while preserving that validation and panic/retry boundary.
+        let name: &str = $str;
+        let mut codepoints = 0_usize;
+        for ch in name.chars() {
+            codepoints += 1;
+            if codepoints > 255 || u32::from(ch) > u32::from(u8::MAX) {
+                panic!("rustler::atoms!: bad atom string");
+            }
+        }
+        $crate::Atom::from_name(name).expect("rustler::atoms!: bad atom string")
+    }};
 }
 
 /// A NIF result -- Rustler's `NifResult<T> = Result<T, Error>`.
@@ -1638,18 +1706,15 @@ pub mod __private {
         fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
             match self {
                 super::Error::BadArg => NifReturned::BadArg,
-                super::Error::Atom(name) => NifReturned::Term(super::Term::from_raw(
-                    env,
-                    super::RawTerm::atom(
-                        super::rustler_error_atom(name).expect("Error::Atom: bad atom"),
-                    ),
-                )),
-                super::Error::RaiseAtom(name) => NifReturned::Raise(super::Term::from_raw(
-                    env,
-                    super::RawTerm::atom(
-                        super::rustler_error_atom(name).expect("Error::RaiseAtom: bad argument"),
-                    ),
-                )),
+                super::Error::Atom(name) => {
+                    let atom = super::Atom::from_str(env, name).expect("Error::Atom: bad atom");
+                    NifReturned::Term(atom.encode(env))
+                }
+                super::Error::RaiseAtom(name) => {
+                    let atom =
+                        super::Atom::from_str(env, name).expect("Error::RaiseAtom: bad argument");
+                    NifReturned::Raise(atom.encode(env))
+                }
                 super::Error::RaiseTerm(payload) => {
                     NifReturned::Raise(payload.as_ref().encode(env))
                 }
@@ -1887,40 +1952,46 @@ mod tests {
         .unwrap();
         assert_eq!(returned, RawTerm::int(44));
 
-        let returned = with_nif_call(&TestTimeslice, |env| {
+        let process = AdmissionProcess::new(1);
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
             Return::Error(Error::Atom("returned_atom")).into_returned(env)
         })
         .unwrap();
         assert_eq!(returned, atom("returned_atom"));
+        assert!(process.contains("returned_atom"));
     }
 
     #[test]
     fn semantic_normal_error_variants_match_rustler() {
         use __private::NifReturnable as _;
 
-        let badarg =
-            with_nif_call(&TestTimeslice, |env| Error::BadArg.into_returned(env)).unwrap_err();
+        let process = AdmissionProcess::new(16);
+
+        let badarg = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            Error::BadArg.into_returned(env)
+        })
+        .unwrap_err();
         assert_eq!(badarg.value, atom("badarg"));
 
-        let returned = with_nif_call(&TestTimeslice, |env| {
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
             Error::Atom("not_found").into_returned(env)
         })
         .unwrap();
         assert_eq!(returned, atom("not_found"));
 
-        let raised = with_nif_call(&TestTimeslice, |env| {
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
             Error::RaiseAtom("boom").into_returned(env)
         })
         .unwrap_err();
         assert_eq!(raised.value, atom("boom"));
 
-        let raised = with_nif_call(&TestTimeslice, |env| {
+        let raised = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
             Error::RaiseTerm(Box::new(45_i64)).into_returned(env)
         })
         .unwrap_err();
         assert_eq!(raised.value, RawTerm::int(45));
 
-        let returned = with_nif_call(&TestTimeslice, |env| {
+        let returned = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
             Error::Term(Box::new(46_i64)).into_returned(env)
         })
         .unwrap();
@@ -1934,20 +2005,28 @@ mod tests {
     fn semantic_error_atoms_use_rustlers_latin1_and_length_boundary() {
         use __private::NifReturnable as _;
 
-        let latin1 =
-            with_nif_call(&TestTimeslice, |env| Error::Atom("ÿ").into_returned(env)).unwrap();
+        let process = AdmissionProcess::new(2);
+        let latin1 = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            Error::Atom("ÿ").into_returned(env)
+        })
+        .unwrap();
         assert!(
             matches!(latin1.view(), dreamvm_term::ReprView::Atom(value) if value.atom().as_str() == "ÿ")
         );
 
         let max: &'static str = Box::leak("x".repeat(255).into_boxed_str());
-        assert!(with_nif_call(&TestTimeslice, |env| Error::Atom(max).into_returned(env)).is_ok());
+        assert!(
+            with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
+                Error::Atom(max).into_returned(env)
+            })
+            .is_ok()
+        );
 
         for invalid in [
             "Ā",
             Box::leak("x".repeat(256).into_boxed_str()) as &'static str,
         ] {
-            let error = with_nif_call(&TestTimeslice, |env| {
+            let error = with_nif_call_capabilities(&TestTimeslice, Some(&process), |env| {
                 Error::Atom(invalid).into_returned(env)
             })
             .unwrap_err();
@@ -1978,11 +2057,15 @@ mod tests {
     #[test]
     fn atom_round_trips_through_the_codec() {
         let a = Atom::from_name("ready").unwrap();
-        let term = atom("ready");
-        assert_eq!(dreamvm_nif::encode_to_term(&a), term);
-        let decoded =
-            <Atom as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
-        assert_eq!(decoded, a);
+        let returned = with_term_call(&TestTimeslice, |env| {
+            // A no-process call cannot fabricate VM atom admission. This
+            // helper exercises only an already-rooted incoming atom; live
+            // Atom encoding is covered through a process capability below.
+            let term = __private::root_term(env, atom("ready"));
+            assert_eq!(term.decode::<Atom>().unwrap(), a);
+            term
+        });
+        assert_eq!(returned, atom("ready"));
     }
 
     #[test]
@@ -2008,6 +2091,268 @@ mod tests {
             // Cached: repeated calls return equal atoms.
             assert_eq!(ready(), ready());
         }
+    }
+
+    mod atoms_macro_evaluation {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
+
+        crate::atoms! {
+            first = {
+                FIRST.fetch_add(1, Ordering::SeqCst);
+                "first"
+            },
+            second = {
+                SECOND.fetch_add(1, Ordering::SeqCst);
+                "second"
+            },
+        }
+
+        #[test]
+        fn evaluates_all_expressions_once_before_caching_accessors() {
+            assert_eq!(FIRST.load(Ordering::SeqCst), 0);
+            assert_eq!(SECOND.load(Ordering::SeqCst), 0);
+
+            assert_eq!(second().as_str(), "second");
+            assert_eq!(FIRST.load(Ordering::SeqCst), 1);
+            assert_eq!(SECOND.load(Ordering::SeqCst), 1);
+
+            assert_eq!(first().as_str(), "first");
+            assert_eq!(second().as_str(), "second");
+            assert_eq!(FIRST.load(Ordering::SeqCst), 1);
+            assert_eq!(SECOND.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    mod admitted_atoms {
+        crate::atoms! { per_vm_custom = "per_vm.custom" }
+    }
+
+    struct AdmissionProcess {
+        admitted: std::sync::Mutex<std::collections::HashSet<String>>,
+        capacity: usize,
+        domain: dreamvm_bif_traits::LocalPidDomain,
+    }
+
+    impl AdmissionProcess {
+        fn new(capacity: usize) -> Self {
+            Self {
+                admitted: std::sync::Mutex::new(std::collections::HashSet::new()),
+                capacity,
+                domain: dreamvm_bif_traits::LocalPidDomain::new(),
+            }
+        }
+
+        fn contains(&self, name: &str) -> bool {
+            self.admitted.lock().unwrap().contains(name)
+        }
+    }
+
+    impl ProcessCapability for AdmissionProcess {
+        fn pid(&self) -> erly_symbols::Pid {
+            panic!("atom-admission test has no caller pid")
+        }
+
+        fn make_ref(&self) -> erly_symbols::Ref {
+            panic!("atom-admission test does not mint references")
+        }
+
+        fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
+            self.domain.clone()
+        }
+
+        fn nif_send(&self, _target: &erly_symbols::Pid, _msg: RawTerm) -> bool {
+            panic!("atom-admission test does not send")
+        }
+
+        fn whereis(&self, _name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+            panic!("atom-admission test has no registry")
+        }
+
+        fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+            let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).map_err(|_| ())?;
+            let mut admitted = self.admitted.lock().unwrap();
+            if !admitted.contains(name) && admitted.len() == self.capacity {
+                return Err(());
+            }
+            admitted.insert(name.to_owned());
+            Ok(RawTerm::atom(atom))
+        }
+
+        fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+            let atom = erly_symbols::Atom::from_latin1(bytes).map_err(|_| ())?;
+            self.intern_atom(atom.as_str())?;
+            Ok(atom)
+        }
+
+        fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            let atom = erly_symbols::Atom::from_latin1(bytes).ok()?;
+            self.contains(atom.as_str()).then_some(atom)
+        }
+
+        fn canonical_local_pid(&self, _pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+            panic!("atom-admission test has no process table")
+        }
+
+        fn is_process_alive(&self, _pid: &erly_symbols::Pid) -> bool {
+            panic!("atom-admission test has no process table")
+        }
+    }
+
+    #[test]
+    fn env_free_atom_accessors_admit_on_each_vm_and_obey_each_quota() {
+        let first_vm = AdmissionProcess::new(1);
+        let second_vm = AdmissionProcess::new(1);
+        let custom = admitted_atoms::per_vm_custom();
+
+        assert!(!first_vm.contains(custom.as_str()));
+        assert!(!second_vm.contains(custom.as_str()));
+
+        let first_term = with_term_call_capabilities(&TestTimeslice, Some(&first_vm), |env| {
+            custom.clone().to_term(env)
+        });
+        assert_eq!(first_term, atom("per_vm.custom"));
+        assert!(first_vm.contains("per_vm.custom"));
+        assert!(!second_vm.contains("per_vm.custom"));
+
+        let second_term = with_term_call_capabilities(&TestTimeslice, Some(&second_vm), |env| {
+            custom.clone().to_term(env)
+        });
+        assert_eq!(second_term, atom("per_vm.custom"));
+        assert!(second_vm.contains("per_vm.custom"));
+
+        // Re-encoding an admitted atom succeeds at capacity; a new canonical
+        // atom cannot bypass the same VM's atom limit through this shim.
+        let repeated = with_term_call_capabilities(&TestTimeslice, Some(&first_vm), |env| {
+            custom.clone().to_term(env)
+        });
+        assert_eq!(repeated, atom("per_vm.custom"));
+
+        use __private::NifReturnable as _;
+        let exhausted = with_nif_call_capabilities(&TestTimeslice, Some(&first_vm), |env| {
+            Error::Atom("another.custom").into_returned(env)
+        })
+        .unwrap_err();
+        assert_eq!(exhausted.value, atom("nif_panicked"));
+        assert!(!first_vm.contains("another.custom"));
+
+        // A decoded Unicode atom is a valid BEAM atom even though Rustler's
+        // text constructor intentionally accepts only Latin-1. Re-encoding
+        // the handle must preserve and admit that existing Unicode name.
+        let unicode_vm = AdmissionProcess::new(1);
+        let unicode = with_term_call_capabilities(&TestTimeslice, Some(&unicode_vm), |env| {
+            let incoming = __private::root_term(env, atom("λ"));
+            incoming.decode::<Atom>().unwrap().to_term(env)
+        });
+        assert_eq!(unicode, atom("λ"));
+        assert!(unicode_vm.contains("λ"));
+    }
+
+    mod invalid_atoms_macro_evaluation {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BEFORE: AtomicUsize = AtomicUsize::new(0);
+        static INVALID: AtomicUsize = AtomicUsize::new(0);
+        static AFTER: AtomicUsize = AtomicUsize::new(0);
+
+        crate::atoms! {
+            before = {
+                BEFORE.fetch_add(1, Ordering::SeqCst);
+                "before"
+            },
+            #[allow(dead_code)]
+            invalid = {
+                INVALID.fetch_add(1, Ordering::SeqCst);
+                "λ"
+            },
+            #[allow(dead_code)]
+            after = {
+                AFTER.fetch_add(1, Ordering::SeqCst);
+                "after"
+            },
+        }
+
+        #[test]
+        fn rejects_non_latin1_at_first_access_and_retries_the_whole_initializer() {
+            for expected_attempts in 1..=2 {
+                assert!(std::panic::catch_unwind(before).is_err());
+                assert_eq!(BEFORE.load(Ordering::SeqCst), expected_attempts);
+                assert_eq!(INVALID.load(Ordering::SeqCst), expected_attempts);
+                assert_eq!(AFTER.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_atoms_truthiness_and_one_way_equality_match_rustler() {
+        let builtins = [
+            (types::atom::nif_panicked(), "nif_panicked"),
+            (types::atom::nil(), "nil"),
+            (types::atom::undefined(), "undefined"),
+            (types::atom::ok(), "ok"),
+            (types::atom::error(), "error"),
+            (types::atom::badarg(), "badarg"),
+            (types::atom::false_(), "false"),
+            (types::atom::true_(), "true"),
+            (types::atom::__struct__(), "__struct__"),
+            (types::atom::first(), "first"),
+            (types::atom::last(), "last"),
+            (types::atom::step(), "step"),
+        ];
+        for (value, expected) in builtins {
+            assert_eq!(value.as_str(), expected);
+        }
+
+        let process = AdmissionProcess::new(16);
+        let _ = with_term_call_capabilities(&TestTimeslice, Some(&process), |env| {
+            let nil = types::atom::nil().encode(env);
+            let empty_list = __private::root_term(env, RawTerm::nil());
+            let false_term = types::atom::false_().encode(env);
+            let zero = 0_i64.encode(env);
+            let ready = Atom::from_name("ready").unwrap();
+            let ready_term = ready.clone().encode(env);
+
+            assert!(!types::atom::is_truthy(nil));
+            assert!(!types::atom::is_truthy(false_term));
+            assert!(types::atom::is_truthy(empty_list));
+            assert!(types::atom::is_truthy(zero));
+            assert!(ready == ready_term);
+            zero
+        });
+    }
+
+    #[test]
+    fn term_binary_and_hash_services_keep_their_distinct_contracts() {
+        struct CapturesU32(Option<u32>);
+
+        impl Hasher for CapturesU32 {
+            fn finish(&self) -> u64 {
+                u64::from(self.0.unwrap_or_default())
+            }
+
+            fn write(&mut self, _bytes: &[u8]) {
+                panic!("Term::hash must write its internal u32 hash")
+            }
+
+            fn write_u32(&mut self, value: u32) {
+                self.0 = Some(value);
+            }
+        }
+
+        let _ = with_term_call(&TestTimeslice, |env| {
+            let term = 42_i64.encode(env);
+            assert_eq!(term.to_binary().as_slice(), &[131, 97, 42]);
+            assert_eq!(term.hash_internal(7), term.hash_internal(7));
+            assert_eq!(term.hash_phash2(), dreamvm_bif_erlang::phash2(term.raw()));
+            assert!(term.hash_phash2() < (1_u32 << 27));
+
+            let mut captured = CapturesU32(None);
+            term.hash(&mut captured);
+            assert_eq!(captured.0, Some(term.hash_internal(0)));
+            term
+        });
     }
 
     #[test]

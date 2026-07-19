@@ -26,6 +26,12 @@ here, not compatibility with every Rustler API. A separate stock-Rustler versus
 DREAM-shim lifecycle probe repeats `load_nif/2` directly and through `apply/3`,
 checking the `reload` and `bad_lib` reason/string shapes without imposing the
 module-keyed shim lifecycle on the hand-written basename interception.
+Another two-leg probe checks Rustler-only leaf contracts that a hand-written
+port does not need to imitate: exact built-in atoms, truthiness, one-way atom/
+term equality, Elixir-struct helpers and errors, `atoms!` expression/panic
+retry behavior, option-free ETF, VM-local hashing, and portable `phash2`.
+Non-map ETF bytes are compared directly; a 33-entry map is decoded and compared
+by value because stock ERTS may emit HAMT order while DREAM term-sorts maps.
 
 The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
 upstream dependency requirement for the `.so` leg, not a change to DREAM's
@@ -91,6 +97,7 @@ The shim path and the hand-written port are different migration choices:
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
+| Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
 | `MapIterator<'call>` | Decode or construct the double-ended iterator; the corpus normalizes traversal into content and cursor-law checks because pair order is unspecified | Snapshot the native map representation and provide the equivalent front/back walk |
 
 Choose the shim when an existing crate stays within the supported subset and
@@ -160,6 +167,15 @@ where ERTS's coercing comparison ties values that are not exactly equal. The
 unsafe unchecked subbinary helper remains absent under DREAM's safe-Rust
 policy.
 
+For the same reason, Rustler's `Term::hash_internal` and Rust `Hash` output are
+only stable inputs inside one runtime; use `hash_phash2` for portable BEAM
+partitioning. `Term::to_binary` is fresh minor-version-2 ETF and always
+round-trips the value, but large-map bytes are not promised identical between
+ERTS's internal HAMT traversal and DREAM's deterministic term ordering. The
+leaf probe checks each boundary without turning an implementation order into a
+public guarantee. Raw `get_erl_type` remains part of the declined C `sys`
+surface; portable source uses `get_type` / `TermType`.
+
 The check runs one deliberately non-identical representation probe beside the
 byte-identical value corpus. A 128-byte checked subbinary of a 1 MiB parent has
 `{byte_size, referenced_byte_size, copied_referenced_byte_size}` of
@@ -175,5 +191,12 @@ An unchanged Rustler `DirtyCpu` or `DirtyIo` body ignores DREAM's synthesized
 token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`
 BIF may instead receive a `CancelToken` and check it at bounded intervals.
 Retrofitting cancellation into an unchanged Rustler body is not supported.
+The checked unchanged dirty bodies currently use infallible scalar/owned
+values. Every top-level dirty `Result`/`NifResult` is a loud D1 compile-time
+gate until the worker-local semantic codec arena exists. Recursive `Atom`
+arguments/results and direct Rustler `Error` returns are separately D2-gated
+until the dirty worker owns a live VM atom-admission capability. Scheduling
+such a NIF as `Normal` is the current migration. This is staged work, not a
+permanent compatibility decline.
 Return an explicit `Exception` from a hand-written port for failures callers
 should handle; do not rely on panic text matching between runtimes.

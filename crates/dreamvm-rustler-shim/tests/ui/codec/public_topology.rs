@@ -66,8 +66,8 @@ fn generic_aliases<'a, T: Decoder<'a> + Encoder>(
 fn module_paths_compile() {
     #[allow(unused_imports)]
     use rustler::types::{
-        atom, binary, erlang_option, i128, list, local_pid, map, path, primitive, reference,
-        string, truthy, tuple,
+        atom, binary, elixir_struct, erlang_option, i128, list, local_pid, map, path, primitive,
+        reference, string, truthy, tuple,
     };
 
     let _ = std::any::TypeId::of::<atom::Atom>();
@@ -77,6 +77,7 @@ fn module_paths_compile() {
     let _ = std::any::TypeId::of::<truthy::Truthy>();
     let _ = (
         stringify!(binary),
+        stringify!(elixir_struct),
         stringify!(i128),
         stringify!(list),
         stringify!(map),
@@ -90,6 +91,7 @@ fn module_paths_compile() {
 fn main() {
     fn assert_copy<T: Copy>() {}
     fn assert_send_error_traits<T: Clone + Copy + std::fmt::Debug>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
 
     let _ = root_aliases;
     let _ = type_aliases;
@@ -100,6 +102,7 @@ fn main() {
     let _ = generic_aliases::<i64>;
     module_paths_compile();
     assert_copy::<Reference<'static>>();
+    assert_send_sync::<Atom>();
     assert_send_error_traits::<rustler::env::SendError>();
 
     assert_eq!(SchedulerFlags::Normal as isize, 0);

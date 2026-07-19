@@ -251,8 +251,7 @@ impl Encoder for Truthy {
 impl<'a> Decoder<'a> for Truthy {
     #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let is_false = matches!(term.raw().view(), ReprView::Atom(atom) if matches!(atom.atom().as_str(), "false" | "nil"));
-        Ok(Truthy(!is_false))
+        Ok(Truthy(crate::types::atom::is_truthy(term)))
     }
 }
 
@@ -536,7 +535,11 @@ impl_tuple!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 impl Encoder for Atom {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        root(env, RawTerm::atom(self.0.clone()))
+        let admitted = env
+            .process_capability()
+            .intern_atom(self.as_str())
+            .expect("Rustler Atom encoding exceeded this DREAM VM's atom capacity");
+        root(env, admitted)
     }
 }
 
@@ -696,6 +699,12 @@ mod tests {
             ))
         }
 
+        fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+            erly_symbols::Atom::from_utf8(name.as_bytes())
+                .map(RawTerm::atom)
+                .map_err(|_| ())
+        }
+
         fn intern_atom_latin1(&self, _bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
             panic!("the codec test process does not expose atom interning")
         }
@@ -846,7 +855,7 @@ mod tests {
 
     #[test]
     fn bool_and_string_codecs_accept_only_their_rustler_shapes() {
-        with_env(|env| {
+        with_process_env(|env| {
             assert!(true.encode(env).decode::<bool>().expect_ok());
             assert!(!false.encode(env).decode::<bool>().expect_ok());
             assert!(matches!(
@@ -1057,7 +1066,7 @@ mod tests {
 
     #[test]
     fn option_result_truthy_and_erl_option_match_rustler_precedence() {
-        with_env(|env| {
+        with_process_env(|env| {
             let nil = known_atom("nil").encode(env);
             assert!(nil.decode::<Option<i64>>().expect_ok().is_none());
             assert_eq!(
@@ -1274,7 +1283,7 @@ mod tests {
 
     #[test]
     fn range_and_path_codecs_keep_rustlers_asymmetric_edges() {
-        with_env(|env| {
+        with_process_env(|env| {
             let keys = [
                 known_atom("__struct__").encode(env),
                 known_atom("first").encode(env),

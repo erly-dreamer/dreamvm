@@ -196,6 +196,15 @@ threshold. Constructors sort and deduplicate keys with later values winning,
 matching `maps:from_list/1`. Bitstrings preserve bit offset and length;
 whole-byte binaries use shared immutable byte storage.
 
+The representation threshold is not part of value identity: a HAMT that
+shrinks below 33 entries can equal a freshly constructed flat map, so both
+representations feed the same length-prefixed sorted pair stream to `Hash`.
+For OTP 29 native records, the definition's exported flag participates in
+exact equality, ordering, and hashing alongside module, name, and fields, as
+it does in OTP's record comparison and external form. Regression tests pin
+both laws because Rustler's VM-local term hash relies on the foundation
+`Eq`/`Hash` contract even though its numeric result is not portable.
+
 BEAM-observable behavior is tested against the OTP version pinned in
 `mise.toml`. The representation is private so allocator, arena, and packing
 changes may not alter equality, ordering, display, hashing, or ETF behavior.

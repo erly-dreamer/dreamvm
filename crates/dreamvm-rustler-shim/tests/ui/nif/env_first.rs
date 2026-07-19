@@ -6,8 +6,8 @@ fn normal(env: rustler::Env<'_>, percent: i32) -> rustler::NifResult<bool> {
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn dirty(env: rustler::Env<'_>, percent: i32) -> rustler::NifResult<bool> {
-    Ok(rustler::schedule::consume_timeslice(env, percent))
+fn dirty(env: rustler::Env<'_>, percent: i32) -> bool {
+    rustler::schedule::consume_timeslice(env, percent)
 }
 
 fn main() {

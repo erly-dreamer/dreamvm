@@ -460,6 +460,69 @@ pub mod list {
 /// Atom codec compatibility paths.
 pub mod atom {
     pub use crate::Atom;
+    use crate::Term;
+
+    crate::atoms! {
+        /// Atom returned when a Rustler NIF panics.
+        nif_panicked,
+        /// Elixir's `nil` atom (distinct from the empty BEAM list).
+        nil,
+        /// The conventional Erlang `undefined` atom.
+        undefined,
+        /// The conventional success atom.
+        ok,
+        /// The conventional error atom.
+        error,
+        /// The `badarg` error-reason atom.
+        badarg,
+        /// The `false` atom. The suffix avoids Rust's keyword.
+        false_ = "false",
+        /// The `true` atom. The suffix avoids Rust's keyword.
+        true_ = "true",
+        /// Elixir's struct-marker map key.
+        __struct__,
+        /// Elixir range's first-value map key.
+        first,
+        /// Elixir range's last-value map key.
+        last,
+        /// Elixir range's step map key.
+        step,
+    }
+
+    /// Apply BEAM truthiness: only `false` and `nil` are falsey.
+    #[inline]
+    pub fn is_truthy(term: Term<'_>) -> bool {
+        !matches!(
+            term.raw().view(),
+            dreamvm_term::ReprView::Atom(atom)
+                if matches!(atom.atom().as_str(), "false" | "nil")
+        )
+    }
+}
+
+/// Elixir struct construction and inspection helpers.
+pub mod elixir_struct {
+    use crate::{Atom, Env, NifResult, Term};
+
+    /// Return the module atom stored under an Elixir struct's `__struct__` key.
+    ///
+    /// Non-maps, maps without the marker, and non-atom marker values return
+    /// `Error::BadArg`, matching Rustler.
+    #[inline]
+    pub fn get_ex_struct_name(map: Term<'_>) -> NifResult<Atom> {
+        map.map_get(super::atom::__struct__())
+            .and_then(Atom::from_term)
+    }
+
+    /// Construct an empty Elixir struct map for `struct_module`.
+    ///
+    /// Rustler treats the module name as Latin-1 here; names outside that
+    /// range or beyond the atom limit return `Error::BadArg`.
+    #[inline]
+    pub fn make_ex_struct<'a>(env: Env<'a>, struct_module: &str) -> NifResult<Term<'a>> {
+        let module = Atom::from_str(env, struct_module)?;
+        Term::map_new(env).map_put(super::atom::__struct__(), module)
+    }
 }
 
 /// Local-pid codec compatibility path.

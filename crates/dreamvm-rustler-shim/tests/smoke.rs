@@ -78,12 +78,8 @@ fn fallible_normal_last(n: i64) -> rustler::NifResult<i64> {
     name = "dirty_io_final",
     schedule = "DirtyIo"
 )]
-fn fallible_dirty_io_last(n: i64) -> rustler::NifResult<i64> {
-    if n < 0 {
-        Err(rustler::Error::Atom("negative"))
-    } else {
-        Ok(n)
-    }
+fn dirty_io_last(n: i64) -> i64 {
+    n
 }
 
 // Rustler's Env is execution context, not a BEAM argument. The shim exposes
@@ -113,12 +109,8 @@ fn dirty_consume_once(env: rustler::Env<'_>, percent: i32) -> bool {
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn fallible_dirty_consume(env: rustler::Env<'_>, percent: i32) -> rustler::NifResult<bool> {
-    if percent == 0 {
-        Err(rustler::Error::RaiseAtom("zero_percent"))
-    } else {
-        Ok(rustler::schedule::consume_timeslice(env, percent))
-    }
+fn dirty_consume_again(env: rustler::Env<'_>, percent: i32) -> bool {
+    rustler::schedule::consume_timeslice(env, percent)
 }
 
 #[test]
@@ -139,9 +131,9 @@ fn repeated_options_use_the_final_name_and_schedule() {
     assert_eq!(FALLIBLE_NORMAL_LAST_NAME, "normal_final");
     assert_eq!(FALLIBLE_NORMAL_LAST_ARITY, 1);
 
-    assert_eq!(FALLIBLE_DIRTY_IO_LAST_NAME, "dirty_io_final");
+    assert_eq!(DIRTY_IO_LAST_NAME, "dirty_io_final");
     // The synthesized dirty token is not part of the BEAM arity.
-    assert_eq!(FALLIBLE_DIRTY_IO_LAST_ARITY, 1);
+    assert_eq!(DIRTY_IO_LAST_ARITY, 1);
 }
 
 #[test]
@@ -242,7 +234,7 @@ fn every_rustler_registration_is_explicit_and_body_owned() {
 }
 
 #[test]
-fn dirty_consume_timeslice_is_a_no_op_and_composes_with_fallible_returns() {
+fn dirty_consume_timeslice_is_a_no_op_in_both_dirty_classes() {
     use dreamvm_error::NativeOutcome;
     use dreamvm_term::ReprView;
 
@@ -252,17 +244,9 @@ fn dirty_consume_timeslice_is_a_no_op_and_composes_with_fallible_returns() {
     };
     assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
 
-    let NativeOutcome::Return(value) = fallible_dirty_consume_shim(&[dreamvm_term::Term::int(100)])
+    let NativeOutcome::Return(value) = dirty_consume_again_shim(&[dreamvm_term::Term::int(100)])
     else {
-        panic!("fallible dirty consume_timeslice success must return");
+        panic!("dirty-IO consume_timeslice must return directly off-slot");
     };
     assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
-
-    let NativeOutcome::Except(error) = fallible_dirty_consume_shim(&[dreamvm_term::Term::int(0)])
-    else {
-        panic!("fallible dirty consume_timeslice error must raise");
-    };
-    assert!(
-        matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "zero_percent")
-    );
 }

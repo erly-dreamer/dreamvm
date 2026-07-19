@@ -480,6 +480,62 @@ ported-NIF check compares the resulting Erlang external term format (ETF)
 corpus byte for byte; extend that corpus when adopting another supported type
 or return path.
 
+### Work with ordinary atoms, structs, ETF, and hashes
+
+Rustler's built-in atoms and `atoms!` accessors work without a live `Env`.
+Custom atom expressions still use Rustler's Latin-1 and 255-character limits:
+
+```rust
+rustler::atoms! {
+    ready,
+    waiting = "still.waiting",
+}
+
+#[rustler::nif]
+fn is_ready(term: rustler::Term<'_>) -> bool {
+    ready() == term
+}
+```
+
+The equality direction matters: upstream implements `Atom == Term`, not
+`Term == Atom`, and DREAM keeps that compile-time contract. Use
+`rustler::types::atom::is_truthy(term)` for Elixir truthiness. Only the atoms
+`false` and `nil` are falsey; an empty list is truthy.
+
+An accessor caches canonical identity, not admission into a process-global
+table. When the Atom becomes a term, DREAM admits its name through the current
+VM's atom table. The same accessor can therefore be used by two in-process VMs
+while both enforce their own capacity and make the name visible to
+`binary_to_existing_atom` afterward.
+
+The Elixir-struct helpers construct and inspect the conventional
+`%{__struct__: Module}` marker:
+
+```rust
+#[rustler::nif]
+fn empty_user<'a>(env: rustler::Env<'a>) -> rustler::NifResult<rustler::Term<'a>> {
+    rustler::types::elixir_struct::make_ex_struct(env, "Elixir.MyApp.User")
+}
+
+#[rustler::nif]
+fn struct_module(term: rustler::Term<'_>) -> rustler::NifResult<rustler::Atom> {
+    rustler::types::elixir_struct::get_ex_struct_name(term)
+}
+```
+
+`Term::to_binary()` returns a fresh `OwnedBinary` in the ordinary,
+version-prefixed external term format. Decoding reconstructs the same value.
+Do not treat the bytes as a canonical map serialization across runtimes: ERTS
+may emit internal HAMT order, while DREAM deliberately emits BEAM term order.
+
+Choose the hash by purpose. `term.hash_phash2()` is the portable
+`erlang:phash2/1` result for BEAM/Rust partitioning or sharding.
+`term.hash_internal(salt)` and Rust's `Hash` implementation are VM-local hash
+table inputs; their numeric values may change between DREAM, ERTS, or runtime
+versions and must not be persisted. Raw `Term::get_erl_type()` is not part of
+the shim because its result is a C `sys` enum. Use the safe
+`term.get_type() -> TermType` API instead.
+
 ### Use the normal-process environment
 
 A normal NIF runs as the BEAM process that called it. Its `Env` can report that

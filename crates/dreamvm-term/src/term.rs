@@ -3936,7 +3936,10 @@ impl PartialEq for Term {
             // are equal by construction when module+name match, but comparing
             // the `(atom, value)` pairs directly is total and cheap.
             (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
-                a.module == b.module && a.name == b.name && a.fields == b.fields
+                a.module == b.module
+                    && a.name == b.name
+                    && a.is_exported == b.is_exported
+                    && a.fields == b.fields
             }
             // Cross-type (different discriminants): never equal.
             _ => false,
@@ -4148,10 +4151,11 @@ impl Hash for Term {
                 // Normalise to sorted order so equal maps hash equal (Eq/Hash contract).
                 let mut pairs: Vec<_> = hamt.iter().collect();
                 pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-                for (k, v) in pairs {
-                    k.hash(state);
-                    v.hash(state);
-                }
+                // Match SortedMap's slice hash exactly, including its length
+                // prefix before the per-pair tuple stream. A HAMT can persist
+                // after shrinking below the flat-map limit and compare equal
+                // to a freshly built SortedMap.
+                pairs.as_slice().hash(state);
             }
             ReprView::Nil => {
                 8u8.hash(state);
@@ -6789,5 +6793,61 @@ mod tests {
     #[test]
     fn byte_size_helper_non_bitstring_returns_none() {
         assert_eq!(int(42).byte_size(), None);
+    }
+
+    #[test]
+    fn equal_sorted_and_shrunk_hamt_maps_hash_identically() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn term_hash(term: &Term) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let large =
+            Term::map_from_pairs((0..=32).map(|i| (int(i), int(i * 10))).collect::<Vec<_>>());
+        assert!(matches!(large.view(), ReprView::HamtMap(_)));
+
+        let shrunk_hamt = large
+            .hamt_map_without(&int(32))
+            .expect("large map keeps its HAMT representation");
+        let fresh_sorted =
+            Term::map_from_pairs((0..32).map(|i| (int(i), int(i * 10))).collect::<Vec<_>>());
+        assert!(matches!(shrunk_hamt.view(), ReprView::HamtMap(_)));
+        assert!(matches!(fresh_sorted.view(), ReprView::Map(_)));
+        assert_eq!(shrunk_hamt, fresh_sorted);
+        assert_eq!(term_hash(&shrunk_hamt), term_hash(&fresh_sorted));
+    }
+
+    #[test]
+    fn native_record_export_flag_participates_in_equality_order_and_hash() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn record(is_exported: bool) -> Term {
+            Term::native_record(NativeRecord {
+                module: atom_idx("record_module"),
+                name: atom_idx("record_name"),
+                is_exported,
+                fields: vec![(atom_idx("field"), int(1))],
+            })
+        }
+
+        fn term_hash(term: &Term) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let private_a = record(false);
+        let private_b = record(false);
+        let exported = record(true);
+
+        assert_eq!(private_a, private_b);
+        assert_eq!(private_a.cmp(&private_b), Ordering::Equal);
+        assert_eq!(term_hash(&private_a), term_hash(&private_b));
+
+        assert_ne!(private_a, exported);
+        assert_ne!(private_a.cmp(&exported), Ordering::Equal);
     }
 }

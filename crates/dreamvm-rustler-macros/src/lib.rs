@@ -309,11 +309,7 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let env_param = rustler_env_param(&user_fn)?;
     if schedule.is_dirty() {
         validate_dirty_term_shape(&user_fn)?;
-        // Faithful `Error::Atom` return applies in every scheduler class. Do
-        // this before adding DREAM's dirty-only token so the captured body and
-        // original return type remain exactly the Rustler function the author
-        // wrote.
-        rewrite_fallible_return_for_error_atom(&mut user_fn);
+        validate_dirty_atom_shape(&user_fn)?;
 
         if let Some((env_pattern, env_type)) = &env_param {
             lower_call_scoped_env(&mut user_fn, env_pattern, env_type, true);
@@ -435,6 +431,48 @@ fn type_contains_term_backing(ty: &Type) -> bool {
     }
 }
 
+fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
+    match ty {
+        Type::Array(array) => type_contains_named_path(&array.elem, names),
+        Type::BareFn(function) => {
+            function
+                .inputs
+                .iter()
+                .any(|input| type_contains_named_path(&input.ty, names))
+                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, names))
+        }
+        Type::Group(group) => type_contains_named_path(&group.elem, names),
+        Type::Paren(paren) => type_contains_named_path(&paren.elem, names),
+        Type::Path(path) => {
+            path.path
+                .segments
+                .last()
+                .is_some_and(|segment| names.iter().any(|name| segment.ident == *name))
+                || path.path.segments.iter().any(|segment| {
+                    matches!(
+                    &segment.arguments,
+                    syn::PathArguments::AngleBracketed(arguments)
+                        if arguments.args.iter().any(|argument| match argument {
+                            syn::GenericArgument::Type(ty) => type_contains_named_path(ty, names),
+                            syn::GenericArgument::AssocType(binding) => {
+                                type_contains_named_path(&binding.ty, names)
+                            }
+                            _ => false,
+                        })
+                    )
+                })
+        }
+        Type::Ptr(pointer) => type_contains_named_path(&pointer.elem, names),
+        Type::Reference(reference) => type_contains_named_path(&reference.elem, names),
+        Type::Slice(slice) => type_contains_named_path(&slice.elem, names),
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|ty| type_contains_named_path(ty, names)),
+        _ => false,
+    }
+}
+
 /// Keep call-scoped terms off dirty workers until a detached ownership design
 /// exists. Normal NIFs no longer need syntax classification: semantic codec
 /// bounds decide whether their complete signature is supported.
@@ -458,6 +496,42 @@ fn validate_dirty_term_shape(user_fn: &ItemFn) -> syn::Result<()> {
             &user_fn.sig.output,
             "the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIF returns",
         ));
+    }
+    Ok(())
+}
+
+/// Keep Atom values on the normal call path until dirty work owns a live VM
+/// atom-admission capability. Canonical host identity alone cannot charge a
+/// particular VM's atom quota.
+fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
+    for input in &user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
+        if type_contains_named_path(&param.ty, &["Atom"]) {
+            return Err(syn::Error::new_spanned(
+                &param.ty,
+                "dirty Rustler Atom arguments require DREAM's owned dirty VM atom-admission capability; use `schedule = \"Normal\"` for now",
+            ));
+        }
+    }
+
+    if let ReturnType::Type(_, ty) = &user_fn.sig.output {
+        if is_top_level_result(ty) {
+            return Err(syn::Error::new_spanned(
+                &user_fn.sig.output,
+                "dirty Rustler Result/NifResult returns require DREAM's worker-local semantic codec arena; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
+            ));
+        }
+        if type_contains_named_path(ty, &["Atom"]) || is_rustler_error_type(ty) {
+            return Err(syn::Error::new_spanned(
+                &user_fn.sig.output,
+                "dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
+            ));
+        }
     }
     Ok(())
 }
@@ -695,77 +769,35 @@ fn append_ignored_cancel_token(user_fn: &mut ItemFn) {
     });
 }
 
-/// The `Ok` type of a `Result<T, _>` / `NifResult<T>` return, else `None`.
-///
-/// Heuristic on the final path segment (the macro runs before type resolution),
-/// mirroring `#[bif]`'s own last-segment reasoning. A Rustler NIF's only
-/// fallible return is `NifResult<T> = Result<T, rustler::Error>` (Rustler's
-/// `NifReturnable` impls admit no other error type), so an `Err` is always
-/// `rustler::Error` -- which is what makes the `Error::Atom` match below sound.
-fn fallible_ok_type(output: &ReturnType) -> Option<&Type> {
-    let ReturnType::Type(_, ty) = output else {
-        return None;
+fn is_rustler_error_type(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
     };
-    let Type::Path(path) = ty.as_ref() else {
-        return None;
-    };
-    let segment = path.path.segments.last()?;
-    if segment.ident != "Result" && segment.ident != "NifResult" {
-        return None;
+    if path.qself.is_some() {
+        return false;
     }
-    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return None;
+    let Some(last) = path.path.segments.last() else {
+        return false;
     };
-    arguments.args.iter().find_map(|argument| match argument {
-        syn::GenericArgument::Type(ty) => Some(ty),
-        _ => None,
-    })
+    if last.ident != "Error" {
+        return false;
+    }
+    path.path.segments.len() == 1
+        || path
+            .path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "rustler")
 }
 
-/// Rewrite a fallible NIF body so `Err(Error::Atom(name))` returns the bare
-/// atom (Rustler's return semantics), while every raise variant still flows to
-/// `#[bif]`'s exception arm via `Into<Exception>`.
-///
-/// The transformed function returns `Result<Term, Exception>`, which `#[bif]`
-/// folds `Ok(term) -> return` / `Err(exc) -> raise`. `Error::Term` stays in the
-/// raise arm (its arbitrary payload needs the Encoder bridge; see the roadmap).
-fn rewrite_fallible_return_for_error_atom(user_fn: &mut ItemFn) {
-    if fallible_ok_type(&user_fn.sig.output).is_none() {
-        return;
-    }
-    // The full original return type (`NifResult<T>`), used to type the folded
-    // result so the `Error::Atom` match resolves against `rustler::Error`.
-    let ReturnType::Type(_, orig_ret_ty) = user_fn.sig.output.clone() else {
-        return;
+fn is_top_level_result(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
     };
-    let body = user_fn.block.clone();
-
-    // Run the original body (which may `return` a `NifResult`) inside a closure
-    // so its control flow is preserved, then fold the result into the
-    // `Result<Term, Exception>` `#[bif]` understands.
-    *user_fn.block = parse_quote!({
-        let __rustler_result: #orig_ret_ty = (move || #body)();
-        match __rustler_result {
-            ::core::result::Result::Ok(__rustler_value) => ::core::result::Result::Ok(
-                ::rustler::__private::nif::encode_owned_to_term(__rustler_value),
-            ),
-            ::core::result::Result::Err(::rustler::Error::Atom(__rustler_atom)) => {
-                ::core::result::Result::Ok(::rustler::__private::nif::encode_to_term(
-                    &::rustler::Atom::from_name(__rustler_atom)
-                        .expect("rustler::Error::Atom: invalid atom name"),
-                ))
-            }
-            ::core::result::Result::Err(__rustler_other) => ::core::result::Result::Err(
-                ::core::convert::Into::into(__rustler_other),
-            ),
-        }
-    });
-    user_fn.sig.output = parse_quote! {
-        -> ::core::result::Result<
-            ::rustler::__private::term::Term,
-            ::rustler::__private::error::Exception,
-        >
+    let Some(segment) = path.path.segments.last() else {
+        return false;
     };
+    segment.ident == "Result" || segment.ident == "NifResult"
 }
 
 /// The module string carried by `init!`.

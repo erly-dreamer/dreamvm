@@ -1,9 +1,10 @@
 //! Stock-BEAM oracle for the ported NIF example.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use rustler::{
     Atom, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator, NewBinary,
@@ -101,22 +102,19 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
-// A fallible dirty-IO NIF exercises all three return paths through the same
-// source on stock BEAM and DREAM: success, a returned bare atom, and a raised
-// atom. Repeated options prove Rustler's last-value-wins behavior too.
+// A dirty-IO scalar NIF preserves last-option-wins scheduling and unchanged
+// run-to-completion coverage without fabricating VM atom admission. Dirty
+// Atom/Error returns stay gated until DREAM gives dirty work an owned VM
+// capability.
 #[rustler::nif(
-    name = "discarded_dirty_fallible",
+    name = "discarded_dirty_io_triple",
     schedule = "Normal",
     schedule = "DirtyCpu",
-    name = "dirty_fallible",
+    name = "dirty_io_triple",
     schedule = "DirtyIo"
 )]
-fn dirty_fallible_impl(n: i64) -> rustler::NifResult<i64> {
-    match n.cmp(&0) {
-        std::cmp::Ordering::Less => Err(rustler::Error::RaiseAtom("dirty_negative")),
-        std::cmp::Ordering::Equal => Err(rustler::Error::Atom("dirty_zero")),
-        std::cmp::Ordering::Greater => Ok(n * 3),
-    }
+fn dirty_io_triple_impl(n: i64) -> i64 {
+    n * 3
 }
 
 // The first supported call-scoped Env verb. A full normal timeslice reports
@@ -285,6 +283,186 @@ fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
     let env = term.get_env();
     let copied = term;
     copied.in_env(env)
+}
+
+// These leaf helpers are checked by a stock-Rustler versus unchanged-source
+// DREAM-shim probe. They are intentionally separate from the three-way corpus:
+// the hand-written DREAM port has no reason to emulate Rustler's VM-local
+// internal hash, while the portable phash2 and ETF results are normalized by
+// the Elixir probe against the corresponding BEAM operations.
+struct CaptureU32(Option<u32>);
+
+impl Hasher for CaptureU32 {
+    fn finish(&self) -> u64 {
+        u64::from(self.0.unwrap_or_default())
+    }
+
+    fn write(&mut self, _bytes: &[u8]) {
+        panic!("Rustler Term::hash did not write a u32")
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = Some(value);
+    }
+}
+
+#[rustler::nif]
+fn rustler_leaf_helpers<'a>(
+    env: rustler::Env<'a>,
+    term: rustler::Term<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    let builtins = (
+        (
+            rustler::types::atom::nif_panicked(),
+            rustler::types::atom::nil(),
+            rustler::types::atom::undefined(),
+            rustler::types::atom::ok(),
+            rustler::types::atom::error(),
+            rustler::types::atom::badarg(),
+        ),
+        (
+            rustler::types::atom::false_(),
+            rustler::types::atom::true_(),
+            rustler::types::atom::__struct__(),
+            rustler::types::atom::first(),
+            rustler::types::atom::last(),
+            rustler::types::atom::step(),
+        ),
+    );
+    let ready_matches = ready() == term;
+    let truthy = rustler::types::atom::is_truthy(term);
+
+    let structure =
+        rustler::types::elixir_struct::make_ex_struct(env, "Elixir.PortedNif.LeafStruct")?;
+    let structure_name = rustler::types::elixir_struct::get_ex_struct_name(structure)?;
+    let external = term.to_binary().release(env);
+    let internal = term.hash_internal(29);
+    let internal_repeat = internal == term.hash_internal(29);
+    let mut captured = CaptureU32(None);
+    term.hash(&mut captured);
+    let hash_trait_matches = captured.0 == Some(term.hash_internal(0));
+
+    Ok((
+        (builtins, ready_matches, truthy, structure, structure_name),
+        (
+            external,
+            internal_repeat,
+            hash_trait_matches,
+            term.hash_phash2(),
+        ),
+    )
+        .encode(env))
+}
+
+#[rustler::nif]
+fn rustler_elixir_struct_edges(env: rustler::Env<'_>) -> (bool, bool, bool, bool, bool) {
+    let empty = rustler::Term::map_new(env);
+    let non_atom_marker = empty
+        .map_put(rustler::types::atom::__struct__(), 42_i64)
+        .expect("empty map accepts one marker");
+    (
+        matches!(
+            rustler::types::elixir_struct::get_ex_struct_name(42_i64.encode(env)),
+            Err(rustler::Error::BadArg)
+        ),
+        matches!(
+            rustler::types::elixir_struct::get_ex_struct_name(empty),
+            Err(rustler::Error::BadArg)
+        ),
+        matches!(
+            rustler::types::elixir_struct::get_ex_struct_name(non_atom_marker),
+            Err(rustler::Error::BadArg)
+        ),
+        matches!(
+            rustler::types::elixir_struct::make_ex_struct(env, "Elixir.λ"),
+            Err(rustler::Error::BadArg)
+        ),
+        matches!(
+            rustler::types::elixir_struct::make_ex_struct(env, &"x".repeat(256)),
+            Err(rustler::Error::BadArg)
+        ),
+    )
+}
+
+mod evaluated_atoms {
+    use super::*;
+
+    static FIRST: AtomicUsize = AtomicUsize::new(0);
+    static SECOND: AtomicUsize = AtomicUsize::new(0);
+
+    rustler::atoms! {
+        first_expression = {
+            FIRST.fetch_add(1, Ordering::SeqCst);
+            "first.expression"
+        },
+        second_expression = {
+            SECOND.fetch_add(1, Ordering::SeqCst);
+            "second.expression"
+        },
+    }
+
+    pub fn report() -> (Atom, Atom, i64, i64) {
+        let second = second_expression();
+        let first = first_expression();
+        (
+            first,
+            second,
+            FIRST.load(Ordering::SeqCst) as i64,
+            SECOND.load(Ordering::SeqCst) as i64,
+        )
+    }
+}
+
+mod invalid_atoms {
+    use super::*;
+
+    static BEFORE: AtomicUsize = AtomicUsize::new(0);
+    static INVALID: AtomicUsize = AtomicUsize::new(0);
+    static AFTER: AtomicUsize = AtomicUsize::new(0);
+
+    rustler::atoms! {
+        before = {
+            BEFORE.fetch_add(1, Ordering::SeqCst);
+            "before"
+        },
+        #[allow(dead_code)]
+        invalid = {
+            INVALID.fetch_add(1, Ordering::SeqCst);
+            "λ"
+        },
+        #[allow(dead_code)]
+        after = {
+            AFTER.fetch_add(1, Ordering::SeqCst);
+            "after"
+        },
+    }
+
+    pub fn attempt() {
+        let _ = before();
+    }
+
+    pub fn counts() -> (i64, i64, i64) {
+        (
+            BEFORE.load(Ordering::SeqCst) as i64,
+            INVALID.load(Ordering::SeqCst) as i64,
+            AFTER.load(Ordering::SeqCst) as i64,
+        )
+    }
+}
+
+#[rustler::nif]
+fn evaluated_atoms_report() -> (Atom, Atom, i64, i64) {
+    evaluated_atoms::report()
+}
+
+#[rustler::nif]
+fn invalid_atoms_attempt() {
+    invalid_atoms::attempt();
+}
+
+#[rustler::nif]
+fn invalid_atoms_counts() -> (i64, i64, i64) {
+    invalid_atoms::counts()
 }
 
 // Application codecs are the important seam: the macro must dispatch through

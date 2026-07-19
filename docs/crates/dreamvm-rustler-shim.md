@@ -111,19 +111,35 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   semantic return conversion, and moves the selected root out after the brand
   ends. Direct, `NifResult<Term>`, alias, and `Return::Term` paths are checked.
   Dirty, cross-environment, and thread-transfer term shapes remain rejected.
-  `Debug` is a DREAM representation diagnostic, and Rust hash values are not
-  portable between DREAM and ERTS. DREAM ordering exact-tiebreaks values such
+  `Term::to_binary` returns a fresh `OwnedBinary` containing the option-free,
+  version-prefixed external term format. Decoding round-trips the same value;
+  raw bytes are not cross-runtime canonical for large maps because OTP may
+  emit HAMT order while DREAM emits BEAM term order. `hash_phash2` is the exact portable
+  `erlang:phash2/1` value; `hash_internal` and Rust's `Hash` remain VM-local
+  implementation hashes and must not be persisted or compared across DREAM
+  and ERTS. `Debug` is likewise a DREAM representation diagnostic. DREAM ordering exact-tiebreaks values such
   as integer `1` and float `1.0`, where Rustler's coercing comparison reports a
   tie, so `Eq` and `Ord` remain a sound Rust pair.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
-  `erly_symbols::Atom` (which `dreamvm-nif` gives `Encode`/`Decode`), so
-  atom-typed NIF arguments and returns flow through `#[bif]`; `atoms!` mirrors
+  `erly_symbols::Atom`; the shim's call-scoped `Encoder`/`Decoder` admits an
+  encoded canonical name through the current VM's atom table before rooting
+  it, so atom-typed NIF arguments and returns flow without bypassing per-VM
+  quotas. Env-free accessors remain reusable across VMs; each VM admits the
+  name independently on encoding. `atoms!` mirrors
   Rustler's shared-cell + accessor shape but interns env-free (no `OwnedEnv`).
+  Its arbitrary string expressions are evaluated once in declaration order;
+  the shared initializer enforces Rustler's Latin-1/255-codepoint contract and
+  retries after a panic. The exact built-in accessors and `is_truthy` live
+  under `types::atom`. Only `false` and the `nil` atom are falsey; the empty
+  list is truthy. `Atom == Term` is supported in Rustler's one direction, and
+  the reverse comparison is deliberately a compile error.
   Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
   `Arc<str>`, so the shim's is `Clone` -- the `atoms!` common case (an accessor
   per use site) is unaffected. Ordinary process calls support `to_term`,
   `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and
-  `Term::atom_to_string`. Creation and existing-only lookup route through the
+  `Term::atom_to_string`. `types::elixir_struct::{make_ex_struct,
+  get_ex_struct_name}` constructs and inspects the conventional `__struct__`
+  marker with exact `BadArg` behavior. Creation and existing-only lookup route through the
   live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
   `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
   the env-free `Atom::from_name`.
@@ -193,7 +209,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `2_15`; `big_integer` and `serde` enable their optional dependencies; and
   the empty historical `derive` spelling is accepted. The version spellings
   are compatibility/minimum markers, not selectors for an ERTS C ABI. The
-  `serde` module itself remains unfinished. The raw-ERTS `allocator` feature is
+  `serde` module itself remains unfinished. `Term::get_erl_type` remains
+  deliberately absent because it returns `sys::ErlNifTermType` from the
+  permanently declined C ABI; use `Term::get_type` and `TermType` instead. A
+  compile-fail proof keeps that migration visible. The raw-ERTS `allocator` feature is
   intentionally absent, so Cargo rejects it rather than silently accepting an
   empty approximation.
 - Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
@@ -203,9 +222,13 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `token: CancelToken`, so the `#[nif]` lowering synthesizes and ignores it.
   Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
   cancellable), so the dual run holds; native `#[bif]`s keep their own
-  cancellation lever. `Normal`, `DirtyCpu`, and `DirtyIo` compose with
-  fallible `NifResult<T>` returns, and repeated `name` / `schedule` options use
-  Rustler's last-value-wins behavior. After resolving overrides, the actual
+  cancellation lever. Repeated `name` / `schedule` options use Rustler's
+  last-value-wins behavior. Infallible scalar/owned dirty results are supported;
+  every top-level dirty `Result`/`NifResult` remains loudly gated on the D1
+  worker-local semantic codec arena. Dirty `Atom` arguments/results and direct
+  Rustler `Error` returns are a separate D2 gate on an owned dirty VM
+  atom-admission capability. This avoids bypassing the selected VM's atom quota
+  with an environment-free canonical identity. After resolving overrides, the actual
   exported NIF name (or the Rust function identifier by default) must contain
   only non-control ASCII, matching Rustler 0.37.4. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
@@ -257,8 +280,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   or initialization environment fail loudly. `make_ref` also fails loudly
   there under the current staged implementation, rather than implying that
   upstream needs process identity. `whereis_pid` and `send` are likewise
-  ordinary-only in the current shim. ETF and remaining reference verbs remain
-  unavailable.
+  ordinary-only in the current shim. Option-free ETF *encoding* is available
+  directly on `Term`; `Env::binary_to_term`, its trusted variant, and remaining
+  reference verbs remain unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not

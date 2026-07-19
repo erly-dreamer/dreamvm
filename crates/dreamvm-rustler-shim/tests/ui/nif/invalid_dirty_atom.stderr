@@ -1,0 +1,5 @@
+error: dirty Rustler Atom arguments require DREAM's owned dirty VM atom-admission capability; use `schedule = "Normal"` for now
+ --> tests/ui/nif/invalid_dirty_atom.rs:4:21
+  |
+4 | fn dirty_atom(atom: rustler::Atom) -> rustler::Atom {
+  |                     ^^^^^^^^^^^^^

@@ -61,13 +61,23 @@ evidence attached to every Rustler row.
   and other itemized verbs remain.
 - [ ] Support dirty NIF arguments and results that require call-scoped terms,
   custom codecs, or term-producing `Env` operations without making scheduler
-  threads or VM state unsound.
+  threads or VM state unsound. Every top-level dirty `Result`/`NifResult` is a
+  D1 worker-local semantic-codec-arena gate. Recursive dirty `Atom` values and
+  direct Rustler `Error` returns are a separate D2 owned VM atom-admission gate;
+  current certification covers infallible scalar/owned dirty bodies only.
 - [ ] Finish the representation-partial `Atom`, `Binary`, and `LocalPid`
   contracts. The safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation
-  boundaries. `LocalPid` now carries an opaque VM-domain token, rejecting
-  cross-VM retained-value encoding, liveness, and send; other exact traits and
-  helpers remain itemized in the ledger.
+  boundaries. Atom's exact built-ins, `Send + Sync`, one-way Term equality,
+  truthiness, and expression-complete `atoms!` behavior are shipped. `LocalPid`
+  now carries an opaque VM-domain token, rejecting cross-VM retained-value
+  encoding, liveness, and send; other exact traits and helpers remain itemized
+  in the ledger.
+- [x] Certify the completed ordinary Atom/Term leaf as one checked slice:
+  built-in atoms and truthiness; one-way Atom/Term equality; exact expression
+  `atoms!` evaluation, Latin-1 bounds, retry behavior, and per-VM admission;
+  Elixir struct helpers and errors; ETF encoding; VM-local/Rust/portable hash
+  contracts; and the permanent raw `get_erl_type` migration.
 - [x] Ship exact ordinary-call `Reference<'a>` and `Env::make_ref`: the
   call-scoped `Copy` term wrapper, conversions, codecs, same-call `in_env`, and
   VM-owned creation all have compile and three-leg differential evidence.
@@ -90,8 +100,9 @@ evidence attached to every Rustler row.
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.
 - [ ] Close capability-bearing, feature, and resource topology that cannot be
-  represented by an empty path alone, including `elixir_struct`, `serde`, the
-  scheduler-thread query, and resources. NIF-version spellings now resolve in
+  represented by an empty path alone, including `serde`, the scheduler-thread
+  query, and resources. `types::elixir_struct` is shipped with its exact
+  construction/inspection behavior. NIF-version spellings now resolve in
   the exact upstream chain as compatibility/minimum markers rather than C-ABI
   selectors; keep raw C-facing paths in the permanent-boundary section below.
 
