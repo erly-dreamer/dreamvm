@@ -43,11 +43,11 @@ first row justify reopening. See the
 
 Complete the first exact-source OTP BootImage workflow. Persisted function-head
 `nif_start` markers now rebind against the assembled VM without preserving
-producer-side native coverage. Next generate the fixed no-dot OTP boot set from
-the finalized embedded ZIP, carry it through OTP
-and Elixir runtime profiles, preserve typed same-source raw fallback, and
-measure image-enabled and image-disabled startup in the same executable. See
-the [boot performance plan](../plans/boot-performance.md).
+producer-side native coverage. The CLI build now generates the fixed no-dot OTP
+boot set from the finalized embedded ZIP. Next carry it through OTP and Elixir
+runtime profiles, preserve typed same-source raw fallback, and measure
+image-enabled and image-disabled startup in the same executable. See the
+[boot performance plan](../plans/boot-performance.md).
 
 ### Build-time AOT — paused after the artifact-plan seam
 

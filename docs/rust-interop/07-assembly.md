@@ -68,6 +68,19 @@ This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
+An `embedded-otp` source build also prepares a deterministic BootImage beside
+the finalized OTP archive. Think of it as precomputed module preparation for
+the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM does
+not maintain a separate module list. If any selected BEAM file is missing or
+cannot be parsed, lowered, or encoded, the build fails rather than producing a
+partial accelerator.
+
+This is currently preparation only. Assembled executables do not carry or
+consult the image, there is no user-facing switch to enable it, and startup
+continues through ordinary raw BEAM loading. Runtime wiring and comparative
+measurement remain later work, so this producer step makes no startup
+performance claim.
+
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application
 binary deliberately omits those sources, so use the distribution executable,

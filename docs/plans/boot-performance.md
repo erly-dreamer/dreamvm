@@ -19,33 +19,30 @@ details.
 
 The cold-start rig, parsed-once runtime archives, hybrid stored boot entries,
 relocatable IR codec, bounded deterministic envelope, exact-source code-server
-admission, and same-source raw fallback exist. There is no CLI producer,
-generated-project carrying path, or runnable image-enabled workflow yet.
+admission, and same-source raw fallback exist. The CLI build script now derives
+the exact no-dot `primLoad` set from the finalized embedded OTP ZIP and emits a
+canonical sibling image. Every selected module must parse, lower with the
+production BIF table, and encode; the image records exact compressed-archive
+and raw-module identities plus loader metadata, type-fact versions, atom plans,
+and relocatable symbolic IR. There is no generated-project carrying path or
+runnable image-enabled workflow yet.
 Persisted function-head `nif_start` markers are canonical and rebind against
 the destination VM's native registry; producer-side coverage no longer freezes
 whether the live module uses an intercept.
 
 ## Next slice
 
-1. After the embedded OTP ZIP is finalized, derive the exact fixed module set
-   from its authoritative `releases/*/no_dot_erlang.script` `primLoad` entries.
-   Missing, malformed, unlowerable, or unencodable selected modules fail the
-   producer; there is no silent omission.
-2. Generate one canonical OTP image from those exact ZIP bytes. Record the
-   compressed-archive digest, raw module digests, loader metadata, type-fact
-   version, recorded atom plans, and relocatable symbolic IR. Repeated builds
-   from identical input must produce identical bytes.
-3. Carry the optional image through `RuntimeBundle::register_archives` and the
+1. Carry the optional image through `RuntimeBundle::register_archives` and the
    generated runtime assembly beside `otp.zip`. OTP and Elixir profiles carry
    the same OTP image; the minimal profile carries none. A configured build
    rejects a mismatched archive/image pair, while runtime rejection remains a
    typed diagnostic followed by ordinary raw loading.
-4. Preserve ordinary code-path precedence and code-load behavior. Disk, `-pa`,
+2. Preserve ordinary code-path precedence and code-load behavior. Disk, `-pa`,
    `.ez`, escript, replacement files, and `load_binary` do not consult the
    image. Exact embedded winners may use it; stale or pre-mutation invalid
    modules use the same raw bytes; a live atom/BIF binding failure after
    mutation begins is a terminal load error rather than a retry.
-5. Add a same-executable image-disabled cold-start row. Measure boot-to-ready,
+3. Add a same-executable image-disabled cold-start row. Measure boot-to-ready,
    halt wall time, artifact and executable size, accepted/raw/not-considered
    counts, fallback reasons, raw parse/lower/prepare time, instructions,
    cycles, task-clock, minor/major faults, peak RSS, and exact artifact/archive

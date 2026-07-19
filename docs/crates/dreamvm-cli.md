@@ -152,11 +152,19 @@ the extracted `dreamvm-cli` build script. Rebuilding a copied or ejected project
 therefore does not rediscover an ambient language installation or repack
 different runtime bytes.
 
-ADR 0039 reserves a future separate BootImage paired with the finalized runtime
-ZIP. CLI build support and generated-project assembly will produce and carry
-that sibling artifact, while `dreamvm-boot-image` owns its envelope and the
-code server owns selection and fallback. The CLI does not currently emit, copy,
-or enable a BootImage, and no public workflow claims that capability.
+ADR 0039 reserves a separate BootImage paired with the finalized runtime ZIP.
+When `embedded-otp` is enabled, the CLI build script derives the exact no-dot
+`primLoad` set from that finalized ZIP, lowers every selected module with the
+production BIF table, and emits `embedded_boot_image.bin` beside
+`embedded_otp.zip`. The selection is not hardcoded: a missing, malformed,
+unlowerable, or unencodable selected entry fails the build, and the image
+records the digest of the exact compressed ZIP bytes.
+
+That is currently a producer boundary only. The stock executable, generated
+projects, and `RuntimeBundle` do not carry, install, or consult the image, so
+runtime loading still follows the raw BEAM path and no public startup
+improvement is claimed. `dreamvm-boot-image` owns the envelope and the code
+server owns the later exact-source selection and fallback contract.
 
 `doctor` hashes those carried bytes independently and compares them with the
 generated provenance. The `minimal` profile records no runtime archive, `otp`

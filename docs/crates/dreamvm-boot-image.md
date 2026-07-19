@@ -1,10 +1,11 @@
 # dreamvm-boot-image
 
-Status: implemented internal envelope and code-server admission consumer; no
-CLI producer or runnable user workflow.
+Status: implemented internal envelope, deterministic CLI build-time OTP
+producer, and code-server admission consumer; no carrying or runnable user
+workflow.
 
-The remaining producer, carrying, and measurement sequence is tracked in the
-[boot performance plan](../plans/boot-performance.md).
+The remaining carrying, runtime wiring, and measurement sequence is tracked in
+the [boot performance plan](../plans/boot-performance.md).
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -19,6 +20,13 @@ module.
 This is an internal startup substrate, not an application-facing SDK or a
 currently usable capability. ADR 0039 defines the governing ownership,
 relocation, admission, and fallback contract.
+
+The CLI build script produces the OTP sibling image only after the embedded ZIP
+bytes are finalized. It discovers the exact module set from the archive's
+authoritative no-dot boot script, uses the production BIF table for lowering,
+and fails instead of omitting any selected module that cannot complete the
+parse/lower/encode pipeline. Executables do not carry or enable the resulting
+artifact yet.
 
 ## Contract
 
@@ -192,6 +200,9 @@ size, hashing time, page faults, and RSS against the raw embedded path.
   contradictory module metadata.
 - Real pinned-OTP modules prove exact raw identity and `LoadedModuleInfo`
   propagation through an opaque IR payload.
+- CLI producer tests derive the exact no-dot set from finalized ZIP bytes,
+  prove repeated generation is byte-identical, inspect every persisted identity
+  and plan, and fail each selected module's parse/lower/encode pipeline loud.
 - Consuming IR tests own exhaustive instruction, literal, metadata, atom-plan,
   and BIF-rebinding round trips.
 - Code-server and scheduler tests own raw fallback, path shadowing, atom-cap

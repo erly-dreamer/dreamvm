@@ -1366,6 +1366,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-traits",
+ "dreamvm-boot-image",
  "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",

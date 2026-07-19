@@ -238,9 +238,22 @@ alloc-jemalloc = ["dep:tikv-jemallocator"]
 # `embedded-otp`: pack the build-time OTP tree into a deflate ZIP. Same crate
 # (and only the `deflate` feature) the code-server uses to read the blob back.
 zip = { workspace = true }
+# The sibling BootImage is produced from the finalized ZIP with the same
+# loader, lowering, symbolic codec, envelope, virtual-root, and production BIF
+# composition used by the runtime. These are downward build-time edges from the
+# layer-9 CLI; `dreamvm` does not depend on the CLI, so they introduce no cycle.
+dreamvm = { path = "../dreamvm", default-features = false }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-boot-image = { path = "../dreamvm-boot-image" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 inventory = { workspace = true }

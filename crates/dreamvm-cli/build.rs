@@ -1,11 +1,14 @@
 //! Build script for `dreamvm-cli`.
 //!
-//! Installs two build-time archives, each behind a default-on feature:
+//! Installs build-time runtime artifacts behind default-on features:
 //!
 //!   - `embedded-otp`: the pinned OTP `lib/` tree (`.beam` / `.app` / `.boot`),
 //!     written to `$OUT_DIR/embedded_otp.zip`. Entries are Deflated by default;
 //!     a maintainer-only policy can store the exact no-dot boot BEAM set for a
 //!     controlled cold-start experiment.
+//!   - `embedded-otp`: a deterministic BootImage for the finalized ZIP's
+//!     authoritative no-dot `primLoad` set, written beside it as
+//!     `$OUT_DIR/embedded_boot_image.bin`.
 //!   - `embedded-elixir`: the pinned Elixir stdlib
 //!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` + each app's `priv`),
 //!     written to `$OUT_DIR/embedded_elixir.zip`.
@@ -42,6 +45,9 @@
 //! would re-stat the whole install every build) -- an install is immutable per
 //! version, so the version stamp is the correctness key. Bump a pinned version
 //! (a new root/version) and the stamp mismatch forces a repack.
+//! The BootImage is regenerated from the finalized ZIP whenever this build
+//! script runs, then written only when its canonical bytes change. It has no
+//! independent source selector or cache key that could drift from the archive.
 //!
 //! ## Version guard
 //!
@@ -56,6 +62,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod boot_image_producer;
 mod build_support;
 
 use build_support::OtpZipPolicy;
@@ -64,6 +71,7 @@ fn main() {
     // Re-run when this script, the pins, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
+    println!("cargo:rerun-if-changed=boot_image_producer.rs");
     println!("cargo:rerun-if-changed=../../mise.toml");
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
@@ -94,6 +102,8 @@ const OTP: EmbedConfig = EmbedConfig {
     kind: "embedded-otp",
 };
 
+const OTP_BOOT_IMAGE_NAME: &str = "embedded_boot_image.bin";
+
 const ELIXIR: EmbedConfig = EmbedConfig {
     zip_name: "embedded_elixir.zip",
     stamp_name: "embedded_elixir.stamp",
@@ -110,6 +120,7 @@ fn embed_otp() {
 
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_none() {
         write_placeholder(&OTP);
+        write_otp_boot_image_placeholder();
         return;
     }
 
@@ -121,6 +132,7 @@ fn embed_otp() {
 
     if let Some(path) = configured_archive("DREAM_EMBED_OTP_ARCHIVE") {
         install_archive(&OTP, &path, requested_policy);
+        produce_embedded_otp_boot_image();
         return;
     }
 
@@ -157,6 +169,26 @@ fn embed_otp() {
     }
 
     write_embed(&OTP, &root, &version, policy);
+    produce_embedded_otp_boot_image();
+}
+
+/// Generate the sibling image only after the exact ZIP bytes are finalized.
+fn produce_embedded_otp_boot_image() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let archive_path = out_dir.join(OTP.zip_name);
+    let archive = std::fs::read(&archive_path)
+        .unwrap_or_else(|error| panic!("read finalized {}: {error}", archive_path.display()));
+    let bifs = dreamvm::build_bif_table();
+    let image = boot_image_producer::produce_otp_boot_image(&archive, &bifs)
+        .unwrap_or_else(|error| panic!("dreamvm-cli: failed to produce OTP boot image: {error}"));
+    let image_path = out_dir.join(OTP_BOOT_IMAGE_NAME);
+    write_if_changed(&image_path, &image);
+    emit_size_note("embedded-boot-image", &image_path);
+}
+
+fn write_otp_boot_image_placeholder() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    write_if_changed(&out_dir.join(OTP_BOOT_IMAGE_NAME), &[]);
 }
 
 /// Pack the Elixir stdlib when `embedded-elixir` is on, else write a
@@ -350,9 +382,9 @@ fn add_source_file<W: std::io::Write + std::io::Seek>(
 /// stamp still matches `(build-script hash, root, version, licenses-mtime)`.
 ///
 /// The build-source hash makes a packing-LOGIC change self-invalidate: any edit
-/// to `build.rs` or `build_support.rs` changes the hash, so the stamp mismatches
-/// and forces a repack even when the source root/version is unchanged. No
-/// `rerun-if-changed` over the source tree.
+/// to `build.rs`, `build_support.rs`, or `boot_image_producer.rs` changes the
+/// hash, so the stamp mismatches and forces a repack even when the source
+/// root/version is unchanged. No `rerun-if-changed` over the source tree.
 fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPolicy) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let zip_out = out_dir.join(cfg.zip_name);
@@ -660,7 +692,7 @@ fn pinned_tool_version(key: &str) -> Option<String> {
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for name in ["build.rs", "build_support.rs"] {
+    for name in ["build.rs", "build_support.rs", "boot_image_producer.rs"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
     }
