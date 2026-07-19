@@ -25,17 +25,19 @@ There are three execution shapes:
 | Environment BIF | The operation needs the interpreter-owned `Env` abstraction | `ENV_BIF_REGISTRY`, dispatched through the environment pole of `ProcessBifTable` |
 
 The `#[dreamvm_bif_macro::bif]` macro is the normal authoring surface. It
-generates the registry shim, reduction-cost callback, and complete inventory
-descriptor for one module/function/arity. `BifTable::new` collects linked
-registrations, rejects duplicate MFAs, and assigns VM-local `BifRef` indices.
-Indices are an internal dispatch detail and are resolved again for each VM.
+generates the registry shim and complete inventory descriptor for one
+module/function/arity. Each descriptor carries an executable `BifCostModel`:
+either a flat `Constant` or a `NativeCallback` for an argument-dependent cost.
+`BifTable::new` collects linked registrations, rejects duplicate MFAs, and
+assigns VM-local `BifRef` indices. Indices are an internal dispatch detail and
+are resolved again for each VM.
 
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,
-cost callback, capability, scheduling and charge metadata, and declaration
+cost model, capability, scheduling and charge metadata, and declaration
 provenance. Admitted inventory entries retain precedence; later admitted
-duplicates are skipped in traversal order. `BifTable::reduction_cost` is the
-single stateless cost lookup used before dispatch.
+duplicates are skipped in traversal order. `BifTable::reduction_cost` evaluates
+the row's model and is the single stateless cost lookup used before dispatch.
 
 `BifTable` also implements the inverse `BifSymbolizer` seam. Static and
 extension handles use the authoritative entry table. Process-context sentinel

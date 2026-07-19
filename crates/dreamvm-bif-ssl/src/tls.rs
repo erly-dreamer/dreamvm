@@ -7627,8 +7627,7 @@ inventory::submit! {
         module: "ssl",
         function: "controlling_process",
         arity: 2,
-        cost: 5,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(5),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_controlling_process_2,
         origin: module_path!(),
@@ -10507,8 +10506,8 @@ mod tests {
             })
             .expect("process-aware ssl:controlling_process/2 registration");
 
-        assert_eq!(plain.cost, 3);
-        assert_eq!(process.cost, 5);
+        assert_eq!(plain.cost_model.constant(), Some(3));
+        assert_eq!(process.cost_model.constant(), Some(5));
         assert_eq!(
             plain.cost_metadata,
             dreamvm_error::BifCostMetadata::legacy()

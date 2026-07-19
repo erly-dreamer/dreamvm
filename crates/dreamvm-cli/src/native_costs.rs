@@ -1,8 +1,8 @@
 //! Advisory inventory of native-cost declarations in the running executable.
 
 use dreamvm_error::{
-    BifCostMetadata, BifFn, BifSchedule, CostOrigin, DeclaredBifCostKind, NativeAuthoringSurface,
-    NativeOutcome, ReductionChargeOwner,
+    BifCostMetadata, BifCostModel, BifFn, BifSchedule, DeclaredBifCostKind,
+    DeclaredBifCostProvenance, NativeAuthoringSurface, NativeOutcome, ReductionChargeOwner,
 };
 use dreamvm_term::{ReprView, Term};
 use serde::Serialize;
@@ -31,8 +31,7 @@ struct RegistrationSource {
     arity: u32,
     native_impl: &'static str,
     origin: &'static str,
-    cost: u32,
-    dynamic: bool,
+    cost_model: BifCostModel,
     metadata: BifCostMetadata,
     capability: Option<&'static str>,
     stateless_func: Option<BifFn>,
@@ -279,7 +278,7 @@ fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
         ));
     }
     if item.source.metadata.authoring_surface != NativeAuthoringSurface::DreamBif
-        || item.source.metadata.origin != CostOrigin::Default
+        || item.source.metadata.declared_provenance != DeclaredBifCostProvenance::Default
         || item.source.metadata.schedule != BifSchedule::Normal
         || item.source.metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
         || entry.disposition != "eligible-default-advisory"
@@ -417,8 +416,7 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
+                cost_model: entry.cost_model,
                 metadata: entry.cost_metadata,
                 capability: entry.capability,
                 stateless_func: Some(entry.func),
@@ -434,8 +432,7 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
+                cost_model: entry.cost_model,
                 metadata: entry.cost_metadata,
                 capability: None,
                 stateless_func: None,
@@ -451,8 +448,7 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost: entry.cost,
-                dynamic: entry.cost_fn.is_some(),
+                cost_model: entry.cost_model,
                 metadata: entry.cost_metadata,
                 capability: None,
                 stateless_func: None,
@@ -542,14 +538,14 @@ fn entry(source: RegistrationSource) -> Entry {
         origin: source.origin,
         authoring_surface: authoring_surface(metadata.authoring_surface),
         declared_cost_kind: declared_cost_kind(metadata.declared_cost_kind),
-        declared_cost: metadata.declared_cost,
-        evaluated_shape: if source.dynamic {
+        declared_cost: source.cost_model.expression().or(metadata.declared_cost),
+        evaluated_shape: if source.cost_model.expression().is_some() {
             "dynamic-callback"
         } else {
             "constant"
         },
-        evaluated_constant: (!source.dynamic).then_some(source.cost),
-        cost_origin: cost_origin(metadata.origin),
+        evaluated_constant: source.cost_model.constant(),
+        cost_origin: cost_origin(metadata.declared_provenance),
         schedule: schedule(metadata.schedule),
         charge_owner: charge_owner(metadata.charge_owner),
         capability: source.capability,
@@ -598,12 +594,12 @@ fn disposition(metadata: BifCostMetadata) -> (&'static str, &'static str) {
             "live work is charged outside the descriptor",
         );
     }
-    match metadata.origin {
-        CostOrigin::Explicit => (
+    match metadata.declared_provenance {
+        DeclaredBifCostProvenance::Explicit => (
             "source-explicit-authoritative",
             "the source declaration pins this cost",
         ),
-        CostOrigin::Default => (
+        DeclaredBifCostProvenance::Default => (
             "eligible-default-advisory",
             "the macro supplied the advisory baseline",
         ),
@@ -628,10 +624,10 @@ fn declared_cost_kind(value: DeclaredBifCostKind) -> &'static str {
     }
 }
 
-fn cost_origin(value: CostOrigin) -> &'static str {
+fn cost_origin(value: DeclaredBifCostProvenance) -> &'static str {
     match value {
-        CostOrigin::Explicit => "explicit",
-        CostOrigin::Default => "default",
+        DeclaredBifCostProvenance::Explicit => "explicit",
+        DeclaredBifCostProvenance::Default => "default",
     }
 }
 
@@ -730,6 +726,10 @@ fn print_human(report: &Report) {
 mod tests {
     use super::*;
 
+    fn dynamic_test_cost(_args: &[Term]) -> u32 {
+        3
+    }
+
     fn source(module: &'static str, function: &'static str) -> RegistrationSource {
         RegistrationSource {
             pole: Pole::Stateless,
@@ -738,10 +738,9 @@ mod tests {
             arity: 0,
             native_impl: "test-native",
             origin: "test_native",
-            cost: 1,
-            dynamic: false,
+            cost_model: BifCostModel::Constant(1),
             metadata: BifCostMetadata::declared(
-                CostOrigin::Default,
+                DeclaredBifCostProvenance::Default,
                 ReductionChargeOwner::DispatchDescriptor,
                 BifSchedule::Normal,
                 NativeAuthoringSurface::DreamBif,
@@ -762,6 +761,22 @@ mod tests {
             semantic_inventory_sha256(&first).unwrap(),
             semantic_inventory_sha256(&second).unwrap()
         );
+    }
+
+    #[test]
+    fn dynamic_expression_is_reported_from_the_executable_model() {
+        let mut dynamic = source("a", "dynamic");
+        dynamic.cost_model = BifCostModel::NativeCallback {
+            callback: dynamic_test_cost,
+            expression: "len(arg1) / 8",
+        };
+        dynamic.metadata.declared_cost_kind = DeclaredBifCostKind::DynamicDsl;
+        dynamic.metadata.declared_cost = None;
+
+        let report = entry(dynamic);
+        assert_eq!(report.declared_cost, Some("len(arg1) / 8"));
+        assert_eq!(report.evaluated_shape, "dynamic-callback");
+        assert_eq!(report.evaluated_constant, None);
     }
 
     #[test]

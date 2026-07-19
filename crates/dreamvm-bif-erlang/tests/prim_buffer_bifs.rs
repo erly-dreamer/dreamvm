@@ -580,6 +580,10 @@ fn all_prim_buffer_bifs_registered_with_cost_one() {
             .lookup("prim_buffer", func, arity)
             .unwrap_or_else(|| panic!("prim_buffer:{func}/{arity} must be registered"));
         let view = t.entry_view(bif_ref).expect("entry_view");
-        assert_eq!(view.cost, 1, "prim_buffer:{func}/{arity} cost must be 1");
+        assert_eq!(
+            view.cost_model.constant(),
+            Some(1),
+            "prim_buffer:{func}/{arity} cost must be 1"
+        );
     }
 }

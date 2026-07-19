@@ -122,7 +122,7 @@ fn ne_large_int_vs_near_float_is_exact_not_lossy() {
 
 #[test]
 fn eq_cost_is_1() {
-    assert_eq!(find_bif("==", 2).cost, 1);
+    assert_eq!(find_bif("==", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +162,7 @@ fn exact_eq_atoms_different() {
 
 #[test]
 fn exact_eq_cost_is_1() {
-    assert_eq!(find_bif("=:=", 2).cost, 1);
+    assert_eq!(find_bif("=:=", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@ fn lt_number_lt_atom_per_beam_ordering() {
 
 #[test]
 fn lt_cost_is_1() {
-    assert_eq!(find_bif("<", 2).cost, 1);
+    assert_eq!(find_bif("<", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +218,7 @@ fn gt_smaller_than_larger_returns_false() {
 
 #[test]
 fn gt_cost_is_1() {
-    assert_eq!(find_bif(">", 2).cost, 1);
+    assert_eq!(find_bif(">", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +242,7 @@ fn lte_larger_returns_false() {
 
 #[test]
 fn lte_cost_is_1() {
-    assert_eq!(find_bif("=<", 2).cost, 1);
+    assert_eq!(find_bif("=<", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -266,5 +266,5 @@ fn gte_smaller_returns_false() {
 
 #[test]
 fn gte_cost_is_1() {
-    assert_eq!(find_bif(">=", 2).cost, 1);
+    assert_eq!(find_bif(">=", 2).cost_model.constant(), Some(1));
 }

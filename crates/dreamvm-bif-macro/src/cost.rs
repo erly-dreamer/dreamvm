@@ -83,7 +83,7 @@ impl CostExpr {
         self.lower(param_names)
     }
 
-    /// Return a constant token for use in `inventory::submit!{ BifRegistration { cost: ... } }`.
+    /// Return a constant token for a registration's `BifCostModel::Constant`.
     ///
     /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
     /// path (must resolve to a `u32` const in the consumer crate's scope).

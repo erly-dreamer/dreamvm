@@ -202,13 +202,14 @@ Inventory registration follows the function form:
 The runtime builds its dispatch tables from those inventories. Process-aware
 BIFs are not maintained in a separate hand-written registry.
 
-All three registration forms carry the same cold `BifCostMetadata`. The macro
-derives cost origin from whether `cost` was written, preserves whether its
-source was a literal, const path, dynamic DSL, or default and the authored
-spelling, derives scheduling class from `schedule`, and records the selected
-charge owner and authoring surface. Each registration also carries the
-declaring Cargo package and Rust module path. Runtime dispatch and reduction
-accounting use the existing cost fields and never consult this metadata.
+All three registration forms carry one executable `BifCostModel` and the same
+cold `BifCostMetadata`. A literal, const path, or default becomes `Constant`; a
+dynamic DSL declaration becomes `NativeCallback`, with its authored expression
+stored beside the callback. The macro derives declaration provenance from
+whether `cost` was written, preserves the source kind, derives scheduling class
+from `schedule`, and records the selected charge owner and authoring surface.
+Each registration also carries the declaring Cargo package and Rust module
+path. Runtime dispatch evaluates the model and never consults the metadata.
 
 Every form also submits one `BifDeclaration` to a shared metadata inventory.
 This does not participate in dispatch. It gives wrapper interception checks one

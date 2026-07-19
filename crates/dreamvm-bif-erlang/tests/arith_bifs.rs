@@ -111,7 +111,7 @@ fn add_i64_min_overflow_promotes_to_bigint() {
 
 #[test]
 fn add_cost_is_2() {
-    assert_eq!(find_bif("+", 2).cost, 2);
+    assert_eq!(find_bif("+", 2).cost_model.constant(), Some(2));
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn sub_overflow_promotes_to_bigint() {
 
 #[test]
 fn sub_cost_is_2() {
-    assert_eq!(find_bif("-", 2).cost, 2);
+    assert_eq!(find_bif("-", 2).cost_model.constant(), Some(2));
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn mul_overflow_promotes_to_bigint() {
 
 #[test]
 fn mul_cost_is_2() {
-    assert_eq!(find_bif("*", 2).cost, 2);
+    assert_eq!(find_bif("*", 2).cost_model.constant(), Some(2));
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn div_float_arg_raises_badarith() {
 
 #[test]
 fn div_cost_is_2() {
-    assert_eq!(find_bif("div", 2).cost, 2);
+    assert_eq!(find_bif("div", 2).cost_model.constant(), Some(2));
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +344,7 @@ fn rem_float_arg_raises_badarith() {
 
 #[test]
 fn rem_cost_is_2() {
-    assert_eq!(find_bif("rem", 2).cost, 2);
+    assert_eq!(find_bif("rem", 2).cost_model.constant(), Some(2));
 }
 
 // ---------------------------------------------------------------------------

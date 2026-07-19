@@ -128,7 +128,7 @@ fn tuple_to_list_badarg_on_binary() {
 
 #[test]
 fn tuple_to_list_cost_is_1() {
-    assert_eq!(find_bif("tuple_to_list", 1).cost, 1);
+    assert_eq!(find_bif("tuple_to_list", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +203,7 @@ fn list_to_tuple_roundtrip_with_tuple_to_list() {
 
 #[test]
 fn list_to_tuple_cost_is_1() {
-    assert_eq!(find_bif("list_to_tuple", 1).cost, 1);
+    assert_eq!(find_bif("list_to_tuple", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ fn size_badarg_on_float() {
 
 #[test]
 fn size_cost_is_1() {
-    assert_eq!(find_bif("size", 1).cost, 1);
+    assert_eq!(find_bif("size", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -328,7 +328,7 @@ fn byte_size_badarg_on_list() {
 
 #[test]
 fn byte_size_cost_is_1() {
-    assert_eq!(find_bif("byte_size", 1).cost, 1);
+    assert_eq!(find_bif("byte_size", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +389,7 @@ fn bit_size_badarg_on_nil() {
 
 #[test]
 fn bit_size_cost_is_1() {
-    assert_eq!(find_bif("bit_size", 1).cost, 1);
+    assert_eq!(find_bif("bit_size", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------

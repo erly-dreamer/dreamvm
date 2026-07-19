@@ -76,10 +76,12 @@ switch.
 - tuple elements; or
 - map entries.
 
-The generated `BifCostFn` is stored with the BIF registration. Interpreter
-dispatch (including a spawned native MFA), process-aware dispatch, and JIT
-dispatch evaluate the same descriptor before invoking the body, then scale it
-through the active scheduling policy.
+Every registration stores a `BifCostModel`. Flat declarations use `Constant`;
+dynamic declarations use `NativeCallback`, which keeps the generated
+`BifCostFn` and its authored expression together. Interpreter dispatch
+(including a spawned native MFA), process-aware dispatch, and JIT dispatch
+evaluate the same model before invoking the body, then scale it through the
+active scheduling policy.
 
 Current source-backed dynamic charges include:
 
@@ -128,10 +130,10 @@ the operation reports the work it can observe.
 
 Registrations describe this ownership in cold `BifCostMetadata`: descriptor,
 descriptor-plus-body, descriptor-plus-continuation, or runtime intercept, along
-with cost origin and normal/dirty schedule. The metadata exists for census,
-audit, and future calibration only. Runtime accounting remains authoritative in
-the descriptor, body channel, continuation, or intercept named by the existing
-implementation and never branches on the metadata.
+with declared provenance and normal/dirty schedule. The metadata exists for
+census, audit, and future calibration only. Runtime accounting remains
+authoritative in the `BifCostModel`, body channel, continuation, or intercept
+named by the existing implementation and never branches on the metadata.
 
 Rustler-shim registrations deliberately use explicit baseline cost `1` plus
 descriptor-and-body ownership for every lowered NIF. That `Explicit` origin is

@@ -9,8 +9,8 @@ fn explicit(owner: ReductionChargeOwner) -> BifCostMetadata {
 
 fn assert_explicit(actual: BifCostMetadata, owner: ReductionChargeOwner, context: &str) {
     assert_eq!(
-        actual.origin,
-        dreamvm_error::CostOrigin::Explicit,
+        actual.declared_provenance,
+        dreamvm_error::DeclaredBifCostProvenance::Explicit,
         "{context}"
     );
     assert_eq!(actual.charge_owner, owner, "{context}");
@@ -45,7 +45,8 @@ fn annotated_plain_registrations_keep_mfa_cost_and_owner() {
             .unwrap_or_else(|| panic!("missing {module}:{function}/{arity}"));
         let view = table.entry_view(bif_ref).expect("resolved entry view");
         assert_eq!(
-            view.cost, cost,
+            view.cost_model.constant(),
+            Some(cost),
             "cost changed for {module}:{function}/{arity}"
         );
         assert_explicit(
@@ -83,7 +84,7 @@ fn annotated_process_registrations_keep_mfa_cost_and_owner() {
             1,
             "expected one process registration for {module}:{function}/{arity}",
         );
-        assert_eq!(matches[0].cost, cost);
+        assert_eq!(matches[0].cost_model.constant(), Some(cost));
         assert_explicit(matches[0].cost_metadata, body, "process metadata changed");
 
         let slot = process_table
@@ -267,7 +268,14 @@ fn ssl_controlling_process_keeps_plain_and_process_costs_distinct() {
     let plain = table
         .lookup("ssl", "controlling_process", 2)
         .expect("plain ssl:controlling_process/2 resolves");
-    assert_eq!(table.entry_view(plain).expect("plain descriptor").cost, 3);
+    assert_eq!(
+        table
+            .entry_view(plain)
+            .expect("plain descriptor")
+            .cost_model
+            .constant(),
+        Some(3)
+    );
     assert_eq!(table.reduction_cost(plain, &[]), 3);
 
     let process_table = dreamvm_bif_erlang::ProcessBifTable::new();

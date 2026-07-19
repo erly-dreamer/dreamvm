@@ -126,7 +126,7 @@ fn entry_resolves_add_bif_ref() {
     assert_eq!(entry.module, "erlang");
     assert_eq!(entry.function, "+");
     assert_eq!(entry.arity, 2);
-    assert_eq!(entry.cost, 2);
+    assert_eq!(entry.cost_model.constant(), Some(2));
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn entry_resolves_is_integer_bif_ref() {
     assert_eq!(entry.module, "erlang");
     assert_eq!(entry.function, "is_integer");
     assert_eq!(entry.arity, 1);
-    assert_eq!(entry.cost, 1);
+    assert_eq!(entry.cost_model.constant(), Some(1));
 }
 
 #[test]

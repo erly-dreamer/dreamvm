@@ -180,7 +180,7 @@ fn env_is_excluded_from_arity_and_selects_the_env_registration() {
                 && entry.arity == 1
         })
         .expect("normal Env NIF registration");
-    assert_eq!(registration.cost, 1);
+    assert_eq!(registration.cost_model.constant(), Some(1));
     assert_eq!(registration.cost_metadata.schedule, BifSchedule::Normal);
     assert_eq!(
         registration.cost_metadata.charge_owner,
@@ -217,7 +217,7 @@ fn every_normal_call_selects_the_env_pole_even_without_a_source_env() {
 
 #[test]
 fn every_rustler_registration_is_explicit_and_body_owned() {
-    use dreamvm_error::{CostOrigin, NativeAuthoringSurface, ReductionChargeOwner};
+    use dreamvm_error::{DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner};
 
     let plain: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>
         .into_iter()
@@ -225,8 +225,11 @@ fn every_rustler_registration_is_explicit_and_body_owned() {
         .collect();
     assert!(!plain.is_empty());
     for entry in plain {
-        assert_eq!(entry.cost, 1, "{}", entry.function);
-        assert_eq!(entry.cost_metadata.origin, CostOrigin::Explicit);
+        assert_eq!(entry.cost_model.constant(), Some(1), "{}", entry.function);
+        assert_eq!(
+            entry.cost_metadata.declared_provenance,
+            DeclaredBifCostProvenance::Explicit
+        );
         assert_eq!(
             entry.cost_metadata.authoring_surface,
             NativeAuthoringSurface::Rustler

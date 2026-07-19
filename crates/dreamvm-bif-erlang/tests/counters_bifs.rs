@@ -353,7 +353,11 @@ fn all_counters_bifs_registered_with_cost_one() {
             .lookup("counters", func, arity)
             .unwrap_or_else(|| panic!("counters:{func}/{arity} must be registered"));
         let view = t.entry_view(bif_ref).expect("entry_view");
-        assert_eq!(view.cost, 1, "counters:{func}/{arity} cost must be 1");
+        assert_eq!(
+            view.cost_model.constant(),
+            Some(1),
+            "counters:{func}/{arity} cost must be 1"
+        );
     }
 }
 

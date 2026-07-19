@@ -196,7 +196,8 @@ pub(crate) fn value_atom_term() -> Term {
 // itself does not make charge proportional reductions. A flat charge there is
 // faithful to C BEAM, not an approximation. (The static `BIF_REGISTRY` in
 // `dispatch.rs` carries this constant as registry metadata; the
-// live reduction charge is the `#[bif]` `cost_fn`, not the registry field.)
+// live reduction charge is the `#[bif]` cost model, not the legacy registry
+// field.)
 
 /// Flat reduction charge for the non-trapping O(n) linear list-traversal BIFs.
 /// Other linear BIFs use a continuation or `len(argN) / D`; see the module

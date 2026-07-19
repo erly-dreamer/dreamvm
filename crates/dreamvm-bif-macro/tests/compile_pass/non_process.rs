@@ -44,8 +44,8 @@ fn bif_zip(_a: Term, _b: Term) -> Result<Term, Exception> {
 }
 
 /// Size-proportional `len(argN) / D` (`length/1`, `++/2`, etc.). Exercises the
-/// `Div` lowering and generated cost-slice adapter with a `cost_fn`
-/// registration end to end.
+/// `Div` lowering and generated cost-slice adapter in a callback model end to
+/// end.
 #[bif(module = "lists", name = "flatlen", arity = 1, cost = "len(arg1) / 16")]
 fn bif_flatlen(list: Term) -> Result<Term, Exception> {
     Ok(list)
@@ -78,9 +78,9 @@ fn main() {
     // default-path shim is compile-checked too.
     let _shim: fn(&[Term]) -> ::dreamvm_error::NativeOutcome = bif_echo_shim;
 
-    // The generated cost-slice adapter (`cost_fn` for a dynamic `len(argN)/D`
-    // cost) must have the `BifCostFn` shape the registry stores. Reference it
-    // so the adapter is compile-checked end to end.
+    // The generated cost-slice adapter for a dynamic `len(argN)/D` model must
+    // have the `BifCostFn` shape the registry stores. Reference it so the
+    // adapter is compile-checked end to end.
     let _cost_fn: ::dreamvm_error::BifCostFn = bif_flatlen_cost_slice;
     assert_eq!(_cost_fn(&[list3()]), 0); // len 3 / 16 == 0
 }

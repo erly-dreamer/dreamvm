@@ -21,7 +21,7 @@
 //! this one: `ProcessBifFn` references `ProcessTable`, which lives above the
 //! error tier.
 
-use dreamvm_error::NativeOutcome;
+use dreamvm_error::{BifCostModel, NativeOutcome};
 use dreamvm_term::{Pid, Term};
 
 use crate::table::ProcessTable;
@@ -56,13 +56,8 @@ pub struct ProcessBifRegistration {
     pub function: &'static str,
     /// The Erlang arity.
     pub arity: u32,
-    /// Static reduction cost charged to the calling process.
-    ///
-    /// Used when [`cost_fn`](Self::cost_fn) is `None`. Dynamic costs set this
-    /// to zero and supply a callback instead.
-    pub cost: u32,
-    /// Optional cost callback evaluated against the live BEAM arguments.
-    pub cost_fn: Option<dreamvm_error::BifCostFn>,
+    /// Executable reduction-cost model charged to the calling process.
+    pub cost_model: BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.
     pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The process-aware BIF body (via the per-BIF shim the macro generates,

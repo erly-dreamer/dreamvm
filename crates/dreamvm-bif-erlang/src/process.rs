@@ -10266,8 +10266,7 @@ inventory::submit! {
         module: "erlang",
         function: "exit",
         arity: 2,
-        cost: EXIT2_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(EXIT2_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_2,
         origin: module_path!(),
@@ -10279,8 +10278,7 @@ inventory::submit! {
         module: "erlang",
         function: "exit",
         arity: 3,
-        cost: EXIT2_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(EXIT2_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_3,
         origin: module_path!(),
@@ -10292,8 +10290,7 @@ inventory::submit! {
         module: "erlang",
         function: "exit_signal",
         arity: 2,
-        cost: EXIT_SIGNAL_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(EXIT_SIGNAL_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_2,
         origin: module_path!(),
@@ -10305,8 +10302,7 @@ inventory::submit! {
         module: "erlang",
         function: "exit_signal",
         arity: 3,
-        cost: EXIT_SIGNAL_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(EXIT_SIGNAL_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_exit_signal_3,
         origin: module_path!(),
@@ -10318,8 +10314,7 @@ inventory::submit! {
         module: "erlang",
         function: "alias",
         arity: 0,
-        cost: ALIAS_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(ALIAS_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_0,
         origin: module_path!(),
@@ -10331,8 +10326,7 @@ inventory::submit! {
         module: "erlang",
         function: "alias",
         arity: 1,
-        cost: ALIAS_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(ALIAS_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_alias_1,
         origin: module_path!(),
@@ -10344,8 +10338,7 @@ inventory::submit! {
         module: "erlang",
         function: "unalias",
         arity: 1,
-        cost: UNALIAS_COST,
-        cost_fn: None,
+        cost_model: dreamvm_error::BifCostModel::Constant(UNALIAS_COST),
         cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
         func: shim_unalias_1,
         origin: module_path!(),
@@ -10367,8 +10360,7 @@ inventory::submit! {
 /// `dreamvm-process`.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
-    cost: u32,
-    cost_fn: Option<dreamvm_error::BifCostFn>,
+    cost_model: dreamvm_error::BifCostModel,
     body: ProcessBifBody,
 }
 
@@ -10483,8 +10475,7 @@ impl ProcessBifTable {
             .map(|reg| {
                 (
                     (reg.module, reg.function, reg.arity),
-                    reg.cost,
-                    reg.cost_fn,
+                    reg.cost_model,
                     ProcessBifBody::Table(reg.func),
                     reg.origin,
                 )
@@ -10492,13 +10483,12 @@ impl ProcessBifTable {
             .chain(env_regs.into_iter().map(|reg| {
                 (
                     (reg.module, reg.function, reg.arity),
-                    reg.cost,
-                    reg.cost_fn,
+                    reg.cost_model,
                     ProcessBifBody::Env(reg.func),
                     reg.origin,
                 )
             }));
-        for (key, cost, cost_fn, body, origin) in entries {
+        for (key, cost_model, body, origin) in entries {
             let (module, function, arity) = key;
             if let Some(first_origin) = origins.get(&key) {
                 panic!(
@@ -10515,11 +10505,7 @@ impl ProcessBifTable {
                 .entry(function)
                 .or_default()
                 .insert(arity, idx);
-            table.slots.push(ProcessBifSlot {
-                cost,
-                cost_fn,
-                body,
-            });
+            table.slots.push(ProcessBifSlot { cost_model, body });
         }
         table
     }
@@ -10547,10 +10533,9 @@ impl ProcessBifTable {
     /// arguments. Dynamic registrations use their callback; flat registrations
     /// return the stored constant. `None` indicates an out-of-range index.
     pub fn cost(&self, idx: usize, args: &[Term]) -> Option<u32> {
-        self.slots.get(idx).map(|slot| match slot.cost_fn {
-            Some(cost_fn) => cost_fn(args),
-            None => slot.cost,
-        })
+        self.slots
+            .get(idx)
+            .map(|slot| slot.cost_model.evaluate(args))
     }
 
     /// Dispatch a process BIF by index.
@@ -14651,8 +14636,7 @@ mod tests {
                 module: "erlang",
                 function: "self",
                 arity: 0,
-                cost: 1,
-                cost_fn: None,
+                cost_model: dreamvm_error::BifCostModel::Constant(1),
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: erlang_self,
                 origin: "test::erlang",
@@ -14662,8 +14646,7 @@ mod tests {
                 module: "ssl",
                 function: "controlling_process",
                 arity: 2,
-                cost: 5,
-                cost_fn: None,
+                cost_model: dreamvm_error::BifCostModel::Constant(5),
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: foreign_bif,
                 origin: "test::ssl",
@@ -14715,8 +14698,7 @@ mod tests {
                 module: "erlang",
                 function: "self",
                 arity: 0,
-                cost: 1,
-                cost_fn: None,
+                cost_model: dreamvm_error::BifCostModel::Constant(1),
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: a,
                 origin: "origin_alpha",
@@ -14726,8 +14708,7 @@ mod tests {
                 module: "erlang",
                 function: "self",
                 arity: 0,
-                cost: 1,
-                cost_fn: None,
+                cost_model: dreamvm_error::BifCostModel::Constant(1),
                 cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                 func: b,
                 origin: "origin_beta",
@@ -14750,8 +14731,7 @@ mod tests {
                     module: "erlang",
                     function: "self",
                     arity: 0,
-                    cost: 1,
-                    cost_fn: None,
+                    cost_model: dreamvm_error::BifCostModel::Constant(1),
                     cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_alpha",
@@ -14761,8 +14741,7 @@ mod tests {
                     module: "erlang",
                     function: "self",
                     arity: 0,
-                    cost: 1,
-                    cost_fn: None,
+                    cost_model: dreamvm_error::BifCostModel::Constant(1),
                     cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
                     func: a,
                     origin: "origin_beta",

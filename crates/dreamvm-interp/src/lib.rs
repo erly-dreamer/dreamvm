@@ -32702,7 +32702,7 @@ mod tests {
                     && entry.function == "rustler_consume_timeslice"
             })
             .expect("Rustler Env registration metadata");
-        assert_eq!(registration.cost, 1);
+        assert_eq!(registration.cost_model.constant(), Some(1));
         assert_eq!(
             registration.cost_metadata,
             BifCostMetadata::explicit(
@@ -32821,8 +32821,10 @@ mod tests {
             module: "dreamvm_test",
             function: "process_echo",
             arity: 1,
-            cost: 0,
-            cost_fn: Some(bif_test_process_echo_cost),
+            cost_model: dreamvm_error::BifCostModel::NativeCallback {
+                callback: bif_test_process_echo_cost,
+                expression: "len(arg1)",
+            },
             cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
             func: bif_test_process_echo,
             origin: module_path!(),

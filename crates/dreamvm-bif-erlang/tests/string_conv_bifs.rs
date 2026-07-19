@@ -120,7 +120,7 @@ fn atom_to_list_badarg_on_binary() {
 
 #[test]
 fn atom_to_list_cost_is_1() {
-    assert_eq!(find_bif("atom_to_list", 1).cost, 1);
+    assert_eq!(find_bif("atom_to_list", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -144,12 +144,21 @@ fn atom_to_list_cost_is_1() {
 fn list_to_atom_registration_exists() {
     // The load-time BifRef-resolution contract: a `bif1 list_to_atom` opcode
     // must resolve, or modules like erl_scan fail to load.
-    assert_eq!(find_bif("list_to_atom", 1).cost, 1);
-    assert_eq!(find_bif("list_to_existing_atom", 1).cost, 1);
-    assert_eq!(find_bif("binary_to_atom", 1).cost, 1);
-    assert_eq!(find_bif("binary_to_atom", 2).cost, 1);
-    assert_eq!(find_bif("binary_to_existing_atom", 1).cost, 1);
-    assert_eq!(find_bif("binary_to_existing_atom", 2).cost, 1);
+    assert_eq!(find_bif("list_to_atom", 1).cost_model.constant(), Some(1));
+    assert_eq!(
+        find_bif("list_to_existing_atom", 1).cost_model.constant(),
+        Some(1)
+    );
+    assert_eq!(find_bif("binary_to_atom", 1).cost_model.constant(), Some(1));
+    assert_eq!(find_bif("binary_to_atom", 2).cost_model.constant(), Some(1));
+    assert_eq!(
+        find_bif("binary_to_existing_atom", 1).cost_model.constant(),
+        Some(1)
+    );
+    assert_eq!(
+        find_bif("binary_to_existing_atom", 2).cost_model.constant(),
+        Some(1)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -204,7 +213,10 @@ fn integer_to_list_badarg_on_list() {
 
 #[test]
 fn integer_to_list_cost_is_1() {
-    assert_eq!(find_bif("integer_to_list", 1).cost, 1);
+    assert_eq!(
+        find_bif("integer_to_list", 1).cost_model.constant(),
+        Some(1)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +303,10 @@ fn integer_to_list_2_non_integer_base_is_badarg() {
 
 #[test]
 fn integer_to_list_2_cost_is_1() {
-    assert_eq!(find_bif("integer_to_list", 2).cost, 1);
+    assert_eq!(
+        find_bif("integer_to_list", 2).cost_model.constant(),
+        Some(1)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +379,10 @@ fn iolist_to_binary_badarg_on_integer_top_level() {
 
 #[test]
 fn iolist_to_binary_cost_is_1() {
-    assert_eq!(find_bif("iolist_to_binary", 1).cost, 1);
+    assert_eq!(
+        find_bif("iolist_to_binary", 1).cost_model.constant(),
+        Some(1)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +418,7 @@ fn display_returns_true_for_binary() {
 
 #[test]
 fn display_cost_is_1() {
-    assert_eq!(find_bif("display", 1).cost, 1);
+    assert_eq!(find_bif("display", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -461,10 +479,10 @@ fn nif_error_2_args_list_becomes_top_frame_args() {
 
 #[test]
 fn nif_error_1_cost_is_1() {
-    assert_eq!(find_bif("nif_error", 1).cost, 1);
+    assert_eq!(find_bif("nif_error", 1).cost_model.constant(), Some(1));
 }
 
 #[test]
 fn nif_error_2_cost_is_1() {
-    assert_eq!(find_bif("nif_error", 2).cost, 1);
+    assert_eq!(find_bif("nif_error", 2).cost_model.constant(), Some(1));
 }

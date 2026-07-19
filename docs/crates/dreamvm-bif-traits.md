@@ -94,8 +94,8 @@ callers.
 doesn't need to reach into `dreamvm-interp`.
 
 `EnvBifRegistration` is the link-time inventory row for a
-`#[bif(wants_env = true)]` declaration. Its function pointer and runtime cost
-fields feed process-aware dispatch. Its cold metadata, declaring Cargo package,
+`#[bif(wants_env = true)]` declaration. Its function pointer and executable
+`BifCostModel` feed process-aware dispatch. Its cold metadata, declaring Cargo package,
 and Rust module path let the executable composition root report exactly which
 environment-aware declarations were linked without invoking a body. This crate
 owns only the one inventory pole; it does not compose the executable-wide

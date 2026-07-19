@@ -110,7 +110,7 @@ use cost::CostExpr;
 /// One reduction -- the same baseline a trivial call step costs -- so an
 /// un-calibrated BIF is charged as a single unit of work rather than free.
 /// A cost-calibration overlay (a later increment) replaces this for entries
-/// whose [`CostOrigin`](dreamvm_error) is `Default`; an explicit `cost =` at
+/// whose [`DeclaredBifCostProvenance`](dreamvm_error) is `Default`; an explicit `cost =` at
 /// the site opts out of both the default and the overlay.
 const DEFAULT_BIF_COST: u32 = 1;
 
@@ -388,7 +388,7 @@ struct BifArgs {
     arity: Option<u32>,
     cost: CostExpr,
     /// Whether the site wrote `cost = ...`. Drives the `BifRegistration`'s
-    /// [`CostOrigin`], the seam a cost-calibration overlay reads: an explicit
+    /// [`DeclaredBifCostProvenance`], the seam a cost-calibration overlay reads: an explicit
     /// cost is authoritative, a defaulted one is eligible for overlay. `false`
     /// means `cost` is the macro's fallback constant, not an authored value.
     cost_explicit: bool,
@@ -723,7 +723,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
     // An absent `cost` defaults to the macro's fallback constant. `cost_explicit`
     // records which case applied so `expand_bif` can stamp the registration's
-    // `CostOrigin`.
+    // `DeclaredBifCostProvenance`.
     let cost_explicit = cost.is_some();
     let cost = cost.unwrap_or(CostExpr::Literal(DEFAULT_BIF_COST));
 
@@ -1127,14 +1127,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     //     (a `ProcessBifFn`-typed body over `&mut ProcessTable`), walked by
     //     `ProcessBifTable::new`.
     //
-    // The static cost token is the cost expression as a constant. For literal
-    // and path costs this is a compile-time constant. For DSL expressions
-    // (e.g. `len(arg1) / 16`) -- none exist in current BIF crates; they are
-    // doc/test-only -- the static cost falls back to 0u32.
     // A dynamic cost (one referencing `len(argN)`) needs a runtime `BifCostFn`
     // so the production dispatch path can charge in proportion to the live
-    // input size. A constant cost (`Literal`/`Path`)
-    // folds to a `u32` and registers `cost_fn: None`. The slice adapter
+    // input size. A constant cost (`Literal`/`Path`) folds to a `u32`. The
+    // slice adapter
     // bridges the per-arg `<name>_cost(&arg1, ...)` signature to the
     // `fn(&[Term]) -> u32` shape the registry stores.
     let cost_is_dynamic = args.cost.is_dynamic();
@@ -1161,18 +1157,28 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     } else {
         quote! {}
     };
-    let cost_fn_token = if cost_is_dynamic {
-        quote! { ::core::option::Option::Some(#cost_slice_fn_name as ::dreamvm_error::BifCostFn) }
+    let static_cost_token = args.cost.to_static_cost_token();
+    let cost_model_token = if cost_is_dynamic {
+        let expression = args
+            .declared_cost
+            .as_ref()
+            .expect("dynamic costs retain their authored expression");
+        quote! {
+            ::dreamvm_error::BifCostModel::NativeCallback {
+                callback: #cost_slice_fn_name as ::dreamvm_error::BifCostFn,
+                expression: #expression,
+            }
+        }
     } else {
-        quote! { ::core::option::Option::None }
+        quote! { ::dreamvm_error::BifCostModel::Constant(#static_cost_token) }
     };
 
     // Complete cold cost metadata shared by all three registration poles.
     // Runtime dispatch/accounting never reads this record.
     let cost_origin_token = if args.cost_explicit {
-        quote! { ::dreamvm_error::CostOrigin::Explicit }
+        quote! { ::dreamvm_error::DeclaredBifCostProvenance::Explicit }
     } else {
-        quote! { ::dreamvm_error::CostOrigin::Default }
+        quote! { ::dreamvm_error::DeclaredBifCostProvenance::Default }
     };
     let charge_owner_token = match args.charge_owner {
         ChargeOwner::Descriptor => {
@@ -1207,7 +1213,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         DeclaredCostKind::ConstPath => quote! { ::dreamvm_error::DeclaredBifCostKind::ConstPath },
         DeclaredCostKind::DynamicDsl => quote! { ::dreamvm_error::DeclaredBifCostKind::DynamicDsl },
     };
-    let declared_cost_token = match &args.declared_cost {
+    let declared_cost = if cost_is_dynamic {
+        None
+    } else {
+        args.declared_cost.as_ref()
+    };
+    let declared_cost_token = match declared_cost {
         Some(spelling) => quote! { ::core::option::Option::Some(#spelling) },
         None => quote! { ::core::option::Option::None },
     };
@@ -1230,15 +1241,13 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         // both inventories into ONE index space, so lookup / cost / IR hinting
         // do not care which pole a process-context BIF came from.
         //
-        let static_cost_token = args.cost.to_static_cost_token();
         quote! {
             ::inventory::submit! {
                 ::dreamvm_bif_traits::EnvBifRegistration {
                     module: #module_str,
                     function: #bif_name_str,
                     arity: #arity_val,
-                    cost: #static_cost_token,
-                    cost_fn: #cost_fn_token,
+                    cost_model: #cost_model_token,
                     cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
@@ -1256,15 +1265,13 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         //
         // `origin` is `module_path!()` at the submission site so a
         // duplicate-MFA collision across crates names both sides.
-        let static_cost_token = args.cost.to_static_cost_token();
         quote! {
             ::inventory::submit! {
                 ::dreamvm_process::ProcessBifRegistration {
                     module: #module_str,
                     function: #bif_name_str,
                     arity: #arity_val,
-                    cost: #static_cost_token,
-                    cost_fn: #cost_fn_token,
+                    cost_model: #cost_model_token,
                     cost_metadata: #cost_metadata_token,
                     func: #shim_name,
                     origin: ::core::module_path!(),
@@ -1273,7 +1280,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             }
         }
     } else {
-        let static_cost_token = args.cost.to_static_cost_token();
         let capability_token = match &args.capability {
             Some(tag) => quote! { ::core::option::Option::Some(#tag) },
             None => quote! { ::core::option::Option::None },
@@ -1284,8 +1290,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     module: #module_str,
                     function: #bif_name_str,
                     arity: #arity_val,
-                    cost: #static_cost_token,
-                    cost_fn: #cost_fn_token,
+                    cost_model: #cost_model_token,
                     func: #shim_name,
                     cost_metadata: #cost_metadata_token,
                     capability: #capability_token,

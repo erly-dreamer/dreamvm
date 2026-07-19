@@ -364,12 +364,12 @@ The scheduler installs the dependencies that require higher layers:
 
 `ProcessBifRegistration` is the process-aware BIF inventory used by
 `#[bif(..., wants_process)]`. It lets a BIF receive the caller's lifecycle
-record without exposing interpreter internals through this crate. Its cold
-`BifCostMetadata` travels with the registration for audit and calibration, but
-is intentionally discarded when the runtime builds its compact dispatch slot;
-the hot slot and accounting path remain unchanged. The registration also keeps
-the declaring Cargo package and Rust module path as cold executable-census
-evidence.
+record without exposing interpreter internals through this crate. Its
+`BifCostModel` travels into the compact runtime slot and is evaluated against
+the live arguments. Its cold `BifCostMetadata` travels with the registration
+for audit and calibration, but is intentionally discarded when the runtime
+builds that slot. The registration also keeps the declaring Cargo package and
+Rust module path as cold executable-census evidence.
 
 Keep new extension points typed and non-blocking. A callback that performs I/O,
 blocks a scheduler thread, or retains a mutable process reference after the

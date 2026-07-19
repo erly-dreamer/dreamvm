@@ -69,9 +69,10 @@ Increment 1 (module-level authoring) landed:
 - **Field optionality.** `name` defaults to the fn ident, `arity` derives from
   the signature (cross-checked when declared), and `cost` defaults to `1`.
   `module` stays required -- the one field the signature cannot imply.
-- **Complete cold cost metadata.** Plain, environment-aware, and process-aware
-  registrations carry `BifCostMetadata`: `origin` is `Explicit` when the site
-  wrote `cost =` and `Default` otherwise; `charge_owner` distinguishes the
+- **Executable cost model and complete cold metadata.** Plain,
+  environment-aware, and process-aware registrations carry `BifCostModel` plus
+  `BifCostMetadata`: `declared_provenance` is `Explicit` when the site wrote
+  `cost =` and `Default` otherwise; `charge_owner` distinguishes the
   descriptor-only, body-extra, continuation-extra, and runtime-intercept
   accounting shapes; and `schedule` records normal, dirty-CPU, or dirty-I/O.
   `#[bif]` derives origin and schedule and accepts an exceptional
@@ -374,8 +375,8 @@ This follows the compatibility constraints in
 [`beam-compatibility.md`](../stewardship/beam-compatibility.md).
 
 Step 1-vs-2 is already decidable at the table:
-`BifRegistration::cost_metadata.origin` carries the landed
-`CostOrigin::{Explicit, Default}` discriminator. The same metadata record says
+`BifRegistration::cost_metadata.declared_provenance` carries the landed
+`DeclaredBifCostProvenance::{Explicit, Default}` discriminator. The same metadata record says
 whether the descriptor, body, continuation, or runtime intercept owns charging
 and records the declared scheduling class. A future overlay may fill only
 eligible `Default` entries and can exclude dirty or non-descriptor-owned work

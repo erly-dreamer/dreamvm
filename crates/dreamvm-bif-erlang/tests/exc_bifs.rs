@@ -86,7 +86,7 @@ fn error_1_has_savetrace_and_log_flags() {
 
 #[test]
 fn error_1_cost_is_1() {
-    assert_eq!(find_bif("error", 1).cost, 1);
+    assert_eq!(find_bif("error", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ fn error_2_has_savetrace_and_log_flags() {
 
 #[test]
 fn error_2_cost_is_1() {
-    assert_eq!(find_bif("error", 2).cost, 1);
+    assert_eq!(find_bif("error", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@ fn throw_1_has_savetrace_and_thrown_flags() {
 
 #[test]
 fn throw_1_cost_is_1() {
-    assert_eq!(find_bif("throw", 1).cost, 1);
+    assert_eq!(find_bif("throw", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +366,7 @@ fn raise_3_accepts_fun_args_entry() {
 
 #[test]
 fn exit_1_cost_is_1() {
-    assert_eq!(find_bif("exit", 1).cost, 1);
+    assert_eq!(find_bif("exit", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------

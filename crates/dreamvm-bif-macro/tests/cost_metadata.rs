@@ -3,7 +3,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{
-    BifCostMetadata, BifRegistration, BifSchedule, CostOrigin, DeclaredBifCostKind,
+    BifCostMetadata, BifRegistration, BifSchedule, DeclaredBifCostKind, DeclaredBifCostProvenance,
     NativeAuthoringSurface, ReductionChargeOwner,
 };
 use dreamvm_process::{ProcessBifRegistration, ProcessTable};
@@ -119,11 +119,11 @@ fn registration(function: &str) -> BifRegistration {
 
 fn assert_metadata(
     actual: BifCostMetadata,
-    origin: CostOrigin,
+    origin: DeclaredBifCostProvenance,
     charge_owner: ReductionChargeOwner,
     schedule: BifSchedule,
 ) {
-    assert_eq!(actual.origin, origin);
+    assert_eq!(actual.declared_provenance, origin);
     assert_eq!(actual.charge_owner, charge_owner);
     assert_eq!(actual.schedule, schedule);
     assert_eq!(actual.authoring_surface, NativeAuthoringSurface::DreamBif);
@@ -132,7 +132,7 @@ fn assert_metadata(
 #[test]
 fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     let default = registration("default_descriptor");
-    assert_eq!(default.cost, 1);
+    assert_eq!(default.cost_model.constant(), Some(1));
     assert_eq!(
         default.cost_metadata.declared_cost_kind,
         DeclaredBifCostKind::Default
@@ -140,7 +140,7 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     assert_eq!(default.cost_metadata.declared_cost, None);
     assert_metadata(
         default.cost_metadata,
-        CostOrigin::Default,
+        DeclaredBifCostProvenance::Default,
         ReductionChargeOwner::DispatchDescriptor,
         BifSchedule::Normal,
     );
@@ -155,7 +155,7 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
         ("intercept", 5, ReductionChargeOwner::RuntimeIntercept),
     ] {
         let reg = registration(function);
-        assert_eq!(reg.cost, cost);
+        assert_eq!(reg.cost_model.constant(), Some(cost));
         assert_eq!(
             reg.cost_metadata.declared_cost_kind,
             DeclaredBifCostKind::Literal
@@ -166,14 +166,14 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
         );
         assert_metadata(
             reg.cost_metadata,
-            CostOrigin::Explicit,
+            DeclaredBifCostProvenance::Explicit,
             owner,
             BifSchedule::Normal,
         );
     }
 
     let const_path = registration("const_path");
-    assert_eq!(const_path.cost, SHARED_COST);
+    assert_eq!(const_path.cost_model.constant(), Some(SHARED_COST));
     assert_eq!(
         const_path.cost_metadata.declared_cost_kind,
         DeclaredBifCostKind::ConstPath
@@ -181,25 +181,22 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
     assert_eq!(const_path.cost_metadata.declared_cost, Some("SHARED_COST"));
 
     let dynamic = registration("dynamic");
-    assert!(dynamic.cost_fn.is_some());
+    assert_eq!(dynamic.cost_model.expression(), Some("len(arg1) / 4 + 1"));
     assert_eq!(
         dynamic.cost_metadata.declared_cost_kind,
         DeclaredBifCostKind::DynamicDsl
     );
-    assert_eq!(
-        dynamic.cost_metadata.declared_cost,
-        Some("len(arg1) / 4 + 1")
-    );
+    assert_eq!(dynamic.cost_metadata.declared_cost, None);
 
     for (function, cost, schedule) in [
         ("dirty_cpu", 6, BifSchedule::DirtyCpu),
         ("dirty_io", 7, BifSchedule::DirtyIo),
     ] {
         let reg = registration(function);
-        assert_eq!(reg.cost, cost);
+        assert_eq!(reg.cost_model.constant(), Some(cost));
         assert_metadata(
             reg.cost_metadata,
-            CostOrigin::Explicit,
+            DeclaredBifCostProvenance::Explicit,
             ReductionChargeOwner::DispatchDescriptor,
             schedule,
         );
@@ -224,10 +221,10 @@ fn process_and_env_registrations_preserve_cold_metadata() {
     let process = inventory::iter::<ProcessBifRegistration>()
         .find(|reg| reg.module == "cost_metadata_process_test" && reg.function == "process")
         .expect("generated process registration");
-    assert_eq!(process.cost, 1);
+    assert_eq!(process.cost_model.constant(), Some(1));
     assert_metadata(
         process.cost_metadata,
-        CostOrigin::Default,
+        DeclaredBifCostProvenance::Default,
         ReductionChargeOwner::DispatchDescriptorAndBody,
         BifSchedule::Normal,
     );
@@ -235,10 +232,10 @@ fn process_and_env_registrations_preserve_cold_metadata() {
     let env = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>()
         .find(|reg| reg.module == "cost_metadata_env_test" && reg.function == "env")
         .expect("generated env registration");
-    assert_eq!(env.cost, 8);
+    assert_eq!(env.cost_model.constant(), Some(8));
     assert_metadata(
         env.cost_metadata,
-        CostOrigin::Explicit,
+        DeclaredBifCostProvenance::Explicit,
         ReductionChargeOwner::DispatchDescriptorAndContinuation,
         BifSchedule::Normal,
     );
