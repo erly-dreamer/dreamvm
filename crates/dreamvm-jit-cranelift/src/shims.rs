@@ -3485,6 +3485,59 @@ mod tests {
     }
 
     #[test]
+    fn bif_shim_charges_construction_resolved_overlay_cost() {
+        fn identity(args: &[Term]) -> dreamvm_error::NativeOutcome {
+            dreamvm_error::NativeOutcome::Return(args[0].clone())
+        }
+        static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
+            pole: dreamvm_error::BifCostPole::Stateless,
+            module: "jit_overlay",
+            function: "identity",
+            arity: 1,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+            cost: 29,
+        }];
+        let mut bif_table = dreamvm_bif_erlang::BifTable::with_capabilities_and_cost_overlay(
+            &[],
+            dreamvm_error::EmbeddedBifCostOverlay::new(&ROWS),
+        );
+        bif_table.extend_entries([dreamvm_error::BifRegistration {
+            module: "jit_overlay",
+            function: "identity",
+            arity: 1,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: identity,
+            cost_metadata: dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Default,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::Normal,
+                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_error::DeclaredBifCostKind::Default,
+                None,
+            ),
+            capability: None,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        }]);
+        let bif = bif_table
+            .lookup("jit_overlay", "identity", 1)
+            .expect("overlay test BIF");
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::int(7);
+        let mut frame = frame_for(&mut x);
+        let mut unwind = Vec::new();
+        frame.bif_table = &bif_table;
+        frame.unwind = &mut unwind;
+
+        let status = shim_bif1(&mut frame, 0, u64::from(bif.index()), 0, 1);
+
+        assert_eq!(status, 0);
+        assert_eq!(x[1], Term::int(7));
+        assert_eq!(frame.fcalls, 3971, "resolved overlay cost must charge 29");
+    }
+
+    #[test]
     fn filter_rem_ne_zero_deopts_on_zero_divisor() {
         let mut x = vec![Term::nil(); X_REG_COUNT];
         let original = Term::cons(Term::int(2), Term::nil());

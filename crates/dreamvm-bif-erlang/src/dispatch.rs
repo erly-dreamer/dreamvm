@@ -15,7 +15,9 @@
 
 use std::sync::LazyLock;
 
-use dreamvm_error::{BifRegistration, Exception};
+use dreamvm_error::{
+    BifCostPole, BifRegistration, EmbeddedBifCostOverlay, Exception, ResolvedBifCostProvenance,
+};
 use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -236,6 +238,8 @@ pub struct BifTable {
     /// All inventory-collected BIF entries. Indexed by BifRef (0..N).
     /// Owned so dispatch is O(1) by index without re-visiting the inventory.
     entries: Vec<BifRegistration>,
+    /// Construction-time resolution result parallel to `entries`.
+    entry_cost_provenance: Vec<ResolvedBifCostProvenance>,
     /// Runtime-added entries (from [`BifTable::extend_entries`]), indexed at N..M.
     ///
     /// Extensions use the same complete descriptor as inventory entries. This
@@ -243,6 +247,11 @@ pub struct BifTable {
     /// and executable cost models available regardless of how the linker made
     /// the body reachable.
     ext: Vec<BifRegistration>,
+    /// Construction-time resolution result parallel to `ext`.
+    ext_cost_provenance: Vec<ResolvedBifCostProvenance>,
+    /// Embedded overlay retained only so later structured extensions and the
+    /// sibling process/env table resolve against the same reviewed rows.
+    cost_overlay: EmbeddedBifCostOverlay,
     /// Construction-time capability set used for structured extensions.
     enabled_capabilities: Vec<String>,
     /// Resolver-only index for process-context BIFs.
@@ -330,6 +339,20 @@ impl BifTable {
     /// sets: a `BifRef` is resolved at lowering time and dispatched against a
     /// possibly-different VM's table, so shifting indices would misdispatch.
     pub fn with_capabilities(enabled: &[&str]) -> Self {
+        Self::with_capabilities_and_cost_overlay(enabled, EmbeddedBifCostOverlay::EMPTY)
+    }
+
+    /// Build a BIF table and resolve eligible source-default costs against an
+    /// executable-embedded overlay.
+    ///
+    /// Resolution happens once for inventory rows here and once for any later
+    /// [`Self::extend_entries`] row when it is appended. Dispatch reads only
+    /// the resolved model stored in the slot; it never searches this overlay.
+    pub fn with_capabilities_and_cost_overlay(
+        enabled: &[&str],
+        cost_overlay: EmbeddedBifCostOverlay,
+    ) -> Self {
+        cost_overlay.validate();
         // Assign `BifRef` indices from the FULL inventory, so every BIF's index
         // is the same regardless of which capabilities are enabled: a module
         // lowered against one VM's table dispatches correctly against another's
@@ -343,6 +366,7 @@ impl BifTable {
         let enabled_capabilities: Vec<String> =
             enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
+        let mut entry_cost_provenance = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
             let bif_ref = BifRef::new(idx as u32);
             let admitted = match reg.capability {
@@ -358,17 +382,28 @@ impl BifTable {
                     );
                 }
             }
+            let resolved = cost_overlay.resolve(
+                BifCostPole::Stateless,
+                reg.module,
+                reg.function,
+                reg.arity,
+                reg.native_impl,
+                reg.origin,
+                reg.cost_model,
+                reg.cost_metadata,
+            );
             entries.push(BifRegistration {
                 module: reg.module,
                 function: reg.function,
                 arity: reg.arity,
-                cost_model: reg.cost_model,
+                cost_model: resolved.model,
                 func: reg.func,
                 cost_metadata: reg.cost_metadata,
                 capability: reg.capability,
                 native_impl: reg.native_impl,
                 origin: reg.origin,
             });
+            entry_cost_provenance.push(resolved.provenance);
         }
 
         // Pre-compute the pdict BifRef set. These are the MFAs that the
@@ -422,7 +457,10 @@ impl BifTable {
         Self {
             by_mfa,
             entries,
+            entry_cost_provenance,
             ext: Vec::new(),
+            ext_cost_provenance: Vec::new(),
+            cost_overlay,
             enabled_capabilities,
             process_resolver: HashMap::default(),
             process_symbols: Vec::new(),
@@ -543,7 +581,7 @@ impl BifTable {
     /// a stable slot but remain absent from lookup, matching
     /// [`Self::with_capabilities`].
     pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
-        for entry in entries {
+        for mut entry in entries {
             let key = (
                 entry.module.to_string(),
                 entry.function.to_string(),
@@ -561,7 +599,19 @@ impl BifTable {
             if admitted {
                 self.by_mfa.insert(key, BifRef::new(idx as u32));
             }
+            let resolved = self.cost_overlay.resolve(
+                BifCostPole::Stateless,
+                entry.module,
+                entry.function,
+                entry.arity,
+                entry.native_impl,
+                entry.origin,
+                entry.cost_model,
+                entry.cost_metadata,
+            );
+            entry.cost_model = resolved.model;
             self.ext.push(entry);
+            self.ext_cost_provenance.push(resolved.provenance);
         }
     }
 
@@ -572,7 +622,7 @@ impl BifTable {
     /// sources claim the same MFA.
     #[cfg(test)]
     pub fn extend_strict(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
-        for entry in entries {
+        for mut entry in entries {
             let idx = self.entries.len() + self.ext.len();
             let key = (
                 entry.module.to_string(),
@@ -594,8 +644,28 @@ impl BifTable {
             if admitted {
                 self.by_mfa.insert(key, bif_ref);
             }
+            let resolved = self.cost_overlay.resolve(
+                BifCostPole::Stateless,
+                entry.module,
+                entry.function,
+                entry.arity,
+                entry.native_impl,
+                entry.origin,
+                entry.cost_model,
+                entry.cost_metadata,
+            );
+            entry.cost_model = resolved.model;
             self.ext.push(entry);
+            self.ext_cost_provenance.push(resolved.provenance);
         }
+    }
+
+    /// Return the immutable overlay used to resolve this table.
+    ///
+    /// The scheduler passes this same value to the process/env table during
+    /// construction so all three registration poles share one policy input.
+    pub const fn cost_overlay(&self) -> EmbeddedBifCostOverlay {
+        self.cost_overlay
     }
 
     /// Look up a BIF by MFA.
@@ -629,6 +699,7 @@ impl BifTable {
                 arity: e.arity,
                 cost_model: e.cost_model,
                 cost_metadata: e.cost_metadata,
+                resolved_cost_provenance: self.entry_cost_provenance[idx],
                 capability: e.capability,
                 native_impl: e.native_impl,
                 origin: e.origin,
@@ -643,6 +714,7 @@ impl BifTable {
                 arity: e.arity,
                 cost_model: e.cost_model,
                 cost_metadata: e.cost_metadata,
+                resolved_cost_provenance: self.ext_cost_provenance[ext_idx],
                 capability: e.capability,
                 native_impl: e.native_impl,
                 origin: e.origin,
@@ -831,6 +903,8 @@ pub struct BifEntryView<'a> {
     pub cost_model: dreamvm_error::BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.
     pub cost_metadata: dreamvm_error::BifCostMetadata,
+    /// Why this executable model won during table construction.
+    pub resolved_cost_provenance: ResolvedBifCostProvenance,
     /// Optional construction-time capability gate.
     pub capability: Option<&'a str>,
     /// Cargo package that emitted or owns the registration.
@@ -1059,6 +1133,50 @@ mod tests {
         assert!(
             bif_ref.is_some(),
             "lists:reverse/1 must resolve after structured extension"
+        );
+    }
+
+    #[test]
+    fn structured_extension_resolves_embedded_overlay_once_when_appended() {
+        static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
+            pole: dreamvm_error::BifCostPole::Stateless,
+            module: "overlay_test",
+            function: "run",
+            arity: 1,
+            native_impl: "overlay-native",
+            origin: "overlay::run",
+            cost: 37,
+        }];
+        let mut table = BifTable::with_capabilities_and_cost_overlay(
+            &[],
+            dreamvm_error::EmbeddedBifCostOverlay::new(&ROWS),
+        );
+        table.extend_entries([BifRegistration {
+            module: "overlay_test",
+            function: "run",
+            arity: 1,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: dummy_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Default,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::Normal,
+                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_error::DeclaredBifCostKind::Default,
+                None,
+            ),
+            capability: None,
+            native_impl: "overlay-native",
+            origin: "overlay::run",
+        }]);
+
+        let bif = table.lookup("overlay_test", "run", 1).expect("extension");
+        let view = table.entry_view(bif).expect("inspection view");
+        assert_eq!(table.reduction_cost(bif, &[]), 37);
+        assert_eq!(view.cost_model.constant(), Some(37));
+        assert_eq!(
+            view.resolved_cost_provenance,
+            dreamvm_error::ResolvedBifCostProvenance::EmbeddedOverlay
         );
     }
 

@@ -81,6 +81,12 @@ Increment 1 (module-level authoring) landed:
   Legacy five-tuple extensions receive the conservative
   explicit/descriptor/normal classification, while the structured extension
   path preserves complete metadata.
+- **Construction-time embedded overlay.** Stateless inventory rows, structured
+  extensions, process rows, and environment rows resolve against one immutable
+  embedded slice before dispatch begins. Exact matching includes the pole, MFA,
+  native package, and Rust origin. Only normal, descriptor-owned DREAM defaults
+  are eligible; the production slice is empty until a value has separate
+  scheduler-semantics review. Cold table views retain the resolution result.
 - **`bif_module!`.** A function-like macro that stamps its header's `module`
   (and optional `capability`) onto each contained `#[bif]` attribute lacking
   that key, then re-emits the items for the ordinary `#[bif]` attribute macro.
@@ -108,7 +114,7 @@ with a flat, growing, or indeterminate classification. It intentionally emits
 no reduction recommendation and changes no runtime table. The maintainer
 [runbook](../perf/native-cost-calibration.md) defines the boundary.
 
-Not yet implemented: a calibration cost file, generated overlay,
+Not yet implemented: a calibration cost file or generator,
 reduction-mapping policy, or type-directed lint (2.6). The Rustler shim landed
 subsequently; its remaining completion work lives in the linked scope and
 roadmap.
@@ -304,11 +310,12 @@ canonical per-function `#[bif]` surface.
 
 ## 2. Cost calibration program (centerpiece)
 
-**Status:** the cold registration metadata and first advisory measurement
-slice are implemented without changing runtime accounting. Exact eligible
-stateless defaults can produce checked physical-work evidence. A reduction-
-mapping policy, cost artifact, overlay, runtime override, lint, pinned bound
-marker, and drift gate remain proposed future work.
+**Status:** cold registration metadata, the first advisory measurement slice,
+and the construction-time embedded-overlay resolver are implemented. Exact
+eligible stateless defaults can produce checked physical-work evidence, but no
+reviewed replacement has been accepted into the production overlay. A
+reduction-mapping policy, generated cost artifact, runtime override, lint,
+pinned bound marker, and drift gate remain proposed future work.
 
 ### 2.1 The problem restated in the model's terms
 
@@ -344,20 +351,20 @@ maintainer script consume this discovery seam without widening eligibility.
 
 ### 2.2 Where costs come from -- resolution order
 
-A future overlay would resolve costs at **`BifTable::new`** (the walk over
-inventory `BifRegistration`s -- the same seam ADR 0036's capability filter
-lives at), in this order:
+The embedded overlay resolves costs while each runtime table is constructed,
+in this order:
 
 1. **Explicit-in-source** (`#[bif(cost = ...)]` present) -- **authoritative,
    never overridden.** Covers every OTP-parity contract.
-2. **Proposed source-reviewed cost file** -- a checked-in, MFA-keyed data file
-   compiled into the binary. The landed physical-work evidence cannot populate
-   this layer until a separate reduction policy explains the source-backed
-   semantics of every value.
+2. **Exact executable-embedded row** -- a reviewed constant keyed by
+   registration pole, MFA, native package, and Rust origin. The production
+   slice is currently empty. The landed physical-work evidence cannot populate
+   it until a separate reduction policy explains the source-backed semantics
+   of every value.
 3. **Default** -- the macro's fallback constant (`1`) when neither of the above
    applies.
 
-That proposed resolution order may apply automatically only to eligible
+That resolution order applies automatically only to eligible
 DREAM-native default registrations. A normal stock-OTP NIF pays the ordinary
 call baseline unless its source explicitly calls `enif_consume_timeslice`;
 Rustler exposes
@@ -378,16 +385,18 @@ Step 1-vs-2 is already decidable at the table:
 `BifRegistration::cost_metadata.declared_provenance` carries the landed
 `DeclaredBifCostProvenance::{Explicit, Default}` discriminator. The same metadata record says
 whether the descriptor, body, continuation, or runtime intercept owns charging
-and records the declared scheduling class. A future overlay may fill only
-eligible `Default` entries and can exclude dirty or non-descriptor-owned work
-without source-body inference.
+and records the declared scheduling class. The resolver fills only normal,
+descriptor-owned DREAM `#[bif]` `Default` entries. Stateless inventory rows,
+later structured extensions, and both process-context poles receive the same
+overlay once; completed slots retain `SourceExplicit`, `EmbeddedOverlay`, or
+`SourceDefault` for cold inspection. There is no per-call file or map lookup.
 
 One possible future runtime override is `DREAM_BIF_COST_TABLE=<path>` (or a
 `dream.toml [cost]` key) selecting an external artifact for experiments and
 host-local recalibration. It does not exist today. If accepted, explicit
 source costs must still win: the override would replace layer 2, not layer 1.
 
-### 2.3 Proposed cost artifact, blocked on reduction policy
+### 2.3 Proposed generated cost artifact, blocked on reduction policy
 
 - **Proposed format:** TOML keyed by MFA, one entry per calibrated BIF:
   ```toml
@@ -404,9 +413,8 @@ source costs must still win: the override would replace layer 2, not layer 1.
   deterministic, numbers are dated evidence, and no measurement is baked into
   the harness.
 - **Proposed compilation:** generate a small const table (or parse the TOML in
-  `build.rs`) so a future overlay can apply it once at `BifTable::new`, with no
-  file IO or per-call lookup at dispatch time. The exact include mechanism is
-  not selected or implemented.
+  `build.rs`) to produce the landed embedded-row shape. The generated artifact,
+  file format, and include mechanism are not selected or implemented.
 
 ### 2.4 The landed metric -- advisory `instructions:u` work
 
@@ -490,7 +498,7 @@ Some costs are **contracts**, not per-call estimates: `lists:keyfind/3` at
 tests observe (`reduction-cost-model.md` "Continuations and latency"). They
 must never be touched by calibration and must never trip the drift warning.
 
-Any future overlay must preserve three properties:
+Any accepted overlay row must preserve three properties:
 
 1. **They are explicit-in-source** (layer 1), so the overlay must never touch
    them by construction -- the calibrator may only fill eligible `Default`

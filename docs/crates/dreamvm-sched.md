@@ -75,6 +75,11 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
+Environment construction takes the immutable cost overlay retained by the
+stateless BIF table and uses that same value to build the process and
+environment poles. Each table stores resolved executable models before the
+shared environment is published; scheduler slots never consult overlay rows.
+
 The global lock order is:
 
 ```text

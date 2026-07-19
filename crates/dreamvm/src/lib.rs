@@ -47,6 +47,14 @@ pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
 
+/// Reviewed BIF-cost replacements embedded in production executables.
+///
+/// No rows have been accepted yet. Keeping the production value explicit
+/// makes table construction complete without implying that a calibration
+/// artifact or runtime override exists.
+const EMBEDDED_BIF_COST_OVERLAY: dreamvm_error::EmbeddedBifCostOverlay =
+    dreamvm_error::EmbeddedBifCostOverlay::EMPTY;
+
 /// Build the full merged BIF dispatch table.
 ///
 /// The table starts with every `#[bif]` registration linked into the final
@@ -65,11 +73,21 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// table -- no capability-tagged BIF (e.g. the `dreamvm_test` veneer) enters it.
 /// A test-capability VM passes its construction-time capability set.
 pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
+    build_bif_table_with_capabilities_and_cost_overlay(capabilities, EMBEDDED_BIF_COST_OVERLAY)
+}
+
+fn build_bif_table_with_capabilities_and_cost_overlay(
+    capabilities: &[&str],
+    cost_overlay: dreamvm_error::EmbeddedBifCostOverlay,
+) -> dreamvm_bif_erlang::BifTable {
     // BifTable::with_capabilities walks inventory::iter() to collect erlang:*
     // BIFs and all other BIFs submitted by #[bif] in linked crates (filtered to
     // the enabled capability set). `extend_entries` silently skips any admitted
     // BIF already registered and adds complete descriptors for the remainder.
-    let mut table = dreamvm_bif_erlang::BifTable::with_capabilities(capabilities);
+    let mut table = dreamvm_bif_erlang::BifTable::with_capabilities_and_cost_overlay(
+        capabilities,
+        cost_overlay,
+    );
 
     // --- lists:* ---
     table.extend_entries(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
@@ -1656,6 +1674,15 @@ mod tests {
         assert!(
             table.lookup("erlang", "+", 2).is_some(),
             "erlang:+/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn production_bif_cost_overlay_is_explicitly_empty() {
+        let table = build_bif_table();
+        assert!(
+            table.cost_overlay().entries().is_empty(),
+            "production must not ship an unreviewed calibrated default"
         );
     }
 

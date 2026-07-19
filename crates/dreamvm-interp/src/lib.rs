@@ -43795,7 +43795,7 @@ mod tests {
         ))
     }
 
-    /// K3: a BIF's declared reduction cost is charged to `fcalls` on dispatch.
+    /// K3: a BIF's construction-resolved reduction cost is charged to `fcalls`.
     ///
     /// Before K1/K3 a `BifTable::dispatch` BIF cost only the single reduction of
     /// the `CallExt` opcode regardless of its declared cost, so a heavy BIF
@@ -43804,22 +43804,42 @@ mod tests {
     /// loop, and asserts `fcalls` dropped by the CallExt's own cost plus the
     /// BIF's declared cost.
     #[test]
-    fn bif_cost_is_charged_to_reductions() {
+    fn embedded_overlay_cost_is_charged_to_reductions() {
         use dreamvm_ir::ExtFunc;
 
         let atom_table = make_atom_table();
-        let mut bif_table = BifTable::new();
         const HEAVY_COST: u32 = 137;
-        bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
-            "costtest",
-            "heavy",
-            0u32,
-            HEAVY_COST,
-            bif_returns_ok as dreamvm_bif_erlang::BifFn,
-            dreamvm_error::BifCostMetadata::legacy(),
-            env!("CARGO_PKG_NAME"),
-            module_path!(),
-        )));
+        static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
+            pole: dreamvm_error::BifCostPole::Stateless,
+            module: "costtest",
+            function: "heavy",
+            arity: 0,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+            cost: HEAVY_COST,
+        }];
+        let mut bif_table = BifTable::with_capabilities_and_cost_overlay(
+            &[],
+            dreamvm_error::EmbeddedBifCostOverlay::new(&ROWS),
+        );
+        bif_table.extend_entries([dreamvm_error::BifRegistration {
+            module: "costtest",
+            function: "heavy",
+            arity: 0,
+            cost_model: dreamvm_error::BifCostModel::Constant(1),
+            func: bif_returns_ok as dreamvm_bif_erlang::BifFn,
+            cost_metadata: dreamvm_error::BifCostMetadata::declared(
+                dreamvm_error::DeclaredBifCostProvenance::Default,
+                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_error::BifSchedule::Normal,
+                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_error::DeclaredBifCostKind::Default,
+                None,
+            ),
+            capability: None,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        }]);
 
         let mod_idx = atom_table.intern("k3mod").unwrap();
         let fun_idx = atom_table.intern("go").unwrap();

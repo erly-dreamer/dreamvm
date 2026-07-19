@@ -83,6 +83,18 @@ dynamic declarations use `NativeCallback`, which keeps the generated
 evaluate the same model before invoking the body, then scale it through the
 active scheduling policy.
 
+Runtime-table construction can replace an eligible macro default with a
+reviewed executable-embedded constant. Resolution is exact on registration
+pole, MFA, native package, and Rust origin, in this order: an explicit source
+model, an exact embedded row, then the source default. Eligibility is limited
+to normal DREAM `#[bif]` registrations whose descriptor owns the charge.
+Rustler, legacy, dirty, body-owned, continuation-owned, intercept-owned, and
+explicit registrations are never replaced. The stateless inventory, later
+structured extensions, process registrations, and environment registrations
+all resolve against the same immutable overlay while their tables are built;
+dispatch reads the stored model and performs no overlay lookup. The production
+overlay currently contains no reviewed rows.
+
 Current source-backed dynamic charges include:
 
 | Operation | Additional raw cost |
@@ -131,16 +143,18 @@ the operation reports the work it can observe.
 Registrations describe this ownership in cold `BifCostMetadata`: descriptor,
 descriptor-plus-body, descriptor-plus-continuation, or runtime intercept, along
 with declared provenance and normal/dirty schedule. The metadata exists for
-census, audit, and future calibration only. Runtime accounting remains
-authoritative in the `BifCostModel`, body channel, continuation, or intercept
-named by the existing implementation and never branches on the metadata.
+census and audit, and table construction reads its eligibility fields when
+resolving the embedded overlay. Runtime dispatch remains authoritative in the
+already-resolved `BifCostModel`, body channel, continuation, or intercept named
+by the implementation; it never branches on metadata.
 
 Rustler-shim registrations deliberately use explicit baseline cost `1` plus
 descriptor-and-body ownership for every lowered NIF. That `Explicit` origin is
 compatibility provenance, not a claim that an author measured the cost: stock
 Rustler charges the ordinary call baseline and changes the live budget only
 when source explicitly calls `schedule::consume_timeslice`. A future
-calibrator may report these entries but must not install an overlay for them.
+calibrator may report these entries but the construction-time resolver will
+not install an overlay for them.
 The supported timeslice verb charges directly through the current call's
 `EnvOps`, so its exhaustion boolean observes the post-charge budget without a
 TLS round trip.

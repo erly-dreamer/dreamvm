@@ -81,6 +81,12 @@ explicit/descriptor/normal metadata; families with meaningful cold metadata,
 currently `persistent_term`, use the structured extension path so it survives
 aggregation.
 
+The composition root also owns the production embedded BIF-cost overlay. It is
+currently empty: no measured value has passed scheduler-semantics review. The
+stateless table retains that immutable value through extension assembly, and
+scheduler construction hands the same value to the process and environment
+poles. All resolution is finished before dispatch begins.
+
 Not every BEAM function belongs in this table. ETS operations need the owning
 process context, code operations need the code server, and host-backed services
 such as `pg` use their own dispatch seams. Native application BIFs are linked

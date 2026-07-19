@@ -36,7 +36,10 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{
+    BifCostMetadata, BifCostModel, BifCostPole, EmbeddedBifCostOverlay, Exception, NativeOutcome,
+    ResolvedBifCostProvenance,
+};
 // Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
 // system_flag) are no longer imported here: the `#[bif]` macro now emits their
 // `ProcessBifRegistration` submission in each shim's owning module, so the
@@ -10360,8 +10363,35 @@ inventory::submit! {
 /// `dreamvm-process`.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
-    cost_model: dreamvm_error::BifCostModel,
+    cost_model: BifCostModel,
     body: ProcessBifBody,
+}
+
+/// Cold inspection record for one resolved process-context BIF slot.
+///
+/// The runtime keeps this parallel to its compact dispatch slots. Tooling can
+/// therefore inspect declaration metadata and construction-time provenance
+/// without making the hot `cost`/`dispatch` slot carry identity strings.
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessBifEntryView {
+    /// Registration pole (`wants_process` or `wants_env`).
+    pub pole: BifCostPole,
+    /// BEAM module name.
+    pub module: &'static str,
+    /// BEAM function name.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u32,
+    /// Executable model stored in the hot slot.
+    pub cost_model: BifCostModel,
+    /// Source declaration metadata retained for audit tooling.
+    pub cost_metadata: BifCostMetadata,
+    /// Why this executable model won during table construction.
+    pub resolved_cost_provenance: ResolvedBifCostProvenance,
+    /// Cargo package that owns the registration.
+    pub native_impl: &'static str,
+    /// Rust declaration origin used by exact overlay matching.
+    pub origin: &'static str,
 }
 
 /// Which pole a process-context BIF's body belongs to.
@@ -10413,6 +10443,7 @@ type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
 pub struct ProcessBifTable {
     by_mfa: ProcessBifModuleIndex,
     slots: Vec<ProcessBifSlot>,
+    inspection: Vec<ProcessBifEntryView>,
 }
 
 impl ProcessBifTable {
@@ -10426,9 +10457,16 @@ impl ProcessBifTable {
     /// aggregation is gone: `inventory` collects the whole binary's
     /// registrations).
     pub fn new() -> Self {
+        Self::with_cost_overlay(EmbeddedBifCostOverlay::EMPTY)
+    }
+
+    /// Build both process-context poles against one executable-embedded cost
+    /// overlay. Resolution is completed before the table is returned.
+    pub fn with_cost_overlay(cost_overlay: EmbeddedBifCostOverlay) -> Self {
         Self::build(
             PROCESS_BIF_REGISTRY.iter().copied(),
             ENV_BIF_REGISTRY.iter().copied(),
+            cost_overlay,
         )
     }
 
@@ -10446,7 +10484,16 @@ impl ProcessBifTable {
     /// static-array path could only name the last writer.
     #[cfg(test)]
     fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
-        Self::build(regs, std::iter::empty())
+        Self::build(regs, std::iter::empty(), EmbeddedBifCostOverlay::EMPTY)
+    }
+
+    #[cfg(test)]
+    fn from_registrations_with_overlay(
+        process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
+        env_regs: impl IntoIterator<Item = EnvBifRegistration>,
+        cost_overlay: EmbeddedBifCostOverlay,
+    ) -> Self {
+        Self::build(process_regs, env_regs, cost_overlay)
     }
 
     /// Build the table from both poles' registrations: the `wants_process`
@@ -10460,10 +10507,13 @@ impl ProcessBifTable {
     fn build(
         process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
         env_regs: impl IntoIterator<Item = EnvBifRegistration>,
+        cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
+        cost_overlay.validate();
         let mut table = Self {
             by_mfa: HashMap::default(),
             slots: Vec::new(),
+            inspection: Vec::new(),
         };
         // First-seen origin per MFA, kept only to name both sides of a
         // collision. Parallel to `by_mfa` (same keys); not stored on the slot
@@ -10475,20 +10525,26 @@ impl ProcessBifTable {
             .map(|reg| {
                 (
                     (reg.module, reg.function, reg.arity),
+                    BifCostPole::Process,
                     reg.cost_model,
+                    reg.cost_metadata,
                     ProcessBifBody::Table(reg.func),
+                    reg.native_impl,
                     reg.origin,
                 )
             })
             .chain(env_regs.into_iter().map(|reg| {
                 (
                     (reg.module, reg.function, reg.arity),
+                    BifCostPole::Env,
                     reg.cost_model,
+                    reg.cost_metadata,
                     ProcessBifBody::Env(reg.func),
+                    reg.native_impl,
                     reg.origin,
                 )
             }));
-        for (key, cost_model, body, origin) in entries {
+        for (key, pole, source_model, cost_metadata, body, native_impl, origin) in entries {
             let (module, function, arity) = key;
             if let Some(first_origin) = origins.get(&key) {
                 panic!(
@@ -10505,9 +10561,40 @@ impl ProcessBifTable {
                 .entry(function)
                 .or_default()
                 .insert(arity, idx);
-            table.slots.push(ProcessBifSlot { cost_model, body });
+            let resolved = cost_overlay.resolve(
+                pole,
+                module,
+                function,
+                arity,
+                native_impl,
+                origin,
+                source_model,
+                cost_metadata,
+            );
+            table.inspection.push(ProcessBifEntryView {
+                pole,
+                module,
+                function,
+                arity,
+                cost_model: resolved.model,
+                cost_metadata,
+                resolved_cost_provenance: resolved.provenance,
+                native_impl,
+                origin,
+            });
+            table.slots.push(ProcessBifSlot {
+                cost_model: resolved.model,
+                body,
+            });
         }
         table
+    }
+
+    /// Inspect the identity, declaration metadata, and resolved cost of a slot.
+    ///
+    /// This is a cold-path view parallel to the compact dispatch slots.
+    pub fn entry_view(&self, idx: usize) -> Option<ProcessBifEntryView> {
+        self.inspection.get(idx).copied()
     }
 
     /// Which borrow the body at `idx` needs. Read at the interpreter's dispatch
@@ -14617,6 +14704,86 @@ mod tests {
         assert!(t.lookup("erlang", "nonexistent", 0).is_none());
     }
 
+    #[test]
+    fn process_and_env_poles_resolve_the_same_embedded_overlay_at_construction() {
+        fn process_body(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::nil())
+        }
+        fn env_body(_env: &mut dyn EnvOps, _args: &[Term]) -> NativeOutcome {
+            NativeOutcome::Return(Term::nil())
+        }
+        const DEFAULT_METADATA: BifCostMetadata = BifCostMetadata::declared(
+            dreamvm_error::DeclaredBifCostProvenance::Default,
+            dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_error::BifSchedule::Normal,
+            dreamvm_error::NativeAuthoringSurface::DreamBif,
+            dreamvm_error::DeclaredBifCostKind::Default,
+            None,
+        );
+        static ROWS: [dreamvm_error::EmbeddedBifCost; 2] = [
+            dreamvm_error::EmbeddedBifCost {
+                pole: BifCostPole::Process,
+                module: "overlay",
+                function: "process",
+                arity: 0,
+                native_impl: "overlay-native",
+                origin: "overlay::process",
+                cost: 21,
+            },
+            dreamvm_error::EmbeddedBifCost {
+                pole: BifCostPole::Env,
+                module: "overlay",
+                function: "env",
+                arity: 0,
+                native_impl: "overlay-native",
+                origin: "overlay::env",
+                cost: 34,
+            },
+        ];
+        let table = ProcessBifTable::from_registrations_with_overlay(
+            [ProcessBifRegistration {
+                module: "overlay",
+                function: "process",
+                arity: 0,
+                cost_model: BifCostModel::Constant(1),
+                cost_metadata: DEFAULT_METADATA,
+                func: process_body,
+                origin: "overlay::process",
+                native_impl: "overlay-native",
+            }],
+            [EnvBifRegistration {
+                module: "overlay",
+                function: "env",
+                arity: 0,
+                cost_model: BifCostModel::Constant(1),
+                cost_metadata: DEFAULT_METADATA,
+                func: env_body,
+                origin: "overlay::env",
+                native_impl: "overlay-native",
+            }],
+            EmbeddedBifCostOverlay::new(&ROWS),
+        );
+
+        let process = table.lookup("overlay", "process", 0).expect("process row");
+        let env = table.lookup("overlay", "env", 0).expect("env row");
+        assert_eq!(table.cost(process, &[]), Some(21));
+        assert_eq!(table.cost(env, &[]), Some(34));
+        let process_view = table.entry_view(process).expect("process inspection");
+        let env_view = table.entry_view(env).expect("env inspection");
+        assert_eq!(process_view.pole, BifCostPole::Process);
+        assert_eq!(env_view.pole, BifCostPole::Env);
+        assert_eq!(
+            process_view.resolved_cost_provenance,
+            ResolvedBifCostProvenance::EmbeddedOverlay
+        );
+        assert_eq!(
+            env_view.resolved_cost_provenance,
+            ResolvedBifCostProvenance::EmbeddedOverlay
+        );
+        assert_eq!(process_view.cost_metadata, DEFAULT_METADATA);
+        assert_eq!(env_view.cost_metadata, DEFAULT_METADATA);
+    }
+
     /// A foreign crate's process-aware BIF aggregates into the table via the
     /// shared `ProcessBifRegistration` inventory (in production, `inventory`
     /// picks it up automatically; here `from_registrations` stands in for the
@@ -14663,6 +14830,16 @@ mod tests {
             t.cost(idx, &[]),
             Some(5),
             "a flat registration must evaluate to its stored cost"
+        );
+        let view = t.entry_view(idx).expect("cold inspection view");
+        assert_eq!(view.pole, BifCostPole::Process);
+        assert_eq!(view.native_impl, "test-ssl");
+        assert_eq!(view.origin, "test::ssl");
+        assert_eq!(view.cost_metadata, BifCostMetadata::legacy());
+        assert_eq!(
+            view.resolved_cost_provenance,
+            ResolvedBifCostProvenance::SourceExplicit,
+            "legacy and SSL-style hand registrations stay source-authoritative",
         );
 
         let at = Arc::new(AtomTable::default());

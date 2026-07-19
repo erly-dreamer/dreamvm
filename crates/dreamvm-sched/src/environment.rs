@@ -558,7 +558,7 @@ impl Environment {
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        // Process-aware BIFs: `ProcessBifTable::new` collects the entire
+        // Process-aware BIFs: `ProcessBifTable` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
         // `dreamvm-bif-erlang`'s `erlang:*` surface and `dreamvm-bif-ssl`'s
         // `ssl:controlling_process/2` (which needs `&mut ProcessTable` for the
@@ -567,7 +567,11 @@ impl Environment {
         // now that both crates submit against the shared inventory. `-inet` and
         // `-pg` have no process-aware BIFs (inet's `controlling_process/2` is a
         // stateless `BifFn`; pg dispatches through its own async path).
-        let process_bif_table = ProcessBifTable::new();
+        // The stateless table retains the executable-embedded cost overlay
+        // used for its inventory and extensions. Hand that SAME immutable
+        // overlay to both process-context poles before freezing the tables;
+        // dispatch never performs an overlay lookup.
+        let process_bif_table = ProcessBifTable::with_cost_overlay(bif_table.cost_overlay());
 
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),

@@ -122,6 +122,7 @@ pub use process::{
     PROCESS_BIF_REGISTRY,
     PROCESS_FLAG_COST,
     PROCESS_INFO_COST,
+    ProcessBifEntryView,
     ProcessBifKind,
     ProcessBifTable,
     // Name-registry BIF costs.

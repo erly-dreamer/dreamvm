@@ -1158,6 +1158,169 @@ pub enum DeclaredBifCostProvenance {
     Default,
 }
 
+/// Registration pole used by the construction-time BIF-cost overlay.
+///
+/// Process- and environment-aware BIFs share one runtime index but remain
+/// distinct declaration surfaces. Keeping the pole in the overlay key prevents
+/// an otherwise identical MFA from crossing that boundary accidentally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BifCostPole {
+    /// Stateless [`BifRegistration`] dispatch.
+    Stateless,
+    /// `#[bif(wants_process = true)]` dispatch.
+    Process,
+    /// `#[bif(wants_env = true)]` dispatch.
+    Env,
+}
+
+/// One reviewed, executable-embedded replacement for a macro-defaulted cost.
+///
+/// Matching is exact across the pole, MFA, declaring package, and Rust origin.
+/// The extra identity prevents a calibration for one implementation from
+/// silently applying after that MFA moves to a different native body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EmbeddedBifCost {
+    /// Registration pole.
+    pub pole: BifCostPole,
+    /// BEAM module name.
+    pub module: &'static str,
+    /// BEAM function name.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u32,
+    /// Cargo package that owns the native declaration.
+    pub native_impl: &'static str,
+    /// Rust module path at the declaration site.
+    pub origin: &'static str,
+    /// Reviewed constant replacement.
+    pub cost: u32,
+}
+
+/// Immutable construction-time cost overlay embedded in the executable.
+///
+/// DREAM does not read a calibration file or consult this slice while a BIF is
+/// running. Each runtime table resolves its registrations once while it is
+/// built and stores the resulting executable model in its dispatch slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedBifCostOverlay {
+    entries: &'static [EmbeddedBifCost],
+}
+
+impl EmbeddedBifCostOverlay {
+    /// An overlay with no reviewed replacements.
+    pub const EMPTY: Self = Self { entries: &[] };
+
+    /// Build an overlay over executable-embedded rows.
+    pub const fn new(entries: &'static [EmbeddedBifCost]) -> Self {
+        Self { entries }
+    }
+
+    /// Return the embedded rows for cold inspection.
+    pub const fn entries(self) -> &'static [EmbeddedBifCost] {
+        self.entries
+    }
+
+    /// Reject duplicate exact keys before any table is built.
+    ///
+    /// An overlay is reviewed framework configuration, so ambiguity is an
+    /// invariant violation rather than a user-input error. Validation is
+    /// construction-only and deliberately absent from dispatch.
+    pub fn validate(self) {
+        for (index, row) in self.entries.iter().enumerate() {
+            for duplicate in &self.entries[index + 1..] {
+                if row.pole == duplicate.pole
+                    && row.module == duplicate.module
+                    && row.function == duplicate.function
+                    && row.arity == duplicate.arity
+                    && row.native_impl == duplicate.native_impl
+                    && row.origin == duplicate.origin
+                {
+                    panic!(
+                        "duplicate embedded BIF cost for {:?} {}:{}/{} (`{}` at `{}`)",
+                        row.pole, row.module, row.function, row.arity, row.native_impl, row.origin,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resolve one registration according to the overlay precedence contract.
+    ///
+    /// Explicit source costs always win. An overlay row can replace only a
+    /// normal, descriptor-owned, macro-defaulted DREAM `#[bif]`; all other
+    /// defaults retain their source model. Matching is exact on every identity
+    /// field and happens only while the runtime table is constructed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve(
+        self,
+        pole: BifCostPole,
+        module: &'static str,
+        function: &'static str,
+        arity: u32,
+        native_impl: &'static str,
+        origin: &'static str,
+        source_model: BifCostModel,
+        metadata: BifCostMetadata,
+    ) -> ResolvedBifCost {
+        if metadata.declared_provenance == DeclaredBifCostProvenance::Explicit {
+            return ResolvedBifCost {
+                model: source_model,
+                provenance: ResolvedBifCostProvenance::SourceExplicit,
+            };
+        }
+
+        let eligible = metadata.authoring_surface == NativeAuthoringSurface::DreamBif
+            && metadata.schedule == BifSchedule::Normal
+            && metadata.charge_owner == ReductionChargeOwner::DispatchDescriptor;
+        if eligible
+            && let Some(row) = self.entries.iter().find(|row| {
+                row.pole == pole
+                    && row.module == module
+                    && row.function == function
+                    && row.arity == arity
+                    && row.native_impl == native_impl
+                    && row.origin == origin
+            })
+        {
+            return ResolvedBifCost {
+                model: BifCostModel::Constant(row.cost),
+                provenance: ResolvedBifCostProvenance::EmbeddedOverlay,
+            };
+        }
+
+        ResolvedBifCost {
+            model: source_model,
+            provenance: ResolvedBifCostProvenance::SourceDefault,
+        }
+    }
+}
+
+impl Default for EmbeddedBifCostOverlay {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Provenance of the executable cost stored in a completed runtime table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolvedBifCostProvenance {
+    /// An explicit source declaration remained authoritative.
+    SourceExplicit,
+    /// An exact reviewed embedded row replaced an eligible source default.
+    EmbeddedOverlay,
+    /// The macro-provided source default remained in effect.
+    SourceDefault,
+}
+
+/// Executable cost and its resolution result after table construction.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedBifCost {
+    /// Executable model stored in the completed table.
+    pub model: BifCostModel,
+    /// Why this model won.
+    pub provenance: ResolvedBifCostProvenance,
+}
+
 /// Component responsible for charging a BIF's non-baseline work.
 ///
 /// This classification is descriptive metadata. Runtime accounting does not
@@ -1359,7 +1522,9 @@ pub const DEFAULT_BACKTRACE_SIZE: usize = 8;
 #[cfg(test)]
 mod extra_reduction_tests {
     use super::{
-        BifCostModel,
+        BifCostMetadata, BifCostModel, BifCostPole, BifSchedule, DeclaredBifCostKind,
+        DeclaredBifCostProvenance, EmbeddedBifCost, EmbeddedBifCostOverlay, NativeAuthoringSurface,
+        ReductionChargeOwner, ResolvedBifCostProvenance,
         extra_reductions::{charge_extra_reductions, take_extra_reductions},
     };
     use dreamvm_term::Term;
@@ -1382,6 +1547,164 @@ mod extra_reduction_tests {
         assert_eq!(callback.evaluate(&[Term::nil(), Term::nil()]), 2);
         assert_eq!(callback.constant(), None);
         assert_eq!(callback.expression(), Some("arity"));
+    }
+
+    const DEFAULT_METADATA: BifCostMetadata = BifCostMetadata::declared(
+        DeclaredBifCostProvenance::Default,
+        ReductionChargeOwner::DispatchDescriptor,
+        BifSchedule::Normal,
+        NativeAuthoringSurface::DreamBif,
+        DeclaredBifCostKind::Default,
+        None,
+    );
+
+    const ROW: EmbeddedBifCost = EmbeddedBifCost {
+        pole: BifCostPole::Stateless,
+        module: "demo",
+        function: "run",
+        arity: 1,
+        native_impl: "demo-native",
+        origin: "demo::run",
+        cost: 41,
+    };
+
+    fn resolve(
+        overlay: EmbeddedBifCostOverlay,
+        pole: BifCostPole,
+        metadata: BifCostMetadata,
+    ) -> super::ResolvedBifCost {
+        overlay.resolve(
+            pole,
+            ROW.module,
+            ROW.function,
+            ROW.arity,
+            ROW.native_impl,
+            ROW.origin,
+            BifCostModel::Constant(1),
+            metadata,
+        )
+    }
+
+    #[test]
+    fn exact_embedded_row_replaces_only_an_eligible_source_default() {
+        static ROWS: [EmbeddedBifCost; 1] = [ROW];
+        let resolved = resolve(
+            EmbeddedBifCostOverlay::new(&ROWS),
+            BifCostPole::Stateless,
+            DEFAULT_METADATA,
+        );
+        assert_eq!(resolved.model.constant(), Some(41));
+        assert_eq!(
+            resolved.provenance,
+            ResolvedBifCostProvenance::EmbeddedOverlay
+        );
+
+        let explicit = BifCostMetadata::declared(
+            DeclaredBifCostProvenance::Explicit,
+            ReductionChargeOwner::DispatchDescriptor,
+            BifSchedule::Normal,
+            NativeAuthoringSurface::DreamBif,
+            DeclaredBifCostKind::Literal,
+            Some("1"),
+        );
+        let resolved = resolve(
+            EmbeddedBifCostOverlay::new(&ROWS),
+            BifCostPole::Stateless,
+            explicit,
+        );
+        assert_eq!(resolved.model.constant(), Some(1));
+        assert_eq!(
+            resolved.provenance,
+            ResolvedBifCostProvenance::SourceExplicit
+        );
+    }
+
+    #[test]
+    fn overlay_matching_is_pole_and_full_native_identity_exact() {
+        static WRONG_IDENTITY: [EmbeddedBifCost; 6] = [
+            EmbeddedBifCost {
+                pole: BifCostPole::Process,
+                ..ROW
+            },
+            EmbeddedBifCost {
+                module: "other",
+                ..ROW
+            },
+            EmbeddedBifCost {
+                function: "other",
+                ..ROW
+            },
+            EmbeddedBifCost { arity: 2, ..ROW },
+            EmbeddedBifCost {
+                native_impl: "other-native",
+                ..ROW
+            },
+            EmbeddedBifCost {
+                origin: "demo::moved",
+                ..ROW
+            },
+        ];
+        let resolved = resolve(
+            EmbeddedBifCostOverlay::new(&WRONG_IDENTITY),
+            BifCostPole::Stateless,
+            DEFAULT_METADATA,
+        );
+        assert_eq!(resolved.model.constant(), Some(1));
+        assert_eq!(
+            resolved.provenance,
+            ResolvedBifCostProvenance::SourceDefault
+        );
+    }
+
+    #[test]
+    fn dirty_split_continuation_intercept_rustler_and_legacy_defaults_are_ineligible() {
+        static ROWS: [EmbeddedBifCost; 1] = [ROW];
+        let overlay = EmbeddedBifCostOverlay::new(&ROWS);
+        let variants = [
+            BifCostMetadata {
+                schedule: BifSchedule::DirtyCpu,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                schedule: BifSchedule::DirtyIo,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                charge_owner: ReductionChargeOwner::DispatchDescriptorAndBody,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                charge_owner: ReductionChargeOwner::DispatchDescriptorAndContinuation,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                charge_owner: ReductionChargeOwner::RuntimeIntercept,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                authoring_surface: NativeAuthoringSurface::Rustler,
+                ..DEFAULT_METADATA
+            },
+            BifCostMetadata {
+                authoring_surface: NativeAuthoringSurface::LegacyManual,
+                ..DEFAULT_METADATA
+            },
+        ];
+        for metadata in variants {
+            let resolved = resolve(overlay, BifCostPole::Stateless, metadata);
+            assert_eq!(resolved.model.constant(), Some(1));
+            assert_eq!(
+                resolved.provenance,
+                ResolvedBifCostProvenance::SourceDefault
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate embedded BIF cost")]
+    fn duplicate_exact_overlay_keys_fail_at_construction() {
+        static ROWS: [EmbeddedBifCost; 2] = [ROW, ROW];
+        EmbeddedBifCostOverlay::new(&ROWS).validate();
     }
 
     #[test]

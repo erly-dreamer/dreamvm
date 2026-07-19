@@ -115,7 +115,11 @@ spelling lives there; a dynamic expression lives only in
 `BifCostModel::NativeCallback`. The metadata has const constructors and
 deliberately has no `Default` implementation. Manual registrations that cannot
 supply the source evidence are marked legacy and incomplete. It is descriptive:
-runtime accounting does not branch on it.
+runtime dispatch does not branch on it. `EmbeddedBifCostOverlay` is the narrow
+construction-time exception: its resolver reads the declaration axes once to
+admit only normal, descriptor-owned DREAM defaults, then returns an executable
+model plus `SourceExplicit`, `EmbeddedOverlay`, or `SourceDefault` provenance.
+Its exact key is pole + MFA + native package + Rust origin.
 
 `BifRegistration` also retains its declaring Cargo package and Rust module path
 so an executable-level census can distinguish linked declarations without

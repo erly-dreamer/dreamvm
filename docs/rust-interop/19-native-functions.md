@@ -430,9 +430,17 @@ Current `#[bif]` cost behavior is exact:
   operation's source-defined accounting or its algorithmic work rather than a
   guess.
 
-There is no automatic cost-calibration or overlay command today. Measurements
-can inform a review, but no suggestion silently changes an explicit cost or a
-Rustler function's scheduling semantics. Shim-lowered Rustler functions all
+There is no automatic cost-calibration command today. DREAM does have a narrow
+construction-time overlay seam for reviewed constants: the executable embeds
+the rows, then resolves stateless, process-aware, and environment-aware tables
+once while the VM is built. An entry must exactly match its registration pole,
+MFA, native package, and Rust declaration origin. Only a normal DREAM `#[bif]`
+whose cost was omitted and whose descriptor owns the charge is eligible.
+Explicit costs always win. The production overlay is currently empty, so
+omitting `cost` still means `1` in every released path.
+
+Measurements can inform a review, but no suggestion silently changes an
+explicit cost or a Rustler function's scheduling semantics. Shim-lowered Rustler functions all
 retain the stock-compatible one-reduction descriptor baseline and are marked
 descriptor-plus-body, even when they do not take `Env`. That forced explicit
 metadata is compatibility/report-only provenance, not evidence that the NIF
@@ -444,8 +452,8 @@ After assembly, `dreamvm inspect native-costs` audits the declarations linked
 into that exact executable; add `--json` for the versioned machine-readable
 form. The [native cost declaration census reference](../reference/native-cost-census.md)
 defines its fields and dispositions. This is read-only declaration evidence,
-not measurement, calibration, automatic table generation, or an active cost
-overlay. Running it changes nothing.
+not measurement, calibration, automatic table generation, or a view of the
+resolved runtime tables. Running it changes nothing.
 
 Cost metadata never makes an unbounded normal body safe. Choose the execution
 shape from the work:

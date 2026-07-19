@@ -38,6 +38,10 @@ cost model, capability, scheduling and charge metadata, and declaration
 provenance. Admitted inventory entries retain precedence; later admitted
 duplicates are skipped in traversal order. `BifTable::reduction_cost` evaluates
 the row's model and is the single stateless cost lookup used before dispatch.
+Inventory and extension models are resolved once against the table's embedded
+overlay. `BifEntryView` exposes the resolution provenance. `ProcessBifTable`
+uses the same overlay for both its process and environment poles and retains a
+parallel cold inspection view, leaving the hot slot as model plus body.
 
 `BifTable` also implements the inverse `BifSymbolizer` seam. Static and
 extension handles use the authoritative entry table. Process-context sentinel
