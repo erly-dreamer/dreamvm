@@ -85,7 +85,7 @@ mod zlib_deflate_ffi;
 mod zlib_mod;
 
 pub use dispatch::{
-    AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry,
+    AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable,
     dispatch_append_op_direct,
 };
 pub use dreamvm_test::native_module_present;

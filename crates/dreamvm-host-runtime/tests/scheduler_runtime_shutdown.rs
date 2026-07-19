@@ -30,12 +30,15 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
 
     let atoms = AtomTable::default();
     let mut bifs = BifTable::new();
-    bifs.extend([(
+    bifs.extend_entries([dreamvm_error::BifRegistration::manual(
         "embedded_shutdown_hook",
         "record",
         0,
         1,
         record_shutdown as dreamvm_error::BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )]);
     let record_bif = bifs
         .lookup("embedded_shutdown_hook", "record", 0)

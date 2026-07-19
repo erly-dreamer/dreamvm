@@ -10,7 +10,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::{Class, NativeOutcome};
+use dreamvm_error::{BifCostMetadata, BifRegistration, Class, NativeOutcome};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -84,14 +84,26 @@ fn wrapper_requirement_is_attached_to_registered_bif_refs() {
     }
 
     let mut table = BifTable::new();
-    table.extend([
-        ("wrapper", "answer", 0, 1, answer as dreamvm_error::BifFn),
-        (
+    table.extend_entries([
+        BifRegistration::manual(
+            "wrapper",
+            "answer",
+            0,
+            1,
+            answer as dreamvm_error::BifFn,
+            BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
+        ),
+        BifRegistration::manual(
             "native_only",
             "answer",
             0,
             1,
             answer as dreamvm_error::BifFn,
+            BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
         ),
     ]);
     table.require_wrapper_module("wrapper");

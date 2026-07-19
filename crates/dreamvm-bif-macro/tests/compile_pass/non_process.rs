@@ -1,5 +1,5 @@
 //! Compile-pass: the default (non-process) `#[bif]` path generates a valid
-//! per-pool wrapper, cost function, shim, metadata constants, and
+//! cost function, shim, metadata constants, and
 //! `inventory::submit!` registration.
 //!
 //! This is the counterpart to `wants_process.rs`. The default expansion path
@@ -13,59 +13,12 @@
 //!      the live `Term` representation -- a path no shipping BIF currently
 //!      uses, so it is only ever compiled here.
 //!
-//! The wrappers are invoked in `main` to confirm the generated signature
-//! compiles end-to-end with stub `BifProcess` / `SchedulingPolicy` impls.
+//! The shims are invoked in `main` to confirm the generated signature compiles
+//! end to end.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
 use dreamvm_error::Exception;
-use dreamvm_term::{Term};
-
-// ---------------------------------------------------------------------------
-// Stubs (mirrors wants_process.rs)
-// ---------------------------------------------------------------------------
-
-struct TestPolicy;
-
-impl SchedulingPolicy for TestPolicy {
-    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
-    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
-}
-
-struct TestProcess {
-    exception: Option<Exception>,
-    fcalls: i32,
-}
-
-impl TestProcess {
-    fn new() -> Self {
-        Self {
-            exception: None,
-            fcalls: 2000,
-        }
-    }
-}
-
-impl BifProcess for TestProcess {
-    type Ctx<'a> = ();
-
-    fn set_exception(&mut self, exc: Exception) {
-        self.exception = Some(exc);
-    }
-
-    fn charge_reductions(&mut self, cost: u32) {
-        self.fcalls -= cost as i32;
-    }
-
-    fn apply_fun(
-        &mut self,
-        _fun_term: &Term,
-        _args: &[Term],
-        _ctx: Option<&mut ()>,
-    ) -> Result<Term, Exception> {
-        Err(Exception::error(Term::int(0)))
-    }
-}
+use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
 // BIF definitions
@@ -108,20 +61,18 @@ fn list3() -> Term {
 }
 
 fn main() {
-    let mut proc = TestProcess::new();
-
     // Literal cost path.
-    let _r = bif_echo_bif::<TestPolicy, _>(&mut proc, &[Term::int(7)]);
+    let _r = bif_echo_shim(&[Term::int(7)]);
 
     // len(argN) over a proper list of length 3.
-    let _r = bif_reverse_bif::<TestPolicy, _>(&mut proc, &[list3()]);
+    let _r = bif_reverse_shim(&[list3()]);
 
     // Compound len() arithmetic over two binaries.
     let bin = Term::binary(vec![1, 2, 3, 4]);
-    let _r = bif_zip_bif::<TestPolicy, _>(&mut proc, &[bin.clone(), bin]);
+    let _r = bif_zip_shim(&[bin.clone(), bin]);
 
     // Size-proportional `len(argN) / D`.
-    let _r = bif_flatlen_bif::<TestPolicy, _>(&mut proc, &[list3()]);
+    let _r = bif_flatlen_shim(&[list3()]);
 
     // The shims are part of the generated surface; reference them so the
     // default-path shim is compile-checked too.

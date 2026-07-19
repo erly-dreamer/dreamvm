@@ -1,6 +1,7 @@
 //! Census guard for the first explicit reduction charge-owner annotations.
 
 use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+use dreamvm_term::BifRef;
 
 fn explicit(owner: ReductionChargeOwner) -> BifCostMetadata {
     BifCostMetadata::explicit(owner, BifSchedule::Normal)
@@ -115,4 +116,163 @@ fn persistent_term_fallback_metadata_survives_aggregate_view() {
             entry.cost_metadata,
         );
     }
+}
+
+#[test]
+fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
+    let registry_lengths = [
+        dreamvm_bif_lists::BIF_REGISTRY.len(),
+        dreamvm_bif_maps::BIF_REGISTRY.len(),
+        dreamvm_bif_crypto::BIF_REGISTRY.len(),
+        dreamvm_bif_zstd::BIF_REGISTRY.len(),
+        dreamvm_persistent_term::BIF_REGISTRY.len(),
+        dreamvm_bif_asn1::BIF_REGISTRY.len(),
+        dreamvm_bif_inet::BIF_REGISTRY.len(),
+        dreamvm_bif_ssl::BIF_REGISTRY.len(),
+        dreamvm_bif_jiffy::BIF_REGISTRY.len(),
+        dreamvm_logging::BIF_REGISTRY.len(),
+        dreamvm_bif_file::BIF_REGISTRY.len(),
+        dreamvm_bif_password::BIF_REGISTRY.len(),
+        dreamvm_bif_os_mon::BIF_REGISTRY.len(),
+    ];
+    assert_eq!(
+        registry_lengths,
+        [38, 24, 58, 24, 7, 3, 103, 49, 4, 4, 44, 7, 2],
+        "the facade registry walk changed; review order, duplicate precedence, and metadata",
+    );
+    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 367);
+
+    // These callbacks are hand-written adapters rather than the generated
+    // inventory shim for their MFA: seven persistent-term fallbacks, four
+    // logging adapters, and seventeen file adapters. Compare callback identity,
+    // not just MFA presence, because logging deliberately has both forms.
+    let inventory: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>().collect();
+    let is_manual = |module: &str, function: &str, arity: u32, func: dreamvm_error::BifFn| {
+        !inventory.iter().any(|registration| {
+            registration.module == module
+                && registration.function == function
+                && registration.arity == arity
+                && std::ptr::fn_addr_eq(registration.func, func)
+        })
+    };
+    let declared_manual_callbacks = dreamvm_bif_lists::BIF_REGISTRY
+        .iter()
+        .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+        .count()
+        + dreamvm_bif_maps::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_crypto::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_zstd::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_persistent_term::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_asn1::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_inet::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_ssl::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_jiffy::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_logging::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_file::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_password::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count()
+        + dreamvm_bif_os_mon::BIF_REGISTRY
+            .iter()
+            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
+            .count();
+    assert_eq!(declared_manual_callbacks, 28);
+
+    let table = dreamvm::build_bif_table();
+    let extensions: Vec<_> = (table.inventory_len()..table.total_len())
+        .map(|index| {
+            table
+                .entry_view(BifRef::new(index as u32))
+                .expect("extension index must resolve")
+        })
+        .collect();
+    assert_eq!(
+        extensions.len(),
+        24,
+        "only seven persistent-term and seventeen file fallbacks should survive inventory precedence",
+    );
+    assert_eq!(
+        extensions
+            .iter()
+            .filter(|entry| entry.origin == "dreamvm_persistent_term::dispatch::BIF_REGISTRY")
+            .count(),
+        7,
+    );
+    assert_eq!(
+        extensions
+            .iter()
+            .filter(|entry| entry.origin == "dreamvm_bif_file::dispatch::BIF_REGISTRY")
+            .count(),
+        17,
+    );
+    assert!(extensions.iter().all(|entry| {
+        !entry.native_impl.is_empty()
+            && !entry.origin.is_empty()
+            && entry.capability.is_none()
+            && entry.cost_metadata.authoring_surface
+                == dreamvm_error::NativeAuthoringSurface::LegacyManual
+    }));
+}
+
+#[test]
+fn logging_registry_adapters_do_not_displace_inventory_descriptors() {
+    let table = dreamvm::build_bif_table();
+    for adapter in dreamvm_logging::BIF_REGISTRY {
+        let bif_ref = table
+            .lookup(adapter.module, adapter.function, adapter.arity)
+            .expect("logging MFA resolves from inventory");
+        assert!(
+            bif_ref.index() < table.inventory_len() as u32,
+            "logging adapter unexpectedly displaced its inventory registration",
+        );
+        let view = table.entry_view(bif_ref).expect("logging entry view");
+        assert_ne!(view.origin, "dreamvm_logging::dispatch::BIF_REGISTRY");
+    }
+}
+
+#[test]
+fn ssl_controlling_process_keeps_plain_and_process_costs_distinct() {
+    let table = dreamvm::build_bif_table();
+    let plain = table
+        .lookup("ssl", "controlling_process", 2)
+        .expect("plain ssl:controlling_process/2 resolves");
+    assert_eq!(table.entry_view(plain).expect("plain descriptor").cost, 3);
+    assert_eq!(table.reduction_cost(plain, &[]), 3);
+
+    let process_table = dreamvm_bif_erlang::ProcessBifTable::new();
+    let process = process_table
+        .lookup("ssl", "controlling_process", 2)
+        .expect("process ssl:controlling_process/2 resolves");
+    assert_eq!(process_table.cost(process, &[]), Some(5));
 }

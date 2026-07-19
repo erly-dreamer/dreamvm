@@ -1,7 +1,7 @@
 //! Runtime coverage for typed synchronous `#[bif]` signatures.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::{BifProcess, EnvOps, SchedulingPolicy};
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{BifDeclaration, Exception, NativeOutcome};
 use dreamvm_nif::{ByteList, OwnedTerm, TermRef};
 use dreamvm_term::Term;
@@ -72,40 +72,6 @@ fn typed_with_env(_env: &mut dyn EnvOps, value: u64) -> u64 {
     value + 1
 }
 
-struct TestPolicy;
-
-impl SchedulingPolicy for TestPolicy {
-    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
-    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
-}
-
-#[derive(Default)]
-struct TestProcess {
-    exception: Option<Exception>,
-    charged: u32,
-}
-
-impl BifProcess for TestProcess {
-    type Ctx<'a> = ();
-
-    fn set_exception(&mut self, exc: Exception) {
-        self.exception = Some(exc);
-    }
-
-    fn charge_reductions(&mut self, cost: u32) {
-        self.charged += cost;
-    }
-
-    fn apply_fun(
-        &mut self,
-        _fun_term: &Term,
-        _args: &[Term],
-        _ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Term, Exception> {
-        unreachable!("the typed signature tests do not call a BEAM fun")
-    }
-}
-
 fn returned(outcome: NativeOutcome) -> Term {
     match outcome {
         NativeOutcome::Return(term) => term,
@@ -170,27 +136,6 @@ fn decode_failure_becomes_badarg_before_the_body_runs() {
             .atom()
             .as_str(),
         "badarg"
-    );
-}
-
-#[test]
-fn fast_wrapper_preserves_costs_and_records_decode_errors() {
-    let mut process = TestProcess::default();
-    let result = typed_add_bif::<TestPolicy, _>(&mut process, &[Term::int(20), Term::int(22)]);
-    assert_eq!(result, Term::int(42));
-    assert_eq!(process.charged, 1);
-    assert!(process.exception.is_none());
-
-    let result = typed_add_bif::<TestPolicy, _>(&mut process, &[Term::nil(), Term::int(1)]);
-    assert_eq!(result, Term::NON_VALUE);
-    assert_eq!(process.charged, 2);
-    assert_eq!(
-        process
-            .exception
-            .as_ref()
-            .and_then(|exception| exception.value.as_atom())
-            .map(|atom| atom.atom().as_str()),
-        Some("badarg"),
     );
 }
 

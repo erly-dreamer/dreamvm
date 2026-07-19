@@ -67,108 +67,133 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
     // BifTable::with_capabilities walks inventory::iter() to collect erlang:*
     // BIFs and all other BIFs submitted by #[bif] in linked crates (filtered to
-    // the enabled capability set). extend() silently skips any BIF already
-    // registered; explicitly extends with any that aren't yet.
+    // the enabled capability set). `extend_entries` silently skips any admitted
+    // BIF already registered and adds complete descriptors for the remainder.
     let mut table = dreamvm_bif_erlang::BifTable::with_capabilities(capabilities);
 
     // --- lists:* ---
-    table.extend(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_lists::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-lists",
+            "dreamvm_bif_lists::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- maps:* ---
-    table.extend(dreamvm_bif_maps::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_maps::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-maps",
+            "dreamvm_bif_maps::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- crypto:* ---
-    table.extend(dreamvm_bif_crypto::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_crypto::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-crypto",
+            "dreamvm_bif_crypto::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- zstd:* ---
-    table.extend(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-zstd",
+            "dreamvm_bif_zstd::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- persistent_term:* ---
     table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
-        dreamvm_bif_erlang::ExtBifEntry {
-            module: e.module,
-            function: e.function,
-            arity: e.arity,
-            cost: e.cost,
-            cost_fn: None,
-            cost_metadata: e.cost_metadata,
-            func: e.func as dreamvm_bif_erlang::BifFn,
-        }
-    }));
-
-    // --- asn1rt_nif:* ---
-    table.extend(dreamvm_bif_asn1::BIF_REGISTRY.iter().map(|e| {
-        (
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            e.cost_metadata,
+            "dreamvm-persistent-term",
+            "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
+        )
+    }));
+
+    // --- asn1rt_nif:* ---
+    table.extend_entries(dreamvm_bif_asn1::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-asn1",
+            "dreamvm_bif_asn1::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- gen_tcp:* and inet:* ---
-    table.extend(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-inet",
+            "dreamvm_bif_inet::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- ssl:* ---
-    table.extend(dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-ssl",
+            "dreamvm_bif_ssl::dispatch::BIF_REGISTRY",
         )
     }));
 
     // --- jiffy:* ---
-    table.extend(dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-jiffy",
+            "dreamvm_bif_jiffy::BIF_REGISTRY",
         )
     }));
 
@@ -179,13 +204,16 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
     // `error_logger:*` SASL shims remain for legacy OTP behaviour crash reports.
     // `Scheduler::init_otp_logger_ets` ensures the logger ETS table exists when
     // `logger.beam`'s `log_allowed` runs without a live `logger_server`.
-    table.extend(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-logging",
+            "dreamvm_logging::dispatch::BIF_REGISTRY",
         )
     }));
 
@@ -194,13 +222,16 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
     // `application_controller:prim_consult` -> `erl_prim_loader:read_file` ->
     // `prim_file:read_file`, all wired here. Backed by erly-file-host-core's
     // pub fs_ops + posix modules per the erly-first boundary.
-    table.extend(dreamvm_bif_file::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_file::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-file",
+            "dreamvm_bif_file::dispatch::BIF_REGISTRY",
         )
     }));
 
@@ -209,13 +240,16 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
     // here so the interp's `try_intercept_password_nif` routes them to the
     // native Argon2id/bcrypt kernels. Pure-Elixir wrapper bytecode runs
     // unchanged; only the C kernel is replaced. ---
-    table.extend(dreamvm_bif_password::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_password::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-password",
+            "dreamvm_bif_password::dispatch::BIF_REGISTRY",
         )
     }));
 
@@ -223,13 +257,16 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
     // These application callbacks install native cpu_sup, memsup, and disksup
     // child specs. Public metric functions stay as OTP bytecode and call the
     // registered services through os_mon:call/3. ---
-    table.extend(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
-        (
+    table.extend_entries(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
             e.module,
             e.function,
             e.arity,
             e.cost,
             e.func as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-os-mon",
+            "dreamvm_bif_os_mon::dispatch::BIF_REGISTRY",
         )
     }));
 
@@ -250,6 +287,7 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
 
     table
 }
+
 /// Adapter that makes [`dreamvm_atom_table::AtomTable`] implement
 /// [`dreamvm_ir::AtomLowerer`].
 ///

@@ -99,12 +99,15 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
 
     // Register the synthetic trapping BIF under `test:trap_bif/0`.
     let mut bif_table = BifTable::new();
-    bif_table.extend(std::iter::once((
+    bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
         "test",
         "trap_bif",
         0u32,
         0u32,
         trapping_bif as BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )));
 
     let mut sched = Scheduler::new(AtomTable::default(), bif_table);

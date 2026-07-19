@@ -35,11 +35,18 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn bif_table_with_persistent_term() -> BifTable {
     let mut table = BifTable::new();
-    table.extend(
-        dreamvm_persistent_term::BIF_REGISTRY
-            .iter()
-            .map(|e| (e.module, e.function, e.arity, e.cost, e.func)),
-    );
+    table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func,
+            e.cost_metadata,
+            "dreamvm-persistent-term",
+            "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
+        )
+    }));
     table
 }
 
@@ -545,12 +552,15 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
     .expect("write wrapper beam");
 
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend([(
+    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
         "on_load_ok",
         "answer",
         0,
         1,
         native_answer as dreamvm_error::BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )]);
     bif_table.require_wrapper_module("on_load_ok");
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
@@ -616,12 +626,15 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
     MISSING_WRAPPER_NATIVE_CALLED.store(false, Ordering::SeqCst);
 
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend([(
+    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
         "on_load_ok",
         "answer",
         0,
         1,
         missing_wrapper_native_answer as dreamvm_error::BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )]);
     bif_table.require_wrapper_module("on_load_ok");
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
@@ -680,12 +693,15 @@ fn native_backed_call_fails_loud_when_wrapper_is_missing() {
 #[test]
 fn native_only_call_does_not_probe_the_code_path() {
     let mut bif_table = bif_table_with_persistent_term();
-    bif_table.extend([(
+    bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
         "on_load_ok",
         "answer",
         0,
         1,
         native_answer as dreamvm_error::BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )]);
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
     for tag in [

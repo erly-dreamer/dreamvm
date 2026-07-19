@@ -62,11 +62,18 @@ fn trap_lock() -> std::sync::MutexGuard<'static, ()> {
 /// does), so the scheduler can dispatch the real blocking BIFs.
 fn bif_table_with_inet() -> BifTable {
     let mut table = BifTable::new();
-    table.extend(
-        dreamvm_bif_inet::BIF_REGISTRY
-            .iter()
-            .map(|e| (e.module, e.function, e.arity, e.cost, e.func as BifFn)),
-    );
+    table.extend_entries(dreamvm_bif_inet::BIF_REGISTRY.iter().map(|e| {
+        dreamvm_error::BifRegistration::manual(
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            "dreamvm-bif-inet",
+            "dreamvm_bif_inet::dispatch::BIF_REGISTRY",
+        )
+    }));
     table
 }
 

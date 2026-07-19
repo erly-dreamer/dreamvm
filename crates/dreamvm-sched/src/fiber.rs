@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_error::{BifCostMetadata, BifRegistration};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_process::SpawnOpts;
 use dreamvm_term::Term;
@@ -39,12 +40,15 @@ pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
 /// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
 /// construction, so this cannot be deferred).
 pub fn register_fiber_bif(bif_table: &mut BifTable) {
-    bif_table.extend(std::iter::once((
+    bif_table.extend_entries(std::iter::once(BifRegistration::manual(
         FIBER_MODULE,
         FIBER_BOOT_TRAP_FN,
         1u32,
         0u32,
         dreamvm_fiber::fiber_bootstrap as BifFn,
+        BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )));
 }
 

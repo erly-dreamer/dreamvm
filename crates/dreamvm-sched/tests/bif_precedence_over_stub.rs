@@ -120,12 +120,15 @@ fn bif_stub_fn(_args: &[Term]) -> NativeOutcome {
 /// Build a `BifTable` extended with the synthetic `d1c_stub:stub_fn/1` BIF.
 fn build_bif_table_with_stub() -> BifTable {
     let mut table = BifTable::new();
-    table.extend(std::iter::once((
+    table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
         "d1c_stub",
         "stub_fn",
         1u32,
         1u32,
         bif_stub_fn as BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )));
     table
 }

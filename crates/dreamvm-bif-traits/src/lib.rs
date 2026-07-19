@@ -1,11 +1,9 @@
-//! `dreamvm-bif-traits` -- traits the `#[bif]` macro generates against.
+//! `dreamvm-bif-traits` -- shared native-call traits below the interpreter.
 //!
-//! Decouples macro-generated wrapper code from any specific runtime
-//! crate so `dreamvm-bif-erlang` (layer 6) can host BIFs decorated
-//! with `#[bif]` without depending on `dreamvm-interp` (layer 7).
-//! `dreamvm-interp::ProcessImpl<P>` impls these traits; the macro's
-//! emitted wrapper takes `&mut Proc: BifProcess` and a policy
-//! parameter `P: SchedulingPolicy`.
+//! Decouples process-aware BIFs, environment shims, and higher-order callbacks
+//! from any specific runtime crate. `dreamvm-interp::ProcessImpl<P>` implements
+//! these hooks while lower-layer BIF crates remain independent of the
+//! interpreter.
 //!
 //! Scope doc: `docs/crates/dreamvm-bif-traits.md`.
 
@@ -113,8 +111,8 @@ pub trait ExportLookup: Send + Sync {
     }
 }
 
-/// Hooks the `#[bif]`-generated wrapper invokes on the per-process
-/// state to record exceptions and account for reductions.
+/// Hooks process-aware and higher-order native code invokes on per-process
+/// state.
 pub trait BifProcess {
     /// The concrete per-call process context an implementor threads into
     /// `apply_fun`. The interpreter sets this to `ProcessBifCtx<'a>` (a
@@ -132,8 +130,7 @@ pub trait BifProcess {
     /// consumes this exception.
     fn set_exception(&mut self, exc: Exception);
 
-    /// Decrement the reduction counter by the post-scaling cost
-    /// computed by the wrapper.
+    /// Decrement the reduction counter by a caller-supplied cost.
     fn charge_reductions(&mut self, cost: u32);
 
     /// Invoke a fun term with the given args, returning its result or
@@ -526,15 +523,12 @@ pub trait BifProcess {
     }
 }
 
-/// Per-pool monomorphization knobs the `#[bif]`-generated wrapper
-/// const-folds against. Mirrors the same-named trait in
-/// `dreamvm-interp`; v0.2 uses both via blanket impl so existing
-/// code compiles unchanged.
+/// Per-pool reduction-scaling knobs shared with `dreamvm-interp`.
 pub trait SchedulingPolicy: Send + Sync + 'static {
     /// Cost multiplier numerator (pool-scaled per BIF cost).
     const COST_MULTIPLIER_NUMERATOR: u32;
-    /// Cost multiplier denominator. Conventionally > 0; the macro wrapper
-    /// divides with `checked_div(..).unwrap_or(0)`, so a zero denominator
+    /// Cost multiplier denominator. Conventionally greater than zero; runtime
+    /// scaling divides with `checked_div(..).unwrap_or(0)`, so a zero denominator
     /// yields cost 0 rather than panicking -- safe but meaningless.
     ///
     /// To express a "free BIF" pool (no reduction charges), set

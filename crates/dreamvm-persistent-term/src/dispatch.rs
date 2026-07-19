@@ -11,7 +11,7 @@
 //! **Path 2 -- proc_ctx absent (unit tests, direct-Dispatcher fixtures):**
 //! `try_intercept_persistent_term` returns `None` (no table reachable).
 //! The call falls through to `dreamvm_bif_erlang::BifTable::dispatch`, which
-//! calls the `func` in the `ExtBifEntry` registered via
+//! calls the fallback `func` in the complete descriptor registered via
 //! `dreamvm::build_bif_table`. Each BIF in [`BIF_REGISTRY`] carries an
 //! honest empty-table fallback body instead of a panic:
 //!
@@ -188,7 +188,7 @@ const RUNTIME_INTERCEPT_COST_METADATA: BifCostMetadata =
 /// Each `func` is an honest empty-table fallback -- no panics. The registry
 /// exists for:
 /// - `cargo xtask bif-gap-sweep` MFA enumeration.
-/// - `BifTable::extend` in `dreamvm::build_bif_table` and test helpers.
+/// - `BifTable::extend_entries` in `dreamvm::build_bif_table` and test helpers.
 /// - Path 2 dispatch (proc_ctx absent) via `BifTable::dispatch`.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {

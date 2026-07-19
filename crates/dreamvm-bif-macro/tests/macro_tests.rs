@@ -2,7 +2,7 @@
 //!
 //! Compile-fail cases pin diagnostics for invalid attributes and signatures.
 //! Compile-pass fixtures exercise the generated normal, process-aware, and
-//! dirty wrappers against the public component traits. Runtime behavior lives
+//! dirty shims against the public component traits. Runtime behavior lives
 //! in the adjacent focused integration tests and in the real BIF crates.
 
 #[test]

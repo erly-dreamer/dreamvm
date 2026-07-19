@@ -41,7 +41,16 @@ fn never_resolving_bif(_args: &[Term]) -> NativeOutcome {
 fn bif_table_with_park() -> BifTable {
     let mut t = BifTable::new();
     let f: BifFn = never_resolving_bif;
-    t.extend(std::iter::once(("test_park", "park", 0u32, 0u32, f)));
+    t.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
+        "test_park",
+        "park",
+        0u32,
+        0u32,
+        f,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
+    )));
     t
 }
 

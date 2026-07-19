@@ -2,8 +2,9 @@
 
 `dreamvm-bif-macro` provides the `#[bif]` attribute used to expose Rust
 functions as BEAM built-in functions. It generates argument conversion,
-reduction accounting, dispatch wrappers, metadata, and inventory registration.
-The function body still owns the BIF's behavior.
+registry shims, cost callbacks, metadata, and inventory registration. The
+function body still owns the BIF's behavior; the runtime dispatch table owns
+reduction accounting and panic isolation.
 
 This is a compile-time crate. Its generated code runs in the consumer crate.
 Proc-macro crates sit outside the runtime layer graph under ADR 0001, and ADR
@@ -125,7 +126,7 @@ fn name(
 ```
 
 The first and last parameters are context, not BEAM arguments. The table type
-is copied from the function signature into the generated wrapper. The middle
+is copied from the function signature into the generated shim. The middle
 arguments use the normal synchronous conversion rules.
 
 Prefer `wants_env` for new code unless the operation specifically needs the
@@ -167,8 +168,7 @@ Their different names do not select different executors today.
 
 A function returning `Result<NativeOutcome, Exception>` already supplies the
 full return, exception, trap, or higher-order-call outcome. The macro forwards
-that outcome through the registry shim and does not generate the `-> Term`
-fast wrapper, which cannot represent every `NativeOutcome` variant.
+that outcome through the registry shim.
 
 ## What the macro generates
 
@@ -179,7 +179,6 @@ For a function named `add`, the expansion introduces these items:
 | `add_inner` | Original body and signature, with its attributes preserved | Tests or shared BIF implementation code |
 | `add_cost` | Computes cost from raw `&Term` arguments | Generated dispatch code |
 | `add_cost_slice` | Adapts a dynamic cost to the registry callback shape | Any dynamic registration |
-| `add_bif` | Fast `-> Term` wrapper with charging and panic isolation | Pool or JIT dispatch |
 | `add_shim` | `NativeOutcome` registry adapter | Generated registry entry |
 | `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY` | Individual MFA fields | Runtime introspection |
 | `ADD_BIF` | Typed MFA and declaring-crate descriptor | NIF interception declarations |
@@ -190,14 +189,9 @@ visibility is preserved on `_inner`; the dispatch entries are public because
 the runtime links them across crate boundaries.
 
 `_inner` is the useful entry when one BIF delegates to another in the same
-crate. Calling `_shim` directly skips the wrapper's reduction accounting and
-panic handling. `cargo xtask check-shim-callers` rejects direct shim calls
+crate. Calling `_shim` directly skips the dispatch table's reduction accounting
+and panic isolation. `cargo xtask check-shim-callers` rejects direct shim calls
 outside registry declarations and tests.
-
-The generated fast wrapper exists for non-trapping normal and process-aware
-BIFs. Environment-aware, dirty, and trapping BIFs dispatch only through their
-full shim because their context or outcome does not fit the fast `-> Term`
-signature.
 
 Inventory registration follows the function form:
 
@@ -223,17 +217,17 @@ exposed through the generated `*_BIF` constant.
 
 ## Conversion, failures, and reductions
 
-Fast wrappers compute and charge their reduction cost from the raw BEAM terms
-before typed decoding. This has two consequences:
+The dispatch table computes and charges reduction cost from the raw BEAM terms
+before invoking the typed shim. This has two consequences:
 
 - malformed arguments still consume the declared call cost;
 - `len(argN)` observes the original list or binary rather than a decoded Rust
   value.
 
-After charging, a decode failure records `error:badarg` and returns
-`Term::NON_VALUE`. A returned `Exception` follows the same process exception
-path. A panic caught by a fast wrapper becomes `error:rust_panic`; the payload
-is not included in the exception reason.
+After charging, a decode failure becomes `error:badarg`. A returned `Exception`
+follows the same process exception path. A panic caught by the dispatch table
+becomes `error:rust_panic`; the payload is not included in the exception
+reason.
 
 Registry shims do not themselves charge reductions. Their registry and
 dispatch layer owns accounting around the full call. A dirty worker reports a
@@ -305,7 +299,7 @@ The suite includes:
 - parser tests for the cost language;
 - `trybuild` pass and fail cases for each signature form and diagnostic;
 - runtime tests for owned, borrowed, `Term`, and `&Term` arguments, typed
-  returns, `badarg`, and reduction charging;
+  returns, `badarg`, and generated registration metadata;
 - interpreter tests for dynamic environment and process BIF costs through the
   production registry path.
 

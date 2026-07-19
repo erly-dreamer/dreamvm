@@ -8,9 +8,8 @@
 //!
 //! At v0.2, the BIF bodies are written via `#[bif]` (ADR 0003). The macro
 //! generates `<name>_inner(arg1, ...) -> Result<Term, Exception>` (the raw
-//! body), `<name>_cost(&arg1, ...) -> u32` (the cost function), and
-//! `<name>_bif<P, Proc>(process, args) -> Term` (the generic per-pool
-//! wrapper). The shim (`<name>_shim`) is submitted to the inventory so each
+//! body), `<name>_cost(&arg1, ...) -> u32` (the cost function), and the
+//! `<name>_shim` registry callback. The shim is submitted to inventory so each
 //! BIF no longer needs a hand-written registry entry -- the `#[bif]` macro
 //! is now the single authoring surface for the whole MFA wiring.
 
@@ -37,12 +36,9 @@ use crate::int_fast::IntFastOp;
 /// Build the `error:rust_panic` exception raised when [`BifTable::dispatch`]
 /// catches a panic out of a BIF body.
 ///
-/// Mirrors the `#[bif]` macro's pool/JIT wrapper, which converts a caught
-/// BIF-body panic to the same `rust_panic` reason atom and `Class::Error`.
-/// Keeping the two paths identical means a panicking body surfaces the same
-/// catchable exception whether it was dispatched via the registry shim (this
-/// path) or a monomorphized pool wrapper. The atom is cached in a `OnceLock`
-/// so repeated panics do not re-intern it.
+/// Converts a caught BIF-body panic to the `rust_panic` reason atom and
+/// `Class::Error`. The atom is cached in a `OnceLock` so repeated panics do not
+/// re-intern it.
 ///
 /// Shared with [`crate::process::ProcessBifTable::dispatch`], the sibling
 /// process-context dispatch chokepoint, so both registry-shim paths produce
@@ -203,36 +199,6 @@ pub static BIF_REGISTRY: LazyLock<Vec<BifEntry>> =
     LazyLock::new(|| inventory::iter::<BifRegistration>().copied().collect());
 
 // ---------------------------------------------------------------------------
-// ExtBifEntry
-// ---------------------------------------------------------------------------
-
-/// A dynamically-added BIF entry, for BIFs registered at runtime via
-/// [`BifTable::extend`]. Used in unit tests that exercise the extend path.
-///
-/// With inventory-based collection, production code does not use `extend`
-/// for cross-crate BIFs; they are collected automatically at link time.
-/// `extend` is retained for test isolation and potential future runtime
-/// registration.
-#[derive(Clone)]
-pub struct ExtBifEntry {
-    /// The Erlang module (e.g. `"lists"`).
-    pub module: &'static str,
-    /// The function name (e.g. `"reverse"`).
-    pub function: &'static str,
-    /// The function arity.
-    pub arity: u32,
-    /// Static reduction cost charged to the calling process.
-    pub cost: u32,
-    /// Optional size-proportional cost function (K3 Gap B); see
-    /// [`dreamvm_error::BifRegistration::cost_fn`].
-    pub cost_fn: Option<dreamvm_error::BifCostFn>,
-    /// Cold authoring metadata for cost audit and calibration tooling.
-    pub cost_metadata: dreamvm_error::BifCostMetadata,
-    /// The BIF body function pointer (via per-arity shim).
-    pub func: BifFn,
-}
-
-// ---------------------------------------------------------------------------
 // BifTable
 // ---------------------------------------------------------------------------
 
@@ -256,10 +222,10 @@ pub(crate) const PROCESS_BIF_SENTINEL_BASE: u32 = u32::MAX / 2;
 
 /// BIF dispatch table built from the inventory-collected BIF registrations
 /// (all `#[bif]`-annotated functions in linked crates), plus any additional
-/// entries registered at runtime via [`BifTable::extend`].
+/// entries registered at runtime via [`BifTable::extend_entries`].
 ///
 /// `BifRef` indices 0..N are assigned to inventory-collected entries in
-/// iteration order; indices N..M are assigned to `extend`-added entries.
+/// iteration order; indices N..M are assigned to extension entries.
 /// The combined length is `self.entries.len() + self.ext.len()`.
 ///
 /// Maps `(module, function, arity)` MFA triples to [`BifRef`] handles;
@@ -270,8 +236,15 @@ pub struct BifTable {
     /// All inventory-collected BIF entries. Indexed by BifRef (0..N).
     /// Owned so dispatch is O(1) by index without re-visiting the inventory.
     entries: Vec<BifRegistration>,
-    /// Runtime-added entries (from [`BifTable::extend`]), indexed at N..M.
-    ext: Vec<ExtBifEntry>,
+    /// Runtime-added entries (from [`BifTable::extend_entries`]), indexed at N..M.
+    ///
+    /// Extensions use the same complete descriptor as inventory entries. This
+    /// keeps capability, declaration provenance, scheduling, charge ownership,
+    /// and dynamic cost callbacks available regardless of how the linker made
+    /// the body reachable.
+    ext: Vec<BifRegistration>,
+    /// Construction-time capability set used for structured extensions.
+    enabled_capabilities: Vec<String>,
     /// Resolver-only index for process-context BIFs.
     ///
     /// Not consulted by [`BifTable::lookup`] (runtime dispatch); only by
@@ -367,6 +340,8 @@ impl BifTable {
         let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
         let mut by_mfa = HashMap::default();
         by_mfa.reserve(raw.len());
+        let enabled_capabilities: Vec<String> =
+            enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
             let bif_ref = BifRef::new(idx as u32);
@@ -449,6 +424,7 @@ impl BifTable {
             by_mfa,
             entries,
             ext: Vec::new(),
+            enabled_capabilities,
             process_resolver: HashMap::default(),
             process_symbols: Vec::new(),
             pdict_bifs,
@@ -459,7 +435,7 @@ impl BifTable {
 
     /// Mark every currently registered BIF in `module` as wrapper-required.
     ///
-    /// Call this only after all [`Self::extend`] operations. The canonical
+    /// Call this only after all [`Self::extend_entries`] operations. The canonical
     /// builder applies the modules from the validated NIF-interception
     /// registry as its final table-construction step. Keeping the policy on
     /// `BifRef` makes dispatch a single indexed byte read rather than an MFA
@@ -556,66 +532,18 @@ impl BifTable {
     /// The number of inventory-collected entries (assigned at `new()` time).
     ///
     /// `BifRef` indices 0..inventory_len() are inventory entries.
-    /// Indices inventory_len()..total_len() are `extend`-added entries.
+    /// Indices inventory_len()..total_len() are structured extension entries.
     pub fn inventory_len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Extend the dispatch table with additional BIF entries.
+    /// Extend the dispatch table with complete BIF registrations.
     ///
-    /// Accepts an iterator of `(module, function, arity, cost, func)` tuples.
-    /// Assigns each entry a `BifRef` index of `inventory_len + offset_in_ext`
-    /// so it does not collide with inventory-collected entries.
-    ///
-    /// **Silently skips** entries whose MFA is already in the table. This
-    /// allows `build_bif_table()` to safely extend with per-crate `BIF_REGISTRY`
-    /// slices even when some of those BIFs were already registered via the
-    /// inventory (because the crate's object files were included by the linker).
-    ///
-    /// Tests that need duplicate detection use the test-only `extend_strict`
-    /// helper.
-    pub fn extend(
-        &mut self,
-        entries: impl IntoIterator<
-            Item = (
-                &'static str, // module
-                &'static str, // function
-                u32,          // arity
-                u32,          // cost
-                BifFn,        // func
-            ),
-        >,
-    ) {
-        for (module, function, arity, cost, func) in entries {
-            let key = (module.to_string(), function.to_string(), arity);
-            // If already registered (e.g. via inventory), skip silently.
-            if self.by_mfa.contains_key(&key) {
-                continue;
-            }
-            let idx = self.entries.len() + self.ext.len();
-            let bif_ref = BifRef::new(idx as u32);
-            self.by_mfa.insert(key, bif_ref);
-            self.ext.push(ExtBifEntry {
-                module,
-                function,
-                arity,
-                cost,
-                // The runtime/test `extend` tuple API carries no DSL cost; a
-                // size-proportional cost is authored via `#[bif(cost = "...")]`
-                // and arrives through inventory, not `extend`.
-                cost_fn: None,
-                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-                func,
-            });
-        }
-    }
-
-    /// Extend the dispatch table with fully structured BIF entries.
-    ///
-    /// This is the metadata-preserving counterpart to the legacy five-tuple
-    /// [`Self::extend`] API. It has the same insert-or-skip behavior, but keeps
-    /// an entry's dynamic cost callback and cold cost metadata intact.
-    pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = ExtBifEntry>) {
+    /// Admitted inventory entries keep precedence. Later admitted duplicate
+    /// MFAs are skipped in iterator order. Capability-disabled entries reserve
+    /// a stable slot but remain absent from lookup, matching
+    /// [`Self::with_capabilities`].
+    pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
         for entry in entries {
             let key = (
                 entry.module.to_string(),
@@ -626,50 +554,48 @@ impl BifTable {
                 continue;
             }
             let idx = self.entries.len() + self.ext.len();
-            self.by_mfa.insert(key, BifRef::new(idx as u32));
+            let admitted = entry.capability.is_none_or(|tag| {
+                self.enabled_capabilities
+                    .iter()
+                    .any(|enabled| enabled == tag)
+            });
+            if admitted {
+                self.by_mfa.insert(key, BifRef::new(idx as u32));
+            }
             self.ext.push(entry);
         }
     }
 
     /// Extend the dispatch table with strict duplicate detection.
     ///
-    /// Like [`extend`] but panics if any entry's MFA is already registered.
-    /// Use this in test code that asserts no two crates claim the same MFA.
+    /// Like [`extend_entries`](Self::extend_entries) but panics if any entry's
+    /// MFA is already registered. Use this in test code that asserts no two
+    /// sources claim the same MFA.
     #[cfg(test)]
-    pub fn extend_strict(
-        &mut self,
-        entries: impl IntoIterator<
-            Item = (
-                &'static str, // module
-                &'static str, // function
-                u32,          // arity
-                u32,          // cost
-                BifFn,        // func
-            ),
-        >,
-    ) {
-        for (module, function, arity, cost, func) in entries {
+    pub fn extend_strict(&mut self, entries: impl IntoIterator<Item = BifRegistration>) {
+        for entry in entries {
             let idx = self.entries.len() + self.ext.len();
-            let key = (module.to_string(), function.to_string(), arity);
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
             let bif_ref = BifRef::new(idx as u32);
             if self.by_mfa.contains_key(&key) {
                 panic!(
-                    "duplicate BIF registration for {module}:{function}/{arity} at ext index {idx}",
+                    "duplicate BIF registration for {}:{}/{} at ext index {idx}",
+                    entry.module, entry.function, entry.arity,
                 );
             }
-            self.by_mfa.insert(key, bif_ref);
-            self.ext.push(ExtBifEntry {
-                module,
-                function,
-                arity,
-                cost,
-                // The runtime/test `extend` tuple API carries no DSL cost; a
-                // size-proportional cost is authored via `#[bif(cost = "...")]`
-                // and arrives through inventory, not `extend`.
-                cost_fn: None,
-                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-                func,
+            let admitted = entry.capability.is_none_or(|tag| {
+                self.enabled_capabilities
+                    .iter()
+                    .any(|enabled| enabled == tag)
             });
+            if admitted {
+                self.by_mfa.insert(key, bif_ref);
+            }
+            self.ext.push(entry);
         }
     }
 
@@ -685,7 +611,8 @@ impl BifTable {
     ///
     /// Returns `None` if the index is out of range. Only covers
     /// inventory-collected entries (indices 0..inventory_len). For ext entries
-    /// added via [`Self::extend`], use [`Self::entry_view`] which covers all indices.
+    /// added via [`Self::extend_entries`], use [`Self::entry_view`] which covers
+    /// all indices.
     pub fn entry(&self, bif: BifRef) -> Option<&BifEntry> {
         self.entries.get(bif.index() as usize)
     }
@@ -704,6 +631,9 @@ impl BifTable {
                 cost: e.cost,
                 cost_fn: e.cost_fn,
                 cost_metadata: e.cost_metadata,
+                capability: e.capability,
+                native_impl: e.native_impl,
+                origin: e.origin,
                 func: e.func,
             })
         } else {
@@ -716,6 +646,9 @@ impl BifTable {
                 cost: e.cost,
                 cost_fn: e.cost_fn,
                 cost_metadata: e.cost_metadata,
+                capability: e.capability,
+                native_impl: e.native_impl,
+                origin: e.origin,
                 func: e.func,
             })
         }
@@ -727,9 +660,9 @@ impl BifTable {
     /// shim call is wrapped in [`std::panic::catch_unwind`]: a panic inside a
     /// BIF body is converted to a catchable `error:rust_panic` exception
     /// rather than unwinding through the scheduler thread and crashing the
-    /// whole VM (every BEAM process dies with it). This matches the panic
-    /// isolation the `#[bif]` pool/JIT wrapper already performs (the same
-    /// `rust_panic` reason atom) and the OTP NIF-panic-isolation discipline
+    /// whole VM (every BEAM process dies with it). This matches the sibling
+    /// process-context dispatch path (the same `rust_panic` reason atom) and
+    /// the OTP NIF-panic-isolation discipline
     /// in `docs/stewardship/resilience.md`: a crashing process is normal BEAM
     /// behaviour, a crashing VM is a bug. Reachable via any dispatch path that
     /// can route a user `.beam` call into a panicking body -- e.g. a pdict
@@ -807,7 +740,7 @@ impl BifTable {
     /// slice, so the closure is `UnwindSafe` by construction (no interior
     /// mutability crosses the boundary). On a caught panic this yields
     /// `NativeOutcome::Except(error:rust_panic)` -- the same reason atom and
-    /// class the `#[bif]` pool wrapper produces -- so the interpreter's
+    /// class the process-context dispatch path produces -- so the interpreter's
     /// `Except` dispatch arm routes it through normal catch/try/exit handling.
     /// The process dies (or the user's `catch` handles it); the VM survives.
     fn dispatch_isolated(func: BifFn, args: &[Term]) -> dreamvm_error::NativeOutcome {
@@ -906,6 +839,12 @@ pub struct BifEntryView<'a> {
     pub cost_fn: Option<dreamvm_error::BifCostFn>,
     /// Cold authoring metadata for cost audit and calibration tooling.
     pub cost_metadata: dreamvm_error::BifCostMetadata,
+    /// Optional construction-time capability gate.
+    pub capability: Option<&'a str>,
+    /// Cargo package that emitted or owns the registration.
+    pub native_impl: &'a str,
+    /// Rust declaration or manual-registry provenance.
+    pub origin: &'a str,
     /// The BIF body function pointer.
     pub func: BifFn,
 }
@@ -1087,46 +1026,65 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // BifTable::extend: ext entries are reachable via lookup + entry_view
+    // Structured extensions are reachable via lookup + entry_view
     // -----------------------------------------------------------------------
 
     fn dummy_bif(args: &[Term]) -> dreamvm_error::NativeOutcome {
         dreamvm_error::NativeOutcome::Return(args.first().cloned().unwrap_or(Term::from(0i64)))
     }
 
+    fn test_registration(
+        module: &'static str,
+        function: &'static str,
+        arity: u32,
+        cost: u32,
+        func: BifFn,
+    ) -> BifRegistration {
+        BifRegistration::manual(
+            module,
+            function,
+            arity,
+            cost,
+            func,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
+        )
+    }
+
     #[test]
-    fn extend_registers_ext_entry_and_lookup_resolves_it() {
+    fn structured_extension_registers_entry_and_lookup_resolves_it() {
         // Adding a single fake BIF should make it findable by MFA.
         let mut table = BifTable::new();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         let bif_ref = table.lookup("lists", "reverse", 1);
         assert!(
             bif_ref.is_some(),
-            "lists:reverse/1 must resolve after extend()"
+            "lists:reverse/1 must resolve after structured extension"
         );
     }
 
     #[test]
-    fn extend_ext_index_is_past_inventory_entries() {
+    fn structured_extension_index_is_past_inventory_entries() {
         // Ext BifRef indices must not overlap with inventory-collected indices.
         let mut table = BifTable::new();
         let inventory_len = table.inventory_len();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         let bif_ref = table
             .lookup("lists", "reverse", 1)
-            .expect("must resolve after extend");
+            .expect("must resolve after structured extension");
         assert!(
             bif_ref.index() as usize >= inventory_len,
             "ext BifRef index {} must be >= inventory_len {}",
@@ -1138,13 +1096,13 @@ mod tests {
     #[test]
     fn entry_view_returns_correct_mfa_for_ext_entry() {
         let mut table = BifTable::new();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "maps",
             "get",
             2u32,
             3u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         let bif_ref = table
             .lookup("maps", "get", 2)
             .expect("maps:get/2 must resolve");
@@ -1158,8 +1116,11 @@ mod tests {
         assert_eq!(
             view.cost_metadata,
             dreamvm_error::BifCostMetadata::legacy(),
-            "the legacy five-tuple API has conservative explicit/descriptor/normal metadata",
+            "the complete manual descriptor keeps explicit/descriptor/normal metadata",
         );
+        assert_eq!(view.capability, None);
+        assert_eq!(view.native_impl, env!("CARGO_PKG_NAME"));
+        assert_eq!(view.origin, module_path!());
     }
 
     #[test]
@@ -1180,6 +1141,9 @@ mod tests {
             _ => panic!("entry view changed the inventory cost callback"),
         }
         assert_eq!(view.cost_metadata, registration.cost_metadata);
+        assert_eq!(view.capability, registration.capability);
+        assert_eq!(view.native_impl, registration.native_impl);
+        assert_eq!(view.origin, registration.origin);
         assert!(std::ptr::fn_addr_eq(view.func, registration.func));
     }
 
@@ -1194,7 +1158,7 @@ mod tests {
             dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndContinuation,
             dreamvm_error::BifSchedule::DirtyIo,
         );
-        table.extend_entries([ExtBifEntry {
+        table.extend_entries([BifRegistration {
             module: "metadata_test",
             function: "structured",
             arity: 1,
@@ -1202,6 +1166,39 @@ mod tests {
             cost_fn: Some(dynamic_test_cost),
             cost_metadata: metadata,
             func: dummy_bif,
+            capability: Some("metadata-test"),
+            native_impl: "metadata-test-crate",
+            origin: "metadata_test::structured",
+        }]);
+
+        assert!(
+            table.lookup("metadata_test", "structured", 1).is_none(),
+            "a disabled structured extension reserves a slot without becoming visible",
+        );
+        table.extend_entries([test_registration(
+            "metadata_test",
+            "structured",
+            1,
+            4,
+            dummy_bif,
+        )]);
+        assert!(
+            table.lookup("metadata_test", "structured", 1).is_some(),
+            "a capability-disabled row must not change admitted duplicate selection",
+        );
+
+        let mut table = BifTable::with_capabilities(&["metadata-test"]);
+        table.extend_entries([BifRegistration {
+            module: "metadata_test",
+            function: "structured",
+            arity: 1,
+            cost: 0,
+            cost_fn: Some(dynamic_test_cost),
+            cost_metadata: metadata,
+            func: dummy_bif,
+            capability: Some("metadata-test"),
+            native_impl: "metadata-test-crate",
+            origin: "metadata_test::structured",
         }]);
 
         let bif_ref = table
@@ -1209,6 +1206,9 @@ mod tests {
             .expect("structured extension resolves");
         let view = table.entry_view(bif_ref).expect("structured entry view");
         assert_eq!(view.cost_metadata, metadata);
+        assert_eq!(view.capability, Some("metadata-test"));
+        assert_eq!(view.native_impl, "metadata-test-crate");
+        assert_eq!(view.origin, "metadata_test::structured");
         assert!(view.cost_fn.is_some_and(|cost_fn| std::ptr::fn_addr_eq(
             cost_fn,
             dynamic_test_cost as dreamvm_error::BifCostFn
@@ -1226,13 +1226,13 @@ mod tests {
     #[test]
     fn dispatch_ext_entry_calls_registered_function() {
         let mut table = BifTable::new();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "lists",
             "last",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         let bif_ref = table
             .lookup("lists", "last", 1)
             .expect("lists:last/1 must resolve");
@@ -1264,13 +1264,13 @@ mod tests {
         // returns `Err(error:rust_panic)`, the test survives, and the
         // interpreter's `Err(exc)` arm crashes only the offending process.
         let mut table = BifTable::new();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "erlang",
             "dream_panicking_test_bif",
             0u32,
             1u32,
             panicking_bif as BifFn,
-        )));
+        )]);
         let bif_ref = table
             .lookup("erlang", "dream_panicking_test_bif", 0)
             .expect("the panicking test BIF must resolve after extend");
@@ -1289,7 +1289,7 @@ mod tests {
             dreamvm_term::ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "rust_panic",
-                "the isolated panic must raise error:rust_panic (same shape as the pool wrapper)"
+                "the isolated panic must raise error:rust_panic"
             ),
             other => panic!("expected an atom reason, got {other:?}"),
         }
@@ -1300,48 +1300,47 @@ mod tests {
     fn extend_strict_rejects_duplicate_mfa() {
         // extend_strict panics on duplicate MFA -- strict registration invariant.
         let mut table = BifTable::new();
-        table.extend_strict(std::iter::once((
+        table.extend_strict([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
-        table.extend_strict(std::iter::once((
+        )]);
+        table.extend_strict([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
     }
 
     #[test]
-    fn extend_skips_duplicate_mfa_silently() {
-        // extend() (the non-strict variant) silently skips already-registered
-        // MFAs. This is the expected behavior in build_bif_table() where some
-        // BIFs may be registered both via inventory and via the explicit extend.
+    fn structured_extension_skips_duplicate_mfa_silently() {
+        // The non-strict structured path silently skips already-registered
+        // MFAs. This is the aggregate-facade first-selected-wins behavior.
         let mut table = BifTable::new();
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         let len_after_first = table.total_len();
         // Second extend with same MFA should silently skip, not panic.
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "lists",
             "reverse",
             1u32,
             5u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         assert_eq!(
             table.total_len(),
             len_after_first,
-            "duplicate extend must not push an extra entry"
+            "duplicate structured extension must not push an extra entry"
         );
     }
 
@@ -1353,13 +1352,13 @@ mod tests {
             before > 0,
             "fresh BifTable must have inventory-collected entries from #[bif] in this crate"
         );
-        table.extend(std::iter::once((
+        table.extend_entries([test_registration(
             "crypto",
             "hash",
             2u32,
             10u32,
             dummy_bif as BifFn,
-        )));
+        )]);
         assert_eq!(
             table.total_len(),
             before + 1,

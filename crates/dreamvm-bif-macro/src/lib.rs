@@ -1,8 +1,8 @@
 //! Declare Rust functions that the DREAM runtime can call as BEAM BIFs.
 //!
-//! `#[bif]` generates typed argument conversion, return encoding, reduction
-//! accounting, dispatch wrappers, metadata, and inventory registration. The
-//! annotated body remains ordinary Rust and owns the BIF's behavior.
+//! `#[bif]` generates typed argument conversion, return encoding, a registry
+//! shim, cost callbacks, metadata, and inventory registration. The annotated
+//! body remains ordinary Rust and owns the BIF's behavior.
 //!
 //! # Example
 //!
@@ -49,7 +49,6 @@
 //!
 //! - `add_inner`, the original body and signature;
 //! - `add_cost`, which evaluates cost from raw `&Term` arguments;
-//! - `add_bif`, the fast `-> Term` wrapper when that entry shape applies;
 //! - `add_shim`, the `NativeOutcome` registry adapter;
 //! - `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY`, and the typed `ADD_BIF` descriptor;
 //! - an `inventory::submit!` registration.
@@ -59,24 +58,19 @@
 //! hidden from generated docs.
 //!
 //! Call `_inner` when BIFs in the same crate share an implementation. `_shim`
-//! is reserved for registry dispatch; direct calls skip the fast wrapper's
-//! reduction and panic handling. `cargo xtask check-shim-callers` enforces that
-//! boundary.
-//!
-//! The fast wrapper is generated for non-trapping normal and process-aware
-//! BIFs. Environment-aware, dirty, and full-outcome functions dispatch through
-//! their shim because their context or result cannot fit `-> Term`.
+//! is reserved for registry dispatch; direct calls bypass the dispatch table's
+//! reduction accounting and panic isolation. `cargo xtask check-shim-callers`
+//! enforces that boundary.
 //!
 //! # Reductions and failures
 //!
-//! Fast wrappers compute and charge cost from the raw BEAM arguments before
-//! decoding. Malformed arguments therefore still consume the declared cost,
-//! and `len(argN)` observes the original term. Fast wrappers turn a caught
-//! panic into `error:rust_panic`.
+//! The dispatch table evaluates the generated cost callback from raw BEAM
+//! arguments before invoking the shim. Malformed arguments therefore still
+//! consume the declared cost, and `len(argN)` observes the original term. The
+//! same dispatch chokepoint isolates panics as `error:rust_panic`.
 //!
 //! Registry shims prepare arguments and normalize returns, but do not charge
-//! reductions. The surrounding registry dispatch owns that part of the full
-//! call path. Dirty shims additionally translate a worker panic into
+//! reductions. Dirty shims additionally translate a worker panic into
 //! `error:rust_panic` because it completes after registry dispatch returns.
 //!
 //! # Consumer dependencies
@@ -136,8 +130,7 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 ///
 /// Annotates a Rust function to declare it as a BEAM BIF. The expansion
 /// introduces the renamed body (`<name>_inner`), cost function, registry shim,
-/// MFA metadata, inventory registration, and, where applicable, the
-/// monomorphized fast wrapper `<name>_bif<P: SchedulingPolicy>`.
+/// MFA metadata, and inventory registration.
 ///
 /// ## Required attributes
 ///
@@ -406,10 +399,8 @@ struct BifArgs {
     authoring_surface: AuthoringSurface,
     /// When `true`, the user function has `caller: &Pid` as its first
     /// parameter and `table: &mut ProcTable` as its last parameter,
-    /// sandwiching the normal Erlang-arity arguments. The generated wrapper
-    /// gains two extra parameters (`caller` and `table`) and passes them
-    /// through to the inner function. See the crate-level doc for the full
-    /// generated shape.
+    /// sandwiching the normal Erlang-arity arguments. The generated process
+    /// registry shim passes both through to the inner function.
     wants_process: bool,
     /// When `true`, the user function's first parameter is
     /// `env: &mut dyn dreamvm_bif_traits::EnvOps`. The remaining `arity`
@@ -1003,7 +994,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
 
     let orig_name = &user_fn.sig.ident;
     let inner_name = format_ident!("{}_inner", orig_name);
-    let wrapper_name = format_ident!("{}_bif", orig_name);
     let cost_fn_name = format_ident!("{}_cost", orig_name);
     let shim_name = format_ident!("{}_shim", orig_name);
 
@@ -1038,60 +1028,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value",
         ));
     }
-    // The fast entry (`bif_X_bif`, the monomorphized pool/JIT wrapper returning
-    // a bare `Term`) is emitted only for pure/non-trapping BIFs. A trapping/HO BIF
-    // (`is_bif_return`) cannot carry `Trap`/`ApplyFunCall` through a `-> Term`
-    // signature, so it dispatches through the full shim without a fast entry.
-    let wrapper_fn = if is_native_outcome || args.schedule.is_dirty() || args.wants_env {
-        // A dirty BIF returns `Trap` from its shim (like a trapping BIF), so it
-        // cannot carry the outcome through a bare-`Term` fast wrapper. No fast
-        // entry -- it always dispatches through the full shim.
-        //
-        // A `wants_env` BIF likewise has no fast entry: the pool/JIT wrapper's
-        // `-> Term` signature carries no `Env`, and the `Env` is exactly what
-        // the body needs. It always dispatches through the process-BIF table.
-        quote! {}
-    } else if args.wants_process {
-        let caller = caller_name
-            .as_ref()
-            .expect("wants_process guarantees caller_name is Some")
-            .clone();
-        let table = table_name
-            .as_ref()
-            .expect("wants_process guarantees table_name is Some")
-            .clone();
-        // Extract the concrete table type from the last parameter's type.
-        // We use all_param_types (not erlang_param_types) since the table is the
-        // last param in the full list.
-        let table_type = all_param_types
-            .last()
-            .expect("wants_process guarantees at least 2 params (caller + table)");
-        build_process_wrapper_fn(
-            &wrapper_name,
-            &inner_name,
-            &cost_fn_name,
-            &caller,
-            &erlang_param_names,
-            &erlang_param_types,
-            &table,
-            table_type,
-            arity,
-            is_result,
-            typed_return,
-        )
-    } else {
-        build_wrapper_fn(
-            &wrapper_name,
-            &inner_name,
-            &cost_fn_name,
-            &erlang_param_names,
-            &erlang_param_types,
-            arity,
-            is_result,
-            typed_return,
-        )
-    };
-
     // Metadata constants for the MFA triple. Useful for introspection.
     let module_str = args.module.to_token();
     let bif_name_str = &resolved_name;
@@ -1135,7 +1071,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     };
 
     // Per-registry shim: a thin `&[Term] -> NativeOutcome` (normal / dirty) or
-    // `(&Pid, &[Term], &mut TABLE) -> NativeOutcome` (wants_process) wrapper.
+    // `(&Pid, &[Term], &mut TABLE) -> NativeOutcome` (wants_process) adapter.
     // Used by the BIF registries so declarations and registry entries cannot
     // drift apart. A dirty BIF gets a distinct shim that
     // decodes owned args, offloads to the blocking pool, and returns a
@@ -1364,7 +1300,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         #inner_fn
         #cost_fn
         #cost_slice_fn
-        #wrapper_fn
         #shim_fn
         #metadata
         #declaration_submit
@@ -1387,7 +1322,8 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 
     // The inner fn is an implementation detail of the macro; mark it
     // doc-hidden so it doesn't surface as part of the crate's public API
-    // even when the user wrote `pub fn`. The wrapper is the public entry.
+    // even when the user wrote `pub fn`. Runtime entry is through the generated
+    // inventory shim and its complete descriptor.
     quote! {
         #(#attrs)*
         #[doc(hidden)]
@@ -1400,10 +1336,10 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 // Registry shim
 //
 // A thin `&[Term] -> Result<Term, Exception>` (or the `wants_process` triple)
-// wrapper used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY`. The wrapper asserts
+// adapter used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY`. The shim asserts
 // arity, prepares the declared arguments, and calls the inner function. It does
-// not charge reductions or catch panics; those live on the policy-aware
-// `bif_X_bif` wrapper for the dispatch-loop path.
+// not charge reductions or catch panics; the canonical dispatch table owns
+// accounting and panic isolation around the callback.
 // ---------------------------------------------------------------------------
 
 /// Decode synchronous BIF arguments according to their declared Rust types.
@@ -1871,7 +1807,7 @@ fn build_dirty_shim_fn(
     };
 
     // `error:rust_panic` for a panicking dirty closure (surfaced via Tokio's
-    // JoinError or the fallback task result), mirroring the pool wrapper's
+    // JoinError or the fallback task result), matching registry dispatch's
     // panic isolation. Inline: proc-macro crates cannot export runtime helpers.
     let rust_panic_exc = quote! {
         {
@@ -1910,7 +1846,7 @@ fn build_dirty_shim_fn(
             // Tokio supplies its blocking pool for either runtime flavor. The
             // no-runtime scheduler drive uses a bounded standard-worker pool
             // whose completion Future needs no reactor. An
-            // off-slot direct wrapper call remains synchronous because no
+            // off-slot direct shim call remains synchronous because no
             // scheduler exists to retain and resume a trap.
             if ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
                 let __blocking_pool = ::dreamvm_resources::blocking_pool::current();
@@ -2038,325 +1974,6 @@ fn build_cost_fn(
             #body
         }
     })
-}
-
-// ---------------------------------------------------------------------------
-// Wrapper function
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-fn build_wrapper_fn(
-    wrapper_name: &Ident,
-    inner_name: &Ident,
-    cost_fn_name: &Ident,
-    param_names: &[Ident],
-    param_types: &[&Type],
-    arity: u32,
-    is_result: bool,
-    typed_return: bool,
-) -> TokenStream2 {
-    let decode_error = quote! {
-        process.set_exception(::core::convert::Into::into(__e));
-        return ::dreamvm_term::Term::NON_VALUE;
-    };
-    let arg_decodes = build_sync_arg_decodes(param_names, param_types, &decode_error);
-    let cost_args: Vec<TokenStream2> = (0..arity as usize)
-        .map(|index| quote! { &args[#index] })
-        .collect();
-
-    // Panic-to-exception conversion, emitted inline.
-    //
-    // Rationale for inline vs helper call: proc-macro crates cannot export
-    // runtime types or functions. The generated code runs in the consumer
-    // crate's context which has the runtime deps. Emitting inline keeps the
-    // macro crate dep-free.
-    //
-    // Reason shape: fixed atom `rust_panic`. Using a OnceLock-cached atom
-    // avoids repeated allocation without requiring a static atom constructor.
-    //
-    // `erly_symbols::Atom::from_utf8` takes `&[u8]`; "rust_panic" is ASCII
-    // so this never fails.
-    let panic_to_exc = quote! {
-        {
-            use ::std::sync::OnceLock;
-            static RUST_PANIC_ATOM: OnceLock<::erly_symbols::Atom> = OnceLock::new();
-            let __atom = RUST_PANIC_ATOM.get_or_init(|| {
-                ::erly_symbols::Atom::from_utf8(b"rust_panic")
-                    .expect("rust_panic is a valid ASCII atom")
-            }).clone();
-            ::dreamvm_error::Exception::error(
-                ::dreamvm_term::Term::atom(__atom)
-            )
-        }
-    };
-
-    let call_and_convert = if is_result {
-        let call = if typed_return {
-            quote! {
-                #inner_name(#(#param_names),*)
-                    .map(::dreamvm_nif::encode_owned_to_term)
-            }
-        } else {
-            quote! { #inner_name(#(#param_names),*) }
-        };
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #call)
-            );
-            match __result {
-                Ok(Ok(__term)) => __term,
-                Ok(Err(exc)) => {
-                    process.set_exception(exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    } else {
-        let call = if typed_return {
-            quote! {
-                ::dreamvm_nif::encode_owned_to_term(#inner_name(#(#param_names),*))
-            }
-        } else {
-            quote! { #inner_name(#(#param_names),*) }
-        };
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #call)
-            );
-            match __result {
-                Ok(__term) => __term,
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    };
-
-    quote! {
-        /// Per-pool monomorphized BIF wrapper (generated by `#[bif]`).
-        ///
-        /// Extracts arguments from `args`, applies reduction cost scaled per
-        /// `P::COST_MULTIPLIER_NUMERATOR / P::COST_MULTIPLIER_DENOMINATOR`,
-        /// calls the inner function, isolates panics, and returns
-        /// `Term::NON_VALUE` with the exception recorded on `process` if
-        /// the inner function raises or panics.
-        ///
-        /// `P` must implement `::dreamvm_bif_traits::SchedulingPolicy`;
-        /// `Proc` must implement `::dreamvm_bif_traits::BifProcess`.
-        /// `dreamvm-interp::ProcessImpl<P>` satisfies both via blanket impls.
-        #[doc(hidden)]
-        #[inline]
-        pub fn #wrapper_name<P, Proc>(
-            process: &mut Proc,
-            args: &[::dreamvm_term::Term],
-        ) -> ::dreamvm_term::Term
-        where
-            P: ::dreamvm_bif_traits::SchedulingPolicy,
-            Proc: ::dreamvm_bif_traits::BifProcess,
-        {
-            debug_assert_eq!(
-                args.len(),
-                #arity as usize,
-                "BIF {} called with wrong argument count",
-                stringify!(#wrapper_name),
-            );
-            let __raw_cost: u32 = #cost_fn_name(#(#cost_args),*);
-            // Scale the raw cost by the pool's multiplier constants. For
-            // LatencyPolicy (1/1) this folds to a no-op; for ThroughputPolicy
-            // (1/10) the division reduces yield frequency. checked_div guards
-            // CooperativePolicy (DENOMINATOR = 1, NUMERATOR = 0) which
-            // evaluates to 0 via saturating_mul, not a divide-by-zero.
-            let __cost: u32 = __raw_cost
-                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                .unwrap_or(0);
-            process.charge_reductions(__cost);
-
-            #(#arg_decodes)*
-            #call_and_convert
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Process-aware wrapper function (`wants_process = true`)
-// ---------------------------------------------------------------------------
-
-/// Build the wrapper for a BIF that needs access to the calling process and
-/// the process table.
-///
-/// The generated signature is:
-/// ```text
-/// pub fn bif_foo_bif<P, Proc>(
-///     process: &mut Proc,
-///     caller: &::dreamvm_term::Pid,
-///     table: &mut <user_table_type>,
-///     args: &[::dreamvm_term::Term],
-/// ) -> ::dreamvm_term::Term
-/// where
-///     P: ::dreamvm_bif_traits::SchedulingPolicy,
-///     Proc: ::dreamvm_bif_traits::BifProcess,
-/// ```
-///
-/// `table_type` is the concrete type extracted from the user's last
-/// parameter. Using a concrete type avoids the `ProcTable: ?Sized` generic
-/// that would prevent the inner function (which uses the concrete type) from
-/// being called -- Rust cannot unify a generic `ProcTable` at the wrapper's
-/// call boundary with a concrete type in the inner function's signature. The
-/// concrete type is typically `dreamvm_process::ProcessTable`; a stub concrete
-/// type is useful in compile-pass tests.
-///
-/// This also avoids introducing a `dreamvm-process` dependency into
-/// `dreamvm-bif-traits` (layer 5; `dreamvm-process` is layer 6): the macro
-/// emits the type name as a token, not as a trait bound, so no import is
-/// needed in the traits crate.
-///
-/// The inner function is called with `(caller, arg0, ..., argN, table)`. The
-/// Erlang arguments come from `args[0..arity]`; `caller` and `table` pass
-/// through from the wrapper's own parameters.
-#[allow(clippy::too_many_arguments)]
-fn build_process_wrapper_fn(
-    wrapper_name: &Ident,
-    inner_name: &Ident,
-    cost_fn_name: &Ident,
-    caller_name: &Ident,
-    erlang_param_names: &[Ident],
-    erlang_param_types: &[&Type],
-    table_name: &Ident,
-    table_type: &Type,
-    arity: u32,
-    is_result: bool,
-    typed_return: bool,
-) -> TokenStream2 {
-    let decode_error = quote! {
-        process.set_exception(::core::convert::Into::into(__e));
-        return ::dreamvm_term::Term::NON_VALUE;
-    };
-    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
-    let cost_args: Vec<TokenStream2> = (0..arity as usize)
-        .map(|index| quote! { &args[#index] })
-        .collect();
-
-    // Inline panic-to-exception conversion (same as the normal wrapper).
-    let panic_to_exc = quote! {
-        {
-            use ::std::sync::OnceLock;
-            static RUST_PANIC_ATOM: OnceLock<::erly_symbols::Atom> = OnceLock::new();
-            let __atom = RUST_PANIC_ATOM.get_or_init(|| {
-                ::erly_symbols::Atom::from_utf8(b"rust_panic")
-                    .expect("rust_panic is a valid ASCII atom")
-            }).clone();
-            ::dreamvm_error::Exception::error(
-                ::dreamvm_term::Term::atom(__atom)
-            )
-        }
-    };
-
-    // The inner function call includes caller and table alongside Erlang args.
-    // Signature: fn bif_foo_inner(caller, arg0, ..., argN, table) -> ...
-    let inner_call_args = {
-        let mut v: Vec<TokenStream2> = Vec::new();
-        v.push(quote! { #caller_name });
-        for name in erlang_param_names {
-            v.push(quote! { #name });
-        }
-        v.push(quote! { #table_name });
-        v
-    };
-
-    let call_and_convert = if is_result {
-        let call = if typed_return {
-            quote! {
-                #inner_name(#(#inner_call_args),*)
-                    .map(::dreamvm_nif::encode_owned_to_term)
-            }
-        } else {
-            quote! { #inner_name(#(#inner_call_args),*) }
-        };
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #call)
-            );
-            match __result {
-                Ok(Ok(__term)) => __term,
-                Ok(Err(exc)) => {
-                    process.set_exception(exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    } else {
-        let call = if typed_return {
-            quote! {
-                ::dreamvm_nif::encode_owned_to_term(#inner_name(#(#inner_call_args),*))
-            }
-        } else {
-            quote! { #inner_name(#(#inner_call_args),*) }
-        };
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #call)
-            );
-            match __result {
-                Ok(__term) => __term,
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    };
-
-    quote! {
-        /// Per-pool monomorphized process-aware BIF wrapper (generated by `#[bif(wants_process = true)]`).
-        ///
-        /// Extracts Erlang arguments from `args`, applies reduction cost, passes
-        /// `caller` and `table` through to the inner function, isolates panics,
-        /// and returns `Term::NON_VALUE` with the exception recorded on `process`
-        /// if the inner function raises or panics.
-        ///
-        /// `P: SchedulingPolicy`, `Proc: BifProcess` are from `dreamvm-bif-traits`.
-        /// The `table` parameter type matches the user's declared last-parameter
-        /// type exactly (concrete, not generic), so the call to the inner function
-        /// type-checks without a generic `ProcTable` parameter on the wrapper.
-        #[doc(hidden)]
-        #[inline]
-        pub fn #wrapper_name<P, Proc>(
-            process: &mut Proc,
-            #caller_name: &::dreamvm_term::Pid,
-            #table_name: #table_type,
-            args: &[::dreamvm_term::Term],
-        ) -> ::dreamvm_term::Term
-        where
-            P: ::dreamvm_bif_traits::SchedulingPolicy,
-            Proc: ::dreamvm_bif_traits::BifProcess,
-        {
-            debug_assert_eq!(
-                args.len(),
-                #arity as usize,
-                "process-aware BIF {} called with wrong argument count",
-                stringify!(#wrapper_name),
-            );
-            let __raw_cost: u32 = #cost_fn_name(#(#cost_args),*);
-            let __cost: u32 = __raw_cost
-                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                .unwrap_or(0);
-            process.charge_reductions(__cost);
-
-            #(#arg_decodes)*
-            #call_and_convert
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

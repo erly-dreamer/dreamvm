@@ -92,12 +92,15 @@ fn await_bif(args: &[Term]) -> NativeOutcome {
 
 fn bif_table() -> BifTable {
     let mut table = BifTable::new();
-    table.extend(std::iter::once((
+    table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
         "test_await",
         "await",
         3u32,
         1u32,
         await_bif as BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )));
     table
 }

@@ -7,7 +7,7 @@
 //!
 //! - owned-argument decode via `dreamvm_nif::Decode` (`Bytes`, `i64`);
 //! - the trailing `token: CancelToken` passed into the inner function;
-//! - omission of the fast `_bif` wrapper because a dirty BIF may trap;
+//! - the trapping registry-shim signature used by dirty BIFs;
 //! - the shim's `fn(&[Term]) -> NativeOutcome` signature;
 //! - direct execution on the off-scheduler path without a Tokio runtime.
 //!

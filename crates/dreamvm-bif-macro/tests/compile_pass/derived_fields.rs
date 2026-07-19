@@ -2,7 +2,7 @@
 //!
 //! `module` stays required; `name`, `arity`, and `cost` are optional. This
 //! fixture pins that every combination expands to the same generated surface
-//! (wrapper, shim, `<FN>_ARITY`/`<FN>_NAME` constants) as the fully-spelled
+//! (shim, `<FN>_ARITY`/`<FN>_NAME` constants) as the fully-spelled
 //! form -- the derivation is compile-time sugar over the existing `#[bif]`.
 //!
 //!   - fully terse: `#[bif(module = "...")]` -- name from the fn ident, arity
@@ -13,46 +13,8 @@
 //!     resolves against the same arity the signature implies.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
-
-// ---------------------------------------------------------------------------
-// Stubs (mirror non_process.rs)
-// ---------------------------------------------------------------------------
-
-struct TestPolicy;
-
-impl SchedulingPolicy for TestPolicy {
-    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
-    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
-}
-
-struct TestProcess {
-    exception: Option<Exception>,
-    fcalls: i32,
-}
-
-impl BifProcess for TestProcess {
-    type Ctx<'a> = ();
-
-    fn set_exception(&mut self, exc: Exception) {
-        self.exception = Some(exc);
-    }
-
-    fn charge_reductions(&mut self, cost: u32) {
-        self.fcalls -= cost as i32;
-    }
-
-    fn apply_fun(
-        &mut self,
-        _fun_term: &Term,
-        _args: &[Term],
-        _ctx: Option<&mut ()>,
-    ) -> Result<Term, Exception> {
-        Err(Exception::error(Term::int(0)))
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Derived-field BIF definitions
@@ -94,16 +56,11 @@ fn reverse(list: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    let mut proc = TestProcess {
-        exception: None,
-        fcalls: 2000,
-    };
-
-    let _ = add_bif::<TestPolicy, _>(&mut proc, &[Term::int(2), Term::int(3)]);
-    let _ = noop_bif::<TestPolicy, _>(&mut proc, &[]);
-    let _ = plus_bif::<TestPolicy, _>(&mut proc, &[Term::int(2), Term::int(3)]);
-    let _ = echo_bif::<TestPolicy, _>(&mut proc, &[Term::int(7)]);
-    let _ = reverse_bif::<TestPolicy, _>(&mut proc, &[Term::nil()]);
+    let _ = add_shim(&[Term::int(2), Term::int(3)]);
+    let _ = noop_shim(&[]);
+    let _ = plus_shim(&[Term::int(2), Term::int(3)]);
+    let _ = echo_shim(&[Term::int(7)]);
+    let _ = reverse_shim(&[Term::nil()]);
 
     // Derived metadata is still emitted and auditable.
     assert_eq!(ADD_ARITY, 2);

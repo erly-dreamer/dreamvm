@@ -107,12 +107,15 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
 
     let atoms = AtomTable::default();
     let mut bifs = BifTable::new();
-    bifs.extend([(
+    bifs.extend_entries([dreamvm_error::BifRegistration::manual(
         "shutdown_pending_work",
         "record",
         0,
         1,
         record_pending_work as dreamvm_error::BifFn,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
     )]);
     let (module, function) = pending_work_module(&atoms, &bifs);
     let scheduler = Scheduler::new(atoms, bifs);

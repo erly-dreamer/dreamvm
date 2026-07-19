@@ -1,7 +1,7 @@
 //! BIF registry for `dreamvm-bif-zstd`.
 //!
 //! Mirrors `dreamvm-bif-crypto::dispatch`: a static [`BIF_REGISTRY`] slice the
-//! top-level `dreamvm::build_bif_table` explicitly `extend()`s into the merged
+//! top-level `dreamvm::build_bif_table` explicitly extends into the merged
 //! dispatch table. The `#[bif]` macro also emits an `inventory::submit!` for
 //! each BIF, so `BifTable::new()` picks them up when the crate is linked; the
 //! explicit extend defeats linker dead-stripping (nothing else references this

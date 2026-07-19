@@ -1060,6 +1060,39 @@ pub struct BifRegistration {
     pub origin: &'static str,
 }
 
+impl BifRegistration {
+    /// Construct a complete descriptor for a hand-written registration.
+    ///
+    /// Manual callers must state the cost metadata and both provenance fields;
+    /// only the absence of a dynamic cost callback and capability gate is
+    /// implicit. Macro-authored declarations use their generated inventory
+    /// descriptor instead.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn manual(
+        module: &'static str,
+        function: &'static str,
+        arity: u32,
+        cost: u32,
+        func: BifFn,
+        cost_metadata: BifCostMetadata,
+        native_impl: &'static str,
+        origin: &'static str,
+    ) -> Self {
+        Self {
+            module,
+            function,
+            arity,
+            cost,
+            cost_fn: None,
+            func,
+            cost_metadata,
+            capability: None,
+            native_impl,
+            origin,
+        }
+    }
+}
+
 inventory::collect!(BifRegistration);
 
 /// Provenance of a BIF's static [`cost`](BifRegistration::cost), recorded by
@@ -1204,7 +1237,8 @@ impl BifCostMetadata {
         Self::new(CostOrigin::Default, charge_owner, schedule)
     }
 
-    /// Conservative metadata for the legacy five-tuple registration API.
+    /// Conservative metadata for hand-written registrations whose original
+    /// cost spelling is unavailable.
     pub const fn legacy() -> Self {
         Self::explicit(
             ReductionChargeOwner::DispatchDescriptor,

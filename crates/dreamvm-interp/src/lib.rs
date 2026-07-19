@@ -43821,12 +43821,15 @@ mod tests {
         let atom_table = make_atom_table();
         let mut bif_table = BifTable::new();
         const HEAVY_COST: u32 = 137;
-        bif_table.extend(std::iter::once((
+        bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
             "costtest",
             "heavy",
             0u32,
             HEAVY_COST,
             bif_returns_ok as dreamvm_bif_erlang::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
         )));
 
         let mod_idx = atom_table.intern("k3mod").unwrap();
@@ -47059,12 +47062,15 @@ mod tests {
         // Register a trapping BIF and grab its BifRef (the index lower() would
         // bake into the NifStartBifIntercept instruction at IR-lowering time).
         let mut bif_table = BifTable::new();
-        bif_table.extend([(
+        bif_table.extend_entries([dreamvm_error::BifRegistration::manual(
             "nif_trap_test",
             "read_nif",
             1u32,
             1u32,
             trapping_test_bif as dreamvm_error::BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
         )]);
         let bif = bif_table
             .lookup("nif_trap_test", "read_nif", 1)

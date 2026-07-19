@@ -4,12 +4,9 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-The traits the `#[bif]` macro (in `dreamvm-bif-macro`) emits
-generated wrapper code against. Decouples the macro from any
-specific runtime crate so `dreamvm-bif-erlang` (layer 6) can host
-BIFs decorated with `#[bif]` without depending on `dreamvm-interp`
-(layer 7) -- which would be a layer violation and a cycle, since
-`dreamvm-interp` already depends on `dreamvm-bif-erlang`.
+Shared traits for process-aware BIFs, generated environment shims, and
+higher-order callbacks. They decouple lower-layer native code from
+`dreamvm-interp` (layer 7), avoiding layer inversions and dependency cycles.
 
 Tiny crate by design: three traits, no concrete runtime
 implementations (the only executable code is `BifProcess`'s
@@ -21,26 +18,14 @@ Concrete impls live in the runtime crates that consume them
 
 ## Design background
 
-The `#[bif]` macro generates a per-pool monomorphized wrapper
-function. The wrapper needs:
+Process-aware native code needs a process type for higher-order calls,
+exceptions, reductions, and process effects, while the BIF crates cannot
+depend upward on the interpreter that implements those operations. The shared
+`BifProcess` contract keeps that dependency pointed downward.
 
-- A type for the process the BIF runs on, so it can call
-  `set_exception(...)` and `charge_reductions(...)`.
-- A `SchedulingPolicy` parameter so the per-pool cost-scaling
-  constants (`COST_MULTIPLIER_NUMERATOR` / `_DENOMINATOR`) const-fold
-  into the body.
-
-If the macro emits absolute paths (`::dreamvm_interp::ProcessImpl
-<P>`, `::dreamvm_interp::SchedulingPolicy`), every consumer crate
-that wears `#[bif]` becomes a runtime dependent of `dreamvm-interp`.
-For `dreamvm-bif-erlang` (layer 6 depending on layer 7) that is
-cycle + layer violation; for third-party NIF crates the same
-applies.
-
-The fix: the macro emits trait bounds against the traits hosted in
-this crate. Consumer crates depend on `dreamvm-bif-traits` (layer 5)
-only. Runtime crates implement the traits and re-export their
-concrete types.
+The generated stateless BIF path does not use a second policy-aware wrapper.
+Its complete registration descriptor and callback flow through the canonical
+dispatch table, which evaluates costs and isolates panics in one place.
 
 ## Scope
 
@@ -100,11 +85,10 @@ here (layer 5) so `dreamvm-process` (layer 6) can hold an
 same-layer dep that the layer rule forbids);
 `dreamvm-bif-erlang::ExportRegistry` is the concrete impl.
 
-`BifProcess` is the per-call hook surface the macro-generated wrapper
-invokes around the user body: `charge_reductions` runs *before* the
-body (after argument extraction), `set_exception` runs *after* the
-body on the error path, and `apply_fun` / `setup_closure_entry` are
-called by higher-order BIF bodies during their own execution.
+`BifProcess` is the per-call hook surface used by process-aware and
+higher-order BIF bodies. `apply_fun` / `setup_closure_entry` re-enter BEAM code;
+the other methods expose process effects and accounting to those lower-layer
+callers.
 `SchedulingPolicy` mirrors the same-named trait in `dreamvm-interp`
 (which provides a blanket impl); the duplication exists so the macro
 doesn't need to reach into `dreamvm-interp`.
@@ -153,8 +137,8 @@ at its single call site where the concrete `P` is known.
 
 `Env<'e, 'a, Proc: BifProcess>` (`src/env.rs`) is the native-BIF call context
 of the NIF-1 boundary (ADR 0025). It is a plain forwarder over
-`(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid)` -- the exact
-parts a `#[bif(wants_process = true)]` wrapper already holds -- and exposes:
+`(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid)` -- the process
+context parts used by the native dispatch path -- and exposes:
 reduction charging (`charge`), exception recording (`set_exception`),
 self-identity (`self_pid`, read from the stored `caller`), the yield check
 (`should_yield`), `apply` (re-enter dispatch for a user fun, the
@@ -167,16 +151,15 @@ at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
 `ProcessTable` or call `.deliver_send`. Only `dreamvm-interp` (which sets
 `Ctx = ProcessBifCtx`) can drive a verb; it overrides each one to route through
 `ctx.table` using the process's own `self.pid` as caller. Every verb has a
-default (`Ok(())` / `false` / `None` / no-op) so the ~10 non-interpreter
-`BifProcess` stubs (test mocks, the macro compile-pass fixtures) keep compiling
-untouched. This is the same layering trick as the F.3 GAT: layer 5 names the
+default (`Ok(())` / `false` / `None` / no-op) so non-interpreter test mocks keep
+compiling untouched. This is the same layering trick as the F.3 GAT: layer 5 names the
 layer-7 effect surface through the trait without a layer inversion. The shape
 was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
 two-lifetime `apply` split) before it shipped here.
 
 Zero-added-cost: `Env` is two references + a `Pid`; `new` is a field move the
-optimizer erases; every method is `#[inline]`. Pure BIFs construct no `Env`
-(the macro selects the fast entry statically). Term construction is ambient (no
+optimizer erases; every method is `#[inline]`. Pure BIFs construct no `Env`.
+Term construction is ambient (no
 `heap()` method). The whole surface is DORMANT until NIF-2+ consumers build an
 `Env`; the interp routing is covered by the wiring test
 `env_verbs_route_through_process_impl_into_the_table` in `dreamvm-interp`.
@@ -231,7 +214,7 @@ the host-runtime registration adapter owns that policy.
   with the same reasoning, so they land together against one design.
 
   The trait's current cost surface (`SchedulingPolicy::COST_MULTIPLIER_*`
-  plus the single `charge_reductions(cost)` the macro emits) intentionally
+  plus the single `charge_reductions(cost)` hook) intentionally
   does NOT model the following OTP semantics. They are the design surface
   of the deferred sub-project and are recorded here so the future work
   starts from a settled target rather than re-deriving it:
@@ -239,10 +222,9 @@ the host-runtime registration adapter owns that policy.
   - **Pre-charge, not post-charge.** C BEAM charges the body-BIF base
     reduction BEFORE invoking the body: `c_p->fcalls = FCALLS - 1`
     executes ahead of `result = (*bf)(...)` on every path, including the
-    error and trap paths. DREAM's macro emits `charge_reductions(__cost)`
-    after argument extraction but the *base* call cost is not separated
-    from the per-BIF variable cost, and the ordering relative to the body
-    is not the pre-charge OTP performs. The observable divergence is at
+    error and trap paths. DREAM's dispatch path charges descriptor cost before
+    the body, but the *base* call cost is not separated from the per-BIF
+    variable cost. The observable divergence is at
     the last-reduction boundary (whether the BIF runs or context-switches
     first). OTP source: `erts/emulator/beam/emu/bif_instrs.tab:227-246`
     (`c_p->fcalls = FCALLS - 1;` before the call); `erts/emulator/beam/
@@ -258,7 +240,7 @@ the host-runtime registration adapter owns that policy.
     The trait currently has no `is_guard` flag and no base-cost hook; the
     intended shape is a `charge_bif_call_base(is_guard: bool)` method that
     is a no-op for guard and decrements one for body, called at the
-    dispatch site (not inside the macro wrapper, which cannot know which
+    dispatch site (not inside the generated shim, which cannot know which
     opcode reached it). OTP source: `erts/emulator/beam/emu/
     bif_instrs.tab:34-61` (guard, `c_p->fcalls = FCALLS`, no decrement)
     vs `:246` (body, `FCALLS - 1`); per-call decrement in
@@ -276,8 +258,7 @@ the host-runtime registration adapter owns that policy.
     bif_instrs.tab:34-61`; `erts/emulator/beam/erl_vm.h:53`
     (`CONTEXT_REDS 4000`, the reduction budget the scaling targets).
 
-  - **No yield/trap return convention.** `BifProcess::apply_fun` (and the
-    macro wrapper's `Term`/`NON_VALUE` convention) has no channel for a
+  - **No yield/trap return convention.** `BifProcess::apply_fun` has no channel for a
     BIF to yield or trap back to Erlang mid-execution. C BEAM long-running
     BIFs trap by setting `freason = TRAP` and returning `THE_NON_VALUE`;
     the dispatch loop tests for the trap bit after the call and reschedules
@@ -322,9 +303,8 @@ Trait crates with no implementations have minimal test surface. The
 real coverage is via consumers (`dreamvm-interp` impl + `dreamvm-bif-erlang`
 applications) and the macro's compile-pass test in
 `dreamvm-bif-macro/tests/compile_pass/wants_process.rs` (run by
-`dreamvm-bif-macro/tests/macro_tests.rs`), which exercises the
-generated wrappers against stub `BifProcess` / `SchedulingPolicy`
-impls.
+`dreamvm-bif-macro/tests/macro_tests.rs`), which exercises the generated
+process-aware shim against the concrete process-table signature.
 
 ## Runtime stance
 
@@ -347,8 +327,8 @@ v0.2 ship criteria:
 - Traits defined with the shape above (`ExportLookup`, `BifProcess`,
   `SchedulingPolicy`).
 - `dreamvm-interp::ProcessImpl<P>` impls `BifProcess` (lands with B3a).
-- `dreamvm-bif-erlang` BIFs wear real `#[bif]` and produce wrappers
-  that compile against the trait bounds (lands with B3b).
+- `dreamvm-bif-erlang` BIFs wear real `#[bif]` and their process-aware paths
+  compile against the trait bounds (lands with B3b).
 - `cargo xtask check-layers` clean.
 - BIF differential oracle (`crates/dreamvm-bif-erlang/tests/oracles/
   bif_oracle.toml`) passes with no value drift.

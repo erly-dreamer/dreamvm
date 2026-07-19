@@ -162,20 +162,26 @@ fn awaiting_spawn_target(args: &[Term]) -> NativeOutcome {
 
 fn continuation_bifs() -> BifTable {
     let mut table = BifTable::new();
-    table.extend([
-        (
+    table.extend_entries([
+        dreamvm_error::BifRegistration::manual(
             "test_spawn_target",
             "trap",
             0,
             1,
             trapping_spawn_target as BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
         ),
-        (
+        dreamvm_error::BifRegistration::manual(
             "test_spawn_target",
             "await",
             1,
             1,
             awaiting_spawn_target as BifFn,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
         ),
     ]);
     table
