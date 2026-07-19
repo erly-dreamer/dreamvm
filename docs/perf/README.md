@@ -45,6 +45,9 @@ Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
+The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
+records a bounded future use of deterministic AOT artifacts for offline
+inspection; AOT itself remains paused and unavailable.
 
 ## Record an experiment
 
@@ -92,3 +95,6 @@ The durable implementation queue belongs in
   counter setup.
 - [native-cost-calibration.md](native-cost-calibration.md): checked advisory
   instruction evidence for eligible linked native functions.
+- [experiments/aot-jit-codegen-comparison.md](experiments/aot-jit-codegen-comparison.md):
+  provenance and stop conditions for a future offline AOT/live-JIT codegen
+  comparison.

@@ -42,6 +42,12 @@ consumer, runtime AOT registry, or AOT product.
 The AOT program is paused at this boundary. The phases below remain open and
 deferred; the pause does not mark them complete.
 
+If object emission later resumes and completes, the
+[AOT/JIT code-generation experiment note](../perf/experiments/aot-jit-codegen-comparison.md)
+defines a bounded maintainer use for deterministic artifacts as an offline
+introspection surface. That note does not reopen this program or make AOT
+available.
+
 ## Work after reopening
 
 1. Define canonical emission recipes for every admitted definition family,
