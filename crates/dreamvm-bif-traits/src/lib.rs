@@ -347,6 +347,40 @@ pub trait BifProcess {
             .map_err(|_| Exception::system_limit_no_interner())
     }
 
+    /// Intern a Latin-1 atom through the executing VM's atom policy.
+    ///
+    /// This is the byte-oriented counterpart to [`Self::intern_atom`]. A real
+    /// runtime overrides it so the resulting identity is admitted by the
+    /// VM-owned atom table. The fallback preserves Latin-1 decoding and the
+    /// 255-codepoint atom-name limit for lightweight test processes.
+    fn intern_atom_latin1(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        bytes: &[u8],
+    ) -> Result<Atom, Exception> {
+        Atom::from_latin1(bytes).map_err(|_| Exception::system_limit_no_interner())
+    }
+
+    /// Look up a Latin-1 atom without inserting it.
+    ///
+    /// The default has no atom table and therefore reports no existing atom.
+    fn existing_atom_latin1(&mut self, _ctx: &mut Self::Ctx<'_>, _bytes: &[u8]) -> Option<Atom> {
+        None
+    }
+
+    /// Normalize `pid` when it belongs to this VM, or reject a remote pid.
+    ///
+    /// Local ownership is runtime state: a stub cannot infer it from the pid's
+    /// shape and therefore rejects every value by default.
+    fn canonical_local_pid(&mut self, _ctx: &mut Self::Ctx<'_>, _pid: &Pid) -> Option<Pid> {
+        None
+    }
+
+    /// Whether `pid` is a live local process as observed by the caller.
+    fn is_process_alive(&mut self, _ctx: &mut Self::Ctx<'_>, _pid: &Pid) -> bool {
+        false
+    }
+
     /// Register `name` for `pid` in the node-global name registry (the
     /// substrate op backing [`Env::register`]). Default `Ok(())` for stubs
     /// with no registry; `ProcessImpl<P>` routes to `ProcessTable`, enforcing

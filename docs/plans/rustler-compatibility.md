@@ -54,14 +54,19 @@ evidence attached to every Rustler row.
   cursor laws while treating pair order as upstream-unspecified.
 - [x] Ship `schedule::consume_timeslice` with checked normal-call accounting and
   dirty-call no-op semantics matching the upstream boundary.
-- [ ] Complete the remaining `Env` verbs and their capability model, including
-  reference creation, liveness, name lookup, send, and ETF conversion.
+- [ ] Complete the remaining `Env` verbs and their capability model. Caller
+  pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
+  atom text conversion, and `error_tuple` are shipped; reference creation,
+  name lookup, send, and ETF conversion remain.
 - [ ] Support dirty NIF arguments and results that require call-scoped terms,
   custom codecs, or term-producing `Env` operations without making scheduler
   threads or VM state unsound.
 - [ ] Finish the representation-partial `Atom`, `Binary`, `LocalPid`, and
-  `Reference` contracts, including any exact trait promises that remain
-  compatible with DREAM's canonical identity model.
+  `Reference` contracts. The safe normal-Env Atom/LocalPid slice is shipped;
+  their upstream `Copy` promises are explicit permanent representation
+  boundaries. `LocalPid` still needs a VM-domain token before cross-VM retained
+  values can be re-encoded safely; other exact traits and helpers remain
+  itemized in the ledger.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
   surface and `SerdeTerm`, with feature-unified consumer coverage.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module

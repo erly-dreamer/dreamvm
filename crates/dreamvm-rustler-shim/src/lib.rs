@@ -33,8 +33,9 @@
 //! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling plus the matching
 //! [`SchedulerFlags`] values; Rustler's safe root and `types` aliases/module
 //! paths for those shipped items; and the first bounded call-scoped [`Env`]
-//! operation,
-//! [`schedule::consume_timeslice`]. [`MapIterator`] provides call-scoped,
+//! operations: [`schedule::consume_timeslice`], process identity and liveness,
+//! Latin-1 atom creation/lookup, and [`Env::error_tuple`]. [`MapIterator`]
+//! provides call-scoped,
 //! double-ended map traversal; pair order is not portable between runtimes,
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
 //! documents its own representation and compatibility details. There is no blanket
@@ -52,9 +53,12 @@
 //! callback; false, panic, or registration failure vetoes the load. This is
 //! registration only: `ResourceArc`, resource codecs, destructor/down
 //! execution, monitoring, and resource-backed binaries are unfinished.
-//! General `Env` term/message/reference operations are also unfinished. The
-//! normal-call arena supports the documented safe term helpers, but does not
-//! imply dirty-term support or other `Env` verbs.
+//! General `Env` message/reference operations are still unfinished. The
+//! process and atom operations above are available only in an ordinary NIF
+//! call; initialization and dirty environments fail loudly rather than
+//! fabricating process state. The normal-call arena supports the documented
+//! safe term helpers, but does not imply dirty-term support or other `Env`
+//! verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -206,6 +210,18 @@ impl<'call> Term<'call> {
         Decoder::decode(self)
     }
 
+    /// Return this atom term's Unicode string representation.
+    ///
+    /// Atom identities are stored canonically as UTF-8 even when they were
+    /// created through Rustler's Latin-1 constructors. A non-atom term is
+    /// [`Error::BadArg`], matching Rustler 0.37.
+    pub fn atom_to_string(&self) -> NifResult<String> {
+        match self.raw().view() {
+            dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
+            _ => Err(Error::BadArg),
+        }
+    }
+
     #[inline]
     fn in_call_env<'other>(&self, env: Env<'other>) -> Term<'other> {
         let scope = env
@@ -247,6 +263,7 @@ impl<'call> Term<'call> {
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
     registration: Option<&'call dyn RegistrationCapability>,
+    process: Option<&'call dyn ProcessCapability>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
@@ -266,10 +283,43 @@ impl<'other> PartialEq<Env<'other>> for Env<'_> {
 
 impl Eq for Env<'_> {}
 
-impl Env<'_> {
+impl<'call> Env<'call> {
     #[inline]
     fn consume_timeslice(self, percent: i32) -> bool {
         self.timeslice.consume_timeslice(percent)
+    }
+
+    #[inline]
+    fn process_capability(self) -> &'call dyn ProcessCapability {
+        self.process
+            .expect("Rustler process Env operation requires an ordinary process NIF call")
+    }
+
+    #[inline]
+    fn canonical_local_pid(self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.process_capability().canonical_local_pid(pid)
+    }
+
+    #[inline]
+    fn is_process_alive(self, pid: &erly_symbols::Pid) -> bool {
+        self.process_capability().is_process_alive(pid)
+    }
+
+    /// Return the pid of the process executing this ordinary NIF call.
+    ///
+    /// This operation is unavailable in load and dirty environments, which do
+    /// not carry a calling process. Calling it there panics at the shim
+    /// boundary instead of fabricating an identity.
+    #[inline]
+    pub fn pid(self) -> LocalPid {
+        LocalPid(self.process_capability().pid())
+    }
+
+    /// Build Rustler's conventional `{error, reason}` return tuple.
+    #[inline]
+    pub fn error_tuple(self, reason: impl Encoder) -> Term<'call> {
+        let error = Atom::from_name("error").expect("the static error atom is valid");
+        (error, reason).encode(self)
     }
 
     /// Register one resource type during this module's load callback.
@@ -310,6 +360,14 @@ trait TimesliceCapability {
     fn consume_timeslice(&self, percent: i32) -> bool;
 }
 
+trait ProcessCapability {
+    fn pid(&self) -> erly_symbols::Pid;
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
+    fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
+    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool;
+}
+
 struct ProcessTimeslice<'ops> {
     ops: RefCell<&'ops mut dyn dreamvm_bif_traits::EnvOps>,
 }
@@ -324,6 +382,36 @@ impl TimesliceCapability for ProcessTimeslice<'_> {
         let mut ops = self.ops.borrow_mut();
         ops.charge(reductions);
         ops.should_yield()
+    }
+}
+
+impl ProcessCapability for ProcessTimeslice<'_> {
+    #[inline]
+    fn pid(&self) -> erly_symbols::Pid {
+        self.ops.borrow().self_pid()
+    }
+
+    #[inline]
+    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+        self.ops
+            .borrow_mut()
+            .intern_atom_latin1(bytes)
+            .map_err(|_| ())
+    }
+
+    #[inline]
+    fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.ops.borrow_mut().existing_atom_latin1(bytes)
+    }
+
+    #[inline]
+    fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+        self.ops.borrow_mut().canonical_local_pid(pid)
+    }
+
+    #[inline]
+    fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+        self.ops.borrow_mut().is_process_alive(pid)
     }
 }
 
@@ -348,16 +436,26 @@ impl TimesliceCapability for InitTimeslice<'_> {
     }
 }
 
+#[cfg(test)]
 fn with_term_call(
     capability: &dyn TimesliceCapability,
     body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
 ) -> RawTerm {
+    with_term_call_capabilities(capability, None, body)
+}
+
+fn with_term_call_capabilities(
+    timeslice: &dyn TimesliceCapability,
+    process: Option<&dyn ProcessCapability>,
+    body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+) -> RawTerm {
     let outcome = call_arena::with_call_scope_and::<_, RawTerm, _>(
-        capability,
-        |capability, scope, completion| {
+        &(timeslice, process),
+        |capabilities, scope, completion| {
             let env = Env {
-                timeslice: capability,
+                timeslice: capabilities.0,
                 registration: None,
+                process: capabilities.1,
                 scope: Some(scope),
                 call_id: PhantomData,
             };
@@ -378,17 +476,27 @@ enum CompletedNifCall {
     BadArg,
 }
 
+#[cfg(test)]
 fn with_nif_call(
     capability: &dyn TimesliceCapability,
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
+    with_nif_call_capabilities(capability, None, body)
+}
+
+fn with_nif_call_capabilities(
+    timeslice: &dyn TimesliceCapability,
+    process: Option<&dyn ProcessCapability>,
+    body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
+) -> Result<RawTerm, dreamvm_error::Exception> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         call_arena::with_call_scope_and::<_, RawTerm, _>(
-            capability,
-            |capability, scope, completion| {
+            &(timeslice, process),
+            |capabilities, scope, completion| {
                 let env = Env {
-                    timeslice: capability,
+                    timeslice: capabilities.0,
                     registration: None,
+                    process: capabilities.1,
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
@@ -464,9 +572,53 @@ pub use dreamvm_nif::BigInt;
 ///
 /// Wraps the canonical `erly_symbols::Pid` (which `dreamvm-nif` gives
 /// `Encode`/`Decode`), so a pid argument or return flows through `#[bif]`.
-/// `LocalPid::is_alive(env)` is an env verb and arrives with the `Env` work.
+/// Rustler decoding accepts only a pid owned by the current VM; remote pids
+/// are `BadArg`.
+///
+/// Fidelity note: upstream Rustler's raw pid handle is `Copy`. DREAM owns the
+/// canonical node atom inside the pid, so this type is intentionally `Clone`,
+/// not `Copy`. Clone it before calling consuming helpers when it is needed
+/// again. The checked compatibility contract is call-local: until the shim
+/// carries a VM-domain token, do not retain a `LocalPid` in static Rust state
+/// and encode it from a different DREAM VM in the same host process.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct LocalPid(erly_symbols::Pid);
+
+impl PartialOrd for LocalPid {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LocalPid {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // `enif_compare_pids` is `enif_compare(pid1, pid2)`. OTP's
+        // `utils.c::pid_common` orders serial, then number, then node atom and
+        // creation. `erly_symbols::Pid` derives a representation-oriented
+        // node/id/serial order, so delegating to it would be observably wrong
+        // when serials differ. Normal decoding canonicalizes local pids (same
+        // node/creation), while the full suffix keeps Ord consistent with Eq
+        // even for an internally obtained noncanonical value.
+        self.0
+            .serial()
+            .cmp(&other.0.serial())
+            .then_with(|| self.0.id().cmp(&other.0.id()))
+            .then_with(|| self.0.node().cmp(other.0.node()))
+            .then_with(|| self.0.creation().cmp(&other.0.creation()))
+    }
+}
+
+impl LocalPid {
+    /// Whether this local pid is alive as observed by the ordinary NIF call.
+    ///
+    /// The receiver matches Rustler's consuming signature. Because DREAM's
+    /// representation is not `Copy`, clone it first when it is needed again.
+    #[inline]
+    pub fn is_alive(self, env: Env<'_>) -> bool {
+        env.is_process_alive(&self.0)
+    }
+}
 
 impl dreamvm_nif::Encode for LocalPid {
     #[inline]
@@ -942,10 +1094,7 @@ pub struct Atom(erly_symbols::Atom);
 impl Atom {
     /// Intern an atom from a name, env-free.
     ///
-    /// This is the DREAM-native constructor the `atoms!` macro uses. Rustler's
-    /// env-taking `Atom::from_str(env, s)` / `from_bytes(env, b)` remain
-    /// term-producing consumers of the call arena; receiving an `Env` is
-    /// supported, but those constructors are not yet implemented.
+    /// This is the DREAM-native constructor the `atoms!` macro uses.
     /// Fails for non-UTF-8 bytes or an atom past OTP's 255-char cap.
     #[inline]
     pub fn from_name(name: &str) -> Result<Self, erly_symbols::AtomError> {
@@ -962,6 +1111,63 @@ impl Atom {
     #[inline]
     pub fn from_term(term: Term<'_>) -> NifResult<Self> {
         Decoder::decode(term)
+    }
+
+    /// Convert this atom to a term in `env`.
+    ///
+    /// The receiver matches Rustler's consuming signature. DREAM atoms are
+    /// intentionally not `Copy`; clone the atom first when it is needed again.
+    #[inline]
+    pub fn to_term<'call>(self, env: Env<'call>) -> Term<'call> {
+        self.encode(env)
+    }
+
+    /// Intern a Latin-1 atom in the VM owning this ordinary NIF call.
+    ///
+    /// More than 255 bytes is `BadArg`. Atom-table capacity exhaustion raises
+    /// `system_limit`, preserving DREAM's typed runtime failure instead of
+    /// aborting the VM.
+    pub fn from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Self> {
+        if bytes.len() > 255 {
+            return Err(Error::BadArg);
+        }
+        env.process_capability()
+            .intern_atom_latin1(bytes)
+            .map(Atom)
+            .map_err(|()| Error::RaiseAtom("system_limit"))
+    }
+
+    /// Look up a Latin-1 atom without creating it.
+    ///
+    /// More than 255 bytes is `BadArg`; a valid absent name is `Ok(None)`.
+    pub fn try_from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Option<Self>> {
+        if bytes.len() > 255 {
+            return Err(Error::BadArg);
+        }
+        Ok(env
+            .process_capability()
+            .existing_atom_latin1(bytes)
+            .map(Atom))
+    }
+
+    /// Intern a Rust string using Rustler's Latin-1 atom contract.
+    ///
+    /// Every codepoint must fit in Latin-1 and the name may contain at most 255
+    /// codepoints. This deliberately rejects a valid Unicode atom outside
+    /// Latin-1 because upstream `Atom::from_str` uses `ERL_NIF_LATIN1`.
+    pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
+        if name.is_ascii() {
+            return Self::from_bytes(env, name.as_bytes());
+        }
+
+        let mut latin1 = Vec::with_capacity(name.len().min(255));
+        for ch in name.chars() {
+            if latin1.len() == 255 || u32::from(ch) > u32::from(u8::MAX) {
+                return Err(Error::BadArg);
+            }
+            latin1.push(ch as u8);
+        }
+        Self::from_bytes(env, &latin1)
     }
 }
 
@@ -1198,6 +1404,7 @@ pub mod __private {
                     let env = super::Env {
                         timeslice: capabilities.0,
                         registration: Some(capabilities.1),
+                        process: None,
                         scope: Some(scope),
                         call_id: std::marker::PhantomData,
                     };
@@ -1314,7 +1521,7 @@ pub mod __private {
         let capability = super::ProcessTimeslice {
             ops: std::cell::RefCell::new(ops),
         };
-        super::with_nif_call(&capability, body)
+        super::with_nif_call_capabilities(&capability, Some(&capability), body)
     }
 
     /// Run one normal Rustler NIF body with a fresh, non-escaping call-scoped
@@ -1334,6 +1541,7 @@ pub mod __private {
                 body(super::Env {
                     timeslice: capability,
                     registration: None,
+                    process: Some(capability),
                     scope: Some(scope),
                     call_id: std::marker::PhantomData,
                 })
@@ -1372,7 +1580,7 @@ pub mod __private {
         let capability = super::ProcessTimeslice {
             ops: std::cell::RefCell::new(ops),
         };
-        super::with_term_call(&capability, body)
+        super::with_term_call_capabilities(&capability, Some(&capability), body)
     }
 
     /// The exact exception raised when a Rustler NIF body or return fold
@@ -1395,6 +1603,7 @@ pub mod __private {
         body(super::Env {
             timeslice: &capability,
             registration: None,
+            process: None,
             scope: None,
             call_id: std::marker::PhantomData,
         })
@@ -1720,6 +1929,15 @@ mod tests {
         let decoded =
             <BigInt as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
         assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn local_pid_order_matches_enif_serial_then_number_order() {
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let lower_serial_higher_number = LocalPid(erly_symbols::Pid::new(node.clone(), 10, 0, 0));
+        let higher_serial_lower_number = LocalPid(erly_symbols::Pid::new(node, 1, 1, 0));
+
+        assert!(lower_serial_higher_number < higher_serial_lower_number);
     }
 
     struct InitResource;

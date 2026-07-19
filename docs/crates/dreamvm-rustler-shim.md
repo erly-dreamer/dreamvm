@@ -121,10 +121,12 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rustler's shared-cell + accessor shape but interns env-free (no `OwnedEnv`).
   Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
   `Arc<str>`, so the shim's is `Clone` -- the `atoms!` common case (an accessor
-  per use site) is unaffected. The env-taking `Atom::from_str(env, s)` /
-  `from_bytes` remain term-producing consumers of the shipped normal-call
-  arena; receiving an `Env` works, but those constructors do not yet. The
-  macro uses the env-free `Atom::from_name`.
+  per use site) is unaffected. Ordinary process calls support `to_term`,
+  `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and
+  `Term::atom_to_string`. Creation and existing-only lookup route through the
+  live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
+  `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
+  the env-free `Atom::from_name`.
 - `Error`, `NifResult`, and `Return<'call>` -- normal NIFs match Rustler's
   semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
   returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`
@@ -200,19 +202,27 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   an unmodified body stays a non-goal (below).
   `SchedulerFlags` is available both at the crate root and under `schedule`,
   with exact upstream values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
-- `Env<'call>` for the bounded first verb
-  `rustler::schedule::consume_timeslice(env, percent)`. `Env` must be the first
+- `Env<'call>` for bounded scheduling and normal-process capabilities.
+  `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
   compile error, matching Rustler 0.37 codegen. A normal call carries a fresh,
-  invariant-lifetime arena identity and capability over the live `EnvOps`:
-  release-OTP's
+  invariant-lifetime arena identity and capability over the live `EnvOps`.
+  `Env::pid`, `LocalPid::is_alive`, local-only pid decoding,
+  `Env::error_tuple`, and the atom operations above use that process
+  capability. `LocalPid` has exact equality and ordering, but is `Clone`
+  rather than upstream's `Copy` because DREAM owns its canonical node atom.
+  Its comparator follows OTP `enif_compare_pids`/`pid_common`: serial, process
+  number, node atom, then creation; it does not reuse the canonical pid type's
+  representation-oriented derived order.
+  For `schedule::consume_timeslice`, release OTP's
   `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
   post-charge yield state is returned. A dirty call constructs a no-op `Env`
   inside the worker and returns `false`, matching
   `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
   is stored in TLS or retained after the body returns. The documented term
-  helpers consume this same arena; general construction and the other `Env`
-  verbs remain unavailable.
+  helpers consume this same arena. Process/atom operations invoked in a dirty
+  or initialization environment fail loudly; general message, reference, ETF,
+  and name-lookup verbs remain unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -227,10 +237,17 @@ Required but not yet shipped (each needs its named design or implementation
 proof, not a forced mapping):
 
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
-  shipped handle carries `consume_timeslice` plus the identity/root capability
-  needed by direct Term pass-through; term construction, `send`,
-  `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
-  constructors (`from_str`/`from_bytes`) still require their named designs.
+  shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
+  operations, the identity/root capability needed by direct Term pass-through,
+  and `error_tuple`; `send`, `whereis_pid`, `binary_to_term`, and `make_ref`
+  still require their named designs.
+- Cross-VM retained `LocalPid` identity. Decode, `Env::pid`, liveness,
+  ordering, and re-encode are exact within one ordinary call. A linked Rust
+  module may be shared by multiple DREAM VMs in one host process, however, and
+  the owned wrapper does not yet carry a VM-domain token. Prove and implement
+  that token before claiming that a pid retained in static Rust state can be
+  safely encoded by a later call from another VM; the later send/whereis slice
+  is the natural forcing consumer.
 - Remaining feature codec surfaces: feature-gated modules need exact
   implementations and differential cases.
   The generated normal-NIF seam consumes ordinary codec implementations

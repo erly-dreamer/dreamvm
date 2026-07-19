@@ -200,6 +200,53 @@ fn echo_pid(p: LocalPid) -> LocalPid {
     p
 }
 
+// Normal-process Env operations: caller identity/liveness, Latin-1 atom
+// creation and existing-only lookup, atom term inspection, and the conventional
+// error tuple. Clones are explicit so this same source also respects DREAM's
+// owned, non-Copy Atom and LocalPid representation boundary.
+#[rustler::nif]
+fn env_atom_helpers<'a>(
+    env: rustler::Env<'a>,
+    caller: LocalPid,
+) -> rustler::NifResult<(
+    (bool, bool),
+    (bool, String, bool, bool, bool),
+    rustler::Term<'a>,
+)> {
+    let pid_matches = env.pid() == caller;
+    let caller_alive = caller.clone().is_alive(env);
+    let created = Atom::from_bytes(env, &[0xe9])?;
+    let from_str = Atom::from_str(env, "é")?;
+    let rendered = created.clone().to_term(env).atom_to_string()?;
+    let missing = Atom::try_from_bytes(env, b"ported_nif_absent_atom_7f43b691")?.is_none();
+    let existing = Atom::try_from_bytes(env, &[0xe9])? == Some(created.clone());
+    let overlong_is_badarg = matches!(
+        Atom::from_bytes(env, &[b'x'; 256]),
+        Err(rustler::Error::BadArg)
+    );
+
+    Ok((
+        (pid_matches, caller_alive),
+        (
+            created == from_str,
+            rendered,
+            missing,
+            existing,
+            overlong_is_badarg,
+        ),
+        env.error_tuple("reason"),
+    ))
+}
+
+#[rustler::nif]
+fn local_pid_order(left: LocalPid, right: LocalPid) -> i64 {
+    match left.cmp(&right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
 #[rustler::nif]
 fn echo_ref(r: Reference) -> Reference {
     r

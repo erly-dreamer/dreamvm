@@ -39,6 +39,9 @@ defmodule PortedNif do
     built_bytes: <<0, 1, 2, 3>>,
     built_new_binaries: {"beam", "term", <<>>},
     pid_roundtrip: true,
+    remote_pid_badarg: {:error, :badarg},
+    env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
+    local_pid_serial_order: -1,
     ref_roundtrip: true,
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
@@ -168,6 +171,13 @@ defmodule PortedNif do
       built_bytes: Native.build_bytes(4),
       built_new_binaries: Native.build_new_binaries(),
       pid_roundtrip: Native.echo_pid(self()) == self(),
+      remote_pid_badarg: capture_error(fn -> Native.echo_pid(remote_pid()) end),
+      env_atom_helpers: Native.env_atom_helpers(self()),
+      local_pid_serial_order:
+        Native.local_pid_order(
+          :erlang.list_to_pid(~c"<0.10.0>"),
+          :erlang.list_to_pid(~c"<0.1.1>")
+        ),
       ref_roundtrip: Native.echo_ref(ref) == ref,
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
       custom_codec: Native.custom_codec(41),
@@ -291,6 +301,12 @@ defmodule PortedNif do
     catch
       :error, reason -> {:error, reason}
     end
+  end
+
+  # NEW_PID_EXT for <remote@invalid.0.0>. The value is structurally a pid but
+  # is not local to any runtime in the three-leg oracle.
+  defp remote_pid do
+    :erlang.binary_to_term(<<131, 88, 119, 14, "remote@invalid", 0::32, 0::32, 0::32>>)
   end
 
   @doc false

@@ -40,6 +40,8 @@ defmodule PortedNif.Native do
   def build_bytes(_n), do: :erlang.nif_error(:nif_not_loaded)
   def build_new_binaries(), do: :erlang.nif_error(:nif_not_loaded)
   def echo_pid(_pid), do: :erlang.nif_error(:nif_not_loaded)
+  def env_atom_helpers(_pid), do: :erlang.nif_error(:nif_not_loaded)
+  def local_pid_order(_left, _right), do: :erlang.nif_error(:nif_not_loaded)
   def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
   def echo_term(_term), do: :erlang.nif_error(:nif_not_loaded)
   def custom_codec(_value), do: :erlang.nif_error(:nif_not_loaded)

@@ -569,7 +569,11 @@ impl Encoder for LocalPid {
 impl<'a> Decoder<'a> for LocalPid {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         match term.raw().view() {
-            ReprView::Pid(pid) => Ok(LocalPid(pid.inner().clone())),
+            ReprView::Pid(pid) => term
+                .get_env()
+                .canonical_local_pid(pid.inner())
+                .map(LocalPid)
+                .ok_or(Error::BadArg),
             _ => Err(Error::BadArg),
         }
     }
@@ -635,6 +639,7 @@ mod tests {
                 body(Env {
                     timeslice: capability,
                     registration: None,
+                    process: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 })

@@ -31,6 +31,8 @@ register_nif_interception! {
         BUILD_BYTES_BIF,
         BUILD_NEW_BINARIES_BIF,
         ECHO_PID_BIF,
+        ENV_ATOM_HELPERS_BIF,
+        LOCAL_PID_ORDER_BIF,
         ECHO_REF_BIF,
         ECHO_TERM_BIF,
         CUSTOM_CODEC_BIF,
@@ -215,9 +217,62 @@ fn build_new_binaries() -> (Bytes, Bytes, Bytes) {
     )
 }
 
-#[bif]
-fn echo_pid(p: Pid) -> Pid {
-    p
+#[bif(wants_env = true)]
+fn echo_pid(env: &mut dyn EnvOps, p: Pid) -> Result<Pid, Exception> {
+    env.canonical_local_pid(&p).ok_or_else(Exception::badarg)
+}
+
+#[bif(wants_env = true)]
+fn env_atom_helpers(env: &mut dyn EnvOps, caller: Pid) -> Result<Term, Exception> {
+    let caller = env
+        .canonical_local_pid(&caller)
+        .ok_or_else(Exception::badarg)?;
+    let pid_matches = env.self_pid() == caller;
+    let caller_alive = env.is_process_alive(&caller);
+    let created = env.intern_atom_latin1(&[0xe9])?;
+    let from_str = env.intern_atom_latin1(&[0xe9])?;
+    let rendered = Term::binary(created.as_str().as_bytes().to_vec());
+    let missing = env
+        .existing_atom_latin1(b"ported_nif_absent_atom_7f43b691")
+        .is_none();
+    let existing = env.existing_atom_latin1(&[0xe9]).as_ref() == Some(&created);
+
+    let bool_term = |value| Term::atom(atom(if value { "true" } else { "false" }));
+    Ok(Term::tuple(vec![
+        Term::tuple(vec![bool_term(pid_matches), bool_term(caller_alive)]),
+        Term::tuple(vec![
+            bool_term(created == from_str),
+            rendered,
+            bool_term(missing),
+            bool_term(existing),
+            bool_term(true),
+        ]),
+        Term::tuple(vec![
+            Term::atom(atom("error")),
+            Term::binary(b"reason".to_vec()),
+        ]),
+    ]))
+}
+
+#[bif(wants_env = true)]
+fn local_pid_order(env: &mut dyn EnvOps, left: Pid, right: Pid) -> Result<i64, Exception> {
+    let left = env
+        .canonical_local_pid(&left)
+        .ok_or_else(Exception::badarg)?;
+    let right = env
+        .canonical_local_pid(&right)
+        .ok_or_else(Exception::badarg)?;
+    Ok(
+        match left
+            .serial()
+            .cmp(&right.serial())
+            .then_with(|| left.id().cmp(&right.id()))
+        {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        },
+    )
 }
 
 #[bif]

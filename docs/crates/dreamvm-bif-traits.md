@@ -144,7 +144,10 @@ self-identity (`self_pid`, read from the stored `caller`), the yield check
 (`should_yield`), `apply` (re-enter dispatch for a user fun, the
 `self.proc.apply_fun(.., Some(&mut *self.ctx))` disjoint split borrow), and the
 cross-process verbs `send` / `link` / `unlink` / `monitor` / `demonitor` /
-`send_exit`.
+`send_exit`. The VM-state verbs used by the Rustler normal-process Env also
+include Latin-1 atom intern/existing lookup, canonical-local-pid validation,
+and observed process liveness. They remain capability methods here because the
+shim cannot reach upward into the interpreter's atom or process tables.
 
 The verbs are DEFAULTED methods ON `BifProcess`, not methods on `Env`, because
 at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
@@ -163,6 +166,8 @@ Term construction is ambient (no
 `heap()` method). The whole surface is DORMANT until NIF-2+ consumers build an
 `Env`; the interp routing is covered by the wiring test
 `env_verbs_route_through_process_impl_into_the_table` in `dreamvm-interp`.
+That test covers the atom and local-pid capability routes as well as the
+original relationship effects.
 
 `spawn` is deliberately NOT a verb: native-process spawn semantics (MFA vs
 native closure, run-queue fairness) belong to the NativeProcess process-tier

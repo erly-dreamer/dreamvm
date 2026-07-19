@@ -1,0 +1,11 @@
+error[E0277]: the trait bound `rustler::Atom: Copy` is not satisfied
+ --> tests/ui/codec/atom_is_not_copy.rs:6:19
+  |
+6 |     assert_copy::<Atom>();
+  |                   ^^^^ the trait `Copy` is not implemented for `rustler::Atom`
+  |
+note: required by a bound in `assert_copy`
+ --> tests/ui/codec/atom_is_not_copy.rs:3:19
+  |
+3 | fn assert_copy<T: Copy>() {}
+  |                   ^^^^ required by this bound in `assert_copy`

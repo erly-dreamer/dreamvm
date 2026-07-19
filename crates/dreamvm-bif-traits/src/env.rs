@@ -332,6 +332,33 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.intern_atom(&mut *self.ctx, name)
     }
 
+    /// Intern a Latin-1 atom through this VM's atom table.
+    ///
+    /// The bytes are decoded one-for-one as ISO-8859-1 codepoints. The runtime
+    /// applies the same atom-name and capacity limits as BEAM atom creation.
+    #[inline]
+    pub fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception> {
+        self.proc.intern_atom_latin1(&mut *self.ctx, bytes)
+    }
+
+    /// Look up a Latin-1 atom without inserting a new atom-table entry.
+    #[inline]
+    pub fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom> {
+        self.proc.existing_atom_latin1(&mut *self.ctx, bytes)
+    }
+
+    /// Normalize `pid` when it belongs to this VM, rejecting remote pids.
+    #[inline]
+    pub fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid> {
+        self.proc.canonical_local_pid(&mut *self.ctx, pid)
+    }
+
+    /// Whether `pid` is a live local process as observed by this call.
+    #[inline]
+    pub fn is_process_alive(&mut self, pid: &Pid) -> bool {
+        self.proc.is_process_alive(&mut *self.ctx, pid)
+    }
+
     // --- local name registry (C6) ----------------------------------------
 
     /// Register `name` for `pid` in the node-global local name registry

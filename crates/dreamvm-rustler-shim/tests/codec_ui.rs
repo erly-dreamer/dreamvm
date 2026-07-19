@@ -9,4 +9,6 @@ fn codec_traits_keep_upstream_sized_and_owned_binary_boundaries() {
     tests.compile_fail("tests/ui/codec/owned_binary_is_not_encoder.rs");
     tests.compile_fail("tests/ui/codec/boxed_dyn_encoder_is_not_encoder.rs");
     tests.compile_fail("tests/ui/codec/new_binary_is_not_codec.rs");
+    tests.compile_fail("tests/ui/codec/atom_is_not_copy.rs");
+    tests.compile_fail("tests/ui/codec/local_pid_is_not_copy.rs");
 }

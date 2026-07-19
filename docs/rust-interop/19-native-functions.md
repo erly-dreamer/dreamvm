@@ -467,9 +467,10 @@ The current subset includes:
   including `env::Env`, `error::Error`, `return::Return`, and feature-enabled
   `types::BigInt`; the historical empty `derive` Cargo feature is accepted;
   and
-- a first bounded `Env<'call>` surface for
-  `rustler::schedule::consume_timeslice`, plus `SchedulerFlags` at the crate
-  root and under `schedule` with values `Normal = 0`, `DirtyCpu = 1`, and
+- a bounded `Env<'call>` surface for `rustler::schedule::consume_timeslice`,
+  caller pid/liveness, Latin-1 atom creation and existing-only lookup, atom
+  text conversion, and `error_tuple`, plus `SchedulerFlags` at the crate root
+  and under `schedule` with values `Normal = 0`, `DirtyCpu = 1`, and
   `DirtyIo = 2`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
@@ -477,6 +478,56 @@ stock-BEAM test as the reference and run the same calls through DREAM. The
 ported-NIF check compares the resulting Erlang external term format (ETF)
 corpus byte for byte; extend that corpus when adopting another supported type
 or return path.
+
+### Use the normal-process environment
+
+A normal NIF runs as the BEAM process that called it. Its `Env` can report that
+process, ask whether a local pid is alive, and create or look up atoms through
+the VM's atom table:
+
+```rust
+use rustler::{Atom, Env, LocalPid, NifResult, Term};
+
+#[rustler::nif]
+fn caller_status<'a>(
+    env: Env<'a>,
+    caller: LocalPid,
+) -> NifResult<(bool, String, Term<'a>)> {
+    let alive = caller.clone().is_alive(env);
+    let status = Atom::from_bytes(env, b"ready")?;
+    let status_text = status.clone().to_term(env).atom_to_string()?;
+    Ok((alive, status_text, env.error_tuple("not ready")))
+}
+```
+
+From Elixir or Erlang, these are ordinary values: pass `self()` for the pid,
+receive a string for the atom text, and pattern-match the final value as
+`{:error, "not ready"}`. Decoding a pid from another node is `badarg`; a
+`LocalPid` is specifically local, not merely any term with pid shape.
+
+`Atom::from_bytes` and `Atom::try_from_bytes` interpret bytes as Latin-1.
+`Atom::from_str` accepts only characters representable in Latin-1. All three
+enforce BEAM's 255-codepoint atom-name limit; the `try_` form returns `None`
+without creating an atom. Prefer `try_from_bytes` when input must name an atom
+the VM already knows, because atoms are not garbage-collected.
+
+Upstream Rustler represents `Atom` and `LocalPid` as copyable raw handles.
+DREAM's canonical identities own reference-counted names, so these two shim
+types are intentionally `Clone`, not `Copy`. The consuming method signatures
+still match Rustler; clone first when the value is used afterward, as the
+example does. This difference is caught at compile time rather than hidden.
+
+Keep shim `LocalPid` values call-local for now. A host process can run multiple
+DREAM VMs while linked Rust code shares static state, and the current owned pid
+wrapper does not carry the originating VM's domain token. Returning or using a
+pid during the call that decoded or created it is checked; storing it globally
+and encoding it from a later call into another VM is not yet a supported
+contract.
+
+These process operations require an ordinary NIF call. A dirty NIF and a
+module load callback have no ordinary caller capability; invoking `pid`, atom
+table operations, pid decoding/liveness, or similar process helpers there
+fails loudly.
 
 ### Know the current Rustler limits
 
@@ -490,12 +541,11 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
-This is a bounded call-scoped arena and scheduling capability, not general
-`Env` support. `NewBinary` and `MapIterator` work in normal calls through this
-arena. Rustler resources, `ResourceArc`, and the other `Env`
-term/message/reference verbs are not supported by the shim today. They are
-unfinished compatibility work. A crate that uses them currently needs a
-DREAM-native port. Hand-written `Encoder` and `Decoder`
+This is a bounded call-scoped arena, scheduling, atom, and process capability,
+not general `Env` support. `NewBinary` and `MapIterator` work in normal calls
+through this arena. `ResourceArc` and the other `Env` message/reference/ETF
+verbs are not supported by the shim today. They are unfinished compatibility
+work. A crate that uses them currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
 implementations and all eight derives above are supported for normal NIF
 signatures.
 

@@ -81,4 +81,22 @@ fn helpers<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustler::NifRe
     Ok(binary.to_term(env))
 }
 
+#[rustler::nif]
+fn normal_env_helpers<'a>(env: rustler::Env<'a>) -> rustler::NifResult<rustler::Term<'a>> {
+    fn assert_ord<T: Ord>() {}
+
+    let pid = env.pid();
+    let _alive = pid.clone().is_alive(env);
+    assert_ord::<rustler::LocalPid>();
+
+    let atom = rustler::Atom::from_bytes(env, &[0xe9])?;
+    let _same = rustler::Atom::from_str(env, "é")?;
+    let _existing = rustler::Atom::try_from_bytes(env, &[0xe9])?;
+    let term = atom.clone().to_term(env);
+    let _name = term.atom_to_string()?;
+    let _decoded = rustler::Atom::from_term(term)?;
+
+    Ok(env.error_tuple(pid))
+}
+
 fn main() {}

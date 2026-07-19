@@ -9285,6 +9285,39 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .map_err(|_| Exception::system_limit_no_interner())
     }
 
+    fn intern_atom_latin1(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, Exception> {
+        ctx.atom_table
+            .intern_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| Exception::system_limit_no_interner())
+    }
+
+    fn existing_atom_latin1(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        bytes: &[u8],
+    ) -> Option<erly_symbols::Atom> {
+        ctx.atom_table
+            .existing_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+    }
+
+    fn canonical_local_pid(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        pid: &erly_symbols::Pid,
+    ) -> Option<erly_symbols::Pid> {
+        ctx.table.canonical_local_pid(pid).map(Cow::into_owned)
+    }
+
+    fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &erly_symbols::Pid) -> bool {
+        ctx.table.is_alive_observed(pid)
+    }
+
     fn register_name(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -33088,7 +33121,8 @@ mod tests {
 
         // Env borrows `process` + `ctx` (which borrows the table); collect the
         // verb results inside the borrow scope, then assert on the table after.
-        let (self_pid, linked, mref) = {
+        let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@invalid"), 1, 0, 0);
+        let (self_pid, linked, mref, latin1, existing, canonical, remote_local, alive) = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let mut env =
@@ -33096,10 +33130,31 @@ mod tests {
             let self_pid = env.self_pid();
             let linked = env.link(&target_erl);
             let mref = env.monitor(&target_erl);
-            (self_pid, linked, mref)
+            let latin1 = env
+                .intern_atom_latin1(&[0xe9])
+                .expect("Latin-1 atom must be admitted");
+            let existing = env.existing_atom_latin1(&[0xe9]);
+            let canonical = env.canonical_local_pid(&caller_erl);
+            let remote_local = env.canonical_local_pid(&remote);
+            let alive = env.is_process_alive(&target_erl);
+            (
+                self_pid,
+                linked,
+                mref,
+                latin1,
+                existing,
+                canonical,
+                remote_local,
+                alive,
+            )
         };
 
         assert_eq!(self_pid, caller_erl, "self_pid must report the caller pid");
+        assert_eq!(latin1.as_str(), "é");
+        assert_eq!(existing.as_ref(), Some(&latin1));
+        assert_eq!(canonical.as_ref(), Some(&caller_erl));
+        assert_eq!(remote_local, None, "remote pids are not local capabilities");
+        assert!(alive, "the live target must be observed as alive");
         assert!(linked, "env.link must establish the link");
         let mref = mref.expect("env.monitor must mint and return a ref");
         assert!(

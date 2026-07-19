@@ -72,7 +72,7 @@ a similarly named root item exists.
 | `rustler::{Atom, Binary, OwnedBinary, BigInt, LocalPid, Reference}` | **partial / design-gated** | Specific constructors, codecs, or NIF argument/return paths are proven below; none of these names means the complete upstream type contract is supported. |
 | `rustler::TermType` | **supported** | The root re-export, `dynamic` module path, exact variants, `get_type`, and predicates are differential-checked. As in default Rustler 0.37, a partial bitstring has type `Binary` while `is_binary` is false. Upstream: `rustler/src/lib.rs:52-54` and `rustler/src/dynamic.rs:9-118`. |
 | `rustler::Term` | **supported for safe ordinary-call inspection and helpers** | The invariant, `Copy`, arena-backed `Term<'call>` supports normal arguments/returns, `get_env`, same-call `in_env`, inspection, and list/map/tuple/binary/iodata helpers. Dirty/cross-environment/thread-transfer shapes, raw C handles, numeric hash services, and general Env construction remain absent. `Debug` and hash values are implementation diagnostics; DREAM exact-tiebreaks ordering where ERTS coercing comparison ties unlike exact equality. Upstream: `rustler/src/term.rs:15-167` plus extension impls in `rustler/src/types/*` and `rustler/src/dynamic.rs`. |
-| `rustler::Env` | **partial / design-gated** | A first-position normal `Env<'call>` carries the live timeslice capability and direct-Term arena identity; `schedule::consume_timeslice`, cross-lifetime equality for the checked call identity, and `Term::get_env` are supported. Dirty Env remains timeslice-only; all other public verbs remain gated. Upstream: `rustler/src/env.rs:29-185`, `rustler/src/types/local_pid.rs:66-89`, `rustler/src/types/reference.rs:59-63`, and `rustler/src/resource/{arc,registration}.rs`. |
+| `rustler::Env` | **partial / design-gated** | A first-position normal `Env<'call>` carries the live timeslice, call-arena, and process capabilities. `schedule::consume_timeslice`, `pid`, `error_tuple`, Latin-1 atom intern/existing lookup, local-pid validation/liveness, cross-lifetime equality for the checked call identity, and `Term::get_env` are supported. Dirty Env remains timeslice-only; init Env adds registration; process-only operations fail loudly outside a normal process call. Message, reference, name, and ETF verbs remain gated. Upstream: `rustler/src/env.rs:29-185`, `rustler/src/types/local_pid.rs:66-89`, `rustler/src/types/reference.rs:59-63`, and `rustler/src/resource/{arc,registration}.rs`. |
 | `rustler::{Decoder, Encoder}` | **supported for implemented codec families and application impls** | The exact root traits run generated normal-NIF argument/return conversion over one call arena. Ordinary Rustler-local codecs and all eight generated derives are present; feature modules remain. Upstream: `rustler/src/types/mod.rs:47-185`. |
 | `rustler::{ErlOption, ListIterator}` | **supported** | Root aliases, codecs, standard conversions/traits, and exact list iteration behavior are present and differential-checked. Upstream: `rustler/src/types/{erlang_option,list}.rs`. |
 | `rustler::NewBinary` | **supported for normal calls** | The root alias and `types::binary::NewBinary` path provide the upstream mutable slice, deref, and consuming `Binary`/`Term` conversions. The three-leg oracle covers mutation and zero length. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; neither behavior is a portable Rustler promise. Upstream: `rustler/src/types/binary.rs:478-532`. |
@@ -158,8 +158,8 @@ part of compatibility, not incidental conveniences.
 
 | Type or helper group | Upstream source anchor | Current state |
 | --- | --- | --- |
-| `Atom` methods/traits and built-in accessors | `rustler/src/types/atom.rs:10-152,244-288` | **partial / design-gated.** Root generated argument/return, the direct Rustler-local codec, equality with the current term alias, and `atoms!` literals are checked. Upstream `Copy + Send + Sync`, raw-independent identity, `to_term`, `from_term`, Latin-1 `from_str`, `from_bytes`, `try_from_bytes`, `atom_to_string`, hash, truthiness, and the `nif_panicked`, `nil`, `undefined`, `ok`, `error`, `badarg`, `false_`, `true_`, `__struct__`, `first`, `last`, and `step` accessors are not complete. Raw `as_c_arg` is declined. |
-| `LocalPid` methods/traits and `Env::{pid,is_process_alive}` | `rustler/src/types/local_pid.rs:8-89` | **partial / design-gated.** Root generated codec echo and the direct Rustler-local codec are checked. `Copy`, ordering, liveness and caller PID are not complete; raw C conversions are declined. |
+| `Atom` methods/traits and built-in accessors | `rustler/src/types/atom.rs:10-152,244-288` | **partial / design-gated.** Root codec use, equality/hash, `atoms!`, `to_term`, `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and `Term::atom_to_string` are checked in a normal process call. `Copy` is permanently incompatible with DREAM's owned canonical `Arc<str>` identity; the shim is loudly `Clone`. `Send + Sync`, truthiness, and the full built-in accessor set remain to certify. Raw `as_c_arg` is declined. |
+| `LocalPid` methods/traits and `Env::{pid,is_process_alive}` | `rustler/src/types/local_pid.rs:8-89` | **partial / design-gated.** Within one ordinary call, generated codec echo, local-only decode (remote pid is `BadArg`), caller pid, observed liveness, equality, hash, and OTP's serial-then-number pid ordering are checked. Upstream `Copy` is permanently incompatible with DREAM's owned canonical node identity; the shim is loudly `Clone`. Cross-VM retained-value identity/re-encode remains unproven because the wrapper has no VM-domain token and multiple DREAM VMs can share linked Rust static state. Raw C conversions are declined. |
 | `Reference<'a>` methods/traits and `Env::make_ref` | `rustler/src/types/reference.rs:9-63` | **partial / design-gated.** Root generated codec echo and the direct Rustler-local codec are checked, but the shim type has no lifetime and is not `Copy`/`Deref<Term>`; `in_env`, conversions, and reference creation still need integration as arena consumers. |
 | `Term<'a>` core, inspection, list/map/tuple/binary extensions | `rustler/src/term.rs:15-167`, `rustler/src/dynamic.rs:47-118`, and `rustler/src/types/{atom,binary,list,map,tuple}.rs` | **supported for safe ordinary calls.** The call arena, `Term::decode`, inspection, list/map/tuple/binary/iodata helpers, and safe standard traits are covered. Raw `new`/`as_c_arg`, raw `get_erl_type`, numeric hash services, `Send + Sync`, dirty terms, and cross-environment movement are absent or declined at their named boundaries. `Debug`/hash output is implementation-specific; DREAM uses an exact ordering tie-breaker to preserve Rust's `Eq`/`Ord` law. |
 | `TermType` / `dynamic::get_type` / `Term::is_*` | `rustler/src/dynamic.rs:9-118` | **supported.** All upstream variants and predicates are checked, including the default-feature partial-bitstring distinction. |
@@ -240,10 +240,10 @@ ledger.
 
 ## 1. `Atom` and the `atoms!` macro
 
-State: **partial / design-gated**. Root atom codec use and the common `atoms!`
-shape are checked; the env-taking constructors, exact `Copy` handle, remaining
-methods/traits, module path, and complete oracle coverage remain gated on
-section 5.
+State: **partial / design-gated**. Root atom codec use, the common `atoms!`
+shape, and the safe normal-process Env methods are checked. The exact `Copy`
+handle is a permanent representation boundary; remaining traits/accessors and
+feature coverage remain itemized here.
 
 Rustler's `Atom` (`rustler/src/types/atom.rs:10-152`) is a copyable atom handle with
 `Atom::from_str(env, s)` / `Atom::from_bytes(env, bytes)` constructors,
@@ -265,10 +265,12 @@ shape -- no `OwnedEnv` needed. A shim `Atom` newtype over `erly_symbols::Atom`
 with DREAM `Encode`/`Decode` now lets atom-typed NIF args and returns flow
 through `#[bif]` unchanged.
 
-The constructor forms taking an `Env` parameter (`Atom::from_str(env, s)`)
-still need to become term-producing consumers of section 5's shipped
-normal-call arena. Do not bypass that arena with a decorative or detached
-environment.
+The constructor forms taking an `Env` parameter now route Latin-1 bytes through
+the live VM atom table. Existing-only lookup never inserts, more than 255
+codepoints is `BadArg`, table exhaustion raises `system_limit`, and
+`Term::atom_to_string` exposes the canonical Unicode spelling. These operations
+are deliberately normal-process-only; a dirty or initialization Env cannot
+pretend to own caller atom-table authority.
 
 ## 2. Faithful semantic normal returns
 

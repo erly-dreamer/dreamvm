@@ -80,6 +80,14 @@ pub trait EnvOps {
     ) -> Result<Option<Term>, AppEnvLookupError>;
     /// See [`Env::intern_atom`].
     fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
+    /// See [`Env::intern_atom_latin1`].
+    fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception>;
+    /// See [`Env::existing_atom_latin1`].
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom>;
+    /// See [`Env::canonical_local_pid`].
+    fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid>;
+    /// See [`Env::is_process_alive`].
+    fn is_process_alive(&mut self, pid: &Pid) -> bool;
     /// See [`Env::register`].
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError>;
     /// See [`Env::whereis`].
@@ -202,6 +210,22 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     #[inline]
     fn intern_atom(&mut self, name: &str) -> Result<Term, Exception> {
         Env::intern_atom(self, name)
+    }
+    #[inline]
+    fn intern_atom_latin1(&mut self, bytes: &[u8]) -> Result<Atom, Exception> {
+        Env::intern_atom_latin1(self, bytes)
+    }
+    #[inline]
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom> {
+        Env::existing_atom_latin1(self, bytes)
+    }
+    #[inline]
+    fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid> {
+        Env::canonical_local_pid(self, pid)
+    }
+    #[inline]
+    fn is_process_alive(&mut self, pid: &Pid) -> bool {
+        Env::is_process_alive(self, pid)
     }
     #[inline]
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError> {
