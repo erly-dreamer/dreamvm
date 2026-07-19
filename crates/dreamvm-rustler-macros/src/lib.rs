@@ -985,11 +985,13 @@ pub fn init(input: TokenStream) -> TokenStream {
                 fn __dream_rustler_load(
                     transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
                     timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
+                    external_term: &mut dyn ::rustler::__private::bif_traits::NifExternalTermDecoder,
                     load_info: ::rustler::__private::term::Term,
                 ) -> bool {
                     ::rustler::__private::run_init_callback(
                         transaction,
                         timeslice,
+                        external_term,
                         load_info,
                         |env, load_info| {
                             let callback = #load;

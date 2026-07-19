@@ -32,6 +32,7 @@ register_nif_interception! {
         BUILD_NEW_BINARIES_BIF,
         ECHO_PID_BIF,
         ENV_ATOM_HELPERS_BIF,
+        RUSTLER_ETF_PROBE_BIF,
         WHEREIS_PID_BIF,
         SEND_MESSAGE_BIF,
         LOCAL_PID_ORDER_BIF,
@@ -250,6 +251,72 @@ fn env_atom_helpers(env: &mut dyn EnvOps, caller: Pid) -> Result<Term, Exception
             Term::binary(b"reason".to_vec()),
         ]),
     ]))
+}
+
+fn small_atom_etf(name: &[u8]) -> Vec<u8> {
+    assert!(name.len() <= u8::MAX as usize);
+    let mut data = vec![131, 119, name.len() as u8];
+    data.extend_from_slice(name);
+    data
+}
+
+fn export_etf(module: &[u8], function: &[u8], arity: u8) -> Vec<u8> {
+    let mut data = vec![131, 113];
+    data.extend_from_slice(&small_atom_etf(module)[1..]);
+    data.extend_from_slice(&small_atom_etf(function)[1..]);
+    data.extend_from_slice(&[97, arity]);
+    data
+}
+
+#[bif(wants_env = true)]
+fn rustler_etf_probe(env: &mut dyn EnvOps, compressed: &[u8]) -> (usize, Vec<bool>) {
+    let trailing = [131, 97, 42, 0];
+    let known = small_atom_etf(b"ok");
+    let novel = small_atom_etf(b"ported_nif_etf_novel_7f43b691");
+    let malformed = [131, 104, 2, 97, 1];
+    let active = export_etf(b"erlang", b"length", 1);
+    let novel_export_module = b"ported_nif_etf_novel_7f43b691_export_module";
+    let novel_export_function = b"ported_nif_etf_novel_7f43b691_export_function";
+    let novel_export_module_atom = small_atom_etf(novel_export_module);
+    let novel_export_function_atom = small_atom_etf(novel_export_function);
+    let novel_export = export_etf(novel_export_module, novel_export_function, 3);
+
+    let trailing_result = env.decode_nif_external_term(&trailing, true);
+    let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
+    let trailing_ok =
+        trailing_result.is_some_and(|(term, _)| matches!(term.view(), ReprView::Int(42)));
+    let safe_novel_before = env.decode_nif_external_term(&novel, true).is_none();
+    let trusted_novel = env.decode_nif_external_term(&novel, false).is_some();
+    let safe_novel_after = env.decode_nif_external_term(&novel, true).is_some();
+    let trusted_export_atoms = env
+        .decode_nif_external_term(&novel_export_module_atom, false)
+        .is_some()
+        && env
+            .decode_nif_external_term(&novel_export_function_atom, false)
+            .is_some();
+    let safe_export_before = env.decode_nif_external_term(&novel_export, true).is_none();
+    let trusted_export = env.decode_nif_external_term(&novel_export, false).is_some();
+    let safe_export_after = env.decode_nif_external_term(&novel_export, true).is_none();
+
+    (
+        trailing_used,
+        vec![
+            trailing_ok,
+            env.decode_nif_external_term(&known, true).is_some(),
+            safe_novel_before,
+            trusted_novel,
+            safe_novel_after,
+            env.decode_nif_external_term(&malformed, true).is_none(),
+            env.decode_nif_external_term(&malformed, false).is_none(),
+            env.decode_nif_external_term(&active, true).is_some(),
+            trusted_export_atoms,
+            safe_export_before,
+            trusted_export,
+            safe_export_after,
+            env.decode_nif_external_term(compressed, true).is_none(),
+            env.decode_nif_external_term(compressed, false).is_none(),
+        ],
+    )
 }
 
 #[bif(wants_env = true)]

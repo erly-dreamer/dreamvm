@@ -39,6 +39,8 @@ defmodule PortedNif do
     pid_roundtrip: true,
     remote_pid_badarg: {:error, :badarg},
     env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
+    rustler_etf:
+      {3, [true, true, true, true, true, true, true, true, true, true, true, true, true, true]},
     whereis_pid: {true, true, true, true, true, true, true, true, {:error, :nif_panicked}},
     env_send: {true, true, true, true, true},
     local_pid_serial_order: -1,
@@ -129,6 +131,8 @@ defmodule PortedNif do
   def corpus do
     ref = make_ref()
     native_ref = Native.make_reference()
+    compressed = :erlang.term_to_binary(List.duplicate(:ok, 1_024), compressed: 9)
+    <<131, 80, _::binary>> = compressed
     derived_map = Native.derived_map_echo(%{count: 2, label: "map", extra: :dropped})
 
     derived_struct =
@@ -173,6 +177,7 @@ defmodule PortedNif do
       pid_roundtrip: Native.echo_pid(self()) == self(),
       remote_pid_badarg: capture_error(fn -> Native.echo_pid(remote_pid()) end),
       env_atom_helpers: Native.env_atom_helpers(self()),
+      rustler_etf: Native.rustler_etf_probe(compressed),
       whereis_pid: whereis_pid_report(),
       env_send: env_send_report(),
       local_pid_serial_order:

@@ -299,6 +299,11 @@ unsupported.
 Beginning a load marks that exact generation `Loading` and returns a unique,
 non-cloneable attempt token. The interpreter releases the code-server lock,
 stages automatic resource registrations, and invokes the optional callback.
+The callback receives a narrow external-term decoder backed by that VM's live
+atom and export state; no caller pid is fabricated. Trusted ETF atom admission
+is append-only and therefore survives callback `false` or panic, matching the
+node-level atom contract. Resource registrations remain in the load
+transaction and are unpublished on either veto.
 Finalization accepts only the original code-server identity, generation, and
 attempt token: a stale attempt cannot commit after abort, rollback, or another
 attempt. Success installs one immutable resource-registration set with the

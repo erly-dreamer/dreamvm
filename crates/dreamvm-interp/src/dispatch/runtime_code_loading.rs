@@ -552,9 +552,12 @@ pub(crate) fn dispatch_code_loading_bif(
                                 }
                                 match attempt.load_callback() {
                                     Some(callback) => match load_timeslice.as_deref_mut() {
-                                        Some(timeslice) => {
-                                            callback(&mut transaction, timeslice, args[1].clone())
-                                        }
+                                        Some(timeslice) => callback(
+                                            &mut transaction,
+                                            timeslice,
+                                            ctx,
+                                            args[1].clone(),
+                                        ),
                                         None => false,
                                     },
                                     None => true,

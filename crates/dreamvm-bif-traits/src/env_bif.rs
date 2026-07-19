@@ -14,8 +14,8 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::pole::Pole;
 use crate::{
-    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawner, Priority, ProcessSummary,
-    RegisterError, Sig,
+    BifProcess, Env, LocalPidDomain, MemoryStats, NativeSpawner, NifExternalTermDecoder, Priority,
+    ProcessSummary, RegisterError, Sig,
 };
 
 /// Non-suspending VM operations available to a native BIF body.
@@ -25,7 +25,7 @@ use crate::{
 /// executing process's identity, messaging and relationship effects, timers,
 /// application environment, atom interning, and point-in-time introspection.
 /// Consult the linked [`Env`] methods for each operation's BEAM semantics.
-pub trait EnvOps {
+pub trait EnvOps: NifExternalTermDecoder {
     // --- self-directed tier ----------------------------------------------
 
     /// See [`Env::self_pid`].
@@ -133,6 +133,13 @@ pub trait EnvOps {
     fn process_summary(&mut self, pid: &Pid) -> Option<ProcessSummary>;
     /// See [`Env::memory`].
     fn memory(&mut self) -> MemoryStats;
+}
+
+impl<Proc: BifProcess, S: Pole> NifExternalTermDecoder for Env<'_, '_, Proc, S> {
+    #[inline]
+    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
+        Env::decode_nif_external_term(self, data, safe)
+    }
 }
 
 impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {

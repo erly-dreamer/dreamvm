@@ -473,6 +473,18 @@ fn term_byte_width_with_limits(
     pos: usize,
     limits: DecodeLimits,
 ) -> Result<usize, EtfError> {
+    term_byte_width_with_policy(payload, pos, limits, false)
+}
+
+/// Width one term while optionally applying `enif_binary_to_term`'s stricter
+/// compressed-term rule. The ordinary Erlang decoder accepts compressed ETF;
+/// the NIF API rejects `COMPRESSED_EXT` at every nested position.
+fn term_byte_width_with_policy(
+    payload: &[u8],
+    pos: usize,
+    limits: DecodeLimits,
+    reject_compressed: bool,
+) -> Result<usize, EtfError> {
     if pos >= payload.len() {
         return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
     }
@@ -525,7 +537,7 @@ fn term_byte_width_with_limits(
             let arity = read_u8(payload, rest)? as usize;
             let mut p = rest + 1;
             for _ in 0..arity {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
@@ -533,7 +545,7 @@ fn term_byte_width_with_limits(
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
@@ -541,7 +553,7 @@ fn term_byte_width_with_limits(
             let len = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..len + 1 {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
@@ -549,7 +561,7 @@ fn term_byte_width_with_limits(
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity * 2 {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
@@ -561,57 +573,59 @@ fn term_byte_width_with_limits(
                 .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
             let mut p = rest + 5;
             for _ in 0..child_count {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
         TAG_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 1-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 4 + 4 + 1)
         }
         TAG_NEW_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 4-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 4 + 4 + 4)
         }
         TAG_PORT_EXT => {
             // node atom + 4-byte id + 1-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 4 + 1)
         }
         TAG_NEW_PORT_EXT => {
             // node atom + 4-byte id + 4-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 4 + 4)
         }
         TAG_V4_PORT_EXT => {
             // node atom + 8-byte id + 4-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 8 + 4)
         }
         TAG_REFERENCE_EXT => {
             // node atom + 2-byte id + 1-byte creation
-            let node_end = term_byte_width_with_limits(payload, rest, limits)?;
+            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
             Ok(node_end + 2 + 1)
         }
         TAG_NEW_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 1-byte creation + id_len*4 ids
-            let node_end = term_byte_width_with_limits(payload, rest + 2, limits)?;
+            let node_end =
+                term_byte_width_with_policy(payload, rest + 2, limits, reject_compressed)?;
             Ok(node_end + 1 + id_len * 4)
         }
         TAG_NEWER_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 4-byte creation + id_len*4 ids
-            let node_end = term_byte_width_with_limits(payload, rest + 2, limits)?;
+            let node_end =
+                term_byte_width_with_policy(payload, rest + 2, limits, reject_compressed)?;
             Ok(node_end + 4 + id_len * 4)
         }
         TAG_EXPORT_EXT => {
             // module atom + function atom + arity (SMALL_INTEGER_EXT = 2 bytes)
-            let p1 = term_byte_width_with_limits(payload, rest, limits)?;
-            let p2 = term_byte_width_with_limits(payload, p1, limits)?;
-            let p3 = term_byte_width_with_limits(payload, p2, limits)?;
+            let p1 = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let p2 = term_byte_width_with_policy(payload, p1, limits, reject_compressed)?;
+            let p3 = term_byte_width_with_policy(payload, p2, limits, reject_compressed)?;
             Ok(p3)
         }
         TAG_FUN_EXT => {
@@ -636,7 +650,7 @@ fn term_byte_width_with_limits(
             let mut p = rest + 4 + 1 + 16 + 4 + 4;
             // module, old_index, old_uniq, creator pid, free variables
             for _ in 0..num_free + 4 {
-                p = term_byte_width_with_limits(payload, p, limits)?;
+                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
             }
             Ok(p)
         }
@@ -644,6 +658,11 @@ fn term_byte_width_with_limits(
             reason: "unscannable tag in safe prescan",
         }),
         TAG_COMPRESSED => {
+            if reject_compressed {
+                return Err(EtfError::UnsupportedTermShape {
+                    reason: "COMPRESSED_EXT is not accepted by enif_binary_to_term",
+                });
+            }
             let (_inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
             Ok(end)
         }
@@ -796,6 +815,43 @@ pub fn binary_to_term_used_with_opts(
     decode_one_term_used_from_prefix(bytes)
 }
 
+/// Return the exact byte length of the first version-prefixed ETF term while
+/// applying DREAM's defensive decode limits to that term alone.
+///
+/// Trailing bytes are deliberately outside the size bound. This is the sizing
+/// contract used by `enif_binary_to_term`: ERTS validates and decodes one term,
+/// reports its consumed prefix, and ignores the rest of the input binary.
+#[doc(hidden)]
+pub fn external_term_prefix_len_with_opts(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<usize, EtfError> {
+    if bytes.first() != Some(&131) {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    let payload = bytes
+        .get(1..)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    // NIF decoding rejects compressed tags before zlib work. The subsequent
+    // policy-aware width pass also checks tag-bearing subfields that the
+    // iterative container-depth traversal skips over.
+    check_depth_with_policy(payload, limits, true)?;
+    let payload_end = term_byte_width_with_policy(payload, 0, limits, true)?;
+    let used = payload_end
+        .checked_add(1)
+        .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
+    if used > bytes.len() {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    if used > limits.max_size_bytes {
+        return Err(EtfError::SizeLimitExceeded {
+            size: used,
+            max: limits.max_size_bytes,
+        });
+    }
+    Ok(used)
+}
+
 /// Decode 131-prefixed ETF bytes into a DREAM term, with optional limits and
 /// safe-mode atom checking.
 ///
@@ -872,6 +928,14 @@ fn validate_decode_options(
 
 /// Count container nesting without constructing a term.
 fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
+    check_depth_with_policy(payload, limits, false)
+}
+
+fn check_depth_with_policy(
+    payload: &[u8],
+    limits: DecodeLimits,
+    reject_compressed: bool,
+) -> Result<(), EtfError> {
     // Stack of (remaining_children_at_this_level).
     // We push when entering a container, pop when a container is exhausted.
     let mut depth_stack: Vec<usize> = Vec::new();
@@ -965,7 +1029,8 @@ fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
                 // Module, record name, and field names are atoms read outside
                 // the recursive value decoder.
                 for _ in 0..field_count.saturating_add(2) {
-                    values_at = term_byte_width_with_limits(payload, values_at, limits)?;
+                    values_at =
+                        term_byte_width_with_policy(payload, values_at, limits, reject_compressed)?;
                 }
                 pos = values_at;
                 if field_count > 0 {
@@ -994,7 +1059,8 @@ fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
                 // Skip module, old_index, and old_uniq. Creator pid and the
                 // environment are decoded one level below the fun.
                 for _ in 0..3 {
-                    nested_at = term_byte_width_with_limits(payload, nested_at, limits)?;
+                    nested_at =
+                        term_byte_width_with_policy(payload, nested_at, limits, reject_compressed)?;
                 }
                 pos = nested_at;
                 let child_count = num_free + 1;
@@ -1010,8 +1076,13 @@ fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
                 continue;
             }
             TAG_COMPRESSED => {
+                if reject_compressed {
+                    return Err(EtfError::UnsupportedTermShape {
+                        reason: "COMPRESSED_EXT is not accepted by enif_binary_to_term",
+                    });
+                }
                 let (inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
-                check_depth(&inflated, limits)?;
+                check_depth_with_policy(&inflated, limits, false)?;
                 pos = end;
                 continue;
             }
@@ -1019,7 +1090,7 @@ fn check_depth(payload: &[u8], limits: DecodeLimits) -> Result<(), EtfError> {
         }
 
         // Leaf or complex term: advance position by byte width.
-        pos = match term_byte_width_with_limits(payload, pos, limits) {
+        pos = match term_byte_width_with_policy(payload, pos, limits, reject_compressed) {
             Ok(p) => p,
             Err(_) => break, // truncated; let the real decoder catch it
         };
@@ -1035,6 +1106,29 @@ mod tests {
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn nif_prefix_sizing_rejects_nested_compression_before_inflation() {
+        // The declared inflated size exceeds the configured bound and the
+        // stream itself is absent. NIF sizing must reject the tag itself,
+        // rather than attempting zlib work and reporting a size/truncation
+        // error from inside the compressed payload.
+        let bytes = [
+            131,
+            TAG_SMALL_TUPLE_EXT,
+            1,
+            TAG_COMPRESSED,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        assert!(matches!(
+            external_term_prefix_len_with_opts(&bytes, DecodeLimits::default()),
+            Err(EtfError::UnsupportedTermShape { reason })
+                if reason.contains("COMPRESSED_EXT")
+        ));
     }
 
     fn make_atom_table() -> AtomTable {

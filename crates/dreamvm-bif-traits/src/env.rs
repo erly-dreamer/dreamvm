@@ -167,6 +167,19 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.make_ref(&mut *self.ctx)
     }
 
+    /// Decode one Rustler/ERTS NIF external term through this VM's atom and
+    /// active-code state.
+    ///
+    /// This is a doc-hidden compatibility seam rather than the general
+    /// `erlang:binary_to_term` BIF: the NIF operation has its own compressed
+    /// input and consumed-prefix contract.
+    #[doc(hidden)]
+    #[inline]
+    pub fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
+        self.proc
+            .decode_nif_external_term(&mut *self.ctx, data, safe)
+    }
+
     /// Return the opaque identity used to bind retained Rustler local pids to
     /// this VM.
     #[doc(hidden)]

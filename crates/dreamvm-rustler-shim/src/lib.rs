@@ -37,7 +37,8 @@
 //! paths for those shipped items; and the first bounded call-scoped [`Env`]
 //! operations: [`schedule::consume_timeslice`], process identity and liveness,
 //! fresh references, registered-process lookup, Latin-1 atom creation/lookup,
-//! and [`Env::error_tuple`]. [`MapIterator`] provides call-scoped,
+//! portable safe/trusted ETF decoding, and [`Env::error_tuple`].
+//! [`MapIterator`] provides call-scoped,
 //! double-ended map traversal; pair order is not portable between runtimes,
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
 //! documents its own representation and compatibility details. There is no blanket
@@ -73,9 +74,10 @@
 //! [`Env::make_ref`] are still unfinished. The process and atom operations
 //! above are available only in an ordinary NIF call. Reference creation
 //! currently shares that ordinary-call capability.
-//! Initialization already has a private term arena but fails loudly until it
-//! gains a narrow VM reference-mint capability; dirty environments still need
-//! both that capability and a term arena. The normal-call arena supports the documented
+//! Initialization has a private term arena and the portable ETF decoder, but
+//! still fails loudly on process-only operations and reference creation until
+//! it gains a narrow VM reference-mint capability. Dirty environments still
+//! need both VM capabilities and a term arena. The normal-call arena supports the documented
 //! safe term helpers, but does not imply dirty-term support or other `Env`
 //! verbs.
 //!
@@ -438,6 +440,40 @@ impl<'call> Env<'call> {
         ))
     }
 
+    /// Decode the first external-format term in `data` without admitting new
+    /// atoms or inactive `fun M:F/A` references.
+    ///
+    /// The returned byte count includes the ETF version byte and the complete
+    /// first term but excludes arbitrary trailing bytes. Malformed input and
+    /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
+    /// `enif_binary_to_term` wrapper. This operation is available in ordinary
+    /// NIF calls and module-load callbacks, but not dirty calls.
+    #[inline]
+    pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
+        let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
+        Some((Term::from_raw(self, term), consumed))
+    }
+
+    /// Decode the first external-format term in `data`, admitting every atom
+    /// and accepting inactive `fun M:F/A` references carried by that term.
+    ///
+    /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
+    /// are accepted and excluded from the returned consumed count. This
+    /// operation is available in ordinary NIF calls and module-load callbacks,
+    /// but not dirty calls.
+    ///
+    /// # Safety
+    ///
+    /// The caller must trust the input's atom vocabulary. Atoms admitted by a
+    /// successful decode are permanent VM state and unbounded attacker-chosen
+    /// atom names can exhaust the VM's atom capacity.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn binary_to_term_trusted(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
+        let (term, consumed) = self.timeslice.decode_external_term(data, false)?;
+        Some((Term::from_raw(self, term), consumed))
+    }
+
     /// Resolve a local pid or a registered process name.
     ///
     /// This matches Rustler 0.37.4's two-stage behavior: a pid term is decoded
@@ -536,6 +572,12 @@ impl RegistrationCapability for InitRegistration<'_> {
 
 trait TimesliceCapability {
     fn consume_timeslice(&self, percent: i32) -> bool;
+
+    fn decode_external_term(&self, _data: &[u8], _safe: bool) -> Option<(RawTerm, usize)> {
+        panic!(
+            "DREAM supports Rustler Env::binary_to_term only in ordinary and initialization calls"
+        )
+    }
 }
 
 trait ProcessCapability {
@@ -565,6 +607,11 @@ impl TimesliceCapability for ProcessTimeslice<'_> {
         let mut ops = self.ops.borrow_mut();
         ops.charge(reductions);
         ops.should_yield()
+    }
+
+    #[inline]
+    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+        self.ops.borrow_mut().decode_nif_external_term(data, safe)
     }
 }
 
@@ -635,12 +682,20 @@ impl TimesliceCapability for DirtyTimeslice {
 
 struct InitTimeslice<'capability> {
     capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
+    external_term: RefCell<&'capability mut dyn dreamvm_bif_traits::NifExternalTermDecoder>,
 }
 
 impl TimesliceCapability for InitTimeslice<'_> {
     #[inline]
     fn consume_timeslice(&self, percent: i32) -> bool {
         self.capability.borrow_mut().consume_timeslice(percent)
+    }
+
+    #[inline]
+    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+        self.external_term
+            .borrow_mut()
+            .decode_nif_external_term(data, safe)
     }
 }
 
@@ -1632,11 +1687,13 @@ pub mod __private {
     pub fn run_init_callback(
         transaction: &mut dreamvm_resources::NativeResourceTransaction,
         timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        external_term: &mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
         load_info: super::RawTerm,
         callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
     ) -> bool {
         let timeslice = super::InitTimeslice {
             capability: std::cell::RefCell::new(timeslice),
+            external_term: std::cell::RefCell::new(external_term),
         };
         let registration = super::InitRegistration {
             transaction: std::cell::RefCell::new(transaction),
@@ -2490,17 +2547,87 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestExternalTermDecoder {
+        safe_flags: Vec<bool>,
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for TestExternalTermDecoder {
+        fn decode_nif_external_term(
+            &mut self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(RawTerm, usize)> {
+            self.safe_flags.push(safe);
+            (data == [131, 97, 42, 0]).then(|| (RawTerm::int(42), 3))
+        }
+    }
+
+    #[derive(Default)]
+    struct PersistentTestExternalTermDecoder {
+        admitted_inputs: Vec<Vec<u8>>,
+    }
+
+    impl dreamvm_bif_traits::NifExternalTermDecoder for PersistentTestExternalTermDecoder {
+        fn decode_nif_external_term(
+            &mut self,
+            data: &[u8],
+            safe: bool,
+        ) -> Option<(RawTerm, usize)> {
+            if safe && !self.admitted_inputs.iter().any(|known| known == data) {
+                return None;
+            }
+            if !safe && !self.admitted_inputs.iter().any(|known| known == data) {
+                self.admitted_inputs.push(data.to_vec());
+            }
+            Some((RawTerm::int(42), data.len()))
+        }
+    }
+
+    fn small_utf8_atom_etf(name: &str) -> Vec<u8> {
+        assert!(name.len() <= u8::MAX as usize);
+        let mut bytes = vec![131, 119, name.len() as u8];
+        bytes.extend_from_slice(name.as_bytes());
+        bytes
+    }
+
+    struct TestDecodeTimeslice<'decoder> {
+        decoder: RefCell<&'decoder mut dyn dreamvm_bif_traits::NifExternalTermDecoder>,
+    }
+
+    impl TimesliceCapability for TestDecodeTimeslice<'_> {
+        fn consume_timeslice(&self, _percent: i32) -> bool {
+            false
+        }
+
+        fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
+            self.decoder
+                .borrow_mut()
+                .decode_nif_external_term(data, safe)
+        }
+    }
+
+    #[allow(unsafe_code)]
     #[test]
     fn init_callback_receives_exact_load_info_registration_and_timeslice() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         let loaded = __private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::int(42),
             |env, load_info| {
                 assert!(thread::is_scheduler_thread());
                 assert_eq!(load_info.raw(), &RawTerm::int(42));
+                let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
+                assert_eq!(safe_term.raw(), &RawTerm::int(42));
+                assert_eq!(safe_used, 3);
+                let (trusted_term, trusted_used) =
+                    unsafe { env.binary_to_term_trusted(&[131, 97, 42, 0]) }.unwrap();
+                assert_eq!(trusted_term.raw(), &RawTerm::int(42));
+                assert_eq!(trusted_used, 3);
                 env.register::<InitResource>().unwrap();
                 assert!(schedule::consume_timeslice(env, 17));
                 true
@@ -2509,6 +2636,7 @@ mod tests {
         assert!(loaded);
         assert!(!thread::is_scheduler_thread());
         assert_eq!(timeslice.consumed, vec![17]);
+        assert_eq!(external_term.safe_flags, vec![true, false]);
         assert!(
             transaction
                 .finish()
@@ -2516,17 +2644,149 @@ mod tests {
         );
     }
 
+    #[allow(unsafe_code)]
+    #[test]
+    fn binary_to_term_forwards_safe_and_trusted_modes_and_roots_the_result() {
+        let mut decoder = TestExternalTermDecoder::default();
+        let capability = TestDecodeTimeslice {
+            decoder: RefCell::new(&mut decoder),
+        };
+        let returned = with_term_call_capabilities(&capability, None, |env| {
+            let (safe_term, safe_used) = env.binary_to_term(&[131, 97, 42, 0]).unwrap();
+            assert_eq!(safe_term.raw(), &RawTerm::int(42));
+            assert_eq!(safe_used, 3);
+            let (trusted_term, trusted_used) =
+                unsafe { env.binary_to_term_trusted(&[131, 97, 42, 0]) }.unwrap();
+            assert_eq!(trusted_used, 3);
+            trusted_term
+        });
+        assert_eq!(returned, RawTerm::int(42));
+        assert_eq!(decoder.safe_flags, vec![true, false]);
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn binary_to_term_is_loudly_gated_in_dirty_calls() {
+        assert!(
+            std::panic::catch_unwind(|| {
+                __private::with_dirty_env(|env| {
+                    let _ = env.binary_to_term(&[131, 97, 42]);
+                });
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                __private::with_dirty_env(|env| unsafe {
+                    let _ = env.binary_to_term_trusted(&[131, 97, 42]);
+                });
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn init_callback_panic_is_a_load_veto() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
         ));
         assert!(!thread::is_scheduler_thread());
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn trusted_decoder_state_survives_explicit_init_veto_while_resources_stay_unpublished() {
+        let name = "rustler_init_veto_atom_xyzzy";
+        let bytes = small_utf8_atom_etf(name);
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = PersistentTestExternalTermDecoder::default();
+
+        // This shim-level seam test proves that decoder state is independent
+        // from the resource transaction. The real validated atom-table
+        // admission semantics are covered in dreamvm-bif-erlang.
+        assert!(
+            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+                &mut external_term,
+                &bytes,
+                true,
+            )
+            .is_none()
+        );
+
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            &mut external_term,
+            RawTerm::nil(),
+            |env, _load_info| {
+                env.register::<InitResource>().unwrap();
+                assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
+                false
+            },
+        ));
+
+        assert!(
+            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+                &mut external_term,
+                &bytes,
+                true,
+            )
+            .is_some()
+        );
+        let staged = std::sync::Arc::new(transaction.finish());
+        assert!(staged.contains_name(std::any::type_name::<InitResource>()));
+        assert!(!staged.is_resource_type_searchable(std::any::type_name::<InitResource>()));
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn trusted_decoder_state_survives_panicking_init_veto_while_resources_stay_unpublished() {
+        let name = "rustler_init_panic_atom_xyzzy";
+        let bytes = small_utf8_atom_etf(name);
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = PersistentTestExternalTermDecoder::default();
+
+        assert!(
+            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+                &mut external_term,
+                &bytes,
+                true,
+            )
+            .is_none()
+        );
+
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            &mut external_term,
+            RawTerm::nil(),
+            |env, _load_info| {
+                env.register::<InitResource>().unwrap();
+                assert!(unsafe { env.binary_to_term_trusted(&bytes) }.is_some());
+                panic!("load callback panic after trusted decode")
+            },
+        ));
+
+        assert!(
+            dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(
+                &mut external_term,
+                &bytes,
+                true,
+            )
+            .is_some()
+        );
+        let staged = std::sync::Arc::new(transaction.finish());
+        assert!(staged.contains_name(std::any::type_name::<InitResource>()));
+        assert!(!staged.is_resource_type_searchable(std::any::type_name::<InitResource>()));
     }
 
     #[test]
@@ -2540,9 +2800,11 @@ mod tests {
 
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.make_ref();
@@ -2562,9 +2824,11 @@ mod tests {
 
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
@@ -2574,9 +2838,11 @@ mod tests {
 
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.whereis_pid(42_i64);
@@ -2600,9 +2866,11 @@ mod tests {
 
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.send(&pid, 1_i64);

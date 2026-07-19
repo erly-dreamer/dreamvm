@@ -495,7 +495,8 @@ The current subset includes:
   compatibility/minimum markers rather than C-ABI selectors; and
 - a bounded `Env<'call>` surface for `rustler::schedule::consume_timeslice`,
   caller pid/liveness, Latin-1 atom creation and existing-only lookup, atom
-  text conversion, process-name lookup, fresh references, and `error_tuple`,
+  text conversion, process-name lookup, fresh references, portable external-
+  term decoding, and `error_tuple`,
   plus `SchedulerFlags` at the crate root and under `schedule` with values
   `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 
@@ -552,6 +553,45 @@ fn struct_module(term: rustler::Term<'_>) -> rustler::NifResult<rustler::Atom> {
 version-prefixed external term format. Decoding reconstructs the same value.
 Do not treat the bytes as a canonical map serialization across runtimes: ERTS
 may emit internal HAMT order, while DREAM deliberately emits BEAM term order.
+
+Use the safe Env decoder for bytes that may come from outside your trust
+boundary:
+
+```rust
+use rustler::{Binary, Env, Term};
+
+#[rustler::nif]
+fn decode_one<'a>(env: Env<'a>, bytes: Binary<'a>) -> Option<(Term<'a>, usize)> {
+    env.binary_to_term(bytes.as_slice())
+}
+```
+
+The returned `usize` is the exact number of bytes used by the first term;
+trailing bytes are allowed and ignored. DREAM bounds that first term to 32 MiB
+and 256 nested containers. Safe decoding accepts only atoms that already exist
+in this VM. For external functions, DREAM currently accepts the conservative
+subset of builtins and loaded exports; OTP can also recognize inactive
+active-code-index entries created by imports or code staging. That narrower
+case is tracked as core parity work. If a trusted internal protocol
+intentionally permits new atoms, Rustler exposes the matching unsafe operation:
+
+```rust
+# use rustler::{Binary, Env, Term};
+unsafe fn decode_trusted<'a>(
+    env: Env<'a>,
+    bytes: Binary<'a>,
+) -> Option<(Term<'a>, usize)> {
+    // Safety: the producer is trusted not to exhaust the VM's permanent atom table.
+    unsafe { env.binary_to_term_trusted(bytes.as_slice()) }
+}
+```
+
+Trusted atom admission is permanent, including when it occurs in a module
+load callback that later vetoes or panics. Both methods work in ordinary NIFs
+and Rustler's optional load callback; dirty NIFs have no term arena and reject
+them. The NIF API rejects compressed ETF even when the compressed tag is
+nested. DREAM currently supports portable ETF here, not OTP's same-VM
+`LOCAL_EXT` encoding or local resource magic-reference recovery.
 
 Choose the hash by purpose. `term.hash_phash2()` is the portable
 `erlang:phash2/1` result for BEAM/Rust partitioning or sharding.
@@ -712,13 +752,14 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
-This is a bounded call-scoped arena, scheduling, atom, and process capability,
+This is a bounded call-scoped arena, scheduling, atom, ETF, and process capability,
 not general `Env` support. `NewBinary`, `MapIterator`, `make_ref`, and
-`whereis_pid` work in normal calls through this arena. `ResourceArc` and the
-other `Env` message/ETF verbs are not supported by the shim today. They are
-unfinished compatibility work. A crate that uses them currently needs a
-DREAM-native port. Hand-written `Encoder` and `Decoder` implementations and all
-eight derives above are supported for normal NIF signatures.
+`whereis_pid` work in normal calls through this arena. Portable
+`binary_to_term` works in normal and initialization calls. `ResourceArc` and
+the remaining `Env` verbs are unfinished compatibility work; a crate that uses
+them currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
+implementations and all eight derives above are supported for normal NIF
+signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

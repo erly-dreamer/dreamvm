@@ -288,9 +288,21 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   or initialization environment fail loudly. `make_ref` also fails loudly
   there under the current staged implementation, rather than implying that
   upstream needs process identity. `whereis_pid` and `send` are likewise
-  ordinary-only in the current shim. Option-free ETF *encoding* is available
-  directly on `Term`; `Env::binary_to_term`, its trusted variant, and remaining
-  reference verbs remain unavailable.
+  ordinary-only in the current shim. Option-free ETF encoding is available
+  directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
+  `Env::binary_to_term_trusted` are available in ordinary calls and the
+  optional module-load callback. Both decode one portable ETF prefix, return
+  its exact consumed byte count, ignore trailing bytes, reject compressed tags
+  at any nesting depth, and keep DREAM's bounded size/depth checks. The safe
+  form admits no new atoms. DREAM currently accepts only builtins and loaded
+  exports for `EXPORT_EXT`, which is conservative relative to OTP's broader
+  active-code-index export entries; loaded-import/staging parity remains open. The
+  trusted form may permanently admit atoms after the complete prefix
+  validates. Atom admission survives a load veto or panic, while resource
+  registration remains transactional. Dirty calls fail loudly because they
+  have no term arena or VM decoder capability. VM-local `LOCAL_EXT` terms,
+  including resource magic-reference recovery, remain a named core ETF gap
+  rather than being approximated as portable ETF.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -308,7 +320,9 @@ proof, not a forced mapping):
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
   fresh reference creation, process-name lookup, local-pid NIF delivery, and
-  `error_tuple`; `binary_to_term` still requires its named design.
+  `error_tuple`, plus portable ETF decoding in ordinary and initialization
+  environments. Dirty term-producing operations and VM-local ETF identities
+  and exact export-entry lifecycle remain itemized separately.
 - Remaining feature codec surfaces: the safe 0.37.4 feature spellings and
   dependency graph resolve exactly, but high-level modules such as
   `rustler::serde` still need exact implementations and differential cases.

@@ -180,6 +180,13 @@ opaque local-pid VM domain and local-pid-only NIF delivery. It deliberately
 does not reuse the general BEAM-send verb, whose success-on-dead and sequence
 trace semantics differ from `enif_send`.
 
+Rustler external-term decoding uses a separate `NifExternalTermDecoder`
+capability. It exposes only one-term ETF decoding plus the safe/trusted mode,
+so the interpreter can provide the live VM atom and export state to both an
+ordinary process Env and an initialization Env without fabricating a caller.
+The ordinary `Env`/`EnvOps` path forwards to the same capability. Stub
+processes return `None`, and dirty Rustler calls receive no decoder capability.
+
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because
 at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its

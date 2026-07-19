@@ -183,6 +183,16 @@ alone.
   ADR 0028. The intended users include ETF, jiffy, message copy,
   `binary_to_term`, and other term-building BIFs. `OwnedTerm` and detached,
   `Send` ownership remain constraints.
+- **Core local ETF.** Implement OTP `LOCAL_EXT` and
+  `term_to_binary(Term, [local])` as a VM-identity-aware format, including the
+  VM hash and nested local wrappers. Keep portable ETF unchanged. Resource
+  magic-reference payload recovery is a dependent row owned with Rustler
+  resource identity, not a shortcut for the core format.
+- **Export-table entry parity for safe ETF.** Extend the per-VM export model
+  beyond loaded exports to the active-code-index entries created by BEAM
+  imports and staging. Pin promotion, veto/abort, delete/purge persistence, and
+  VM isolation against OTP. Trusted NIF decode alone must not make its staging
+  stub immediately visible to safe decode.
 
 #### Measured lanes
 

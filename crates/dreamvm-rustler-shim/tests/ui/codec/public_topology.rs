@@ -53,6 +53,21 @@ fn local_pid_env_contract<'a>(
     Ok(alive)
 }
 
+fn binary_to_term_contract<'a>(
+    env: Env<'a>,
+    data: &[u8],
+) -> Option<(rustler::Term<'a>, usize)> {
+    env.binary_to_term(data)
+}
+
+#[allow(unsafe_code)]
+unsafe fn binary_to_term_trusted_contract<'a>(
+    env: Env<'a>,
+    data: &[u8],
+) -> Option<(rustler::Term<'a>, usize)> {
+    unsafe { env.binary_to_term_trusted(data) }
+}
+
 fn generic_aliases<'a, T: Decoder<'a> + Encoder>(
     value: T,
     option: ErlOption<T>,
@@ -100,6 +115,8 @@ fn main() {
     let _ = binary_into_term;
     let _ = whereis_pid_contract;
     let _ = local_pid_env_contract;
+    let _ = binary_to_term_contract;
+    let _ = binary_to_term_trusted_contract;
     let _ = generic_aliases::<i64>;
     module_paths_compile();
     assert_copy::<Reference<'static>>();

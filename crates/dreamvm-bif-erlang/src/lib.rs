@@ -157,7 +157,7 @@ pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_
 // same external-term options as `term_to_binary`.
 pub use dreamvm_etf::MinorVersion;
 pub use phash2::{phash2, phash2_range};
-pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};
+pub use term_to_binary::{EncodeError, EncodeOptions, decode_nif_external_term, term_to_external};
 
 // Boot-time installer for the standard_io / standard_error default encoding
 // (`unicode` under a valid installed UTF-8 locale, else `latin1`). The daemon

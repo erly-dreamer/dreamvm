@@ -8,6 +8,7 @@ description = "BEAM code paths, module loading, versioning, purge, and boot scri
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }

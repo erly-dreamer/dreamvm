@@ -93,6 +93,24 @@ The public Rust facade in `dreamvm-native` re-exports only application-facing
 term services such as `phash2` and external-term encoding. Most exports from
 this crate are scheduler integration seams, not an application SDK.
 
+### Rustler NIF external-term decoding
+
+The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
+Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
+ETF term, returns the exact consumed prefix, and ignores trailing bytes. Unlike
+`erlang:binary_to_term`, the NIF path rejects `COMPRESSED_EXT` wherever it is
+nested. Safe mode performs existing-atom checks and recursively requires every
+`EXPORT_EXT` to name a builtin or loaded export. This is currently stricter
+than OTP, whose active-code-index lookup can also find inactive entries created
+by loaded imports or code staging. Trusted mode admits
+atoms only after the whole first term validates; malformed input and trailing
+terms have no atom-table side effects.
+
+The helper intentionally does not accept `LOCAL_EXT`. It also does not model
+the complete ERTS export-table lifecycle for inactive entries introduced by
+imports and staging. Those are core parity rows, not reasons to fabricate success
+inside the Rustler facade.
+
 ## VM-scoped state
 
 `VmRegistries` owns mutable state shared by scheduler threads in one VM. It

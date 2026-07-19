@@ -29,6 +29,10 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 - `binary_to_term_with_opts` and `binary_to_term_used_with_opts` add safe atom
   checking plus depth and size limits. Both option-aware forms share the same
   validation path.
+- `external_term_prefix_len_with_opts` is a doc-hidden runtime seam for
+  Rustler/ERTS NIF decoding. It validates and sizes exactly the first ETF term,
+  bounds that consumed prefix rather than irrelevant trailing bytes, and
+  rejects `COMPRESSED_EXT` at any nested position before inflation.
 - `etf_to_dream` interns decoded atoms into a node `AtomTable`.
   `etf_to_dream_unindexed` preserves canonical atom identity without adding a
   node-local table entry.
@@ -60,9 +64,20 @@ version byte and trailing bytes, and a compressed term's declared inflated
 size. `max_depth` is a DREAM extension. The direct decoder retains a hard
 1024-level safety cap even when a caller requests a larger value.
 
+The NIF prefix-sizing seam deliberately differs: its size limit covers only
+the first complete term because `enif_binary_to_term` returns that term's
+consumed width and ignores trailing input. The runtime slices to that validated
+prefix before safe scanning, trusted atom admission, or full decoding.
+
 Safe decoding rejects any atom that is absent from the supplied node atom
-table. The BIF layer additionally checks that an `EXPORT_EXT` names a loaded
-export because that requires code-server state unavailable here.
+table. The BIF layer additionally checks `EXPORT_EXT` against its current
+loaded-export view because that requires code-server state unavailable here;
+OTP's broader active-code-index entry lifecycle remains a core parity row.
+
+`LOCAL_EXT` remains unsupported by the DREAM term codec. OTP uses this
+same-VM-only format for identities such as local resource magic references;
+support requires VM-local identity and hash semantics, not a portable-tag
+fallback. The core parity register tracks that work separately.
 
 ## Map encoding
 

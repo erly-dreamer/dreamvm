@@ -72,5 +72,17 @@ serde = ["dep:serde"]
 # global allocator, which DREAM permanently declines rather than accepting as
 # an empty compatibility marker.
 
-[lints]
-workspace = true
+# Rustler's exact safe high-level topology includes one `unsafe fn` whose
+# contract is semantic (trusted ETF may admit permanent atoms). The shim's
+# implementation contains no unsafe operation, but the declaration itself is
+# linted as unsafe code. Mirror the workspace lint table at `deny` so the one
+# source-compatibility method can carry a local allowance while every actual
+# unsafe block remains denied by default.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }

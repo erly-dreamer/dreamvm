@@ -23,6 +23,7 @@ static LOAD_INFO: AtomicI64 = AtomicI64::new(i64::MIN);
 static AUTO_REREGISTRATION_REJECTED: AtomicBool = AtomicBool::new(false);
 static MANUAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static LOAD_ETF_OK: AtomicBool = AtomicBool::new(false);
 // 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
 // A boolean could not distinguish an omitted callback from a false result.
 static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
@@ -58,17 +59,23 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         rustler::schedule::consume_timeslice(env, 100),
         Ordering::Relaxed,
     );
-    manual_registered && is_scheduler_thread
+    let load_etf_ok = etf_decode_checks(env, None, b"ported_nif_etf_init_novel_7f43b691")
+        .1
+        .into_iter()
+        .all(|passed| passed);
+    LOAD_ETF_OK.store(load_etf_ok, Ordering::Relaxed);
+    manual_registered && is_scheduler_thread && load_etf_ok
 }
 
 #[rustler::nif]
-fn init_report() -> (i64, bool, bool, bool, i64) {
+fn init_report() -> (i64, bool, bool, bool, i64, bool) {
     (
         LOAD_INFO.load(Ordering::Relaxed),
         AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
         MANUAL_REGISTERED.load(Ordering::Relaxed),
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
         LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
+        LOAD_ETF_OK.load(Ordering::Relaxed),
     )
 }
 
@@ -264,6 +271,90 @@ fn env_atom_helpers<'a>(
         ),
         env.error_tuple("reason"),
     ))
+}
+
+fn small_atom_etf(name: &[u8]) -> Vec<u8> {
+    assert!(name.len() <= u8::MAX as usize);
+    let mut data = vec![131, 119, name.len() as u8];
+    data.extend_from_slice(name);
+    data
+}
+
+fn export_etf(module: &[u8], function: &[u8], arity: u8) -> Vec<u8> {
+    let mut data = vec![131, 113];
+    data.extend_from_slice(&small_atom_etf(module)[1..]);
+    data.extend_from_slice(&small_atom_etf(function)[1..]);
+    data.extend_from_slice(&[97, arity]);
+    data
+}
+
+fn etf_decode_checks(
+    env: rustler::Env<'_>,
+    compressed: Option<&[u8]>,
+    novel_name: &[u8],
+) -> (usize, Vec<bool>) {
+    let trailing = [131, 97, 42, 0];
+    let known = small_atom_etf(b"ok");
+    let novel = small_atom_etf(novel_name);
+    let malformed = [131, 104, 2, 97, 1];
+    let active = export_etf(b"erlang", b"length", 1);
+    let mut novel_export_module = novel_name.to_vec();
+    novel_export_module.extend_from_slice(b"_export_module");
+    let mut novel_export_function = novel_name.to_vec();
+    novel_export_function.extend_from_slice(b"_export_function");
+    let novel_export_module_atom = small_atom_etf(&novel_export_module);
+    let novel_export_function_atom = small_atom_etf(&novel_export_function);
+    let novel_export = export_etf(&novel_export_module, &novel_export_function, 3);
+
+    let trailing_result = env.binary_to_term(&trailing);
+    let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
+    let trailing_ok = trailing_result.and_then(|(term, _)| i64::decode(term).ok()) == Some(42);
+    let safe_novel_before = env.binary_to_term(&novel).is_none();
+    let trusted_novel = unsafe { env.binary_to_term_trusted(&novel) }.is_some();
+    let safe_novel_after = env.binary_to_term(&novel).is_some();
+    // Admit both identities without creating an export stub. Safe EXPORT_EXT
+    // must still require an active export, while trusted decoding may create
+    // the inactive stub.
+    let trusted_export_atoms = unsafe {
+        env.binary_to_term_trusted(&novel_export_module_atom)
+            .is_some()
+            && env
+                .binary_to_term_trusted(&novel_export_function_atom)
+                .is_some()
+    };
+
+    let safe_export_before = env.binary_to_term(&novel_export).is_none();
+    let trusted_export = unsafe { env.binary_to_term_trusted(&novel_export) }.is_some();
+    let safe_export_after = env.binary_to_term(&novel_export).is_none();
+
+    let mut checks = vec![
+        trailing_ok,
+        env.binary_to_term(&known).is_some(),
+        safe_novel_before,
+        trusted_novel,
+        safe_novel_after,
+        env.binary_to_term(&malformed).is_none(),
+        unsafe { env.binary_to_term_trusted(&malformed) }.is_none(),
+        env.binary_to_term(&active).is_some(),
+        trusted_export_atoms,
+        safe_export_before,
+        trusted_export,
+        safe_export_after,
+    ];
+    if let Some(compressed) = compressed {
+        checks.push(env.binary_to_term(compressed).is_none());
+        checks.push(unsafe { env.binary_to_term_trusted(compressed) }.is_none());
+    }
+    (trailing_used, checks)
+}
+
+#[rustler::nif]
+fn rustler_etf_probe(env: rustler::Env<'_>, compressed: Binary<'_>) -> (usize, Vec<bool>) {
+    etf_decode_checks(
+        env,
+        Some(compressed.as_slice()),
+        b"ported_nif_etf_novel_7f43b691",
+    )
 }
 
 // Rustler accepts any Encoder here. A term keeps the corpus focused on the

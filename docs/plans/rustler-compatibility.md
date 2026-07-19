@@ -57,8 +57,9 @@ evidence attached to every Rustler row.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
   atom text conversion, fresh reference creation, process-name lookup, and
-  `error_tuple` plus normal-call local-pid `send` are shipped; ETF conversion
-  and other itemized verbs remain.
+  `error_tuple` plus normal-call local-pid `send` are shipped. Portable ETF
+  conversion is shipped for ordinary and initialization Envs; dirty
+  term-producing operations, `LOCAL_EXT`, and other itemized verbs remain.
 - [ ] Support dirty NIF arguments and results that require call-scoped terms,
   custom codecs, or term-producing `Env` operations without making scheduler
   threads or VM state unsound. Every top-level dirty `Result`/`NifResult` is a
@@ -92,6 +93,14 @@ evidence attached to every Rustler row.
   receiver is its own sibling-scheduler tracer, and the null-message-env
   sequence-token behavior is preserved. The same-source oracle covers live,
   self, and dead delivery.
+- [ ] Finish `Env::binary_to_term` and `Env::binary_to_term_trusted` beyond the
+  shipped portable-ETF subset for ordinary and initialization Envs. The
+  source-exact methods, same-source oracle, and focused tests now cover exact
+  prefix use, trailing bytes, safe/trusted atom admission, active
+  `EXPORT_EXT`, malformed and nested-compressed input, load veto/panic effects,
+  and dirty rejection. Completion remains open on VM-local `LOCAL_EXT` and
+  OTP's loaded-import/staging export-entry lifecycle; those are explicit core
+  parity rows rather than a claim that the whole ETF family is complete.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
   surface and `SerdeTerm`. The 0.37.4 `serde` spelling/dependency and the whole
   safe feature graph now have feature-unified external-consumer coverage; the

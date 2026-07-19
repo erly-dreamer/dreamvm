@@ -176,6 +176,21 @@ pub trait ExportLookup: Send + Sync {
     }
 }
 
+/// Narrow VM-owned decoder used by Rustler's `Env::binary_to_term` methods.
+///
+/// The implementation owns atom admission and active-code lookup. It exposes
+/// neither a process identity nor the general C NIF environment surface, so
+/// the same capability can be passed to a module-load callback without
+/// fabricating a caller.
+#[doc(hidden)]
+pub trait NifExternalTermDecoder {
+    /// Decode one version-prefixed ETF term and report the exact input prefix
+    /// consumed. `safe` selects Rustler/ERTS existing-atom and active-export
+    /// checks; implementations return `None` for malformed or unsupported
+    /// input.
+    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)>;
+}
+
 /// Hooks process-aware and higher-order native code invokes on per-process
 /// state.
 pub trait BifProcess {
@@ -282,6 +297,19 @@ pub trait BifProcess {
     /// reference allocator and must not fabricate an identity.
     fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
         unimplemented!("BifProcess::make_ref has no VM reference allocator on a stub process")
+    }
+
+    /// Decode one external term through this VM's atom and active-code state.
+    ///
+    /// Stubs have no VM state and return `None`; the interpreter supplies the
+    /// exact Rustler/ERTS NIF decoder for live normal calls.
+    fn decode_nif_external_term(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _data: &[u8],
+        _safe: bool,
+    ) -> Option<(Term, usize)> {
+        None
     }
 
     /// Return the opaque identity of the VM that owns local pids in this call.

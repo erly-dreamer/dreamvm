@@ -1050,6 +1050,17 @@ pub struct ProcessBifCtx<'a> {
     pub scheduler_info: Option<SchedulerInfo>,
 }
 
+impl dreamvm_bif_traits::NifExternalTermDecoder for ProcessBifCtx<'_> {
+    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term(
+            data,
+            safe,
+            self.atom_table,
+            self.table.export_lookup().map(|lookup| lookup.as_ref()),
+        )
+    }
+}
+
 /// Per-VM scheduler info for `erlang:system_info/1` (Chain S Phase 1).
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerInfo {
@@ -9330,6 +9341,15 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .intern(name)
             .map(Term::atom_indexed)
             .map_err(|_| Exception::system_limit_no_interner())
+    }
+
+    fn decode_nif_external_term(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Term, usize)> {
+        dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(ctx, data, safe)
     }
 
     fn intern_atom_latin1(
