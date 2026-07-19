@@ -95,8 +95,8 @@ pub use native_panic::{
 #[doc(hidden)]
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeLoadTimeslice, NativeResourceDeclaration,
-    NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSet,
-    NativeResourceTransaction,
+    NativeResourceDomain, NativeResourceRegistration, NativeResourceRegistrationError,
+    NativeResourceSet, NativeResourceTransaction, NativeResourceTypeLease,
 };
 #[doc(hidden)]
 pub use nif_resource::load_count;

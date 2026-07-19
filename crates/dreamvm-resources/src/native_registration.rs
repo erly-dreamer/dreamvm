@@ -8,6 +8,7 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Hard correctness bound for resource types owned by one module generation.
 ///
@@ -33,6 +34,7 @@ pub struct NativeResourceRegistration {
     get_type_id: fn() -> TypeId,
     get_type_name: fn() -> &'static str,
     registered_name: Option<&'static str>,
+    custom_destructor: bool,
 }
 
 impl std::fmt::Debug for NativeResourceRegistration {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for NativeResourceRegistration {
             .debug_struct("NativeResourceRegistration")
             .field("type_name", &self.type_name())
             .field("registered_name", &self.name())
+            .field("custom_destructor", &self.has_custom_destructor())
             .finish()
     }
 }
@@ -52,6 +55,7 @@ impl NativeResourceRegistration {
             get_type_id: TypeId::of::<T>,
             get_type_name: std::any::type_name::<T>,
             registered_name: None,
+            custom_destructor: false,
         }
     }
 
@@ -59,6 +63,21 @@ impl NativeResourceRegistration {
     pub const fn with_name(self, name: &'static str) -> Self {
         Self {
             registered_name: Some(name),
+            ..self
+        }
+    }
+
+    /// Record whether the compatibility facade supplies an env-taking destructor.
+    ///
+    /// Plain Rust [`Drop`] does not set this flag. It is supported by the
+    /// allocation layer without a callback environment. A facade sets this
+    /// flag only for an explicit callback such as Rustler's
+    /// `Resource::destructor(self, env)`; registration rejects that callback
+    /// until DREAM has a scheduler-owned resource-finalizer environment.
+    #[doc(hidden)]
+    pub const fn with_custom_destructor(self, custom_destructor: bool) -> Self {
+        Self {
+            custom_destructor,
             ..self
         }
     }
@@ -76,6 +95,11 @@ impl NativeResourceRegistration {
     /// Name used by the native registration protocol.
     pub fn name(self) -> &'static str {
         self.registered_name.unwrap_or_else(self.get_type_name)
+    }
+
+    /// Whether this type requested an env-taking destructor callback.
+    pub const fn has_custom_destructor(self) -> bool {
+        self.custom_destructor
     }
 }
 
@@ -108,6 +132,11 @@ pub enum NativeResourceRegistrationError {
         /// Maximum distinct registration names accepted in one generation.
         limit: usize,
     },
+    /// The facade requested a callback environment DREAM cannot yet supply.
+    UnsupportedCustomDestructor {
+        /// Resource registration name whose callback cannot be installed.
+        name: &'static str,
+    },
 }
 
 impl std::fmt::Display for NativeResourceRegistrationError {
@@ -121,19 +150,46 @@ impl std::fmt::Display for NativeResourceRegistrationError {
                 formatter,
                 "native module generation cannot register more than {limit} resource types"
             ),
+            Self::UnsupportedCustomDestructor { name } => write!(
+                formatter,
+                "native resource type {name:?} requests an env-taking destructor, which is not supported"
+            ),
         }
     }
 }
 
 impl std::error::Error for NativeResourceRegistrationError {}
 
+/// VM-local identity shared by every committed resource set in one VM.
+///
+/// Identity is the allocation, not a numeric process-global id. Keeping this
+/// token opaque lets a compatibility facade reject cross-VM resource terms
+/// without installing a global `TypeId` registry.
+#[derive(Debug)]
+pub struct NativeResourceDomain {
+    _private: (),
+}
+
+impl NativeResourceDomain {
+    /// Mint one resource identity domain for a VM owner such as `CodeServer`.
+    #[doc(hidden)]
+    pub fn new() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// Immutable native resource types owned by one loaded module generation.
 ///
-/// The set contains registration metadata only. A future allocation layer can
-/// retain this generation-owned value instead of consulting global type state.
-#[derive(Debug, Clone, Default)]
+/// Before publication the set is unbound staging metadata. The code server
+/// binds it to its VM's [`NativeResourceDomain`] and stores the one canonical
+/// `Arc`. Resource allocations retain that `Arc` through
+/// [`NativeResourceTypeLease`], so purge can remove the callable generation
+/// without invalidating already-existing resource handles.
+#[derive(Debug, Default)]
 pub struct NativeResourceSet {
     by_name: HashMap<&'static str, NativeResourceRegistration>,
+    active_by_type: HashMap<TypeId, &'static str>,
+    domain: Option<Arc<NativeResourceDomain>>,
 }
 
 impl NativeResourceSet {
@@ -155,6 +211,126 @@ impl NativeResourceSet {
     /// Rust identity registered under `name`, when present.
     pub fn type_id_for_name(&self, name: &str) -> Option<TypeId> {
         self.by_name.get(name).copied().map(|entry| entry.type_id())
+    }
+
+    /// Registration name selected by the last successful registration of `type_id`.
+    ///
+    /// Rustler's registration map is keyed by `TypeId`; registering one Rust
+    /// type under another name replaces the type's allocation target. DREAM
+    /// records that order inside this generation instead of a process-global
+    /// map.
+    pub fn active_name_for_type_id(&self, type_id: TypeId) -> Option<&'static str> {
+        self.active_by_type.get(&type_id).copied()
+    }
+
+    /// Whether this set has been committed into a VM resource domain.
+    pub fn is_bound(&self) -> bool {
+        self.domain.is_some()
+    }
+
+    /// Whether two committed generations belong to the same VM.
+    ///
+    /// Different generations in one VM compare true; independently created
+    /// VMs compare false even if they link the same Rust type and module name.
+    pub fn same_domain(&self, other: &Self) -> bool {
+        match (&self.domain, &other.domain) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    /// Bind staged metadata to the exact VM that committed it.
+    ///
+    /// Called once by the code server at successful load finalization. An
+    /// already-bound set indicates an ownership bug and fails loudly.
+    #[doc(hidden)]
+    pub fn bind_to_domain(mut self, domain: Arc<NativeResourceDomain>) -> Self {
+        assert!(
+            self.domain.is_none(),
+            "native resource set cannot be committed into more than one VM domain"
+        );
+        // RESOURCE-ARC FOLLOW-UP: once allocations can retain these sets, the
+        // domain must also keep weak `(module, registered_name)` ownership.
+        // OTP leaves a purged resource type discoverable while any instance
+        // retains it, so a later CREATE-only load of the same key fails until
+        // that lease dies (or TAKEOVER succeeds). Do not model that as a strong
+        // registry: the domain must not itself keep stale resource types alive.
+        self.domain = Some(domain);
+        self
+    }
+
+    /// Retain the active registration for `type_id` and this exact generation.
+    ///
+    /// Uncommitted staging sets cannot mint leases. The returned value is the
+    /// future allocation/codec identity: exact type decoding compares leases,
+    /// while encoding compares their VM domains.
+    pub fn lease_for_type_id(self: &Arc<Self>, type_id: TypeId) -> Option<NativeResourceTypeLease> {
+        self.domain.as_ref()?;
+        let name = self.active_name_for_type_id(type_id)?;
+        let registration = self.by_name.get(name).copied()?;
+        debug_assert_eq!(registration.type_id(), type_id);
+        Some(NativeResourceTypeLease {
+            owner: Arc::clone(self),
+            registration,
+        })
+    }
+
+    /// Typed form of [`Self::lease_for_type_id`].
+    pub fn lease_for<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+    ) -> Option<NativeResourceTypeLease> {
+        self.lease_for_type_id(TypeId::of::<T>())
+    }
+}
+
+/// Owned identity of one active resource type in one committed generation.
+///
+/// Cloning a lease retains only bounded registration metadata. It deliberately
+/// does not retain executable module code; DREAM links native implementations
+/// statically, while the exact generation set remains sufficient to reject a
+/// term decoded through another generation.
+#[derive(Clone)]
+pub struct NativeResourceTypeLease {
+    owner: Arc<NativeResourceSet>,
+    registration: NativeResourceRegistration,
+}
+
+impl NativeResourceTypeLease {
+    /// Registered resource name selected for this Rust type.
+    pub fn name(&self) -> &'static str {
+        self.registration.name()
+    }
+
+    /// Rust identity represented by this lease.
+    pub fn type_id(&self) -> TypeId {
+        self.registration.type_id()
+    }
+
+    /// Whether `other` is the exact resource type in the exact generation.
+    pub fn same_type(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && self.registration.name() == other.registration.name()
+            && self.registration.type_id() == other.registration.type_id()
+    }
+
+    /// Whether `other` belongs to the same VM, independent of generation.
+    pub fn same_domain(&self, other: &Self) -> bool {
+        self.owner.same_domain(&other.owner)
+    }
+
+    /// Whether this type lease belongs to the committed `set`'s VM.
+    pub fn belongs_to_domain(&self, set: &NativeResourceSet) -> bool {
+        self.owner.same_domain(set)
+    }
+}
+
+impl std::fmt::Debug for NativeResourceTypeLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeResourceTypeLease")
+            .field("name", &self.name())
+            .field("type_id", &self.type_id())
+            .finish_non_exhaustive()
     }
 }
 
@@ -194,8 +370,16 @@ impl NativeResourceTransaction {
         registration: NativeResourceRegistration,
     ) -> Result<(), NativeResourceRegistrationError> {
         let name = registration.name();
+        if registration.has_custom_destructor() {
+            return Err(NativeResourceRegistrationError::UnsupportedCustomDestructor { name });
+        }
         if let Some(existing) = self.staged.by_name.get(name).copied() {
             return if existing.type_id() == registration.type_id() {
+                // Repeating an earlier name after registering the same Rust
+                // type under another name selects this registration again.
+                self.staged
+                    .active_by_type
+                    .insert(registration.type_id(), name);
                 Ok(())
             } else {
                 Err(NativeResourceRegistrationError::DuplicateName { name })
@@ -207,6 +391,9 @@ impl NativeResourceTransaction {
             });
         }
         self.staged.by_name.insert(name, registration);
+        self.staged
+            .active_by_type
+            .insert(registration.type_id(), name);
         Ok(())
     }
 
@@ -277,6 +464,121 @@ mod tests {
         transaction.register(registration).unwrap();
         transaction.register(registration).unwrap();
         assert_eq!(transaction.finish().len(), 1);
+    }
+
+    #[test]
+    fn registration_order_selects_the_active_name_for_each_type() {
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("first-name"))
+            .unwrap();
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("second-name"))
+            .unwrap();
+
+        let staged = transaction.finish();
+        assert_eq!(
+            staged.active_name_for_type_id(TypeId::of::<First>()),
+            Some("second-name")
+        );
+
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("first-name"))
+            .unwrap();
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("second-name"))
+            .unwrap();
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("first-name"))
+            .unwrap();
+        assert_eq!(
+            transaction
+                .finish()
+                .active_name_for_type_id(TypeId::of::<First>()),
+            Some("first-name"),
+            "an idempotent repeat still becomes the TypeId's last registration"
+        );
+    }
+
+    #[test]
+    fn custom_destructor_is_a_typed_registration_veto() {
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        assert_eq!(
+            transaction.register(
+                NativeResourceRegistration::new::<First>()
+                    .with_name("callback-resource")
+                    .with_custom_destructor(true)
+            ),
+            Err(
+                NativeResourceRegistrationError::UnsupportedCustomDestructor {
+                    name: "callback-resource"
+                }
+            )
+        );
+        assert!(transaction.finish().is_empty());
+    }
+
+    #[test]
+    fn committed_leases_distinguish_generation_and_vm_identity() {
+        fn committed_set(
+            domain: &Arc<NativeResourceDomain>,
+            name: &'static str,
+        ) -> Arc<NativeResourceSet> {
+            let mut transaction = NativeResourceTransaction::new("module", "crate");
+            transaction
+                .register(NativeResourceRegistration::new::<First>().with_name(name))
+                .unwrap();
+            Arc::new(transaction.finish().bind_to_domain(Arc::clone(domain)))
+        }
+
+        let first_vm = Arc::new(NativeResourceDomain::new());
+        let second_vm = Arc::new(NativeResourceDomain::new());
+        let first_generation = committed_set(&first_vm, "shared");
+        let second_generation = committed_set(&first_vm, "shared");
+        let foreign_generation = committed_set(&second_vm, "shared");
+
+        let first = first_generation.lease_for::<First>().unwrap();
+        let first_again = first_generation.lease_for::<First>().unwrap();
+        let second = second_generation.lease_for::<First>().unwrap();
+        let foreign = foreign_generation.lease_for::<First>().unwrap();
+
+        assert!(first.same_type(&first_again));
+        assert!(!first.same_type(&second));
+        assert!(first.same_domain(&second));
+        assert!(!first.same_domain(&foreign));
+        assert!(first.belongs_to_domain(&second_generation));
+        assert!(!first.belongs_to_domain(&foreign_generation));
+    }
+
+    #[test]
+    fn uncommitted_staging_metadata_cannot_mint_a_type_lease() {
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<First>())
+            .unwrap();
+        let staged = Arc::new(transaction.finish());
+
+        assert!(!staged.is_bound());
+        assert!(staged.lease_for::<First>().is_none());
+    }
+
+    #[test]
+    fn a_type_lease_retains_generation_metadata_after_registry_purge() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("retained"))
+            .unwrap();
+        let generation = Arc::new(transaction.finish().bind_to_domain(domain));
+        let weak_generation = Arc::downgrade(&generation);
+        let lease = generation.lease_for::<First>().unwrap();
+
+        drop(generation);
+        assert!(weak_generation.upgrade().is_some());
+        assert_eq!(lease.name(), "retained");
+        drop(lease);
+        assert!(weak_generation.upgrade().is_none());
     }
 
     #[test]

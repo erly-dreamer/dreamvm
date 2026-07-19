@@ -297,11 +297,36 @@ stages automatic resource registrations, and invokes the optional callback.
 Finalization accepts only the original code-server identity, generation, and
 attempt token: a stale attempt cannot commit after abort, rollback, or another
 attempt. Success installs one immutable resource-registration set with the
-loaded generation; failure removes only the attempt state. The set follows
-that generation through pending/current/old transitions and is discarded with
-the generation. A generation cannot be committed or deleted while its native
-load is in flight, which is the minimum serialization needed to keep callback
-execution outside the registry lock.
+loaded generation; failure removes only the attempt state. Each `CodeServer`
+owns an opaque native-resource domain, so finalization binds the staged set to
+that VM before publishing its one canonical `Arc`. An exact-module lookup
+returns the set only when the supplied `DreamModule` object is the owned
+pending, current, or old generation; a same-named foreign object cannot borrow
+the binding. Future resource allocations retain a type lease into that `Arc`.
+The binding follows its generation through pending/current/old transitions;
+delete moves it to old and purge removes the registry's reference, while an
+already-issued lease keeps the bounded type metadata and VM-domain identity
+alive. Independent code servers never share a domain even when they load the
+same linked module. A generation cannot be committed or deleted while its
+native load is in flight, which is the minimum serialization needed to keep
+callback execution outside the registry lock.
+
+Registration tracks the active name for each Rust `TypeId` in callback order;
+that map belongs to the committed generation, not the host process. An
+env-taking custom destructor marker is a typed registration veto until a
+scheduler-owned resource-finalizer environment exists; compatibility facades
+are responsible for propagating that marker from their resource trait. Plain
+Rust `Drop` does not require that callback environment and remains eligible for
+the subsequent allocation slice.
+
+The domain currently supplies VM identity, not the complete OTP resource-type
+table. Before `ResourceArc` allocation is exposed, it must gain weak live-type
+ownership keyed by module and registered name. OTP retains a purged type while
+resource instances use it, so a later CREATE-only registration of the same key
+fails until the last lease disappears; TAKEOVER is the separate operation that
+may inherit those objects. The registry must use weak ownership, and DREAM does
+not yet implement TAKEOVER. ResourceArc, codecs, callbacks, monitoring, and
+resource-backed binaries remain open in the Rustler compatibility plan.
 
 Repeating the call in one generation reports `reload`; a candidate whose
 predecessor is loaded reports unsupported `upgrade`; old code reports
@@ -331,8 +356,9 @@ transactional store, not an executor or worker pool.
 - Module-keyed NIF load state cannot cross a VM or code generation, and a BIF
   owned by another native crate cannot validate an interception declaration.
 - Native load finalization requires the exact attempt token; resource
-  registration conflict, cap exhaustion, callback `false`, or callback panic
-  rolls back the attempt without publishing a partial resource set.
+  registration conflict, cap exhaustion, unsupported env-taking destructor,
+  callback `false`, or callback panic rolls back the attempt without publishing
+  a partial resource set.
 - Bundle constructors validate required archives before exposing installable
   handles. Malformed or contradictory required content fails closed; malformed
   optional image bytes remain an inspectable raw-fallback reason.

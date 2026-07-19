@@ -82,14 +82,43 @@ Rustler's generated auto-registration followed by an explicit registration in
 the load callback. A different type claiming the same registered name is a
 typed conflict. Each generation is bounded to 1,024 distinct types; reaching
 that correctness cap aborts the attempt rather than publishing a partial set.
+The set also records the last successful registration name for each `TypeId`.
+Registering one Rust type under several names therefore selects its allocation
+type in registration order without leaking that selection across a generation
+or VM. Repeating an earlier exact registration selects that name again while
+remaining idempotent in the name table.
+
+Staged sets have no runtime owner and cannot mint resource-type leases. On a
+successful load, the code server binds the set to one opaque
+`NativeResourceDomain` shared by that VM's generations and publishes one
+canonical `Arc<NativeResourceSet>`. A `NativeResourceTypeLease` retains that
+exact set plus its selected type registration. Exact type identity compares
+the generation set, registered name, and Rust type; VM ownership compares the
+domain independently of generation. Two VMs linking the same module and Rust
+type therefore remain distinct, while a lease can outlive delete and purge of
+its code-server binding. This is the ownership substrate for future
+`ResourceArc` allocation and codecs, not an allocation implementation.
+
+A `NativeResourceRegistration` marked as requesting an env-taking destructor
+is rejected with `UnsupportedCustomDestructor` and aborts the local
+registration transaction. Compatibility facades must propagate that marker
+when their resource trait declares the callback. Ordinary Rust `Drop` is not a
+custom callback and remains valid metadata for the allocation slice.
+Supporting `destructor(self, env)` requires a scheduler-owned finalizer
+environment and shutdown policy; silently treating ordinary call context as a
+destructor environment is not allowed.
 
 This layer registers types only. It does not allocate Rustler resource values,
 encode or decode resource terms, dispatch destructor or `down` callbacks, or
 define resource-backed binary ownership. The future `ResourceArc` design may
 reuse this transaction boundary, but must separately prove erased allocation
 identity, callback-vtable lifetime, codecs, monitoring, and exactly-once final
-destruction. The current `TypeId` and name metadata is not sufficient evidence
-for those contracts.
+destruction. Before allocations land, the VM domain also needs weak live-type
+ownership keyed by module and registered name. OTP keeps a purged resource
+type discoverable while an instance retains it: a later CREATE-only load of
+the same key must fail until that lease dies, unless a supported TAKEOVER
+succeeds. That registry must be weak so it enforces the collision without
+keeping stale types alive. DREAM does not yet support resource-type takeover.
 
 `OnOwnerDown` is separate and opt-in. It is behavior, not registration
 boilerplate. `ResourceOwner` captures a pid together with a weak reference to

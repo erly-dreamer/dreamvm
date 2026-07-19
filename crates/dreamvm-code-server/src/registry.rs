@@ -636,6 +636,13 @@ pub struct CodeServer {
     /// O(1) lookup per the performance budget in the scope doc.
     modules: HashMap<Atom, ModuleEntry>,
 
+    /// Opaque resource identity shared by generations committed in this VM.
+    ///
+    /// Native allocations retain their exact generation set while this token
+    /// distinguishes otherwise-identical registrations in another VM hosted
+    /// by the same process.
+    native_resource_domain: Arc<dreamvm_resources::NativeResourceDomain>,
+
     /// Identity that prevents a token minted by another VM's code server from
     /// finalizing this server's candidate.
     code_server_id: u64,
@@ -689,6 +696,7 @@ impl CodeServer {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
             code_server_id: NEXT_CODE_SERVER_ID.fetch_add(1, Ordering::Relaxed),
             next_pending_generation: 1,
             next_module_nif_attempt: 1,
@@ -1075,6 +1083,7 @@ impl CodeServer {
         attempt: ModuleNifLoadAttempt,
         resources: Option<dreamvm_resources::NativeResourceSet>,
     ) -> Result<(), ModuleNifFinalizeError> {
+        let resource_domain = Arc::clone(&self.native_resource_domain);
         let ModuleNifLoadAttempt {
             module,
             code_server_id,
@@ -1120,9 +1129,26 @@ impl CodeServer {
         }
 
         *binding = resources.map(|resources| ModuleNifBinding::Loaded {
-            resources: Arc::new(resources),
+            resources: Arc::new(resources.bind_to_domain(resource_domain)),
         });
         Ok(())
+    }
+
+    /// Resolve native resource registrations for one exact owned generation.
+    ///
+    /// Pointer identity is deliberate: a same-named `DreamModule` constructed
+    /// elsewhere cannot borrow the current generation's native state. The
+    /// returned `Arc` is also the generation lease retained by future resource
+    /// allocations after delete/purge removes the code-server binding.
+    #[doc(hidden)]
+    pub fn module_nif_resources(
+        &self,
+        module: &DreamModule,
+    ) -> Option<Arc<dreamvm_resources::NativeResourceSet>> {
+        match self.module_nif_binding(module)? {
+            ModuleNifBinding::Loaded { resources } => Some(Arc::clone(resources)),
+            ModuleNifBinding::Loading { .. } => None,
+        }
     }
 
     /// Number of native resource types committed for an exact owned generation.
@@ -1130,8 +1156,16 @@ impl CodeServer {
     /// Returns `None` for an unregistered, foreign, or in-flight generation.
     #[doc(hidden)]
     pub fn module_nif_resource_count(&self, module: &DreamModule) -> Option<usize> {
+        match self.module_nif_binding(module)? {
+            ModuleNifBinding::Loaded { resources } => Some(resources.len()),
+            ModuleNifBinding::Loading { .. } => None,
+        }
+    }
+
+    /// Native binding attached to one exact current, old, or pending module.
+    fn module_nif_binding(&self, module: &DreamModule) -> Option<&ModuleNifBinding> {
         let entry = self.modules.get(module.name.atom())?;
-        let binding = if entry
+        if entry
             .curr
             .as_deref()
             .is_some_and(|current| std::ptr::eq(current, module))
@@ -1154,10 +1188,6 @@ impl CodeServer {
                 .and_then(|pending| pending.nif.as_ref())
         } else {
             None
-        }?;
-        match binding {
-            ModuleNifBinding::Loaded { resources } => Some(resources.len()),
-            ModuleNifBinding::Loading { .. } => None,
         }
     }
 

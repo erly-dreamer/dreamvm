@@ -348,6 +348,19 @@ fn separate_code_servers_load_the_same_module_independently() {
         second.begin_module_nif_load(&shared),
         ModuleNifLoadResult::Reload
     );
+
+    let first_resources = first
+        .module_nif_resources(&shared)
+        .expect("first VM owns a committed set");
+    let second_resources = second
+        .module_nif_resources(&shared)
+        .expect("second VM owns a committed set");
+    assert!(first_resources.is_bound());
+    assert!(second_resources.is_bound());
+    assert!(
+        !first_resources.same_domain(&second_resources),
+        "same linked module in two VMs must not share resource identity"
+    );
 }
 
 #[test]
@@ -366,6 +379,39 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
         .finalize_module_nif_load(attempt, Some(transaction.finish()))
         .unwrap();
     assert_eq!(server.module_nif_resource_count(&resource_only), Some(1));
+    let committed = server
+        .module_nif_resources(&resource_only)
+        .expect("successful finalization publishes the exact generation set");
+    let lease = committed
+        .lease_for::<RegisteredOnly>()
+        .expect("the committed type can mint an allocation lease");
+    assert_eq!(lease.name(), "registered-only");
+    drop(committed);
+
+    let same_name_foreign_object = module(RESOURCE_ONLY_MODULE, 9).0;
+    assert!(
+        server
+            .module_nif_resources(&same_name_foreign_object)
+            .is_none(),
+        "module name equality cannot borrow another generation's resources"
+    );
+
+    let resource_only_name = atom(RESOURCE_ONLY_MODULE);
+    assert_eq!(
+        server.delete_current(&resource_only_name),
+        DeleteResult::Deleted
+    );
+    assert!(
+        server.module_nif_resources(&resource_only).is_some(),
+        "delete moves the complete generation binding to old"
+    );
+    server.remove_old(&resource_only_name);
+    assert!(server.module_nif_resources(&resource_only).is_none());
+    assert_eq!(
+        lease.name(),
+        "registered-only",
+        "a native allocation lease outlives the purged code-server binding"
+    );
 
     let (callback_only_module, info) = module(CALLBACK_ONLY_MODULE, 1);
     server.load_module(Arc::clone(&callback_only_module), info);
