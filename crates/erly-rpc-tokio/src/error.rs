@@ -39,11 +39,13 @@ impl From<erly_erldist::NodeDownReason> for ClosedReason {
 /// type.
 ///
 /// The `label` carried by [`Timeout`](DriveError::Timeout),
-/// [`NodeDown`](DriveError::NodeDown), and [`DriverGone`](DriveError::DriverGone)
-/// is the diagnostic call label from the
-/// [`RpcEnvelope`](erly_rpc::RpcEnvelope) (for example `"net_adm:ping"`),
-/// so a wrapping error type's `From<DriveError<_>>` impl can name the
-/// call that failed instead of falling back to a generic string.
+/// [`NodeDown`](DriveError::NodeDown), [`DriverGone`](DriveError::DriverGone),
+/// and [`SpawnNotNegotiated`](DriveError::SpawnNotNegotiated) is a diagnostic
+/// call label. For `run_rpc` it comes from the
+/// [`RpcEnvelope`](erly_rpc::RpcEnvelope) (for example `"net_adm:ping"`); for
+/// the erpc family it is the fixed verb name (`"erpc_call"` / `"erpc_cast"`).
+/// A wrapping error type's `From<DriveError<_>>` impl can name the call that
+/// failed instead of falling back to a generic string.
 /// [`Adapter`](DriveError::Adapter) carries the typed transport source
 /// instead of a label.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +74,22 @@ pub enum DriveError<E: std::error::Error + 'static> {
     #[error("driver task ended unexpectedly during {label}")]
     DriverGone {
         /// The diagnostic call label from the envelope.
+        label: &'static str,
+    },
+    /// An erpc entry point was invoked against an [`Rpc`](erly_rpc::Rpc)
+    /// constructed with `spawn_negotiated = false`. erpc requires
+    /// `DFLAG_SPAWN` to have been negotiated at the underlying distribution
+    /// handshake; construct the [`Rpc`] via `Rpc::new(local, true)` only when
+    /// the adapter's `negotiated_flags().contains(DFlag::Spawn)`.
+    ///
+    /// Surfaces from [`AsyncClient::erpc_call`](crate::AsyncClient::erpc_call)
+    /// and [`AsyncClient::erpc_cast`](crate::AsyncClient::erpc_cast). The
+    /// driver fires the per-call waker with
+    /// [`CallOutcome::SpawnNotNegotiated`](crate::CallOutcome::SpawnNotNegotiated)
+    /// immediately, without putting any message on the wire.
+    #[error("erpc {label} requires DFLAG_SPAWN; Rpc was built spawn_negotiated=false")]
+    SpawnNotNegotiated {
+        /// The diagnostic call label (the erpc verb, e.g. `"erpc_call"`).
         label: &'static str,
     },
 }

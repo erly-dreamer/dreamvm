@@ -1,0 +1,399 @@
+//! Unit tests for the `erpc_call` / `erpc_cast` family on `AsyncClient` and
+//! `AsyncRpcDriver`.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use erly_erldist::{
+    AsyncAdapter, DFlags, DistEvent, DistMessage, SpawnReplyFlags, SpawnResult,
+};
+use erly_etf::Term;
+use erly_otp_harness::mock::atom;
+use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
+use erly_rpc::{ErpcOptions, ErpcReply, Rpc, Status};
+use erly_symbols::{Atom, MonitorTarget, Pid};
+use erly_rpc_tokio::{AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop};
+use tokio::sync::{mpsc, oneshot};
+
+fn rpc_with_spawn() -> Rpc {
+    Rpc::new(mock_local_caller(), true)
+}
+
+#[derive(Debug)]
+struct TestError(String);
+impl fmt::Display for TestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for TestError {}
+impl From<DriveError<erly_otp_harness::mock_async::MockAsyncError>> for TestError {
+    fn from(e: DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self {
+        TestError(format!("{e:?}"))
+    }
+}
+
+struct ErpcRoundTripAdapter {
+    sent: Arc<Mutex<Vec<DistMessage>>>,
+    queued_events: VecDeque<Vec<DistEvent>>,
+    reply_value: Term,
+}
+
+impl ErpcRoundTripAdapter {
+    fn new(reply_value: Term) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                sent: sent.clone(),
+                queued_events: VecDeque::new(),
+                reply_value,
+            },
+            sent,
+        )
+    }
+}
+
+impl AsyncAdapter for ErpcRoundTripAdapter {
+    type Error = erly_otp_harness::mock_async::MockAsyncError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        if let DistMessage::SpawnRequest {
+            request_id,
+            from,
+            arg_list,
+            ..
+        } = &msg
+        {
+            let result_ref = match &arg_list {
+                Term::List { elements, .. } => elements.first().cloned().unwrap_or(Term::Nil),
+                _ => Term::Nil,
+            };
+            let worker_pid = Pid::new(Atom::known("peer@127.0.0.1"), 99, 0, 1);
+            let spawn_reply = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                request_id: request_id.clone(),
+                to: from.clone(),
+                flags: SpawnReplyFlags::from_raw(0),
+                result: SpawnResult::Spawned(worker_pid.clone()),
+                trace_token: None,
+            }));
+            let reason = Term::Tuple(vec![
+                result_ref,
+                Term::Atom(atom("return")),
+                self.reply_value.clone(),
+            ]);
+            let monitor_exit = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(worker_pid),
+                to: from.clone(),
+                ref_: request_id.clone(),
+                reason,
+            }));
+            self.queued_events.push_back(vec![spawn_reply, monitor_exit]);
+        }
+        self.sent.lock().unwrap().push(msg);
+        Ok(())
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+        tokio::task::yield_now().await;
+        Ok(self.queued_events.pop_front().unwrap_or_default())
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        DFlags::default()
+    }
+}
+
+#[tokio::test]
+async fn erpc_call_returns_reply_term() {
+    let reply_value = Term::Atom(atom("pong"));
+    let (adapter, _sent) = ErpcRoundTripAdapter::new(reply_value.clone());
+    let rpc = rpc_with_spawn();
+    let client: AsyncClient<ErpcRoundTripAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+
+    let result = client
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .await;
+    client.shutdown().await;
+
+    let term = result.expect("expected Ok(reply), got Err");
+    let parsed = ErpcReply::parse(&term);
+    match parsed {
+        ErpcReply::Return(v) => assert_eq!(v, reply_value),
+        other => panic!("expected ErpcReply::Return, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn erpc_call_with_options_passes_options_through() {
+    use erly_erldist::SpawnOption;
+
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = rpc_with_spawn();
+    let mut client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+    client.set_rpc_timeout(Duration::from_millis(50));
+
+    let options = ErpcOptions {
+        link: true,
+        group_leader: None,
+        priority: Some(atom("high")),
+        max_heap_size: Some(123),
+        timeout_hint: None,
+    };
+    let _ = client
+        .erpc_call_with_options(atom("m"), atom("f"), vec![], options)
+        .await;
+
+    let sent_msgs = sent.lock().unwrap().clone();
+    assert_eq!(sent_msgs.len(), 1, "exactly one SpawnRequest should be sent");
+
+    let DistMessage::SpawnRequest {
+        options: wire_opts,
+        ..
+    } = &sent_msgs[0]
+    else {
+        panic!("expected SpawnRequest, got {:?}", sent_msgs[0]);
+    };
+
+    assert!(
+        wire_opts.iter().any(|o| matches!(o, SpawnOption::Link)),
+        "Link option missing: {wire_opts:?}"
+    );
+    assert!(
+        wire_opts
+            .iter()
+            .any(|o| matches!(o, SpawnOption::Monitor)),
+        "Monitor option missing: {wire_opts:?}"
+    );
+    assert!(
+        wire_opts
+            .iter()
+            .any(|o| matches!(o, SpawnOption::Priority(a) if a.as_str() == "high")),
+        "Priority(high) option missing: {wire_opts:?}"
+    );
+    assert!(
+        wire_opts
+            .iter()
+            .any(|o| matches!(o, SpawnOption::MaxHeapSize(123))),
+        "MaxHeapSize(123) option missing: {wire_opts:?}"
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn erpc_call_spawn_not_negotiated_surfaces_error() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = Rpc::new(mock_local_caller(), false);
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+
+    let result = client.erpc_call(atom("m"), atom("f"), vec![]).await;
+    client.shutdown().await;
+
+    let err = result.expect_err("expected Err(SpawnNotNegotiated)");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("SpawnNotNegotiated") || msg.contains("DFLAG_SPAWN"),
+        "wrapper error should carry SpawnNotNegotiated: {msg}"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "no message should be sent on SpawnNotNegotiated"
+    );
+}
+
+#[tokio::test]
+async fn erpc_cast_does_not_wait_for_reply() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = rpc_with_spawn();
+    let mut client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+    client.set_rpc_timeout(Duration::from_secs(2));
+
+    let result = client.erpc_cast(atom("m"), atom("f"), vec![]).await;
+    assert!(result.is_ok(), "cast should return Ok after send: {result:?}");
+
+    let sent_msgs = sent.lock().unwrap().clone();
+    assert_eq!(sent_msgs.len(), 1, "cast should send exactly one SpawnRequest");
+    assert!(
+        matches!(sent_msgs[0], DistMessage::SpawnRequest { .. }),
+        "expected SpawnRequest, got {:?}",
+        sent_msgs[0]
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn erpc_cast_spawn_not_negotiated_surfaces_error() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = Rpc::new(mock_local_caller(), false);
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+
+    let result = client.erpc_cast(atom("m"), atom("f"), vec![]).await;
+    client.shutdown().await;
+
+    let err = result.expect_err("expected Err(SpawnNotNegotiated)");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("SpawnNotNegotiated") || msg.contains("DFLAG_SPAWN"),
+        "wrapper error should carry SpawnNotNegotiated: {msg}"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "no message should be sent on SpawnNotNegotiated"
+    );
+}
+
+#[tokio::test]
+async fn erpc_call_timeout_cancels_pending() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = rpc_with_spawn();
+    let mut client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+    client.set_rpc_timeout(Duration::from_millis(50));
+
+    let result = client.erpc_call(atom("m"), atom("f"), vec![]).await;
+    let err = result.expect_err("expected timeout error");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("Timeout") || msg.contains("timed out"),
+        "wrapper error should carry Timeout: {msg}"
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn drive_loop_issue_erpc_cast_returns_sent_outcome() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = rpc_with_spawn();
+    let driver = AsyncRpcDriver::new(adapter, rpc);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    tokio::spawn(drive_loop(driver, cmd_rx, None));
+
+    let (outcome_tx, outcome_rx) = oneshot::channel();
+    cmd_tx
+        .send(DriverCmd::IssueErpcCast {
+            module: atom("m"),
+            function: atom("f"),
+            args: vec![],
+            outcome_tx,
+        })
+        .await
+        .expect("cmd_tx send ok");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), outcome_rx)
+        .await
+        .expect("outcome within 2s")
+        .expect("oneshot not dropped");
+    assert!(outcome.is_ok(), "cast outcome should be Ok: {outcome:?}");
+}
+
+#[tokio::test]
+async fn drive_loop_issue_erpc_call_spawn_not_negotiated_fires_waker() {
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = Rpc::new(mock_local_caller(), false);
+    let driver = AsyncRpcDriver::new(adapter, rpc);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    tokio::spawn(drive_loop(driver, cmd_rx, None));
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let (id_tx, id_rx) = oneshot::channel();
+    cmd_tx
+        .send(DriverCmd::IssueErpcCall {
+            module: atom("m"),
+            function: atom("f"),
+            args: vec![],
+            options: ErpcOptions::default(),
+            reply_tx,
+            id_tx,
+        })
+        .await
+        .expect("cmd_tx send ok");
+
+    let id = tokio::time::timeout(Duration::from_secs(2), id_rx)
+        .await
+        .expect("id within 2s")
+        .expect("id_tx not dropped");
+    assert!(id.is_none(), "id should be None on SpawnNotNegotiated");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        .await
+        .expect("outcome within 2s")
+        .expect("reply_tx not dropped");
+    assert!(
+        matches!(outcome, CallOutcome::SpawnNotNegotiated),
+        "expected CallOutcome::SpawnNotNegotiated, got {outcome:?}"
+    );
+
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "no SpawnRequest should be emitted on SpawnNotNegotiated"
+    );
+}
+
+#[tokio::test]
+async fn erpc_call_sent_message_matches_codec_direct() {
+    let mut rpc_direct = rpc_with_spawn();
+    let (_expected_id, expected_msg) = rpc_direct
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+    let rpc = rpc_with_spawn();
+    let mut client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+    client.set_rpc_timeout(Duration::from_millis(50));
+
+    let _ = client.erpc_call(atom("erlang"), atom("node"), vec![]).await;
+
+    let sent_msgs = sent.lock().unwrap().clone();
+    assert_eq!(sent_msgs.len(), 1, "exactly one SpawnRequest should be sent");
+
+    let DistMessage::SpawnRequest {
+        module: sent_module,
+        function: sent_function,
+        arity: sent_arity,
+        ..
+    } = &sent_msgs[0]
+    else {
+        panic!("expected SpawnRequest, got {:?}", sent_msgs[0]);
+    };
+    let DistMessage::SpawnRequest {
+        module: expected_module,
+        function: expected_function,
+        arity: expected_arity,
+        ..
+    } = &expected_msg
+    else {
+        panic!("expected SpawnRequest from direct codec call");
+    };
+    assert_eq!(sent_module, expected_module, "module mismatch");
+    assert_eq!(sent_function, expected_function, "function mismatch");
+    assert_eq!(sent_arity, expected_arity, "arity mismatch");
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn erpc_cast_on_failing_adapter_surfaces_nodedown() {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    let rpc = rpc_with_spawn();
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+
+    let result = client.erpc_cast(atom("m"), atom("f"), vec![]).await;
+    client.shutdown().await;
+
+    let err = result.expect_err("expected Err on failing adapter");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("NodeDown") || msg.contains("node went down"),
+        "wrapper error should carry NodeDown on send failure: {msg}"
+    );
+}
+
+#[allow(dead_code)]
+fn _suppress_unused() {
+    let _ = Status::Pending;
+}

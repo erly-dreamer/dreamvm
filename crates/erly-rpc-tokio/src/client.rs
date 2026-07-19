@@ -1,7 +1,9 @@
 //! The standalone async RPC client.
 //!
 //! [`AsyncClient`] spawns its own driver task via [`drive_loop`] and exposes
-//! a single typed call round-trip via [`AsyncClient::run_rpc`]. Callers who
+//! a single typed call round-trip via [`AsyncClient::run_rpc`] (legacy rex
+//! path) or the erpc family ([`AsyncClient::erpc_call`] /
+//! [`AsyncClient::erpc_cast`], modern `spawn_request` path). Callers who
 //! already have a pool / node task should use [`drive_loop`] directly with
 //! their existing task instead.
 
@@ -10,11 +12,12 @@ use std::time::Duration;
 
 use erly_erldist::AsyncAdapter;
 use erly_etf::Term;
-use erly_rpc::{Rpc, RpcEnvelope, Status};
+use erly_rpc::{ErpcOptions, Rpc, RpcEnvelope, Status};
+use erly_symbols::Atom;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::driver::{AsyncRpcDriver, CallOutcome, DriverCmd, drive_loop};
+use crate::driver::{AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, drive_loop};
 use crate::error::{ClosedReason, DriveError};
 
 /// The default per-call RPC round-trip deadline a freshly-built [`AsyncClient`]
@@ -150,6 +153,12 @@ where
                 // Treat as DriverGone defensively.
                 Err(E::from(DriveError::DriverGone { label }))
             }
+            Ok(Ok(CallOutcome::SpawnNotNegotiated)) => {
+                // Defensive: SpawnNotNegotiated is only fired by the erpc
+                // path; the legacy rex `run_rpc` never produces it. Treat
+                // as DriverGone if it ever surfaces here.
+                Err(E::from(DriveError::DriverGone { label }))
+            }
             Ok(Err(_)) => {
                 // Oneshot sender dropped = driver task died.
                 Err(E::from(DriveError::DriverGone { label }))
@@ -159,6 +168,185 @@ where
                 let _ = self.cmd_tx.try_send(DriverCmd::Cancel { pending_id });
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
+        }
+    }
+
+    /// Diagnostic label threaded through the erpc-family `DriveError`
+    /// variants. The erpc entry points take `module` / `function` as runtime
+    /// [`Atom`] values rather than a statically-labelled [`RpcEnvelope`], so
+    /// the verbs carry a fixed label naming the erpc call shape. The
+    /// caller's wrapping error type can preserve the module / function via
+    /// its own call-site context if needed.
+    const ERPC_CALL_LABEL: &'static str = "erpc_call";
+    const ERPC_CAST_LABEL: &'static str = "erpc_cast";
+
+    /// Run one `erpc:call` round trip with the client's configured
+    /// [`rpc_timeout`](AsyncClient::rpc_timeout).
+    ///
+    /// Encodes the call via the modern `spawn_request` path (delegated to
+    /// `Rpc::erpc_call`) and the driver task's [`DriverCmd::IssueErpcCall`]
+    /// command, then awaits the reply oneshot with a `tokio::time::timeout`
+    /// guard. On timeout, sends a `Cancel` command and returns
+    /// [`DriveError::Timeout`].
+    ///
+    /// Returns the raw worker-exit-reason [`Term`] the state machine stored
+    /// in [`Status::Ready`]; decode it via [`ErpcReply::parse`] to
+    /// distinguish `Return` / `Throw` / `Exit` / `Error` / `Down`.
+    pub async fn erpc_call(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<Term, E> {
+        self.erpc_call_with_timeout(module, function, args, self.rpc_timeout)
+            .await
+    }
+
+    /// Run one `erpc:call` round trip with an explicit per-call `timeout`.
+    pub async fn erpc_call_with_timeout(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        timeout: Duration,
+    ) -> Result<Term, E> {
+        self.erpc_call_with_options_and_timeout(
+            module,
+            function,
+            args,
+            ErpcOptions::default(),
+            timeout,
+        )
+        .await
+    }
+
+    /// Run one `erpc:call` round trip with caller-supplied [`ErpcOptions`]
+    /// and the client's configured
+    /// [`rpc_timeout`](AsyncClient::rpc_timeout).
+    pub async fn erpc_call_with_options(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        options: ErpcOptions,
+    ) -> Result<Term, E> {
+        self.erpc_call_with_options_and_timeout(module, function, args, options, self.rpc_timeout)
+            .await
+    }
+
+    /// Run one `erpc:call` round trip with caller-supplied [`ErpcOptions`]
+    /// and an explicit per-call `timeout`.
+    pub async fn erpc_call_with_options_and_timeout(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        options: ErpcOptions,
+        timeout: Duration,
+    ) -> Result<Term, E> {
+        let label = Self::ERPC_CALL_LABEL;
+        let (reply_tx, reply_rx) = oneshot::channel::<CallOutcome>();
+        let (id_tx, id_rx) = oneshot::channel();
+
+        self.cmd_tx
+            .send(DriverCmd::IssueErpcCall {
+                module,
+                function,
+                args,
+                options,
+                reply_tx,
+                id_tx,
+            })
+            .await
+            .map_err(|_| E::from(DriveError::DriverGone { label }))?;
+
+        // The driver allocates the pending id internally. On
+        // SpawnNotNegotiated it forwards `None` (no pending entry to cancel)
+        // and the reply oneshot resolves to SpawnNotNegotiated before this
+        // id_rx resolves, so the second branch below attributes the failure
+        // correctly.
+        let pending_id = match id_rx.await {
+            Ok(Some(pending_id)) => pending_id,
+            Ok(None) => {
+                // SpawnNotNegotiated: the driver already fired reply_tx with
+                // CallOutcome::SpawnNotNegotiated. Await it for symmetry (and
+                // to surface DriverGone if the driver died in between, which
+                // would be a defect worth catching).
+                match reply_rx.await {
+                    Ok(CallOutcome::SpawnNotNegotiated) => {
+                        return Err(E::from(DriveError::SpawnNotNegotiated { label }));
+                    }
+                    _ => return Err(E::from(DriveError::DriverGone { label })),
+                }
+            }
+            Err(_) => {
+                // id_tx dropped without sending: the driver task died before
+                // processing the command.
+                return Err(E::from(DriveError::DriverGone { label }));
+            }
+        };
+
+        let result = tokio::time::timeout(timeout, reply_rx).await;
+        match result {
+            Ok(Ok(CallOutcome::Reply(Status::Ready(term)))) => Ok(term),
+            Ok(Ok(CallOutcome::Closed(reason))) => {
+                Err(E::from(DriveError::NodeDown { label, reason }))
+            }
+            Ok(Ok(CallOutcome::Reply(Status::Unknown))) => Err(E::from(DriveError::NodeDown {
+                label,
+                reason: ClosedReason::ConnectionClosed,
+            })),
+            Ok(Ok(CallOutcome::Reply(Status::Pending))) => {
+                Err(E::from(DriveError::DriverGone { label }))
+            }
+            Ok(Ok(CallOutcome::SpawnNotNegotiated)) => {
+                Err(E::from(DriveError::SpawnNotNegotiated { label }))
+            }
+            Ok(Err(_)) => Err(E::from(DriveError::DriverGone { label })),
+            Err(_elapsed) => {
+                let _ = self.cmd_tx.try_send(DriverCmd::Cancel { pending_id });
+                Err(E::from(DriveError::Timeout { label, timeout }))
+            }
+        }
+    }
+
+    /// Issue an `erpc:cast` (fire-and-forget).
+    ///
+    /// Returns `Ok(())` once the cast `SpawnRequest` has been put on the
+    /// wire. The cast's worker process exit is ignored by the state machine;
+    /// no reply is awaited. Fails with [`DriveError::SpawnNotNegotiated`]
+    /// when the underlying [`Rpc`] was constructed with
+    /// `spawn_negotiated = false`, or with [`DriveError::NodeDown`] when the
+    /// adapter rejected the send (the driver loop is then torn down).
+    pub async fn erpc_cast(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<(), E> {
+        let label = Self::ERPC_CAST_LABEL;
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+
+        self.cmd_tx
+            .send(DriverCmd::IssueErpcCast {
+                module,
+                function,
+                args,
+                outcome_tx,
+            })
+            .await
+            .map_err(|_| E::from(DriveError::DriverGone { label }))?;
+
+        match outcome_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(CastFailure::SpawnNotNegotiated)) => {
+                Err(E::from(DriveError::SpawnNotNegotiated { label }))
+            }
+            Ok(Err(CastFailure::NotSent)) => Err(E::from(DriveError::NodeDown {
+                label,
+                reason: ClosedReason::ConnectionClosed,
+            })),
+            Err(_) => Err(E::from(DriveError::DriverGone { label })),
         }
     }
 

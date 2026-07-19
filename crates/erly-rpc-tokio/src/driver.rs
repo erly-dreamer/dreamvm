@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use erly_erldist::{AsyncAdapter, DistEvent};
+use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
 use erly_etf::Term;
-use erly_rpc::{PendingId, Rpc, Status};
+use erly_rpc::{ErpcOptions, PendingId, Rpc, SpawnNotNegotiated, Status};
 use erly_symbols::Atom;
 use tokio::sync::{mpsc, oneshot};
 
@@ -89,14 +89,20 @@ pub enum CallOutcome {
     /// The connection closed before a reply arrived, carrying the resolved
     /// nodedown reason.
     Closed(ClosedReason),
+    /// An erpc entry point was invoked against an [`Rpc`] constructed with
+    /// `spawn_negotiated = false`. The driver fires this outcome on the
+    /// per-call waker immediately, without putting any message on the wire;
+    /// the caller maps it to
+    /// [`DriveError::SpawnNotNegotiated`](crate::DriveError::SpawnNotNegotiated).
+    SpawnNotNegotiated,
 }
 
 /// Command sent to the [`AsyncRpcDriver`] via the command channel.
 ///
 /// The driver task owns the [`Rpc`] state machine and allocates pending ids
-/// internally. All pending-id allocation happens via [`DriverCmd::IssueCall`];
-/// the allocated id is returned on `id_tx` so callers can issue a `Cancel`
-/// if the operation times out.
+/// internally. All pending-id allocation happens via [`DriverCmd::IssueCall`]
+/// or [`DriverCmd::IssueErpcCall`]; the allocated id is returned on `id_tx`
+/// so callers can issue a `Cancel` if the operation times out.
 pub enum DriverCmd {
     /// Encode and issue an `rpc:call`. The driver allocates a [`PendingId`]
     /// internally, registers `reply_tx`, and enqueues the outbound message.
@@ -112,6 +118,46 @@ pub enum DriverCmd {
         /// Where to deliver the allocated pending id for cancellation.
         id_tx: oneshot::Sender<PendingId>,
     },
+    /// Encode and issue an `erpc:call` via the modern `spawn_request` path.
+    ///
+    /// The driver allocates a [`PendingId`] internally, registers `reply_tx`,
+    /// and puts the spawn request on the wire before returning. If the
+    /// underlying [`Rpc`] was constructed with `spawn_negotiated = false`,
+    /// no message is sent: the driver fires `reply_tx` with
+    /// [`CallOutcome::SpawnNotNegotiated`] and `id_tx` with `None`.
+    IssueErpcCall {
+        /// Remote module atom.
+        module: Atom,
+        /// Remote function atom.
+        function: Atom,
+        /// Argument list as a `Vec<Term>` (erpc's arg-list shape); the
+        /// driver wraps it as a proper Erlang list term inside the
+        /// `SpawnRequest` arg-list.
+        args: Vec<Term>,
+        /// Per-call erpc options (link, group_leader, priority, max_heap_size).
+        options: ErpcOptions,
+        /// Where to deliver the call outcome when the call resolves.
+        reply_tx: oneshot::Sender<CallOutcome>,
+        /// Where to deliver the allocated pending id for cancellation.
+        /// Receives `Some(id)` when the call was issued, `None` when the
+        /// underlying `Rpc` rejected the call with `SpawnNotNegotiated`.
+        id_tx: oneshot::Sender<Option<PendingId>>,
+    },
+    /// Encode and issue an `erpc:cast` (fire-and-forget).
+    ///
+    /// No [`PendingId`] is allocated and no reply is expected. The driver
+    /// fires `outcome_tx` once the cast message has been put on the wire
+    /// (or could not be sent).
+    IssueErpcCast {
+        /// Remote module atom.
+        module: Atom,
+        /// Remote function atom.
+        function: Atom,
+        /// Argument list as a `Vec<Term>` (erpc's arg-list shape).
+        args: Vec<Term>,
+        /// Where to deliver the send outcome.
+        outcome_tx: oneshot::Sender<Result<(), CastFailure>>,
+    },
     /// Cancel a pending call: drop the waker and call `Rpc::cancel(id)`.
     Cancel {
         /// The pending id to cancel.
@@ -119,6 +165,23 @@ pub enum DriverCmd {
     },
     /// Request clean shutdown.
     Shutdown,
+}
+
+/// Why an `erpc_cast` command could not put its message on the wire.
+///
+/// Delivered via [`DriverCmd::IssueErpcCast`]'s `outcome_tx`. The
+/// `SpawnNotNegotiated` case is recoverable: only this one cast is rejected;
+/// the driver loop keeps running. The `NotSent` case signals an adapter
+/// send failure: the driver treats the connection as node-down (mirrors
+/// `IssueCall`'s send-failure path) and tears the loop down.
+#[derive(Debug)]
+pub enum CastFailure {
+    /// The [`Rpc`] was constructed with `spawn_negotiated = false`. erpc
+    /// requires `DFLAG_SPAWN` at the underlying handshake.
+    SpawnNotNegotiated,
+    /// The adapter rejected the send. The driver loop is being torn down;
+    /// subsequent commands will surface as `DriverGone`.
+    NotSent,
 }
 
 /// Events emitted by the driver task to its host.
@@ -206,6 +269,73 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.wakers.insert(pending_id, reply_tx);
         let send_result = self.adapter.send(msg).await;
         (pending_id, send_result)
+    }
+
+    /// Issue an `erpc:call` via the modern `spawn_request` path, register the
+    /// waker, and put the spawn request on the wire **before** returning.
+    ///
+    /// Mirrors [`issue_call`](Self::issue_call): the request is sent through
+    /// the adapter here (not deferred to the next `step()`) so the caller's
+    /// per-call timeout starts only after the request is on the wire.
+    ///
+    /// If the underlying [`Rpc`] was constructed with `spawn_negotiated =
+    /// false`, no message is sent: the method fires `reply_tx` with
+    /// [`CallOutcome::SpawnNotNegotiated`] itself and returns
+    /// `Err(SpawnNotNegotiated)`. The drive loop forwards `None` on `id_tx`
+    /// in that case; the caller never has a pending id to cancel.
+    ///
+    /// On a successful issue the allocated [`PendingId`] is returned (first
+    /// tuple element). The send outcome is the second element: `Ok(())` on a
+    /// successful adapter send, `Err(_)` on a send failure (the drive loop
+    /// then drains wakers and tears down, exactly like `issue_call`).
+    pub async fn issue_erpc_call(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        options: ErpcOptions,
+        reply_tx: oneshot::Sender<CallOutcome>,
+    ) -> Result<(PendingId, Result<(), A::Error>), SpawnNotNegotiated> {
+        let (pending_id, msg) = match self
+            .rpc
+            .erpc_call_with_options(module, function, args, &options)
+        {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                // Fire the waker immediately so the caller's reply_rx
+                // resolves to SpawnNotNegotiated instead of a bare
+                // oneshot-disconnect that would be indistinguishable from a
+                // driver panic.
+                let _ = reply_tx.send(CallOutcome::SpawnNotNegotiated);
+                return Err(e);
+            }
+        };
+        self.wakers.insert(pending_id, reply_tx);
+        let send_result = self.adapter.send(msg).await;
+        Ok((pending_id, send_result))
+    }
+
+    /// Issue an `erpc:cast` (fire-and-forget) by putting the spawn request on
+    /// the wire.
+    ///
+    /// No [`PendingId`] is allocated; the cast's worker process exit is
+    /// ignored by the state machine (a late `SpawnReply` finds no
+    /// `spawn_index` entry and is silently dropped). The cast message is
+    /// sent through the adapter here so the caller knows the send outcome
+    /// before the method returns.
+    ///
+    /// Returns `Ok(Ok(()))` on a successful send, `Ok(Err(_))` on an adapter
+    /// send failure (the drive loop tears the connection down), and
+    /// `Err(SpawnNotNegotiated)` when the underlying [`Rpc`] was constructed
+    /// with `spawn_negotiated = false`.
+    pub async fn issue_erpc_cast(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<Result<(), A::Error>, SpawnNotNegotiated> {
+        let msg: DistMessage = self.rpc.erpc_cast(module, function, args)?;
+        Ok(self.adapter.send(msg).await)
     }
 
     /// Run one inbound-event cycle plus bounded outbound sends, then yield.
@@ -439,6 +569,52 @@ pub async fn drive_loop<A: AsyncAdapter>(
                                 .unwrap_or(ClosedReason::ConnectionClosed);
                             emit_closed(&events_tx, reason);
                             return;
+                        }
+                    }
+                    Some(DriverCmd::IssueErpcCall { module, function, args, options, reply_tx, id_tx }) => {
+                        // Same wire-before-return contract as IssueCall. On
+                        // SpawnNotNegotiated, `issue_erpc_call` fires the
+                        // waker itself (so the caller's reply_rx resolves to
+                        // SpawnNotNegotiated rather than a bare disconnect);
+                        // we then forward `None` on id_tx so the caller knows
+                        // no pending id was allocated.
+                        match driver
+                            .issue_erpc_call(module, function, args, options, reply_tx)
+                            .await
+                        {
+                            Ok((pending_id, send_result)) => {
+                                let _ = id_tx.send(Some(pending_id));
+                                if send_result.is_err() {
+                                    driver.close_and_drain_wakers();
+                                    let reason = driver.rpc.close_reason()
+                                        .map(|r| ClosedReason::from(r.clone()))
+                                        .unwrap_or(ClosedReason::ConnectionClosed);
+                                    emit_closed(&events_tx, reason);
+                                    return;
+                                }
+                            }
+                            Err(_not_negotiated) => {
+                                let _ = id_tx.send(None);
+                            }
+                        }
+                    }
+                    Some(DriverCmd::IssueErpcCast { module, function, args, outcome_tx }) => {
+                        match driver.issue_erpc_cast(module, function, args).await {
+                            Ok(Ok(())) => {
+                                let _ = outcome_tx.send(Ok(()));
+                            }
+                            Ok(Err(_send_failed)) => {
+                                let _ = outcome_tx.send(Err(CastFailure::NotSent));
+                                driver.close_and_drain_wakers();
+                                let reason = driver.rpc.close_reason()
+                                    .map(|r| ClosedReason::from(r.clone()))
+                                    .unwrap_or(ClosedReason::ConnectionClosed);
+                                emit_closed(&events_tx, reason);
+                                return;
+                            }
+                            Err(_not_negotiated) => {
+                                let _ = outcome_tx.send(Err(CastFailure::SpawnNotNegotiated));
+                            }
                         }
                     }
                     Some(DriverCmd::Cancel { pending_id }) => {
