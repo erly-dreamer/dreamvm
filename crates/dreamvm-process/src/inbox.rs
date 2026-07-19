@@ -593,6 +593,15 @@ impl InboxProducer {
         })
     }
 
+    /// Shared inert producer used when closure wins before lazy publication.
+    ///
+    /// Its staging methods discard late ordinary work after observing
+    /// `closed`, so sharing it cannot mix state between dead inboxes.
+    fn permanently_closed() -> Arc<Self> {
+        static CLOSED: OnceLock<Arc<InboxProducer>> = OnceLock::new();
+        Arc::clone(CLOSED.get_or_init(|| InboxProducer::new(true)))
+    }
+
     /// Stage a message for the owning process. Arrival order among concurrent
     /// producers is the lock-acquisition order (the `Mutex` serialises them),
     /// which is the order [`Inbox::ingest`] folds them into the inner deque.
@@ -665,6 +674,9 @@ impl InboxProducer {
         priority: bool,
     ) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
         guard.push(StagedEntry::Message {
             term,
             token: StagedMsgToken::detach(token),
@@ -681,7 +693,7 @@ impl InboxProducer {
     /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
-        self.stage_detached_signal(StagedSignal::detach(signal));
+        let _ = self.stage_detached_signal(StagedSignal::detach(signal));
     }
 
     /// Stage a relationship operation only while the owner can account for it.
@@ -710,11 +722,21 @@ impl InboxProducer {
     }
 
     /// Stage a signal already converted to its detached transfer form.
-    pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) {
+    ///
+    /// Returns whether the owner admitted the signal. Most delivery signals
+    /// may treat rejection as the ordinary dead-target drop. System-task
+    /// callers must observe `false` so they can send the required failure
+    /// reply instead of silently losing the request after a stale directory
+    /// lookup races process closure.
+    pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) -> bool {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
         guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
         self.staged_len.store(guard.len(), Ordering::Release);
+        true
     }
 
     /// Take the whole staged buffer (FIFO), leaving it empty. Consumer-side,
@@ -792,6 +814,26 @@ pub(crate) struct NifSendReservation {
 }
 
 impl NifSendReservation {
+    /// Stage this admitted send's process-trace event before its payload.
+    ///
+    /// This is the reservation-specific closure bypass: target exit may close
+    /// generic producer admission after this send won its reservation, but it
+    /// waits for that reservation to publish both entries. No unrelated stale
+    /// producer can use this door.
+    pub(crate) fn stage_trace(&self, term: &Term) {
+        debug_assert!(self.active);
+        let term = dreamvm_term::OffHeapTerm::detach(term);
+        let producer = &self.producer;
+        let mut guard = producer.staged.lock().expect("inbox producer poisoned");
+        guard.push(StagedEntry::Message {
+            term,
+            token: StagedMsgToken::detach(MsgToken::Undefined),
+            priority: false,
+        });
+        producer.staged_messages.fetch_add(1, Ordering::Release);
+        producer.staged_len.store(guard.len(), Ordering::Release);
+    }
+
     /// Publish the payload after its ordinary send trace has been emitted.
     pub(crate) fn commit(mut self, term: &Term, token: MsgToken, priority: bool) {
         // Detach before taking the shared staging lock. If allocation unwinds,
@@ -938,11 +980,10 @@ pub struct Inbox {
     /// scheduler stages into this; the owning scheduler folds it into `entries`
     /// via [`Inbox::ingest`] before each scan. STABLE across migration once
     /// created, and created lazily because `+S 1` never publishes producer
-    /// handles into the cross-scheduler inbox directory.
+    /// handles into the cross-scheduler inbox directory. If process closure
+    /// wins before publication, the slot instead holds the shared inert closed
+    /// producer so a later publication attempt cannot reopen admission.
     producer: OnceLock<Arc<InboxProducer>>,
-    /// Closed before the lifecycle status becomes `Exiting` or `Exited`.
-    /// This also covers the race where no producer has been created yet.
-    admission_closed: AtomicBool,
 }
 
 impl Inbox {
@@ -958,7 +999,6 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
             producer: OnceLock::new(),
-            admission_closed: AtomicBool::new(false),
         }
     }
 
@@ -970,16 +1010,7 @@ impl Inbox {
     /// moves with the process). The sharded `pid -> Arc<InboxProducer>`
     /// addressing directory (a later sub-chunk) hands these out at spawn.
     pub fn producer(&self) -> Arc<InboxProducer> {
-        let producer = Arc::clone(
-            self.producer
-                .get_or_init(|| InboxProducer::new(self.admission_closed.load(Ordering::Acquire))),
-        );
-        // Close wins even if it raced the OnceLock initialization between its
-        // flag store and its best-effort `get()`.
-        if self.admission_closed.load(Ordering::Acquire) {
-            producer.close_admission();
-        }
-        producer
+        Arc::clone(self.producer.get_or_init(|| InboxProducer::new(false)))
     }
 
     /// Take this inbox's staged cross-scheduler entries (FIFO), leaving the
@@ -999,18 +1030,16 @@ impl Inbox {
 
     /// Close cross-scheduler admission without consuming staged work.
     pub(crate) fn close_admission(&self) {
-        self.admission_closed.store(true, Ordering::Release);
-        if let Some(producer) = self.producer.get() {
-            producer.close_admission();
-        }
+        self.producer
+            .get_or_init(InboxProducer::permanently_closed)
+            .close_admission();
     }
 
     /// Close cross-scheduler relationship admission and take prior work.
     pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
-        self.admission_closed.store(true, Ordering::Release);
         self.producer
-            .get()
-            .map_or_else(Vec::new, |producer| producer.close_and_take_staged())
+            .get_or_init(InboxProducer::permanently_closed)
+            .close_and_take_staged()
     }
 
     /// Push a single already-taken staged entry into the inner arrival-ordered
@@ -3095,11 +3124,17 @@ mod tests {
             "admission closes before the earlier reservation commits"
         );
 
+        // The admitted send emits its ordinary process trace before publishing
+        // the reserved payload. If target exit closes admission in that gap,
+        // only this reservation's trace may bypass closure. An unrelated stale
+        // producer message in the same window must still be rejected.
+        reservation.stage_trace(&int(6));
+        producer.stage_message(int(8), None);
         reservation.commit(&int(7), MsgToken::Undefined, false);
         closed_rx.recv().unwrap();
         closer.join().unwrap();
         inbox.ingest();
-        assert_eq!(inbox.peek_all(), vec![int(7)]);
+        assert_eq!(inbox.peek_all(), vec![int(6), int(7)]);
     }
 
     #[test]
@@ -3124,6 +3159,28 @@ mod tests {
         closed_rx.recv().unwrap();
         closer.join().unwrap();
         assert_eq!(producer.message_len(), 0);
+    }
+
+    #[test]
+    fn closure_before_publication_installs_an_inert_shared_producer() {
+        let mut first = Inbox::new();
+        let mut second = Inbox::new();
+        first.close_admission();
+        second.close_admission();
+
+        let first_producer = first.producer();
+        let second_producer = second.producer();
+        assert!(Arc::ptr_eq(&first_producer, &second_producer));
+        assert!(first_producer.reserve_nif_send().is_none());
+
+        first_producer.stage_message(int(1), None);
+        first_producer.stage_signal(exit_sig(ExitReason::Normal, false));
+        first.ingest();
+        second.ingest();
+        assert_eq!(first.pending_message_len(), 0);
+        assert_eq!(first.pending_signal_len(), 0);
+        assert_eq!(second.pending_message_len(), 0);
+        assert_eq!(second.pending_signal_len(), 0);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
-use dreamvm_process::ProcessTable;
+use dreamvm_process::{PreparedNifSend, ProcessTable};
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
@@ -679,7 +679,13 @@ pub fn has_module_tracers() -> bool {
 ///
 /// OTP: `send_to_tracer_nif_raw` (`erl_trace.c`) dispatches on the tracer kind
 /// -- `is_internal_pid` -> message send, `is_internal_port` -> driver output.
-fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+fn route_trace_event_with_prepared_nif(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    msg: Term,
+    prepared_nif_send: Option<&PreparedNifSend>,
+) {
     // A custom `erl_tracer` MODULE wins over the mailbox / port paths: decompose
     // the built process-tracer tuple into the `(Tag, TraceTerm, Opts)` callback
     // shape and queue it for the scheduler's post-slot module-trace drain, which
@@ -692,6 +698,11 @@ fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid,
     }
     if let Some(port) = port_tracer_for(tracee) {
         PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
+    } else if prepared_nif_send
+        .is_some_and(|prepared| table.stage_prepared_nif_send_trace(prepared, tracer, &msg))
+    {
+        // The prepared sibling target is also its tracer. Its reservation owns
+        // this trace admission and the payload commit posts one wake for both.
     } else {
         // A tracer may live on a sibling scheduler (including when the traced
         // send's receiver is also its tracer). Route through the stable inbox
@@ -699,6 +710,10 @@ fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid,
         // process currently resides.
         table.deliver_routed(tracer, msg);
     }
+}
+
+fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+    route_trace_event_with_prepared_nif(table, tracee, tracer, msg, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -4119,21 +4134,9 @@ pub fn emit_exception_from_event(
 // emit_send_event -- called by the interpreter's op_send hook
 // ---------------------------------------------------------------------------
 
-/// Emit a `{trace, From, send, Msg, To}` event to the tracer.
-///
-/// Called immediately before delivery when the
-/// sender's `TRACE_SEND` flag is set.
-///
-/// OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
-pub fn emit_send_event(
-    table: &mut ProcessTable,
-    tracee: &ErlPid,
-    tracer: &ErlPid,
-    msg: Term,
-    to: Term,
-) {
+fn build_send_event(table: &ProcessTable, tracee: &ErlPid, msg: Term, to: Term) -> Term {
     let ts = tracee_ts_type(table, tracee);
-    let event_msg = finish_trace_message(
+    finish_trace_message(
         vec![
             atom_named("trace"),
             Term::pid(DreamPid::new(tracee.clone())),
@@ -4142,8 +4145,41 @@ pub fn emit_send_event(
             to,
         ],
         ts,
-    );
+    )
+}
+
+/// Emit a `{trace, From, send, Msg, To}` event to the tracer.
+///
+/// Called immediately before delivery when the sender's `TRACE_SEND` flag is
+/// set. OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
+pub fn emit_send_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    msg: Term,
+    to: Term,
+) {
+    let event_msg = build_send_event(table, tracee, msg, to);
     route_trace_event(table, tracee, tracer, event_msg);
+}
+
+/// Emit a successful Rustler NIF send's ordinary process-trace event.
+///
+/// The event uses the same builder and routing policy as [`emit_send_event`].
+/// Its prepared-send handle adds one narrow route: when a sibling target is
+/// also the tracer, the target's liveness reservation stages the trace before
+/// the payload despite a concurrent close, and the payload commit wakes once
+/// for both entries.
+pub fn emit_prepared_nif_send_event(
+    table: &mut ProcessTable,
+    prepared: &PreparedNifSend,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    msg: Term,
+    to: Term,
+) {
+    let event_msg = build_send_event(table, tracee, msg, to);
+    route_trace_event_with_prepared_nif(table, tracee, tracer, event_msg, Some(prepared));
 }
 
 // ---------------------------------------------------------------------------

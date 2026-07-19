@@ -9102,15 +9102,16 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // ERTS traces a successful enif_send before queueing its payload. The
         // prepared sibling route holds a liveness reservation rather than the
         // producer mutex, so the tracer may safely be the receiver itself.
-        use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
+        use dreamvm_bif_erlang::trace::{emit_prepared_nif_send_event, process_trace_pair};
         use dreamvm_trace::flags::TRACE_SEND;
 
         let (flags, tracer) = process_trace_pair(ctx.table, &caller);
         if flags & TRACE_SEND != 0
             && let Some(tracer) = tracer
         {
-            emit_send_event(
+            emit_prepared_nif_send_event(
                 ctx.table,
+                &prepared,
                 &caller,
                 &tracer,
                 msg.clone(),
@@ -34652,7 +34653,7 @@ mod tests {
                 .producer(),
         );
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
-        let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         let receiver_home = receiver.clone();
         process_table.install_cross_sched_outbox(
             0,
@@ -34685,6 +34686,13 @@ mod tests {
             env.nif_send(&receiver, Term::int(99))
         };
         assert!(delivered);
+        assert!(
+            matches!(
+                b_rx.drain().as_slice(),
+                [CrossSchedSignal::Wake { target }] if target.inner() == &receiver
+            ),
+            "the reserved trace and payload share one sibling wake"
+        );
         receiver_table.ingest(&receiver);
         let received = receiver_table.get(&receiver).unwrap().inbox.peek_all();
         assert_eq!(received.len(), 2, "trace plus NIF payload");

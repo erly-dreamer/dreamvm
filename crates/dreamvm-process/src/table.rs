@@ -3713,6 +3713,31 @@ impl ProcessTable {
         })
     }
 
+    /// Stage a prepared NIF send's process-trace event when its sibling target
+    /// is also the process tracer.
+    ///
+    /// Returns `true` only for that exact route. The reservation already won
+    /// liveness admission, so its private trace door remains valid if target
+    /// exit closes generic producer admission before the payload commit. Other
+    /// tracers must use ordinary routed delivery and remain subject to closure.
+    /// The later [`Self::commit_nif_send`] posts the single wake covering both
+    /// staged entries.
+    pub fn stage_prepared_nif_send_trace(
+        &self,
+        prepared: &PreparedNifSend,
+        tracer: &ErlPid,
+        event: &Term,
+    ) -> bool {
+        let PreparedNifSendRoute::Sibling { reservation, .. } = &prepared.route else {
+            return false;
+        };
+        if tracer != &prepared.target {
+            return false;
+        }
+        reservation.stage_trace(event);
+        true
+    }
+
     /// Publish and wake a previously admitted NIF send.
     ///
     /// This is infallible with respect to target liveness: resident ownership
@@ -4833,7 +4858,8 @@ impl ProcessTable {
     /// `noproc` DOWN. Returns `false` when the target is resident here (the caller
     /// handles it locally), is remote-node, has no directory entry, no
     /// outbox/directory is installed (N=1), or a closed producer rejects Link,
-    /// Unlink, UnlinkAck, or Demonitor and the caller must run its fallback.
+    /// Unlink, UnlinkAck, Demonitor, or SystemTask and the caller must run its
+    /// operation-specific dead-target fallback.
     pub fn route_delivery_via_directory(&self, signal: CrossSchedSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -4918,9 +4944,11 @@ impl ProcessTable {
                 link_exit,
                 priority,
                 ..
-            } => producer.stage_detached_signal(StagedSignal::exit_detached(
-                from, reason, link_exit, priority,
-            )),
+            } => {
+                let _ = producer.stage_detached_signal(StagedSignal::exit_detached(
+                    from, reason, link_exit, priority,
+                ));
+            }
             CrossSchedSignal::Link { from, .. } => {
                 if !producer.stage_relationship_signal(Signal::Link { from }) {
                     return false;
@@ -4957,11 +4985,13 @@ impl ProcessTable {
                 watched,
                 reason,
                 ..
-            } => producer.stage_detached_signal(StagedSignal::down_detached(
-                mref.into_inner(),
-                crate::MonitorObject::Pid(watched),
-                reason,
-            )),
+            } => {
+                let _ = producer.stage_detached_signal(StagedSignal::down_detached(
+                    mref.into_inner(),
+                    crate::MonitorObject::Pid(watched),
+                    reason,
+                ));
+            }
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
                 producer.stage_signal(Signal::SetGroupLeader {
                     new_leader: group_leader,
@@ -4987,9 +5017,11 @@ impl ProcessTable {
                         SystemTaskKind::CheckProcessCode { module }
                     }
                 };
-                producer.stage_detached_signal(StagedSignal::system_task_detached(
+                if !producer.stage_detached_signal(StagedSignal::system_task_detached(
                     request_id, requester, kind,
-                ));
+                )) {
+                    return false;
+                }
             }
             // is_cross_sched_delivery gates this arm to the delivery variants only.
             other => unreachable!("non-delivery signal staged into a producer: {other:?}"),

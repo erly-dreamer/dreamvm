@@ -4652,15 +4652,23 @@ mod tests {
         // 1224 (default) / 1240 (unsafe-arena). The monitor/link cluster hoist
         // brought this to 864 (default) / 880 (unsafe-arena) -- a further
         // ~360-byte cut. Hoisting the two rare bridge Vecs (`pending_pdict_writes`
-        // and `pending_introspect`) cuts another 48 bytes. The cap has a small
-        // headroom for an additive hot field; anything beyond that should go
-        // behind `rare`.
-        assert!(
-            size <= 856,
-            "size_of::<Process>() = {size} > 856: a field re-inflated the \
-             hot record. Land it on `ProcessRareState` (reached via \
-             `Process::rare_mut`) rather than taxing every spawn, every \
-             `Process::drop`, and the hot status/flags/reductions cache lines."
+        // and `pending_introspect`) cuts the default build to 848 bytes and the
+        // unsafe-arena build to 856 bytes. Pin the measured footprints exactly:
+        // additive hot fields need an intentional update to this guard, while
+        // cold fields should land behind `rare`.
+        #[cfg(not(feature = "unsafe-arena"))]
+        assert_eq!(
+            size, 848,
+            "a field changed the default Process hot-record footprint; land \
+             cold state on ProcessRareState (via Process::rare_mut) rather than \
+             taxing every spawn, every Process::drop, and the hot cache lines"
+        );
+        #[cfg(feature = "unsafe-arena")]
+        assert_eq!(
+            size, 856,
+            "a field changed the unsafe-arena Process hot-record footprint; \
+             land cold state on ProcessRareState (via Process::rare_mut) rather \
+             than taxing every spawn, every Process::drop, and the hot cache lines"
         );
     }
 

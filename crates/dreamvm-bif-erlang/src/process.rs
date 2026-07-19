@@ -16997,6 +16997,95 @@ mod tests {
         assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
     }
 
+    /// A directory lookup may clone the target's producer just before target
+    /// exit closes admission. That stale-but-addressable producer must reject
+    /// both system-task kinds observably so `queue_system_task` runs the same
+    /// false-reply path as a target absent from the directory.
+    #[test]
+    fn request_system_task_directory_close_race_replies_false_for_both_kinds() {
+        use dreamvm_process::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut requester_table = ProcessTable::new(Arc::clone(&atoms));
+        let mut target_table =
+            ProcessTable::with_arc_pid_gen(requester_table.arc_pid_gen(), Arc::clone(&atoms));
+        target_table.share_local_pid_domain_with(&requester_table);
+
+        let caller_erl = requester_table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = target_table.spawn(SpawnOpts::default());
+        let target_term = Term::pid(Pid::new(target_erl.clone()));
+        let target_producer = target_table
+            .get(&target_erl)
+            .expect("target")
+            .inbox
+            .producer();
+
+        // Model the exit window after the directory lookup remains visible but
+        // before its stale entry is removed. Home 0 makes the fallback local:
+        // a rejected directory stage cannot be hidden by a second routed copy.
+        target_table
+            .get_mut(&target_erl)
+            .expect("target")
+            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+        let directory = Arc::new(InboxDirectory::new());
+        directory.set(target_erl.clone(), 0, Arc::clone(&target_producer));
+        let (self_tx, self_rx) = Channel::new();
+        requester_table.install_cross_sched_outbox(0, vec![self_tx], Box::new(|_| 0));
+        requester_table.install_inbox_directory(directory);
+
+        let check_request = Term::tuple(vec![
+            cached_atom!("check_process_code"),
+            Term::int(2),
+            cached_atom!("kernel"),
+        ]);
+        for request in [make_gc_request(1), check_request] {
+            let result = bif_erts_internal_request_system_task_3_inner(
+                &caller,
+                target_term.clone(),
+                normal_prio(),
+                request,
+                &mut requester_table,
+            )
+            .expect("a dead-target system task still returns ok");
+            assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
+        }
+
+        assert!(
+            self_rx.drain().is_empty(),
+            "a rejected stale-directory stage must not post a wake or routed request"
+        );
+        assert!(
+            target_table
+                .get(&target_erl)
+                .expect("target")
+                .inbox
+                .take_staged()
+                .is_empty(),
+            "the closed target producer must retain no system task"
+        );
+        let replies = requester_table
+            .get(&caller_erl)
+            .expect("requester")
+            .inbox
+            .peek_all();
+        assert_eq!(replies.len(), 2);
+        for (reply, expected_tag, expected_id) in [
+            (&replies[0], "garbage_collect", 1),
+            (&replies[1], "check_process_code", 2),
+        ] {
+            let ReprView::Tuple(fields) = reply.view() else {
+                panic!("system-task failure reply must be a tuple");
+            };
+            assert!(
+                matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == expected_tag)
+            );
+            assert_eq!(fields[1], Term::int(expected_id));
+            assert!(matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+        }
+    }
+
     #[test]
     fn request_system_task_rejects_unknown_task_and_priority() {
         let mut pt = make_table();
