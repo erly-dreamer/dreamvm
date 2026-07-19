@@ -42,11 +42,12 @@ Two crates, one substrate:
 
 `init!` accepts Rustler 0.37's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.
-Load callbacks and other trailing options are rejected with compile-time
-diagnostics. A faithful callback requires per-VM, per-module-generation
-transactional resource registration (commit on `true`; abort on `false` or
-panic), so accepting `load = callback` before that lifecycle exists would hide
-a semantic difference rather than provide compatibility.
+It accepts the first `load = callback` option and rejects unknown assignments,
+malformed tails, and non-string modules with compile-time diagnostics. Before
+the optional callback runs, the shim registers the module's collected
+`#[resource_impl]` declarations in the same per-VM, per-module-generation load
+transaction. The transaction commits on `true` and rolls back on `false`,
+panic, or registration failure.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 
@@ -60,20 +61,21 @@ supplies neither a basename (nothing loads) nor a function list.
 
 So `init!` registers a `ModuleNifInterception` keyed purely on the module. At
 `load_nif` time, when no basename interception matches, DREAM keys on the exact
-module generation executing the direct call and reports `ok` once -- but only
-when that declaration's native crate actually owns linked `#[bif]`s under the
-same module (`module_has_owned_native_bifs`). This is a deliberate trust
+module generation executing the direct call and begins an attempt only when
+that declaration's native crate owns at least one linked `#[bif]`, automatic
+resource declaration, or load callback under the same module. This is a deliberate trust
 decision, recorded in `docs/stewardship/trust-model.md`: faking module `M`'s
 load is sound because `M`'s functions are the developer's own code compiled into
 this executable and confirmed present, not an untrusted `.so`; there is no
 external `.so` ABI, so a permissive version range is correct and the fake is
 narrowly triggered. Loaded state belongs to each VM's code server and follows
 the pending/current/old generation through commit, abort, delete, rollback, and
-purge. A repeated call reports OTP's `reload`; replacement reports `upgrade`
+purge. Resource registration and the callback execute outside the code-server
+lock, then an exact attempt token finalizes the generation; stale finalization
+is rejected. A repeated call reports OTP's `reload`; replacement reports `upgrade`
 because Rustler 0.37 supplies no upgrade callback; old code reports `old_code`;
-and `apply/3` reports `bad_lib`. A bare `init!` with no owned `#[nif]` still
-fails the load. Resource-only modules, optional load callbacks, and staged
-resource registration remain required work described below. The basename-keyed
+and `apply/3` reports `bad_lib`. Resource-only and callback-only declarations
+are valid; a bare empty `init!` still fails the load. The basename-keyed
 path and its verified version ranges are untouched.
 
 ## Type surface
@@ -239,14 +241,18 @@ proof, not a forced mapping):
   `{byte_size(Sub), referenced_byte_size(Sub),
   referenced_byte_size(binary:copy(Sub))}`. The B-2 backlog item owns the
   shared-window representation and its cross-runtime coverage.
-- Optional load callbacks and resource registration. Exact candidate/current/
-  old loaded state is already per VM and transactional. Rustler registers every
-  collected resource type before invoking the callback, so DREAM must extend
-  that generation transaction with staged resource types, invoke the callback
-  once outside the code-server lock, commit on `true`, and abort on `false` or
-  panic without mutating an earlier committed generation. This also removes the
-  current zero-function resource-only-module limitation.
-- `Resource` / `ResourceArc`. Resources are part of ADR 0025's Rust-native
+- Resource allocation and term codecs. Registration-only `Resource`,
+  `#[resource_impl]`, the deprecated `resource!` macro, init-env
+  `Env::register`, and optional load callbacks are shipped. Automatic
+  declarations are registered before the callback; repeating the exact Rust
+  type and name is idempotent, while a different type claiming the same name
+  or exceeding the 1,024-type generation bound aborts the attempt. Callback
+  side effects outside the registration transaction cannot be rolled back.
+  `Monitor` is presently only an opaque, `Copy`-compatible callback-signature
+  placeholder; applications cannot construct it, compare operational monitor
+  identities, or receive a `down` callback until resource values and monitoring
+  exist.
+- `ResourceArc`. Resources are part of ADR 0025's Rust-native
   spine and are required for shim completion, but DREAM's current
   mutex/close-oriented `Resource<T>` is not a 1:1 facade for Rustler's
   immutable resource identity. The design must prove one identity across Rust
@@ -255,6 +261,9 @@ proof, not a forced mapping):
   independent demonitor, and resource-binary aliasing that keeps the
   allocation alive. Target death invokes `down`; it does not close or destroy
   the resource, so DREAM's single-owner close cleanup is not that mechanism.
+  The registration transaction records coordination metadata only; its
+  `TypeId` and registered name are not a promise that this is sufficient for
+  the future allocation, callback-vtable, or codec design.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37 item is either supported under the

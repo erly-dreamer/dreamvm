@@ -15,17 +15,69 @@ use dreamvm_code_server::{
 use dreamvm_error::BifDeclaration;
 use dreamvm_ir::{DreamModule, FunctionIr, Label, LabelOffsets};
 use dreamvm_loader::LoadedModuleInfo;
+use dreamvm_resources::{
+    NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistration,
+};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 const MODULE: &str = "Elixir.DreamvmNifLifecycle.Native";
 const UNOWNED_MODULE: &str = "Elixir.DreamvmNifLifecycle.Unowned";
+const RESOURCE_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.ResourceOnly";
+const CALLBACK_ONLY_MODULE: &str = "Elixir.DreamvmNifLifecycle.CallbackOnly";
+
+struct RegisteredOnly;
+
+fn callback_only(
+    _transaction: &mut dreamvm_resources::NativeResourceTransaction,
+    _timeslice: &mut dyn NativeLoadTimeslice,
+    _load_info: Term,
+) -> bool {
+    true
+}
 
 dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: MODULE,
         native_impl: "module-nif-lifecycle-test",
+        load: None,
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle test",
+            min: "0.1.0",
+            max: "0.1.0",
+        },
+    }
+}
+
+dreamvm_code_server::inventory::submit! {
+    ModuleNifInterception {
+        module: RESOURCE_ONLY_MODULE,
+        native_impl: "module-nif-lifecycle-test",
+        load: None,
+        verified_against: VerifiedAgainst {
+            provenance: "resource-only lifecycle test",
+            min: "0.1.0",
+            max: "0.1.0",
+        },
+    }
+}
+
+dreamvm_code_server::inventory::submit! {
+    NativeResourceDeclaration {
+        module: RESOURCE_ONLY_MODULE,
+        native_impl: "module-nif-lifecycle-test",
+        registration: NativeResourceRegistration::new::<RegisteredOnly>()
+            .with_name("registered-only"),
+    }
+}
+
+dreamvm_code_server::inventory::submit! {
+    ModuleNifInterception {
+        module: CALLBACK_ONLY_MODULE,
+        native_impl: "module-nif-lifecycle-test",
+        load: Some(callback_only),
+        verified_against: VerifiedAgainst {
+            provenance: "callback-only lifecycle test",
             min: "0.1.0",
             max: "0.1.0",
         },
@@ -45,6 +97,7 @@ dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: UNOWNED_MODULE,
         native_impl: "missing-owner",
+        load: None,
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle owner test",
             min: "0.1.0",
@@ -87,6 +140,15 @@ fn module(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
     (module, info)
 }
 
+fn load_successfully(server: &mut CodeServer, module: &DreamModule) {
+    let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(module) else {
+        panic!("expected a fresh module NIF load attempt");
+    };
+    server
+        .finalize_module_nif_load(attempt, Some(Default::default()))
+        .expect("fresh attempt finalizes");
+}
+
 #[test]
 fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let mut server = CodeServer::new();
@@ -96,12 +158,9 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
         .stage_module(Arc::clone(&candidate), info, None)
         .expect("first candidate stages");
 
+    load_successfully(&mut server, &candidate);
     assert_eq!(
-        server.load_module_nif(&candidate),
-        ModuleNifLoadResult::Loaded
-    );
-    assert_eq!(
-        server.load_module_nif(&candidate),
+        server.begin_module_nif_load(&candidate),
         ModuleNifLoadResult::Reload
     );
     server
@@ -113,12 +172,15 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let retry_token = server
         .stage_module(Arc::clone(&retry), retry_info, None)
         .expect("aborted first load can retry");
-    assert_eq!(server.load_module_nif(&retry), ModuleNifLoadResult::Loaded);
+    load_successfully(&mut server, &retry);
     assert_eq!(
         server.commit_staged_module(retry_token),
         Ok(LoadResult::Loaded)
     );
-    assert_eq!(server.load_module_nif(&retry), ModuleNifLoadResult::Reload);
+    assert_eq!(
+        server.begin_module_nif_load(&retry),
+        ModuleNifLoadResult::Reload
+    );
 }
 
 #[test]
@@ -130,21 +192,18 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         server.load_module(Arc::clone(&current), current_info),
         LoadResult::Loaded
     );
-    assert_eq!(
-        server.load_module_nif(&current),
-        ModuleNifLoadResult::Loaded
-    );
+    load_successfully(&mut server, &current);
 
     let (candidate, candidate_info) = module(MODULE, 2);
     let token = server
         .stage_module(Arc::clone(&candidate), candidate_info, None)
         .expect("upgrade candidate stages");
     assert_eq!(
-        server.load_module_nif(&candidate),
+        server.begin_module_nif_load(&candidate),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(
-        server.load_module_nif(&current),
+        server.begin_module_nif_load(&current),
         ModuleNifLoadResult::Upgrade,
         "OTP targets the on_load candidate while one exists, even from current code"
     );
@@ -156,7 +215,7 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         &current
     ));
     assert_eq!(
-        server.load_module_nif(&current),
+        server.begin_module_nif_load(&current),
         ModuleNifLoadResult::Reload
     );
 
@@ -172,12 +231,12 @@ fn loaded_predecessor_rejects_candidate_upgrade_without_mutation() {
         Ok(LoadResult::Upgraded)
     );
     assert_eq!(
-        server.load_module_nif(&handled),
+        server.begin_module_nif_load(&handled),
         ModuleNifLoadResult::Upgrade
     );
     assert_eq!(server.rollback_to_old(&name), RollbackResult::RolledBack);
     assert_eq!(
-        server.load_module_nif(&current),
+        server.begin_module_nif_load(&current),
         ModuleNifLoadResult::Reload
     );
 }
@@ -188,14 +247,11 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
     let name = atom(MODULE);
     let (current, current_info) = module(MODULE, 1);
     server.load_module(Arc::clone(&current), current_info);
-    assert_eq!(
-        server.load_module_nif(&current),
-        ModuleNifLoadResult::Loaded
-    );
+    load_successfully(&mut server, &current);
 
     assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
     assert_eq!(
-        server.load_module_nif(&current),
+        server.begin_module_nif_load(&current),
         ModuleNifLoadResult::OldCode
     );
 
@@ -204,7 +260,7 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
         .stage_module(Arc::clone(&before_purge), before_purge_info, None)
         .expect("deleted module leaves current slot available");
     assert_eq!(
-        server.load_module_nif(&before_purge),
+        server.begin_module_nif_load(&before_purge),
         ModuleNifLoadResult::Upgrade
     );
     server
@@ -216,15 +272,12 @@ fn delete_and_purge_move_and_drop_the_generation_binding() {
     let token = server
         .stage_module(Arc::clone(&after_purge), after_purge_info, None)
         .expect("purge frees the predecessor");
-    assert_eq!(
-        server.load_module_nif(&after_purge),
-        ModuleNifLoadResult::Loaded
-    );
+    load_successfully(&mut server, &after_purge);
     server
         .commit_staged_module(token)
         .expect("loaded post-purge candidate commits");
     assert_eq!(
-        server.load_module_nif(&after_purge),
+        server.begin_module_nif_load(&after_purge),
         ModuleNifLoadResult::Reload
     );
 }
@@ -234,10 +287,7 @@ fn failed_legacy_on_load_restores_the_predecessor_binding() {
     let mut server = CodeServer::new();
     let (previous, previous_info) = module(MODULE, 1);
     server.load_module(Arc::clone(&previous), previous_info);
-    assert_eq!(
-        server.load_module_nif(&previous),
-        ModuleNifLoadResult::Loaded
-    );
+    load_successfully(&mut server, &previous);
 
     let (rejected, rejected_info) = module(MODULE, 2);
     assert_eq!(
@@ -245,7 +295,7 @@ fn failed_legacy_on_load_restores_the_predecessor_binding() {
         LoadResult::Upgraded
     );
     assert_eq!(
-        server.load_module_nif(&rejected),
+        server.begin_module_nif_load(&rejected),
         ModuleNifLoadResult::Upgrade
     );
 
@@ -255,7 +305,7 @@ fn failed_legacy_on_load_restores_the_predecessor_binding() {
         &mut server,
     );
     assert_eq!(
-        server.load_module_nif(&previous),
+        server.begin_module_nif_load(&previous),
         ModuleNifLoadResult::Reload
     );
 }
@@ -268,15 +318,15 @@ fn module_object_identity_and_native_owner_are_both_required() {
 
     let (same_name_other_object, _) = module(MODULE, 2);
     assert_eq!(
-        server.load_module_nif(&same_name_other_object),
+        server.begin_module_nif_load(&same_name_other_object),
         ModuleNifLoadResult::UnknownGeneration
     );
 
     let (unowned, unowned_info) = module(UNOWNED_MODULE, 1);
     server.load_module(Arc::clone(&unowned), unowned_info);
     assert_eq!(
-        server.load_module_nif(&unowned),
-        ModuleNifLoadResult::UnsupportedNoOwnedFunctions
+        server.begin_module_nif_load(&unowned),
+        ModuleNifLoadResult::UnsupportedEmptyRegistration
     );
 }
 
@@ -288,8 +338,66 @@ fn separate_code_servers_load_the_same_module_independently() {
     first.load_module(Arc::clone(&shared), info.clone());
     second.load_module(Arc::clone(&shared), info);
 
-    assert_eq!(first.load_module_nif(&shared), ModuleNifLoadResult::Loaded);
-    assert_eq!(first.load_module_nif(&shared), ModuleNifLoadResult::Reload);
-    assert_eq!(second.load_module_nif(&shared), ModuleNifLoadResult::Loaded);
-    assert_eq!(second.load_module_nif(&shared), ModuleNifLoadResult::Reload);
+    load_successfully(&mut first, &shared);
+    assert_eq!(
+        first.begin_module_nif_load(&shared),
+        ModuleNifLoadResult::Reload
+    );
+    load_successfully(&mut second, &shared);
+    assert_eq!(
+        second.begin_module_nif_load(&shared),
+        ModuleNifLoadResult::Reload
+    );
+}
+
+#[test]
+fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
+    let mut server = CodeServer::new();
+
+    let (resource_only, info) = module(RESOURCE_ONLY_MODULE, 1);
+    server.load_module(Arc::clone(&resource_only), info);
+    let ModuleNifLoadResult::Started(attempt) = server.begin_module_nif_load(&resource_only) else {
+        panic!("resource-only declaration must start");
+    };
+    let mut transaction =
+        dreamvm_resources::NativeResourceTransaction::new(attempt.module(), attempt.native_impl());
+    transaction.register_collected().unwrap();
+    server
+        .finalize_module_nif_load(attempt, Some(transaction.finish()))
+        .unwrap();
+    assert_eq!(server.module_nif_resource_count(&resource_only), Some(1));
+
+    let (callback_only_module, info) = module(CALLBACK_ONLY_MODULE, 1);
+    server.load_module(Arc::clone(&callback_only_module), info);
+    let ModuleNifLoadResult::Started(callback_attempt) =
+        server.begin_module_nif_load(&callback_only_module)
+    else {
+        panic!("callback-only declaration must start");
+    };
+    assert!(callback_attempt.load_callback().is_some());
+    server
+        .finalize_module_nif_load(callback_attempt, Some(Default::default()))
+        .unwrap();
+}
+
+#[test]
+fn failed_finalize_rolls_back_and_a_stale_attempt_cannot_publish() {
+    let mut server = CodeServer::new();
+    let (candidate, info) = module(MODULE, 1);
+    let token = server
+        .stage_module(Arc::clone(&candidate), info, None)
+        .unwrap();
+    let ModuleNifLoadResult::Started(failed) = server.begin_module_nif_load(&candidate) else {
+        panic!("first attempt starts");
+    };
+    server.finalize_module_nif_load(failed, None).unwrap();
+    let ModuleNifLoadResult::Started(stale) = server.begin_module_nif_load(&candidate) else {
+        panic!("vetoed attempt is retryable");
+    };
+    server.abort_staged_module(token).unwrap();
+    assert!(
+        server
+            .finalize_module_nif_load(stale, Some(Default::default()))
+            .is_err()
+    );
 }

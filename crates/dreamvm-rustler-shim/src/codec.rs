@@ -634,6 +634,7 @@ mod tests {
             |capability, scope, _| {
                 body(Env {
                     timeslice: capability,
+                    registration: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 })

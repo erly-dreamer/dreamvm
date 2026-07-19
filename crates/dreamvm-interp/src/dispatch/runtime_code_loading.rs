@@ -31,6 +31,7 @@ pub(crate) fn dispatch_code_loading_bif(
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
     direct_caller: Option<&DreamModule>,
+    mut load_timeslice: Option<&mut dyn dreamvm_resources::NativeLoadTimeslice>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -527,7 +528,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 // code server owns whether this exact pending/current/old
                 // generation loaded it.
                 let lifecycle = match ctx.code_server.as_deref() {
-                    Some(server) => server.lock().unwrap().load_module_nif(caller),
+                    Some(server) => server.lock().unwrap().begin_module_nif_load(caller),
                     None => {
                         if nif_interception::module_interception(caller.name.atom().as_str())
                             .is_some()
@@ -538,7 +539,49 @@ pub(crate) fn dispatch_code_loading_bif(
                         }
                     }
                 };
-                module_nif_load_response(lifecycle, caller.name.atom().as_str())
+                match lifecycle {
+                    ModuleNifLoadResult::Started(attempt) => {
+                        let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
+                            attempt.module(),
+                            attempt.native_impl(),
+                        );
+                        let initialized =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if transaction.register_collected().is_err() {
+                                    return false;
+                                }
+                                match attempt.load_callback() {
+                                    Some(callback) => match load_timeslice.as_deref_mut() {
+                                        Some(timeslice) => {
+                                            callback(&mut transaction, timeslice, args[1].clone())
+                                        }
+                                        None => false,
+                                    },
+                                    None => true,
+                                }
+                            }))
+                            .unwrap_or(false);
+                        let resources = initialized.then(|| transaction.finish());
+                        let finalized = ctx.code_server.as_deref().is_some_and(|server| {
+                            server
+                                .lock()
+                                .unwrap()
+                                .finalize_module_nif_load(attempt, resources)
+                                .is_ok()
+                        });
+                        if !finalized {
+                            load_nif_error(
+                                "bad_lib",
+                                "The NIF load attempt no longer owns the calling module generation.",
+                            )
+                        } else if initialized {
+                            atom("ok")
+                        } else {
+                            load_nif_error("load", "Library load-call unsuccessful (1).")
+                        }
+                    }
+                    other => module_nif_load_response(other, caller.name.atom().as_str()),
+                }
             };
             Some(Ok(response))
         }
@@ -616,7 +659,9 @@ pub(crate) fn dispatch_code_loading_bif(
 
             match outcome {
                 DeleteResult::NotLoaded => Some(Ok(atom("undefined"))),
-                DeleteResult::OldOccupied => Some(Err(Exception::badarg_no_interner())),
+                DeleteResult::OldOccupied | DeleteResult::NifLoadInFlight => {
+                    Some(Err(Exception::badarg_no_interner()))
+                }
                 DeleteResult::Deleted => {
                     // Invalidate the interp dispatch table for the deleted
                     // module (the OTP delete-then-reload-on-next-call contract).
@@ -765,9 +810,10 @@ fn module_nif_load_response(
     use dreamvm_code_server::ModuleNifLoadResult;
 
     match result {
-        ModuleNifLoadResult::Loaded => {
-            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"))
-        }
+        ModuleNifLoadResult::Started(_) => load_nif_error(
+            "bad_lib",
+            "The NIF load attempt was not finalized by the runtime.",
+        ),
         ModuleNifLoadResult::Reload => load_nif_error(
             "reload",
             "NIF library already loaded (reload disallowed since OTP 20).",
@@ -783,7 +829,7 @@ fn module_nif_load_response(
             "bad_lib",
             "The calling module generation is not registered in this DREAM VM.",
         ),
-        ModuleNifLoadResult::NotIntercepted | ModuleNifLoadResult::UnsupportedNoOwnedFunctions => {
+        ModuleNifLoadResult::NotIntercepted | ModuleNifLoadResult::UnsupportedEmptyRegistration => {
             let atom = |value: &str| {
                 Term::atom(erly_symbols::Atom::from_utf8(value.as_bytes()).expect("static atom"))
             };

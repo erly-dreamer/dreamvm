@@ -45,11 +45,16 @@
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! `NewBinary` is supported for normal calls. Rustler resources,
-//! `ResourceArc`, and general `Env` term/message/reference
-//! operations are unfinished compatibility work, not permanently declined
-//! surfaces. The normal-call arena supports the documented safe term helpers,
-//! but does not imply dirty-term support or other `Env` verbs.
+//! `NewBinary` is supported for normal calls. Resource types may implement
+//! [`Resource`], use [`resource_impl`], register manually through
+//! [`Env::register`], and run an optional `init!(..., load = callback)` in the
+//! exact module-generation transaction. Automatic declarations run before the
+//! callback; false, panic, or registration failure vetoes the load. This is
+//! registration only: `ResourceArc`, resource codecs, destructor/down
+//! execution, monitoring, and resource-backed binaries are unfinished.
+//! General `Env` term/message/reference operations are also unfinished. The
+//! normal-call arena supports the documented safe term helpers, but does not
+//! imply dirty-term support or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -87,7 +92,7 @@ use dreamvm_term::Term as RawTerm;
 pub use codec::{Decoder, Encoder};
 pub use dreamvm_rustler_macros::{
     NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum,
-    NifUntaggedEnum, init, nif,
+    NifUntaggedEnum, init, nif, resource_impl,
 };
 pub use dynamic::TermType;
 pub use schedule::SchedulerFlags;
@@ -241,6 +246,7 @@ impl<'call> Term<'call> {
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
+    registration: Option<&'call dyn RegistrationCapability>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
@@ -264,6 +270,39 @@ impl Env<'_> {
     #[inline]
     fn consume_timeslice(self, percent: i32) -> bool {
         self.timeslice.consume_timeslice(percent)
+    }
+
+    /// Register one resource type during this module's load callback.
+    ///
+    /// Like Rustler, registration is valid only in the initialization
+    /// environment. Calling it from an ordinary or dirty NIF returns
+    /// [`ResourceInitError`]. This slice registers type metadata only;
+    /// `ResourceArc` allocation remains unsupported.
+    pub fn register<T: Resource>(&self) -> Result<(), ResourceInitError> {
+        let capability = self.registration.ok_or(ResourceInitError)?;
+        capability
+            .register(dreamvm_resources::NativeResourceRegistration::new::<T>())
+            .map_err(|_| ResourceInitError)
+    }
+}
+
+trait RegistrationCapability {
+    fn register(
+        &self,
+        registration: dreamvm_resources::NativeResourceRegistration,
+    ) -> Result<(), dreamvm_resources::NativeResourceRegistrationError>;
+}
+
+struct InitRegistration<'transaction> {
+    transaction: RefCell<&'transaction mut dreamvm_resources::NativeResourceTransaction>,
+}
+
+impl RegistrationCapability for InitRegistration<'_> {
+    fn register(
+        &self,
+        registration: dreamvm_resources::NativeResourceRegistration,
+    ) -> Result<(), dreamvm_resources::NativeResourceRegistrationError> {
+        self.transaction.borrow_mut().register(registration)
     }
 }
 
@@ -298,6 +337,17 @@ impl TimesliceCapability for DirtyTimeslice {
     }
 }
 
+struct InitTimeslice<'capability> {
+    capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
+}
+
+impl TimesliceCapability for InitTimeslice<'_> {
+    #[inline]
+    fn consume_timeslice(&self, percent: i32) -> bool {
+        self.capability.borrow_mut().consume_timeslice(percent)
+    }
+}
+
 fn with_term_call(
     capability: &dyn TimesliceCapability,
     body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
@@ -307,6 +357,7 @@ fn with_term_call(
         |capability, scope, completion| {
             let env = Env {
                 timeslice: capability,
+                registration: None,
                 scope: Some(scope),
                 call_id: PhantomData,
             };
@@ -337,6 +388,7 @@ fn with_nif_call(
             |capability, scope, completion| {
                 let env = Env {
                     timeslice: capability,
+                    registration: None,
                     scope: Some(scope),
                     call_id: PhantomData,
                 };
@@ -428,6 +480,54 @@ impl dreamvm_nif::Decode for LocalPid {
     fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
         erly_symbols::Pid::decode(term).map(LocalPid)
     }
+}
+
+/// Opaque resource-monitor token used by Rustler resource callback signatures.
+///
+/// Resource allocation and monitoring have not landed yet, so DREAM cannot
+/// construct this value. Defining the type now lets unchanged registration-only
+/// `Resource` implementations retain their upstream method signatures.
+#[derive(Clone, Copy, Debug)]
+pub struct Monitor {
+    _private: (),
+}
+
+/// Registration failed in a Rustler module load transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceInitError;
+
+/// A Rust type that may be registered as a Rustler resource.
+///
+/// DREAM currently supports declaration and transactional registration only.
+/// Allocation (`ResourceArc`), term codecs, and monitor callbacks remain
+/// follow-on work, so the callback methods are recorded for source
+/// compatibility but cannot yet run.
+pub trait Resource: Sized + Send + Sync + 'static {
+    /// Whether this implementation supplies [`destructor`](Self::destructor).
+    const IMPLEMENTS_DESTRUCTOR: bool = false;
+    /// Whether this implementation supplies [`down`](Self::down).
+    const IMPLEMENTS_DOWN: bool = false;
+
+    /// Callback immediately before a resource object is dropped.
+    #[allow(unused_variables)]
+    fn destructor(self, env: Env<'_>) {}
+
+    /// Callback when a process monitored by the resource exits.
+    #[allow(unused_variables)]
+    fn down<'a>(&'a self, env: Env<'a>, pid: LocalPid, monitor: Monitor) {}
+}
+
+/// Deprecated Rustler resource-registration helper.
+///
+/// New code should use `#[rustler::resource_impl]`; this remains for unchanged
+/// Rustler sources that manually register a type from their load callback.
+#[deprecated(since = "0.30.0", note = "Use `#[rustler::resource_impl]` instead.")]
+#[macro_export]
+macro_rules! resource {
+    ($resource_type:ty, $env:ident) => {{
+        impl ::rustler::Resource for $resource_type {}
+        $env.register::<$resource_type>().is_ok()
+    }};
 }
 
 /// A BEAM reference -- Rustler's `Reference`.
@@ -1066,6 +1166,50 @@ pub mod __private {
     pub use inventory;
     pub use tokio;
 
+    /// Run a Rustler `init!` load callback against one private resource
+    /// transaction and a fresh term arena.
+    ///
+    /// The callback receives the exact second argument of `load_nif/2`.
+    /// Panics are contained here and become a load veto, matching Rustler's
+    /// native callback boundary. The code server lock is not involved in this
+    /// function.
+    #[doc(hidden)]
+    pub fn run_init_callback(
+        transaction: &mut dreamvm_resources::NativeResourceTransaction,
+        timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        load_info: super::RawTerm,
+        callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
+    ) -> bool {
+        let timeslice = super::InitTimeslice {
+            capability: std::cell::RefCell::new(timeslice),
+        };
+        let registration = super::InitRegistration {
+            transaction: std::cell::RefCell::new(transaction),
+        };
+        let capabilities: (
+            &dyn super::TimesliceCapability,
+            &dyn super::RegistrationCapability,
+        ) = (&timeslice, &registration);
+
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                &capabilities,
+                |capabilities, scope, _| {
+                    let env = super::Env {
+                        timeslice: capabilities.0,
+                        registration: Some(capabilities.1),
+                        scope: Some(scope),
+                        call_id: std::marker::PhantomData,
+                    };
+                    let load_info = super::Term::from_raw(env, load_info);
+                    callback(env, load_info)
+                },
+            )
+            .body
+        }))
+        .unwrap_or(false)
+    }
+
     /// The safe DREAM analogue of Rustler's doc-hidden `NifReturned`.
     ///
     /// Upstream stores raw `NIF_TERM` words and therefore marks its conversion
@@ -1189,6 +1333,7 @@ pub mod __private {
             |capability, scope, _| {
                 body(super::Env {
                     timeslice: capability,
+                    registration: None,
                     scope: Some(scope),
                     call_id: std::marker::PhantomData,
                 })
@@ -1249,6 +1394,7 @@ pub mod __private {
         let capability = super::DirtyTimeslice;
         body(super::Env {
             timeslice: &capability,
+            registration: None,
             scope: None,
             call_id: std::marker::PhantomData,
         })
@@ -1574,5 +1720,57 @@ mod tests {
         let decoded =
             <BigInt as dreamvm_nif::Decode>::decode(dreamvm_nif::TermRef::new(&term)).unwrap();
         assert_eq!(decoded, value);
+    }
+
+    struct InitResource;
+
+    impl Resource for InitResource {}
+
+    #[derive(Default)]
+    struct TestInitTimeslice {
+        consumed: Vec<i32>,
+    }
+
+    impl dreamvm_resources::NativeLoadTimeslice for TestInitTimeslice {
+        fn consume_timeslice(&mut self, percent: i32) -> bool {
+            self.consumed.push(percent);
+            true
+        }
+    }
+
+    #[test]
+    fn init_callback_receives_exact_load_info_registration_and_timeslice() {
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let loaded = __private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::int(42),
+            |env, load_info| {
+                assert_eq!(load_info.raw(), &RawTerm::int(42));
+                env.register::<InitResource>().unwrap();
+                assert!(schedule::consume_timeslice(env, 17));
+                true
+            },
+        );
+        assert!(loaded);
+        assert_eq!(timeslice.consumed, vec![17]);
+        assert!(
+            transaction
+                .finish()
+                .contains_name(std::any::type_name::<InitResource>())
+        );
+    }
+
+    #[test]
+    fn init_callback_panic_is_a_load_veto() {
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::nil(),
+            |_env, _load_info| panic!("load callback panic"),
+        ));
     }
 }

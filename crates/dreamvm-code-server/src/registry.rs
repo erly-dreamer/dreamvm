@@ -130,7 +130,7 @@ pub struct PendingModule {
     /// The declaration inventory is process-wide and immutable; whether it has
     /// been loaded is VM-local generation state and therefore travels with the
     /// candidate through commit or abort.
-    nif: Option<LoadedModuleNif>,
+    nif: Option<ModuleNifBinding>,
     generation: u64,
 }
 
@@ -229,9 +229,9 @@ pub struct ModuleEntry {
     /// filename diverge.
     pub source_path_old: Option<LoadedFilename>,
     /// Module-keyed Rustler registration loaded for `curr`.
-    nif: Option<LoadedModuleNif>,
+    nif: Option<ModuleNifBinding>,
     /// Module-keyed Rustler registration loaded for `old`.
-    nif_old: Option<LoadedModuleNif>,
+    nif_old: Option<ModuleNifBinding>,
     /// Candidate generation awaiting an `on_load` decision.
     ///
     /// Kept private so callers cannot publish or discard a candidate without
@@ -256,13 +256,68 @@ impl ModuleEntry {
     }
 }
 
-/// A module-keyed Rustler registration loaded into one exact code generation.
+/// Module-keyed native state attached to one exact code generation.
+#[derive(Debug, Clone)]
+enum ModuleNifBinding {
+    /// A callback is running without the code-server lock.
+    Loading { attempt_id: u64 },
+    /// Registration committed for this generation.
+    Loaded {
+        resources: Arc<dreamvm_resources::NativeResourceSet>,
+    },
+}
+
+impl ModuleNifBinding {
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+}
+
+enum ModuleNifLoadTarget {
+    Pending { generation: u64 },
+    Current { module: Arc<DreamModule> },
+}
+
+/// Exclusive authority to finalize one module-generation NIF load attempt.
 ///
-/// This first lifecycle slice supports linked functions only, so the binding
-/// has no callback-private or resource state yet. Keeping a distinct value
-/// instead of a module-wide flag makes the generation transitions explicit.
-#[derive(Debug, Clone, Copy)]
-struct LoadedModuleNif;
+/// The token is non-`Clone` and scoped to its code server, exact generation,
+/// and monotonic attempt. A callback runs without the registry lock; this token
+/// prevents a late result from publishing into a replacement generation.
+#[must_use = "a begun module NIF load remains in-flight until finalized"]
+pub struct ModuleNifLoadAttempt {
+    module: Atom,
+    code_server_id: u64,
+    attempt_id: u64,
+    target: ModuleNifLoadTarget,
+    interception: &'static crate::nif_interception::ModuleNifInterception,
+}
+
+impl ModuleNifLoadAttempt {
+    /// BEAM module whose exact generation this attempt targets.
+    pub fn module(&self) -> &'static str {
+        self.interception.module
+    }
+
+    /// Linked native crate that owns the registration inventory.
+    pub fn native_impl(&self) -> &'static str {
+        self.interception.native_impl
+    }
+
+    /// Optional Rustler load callback for this declaration.
+    pub fn load_callback(&self) -> Option<crate::nif_interception::ModuleNifLoadCallback> {
+        self.interception.load
+    }
+}
+
+impl std::fmt::Debug for ModuleNifLoadAttempt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModuleNifLoadAttempt")
+            .field("module", &self.module)
+            .field("attempt_id", &self.attempt_id)
+            .finish_non_exhaustive()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // LoadResult
@@ -318,6 +373,12 @@ pub enum PendingModuleError {
         /// Module whose current candidate the token does not own.
         module: Atom,
     },
+    /// The candidate is still running its NIF initialization callback.
+    #[error("module {module} has a NIF load callback in flight")]
+    NifLoadInFlight {
+        /// Candidate that cannot commit until initialization finalizes.
+        module: Atom,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -340,12 +401,12 @@ pub enum RollbackResult {
 ///
 /// The code server returns typed lifecycle state and leaves construction of
 /// OTP-shaped terms to the interpreter boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleNifLoadResult {
     /// The calling module has no module-keyed interception declaration.
     NotIntercepted,
-    /// The registration was attached to the exact calling generation.
-    Loaded,
+    /// The exact generation was marked in-flight; run initialization and
+    /// finalize the enclosed token.
+    Started(ModuleNifLoadAttempt),
     /// The target generation already has the registration attached.
     Reload,
     /// A predecessor generation has a registration, but this Rustler surface
@@ -356,10 +417,52 @@ pub enum ModuleNifLoadResult {
     /// The module name is registered, but the executing module object is not
     /// any generation owned by this code server.
     UnknownGeneration,
-    /// The declaration has no linked function owned by its declaring crate.
-    /// Resource-only registrations remain unsupported until resources are
-    /// transactional per VM and generation.
-    UnsupportedNoOwnedFunctions,
+    /// The declaration has no owned BIF, resource declaration, or callback.
+    UnsupportedEmptyRegistration,
+}
+
+impl std::fmt::Debug for ModuleNifLoadResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started(attempt) => formatter.debug_tuple("Started").field(attempt).finish(),
+            Self::NotIntercepted => formatter.write_str("NotIntercepted"),
+            Self::Reload => formatter.write_str("Reload"),
+            Self::Upgrade => formatter.write_str("Upgrade"),
+            Self::OldCode => formatter.write_str("OldCode"),
+            Self::UnknownGeneration => formatter.write_str("UnknownGeneration"),
+            Self::UnsupportedEmptyRegistration => {
+                formatter.write_str("UnsupportedEmptyRegistration")
+            }
+        }
+    }
+}
+
+impl PartialEq for ModuleNifLoadResult {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Started(_), Self::Started(_))
+                | (Self::NotIntercepted, Self::NotIntercepted)
+                | (Self::Reload, Self::Reload)
+                | (Self::Upgrade, Self::Upgrade)
+                | (Self::OldCode, Self::OldCode)
+                | (Self::UnknownGeneration, Self::UnknownGeneration)
+                | (
+                    Self::UnsupportedEmptyRegistration,
+                    Self::UnsupportedEmptyRegistration
+                )
+        )
+    }
+}
+
+impl Eq for ModuleNifLoadResult {}
+
+/// A module NIF attempt no longer owns the generation slot it began against.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[error("module NIF load attempt for {module} is stale")]
+pub struct ModuleNifFinalizeError {
+    /// Module whose exact generation or attempt has changed.
+    pub module: Atom,
 }
 
 /// Outcome of moving a module's current generation to old.
@@ -369,6 +472,8 @@ pub enum DeleteResult {
     NotLoaded,
     /// An old generation already occupies the slot and must be purged first.
     OldOccupied,
+    /// The current generation has a NIF load callback in flight.
+    NifLoadInFlight,
     /// The complete current generation moved to old.
     Deleted,
 }
@@ -538,6 +643,9 @@ pub struct CodeServer {
     /// Monotonic candidate generation within this code server.
     next_pending_generation: u64,
 
+    /// Monotonic identity for callbacks that temporarily release this lock.
+    next_module_nif_attempt: u64,
+
     /// The set of modules flagged sticky.
     ///
     /// OTP tracks stickiness per-module in `?moddb` as `{{sticky, M}, true}`
@@ -583,6 +691,7 @@ impl CodeServer {
             modules: HashMap::new(),
             code_server_id: NEXT_CODE_SERVER_ID.fetch_add(1, Ordering::Relaxed),
             next_pending_generation: 1,
+            next_module_nif_attempt: 1,
             sticky_modules: HashSet::new(),
             preloaded_set: HashSet::new(),
             observed_nif_interceptions: HashSet::new(),
@@ -677,6 +786,15 @@ impl CodeServer {
                     })?;
             if pending.generation != token.generation {
                 return Err(PendingModuleError::StaleCandidate {
+                    module: name.clone(),
+                });
+            }
+            if pending
+                .nif
+                .as_ref()
+                .is_some_and(ModuleNifBinding::is_loading)
+            {
+                return Err(PendingModuleError::NifLoadInFlight {
                     module: name.clone(),
                 });
             }
@@ -849,16 +967,22 @@ impl CodeServer {
     /// DREAM uses `DreamModule` object identity for the same purpose. The
     /// immutable registration inventory only declares availability; this
     /// per-code-server state records whether one VM loaded it.
-    pub fn load_module_nif(&mut self, caller: &DreamModule) -> ModuleNifLoadResult {
-        use crate::nif_interception::{module_has_owned_native_bifs, module_interception};
+    pub fn begin_module_nif_load(&mut self, caller: &DreamModule) -> ModuleNifLoadResult {
+        use crate::nif_interception::{module_has_owned_native_surface, module_interception};
 
         let module = caller.name.atom().as_str();
         let Some(interception) = module_interception(module) else {
             return ModuleNifLoadResult::NotIntercepted;
         };
-        if !module_has_owned_native_bifs(interception) {
-            return ModuleNifLoadResult::UnsupportedNoOwnedFunctions;
+        if !module_has_owned_native_surface(interception) {
+            return ModuleNifLoadResult::UnsupportedEmptyRegistration;
         }
+
+        let attempt_id = self.next_module_nif_attempt;
+        self.next_module_nif_attempt = self
+            .next_module_nif_attempt
+            .checked_add(1)
+            .expect("one code server cannot begin u64::MAX module NIF loads");
 
         let Some(entry) = self.modules.get_mut(caller.name.atom()) else {
             return ModuleNifLoadResult::UnknownGeneration;
@@ -900,8 +1024,15 @@ impl CodeServer {
             if predecessor_has_nif {
                 return ModuleNifLoadResult::Upgrade;
             }
-            pending.nif = Some(LoadedModuleNif);
-            return ModuleNifLoadResult::Loaded;
+            let generation = pending.generation;
+            pending.nif = Some(ModuleNifBinding::Loading { attempt_id });
+            return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+                module: caller.name.atom().clone(),
+                code_server_id: self.code_server_id,
+                attempt_id,
+                target: ModuleNifLoadTarget::Pending { generation },
+                interception,
+            });
         }
 
         if caller_is_current {
@@ -911,14 +1042,123 @@ impl CodeServer {
             if entry.nif_old.is_some() {
                 return ModuleNifLoadResult::Upgrade;
             }
-            entry.nif = Some(LoadedModuleNif);
-            return ModuleNifLoadResult::Loaded;
+            entry.nif = Some(ModuleNifBinding::Loading { attempt_id });
+            return ModuleNifLoadResult::Started(ModuleNifLoadAttempt {
+                module: caller.name.atom().clone(),
+                code_server_id: self.code_server_id,
+                attempt_id,
+                target: ModuleNifLoadTarget::Current {
+                    module: entry
+                        .curr
+                        .as_ref()
+                        .expect("caller was identified as current")
+                        .clone(),
+                },
+                interception,
+            });
         }
 
         // A pending caller cannot reach this branch because its slot was
         // observed above; keep the fallback loud if a transition invariant is
         // ever broken.
         ModuleNifLoadResult::UnknownGeneration
+    }
+
+    /// Commit or roll back a callback result against its exact load attempt.
+    ///
+    /// `resources = None` is a veto (automatic registration failure, callback
+    /// `false`, or panic) and clears only this attempt's staging marker. A
+    /// successful set becomes immutable generation-owned state. Any intervening
+    /// abort, replacement, or retry makes the token stale and publishes nothing.
+    pub fn finalize_module_nif_load(
+        &mut self,
+        attempt: ModuleNifLoadAttempt,
+        resources: Option<dreamvm_resources::NativeResourceSet>,
+    ) -> Result<(), ModuleNifFinalizeError> {
+        let ModuleNifLoadAttempt {
+            module,
+            code_server_id,
+            attempt_id,
+            target,
+            ..
+        } = attempt;
+        if code_server_id != self.code_server_id {
+            return Err(ModuleNifFinalizeError { module });
+        }
+        let Some(entry) = self.modules.get_mut(&module) else {
+            return Err(ModuleNifFinalizeError { module });
+        };
+
+        let binding = match target {
+            ModuleNifLoadTarget::Pending { generation } => {
+                let Some(pending) = entry.pending.as_mut() else {
+                    return Err(ModuleNifFinalizeError { module });
+                };
+                if pending.generation != generation {
+                    return Err(ModuleNifFinalizeError { module });
+                }
+                &mut pending.nif
+            }
+            ModuleNifLoadTarget::Current { module: target } => {
+                if !entry
+                    .curr
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &target))
+                {
+                    return Err(ModuleNifFinalizeError { module });
+                }
+                &mut entry.nif
+            }
+        };
+        if !matches!(
+            binding,
+            Some(ModuleNifBinding::Loading {
+                attempt_id: active
+            }) if *active == attempt_id
+        ) {
+            return Err(ModuleNifFinalizeError { module });
+        }
+
+        *binding = resources.map(|resources| ModuleNifBinding::Loaded {
+            resources: Arc::new(resources),
+        });
+        Ok(())
+    }
+
+    /// Number of native resource types committed for an exact owned generation.
+    ///
+    /// Returns `None` for an unregistered, foreign, or in-flight generation.
+    #[doc(hidden)]
+    pub fn module_nif_resource_count(&self, module: &DreamModule) -> Option<usize> {
+        let entry = self.modules.get(module.name.atom())?;
+        let binding = if entry
+            .curr
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, module))
+        {
+            entry.nif.as_ref()
+        } else if entry
+            .old
+            .as_deref()
+            .is_some_and(|old| std::ptr::eq(old, module))
+        {
+            entry.nif_old.as_ref()
+        } else if entry
+            .pending
+            .as_ref()
+            .is_some_and(|pending| std::ptr::eq(pending.module.as_ref(), module))
+        {
+            entry
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.nif.as_ref())
+        } else {
+            None
+        }?;
+        match binding {
+            ModuleNifBinding::Loaded { resources } => Some(resources.len()),
+            ModuleNifBinding::Loading { .. } => None,
+        }
     }
 
     /// Move the complete current generation to old without installing a
@@ -935,6 +1175,9 @@ impl CodeServer {
         }
         if entry.curr.is_none() {
             return DeleteResult::NotLoaded;
+        }
+        if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading) {
+            return DeleteResult::NifLoadInFlight;
         }
         entry.old = entry.curr.take();
         entry.info_old = entry.info.take();

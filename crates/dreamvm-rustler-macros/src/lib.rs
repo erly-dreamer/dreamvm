@@ -35,8 +35,8 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Expr, ExprArray, ExprLit, FnArg, Ident, ItemFn, Lit, LitStr, Meta, MetaNameValue, Pat,
-    ReturnType, Token, Type, parse_macro_input, parse_quote,
+    Expr, ExprArray, ExprLit, FnArg, Ident, ImplItem, ItemFn, ItemImpl, Lit, LitBool, LitStr, Meta,
+    MetaNameValue, Pat, ReturnType, Token, Type, parse_macro_input, parse_quote,
 };
 
 /// The crate-root const `init!` defines and `#[nif]` reads. A single value per
@@ -70,6 +70,92 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// `#[rustler::resource_impl]` -- declare a registration-only resource type.
+///
+/// `register = false` leaves registration to `Env::register` in the load
+/// callback. `name = "..."` overrides the default Rust type name. The emitted
+/// inventory row remains keyed by both the `init!` module and declaring crate,
+/// so it can only enter that exact module-generation transaction.
+#[proc_macro_attribute]
+pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut register = true;
+    let mut name: Option<LitStr> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("register") {
+            register = meta.value()?.parse::<LitBool>()?.value;
+            Ok(())
+        } else if meta.path.is_ident("name") {
+            name = Some(meta.value()?.parse()?);
+            Ok(())
+        } else {
+            Err(meta.error("unsupported resource_impl attribute; expected `register` or `name`"))
+        }
+    });
+    parse_macro_input!(attr with parser);
+
+    let mut implementation = parse_macro_input!(item as ItemImpl);
+    let Type::Path(type_path) = implementation.self_ty.as_ref() else {
+        return syn::Error::new_spanned(
+            &implementation.self_ty,
+            "resource_impl can only be used on a concrete type",
+        )
+        .into_compile_error()
+        .into();
+    };
+    let type_path = type_path.clone();
+
+    let mut implemented = HashSet::new();
+    let mut existing = HashSet::new();
+    for item in &implementation.items {
+        match item {
+            ImplItem::Fn(function) => {
+                implemented.insert(format!(
+                    "IMPLEMENTS_{}",
+                    function.sig.ident.to_string().to_uppercase()
+                ));
+            }
+            ImplItem::Const(constant) => {
+                existing.insert(constant.ident.to_string());
+            }
+            _ => {}
+        }
+    }
+    for name in implemented.difference(&existing) {
+        let ident = Ident::new(name, Span::call_site());
+        implementation
+            .items
+            .push(parse_quote!(const #ident: bool = true;));
+    }
+
+    let registration = name.map_or_else(
+        || quote!(::rustler::__private::resources::NativeResourceRegistration::new::<#type_path>()),
+        |name| {
+            quote!(
+                ::rustler::__private::resources::NativeResourceRegistration::new::<#type_path>()
+                    .with_name(#name)
+            )
+        },
+    );
+    let declaration = register.then(|| {
+        let module_const = Ident::new(MODULE_CONST, Span::call_site());
+        quote! {
+            ::rustler::__private::inventory::submit! {
+                ::rustler::__private::resources::NativeResourceDeclaration {
+                    module: crate::#module_const,
+                    native_impl: env!("CARGO_PKG_NAME"),
+                    registration: #registration,
+                }
+            }
+        }
+    });
+
+    quote!(
+        #implementation
+        #declaration
+    )
+    .into()
 }
 
 /// Derive Rustler's atom-keyed map codec for a named or unit struct.
@@ -686,6 +772,7 @@ fn rewrite_fallible_return_for_error_atom(user_fn: &mut ItemFn) {
 struct InitArgs {
     module: LitStr,
     deprecated_function_list_warning: TokenStream2,
+    load: Option<Expr>,
 }
 
 impl Parse for InitArgs {
@@ -708,6 +795,7 @@ impl Parse for InitArgs {
             return Ok(InitArgs {
                 module,
                 deprecated_function_list_warning: quote!(),
+                load: None,
             });
         }
 
@@ -722,7 +810,7 @@ impl Parse for InitArgs {
         // second positional argument. It has ignored that list since 0.34;
         // DREAM likewise derives the function set from registered `#[nif]`
         // functions, but accepts the legacy shape for source compatibility.
-        if input.peek(syn::token::Bracket) {
+        let deprecated_function_list_warning = if input.peek(syn::token::Bracket) {
             let functions: ExprArray = input.parse().map_err(|_| {
                 syn::Error::new(
                     input.span(),
@@ -732,7 +820,7 @@ impl Parse for InitArgs {
             // Reproduce Rustler 0.37's warning shape and wording. The generated
             // deprecated item keeps ignored legacy syntax visible, while the
             // array span points the diagnostic at the argument to remove.
-            let deprecated_function_list_warning = quote_spanned!(functions.span() =>
+            let warning = quote_spanned!(functions.span() =>
                 #[allow(dead_code)]
                 fn rustler_init() {
                     #[deprecated(
@@ -747,19 +835,67 @@ impl Parse for InitArgs {
             if input.is_empty() {
                 return Ok(InitArgs {
                     module,
-                    deprecated_function_list_warning,
+                    deprecated_function_list_warning: warning,
+                    load: None,
                 });
             }
 
             input.parse::<Token![,]>().map_err(|_| {
                 syn::Error::new(
                     input.span(),
-                    "malformed rustler::init! arguments; no arguments may follow the deprecated function list",
+                    "malformed rustler::init! arguments; expected a comma before `load = callback`",
+                )
+            })?;
+            warning
+        } else {
+            TokenStream2::new()
+        };
+
+        let mut load = None;
+        loop {
+            if input.is_empty() {
+                break;
+            }
+            let option: Ident = input.parse().map_err(|_| unsupported_init_tail(input))?;
+            input.parse::<Token![=]>().map_err(|_| {
+                syn::Error::new(
+                    option.span(),
+                    "malformed rustler::init! option; expected `load = callback`",
+                )
+            })?;
+            let value: Expr = input.parse().map_err(|_| {
+                syn::Error::new(
+                    input.span(),
+                    "malformed rustler::init! load callback expression",
+                )
+            })?;
+            if option == "load" {
+                // Rustler selects the first `load` assignment.
+                load.get_or_insert(value);
+            } else {
+                return Err(syn::Error::new(
+                    option.span(),
+                    format!(
+                        "unsupported rustler::init! option `{option}`; DREAM accepts only `load = callback`"
+                    ),
+                ));
+            }
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>().map_err(|_| {
+                syn::Error::new(
+                    input.span(),
+                    "malformed rustler::init! arguments; expected a comma between options",
                 )
             })?;
         }
 
-        Err(unsupported_init_tail(input))
+        Ok(InitArgs {
+            module,
+            deprecated_function_list_warning,
+            load,
+        })
     }
 }
 
@@ -768,19 +904,15 @@ fn unsupported_init_tail(input: ParseStream) -> syn::Error {
     if let Ok(option) = fork.parse::<Ident>()
         && fork.peek(Token![=])
     {
-        let message = if option == "load" {
-            "rustler::init! load callbacks require per-VM, per-module-generation transactional resource registration (commit on `true`; abort on `false` or panic), which DREAM does not yet support".to_owned()
-        } else {
-            format!(
-                "unsupported rustler::init! option `{option}`; DREAM accepts only a module string and an optional deprecated function list"
-            )
-        };
+        let message = format!(
+            "unsupported rustler::init! option `{option}`; DREAM accepts only `load = callback`"
+        );
         return syn::Error::new(option.span(), message);
     }
 
     syn::Error::new(
         input.span(),
-        "malformed rustler::init! arguments; DREAM accepts `init!(\"Module\")` or `init!(\"Module\", [functions...])`",
+        "malformed rustler::init! arguments; expected an optional deprecated function list and `load = callback`",
     )
 }
 
@@ -798,16 +930,41 @@ fn unsupported_init_tail(input: ParseStream) -> syn::Error {
 ///
 /// The deprecated function-list argument emits Rustler's deprecation warning
 /// and is then ignored because DREAM derives the function set from the module's
-/// linked BIFs. Rustler load callbacks and unknown options are rejected: DREAM
-/// cannot honor them, so accepting them would silently change initialization
-/// semantics.
+/// linked BIFs. An optional Rustler `load = callback` is stored as a typed thunk
+/// that the interpreter invokes outside the code-server lock after automatic
+/// resource registration. Unknown options remain a compile error.
 #[proc_macro]
 pub fn init(input: TokenStream) -> TokenStream {
     let InitArgs {
         module,
         deprecated_function_list_warning,
+        load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
+    let (load_thunk, load_value) = match load {
+        Some(load) => (
+            quote! {
+                #[doc(hidden)]
+                fn __dream_rustler_load(
+                    transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
+                    timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
+                    load_info: ::rustler::__private::term::Term,
+                ) -> bool {
+                    ::rustler::__private::run_init_callback(
+                        transaction,
+                        timeslice,
+                        load_info,
+                        |env, load_info| {
+                            let callback = #load;
+                            callback(env, load_info)
+                        },
+                    )
+                }
+            },
+            quote!(Some(__dream_rustler_load)),
+        ),
+        None => (quote!(), quote!(None)),
+    };
     quote! {
         #deprecated_function_list_warning
 
@@ -815,6 +972,8 @@ pub fn init(input: TokenStream) -> TokenStream {
         /// (generated by `rustler::init!`).
         #[doc(hidden)]
         pub const #module_const: &str = #module;
+
+        #load_thunk
 
         // Register the module-keyed load_nif interception (commit 3). The
         // provenance/version are the consuming crate's own -- advisory only for
@@ -825,6 +984,7 @@ pub fn init(input: TokenStream) -> TokenStream {
             ::rustler::__private::code_server::nif_interception::ModuleNifInterception {
                 module: #module,
                 native_impl: env!("CARGO_PKG_NAME"),
+                load: #load_value,
                 verified_against:
                     ::rustler::__private::code_server::nif_interception::VerifiedAgainst {
                         provenance: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),

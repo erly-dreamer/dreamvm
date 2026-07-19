@@ -30,13 +30,13 @@ evidence attached to every Rustler row.
   ASCII, first-position `Env`, and BEAM arity.
 - [x] Route normal arguments and semantic returns through one live call arena,
   including panic conversion and `NifReturnable` outcomes.
-- [x] Accept the current strict `init!` subset and loudly reject load callbacks,
-  unknown assignments, malformed tails, and non-string modules rather than
-  silently ignoring unsupported syntax.
+- [x] Accept the strict `init!` grammar, including its optional first load
+  callback, and loudly reject unknown assignments, malformed tails, and
+  non-string modules rather than silently ignoring unsupported syntax.
 - [x] Differentially cover the initial ported-NIF corpus, option diagnostics,
   macro expansion contracts, scheduling selection, and ordinary failure paths.
-- [ ] Implement the remaining `init!` grammar and optional load-callback
-  contract after the generation-aware transaction substrate in R2 exists.
+- [x] Implement the optional load-callback contract on the generation-aware
+  transaction substrate in R2.
 
 ### R1 — safe high-level call surface
 
@@ -84,18 +84,18 @@ evidence attached to every Rustler row.
 - [x] Preserve loaded state across commit, abort, delete, purge, legacy
   `on_load` rollback, and two independent `CodeServer` instances, with
   OTP-compatible `reload`, `upgrade`, `old_code`, and `bad_lib` results.
-- [ ] Stage linked functions, loaded state, and candidate resource types in one
+- [x] Stage linked functions, loaded state, and candidate resource types in one
   transaction; commit on a successful callback and roll back on `false`, panic,
   or error without publishing a partial generation.
-- [ ] Classify the actual calling `DreamModule`, filter collected inventory to
+- [x] Classify the actual calling `DreamModule`, filter collected inventory to
   its linked owner/module, and support resource-only modules plus
   `register = false` without widening interception globally.
-- [ ] Invoke the optional Rustler load callback in an initialization `Env` with
-  exact registration-before-callback ordering and generation leases.
+- [x] Invoke the optional Rustler load callback in an initialization `Env` with
+  exact registration-before-callback ordering and exact generation ownership.
 
 ### R3 — resource compatibility
 
-- [ ] Specify and implement a per-VM resource-type registry keyed by module
+- [x] Specify and implement a per-VM resource-type registry keyed by module
   generation and registered name, with immutable published inventory.
 - [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
   identity with exact VM, module-generation, and type leases.

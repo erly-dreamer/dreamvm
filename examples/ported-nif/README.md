@@ -78,6 +78,7 @@ The shim path and the hand-written port are different migration choices:
 | `NifResult`, `Error`, `Return`, and aliases | Keep the Rustler return shapes; the corpus covers every `Error` variant, a term/result alias, and both `Return` arms | Return the intended value directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
+| Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | `MapIterator<'call>` | Decode or construct the double-ended iterator; the corpus normalizes traversal into content and cursor-law checks because pair order is unspecified | Snapshot the native map representation and provide the equivalent front/back walk |
@@ -105,8 +106,9 @@ calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
-small-binary placement. Rustler resources and `ResourceArc` are
-unfinished compatibility work. Dirty environments also cannot construct
+small-binary placement. Rustler resource declaration and module-load
+registration work, but `ResourceArc`, resource codecs, callbacks after load,
+monitoring, and resource-backed binaries remain unfinished. Dirty environments also cannot construct
 `NewBinary` because DREAM has no call-scoped term arena there; the shim fails
 loudly instead. Crates that need those surfaces currently require a
 hand-written port. The product and enum derives and hand-written custom codecs

@@ -60,6 +60,8 @@ pub mod io_accounting;
 pub mod native_message_inbox;
 pub mod native_panic;
 #[doc(hidden)]
+pub mod native_registration;
+#[doc(hidden)]
 pub mod native_trap;
 mod nif_resource;
 pub mod os_monitor;
@@ -89,6 +91,12 @@ pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,
     truncate_panic_message,
+};
+#[doc(hidden)]
+pub use native_registration::{
+    MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeLoadTimeslice, NativeResourceDeclaration,
+    NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSet,
+    NativeResourceTransaction,
 };
 #[doc(hidden)]
 pub use nif_resource::load_count;

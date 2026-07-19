@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use rustler::{
     Atom, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator, NewBinary,
@@ -15,6 +16,53 @@ rustler::atoms! {
     untagged_signed,
     untagged_unsigned,
     untagged_text,
+}
+
+static LOAD_INFO: AtomicI64 = AtomicI64::new(i64::MIN);
+static AUTO_REREGISTRATION_REJECTED: AtomicBool = AtomicBool::new(false);
+static MANUAL_REGISTERED: AtomicBool = AtomicBool::new(false);
+static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+
+struct AutomaticResource;
+
+#[rustler::resource_impl(name = "ported-nif-automatic")]
+impl rustler::Resource for AutomaticResource {}
+
+struct ManualResource;
+
+#[rustler::resource_impl(register = false, name = "ported-nif-manual")]
+impl rustler::Resource for ManualResource {}
+
+fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
+    let Ok(load_info) = i64::decode(load_info) else {
+        return false;
+    };
+    LOAD_INFO.store(load_info, Ordering::Relaxed);
+
+    // Rustler registers inventory resources before calling this function. OTP
+    // treats an exact repeated CREATE as idempotent, while the register=false
+    // type remains available for this explicit callback step.
+    AUTO_REREGISTRATION_REJECTED.store(
+        env.register::<AutomaticResource>().is_err(),
+        Ordering::Relaxed,
+    );
+    let manual_registered = env.register::<ManualResource>().is_ok();
+    MANUAL_REGISTERED.store(manual_registered, Ordering::Relaxed);
+    LOAD_TIMESLICE_EXHAUSTED.store(
+        rustler::schedule::consume_timeslice(env, 100),
+        Ordering::Relaxed,
+    );
+    manual_registered
+}
+
+#[rustler::nif]
+fn init_report() -> (i64, bool, bool, bool) {
+    (
+        LOAD_INFO.load(Ordering::Relaxed),
+        AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
+        MANUAL_REGISTERED.load(Ordering::Relaxed),
+        LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
+    )
 }
 
 #[rustler::nif]
@@ -622,4 +670,4 @@ fn tag(label: String, number: i64) -> (String, i64) {
     (format!("{label}:{number}"), characters)
 }
 
-rustler::init!("Elixir.PortedNif.Native");
+rustler::init!("Elixir.PortedNif.Native", load = load);

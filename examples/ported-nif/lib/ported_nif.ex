@@ -301,6 +301,9 @@ defmodule PortedNif do
     }
   end
 
+  @doc false
+  def rustler_init_report_probe, do: Native.init_report()
+
   defp normalize_load_nif_error({:error, {reason, text}}), do: {reason, is_list(text)}
   defp normalize_load_nif_error(other), do: other
 

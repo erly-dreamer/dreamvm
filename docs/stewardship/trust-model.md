@@ -72,7 +72,8 @@ Rust boundary, not a code-loading one. When an unmodified Rustler wrapper calls
 `erlang:load_nif(Basename, _)`, DREAM has no `.so` to load; the wrapper's
 functions are `#[bif]`s compiled into this executable. `init!` registers a
 `ModuleNifInterception` keyed on the module, and DREAM answers a direct load
-with `ok` only when the same native crate owns linked `#[bif]`s for that module.
+with `ok` only when the same native crate owns linked `#[bif]`s, automatic
+resource declarations, or a load callback for that module.
 The exact calling code object must also be a pending or current generation in
 that VM's code server. A same-module BIF from another crate, an unregistered
 code object, old code, or dynamic apply cannot activate the registration.
@@ -80,7 +81,13 @@ Faking the load is sound because those functions are the developer's own
 compiled-in code, confirmed present before the fake fires -- not an untrusted
 `.so`. No shared object is opened, no bytes from outside the build are trusted,
 loaded state is isolated per VM and code generation, and a registration with no
-`#[nif]` functions still gets the honest `{error, {load, not_supported}}`. It is
+owned surface still gets the honest `{error, {load, not_supported}}`.
+Resource-only and callback-only declarations are owned surfaces. Their
+registration transaction is local to the exact load attempt, the callback runs
+outside the code-server lock, and only an exact non-stale attempt token can
+publish the immutable generation set. Callback side effects remain ordinary
+host-process effects and cannot be rolled back. Registration metadata does not
+make resource values a sandbox or hostile-tenant boundary. This path is
 additive to the curated basename-keyed interceptions, whose verified version
 ranges are unchanged.
 

@@ -209,10 +209,52 @@ one VM it follows BEAM code versions:
 `on_load` candidates do not change the previous version, and delete, rollback,
 and purge carry or remove the registration with the same code generation.
 
-This path currently requires at least one `#[nif]` owned by the crate that
-called `init!`. Resource-only modules and `load = callback` remain unsupported:
-Rustler registers resources before invoking that callback, so DREAM rejects the
-option until resource registration can join the same per-VM transaction.
+The crate may instead own only resource declarations or a load callback. A bare
+empty `init!` remains unsupported because it gives DREAM no compiled native
+surface to activate.
+
+### Register resource types during module load
+
+Use Rustler's normal resource declarations when a crate needs to establish its
+types before its NIFs run:
+
+```rust
+struct CacheEntry;
+
+#[rustler::resource_impl(name = "cache-entry")]
+impl rustler::Resource for CacheEntry {}
+
+struct ManualEntry;
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for ManualEntry {}
+
+fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
+    let enabled: bool = match load_info.decode() {
+        Ok(enabled) => enabled,
+        Err(_) => return false,
+    };
+    !enabled || env.register::<ManualEntry>().is_ok()
+}
+
+rustler::init!("Elixir.MyApp.Native", load = load);
+```
+
+The BEAM wrapper chooses `load_info`; it is the exact second argument passed to
+`erlang:load_nif/2`. DREAM stages automatic `#[resource_impl]` declarations
+first, then runs the optional callback outside the code-server lock. The module
+generation commits only when registration succeeds and the callback returns
+`true`. `false`, panic, a registration conflict, or the per-generation limit of
+1,024 resource names rolls back the staged native state and makes `load_nif/2`
+return a load error. Exact repeated registration of the same Rust type and name
+is idempotent; a different Rust type claiming that name is an error.
+
+This is registration support, not resource-value support. `ResourceArc`,
+resource arguments and returns, destructor/down execution, resource monitors,
+and resource-backed binary aliasing are not available yet. A callback may use
+the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`; do not
+rely on other `Env` verbs. As on stock BEAM, side effects performed by callback
+code outside the registration transaction cannot be rolled back.
 
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is
@@ -403,6 +445,8 @@ The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
   `DirtyCpu`, and `DirtyIo` scheduling;
+- registration-only `Resource`, `#[rustler::resource_impl]`, manual
+  `Env::register`, resource-only modules, and optional `load` callbacks;
 - primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;

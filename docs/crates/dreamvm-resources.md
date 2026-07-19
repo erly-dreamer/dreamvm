@@ -67,6 +67,30 @@ identity. If independently linked Rust types use the same label,
 `resource_info/0,1` add their live counts instead of dropping one registration.
 Typed decoding still requires the exact Rust type.
 
+### Linked native registration transactions
+
+`native_registration` is a dependency-free coordination substrate for native
+compatibility layers such as the Rustler shim. Link-time declarations identify
+an exact native implementation, BEAM module, Rust `TypeId`, and registered
+name. A load attempt filters that inventory to its exact module and native
+owner, stages registrations locally, and publishes an immutable
+`NativeResourceSet` only when its caller commits the surrounding generation.
+There is deliberately no process-global `TypeId` registry.
+
+Repeating the same Rust type and name in one attempt is idempotent, matching
+Rustler's generated auto-registration followed by an explicit registration in
+the load callback. A different type claiming the same registered name is a
+typed conflict. Each generation is bounded to 1,024 distinct types; reaching
+that correctness cap aborts the attempt rather than publishing a partial set.
+
+This layer registers types only. It does not allocate Rustler resource values,
+encode or decode resource terms, dispatch destructor or `down` callbacks, or
+define resource-backed binary ownership. The future `ResourceArc` design may
+reuse this transaction boundary, but must separately prove erased allocation
+identity, callback-vtable lifetime, codecs, monitoring, and exactly-once final
+destruction. The current `TypeId` and name metadata is not sufficient evidence
+for those contracts.
+
 `OnOwnerDown` is separate and opt-in. It is behavior, not registration
 boilerplate. `ResourceOwner` captures a pid together with a weak reference to
 its VM's `ResourceOwnerRegistry`. Pass that capability to

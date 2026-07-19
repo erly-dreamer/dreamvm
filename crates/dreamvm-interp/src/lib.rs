@@ -7710,6 +7710,22 @@ struct RuntimeBifCaller<'a> {
     /// distinguish pending, current, and old generations. Dynamic apply paths
     /// deliberately pass `None`, matching OTP's rejecting BIF stub.
     direct_module: Option<&'a DreamModule>,
+    /// Live caller budget for a direct Rustler load callback.
+    timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
+}
+
+struct RuntimeLoadTimeslice<'a> {
+    fcalls: &'a mut i32,
+    should_yield: fn(i32) -> bool,
+}
+
+impl dreamvm_resources::NativeLoadTimeslice for RuntimeLoadTimeslice<'_> {
+    fn consume_timeslice(&mut self, percent: i32) -> bool {
+        let reductions = 40 * percent.clamp(1, 100) as u32;
+        let reductions = reductions.min(i32::MAX as u32) as i32;
+        *self.fcalls = self.fcalls.saturating_sub(reductions);
+        (self.should_yield)(*self.fcalls)
+    }
 }
 
 /// A scheduler-state intercept's value plus any work it performed beyond the
@@ -7812,6 +7828,7 @@ fn dispatch_runtime_bif(
         ctx,
         bif_resolver,
         caller.direct_module,
+        caller.timeslice,
     )
     .map(|result| RuntimeBifDispatch {
         result,
@@ -7846,6 +7863,7 @@ fn dispatch_erlang_runtime_bif(
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
     direct_caller: Option<&DreamModule>,
+    load_timeslice: Option<&mut dyn dreamvm_resources::NativeLoadTimeslice>,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7857,6 +7875,7 @@ fn dispatch_erlang_runtime_bif(
         ctx,
         bif_resolver,
         direct_caller,
+        load_timeslice,
     ) {
         return Some(r);
     }
@@ -9819,6 +9838,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         // An external fun / apply reaches the ordinary BIF stub,
                         // not OTP's generation-aware load_nif instruction.
                         direct_module: None,
+                        timeslice: None,
                     },
                 )
             {
@@ -17989,6 +18009,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Borrows `self.cur_module` disjointly from the `self.proc_ctx` borrow
         // below; load_nif keys lifecycle state on this exact code object.
         let caller_module = self.cur_module.as_ref();
+        let current_slot_reductions =
+            (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
+        let mut load_timeslice = RuntimeLoadTimeslice {
+            fcalls: &mut self.process.fcalls,
+            should_yield: P::YieldStrategy::should_yield,
+        };
         let rt_dispatch = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_runtime_bif(
                 module_name,
@@ -17999,9 +18025,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.bif_table,
                 RuntimeBifCaller {
                     pid: &caller_pid,
-                    current_slot_reductions: (P::SLOT_BUDGET as i64 - self.process.fcalls as i64)
-                        .max(0) as u64,
+                    current_slot_reductions,
                     direct_module: Some(caller_module),
+                    timeslice: Some(&mut load_timeslice),
                 },
             )
         })?;
@@ -32664,7 +32690,10 @@ mod tests {
     /// accounting within a scheduler activation.
     #[test]
     fn rustler_consume_timeslice_charges_the_live_process_budget() {
-        use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+        use dreamvm_error::{
+            BifCostMetadata, BifSchedule, DeclaredBifCostKind, DeclaredBifCostProvenance,
+            NativeAuthoringSurface, ReductionChargeOwner,
+        };
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
         let atom_table = std::sync::Arc::new(make_atom_table());
@@ -32690,9 +32719,13 @@ mod tests {
         assert_eq!(registration.cost_model.constant(), Some(1));
         assert_eq!(
             registration.cost_metadata,
-            BifCostMetadata::explicit(
+            BifCostMetadata::declared(
+                DeclaredBifCostProvenance::Explicit,
                 ReductionChargeOwner::DispatchDescriptorAndBody,
                 BifSchedule::Normal,
+                NativeAuthoringSurface::Rustler,
+                DeclaredBifCostKind::Literal,
+                Some("1"),
             )
         );
 

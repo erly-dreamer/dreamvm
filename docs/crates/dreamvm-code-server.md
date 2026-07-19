@@ -286,7 +286,23 @@ library basename exists. The exact executing `DreamModule` identifies pending,
 current, or old code. While an `on_load` candidate exists, OTP targets that
 candidate even if current code made the direct call; old or foreign code is
 still rejected before mutation. Initial load attaches the declaration only
-when the same native crate owns at least one linked BIF for that module.
+when the same native crate owns at least one linked BIF, automatic resource
+declaration, or load callback for that module. Resource-only and callback-only
+declarations are therefore valid, while a bare empty declaration remains
+unsupported.
+
+Beginning a load marks that exact generation `Loading` and returns a unique,
+non-cloneable attempt token. The interpreter releases the code-server lock,
+stages automatic resource registrations, and invokes the optional callback.
+Finalization accepts only the original code-server identity, generation, and
+attempt token: a stale attempt cannot commit after abort, rollback, or another
+attempt. Success installs one immutable resource-registration set with the
+loaded generation; failure removes only the attempt state. The set follows
+that generation through pending/current/old transitions and is discarded with
+the generation. A generation cannot be committed or deleted while its native
+load is in flight, which is the minimum serialization needed to keep callback
+execution outside the registry lock.
+
 Repeating the call in one generation reports `reload`; a candidate whose
 predecessor is loaded reports unsupported `upgrade`; old code reports
 `old_code`. Dynamic `apply/3` never carries direct code identity and is rejected
@@ -314,6 +330,9 @@ transactional store, not an executor or worker pool.
 - A failed `on_load` never leaves the candidate generation callable.
 - Module-keyed NIF load state cannot cross a VM or code generation, and a BIF
   owned by another native crate cannot validate an interception declaration.
+- Native load finalization requires the exact attempt token; resource
+  registration conflict, cap exhaustion, callback `false`, or callback panic
+  rolls back the attempt without publishing a partial resource set.
 - Bundle constructors validate required archives before exposing installable
   handles. Malformed or contradictory required content fails closed; malformed
   optional image bytes remain an inspectable raw-fallback reason.

@@ -4,7 +4,7 @@ defmodule PortedNif.Native do
   @vsn "0.1.0"
 
   def load_nif do
-    :erlang.load_nif(nif_path(), 0)
+    :erlang.load_nif(nif_path(), 73)
   end
 
   def reload_nif do
@@ -33,6 +33,7 @@ defmodule PortedNif.Native do
   def consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
   def dirty_consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
   def scheduler_flags(), do: :erlang.nif_error(:nif_not_loaded)
+  def init_report(), do: :erlang.nif_error(:nif_not_loaded)
   def big_double(_n), do: :erlang.nif_error(:nif_not_loaded)
   def subrange_sum(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
   def make_subbinary(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
