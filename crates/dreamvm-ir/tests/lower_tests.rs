@@ -3926,6 +3926,11 @@ fn well_formed_module_lowers_identically_via_try_lower_atom() {
     let dm_fallible = lower(&module, &CapBoundedLowerer(&table_ample), &make_bif_table())
         .expect("fallible lowerer must lower factorial cleanly when the table has headroom");
 
+    assert_eq!(
+        dm_default.metadata.synthetic_generation, dm_fallible.metadata.synthetic_generation,
+        "raw modules use their complete-input digest, not a fresh synthetic generation",
+    );
+
     // Same atom-interning order on both paths => identical lowered output.
     assert_eq!(
         format!("{dm_default:?}"),

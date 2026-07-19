@@ -2399,7 +2399,9 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             label_offsets,
             metadata: ModuleMetadata {
                 source_identity,
-                synthetic_generation: crate::SyntheticModuleGeneration::default(),
+                synthetic_generation: crate::SyntheticModuleGeneration::for_source_identity(
+                    source_identity,
+                ),
                 exports,
                 attributes,
                 compile,

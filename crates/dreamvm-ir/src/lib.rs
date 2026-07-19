@@ -2883,6 +2883,20 @@ impl SyntheticModuleGeneration {
             .expect("synthetic module generation identity exhausted");
         Self(std::num::NonZeroU64::new(value).expect("generation starts at one"))
     }
+
+    /// Choose the runtime discriminator appropriate for the module's source.
+    ///
+    /// Raw modules use their complete-input digest as generation identity, so
+    /// this field is deliberately a stable placeholder for them. Synthetic
+    /// modules have no digest and therefore need a fresh process-local value.
+    fn for_source_identity(source_identity: BeamSourceIdentity) -> Self {
+        match source_identity {
+            BeamSourceIdentity::RawBeam(_) => {
+                Self(std::num::NonZeroU64::new(1).expect("raw placeholder is non-zero"))
+            }
+            BeamSourceIdentity::Synthetic => Self::fresh(),
+        }
+    }
 }
 
 impl Default for SyntheticModuleGeneration {
