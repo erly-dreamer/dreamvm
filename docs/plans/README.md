@@ -23,6 +23,11 @@ The current portfolio is:
 - [Build-time AOT](aot.md): paused after the completed symbol-graph seam and
   before object emission and executable integration.
 
+The active sequence completes the Rustler compatibility and non-AOT boot
+performance gates before remaining AOT work resumes. Further NIF-cost
+automation and checkpoint/restore implementation remain deferred during that
+sequence.
+
 The four plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,
 and experimental evidence in `docs/perf/`. Cross-cutting unfinished work that

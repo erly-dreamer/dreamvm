@@ -19,7 +19,9 @@ assembly, binding, and an executable workflow exist.
 
 Checked items are prerequisites already on main. AOT remains paused and
 unavailable: no checked prerequisite implies that DREAM can emit, link, bind,
-or execute an AOT object.
+or execute an AOT object. Remaining AOT work resumes only after the Rustler
+compatibility and non-AOT boot performance plans have both reached their
+completion gates.
 
 ### A0 — identity and backend-neutral definition seam
 
