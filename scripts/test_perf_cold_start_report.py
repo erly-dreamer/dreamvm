@@ -12,11 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from perf_cold_start_report import (  # noqa: E402
     ReportError,
+    add_boot_diagnostics,
+    add_full_evidence,
     add_wall_rows,
     build_report,
     decode_report,
     encode_report,
+    parse_boot_diagnostics,
     parse_criterion_rows,
+    parse_perf_stat,
 )
 
 
@@ -26,6 +30,7 @@ ROWS = [
     "cold_start_integrated/disk_otp_boot_to_ready",
     "cold_start_integrated/embedded_otp_bundle_construct",
     "cold_start_integrated/embedded_otp_boot_to_ready",
+    "cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
 ]
 
 
@@ -37,6 +42,9 @@ def provenance(policy: str = "deflated") -> str:
     return (
         'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp",'
         '"archive_sha256":"abc","archive_bytes":42,"ebin_dirs":3,'
+        '"boot_image":{"sha256":"'
+        + "ab" * 32
+        + '","bytes":123,"modules":17},'
         f'"archive_source":"packed-root","zip_policy":"{policy}",'
         '"stored":{"entries":0,"compressed_bytes":0,"uncompressed_bytes":0},'
         '"deflated":{"entries":7,"compressed_bytes":31,'
@@ -62,6 +70,7 @@ class CriterionParserTests(unittest.TestCase):
                 row(ROWS[2], "80", "90", "100", "ms"),
                 "\x1b[32m" + row(ROWS[3], "950", "1000", "1050", "us") + "\x1b[0m",
                 row(ROWS[4], "850", "900", "950", "µs").replace("\n", "\r"),
+                row(ROWS[5], "1.1", "1.2", "1.3", "ms"),
             ]
         )
         parsed = parse_criterion_rows([output], ROWS)
@@ -70,6 +79,7 @@ class CriterionParserTests(unittest.TestCase):
         self.assertEqual(parsed[ROWS[2]], 90.0)
         self.assertEqual(parsed[ROWS[3]], 1.0)
         self.assertEqual(parsed[ROWS[4]], 0.9)
+        self.assertEqual(parsed[ROWS[5]], 1.2)
 
     def test_duplicate_row_is_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms") * 2
@@ -138,6 +148,124 @@ class ReportTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReportError, "stored.entries"):
             build_report([output], [ROWS[0]], subject())
+
+    def test_invalid_boot_image_provenance_is_rejected(self) -> None:
+        output = row(ROWS[0], "1", "2", "3", "ms") + provenance().replace(
+            '"modules":17', '"modules":0'
+        )
+        with self.assertRaisesRegex(ReportError, "boot_image.modules"):
+            build_report([output], [ROWS[0]], subject())
+
+
+def trace_event(target: str, **fields: object) -> str:
+    return __import__("json").dumps({"target": target, "fields": fields}) + "\n"
+
+
+def diagnostic(admission: str, module: str = "erl_eval") -> str:
+    output = trace_event(
+        "dreamvm_code_server::load",
+        message="module prepared",
+        module=module,
+        admission=admission,
+        prepare_us=30,
+    )
+    if admission != "accepted":
+        output += trace_event(
+            "dreamvm_code_server::load",
+            message="load",
+            module=module,
+            parse_us=10,
+            lower_us=20,
+        )
+    if admission == "raw_fallback":
+        output += trace_event(
+            "dreamvm_code_server::boot_image",
+            message="boot-image admission fell back to selected raw BEAM",
+            module=module,
+            reason="raw digest mismatch",
+        )
+    return output
+
+
+class EvidenceTests(unittest.TestCase):
+    def report(self) -> dict[str, object]:
+        output = row(ROWS[0], "1", "2", "3", "ms") + provenance()
+        return build_report([output], [ROWS[0]], subject())
+
+    def test_paired_diagnostics_aggregate_admission_and_stage_totals(self) -> None:
+        enabled = diagnostic("accepted") + diagnostic("not_considered", "file")
+        disabled = diagnostic("not_considered") + diagnostic("not_considered", "file")
+        report = add_boot_diagnostics(self.report(), enabled, disabled)
+        self.assertEqual(
+            report["boot_image_diagnostics"]["enabled"]["admission_counts"],
+            {"accepted": 1, "raw_fallback": 0, "not_considered": 1},
+        )
+        self.assertEqual(
+            report["boot_image_diagnostics"]["disabled"]["timings_us"],
+            {"parse": 20.0, "lower": 40.0, "prepare": 60.0},
+        )
+
+    def test_fallback_reason_histogram_is_preserved(self) -> None:
+        parsed = parse_boot_diagnostics(
+            diagnostic("raw_fallback") + diagnostic("raw_fallback", "file")
+        )
+        self.assertEqual(parsed["admission_counts"]["raw_fallback"], 2)
+        self.assertEqual(parsed["fallback_reasons"], {"raw digest mismatch": 2})
+
+    def test_diagnostics_reject_incomplete_raw_and_fallback_records(self) -> None:
+        with self.assertRaisesRegex(ReportError, "raw load count"):
+            add_boot_diagnostics(self.report(), diagnostic("accepted"), diagnostic("not_considered").splitlines()[0])
+        with self.assertRaisesRegex(ReportError, "fallback reasons"):
+            add_boot_diagnostics(
+                self.report(),
+                diagnostic("accepted"),
+                "".join(diagnostic("raw_fallback").splitlines(keepends=True)[:2]),
+            )
+
+    def test_malformed_relevant_diagnostic_json_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ReportError, "malformed relevant diagnostic"):
+            parse_boot_diagnostics("{dreamvm_code_server bad json}\n")
+
+    def test_perf_parser_sums_hybrid_rows(self) -> None:
+        parsed = parse_perf_stat(
+            "\n".join(
+                [
+                    "100,,cpu_core/instructions/u,1000,100.00,",
+                    "50,,cpu_atom/instructions/u,1000,100.00,",
+                    "200,,cpu_core/cycles/u,1000,100.00,",
+                    "10,msec,task-clock:u,1000,100.00,",
+                ]
+            )
+        )
+        self.assertEqual(
+            parsed, {"instructions": 150.0, "cycles": 200.0, "task-clock": 10.0}
+        )
+
+    def test_perf_parser_rejects_multiplexed_events(self) -> None:
+        perf = "\n".join(
+            [
+                "100,,instructions:u,1000,98.00,",
+                "200,,cycles:u,1000,100.00,",
+                "10,msec,task-clock:u,1000,100.00,",
+            ]
+        )
+        with self.assertRaisesRegex(ReportError, "perf multiplexed instructions"):
+            parse_perf_stat(perf)
+
+    def test_full_evidence_round_trip(self) -> None:
+        perf = "\n".join(
+            [
+                "100,,instructions:u,1000,100.00,",
+                "200,,cycles:u,1000,100.00,",
+                "10,msec,task-clock:u,1000,100.00,",
+            ]
+        )
+        resources = (
+            '{"repetitions":3,"wall_ms_median":4.5,'
+            '"minor_faults_median":6,"major_faults_median":0,"max_rss_kb":99}'
+        )
+        report = add_full_evidence(self.report(), perf, perf, resources, resources)
+        self.assertEqual(report["full_evidence"]["enabled"]["resources"]["max_rss_kb"], 99.0)
 
 
 if __name__ == "__main__":

@@ -43,8 +43,12 @@ cold-start report records the counterfactual on a quiet host.
 - [x] Implement the bounded selectable hybrid candidate that stores only the
   fixed boot-critical entries while leaving the remaining archive compact.
 - [x] Preserve deterministic assembly and exact code-path/archive precedence.
-- [ ] Differentially exercise stored and deflated entries, archive classes,
+- [x] Differentially exercise stored and deflated entries, archive classes,
   extracted bytes, and corruption/fallback diagnostics across runtime profiles.
+  `build_archive_policy` pins the exact Stored selector, entry order, and
+  extracted bytes for generated and configured archives;
+  `dream_build_runtime_profiles` pins profile carriage; and
+  `boot_image_admission` pins typed corruption and same-source fallback.
 - [ ] Measure artifact size, page faults, peak RSS, and boot impact before
   widening the stored-entry set.
 
@@ -99,9 +103,13 @@ cold-start report records the counterfactual on a quiet host.
   VM table.
 - [x] Generated/ejected projects reproduce the exact paired archive and image;
   profile changes remove stale image content.
-- [ ] Differential coverage preserves boot transcript and observable module
+- [x] Differential coverage preserves boot transcript and observable module
   metadata, raw fallback, path shadowing, atom caps, `on_load`, reload,
   delete/purge, closures, stacktraces, and NIF behavior.
+  The stock-executable counterfactual covers metadata and execution parity;
+  accepted-image admission suites cover fallback, shadowing, caps, generations,
+  and live NIF rebinding; and the scheduler suite runs a real accepted-image
+  `on_load` fixture before publication.
 - [ ] Quiet-host evidence compares enabled and disabled modes in the same binary
   before any shipping-default or public performance claim.
 - [x] User-facing assembly documentation explains the optional accelerator,

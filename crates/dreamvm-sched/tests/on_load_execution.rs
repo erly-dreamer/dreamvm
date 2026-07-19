@@ -5,14 +5,25 @@
 //! committed BEAM fixtures.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_boot_image::{
+    ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath, ModuleInput,
+    SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
+};
+use dreamvm_code_server::{
+    BootImageAdmission, CodePath, EMBEDDED_OTP_ROOT, EmbeddedArchive, prepare_resolved_module,
+};
 use dreamvm_error::NativeOutcome;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, RecordingAtomLowerer, encode_relocatable_module, lower,
+};
+use dreamvm_loader::RawBeamSha256;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprView, Term};
@@ -97,6 +108,62 @@ fn sched_with_code_path(dir: &std::path::Path) -> Scheduler {
     sched
 }
 
+fn accepted_on_load_image_path(bifs: &BifTable) -> CodePath {
+    const ENTRY: &str = "lib/test-1/ebin/on_load_ok.beam";
+    let raw = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
+    let mut zip_bytes = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut zip_bytes);
+        let mut zip = zip::ZipWriter::new(cursor);
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(ENTRY, options).unwrap();
+        zip.write_all(raw).unwrap();
+        zip.finish().unwrap();
+    }
+    let source = SourceIdentity::new(
+        SourceLocator::new(
+            SourceRole::OtpRuntime,
+            VirtualRoot::new(EMBEDDED_OTP_ROOT).unwrap(),
+        ),
+        ArchiveSha256::digest(&zip_bytes),
+    );
+    let repr = dreamvm_loader::parse_beam(raw).unwrap();
+    let producer_atoms = AtomTable::default();
+    let producer_lowerer = TableLowerer(&producer_atoms);
+    let recorder = RecordingAtomLowerer::new(&producer_lowerer);
+    let module = lower(&repr, &recorder, bifs).unwrap();
+    let plan = recorder.plan();
+    let payload = encode_relocatable_module(&module, &plan, bifs).unwrap();
+    let image = BootImage::build(
+        BootImageHeader {
+            schemas: SchemaVersions::CURRENT,
+            otp_release: "29.0.1".to_owned(),
+        },
+        vec![source.clone()],
+        vec![ModuleInput {
+            source,
+            entry: EntryPath::new(ENTRY).unwrap(),
+            raw_beam_sha256: RawBeamSha256::digest(raw),
+            loaded: repr.loaded_info(),
+            type_chunk_version: repr.type_chunk_version,
+            atom_plan: plan,
+            payload,
+        }],
+        DecodeLimits::default(),
+    )
+    .unwrap();
+    let ebin = std::path::Path::new(EMBEDDED_OTP_ROOT).join("lib/test-1/ebin");
+    let mut path = CodePath::from_dirs([ebin]);
+    path.add_embedded_archive(EmbeddedArchive::from_zip_bytes(
+        zip_bytes,
+        EMBEDDED_OTP_ROOT,
+    ));
+    path.attach_boot_image(image.canonical_bytes().to_vec(), "29.0.1")
+        .unwrap();
+    path
+}
+
 #[test]
 fn on_load_ok_hook_runs_and_module_is_visible() {
     let dir = unique_tmpdir("on_load_ok");
@@ -134,6 +201,31 @@ fn on_load_ok_hook_runs_and_module_is_visible() {
         stored.unwrap(),
         expected,
         "persistent_term value must be on_load_ran"
+    );
+}
+
+#[test]
+fn accepted_image_executes_on_load_before_the_module_becomes_visible() {
+    let bifs = bif_table_with_persistent_term();
+    let path = accepted_on_load_image_path(&bifs);
+    let name = erly_symbols::Atom::from_utf8(b"on_load_ok").unwrap();
+    let resolved = path.resolve_module(&name).unwrap().unwrap();
+    let admission_atoms = AtomTable::default();
+    let prepared =
+        prepare_resolved_module(&name, &resolved, &TableLowerer(&admission_atoms), &bifs).unwrap();
+    assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
+
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
+    *sched.code_path_mut() = path;
+    let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
+    assert!(sched.ensure_module_loaded(&module_idx).unwrap());
+    assert!(sched.module_table().contains_key(&module_idx));
+
+    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").unwrap());
+    let expected = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ran").unwrap());
+    assert_eq!(
+        dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table()),
+        Some(expected)
     );
 }
 

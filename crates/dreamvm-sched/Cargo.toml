@@ -153,6 +153,7 @@ dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 core_affinity = { version = "0.8.3", optional = true }
 
 [dev-dependencies]
+dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-loader = { path = "../dreamvm-loader" }
@@ -167,6 +168,7 @@ dreamvm-test = { path = "../dreamvm-test" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 serde = { workspace = true }
 toml = { workspace = true }
+zip = { workspace = true }
 # Dynamic sni_fun end-to-end proof (tests/sni_fun_dynamic.rs): a real TLS client
 # (rustls) drives a ClientHello with SNI against `tls_listener_accept_sni` on a
 # real Scheduler running the fun on the VM; rcgen mints the per-SNI + default

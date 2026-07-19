@@ -2326,6 +2326,7 @@ dependencies = [
  "dreamvm-bif-maps",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-ssl",
+ "dreamvm-boot-image",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-error",
@@ -2364,6 +2365,7 @@ dependencies = [
  "tokio-rustls",
  "toml 0.8.23",
  "tracing",
+ "zip",
 ]
 
 [[package]]

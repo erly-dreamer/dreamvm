@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -10,9 +11,9 @@ use dreamvm_boot_image::{
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 };
 use dreamvm_code_server::{
-    ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer,
-    EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadedFilename, PrepareResolvedModuleError,
-    RuntimeBundle, prepare_resolved_module,
+    ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer, DeleteResult,
+    EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadResult, LoadedFilename,
+    PrepareResolvedModuleError, RuntimeBundle, prepare_resolved_module,
 };
 use dreamvm_ir::{
     AtomAdmissionPlan, AtomLowerer, RecordingAtomLowerer, encode_relocatable_module, lower,
@@ -572,4 +573,42 @@ fn accepted_image_keeps_loaded_filename_and_reflection_bytes_on_raw_source() {
     let reflected = path.resolve_module(&name).unwrap().unwrap();
     assert_eq!(reflected.bytes, expected_raw);
     assert!(reflected.bytes.starts_with(b"FOR1"));
+}
+
+#[test]
+fn accepted_image_uses_the_normal_reload_delete_and_purge_generations() {
+    let (zip, image, _) = valid_artifacts();
+    let path = attached_path(zip, image);
+    let name = atom("factorial");
+    let atoms = AtomTable::default();
+    let bifs = BifTable::new();
+    let mut server = CodeServer::new();
+
+    assert_eq!(
+        server
+            .ensure_loaded(&name, &path, &TableLowerer(&atoms), &bifs)
+            .unwrap(),
+        EnsureLoaded::Loaded
+    );
+    let resolved = path.resolve_module(&name).unwrap().unwrap();
+    let replacement =
+        prepare_resolved_module(&name, &resolved, &TableLowerer(&atoms), &bifs).unwrap();
+    assert!(matches!(
+        replacement.admission,
+        BootImageAdmission::Accepted
+    ));
+    assert_eq!(
+        server.load_module(Arc::new(replacement.module), replacement.info),
+        LoadResult::Upgraded
+    );
+    assert!(server.has_old_code(&name));
+    server.remove_old(&name);
+    assert!(!server.has_old_code(&name));
+    assert!(server.is_loaded(&name));
+
+    assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
+    assert!(server.has_old_code(&name));
+    server.remove_old(&name);
+    assert!(!server.has_old_code(&name));
+    assert!(!server.is_loaded(&name));
 }

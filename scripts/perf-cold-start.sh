@@ -12,12 +12,14 @@
 #   scripts/perf-cold-start.sh
 #   REPS=5 scripts/perf-cold-start.sh
 #   OTP_ZIP_POLICY=boot-beams-stored scripts/perf-cold-start.sh
+#   FULL_EVIDENCE=1 scripts/perf-cold-start.sh
 #   REPORT_OUT=/path/to/report.json scripts/perf-cold-start.sh
 #
 # `REPORT_OUT` is optional. The canonical JSON report is always printed and
 # contains exact row names plus archive, binary, toolchain, source, and host
 # provenance. This rig needs Criterion and the pinned language toolchain, but
-# it does not need perf-event privileges.
+# it does not need perf-event privileges unless `FULL_EVIDENCE=1` requests the
+# paired instructions, cycles, task-clock, page-fault, and peak-RSS evidence.
 
 set -uo pipefail
 
@@ -27,6 +29,7 @@ REPORT_PY="$SCRIPT_DIR/perf_cold_start_report.py"
 REPS="${REPS:-10}"
 REPORT_OUT="${REPORT_OUT:-}"
 OTP_ZIP_POLICY="${OTP_ZIP_POLICY:-deflated}"
+FULL_EVIDENCE="${FULL_EVIDENCE:-0}"
 
 fail() { echo "perf-cold-start: $*" >&2; exit 1; }
 
@@ -36,6 +39,13 @@ command -v python3 >/dev/null 2>&1 || fail "python3 not found"
 mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
 [ -f "$REPORT_PY" ] || fail "report parser not found: $REPORT_PY"
 [[ "$REPS" =~ ^[1-9][0-9]*$ ]] || fail "REPS must be a positive integer"
+case "$FULL_EVIDENCE" in
+  0|1) ;;
+  *) fail "FULL_EVIDENCE must be 0 or 1" ;;
+esac
+if [ "$FULL_EVIDENCE" = 1 ]; then
+  command -v perf >/dev/null 2>&1 || fail "FULL_EVIDENCE=1 requires perf"
+fi
 case "$OTP_ZIP_POLICY" in
   deflated|boot-beams-stored) ;;
   *) fail "OTP_ZIP_POLICY must be deflated or boot-beams-stored" ;;
@@ -103,7 +113,11 @@ trap 'rm -rf "$SCRATCH"' EXIT
 LOW_OUT="$SCRATCH/cold-start-low-level.txt"
 INTEGRATED_OUT="$SCRATCH/cold-start-integrated.txt"
 BASE_REPORT="$SCRATCH/base-report.json"
+DIAGNOSTIC_REPORT="$SCRATCH/diagnostic-report.json"
+WALL_REPORT="$SCRATCH/wall-report.json"
 FINAL_REPORT="$SCRATCH/report.json"
+ENABLED_LOG="$SCRATCH/image-enabled.jsonl"
+DISABLED_LOG="$SCRATCH/image-disabled.jsonl"
 
 echo
 echo "perf-cold-start: running historical low-level Criterion rows..."
@@ -136,11 +150,11 @@ HOST="$(uname -srm)"
 SUBJECT_JSON="$(python3 - \
   "$GIT_REVISION" "$GIT_DIRTY" "$OTP_ROOT" "$OTP_PIN" "$OTP_REL" "$OTP_VERSION" \
   "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" \
-  "$OTP_ZIP_POLICY" <<'PYEOF'
+  "$OTP_ZIP_POLICY" "$FULL_EVIDENCE" <<'PYEOF'
 import hashlib, json, os, pathlib, sys
 (
     revision, dirty, otp_root, otp_pin, otp_release, otp_version,
-    cargo, rustc, host, reps, binary, otp_zip_policy,
+    cargo, rustc, host, reps, binary, otp_zip_policy, full_evidence,
 ) = sys.argv[1:]
 binary_path = pathlib.Path(binary)
 digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
@@ -159,6 +173,7 @@ subject = {
     "integrated_features": ["unsafe-arena", "embedded-otp"],
     "integrated_default_features": False,
     "wall_repetitions": int(reps),
+    "full_evidence": full_evidence == "1",
     "otp_zip_policy": otp_zip_policy,
     "dream_binary": str(binary_path),
     "dream_binary_sha256": digest,
@@ -168,6 +183,7 @@ subject = {
         "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
         "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
         "embedded_cli": "env -u DREAM_OTP_ROOT dreamvm erl -noshell -eval halt(0).",
+        "embedded_cli_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
         "disk_cli": "env DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
         "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
     },
@@ -184,8 +200,24 @@ python3 "$REPORT_PY" build \
   --row cold_start_integrated/disk_otp_boot_to_ready \
   --row cold_start_integrated/embedded_otp_bundle_construct \
   --row cold_start_integrated/embedded_otp_boot_to_ready \
+  --row cold_start_integrated/embedded_otp_boot_to_ready_image_disabled \
   --subject-json "$SUBJECT_JSON" >"$BASE_REPORT" \
   || { cat "$LOW_OUT" >&2; cat "$INTEGRATED_OUT" >&2; fail "Criterion report parse failed"; }
+
+TRACE_FILTER='dreamvm_code_server::load=trace,dreamvm_code_server::boot_image=debug'
+echo "perf-cold-start: recording paired same-binary admission diagnostics..." >&2
+env -u DREAM_OTP_ROOT \
+  DREAM_LOG="$TRACE_FILTER" DREAM_LOG_FORMAT=json DREAM_LOG_FILE="$ENABLED_LOG" \
+  "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
+  || fail "image-enabled diagnostic boot failed"
+env -u DREAM_OTP_ROOT \
+  DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  DREAM_LOG="$TRACE_FILTER" DREAM_LOG_FORMAT=json DREAM_LOG_FILE="$DISABLED_LOG" \
+  "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
+  || fail "image-disabled diagnostic boot failed"
+python3 "$REPORT_PY" add-diagnostics --report "$BASE_REPORT" \
+  --enabled-log "$ENABLED_LOG" --disabled-log "$DISABLED_LOG" \
+  >"$DIAGNOSTIC_REPORT" || fail "cannot add admission diagnostics to report"
 
 ns_to_ms() { awk -v ns="$1" 'BEGIN { printf "%.1f", ns / 1000000.0 }'; }
 
@@ -213,10 +245,14 @@ median_wall_ms() {
   ns_to_ms "$median_ns"
 }
 
-echo "perf-cold-start: measuring explicit embedded, disk, and OTP wall rows ($REPS each)..." >&2
+echo "perf-cold-start: measuring explicit enabled, disabled, disk, and OTP wall rows ($REPS each)..." >&2
 EMBEDDED_CLI_MS="$(median_wall_ms embedded_cli_erl_halt \
   env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
   || fail "embedded CLI wall-clock measurement failed"
+EMBEDDED_DISABLED_CLI_MS="$(median_wall_ms embedded_cli_erl_halt_image_disabled \
+  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
+  || fail "image-disabled embedded CLI wall-clock measurement failed"
 DISK_CLI_MS="$(median_wall_ms disk_cli_erl_halt \
   env DREAM_OTP_ROOT="$OTP_ROOT" "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
   || fail "disk CLI wall-clock measurement failed"
@@ -224,11 +260,79 @@ OTP_CLI_MS="$(median_wall_ms otp_cli_erl_halt \
   mise exec -- erl -noshell -eval 'halt(0).')" \
   || fail "OTP CLI wall-clock measurement failed"
 
-python3 "$REPORT_PY" add-wall --report "$BASE_REPORT" \
+python3 "$REPORT_PY" add-wall --report "$DIAGNOSTIC_REPORT" \
   --row "embedded_cli_erl_halt=$EMBEDDED_CLI_MS" \
+  --row "embedded_cli_erl_halt_image_disabled=$EMBEDDED_DISABLED_CLI_MS" \
   --row "disk_cli_erl_halt=$DISK_CLI_MS" \
-  --row "otp_cli_erl_halt=$OTP_CLI_MS" >"$FINAL_REPORT" \
+  --row "otp_cli_erl_halt=$OTP_CLI_MS" >"$WALL_REPORT" \
   || fail "cannot add wall-clock rows to report"
+
+if [ "$FULL_EVIDENCE" = 1 ]; then
+  ENABLED_PERF="$SCRATCH/image-enabled-perf.csv"
+  DISABLED_PERF="$SCRATCH/image-disabled-perf.csv"
+  ENABLED_RESOURCES="$SCRATCH/image-enabled-resources.json"
+  DISABLED_RESOURCES="$SCRATCH/image-disabled-resources.json"
+  PERF_EVENTS='instructions:u,cycles:u,task-clock:u'
+  echo "perf-cold-start: recording optional paired counters and resources..." >&2
+  perf stat -x, -r "$REPS" -e "$PERF_EVENTS" -o "$ENABLED_PERF" -- \
+    env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
+    >/dev/null 2>&1 || fail "image-enabled perf stat failed"
+  perf stat -x, -r "$REPS" -e "$PERF_EVENTS" -o "$DISABLED_PERF" -- \
+    env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
+    >/dev/null 2>&1 || fail "image-disabled perf stat failed"
+
+  measure_resources() {
+    local output="$1"
+    shift
+    python3 - "$REPS" "$output" "$@" <<'PYEOF'
+import json, resource, statistics, subprocess, sys, time
+repetitions = int(sys.argv[1])
+output = sys.argv[2]
+command = sys.argv[3:]
+wall = []
+minor = []
+major = []
+max_rss = 0
+for _ in range(repetitions):
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.monotonic_ns()
+    completed = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elapsed = time.monotonic_ns() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if completed.returncode != 0:
+        raise SystemExit(f"resource subject exited {completed.returncode}")
+    wall.append(elapsed / 1_000_000)
+    minor.append(after.ru_minflt - before.ru_minflt)
+    major.append(after.ru_majflt - before.ru_majflt)
+    max_rss = max(max_rss, after.ru_maxrss)
+summary = {
+    "repetitions": repetitions,
+    "wall_ms_median": statistics.median(wall),
+    "minor_faults_median": statistics.median(minor),
+    "major_faults_median": statistics.median(major),
+    "max_rss_kb": max_rss,
+}
+with open(output, "w", encoding="utf-8") as target:
+    json.dump(summary, target, sort_keys=True, separators=(",", ":"))
+PYEOF
+  }
+  measure_resources "$ENABLED_RESOURCES" env -u DREAM_OTP_ROOT \
+    "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
+    || fail "image-enabled resource measurement failed"
+  measure_resources "$DISABLED_RESOURCES" env -u DREAM_OTP_ROOT \
+    DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
+    || fail "image-disabled resource measurement failed"
+
+  python3 "$REPORT_PY" add-full-evidence --report "$WALL_REPORT" \
+    --enabled-perf "$ENABLED_PERF" --disabled-perf "$DISABLED_PERF" \
+    --enabled-resources "$ENABLED_RESOURCES" \
+    --disabled-resources "$DISABLED_RESOURCES" >"$FINAL_REPORT" \
+    || fail "cannot add full evidence to report"
+else
+  cp "$WALL_REPORT" "$FINAL_REPORT" || fail "cannot finalize report"
+fi
 
 report_value() {
   python3 "$REPORT_PY" value --report "$FINAL_REPORT" --row "$1" --precision "$2"
@@ -242,6 +346,8 @@ BUNDLE_MS="$(report_value cold_start_integrated/embedded_otp_bundle_construct 3)
   || fail "missing bundle row"
 EMBEDDED_BOOT_MS="$(report_value cold_start_integrated/embedded_otp_boot_to_ready 1)" \
   || fail "missing integrated embedded row"
+EMBEDDED_DISABLED_BOOT_MS="$(report_value cold_start_integrated/embedded_otp_boot_to_ready_image_disabled 1)" \
+  || fail "missing integrated image-disabled row"
 
 BAR_MS=100.0
 VERDICT="$(awk -v v="$KERNEL_BOOT_MS" -v bar="$BAR_MS" \
@@ -264,9 +370,11 @@ echo "--- Integrated public Vm::start_blocking boundary (informational) ---"
 echo "  disk_otp_boot_to_ready            : $DISK_BOOT_MS ms"
 echo "  embedded_otp_bundle_construct     : $BUNDLE_MS ms"
 echo "  embedded_otp_boot_to_ready        : $EMBEDDED_BOOT_MS ms"
+echo "  embedded_otp_boot_image_disabled  : $EMBEDDED_DISABLED_BOOT_MS ms"
 echo
 echo "--- Process wall-clock (informational; explicit source) ---"
 echo "  embedded_cli_erl_halt             : $EMBEDDED_CLI_MS ms (median of $REPS)"
+echo "  embedded_cli_image_disabled       : $EMBEDDED_DISABLED_CLI_MS ms (median of $REPS)"
 echo "  disk_cli_erl_halt                 : $DISK_CLI_MS ms (median of $REPS)"
 echo "  otp_cli_erl_halt                  : $OTP_CLI_MS ms (median of $REPS)"
 echo

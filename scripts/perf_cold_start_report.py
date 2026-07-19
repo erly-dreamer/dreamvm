@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 import math
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PROVENANCE_PREFIX = "DREAM_COLD_START_PROVENANCE "
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
@@ -20,6 +21,7 @@ TIME_ESTIMATE = re.compile(
     rf"time:\s*\[\s*{NUMBER}\s+{UNIT}\s+({NUMBER})\s+({UNIT})\s+"
     rf"{NUMBER}\s+{UNIT}\s*\]"
 )
+MIN_RUNNING_PERCENT = 99.0
 
 
 class ReportError(ValueError):
@@ -105,6 +107,18 @@ def parse_benchmark_provenance(texts: Iterable[str]) -> dict[str, Any]:
         raise ReportError("benchmark provenance has an unknown or missing zip_policy")
     if record.get("archive_source") not in {"packed-root", "configured-prepacked"}:
         raise ReportError("benchmark provenance has an unknown or missing archive_source")
+    image = record.get("boot_image")
+    if not isinstance(image, dict):
+        raise ReportError("benchmark provenance is missing boot_image")
+    digest = image.get("sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ReportError("benchmark provenance boot_image.sha256 must be lowercase SHA-256")
+    for field in ("bytes", "modules"):
+        value = image.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ReportError(
+                f"benchmark provenance boot_image.{field} must be a positive integer"
+            )
     for method in ("stored", "deflated"):
         stats = record.get(method)
         if not isinstance(stats, dict):
@@ -184,6 +198,220 @@ def add_wall_rows(report: dict[str, Any], rows: dict[str, float]) -> dict[str, A
     return decoded
 
 
+def _non_negative_number(value: Any, field: str) -> float:
+    if isinstance(value, bool):
+        raise ReportError(f"{field} must be a non-negative number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise ReportError(f"{field} must be a non-negative number") from error
+    if not math.isfinite(number) or number < 0:
+        raise ReportError(f"{field} must be a non-negative number")
+    return number
+
+
+def parse_boot_diagnostics(text: str) -> dict[str, Any]:
+    """Aggregate one JSON tracing transcript from a complete successful boot."""
+
+    admissions = {"accepted": 0, "raw_fallback": 0, "not_considered": 0}
+    fallback_reasons: dict[str, int] = defaultdict(int)
+    timings = {"parse": 0.0, "lower": 0.0, "prepare": 0.0}
+    prepared_modules: list[str] = []
+    raw_modules: list[str] = []
+
+    for line_number, line in enumerate(text.splitlines(), 1):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as error:
+            if "dreamvm_code_server" in line:
+                raise ReportError(
+                    f"malformed relevant diagnostic JSON on line {line_number}: {error}"
+                ) from error
+            continue
+        if not isinstance(event, dict):
+            continue
+        target = event.get("target")
+        fields = event.get("fields")
+        if not isinstance(fields, dict):
+            continue
+        message = fields.get("message")
+        if target == "dreamvm_code_server::load" and message == "module prepared":
+            module = fields.get("module")
+            admission = fields.get("admission")
+            if not isinstance(module, str) or not module:
+                raise ReportError(f"diagnostic line {line_number} has no prepared module")
+            if admission not in admissions:
+                raise ReportError(
+                    f"diagnostic line {line_number} has unknown admission {admission!r}"
+                )
+            prepared_modules.append(module)
+            admissions[admission] += 1
+            timings["prepare"] += _non_negative_number(
+                fields.get("prepare_us"), f"diagnostic line {line_number} prepare_us"
+            )
+        elif target == "dreamvm_code_server::load" and message == "load":
+            module = fields.get("module")
+            if not isinstance(module, str) or not module:
+                raise ReportError(f"diagnostic line {line_number} has no raw module")
+            raw_modules.append(module)
+            timings["parse"] += _non_negative_number(
+                fields.get("parse_us"), f"diagnostic line {line_number} parse_us"
+            )
+            timings["lower"] += _non_negative_number(
+                fields.get("lower_us"), f"diagnostic line {line_number} lower_us"
+            )
+        elif (
+            target == "dreamvm_code_server::boot_image"
+            and message == "boot-image admission fell back to selected raw BEAM"
+        ):
+            reason = fields.get("reason")
+            if not isinstance(reason, str) or not reason:
+                raise ReportError(f"diagnostic line {line_number} has no fallback reason")
+            fallback_reasons[reason] += 1
+
+    if not prepared_modules:
+        raise ReportError("diagnostic transcript has no prepared modules")
+    expected_raw = admissions["raw_fallback"] + admissions["not_considered"]
+    if len(raw_modules) != expected_raw:
+        raise ReportError(
+            "diagnostic raw load count does not match raw_fallback + not_considered"
+        )
+    if sum(fallback_reasons.values()) != admissions["raw_fallback"]:
+        raise ReportError("diagnostic fallback reasons do not match raw_fallback count")
+    return {
+        "prepared_modules": len(prepared_modules),
+        "unique_modules": len(set(prepared_modules)),
+        "admission_counts": admissions,
+        "fallback_reasons": dict(sorted(fallback_reasons.items())),
+        "timings_us": {name: round(value, 6) for name, value in timings.items()},
+    }
+
+
+def add_boot_diagnostics(
+    report: dict[str, Any], enabled_text: str, disabled_text: str
+) -> dict[str, Any]:
+    """Add paired same-binary boot-image admission diagnostics."""
+
+    decoded = decode_report(encode_report(report))
+    enabled = parse_boot_diagnostics(enabled_text)
+    disabled = parse_boot_diagnostics(disabled_text)
+    if enabled["admission_counts"]["accepted"] <= 0:
+        raise ReportError("enabled diagnostic transcript accepted no image modules")
+    if disabled["admission_counts"]["accepted"] != 0:
+        raise ReportError("disabled diagnostic transcript accepted image modules")
+    if disabled["admission_counts"]["raw_fallback"] != 0:
+        raise ReportError("disabled diagnostic transcript unexpectedly consulted an image")
+    if (
+        enabled["prepared_modules"] != disabled["prepared_modules"]
+        or enabled["unique_modules"] != disabled["unique_modules"]
+    ):
+        raise ReportError("enabled and disabled boots prepared different module populations")
+    decoded["boot_image_diagnostics"] = {
+        "enabled": enabled,
+        "disabled": disabled,
+    }
+    return decoded
+
+
+def _logical_perf_event(raw: str) -> str | None:
+    event = raw.strip().lower()
+    if "task-clock" in event:
+        return "task-clock"
+    if "instructions" in event:
+        return "instructions"
+    if "cycles" in event and "ref-cycles" not in event:
+        return "cycles"
+    return None
+
+
+def parse_perf_stat(text: str) -> dict[str, float]:
+    """Parse ``perf stat -x,`` output, summing numeric hybrid-PMU rows."""
+
+    expected = ("instructions", "cycles", "task-clock")
+    totals: dict[str, float] = defaultdict(float)
+    rows: dict[str, int] = defaultdict(int)
+    unavailable: dict[str, int] = defaultdict(int)
+    for line in text.splitlines():
+        fields = [field.strip() for field in line.strip().split(",")]
+        if len(fields) < 5:
+            continue
+        event = _logical_perf_event(fields[2])
+        if event is None:
+            continue
+        if any(
+            "not counted" in field.lower() or "not supported" in field.lower()
+            for field in fields
+        ):
+            unavailable[event] += 1
+            continue
+        value = _non_negative_number(fields[0].replace(" ", ""), f"perf {event}")
+        percentage_text = fields[4].removesuffix("%").strip()
+        percentage = _non_negative_number(percentage_text, f"perf {event} running percentage")
+        if percentage > 100:
+            raise ReportError(f"perf {event} running percentage exceeds 100")
+        if percentage < MIN_RUNNING_PERCENT:
+            raise ReportError(
+                f"perf multiplexed {event}: running percentage {percentage:.2f}%"
+            )
+        totals[event] += value
+        rows[event] += 1
+    not_counted = [event for event in expected if rows[event] == 0 and unavailable[event]]
+    if not_counted:
+        raise ReportError(f"perf did not count events: {', '.join(not_counted)}")
+    missing = [event for event in expected if rows[event] == 0]
+    if missing:
+        raise ReportError(f"perf output is missing events: {', '.join(missing)}")
+    if any(totals[event] <= 0 for event in expected):
+        raise ReportError("perf counters must all be positive")
+    return {event: totals[event] for event in expected}
+
+
+def parse_resource_summary(payload: str) -> dict[str, Any]:
+    """Validate the exact-child resource summary emitted by the shell rig."""
+
+    try:
+        summary = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ReportError(f"malformed resource summary: {error}") from error
+    if not isinstance(summary, dict):
+        raise ReportError("resource summary must be a JSON object")
+    repetitions = summary.get("repetitions")
+    if isinstance(repetitions, bool) or not isinstance(repetitions, int) or repetitions <= 0:
+        raise ReportError("resource summary repetitions must be a positive integer")
+    result: dict[str, Any] = {"repetitions": repetitions}
+    for field in (
+        "wall_ms_median",
+        "minor_faults_median",
+        "major_faults_median",
+        "max_rss_kb",
+    ):
+        result[field] = _non_negative_number(summary.get(field), f"resource {field}")
+    return result
+
+
+def add_full_evidence(
+    report: dict[str, Any],
+    enabled_perf: str,
+    disabled_perf: str,
+    enabled_resources: str,
+    disabled_resources: str,
+) -> dict[str, Any]:
+    """Add optional counter and exact-child resource observations."""
+
+    decoded = decode_report(encode_report(report))
+    decoded["full_evidence"] = {
+        "enabled": {
+            "perf": parse_perf_stat(enabled_perf),
+            "resources": parse_resource_summary(enabled_resources),
+        },
+        "disabled": {
+            "perf": parse_perf_stat(disabled_perf),
+            "resources": parse_resource_summary(disabled_resources),
+        },
+    }
+    return decoded
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -201,6 +429,22 @@ def _parse_args() -> argparse.Namespace:
     wall = subcommands.add_parser("add-wall", help="add named wall-clock rows")
     wall.add_argument("--report", required=True, type=Path)
     wall.add_argument("--row", action="append", required=True, metavar="NAME=MS")
+
+    diagnostics = subcommands.add_parser(
+        "add-diagnostics", help="add paired boot-image trace summaries"
+    )
+    diagnostics.add_argument("--report", required=True, type=Path)
+    diagnostics.add_argument("--enabled-log", required=True, type=Path)
+    diagnostics.add_argument("--disabled-log", required=True, type=Path)
+
+    evidence = subcommands.add_parser(
+        "add-full-evidence", help="add paired perf and resource observations"
+    )
+    evidence.add_argument("--report", required=True, type=Path)
+    evidence.add_argument("--enabled-perf", required=True, type=Path)
+    evidence.add_argument("--disabled-perf", required=True, type=Path)
+    evidence.add_argument("--enabled-resources", required=True, type=Path)
+    evidence.add_argument("--disabled-resources", required=True, type=Path)
 
     return parser.parse_args()
 
@@ -226,6 +470,31 @@ def main() -> int:
                 except ValueError as error:
                     raise ReportError(f"wall-clock row {raw!r} is not numeric") from error
             print(encode_report(add_wall_rows(report, rows)))
+            return 0
+
+        if args.command == "add-diagnostics":
+            print(
+                encode_report(
+                    add_boot_diagnostics(
+                        report,
+                        args.enabled_log.read_text(encoding="utf-8", errors="replace"),
+                        args.disabled_log.read_text(encoding="utf-8", errors="replace"),
+                    )
+                )
+            )
+            return 0
+        if args.command == "add-full-evidence":
+            print(
+                encode_report(
+                    add_full_evidence(
+                        report,
+                        args.enabled_perf.read_text(encoding="utf-8", errors="replace"),
+                        args.disabled_perf.read_text(encoding="utf-8", errors="replace"),
+                        args.enabled_resources.read_text(encoding="utf-8"),
+                        args.disabled_resources.read_text(encoding="utf-8"),
+                    )
+                )
+            )
             return 0
 
         try:

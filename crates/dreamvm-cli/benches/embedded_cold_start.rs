@@ -33,9 +33,14 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use dreamvm_boot_image::{BootImage, DecodeLimits};
 use dreamvm_cli::{ApplicationBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_native::embed::{Vm, VmConfig};
 use dreamvm_test_toolchain::OtpInstallation;
+use sha2::{Digest, Sha256};
+
+static EMBEDDED_OTP_BOOT_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_boot_image.bin"));
 
 fn embedded_otp_bundle() -> dreamvm_cli::RuntimeBundle {
     compiled_runtime_bundle(RuntimeProfile::Otp, ApplicationBundle::empty())
@@ -118,15 +123,22 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         "DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES",
         option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES"),
     );
+    let boot_image = BootImage::decode(EMBEDDED_OTP_BOOT_IMAGE.to_vec(), DecodeLimits::default())
+        .expect("the benchmark's embedded boot image must decode");
+    let boot_image_sha256 = format!("{:x}", Sha256::digest(EMBEDDED_OTP_BOOT_IMAGE));
     eprintln!(
         "DREAM_COLD_START_PROVENANCE {{\"kind\":\"embedded_otp\",\
          \"archive_sha256\":\"{}\",\"archive_bytes\":{},\"ebin_dirs\":{},\
+         \"boot_image\":{{\"sha256\":\"{}\",\"bytes\":{},\"modules\":{}}},\
          \"archive_source\":\"{}\",\"zip_policy\":\"{}\",\
          \"stored\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}},\
          \"deflated\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}}}}",
         otp_archive.sha256(),
         otp_archive.blob_len(),
         otp_archive.lib_ebin_dirs().len(),
+        boot_image_sha256,
+        EMBEDDED_OTP_BOOT_IMAGE.len(),
+        boot_image.modules().count(),
         source,
         policy,
         stored_entries,

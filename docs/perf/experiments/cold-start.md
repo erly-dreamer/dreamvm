@@ -102,6 +102,8 @@ The process rows are also explicit:
 
 - `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT`, so the compiled archive is
   authoritative;
+- `embedded_cli_erl_halt_image_disabled` invokes that same binary and archive
+  with only the optional image attachment disabled;
 - `disk_cli_erl_halt` sets `DREAM_OTP_ROOT` to the same pinned root used to
   build the archive; and
 - `otp_cli_erl_halt` invokes the `mise.toml`-pinned C BEAM.
@@ -121,9 +123,21 @@ The rig prints a canonical JSON report and optionally writes it through
 - host kernel, CPU count, and repetition count;
 - the exact commands and DREAM binary path, SHA-256, and size; and
 - the requested OTP ZIP selector and whether the measured bytes came from the
-  root packer or a configured prepacked archive; and
+  root packer or a configured prepacked archive;
 - embedded OTP archive SHA-256, archive size, virtual ebin count, plus Stored
-  and Deflated entry counts and compressed/uncompressed byte totals.
+  and Deflated entry counts and compressed/uncompressed byte totals;
+- embedded image SHA-256, byte length, and module count; and
+- paired enabled/disabled admission counts, unique prepared-module counts,
+  fallback-reason histograms, and summed parse/lower/prepare microseconds from
+  the shared production trace points.
+
+The default run needs no perf-event privileges. `FULL_EVIDENCE=1` additionally
+records `perf stat -x, -r "$REPS"` instructions, cycles, and task-clock for both
+modes, summing numeric hybrid-PMU rows and rejecting an event below 99% running
+time. It also runs each exact DREAM child through a fresh `RUSAGE_CHILDREN`
+observer and records median wall time, median minor/major page-fault deltas, and
+peak RSS. These optional fields are observations for the quiet-host decision
+record, not a performance claim.
 
 The report builder rejects a selector that differs from the benchmark's
 compiled archive provenance. This catches the easy failure mode where an A/B
@@ -140,10 +154,10 @@ benchmark build nor perf-event privileges:
 python3 scripts/test_perf_cold_start_report.py
 ```
 
-The paired Criterion row and disable seam are available now, but the canonical
-report does not yet aggregate the pair, admission traces, hardware counters,
-faults, or RSS. Until that report schema lands, ad hoc output remains a harness
-smoke rather than closeout evidence.
+The report schema aggregates the paired Criterion/process rows and admission
+traces on every run. Hardware counters, faults, and RSS are present only when
+the caller opts into `FULL_EVIDENCE=1`. A report created under concurrent build
+load remains a harness smoke rather than closeout evidence.
 
 ## Hypothesis
 
@@ -222,6 +236,7 @@ OTP_ZIP_POLICY=deflated \
   REPORT_OUT="$TARGET_DIR/perf/cold-start/deflated.json" \
   scripts/perf-cold-start.sh
 OTP_ZIP_POLICY=boot-beams-stored \
+  FULL_EVIDENCE=1 \
   REPORT_OUT="$TARGET_DIR/perf/cold-start/boot-beams-stored.json" \
   scripts/perf-cold-start.sh
 ```
