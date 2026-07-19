@@ -25,7 +25,7 @@ wrapper.
 ### Public surface
 
 ```rust
-pub use erly_rpc::{Rpc, PendingId, Status, RpcEnvelope};
+pub use erly_rpc::{ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status};
 pub use erly_erldist::AsyncAdapter;
 
 pub struct AsyncRpcDriver<A: AsyncAdapter> { /* opaque */ }
@@ -60,6 +60,32 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
     ) -> (PendingId, Result<(), A::Error>);
 
+    /// Issue an `erpc:call` via the modern `spawn_request` path.
+    /// Same wire-before-return contract as `issue_call`. When the
+    /// underlying `Rpc` was constructed with `spawn_negotiated =
+    /// false`, fires `reply_tx` with
+    /// [`CallOutcome::SpawnNotNegotiated`] and returns
+    /// `Err(SpawnNotNegotiated)` without putting anything on the
+    /// wire.
+    pub async fn issue_erpc_call(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        options: ErpcOptions,
+        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
+    ) -> Result<(PendingId, Result<(), A::Error>), SpawnNotNegotiated>;
+
+    /// Issue an `erpc:cast` (fire-and-forget). Returns the adapter
+    /// send outcome (or `Err(SpawnNotNegotiated)` when the `Rpc`
+    /// was built without `spawn_negotiated`).
+    pub async fn issue_erpc_cast(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<Result<(), A::Error>, SpawnNotNegotiated>;
+
     /// Cancel a pending call: drop the waker and call
     /// Rpc::cancel(id). Idempotent.
     pub fn cancel(&mut self, pending_id: PendingId);
@@ -86,12 +112,20 @@ pub enum ClosedReason {
 /// What a registered waker receives. `Status` alone cannot
 /// carry the close reason (it is the sans-io correlation
 /// result), so the driver wraps it: a resolved reply (even one
-/// that raced a close -- reply-wins) arrives as `Reply`, and a
+/// that raced a close, reply-wins) arrives as `Reply`, a
 /// close before the reply arrives as `Closed` carrying the
-/// real OTP nodedown reason.
+/// real OTP nodedown reason, and an erpc call against a
+/// `Rpc::spawn_negotiated = false` state machine arrives as
+/// `SpawnNotNegotiated`.
 pub enum CallOutcome {
     Reply(Status),
     Closed(ClosedReason),
+    /// The underlying `Rpc` was built with `spawn_negotiated =
+    /// false`; the driver fires this outcome on the per-call
+    /// waker without putting anything on the wire. Mapped by
+    /// `AsyncClient::erpc_call` / `erpc_cast` to
+    /// `DriveError::SpawnNotNegotiated`.
+    SpawnNotNegotiated,
 }
 
 /// The shared driver-loop function. Both `AsyncClient` and
@@ -116,8 +150,38 @@ pub enum DriverCmd {
         reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
         id_tx: tokio::sync::oneshot::Sender<PendingId>,
     },
+    /// Encode and issue an `erpc:call`. The driver allocates a
+    /// PendingId internally and returns `Some(id)` on `id_tx`
+    /// (or `None` on `SpawnNotNegotiated`, in which case
+    /// `reply_tx` already carries `CallOutcome::SpawnNotNegotiated`).
+    IssueErpcCall {
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        options: ErpcOptions,
+        reply_tx: tokio::sync::oneshot::Sender<CallOutcome>,
+        id_tx: tokio::sync::oneshot::Sender<Option<PendingId>>,
+    },
+    /// Encode and issue an `erpc:cast` (fire-and-forget). No
+    /// PendingId is allocated. The driver fires `outcome_tx`
+    /// once the cast is on the wire (or could not be sent).
+    IssueErpcCast {
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        outcome_tx: tokio::sync::oneshot::Sender<Result<(), CastFailure>>,
+    },
     Cancel { pending_id: PendingId },
     Shutdown,
+}
+
+/// Why an `erpc:cast` command could not put its message on the
+/// wire. `SpawnNotNegotiated` is recoverable (the driver loop
+/// keeps running); `NotSent` tears the loop down with a
+/// node-down drain (mirrors `IssueCall`'s send-failure path).
+pub enum CastFailure {
+    SpawnNotNegotiated,
+    NotSent,
 }
 
 pub enum DriverEvent {
@@ -184,15 +248,70 @@ where E: std::error::Error + Send + Sync + 'static
         timeout: Duration,
     ) -> Result<erly_etf::Term, E>;
 
+    /// Run one `erpc:call` round trip with the client's
+    /// configured timeout. Delegates to `Rpc::erpc_call`
+    /// (modern `spawn_request` path) via
+    /// `DriverCmd::IssueErpcCall`. Returns the raw
+    /// worker-exit-reason `Term`; the caller decodes it via
+    /// `ErpcReply::parse`.
+    ///
+    /// Fails with `DriveError::SpawnNotNegotiated` when the
+    /// underlying `Rpc` was constructed with
+    /// `spawn_negotiated = false`.
+    pub async fn erpc_call(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<erly_etf::Term, E>;
+
+    pub async fn erpc_call_with_timeout(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        timeout: Duration,
+    ) -> Result<erly_etf::Term, E>;
+
+    pub async fn erpc_call_with_options(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        options: ErpcOptions,
+    ) -> Result<erly_etf::Term, E>;
+
+    pub async fn erpc_call_with_options_and_timeout(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+        options: ErpcOptions,
+        timeout: Duration,
+    ) -> Result<erly_etf::Term, E>;
+
+    /// Issue an `erpc:cast` (fire-and-forget). Returns `Ok(())`
+    /// once the cast `SpawnRequest` is on the wire. Fails with
+    /// `DriveError::SpawnNotNegotiated` when the underlying
+    /// `Rpc` rejects the cast, or with `DriveError::NodeDown`
+    /// when the adapter rejects the send (the driver loop is
+    /// then torn down).
+    pub async fn erpc_cast(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<(), E>;
+
     /// Shut down the driver task cleanly.
     pub async fn shutdown(self) -> ShutdownResult;
 }
 
-// The label on Timeout / NodeDown / DriverGone is the
-// RpcEnvelope's diagnostic call label, threaded through so a
-// wrapping error type's From<DriveError<_>> impl can name the
-// failed call (mirrors erly-rpc-blocking's from_node_down(label)
-// threading). Adapter carries the typed transport source.
+// The label on Timeout / NodeDown / DriverGone / SpawnNotNegotiated
+// is a diagnostic call label: for `run_rpc` it is the RpcEnvelope's
+// label (e.g. "net_adm:ping"); for the erpc family it is the fixed
+// verb name ("erpc_call" / "erpc_cast"). Adapter carries the typed
+// transport source.
 #[derive(Debug, thiserror::Error)]
 pub enum DriveError<E: std::error::Error + 'static> {
     #[error("rpc {label} timed out after {timeout:?}")]
@@ -203,6 +322,8 @@ pub enum DriveError<E: std::error::Error + 'static> {
     Adapter(#[source] E),
     #[error("driver task ended unexpectedly during {label}")]
     DriverGone { label: &'static str },
+    #[error("erpc {label} requires DFLAG_SPAWN; Rpc was built spawn_negotiated=false")]
+    SpawnNotNegotiated { label: &'static str },
 }
 ```
 
@@ -270,10 +391,10 @@ pub enum ProactiveCancel {
 - `AsyncRpcDriver::issue_erpc_call` / `issue_erpc_cast`
   primitives hosting-side callers can compose into their own
   select loops.
-- `CallOutcome::SpawnNotNegotiated` and
-  `DriveError::SpawnNotNegotiated { label }` so the wrapper
-  error type can carry the spawn-not-negotiated failure without
-  stringifying.
+- `CallOutcome::SpawnNotNegotiated` (new variant) and
+  `DriveError::SpawnNotNegotiated { label }` (new variant) so
+  the wrapper error type can carry the spawn-not-negotiated
+  failure without stringifying.
 - `CastFailure` enum for the cast command's send outcome.
 - Re-export of `ErpcOptions`, `ErpcReply`, and
   `SpawnNotNegotiated` from the crate root so callers of the
@@ -290,11 +411,6 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
 - **Blocking driver.** In `erly-rpc-blocking`.
 
 #### Deferred
-- **`erpc_multicall` / `erpc_send_request` + `wait_response` +
-  `check_response` families.** Larger surfaces; not demanded by
-  the consumer (dreamvm's `dist_storm`) that motivated the
-  single-call `erpc_call` / `erpc_cast` addition in v0.2.
-  Deferred until a caller needs them.
 - **Multi-pending stress test (100 concurrent `run_rpc`).** The
   current `MockAsyncAdapter` captures one alias at a time (single-
   slot); exercising 100 independent concurrent calls requires a
@@ -312,6 +428,11 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
   `step()` should impose its own timeout around `adapter.poll()`
   via `tokio::time::sleep`. Idle waiting is parked-task-cheap on
   tokio; defer until first caller complains.
+- **`erpc_multicall` / `erpc_send_request` + `wait_response` +
+  `check_response` families.** Larger surfaces; not demanded by
+  the consumer (dreamvm's `dist_storm`) that motivated the
+  single-call `erpc_call` / `erpc_cast` addition. Deferred until
+  a caller needs them.
 
 ## Definition of done
 
