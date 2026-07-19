@@ -3,6 +3,11 @@
 //! TLS first, then the dist handshake, mirroring OTP's `inet_tls_dist`
 //! layering: `do_setup/7` (initiator) and `accept_one/3` (acceptor).
 //!
+//! The dist handshake driver is generic over the underlying stream `S`
+//! (default `tokio::net::TcpStream`); the TLS handshake produces a
+//! `TlsStream<S>` which is then driven by the dist handshake. Callers
+//! that want a non-TCP base stream can substitute `S`.
+//!
 //! Reference: `lib/kernel/src/inet_tls_dist.erl` (TLS dist),
 //! `lib/kernel/src/dist_util.erl` (dist handshake).
 
@@ -10,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 use tokio_rustls::TlsStream;
@@ -46,7 +51,7 @@ pub async fn connect(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
     options.validate()?;
 
     // Step 1: EPMD lookup.
@@ -134,7 +139,7 @@ pub async fn connect_at(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
     options.validate()?;
 
     let tcp = time::timeout(options.connect_timeout, TcpStream::connect(addr))
@@ -155,7 +160,7 @@ async fn connect_over_tcp(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
     // Step 3: TLS handshake.
     // OTP's do_setup calls ssl:connect/4 and only after that builds the dist
     // HSData (inet_tls_dist.erl:664,686-694). Mirror that order.
@@ -207,13 +212,16 @@ async fn connect_over_tcp(
 // Initiator dist handshake state machine
 // ---------------------------------------------------------------------------
 
-async fn run_initiator_dist_handshake(
-    mut stream: TlsStream<TcpStream>,
+async fn run_initiator_dist_handshake<S>(
+    mut stream: TlsStream<S>,
     local: &HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<S>, TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let hs_timeout = options.handshake_timeout;
 
     // TLS dist uses Packet4 per inet_tls_dist.erl:657 (initiator).
@@ -362,14 +370,17 @@ async fn run_initiator_dist_handshake(
 /// `initial_bytes` is the pre-read `send_name` frame (length prefix + body).
 /// `dynamic_name_assigner` is consulted when the initiator sends
 /// `DFLAG_NAME_ME`; pass `None` to reject all dynamic-name peers.
-pub(crate) async fn run_acceptor_dist_handshake(
-    mut stream: TlsStream<TcpStream>,
+pub(crate) async fn run_acceptor_dist_handshake<S>(
+    mut stream: TlsStream<S>,
     local: &HandshakeIdentity,
     cookie: &str,
     hs_timeout: std::time::Duration,
     options: &TlsConnectOptions,
     dynamic_name_assigner: Option<&DynamicNameAssigner>,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<S>, TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     // TLS dist uses Packet4 per inet_tls_dist.erl:367 (acceptor).
     let framing = Framing::Packet4;
     let prefix_len = framing.prefix_len();
@@ -588,8 +599,8 @@ pub(crate) async fn run_acceptor_dist_handshake(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn build_tls_connection(
-    stream: TlsStream<TcpStream>,
+fn build_tls_connection<S>(
+    stream: TlsStream<S>,
     connection: Connection,
     peer_info: PeerInfo,
     negotiated_flags: DFlags,
@@ -598,7 +609,10 @@ fn build_tls_connection(
     local_node_name: NodeName,
     local_creation: u32,
     remainder: Vec<u8>,
-) -> Result<TlsDistConnection, TlsDistTokioError> {
+) -> Result<TlsDistConnection<S>, TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     // Extract TLS-specific snapshot before moving the stream.
     let tls_version = get_tls_version(&stream)
         .expect("TLS version invariant: connection only built after handshake completes");
@@ -667,14 +681,20 @@ pub(crate) fn map_close_reason(reason: CloseReason) -> TlsDistTokioError {
     TlsDistTokioError::ClosedDuringHandshake { reason }
 }
 
-fn get_tls_version(stream: &TlsStream<TcpStream>) -> Option<rustls::ProtocolVersion> {
+fn get_tls_version<S>(stream: &TlsStream<S>) -> Option<rustls::ProtocolVersion>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match stream {
         TlsStream::Client(s) => s.get_ref().1.protocol_version(),
         TlsStream::Server(s) => s.get_ref().1.protocol_version(),
     }
 }
 
-fn get_cipher_suite(stream: &TlsStream<TcpStream>) -> Option<rustls::SupportedCipherSuite> {
+fn get_cipher_suite<S>(stream: &TlsStream<S>) -> Option<rustls::SupportedCipherSuite>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match stream {
         TlsStream::Client(s) => s.get_ref().1.negotiated_cipher_suite(),
         TlsStream::Server(s) => s.get_ref().1.negotiated_cipher_suite(),
@@ -728,13 +748,16 @@ pub(crate) fn accept_opts_as_connect_opts(
 /// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
 /// `dist_util.erl:1246-1270`. Mirrors `handle_dynamic_peer_name_tls` in
 /// `erly-erldist-tls-blocking`.
-async fn handle_dynamic_peer_name_tls(
-    stream: &mut TlsStream<TcpStream>,
+async fn handle_dynamic_peer_name_tls<S>(
+    stream: &mut TlsStream<S>,
     handshake: &mut erly_erldist::Handshake,
     hs_timeout: std::time::Duration,
     assigner: Option<&DynamicNameAssigner>,
     host: String,
-) -> Result<(), TlsDistTokioError> {
+) -> Result<(), TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let Some(assigner) = assigner else {
         // No assigner: reject with not_allowed status (Packet4 framing).
         let frame = encode_not_allowed_frame();

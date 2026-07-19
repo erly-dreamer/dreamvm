@@ -5,6 +5,12 @@
 //! drives the sans-io `Connection` state machine via async reads and writes.
 //! Implements `erly_erldist::AsyncAdapter`.
 //!
+//! Generic over the underlying stream type `S` (default
+//! `tokio::net::TcpStream`): the TLS stream is `TlsStream<S>`. Callers that
+//! want a non-TCP base stream (an in-memory duplex pipe for tests, a custom
+//! transport) can substitute `S`; the same I/O driver works for all of
+//! them.
+//!
 //! Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
 
 use std::collections::VecDeque;
@@ -15,7 +21,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 use tokio_rustls::TlsStream;
@@ -347,27 +353,43 @@ impl From<&TlsDistConnectionStats> for DistConnectionStats {
 
 /// A fully-established async Erlang distribution connection over TLS.
 ///
+/// Generic over the underlying stream type `S` (default
+/// `tokio::net::TcpStream`): the TLS stream is `TlsStream<S>`. The default
+/// `TlsDistConnection<TcpStream>` (also exported as
+/// [`crate::TcpTlsDistConnection`] for callers that prefer an explicit
+/// name) covers the OTP `inet_tls_dist` shape -- TLS over TCP. A non-TCP
+/// base stream (an in-memory duplex pipe for tests, a fault-injecting or
+/// recording wrapper) is interchangeable as `S`, driven by the same I/O
+/// machinery.
+///
 /// Owns a `tokio-rustls` TLS stream and drives the sans-io `Connection`
 /// state machine from `erly-erldist`. Implements
 /// `erly_erldist::AsyncAdapter`.
 ///
-/// `TlsDistConnection` is `Send`. It does **not** implement `Sync`; wrap
-/// with `tokio::sync::Mutex` for multi-task sharing.
+/// `TlsDistConnection<S>` is `Send` whenever `S: Send` (which the bound
+/// already requires). It does **not** implement `Sync`; wrap with
+/// `tokio::sync::Mutex` for multi-task sharing.
 ///
 /// Cancellation safety: `poll().await` is NOT cancellation-safe in the
-/// strong sense (partial reads may be lost if the future is dropped mid-read).
-/// Drive from a dedicated task.
-pub struct TlsDistConnection {
+/// strong sense (partial readings may be lost if the future is dropped
+/// mid-read). Drive from a dedicated task.
+pub struct TlsDistConnection<S = TcpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     /// The TLS stream. `Option` for ownership on close/drop.
     /// Invariant: `Some` for the entire live lifetime.
-    pub(crate) tls_stream: Option<TlsStream<TcpStream>>,
+    pub(crate) tls_stream: Option<TlsStream<S>>,
     pub(crate) state: TlsDistState,
     /// TLS-specific snapshot fields captured once at construction.
     pub(crate) tls_version: rustls::ProtocolVersion,
     pub(crate) cipher_suite: rustls::SupportedCipherSuite,
 }
 
-impl fmt::Debug for TlsDistConnection {
+impl<S> fmt::Debug for TlsDistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsDistConnection")
             .field("peer_info", &self.state.peer_info)
@@ -378,7 +400,10 @@ impl fmt::Debug for TlsDistConnection {
     }
 }
 
-impl TlsDistConnection {
+impl<S> TlsDistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     // -----------------------------------------------------------------------
     // Accessors
     // -----------------------------------------------------------------------
@@ -607,7 +632,10 @@ impl TlsDistConnection {
     }
 }
 
-impl Drop for TlsDistConnection {
+impl<S> Drop for TlsDistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     fn drop(&mut self) {
         // Synchronous drop: just take the stream and let the OS close it.
         // Callers that want a clean close should call `.close().await`.
@@ -619,7 +647,10 @@ impl Drop for TlsDistConnection {
 // AsyncAdapter impl
 // ---------------------------------------------------------------------------
 
-impl AsyncAdapter for TlsDistConnection {
+impl<S> AsyncAdapter for TlsDistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     type Error = TlsDistTokioError;
 
     async fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistTokioError> {
@@ -782,10 +813,13 @@ impl AsyncAdapter for TlsDistConnection {
 // ---------------------------------------------------------------------------
 
 /// Flush the state's write buffer to the TLS stream.
-pub(crate) async fn flush_tls_write_buf(
-    stream: &mut TlsStream<TcpStream>,
+pub(crate) async fn flush_tls_write_buf<S>(
+    stream: &mut TlsStream<S>,
     state: &mut TlsDistState,
-) -> Result<(), TlsDistTokioError> {
+) -> Result<(), TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if state.write_buf.is_empty() {
         return Ok(());
     }
@@ -824,7 +858,10 @@ const TLS_FEED_WINDOW: usize = 16 * 1024;
 /// reached the peer; feeding it more plaintext would pile up in that invisible
 /// buffer. [`try_flush_tls_write_buf`] gates on this so a stalled peer's backlog
 /// stays in `write_buf` (visible to `+zdbbl`) instead.
-fn tls_wants_write(stream: &TlsStream<TcpStream>) -> bool {
+fn tls_wants_write<S>(stream: &TlsStream<S>) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match stream {
         TlsStream::Client(s) => s.get_ref().1.wants_write(),
         TlsStream::Server(s) => s.get_ref().1.wants_write(),
@@ -862,10 +899,13 @@ fn tls_wants_write(stream: &TlsStream<TcpStream>) -> bool {
 /// A real socket error (anything other than WouldBlock) is returned as
 /// [`TlsDistTokioError::Write`]; the caller maps it to a close as with
 /// [`flush_tls_write_buf`].
-pub(crate) fn try_flush_tls_write_buf(
-    stream: &mut TlsStream<TcpStream>,
+pub(crate) fn try_flush_tls_write_buf<S>(
+    stream: &mut TlsStream<S>,
     state: &mut TlsDistState,
-) -> Result<usize, TlsDistTokioError> {
+) -> Result<usize, TlsDistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if state.write_buf.is_empty() && !tls_wants_write(stream) {
         return Ok(0);
     }

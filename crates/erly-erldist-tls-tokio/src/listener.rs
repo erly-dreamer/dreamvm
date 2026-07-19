@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use tokio_rustls::TlsStream;
 
@@ -191,8 +191,8 @@ impl TlsDistListener {
     /// Accept the next incoming TLS distribution connection, waiting indefinitely.
     ///
     /// Completes the TLS handshake (server side), then runs the dist acceptor
-    /// handshake, and returns a fully-established [`TlsDistConnection`].
-    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
+    /// handshake, and returns a fully-established [`TlsDistConnection<TcpStream>`].
+    pub async fn accept(&mut self) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let (tcp, peer_addr) = self
             .listener
             .accept()
@@ -221,7 +221,7 @@ impl TlsDistListener {
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError> {
+    ) -> Result<Option<TlsDistConnection<TcpStream>>, TlsDistTokioError> {
         match time::timeout(timeout, self.accept()).await {
             Ok(result) => result.map(Some),
             Err(_elapsed) => Ok(None),
@@ -231,7 +231,7 @@ impl TlsDistListener {
     async fn run_tls_accept(
         &self,
         tcp: tokio::net::TcpStream,
-    ) -> Result<TlsDistConnection, TlsDistTokioError> {
+    ) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
 
         let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
@@ -313,7 +313,7 @@ impl TlsDistListenerNoEpmd {
     }
 
     /// Accept the next incoming TLS distribution connection.
-    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
+    pub async fn accept(&mut self) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let (tcp, peer_addr) = self
             .listener
             .accept()
@@ -342,7 +342,7 @@ impl TlsDistListenerNoEpmd {
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError> {
+    ) -> Result<Option<TlsDistConnection<TcpStream>>, TlsDistTokioError> {
         match time::timeout(timeout, self.accept()).await {
             Ok(result) => result.map(Some),
             Err(_elapsed) => Ok(None),
@@ -352,7 +352,7 @@ impl TlsDistListenerNoEpmd {
     async fn run_tls_accept(
         &self,
         tcp: tokio::net::TcpStream,
-    ) -> Result<TlsDistConnection, TlsDistTokioError> {
+    ) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError> {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
 
         let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))

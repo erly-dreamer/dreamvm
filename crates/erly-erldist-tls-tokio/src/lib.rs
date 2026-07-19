@@ -5,6 +5,13 @@
 //! handshake first, then run the standard distribution handshake inside the
 //! encrypted channel, mirroring OTP's `inet_tls_dist` layering.
 //!
+//! `TlsDistConnection` is generic over the underlying stream `S` (default
+//! `tokio::net::TcpStream`); the TLS stream is `TlsStream<S>`. The default
+//! `TlsDistConnection<TcpStream>` (also exported as
+//! [`TcpTlsDistConnection`]) covers the OTP `inet_tls_dist` shape -- TLS
+//! over TCP. A non-TCP base stream (an in-memory duplex pipe for tests, a
+//! fault-injecting or recording wrapper) is interchangeable as `S`.
+//!
 //! ## Quick start
 //!
 //! ```no_run
@@ -60,7 +67,7 @@
 //! ## Main entry points
 //!
 //! - [`connect`] - initiator side: EPMD lookup, TCP connect, TLS handshake,
-//!   then the distribution handshake. Returns a [`TlsDistConnection`].
+//!   then the distribution handshake. Returns a [`TlsDistConnection<TcpStream>`].
 //! - [`bind`] and [`TlsDistListener`] - acceptor side: bind a listening
 //!   socket, register with EPMD, and accept inbound TLS distribution
 //!   connections.
@@ -132,3 +139,22 @@ pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface
 // direct dependency; `TlsDistConnection::lifecycle_events` and `::stats` return
 // these types.
 pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
+// Re-export the default base stream + io traits so callers can name the
+// `TlsDistConnection<S>` bounds without adding tokio as a direct dep.
+pub use tokio::io::{AsyncRead, AsyncWrite};
+pub use tokio::net::TcpStream;
+// Re-export the rustls TlsStream type so callers can name
+// `TlsStream<TcpStream>` (or `TlsStream<S>`) without adding tokio-rustls as
+// a direct dependency.
+pub use tokio_rustls::TlsStream;
+
+/// The TLS-over-TCP instantiation of [`TlsDistConnection`].
+///
+/// `TlsDistConnection<TcpStream>` is what [`connect`] / [`connect_at`] return
+/// and what [`TlsDistListener::accept`] yields. The alias is provided for
+/// callers that prefer an explicit name over the default type parameter on
+/// [`TlsDistConnection`]. Covers the OTP `inet_tls_dist` shape: rustls
+/// over tokio TCP.
+///
+/// [`TlsDistListener::accept`]: TlsDistListener::accept
+pub type TcpTlsDistConnection = TlsDistConnection<TcpStream>;
