@@ -1417,6 +1417,7 @@ dependencies = [
 name = "dreamvm-code-server"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-error",
  "dreamvm-ir",
