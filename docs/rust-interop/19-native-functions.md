@@ -212,6 +212,37 @@ nil = PortedNif.Native.find(%{}, "Ada")
 {:error, "negative"} = PortedNif.Native.validate(-1)
 ```
 
+### Iterate over a map without depending on pair order
+
+Decode `MapIterator<'call>` when a normal NIF needs the original BEAM keys and
+values rather than a Rust `HashMap`:
+
+```rust
+use rustler::{Decoder, MapIterator};
+
+#[rustler::nif]
+fn sum_map_values(iterator: MapIterator<'_>) -> rustler::NifResult<i64> {
+    iterator.map(|(_key, value)| value.decode::<i64>()).sum()
+}
+```
+
+`MapIterator::new(term)` is also available when the function already has a
+`Term<'call>`. The iterator implements `DoubleEndedIterator`, so `next()` and
+`next_back()` can be mixed; they meet in the middle without returning a pair
+twice. The root path above and `rustler::types::map::MapIterator` both match
+Rustler 0.37.
+
+Neither OTP nor Rustler defines map iteration order. One map instance keeps a
+stable order for its call environment, and reverse traversal mirrors that
+order, but another runtime can choose a different order. Reduce, search, or
+collect into a map when source must behave identically on stock BEAM and DREAM;
+do not expose the visited sequence as a portable protocol.
+
+DREAM takes an eager snapshot of the pairs when constructing the iterator, so
+construction takes O(map size) time and storage. The iterator and every term it
+yields remain tied to the normal NIF call and cannot cross threads. Keep large
+walks bounded or cooperate with the scheduler through `consume_timeslice`.
+
 ### Build a binary during one call
 
 Use `NewBinary` when a normal NIF knows the final byte length and wants a
@@ -346,6 +377,8 @@ The current subset includes:
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;
 - normal-call `NewBinary` builders consumed into `Binary` or `Term`;
+- normal-call, double-ended `MapIterator` traversal with unspecified pair
+  order;
 - normal-call conversion through Rustler's `Decoder` and `Encoder`, including
   application-defined codecs like `UserId` above;
 - all five product derives and `NifUnitEnum`, `NifTaggedEnum`, and
@@ -375,8 +408,8 @@ compatible no-op returning `false`. Return promptly when it reports `true`;
 the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
 This is a bounded call-scoped arena and scheduling capability, not general
-`Env` support. `NewBinary` works in normal calls through this arena. Rustler
-resources, `ResourceArc`, `MapIterator`, and the other `Env`
+`Env` support. `NewBinary` and `MapIterator` work in normal calls through this
+arena. Rustler resources, `ResourceArc`, and the other `Env`
 term/message/reference verbs are not supported by the shim today. They are
 unfinished compatibility work. A crate that uses them currently needs a
 DREAM-native port. Hand-written `Encoder` and `Decoder`

@@ -162,11 +162,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 - Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
   the safe binary/owned-binary/NewBinary surface; `TermType` and term
   predicates; list iteration/construction/length/cell/reverse/prepend; tuple
-  get/make; exact map construction/get/size/put/remove/update; and
-  binary/iodata conversion.
+  get/make; exact map construction/get/size/put/remove/update; double-ended
+  `MapIterator`; and binary/iodata conversion.
   Map constructors reject duplicate exact BEAM keys. A `HashMap<K, V>` decoder
   can still be lossy when distinct BEAM keys decode to the same custom Rust
   key; the last visited value wins, and map visitation order is not portable.
+  `MapIterator` preserves one stable forward/reverse order within an instance,
+  but neither OTP nor DREAM promises the same order across runtimes. DREAM
+  eagerly snapshots its pairs, making construction O(map size) in time and
+  storage.
 - Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
   the dirty classes to DREAM's `dirty_cpu`/`dirty_io` and leaves `Normal` on
   the scheduler. An unmodified Rustler dirty body has no token
@@ -215,11 +219,6 @@ proof, not a forced mapping):
   implementations and differential cases.
   The generated normal-NIF seam consumes ordinary codec implementations
   directly; DREAM's native codec remains unchanged.
-- Leaf types gated on an ownership design (roadmap 4 tail): `MapIterator`
-  (needs a call-scoped pair snapshot with stable forward/reverse cursor laws
-  within each iterator instance). Upstream does not promise a portable map
-  pair order, so source intended for both runtimes must keep its result
-  independent of visitation order.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
   bounds, and error behavior, but copies today. The ported-NIF representation
   probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for

@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use rustler::{
-    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, NewBinary,
-    OwnedBinary, Reference,
+    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator,
+    NewBinary, OwnedBinary, Reference,
 };
 
 rustler::atoms! {
@@ -482,6 +482,48 @@ fn list_helpers<'a>(
 #[rustler::nif]
 fn list_iterator_sum(list: ListIterator<'_>) -> rustler::NifResult<i64> {
     list.map(|term| term.decode::<i64>()).sum()
+}
+
+type MapPair<'a> = (rustler::Term<'a>, rustler::Term<'a>);
+type TaggedMapPair<'a> = (bool, rustler::Term<'a>, rustler::Term<'a>);
+type MapIteratorPaths<'a> = (
+    Vec<MapPair<'a>>,
+    Vec<MapPair<'a>>,
+    Vec<TaggedMapPair<'a>>,
+    bool,
+);
+
+#[rustler::nif]
+fn map_iterator_decode_count(iterator: MapIterator<'_>) -> usize {
+    iterator.count()
+}
+
+#[rustler::nif]
+fn map_iterator_paths<'a>(map: rustler::Term<'a>) -> rustler::NifResult<MapIteratorPaths<'a>> {
+    let forward = MapIterator::new(map)
+        .ok_or(rustler::Error::BadArg)?
+        .collect();
+    let reverse = rustler::types::map::MapIterator::new(map)
+        .ok_or(rustler::Error::BadArg)?
+        .rev()
+        .collect();
+
+    let mut iterator = MapIterator::new(map).ok_or(rustler::Error::BadArg)?;
+    let mut mixed = Vec::new();
+    loop {
+        let Some((key, value)) = iterator.next() else {
+            break;
+        };
+        mixed.push((true, key, value));
+
+        let Some((key, value)) = iterator.next_back() else {
+            break;
+        };
+        mixed.push((false, key, value));
+    }
+    let exhausted = iterator.next().is_none() && iterator.next_back().is_none();
+
+    Ok((forward, reverse, mixed, exhausted))
 }
 
 #[rustler::nif]

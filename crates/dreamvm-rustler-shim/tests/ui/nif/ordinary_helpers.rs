@@ -27,6 +27,16 @@ fn map_codec(value: HashMap<i64, String>) -> HashMap<i64, String> {
 }
 
 #[rustler::nif]
+fn map_iterator_root(iterator: rustler::MapIterator<'_>) -> usize {
+    iterator.count()
+}
+
+#[rustler::nif]
+fn map_iterator_module(iterator: rustler::types::map::MapIterator<'_>) -> usize {
+    iterator.rev().count()
+}
+
+#[rustler::nif]
 fn range(value: RangeInclusive<i64>) -> (i64, i64) {
     (*value.start(), *value.end())
 }

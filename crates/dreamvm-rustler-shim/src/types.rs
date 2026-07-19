@@ -1,6 +1,6 @@
 //! Rustler-compatible value types and call-scoped term helpers.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 
 use dreamvm_term::{ReprView, Term as RawTerm};
@@ -157,6 +157,62 @@ fn raw_map_pairs(term: Term<'_>) -> Option<Vec<(RawTerm, RawTerm)>> {
                 .collect(),
         ),
         _ => None,
+    }
+}
+
+/// A double-ended iterator over one map's key-value pairs.
+///
+/// Construct it with [`MapIterator::new`] or decode it directly as a normal
+/// NIF argument. Map iteration order is deliberately unspecified by OTP and
+/// can differ between stock BEAM and DREAM. Within one iterator, forward and
+/// reverse traversal share one stable order and mixed [`Iterator::next`] and
+/// [`DoubleEndedIterator::next_back`] calls yield every pair at most once.
+///
+/// DREAM snapshots the map's pairs when this iterator is constructed, so
+/// construction takes O(map size) time and storage. The iterator and the
+/// terms it yields remain tied to the normal NIF call and cannot cross threads.
+pub struct MapIterator<'a> {
+    map: Term<'a>,
+    pairs: VecDeque<(RawTerm, RawTerm)>,
+}
+
+impl<'a> MapIterator<'a> {
+    /// Construct an iterator for `map`, or return `None` for another term.
+    pub fn new(map: Term<'a>) -> Option<MapIterator<'a>> {
+        let pairs = raw_map_pairs(map)?;
+        Some(Self {
+            map,
+            pairs: pairs.into(),
+        })
+    }
+
+    #[inline]
+    fn root_pair(&self, pair: (RawTerm, RawTerm)) -> (Term<'a>, Term<'a>) {
+        let env = self.map.get_env();
+        (Term::from_raw(env, pair.0), Term::from_raw(env, pair.1))
+    }
+}
+
+impl<'a> Iterator for MapIterator<'a> {
+    type Item = (Term<'a>, Term<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_front().map(|pair| self.root_pair(pair))
+    }
+}
+
+impl DoubleEndedIterator for MapIterator<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_back().map(|pair| self.root_pair(pair))
+    }
+}
+
+impl<'a> Decoder<'a> for MapIterator<'a> {
+    #[inline]
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(Error::BadArg)
     }
 }
 
@@ -406,6 +462,8 @@ pub mod atom {
 
 /// Map construction compatibility paths.
 pub mod map {
+    pub use super::MapIterator;
+
     use crate::{Env, Term};
 
     /// Construct an empty map in `env`.

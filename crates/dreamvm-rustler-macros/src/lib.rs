@@ -305,44 +305,46 @@ fn is_rustler_env_type(ty: &Type) -> bool {
     )
 }
 
-fn is_direct_term_type(ty: &Type) -> bool {
+fn is_direct_term_backed_type(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Path(path)
             if path.qself.is_none()
-                && path.path.segments.last().is_some_and(|segment| segment.ident == "Term")
+                && path.path.segments.last().is_some_and(|segment| {
+                    segment.ident == "Term" || segment.ident == "MapIterator"
+                })
     )
 }
 
-fn type_contains_term(ty: &Type) -> bool {
-    if is_direct_term_type(ty) {
+fn type_contains_term_backing(ty: &Type) -> bool {
+    if is_direct_term_backed_type(ty) {
         return true;
     }
     match ty {
-        Type::Array(array) => type_contains_term(&array.elem),
+        Type::Array(array) => type_contains_term_backing(&array.elem),
         Type::BareFn(function) => {
             function
                 .inputs
                 .iter()
-                .any(|input| type_contains_term(&input.ty))
-                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_term(ty))
+                .any(|input| type_contains_term_backing(&input.ty))
+                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_term_backing(ty))
         }
-        Type::Group(group) => type_contains_term(&group.elem),
-        Type::Paren(paren) => type_contains_term(&paren.elem),
+        Type::Group(group) => type_contains_term_backing(&group.elem),
+        Type::Paren(paren) => type_contains_term_backing(&paren.elem),
         Type::Path(path) => path.path.segments.iter().any(|segment| {
             let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
                 return false;
             };
             arguments.args.iter().any(|argument| match argument {
-                syn::GenericArgument::Type(ty) => type_contains_term(ty),
-                syn::GenericArgument::AssocType(binding) => type_contains_term(&binding.ty),
+                syn::GenericArgument::Type(ty) => type_contains_term_backing(ty),
+                syn::GenericArgument::AssocType(binding) => type_contains_term_backing(&binding.ty),
                 _ => false,
             })
         }),
-        Type::Ptr(pointer) => type_contains_term(&pointer.elem),
-        Type::Reference(reference) => type_contains_term(&reference.elem),
-        Type::Slice(slice) => type_contains_term(&slice.elem),
-        Type::Tuple(tuple) => tuple.elems.iter().any(type_contains_term),
+        Type::Ptr(pointer) => type_contains_term_backing(&pointer.elem),
+        Type::Reference(reference) => type_contains_term_backing(&reference.elem),
+        Type::Slice(slice) => type_contains_term_backing(&slice.elem),
+        Type::Tuple(tuple) => tuple.elems.iter().any(type_contains_term_backing),
         _ => false,
     }
 }
@@ -358,17 +360,17 @@ fn validate_dirty_term_shape(user_fn: &ItemFn) -> syn::Result<()> {
         if is_rustler_env_type(&param.ty) {
             continue;
         }
-        if type_contains_term(&param.ty) {
+        if type_contains_term_backing(&param.ty) {
             return Err(syn::Error::new_spanned(
                 &param.ty,
-                "the DREAM Rustler shim does not support call-scoped `Term` values in dirty NIFs",
+                "the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIFs",
             ));
         }
     }
-    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_term(ty)) {
+    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_term_backing(ty)) {
         return Err(syn::Error::new_spanned(
             &user_fn.sig.output,
-            "the DREAM Rustler shim does not support call-scoped `Term` values in dirty NIF returns",
+            "the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIF returns",
         ));
     }
     Ok(())

@@ -4,7 +4,8 @@ This example checks the Rustler source subset used by one Elixir NIF wrapper
 and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
 pids, references, options, tagged results, maps, ranges, paths, truthiness,
-Erlang-style options, list/tuple/map/binary/iodata helpers, term inspection, a
+Erlang-style options, list/tuple/map/binary/iodata helpers, double-ended map
+iteration, term inspection, a
 call-scoped mutable `NewBinary`, a custom codec, product and enum derives,
 semantic return and error variants, aliases, bad arguments, decode/body/encode
 panics, a nested direct-Term round trip, and normal/dirty timeslice
@@ -76,6 +77,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
+| `MapIterator<'call>` | Decode or construct the double-ended iterator; the corpus normalizes traversal into content and cursor-law checks because pair order is unspecified | Snapshot the native map representation and provide the equivalent front/back walk |
 
 Choose the shim when an existing crate stays within the supported subset and
 keeping one source file for stock BEAM and DREAM is useful. Choose a
@@ -100,7 +102,7 @@ calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
-small-binary placement. Rustler resources, `ResourceArc`, and `MapIterator` are
+small-binary placement. Rustler resources and `ResourceArc` are
 unfinished compatibility work. Dirty environments also cannot construct
 `NewBinary` because DREAM has no call-scoped term arena there; the shim fails
 loudly instead. Crates that need those surfaces currently require a
@@ -119,7 +121,12 @@ The corpus also pins representation-sensitive edges. `Binary::from_iolist`
 exposes flattened bytes but encodes back to the original iolist shape. Map
 constructors reject duplicate exact BEAM keys; decoding a map into a custom
 Rust key type may be lossy if distinct BEAM keys decode equal, and visitation
-order is not portable. `Term` debug text and hash values are runtime
+order is not portable. The checked `MapIterator` cases cover empty, singleton,
+mixed forward/reverse traversal, compound terms, the 32/33-entry
+representation boundary, and exact-distinct numeric keys without comparing
+raw traversal order. DREAM
+snapshots O(map size) pairs when constructing the iterator. `Term` debug text
+and hash values are runtime
 diagnostics, not interchange formats, and DREAM exact-tiebreaks term ordering
 where ERTS's coercing comparison ties values that are not exactly equal. The
 unsafe unchecked subbinary helper remains absent under DREAM's safe-Rust

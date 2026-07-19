@@ -64,6 +64,8 @@ defmodule PortedNif.Native do
   def erl_option_none(), do: :erlang.nif_error(:nif_not_loaded)
   def list_helpers(_value), do: :erlang.nif_error(:nif_not_loaded)
   def list_iterator_sum(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def map_iterator_decode_count(_value), do: :erlang.nif_error(:nif_not_loaded)
+  def map_iterator_paths(_value), do: :erlang.nif_error(:nif_not_loaded)
   def tuple_helpers(_value), do: :erlang.nif_error(:nif_not_loaded)
   def binary_helpers(_iolist, _binary), do: :erlang.nif_error(:nif_not_loaded)
   def inspect_term(_value), do: :erlang.nif_error(:nif_not_loaded)

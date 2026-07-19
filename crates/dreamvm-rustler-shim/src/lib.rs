@@ -32,8 +32,10 @@
 //! [`NifTaggedEnum`], and [`NifUntaggedEnum`];
 //! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
 //! call-scoped [`Env`] operation,
-//! [`schedule::consume_timeslice`]. Each shim type documents its own
-//! representation and compatibility details. There is no blanket
+//! [`schedule::consume_timeslice`]. [`MapIterator`] provides call-scoped,
+//! double-ended map traversal; pair order is not portable between runtimes,
+//! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
+//! documents its own representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
 //!
 //! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
@@ -41,8 +43,8 @@
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! `NewBinary` is supported for normal calls. Rustler resources and
-//! `ResourceArc`, `MapIterator`, and general `Env` term/message/reference
+//! `NewBinary` is supported for normal calls. Rustler resources,
+//! `ResourceArc`, and general `Env` term/message/reference
 //! operations are unfinished compatibility work, not permanently declined
 //! surfaces. The normal-call arena supports the documented safe term helpers,
 //! but does not imply dirty-term support or other `Env` verbs.
@@ -74,7 +76,7 @@ pub use dreamvm_rustler_macros::{
     NifUntaggedEnum, init, nif,
 };
 pub use dynamic::TermType;
-pub use types::{ErlOption, ListIterator};
+pub use types::{ErlOption, ListIterator, MapIterator};
 
 /// A copyable handle to one BEAM term for the duration of a normal NIF call.
 ///

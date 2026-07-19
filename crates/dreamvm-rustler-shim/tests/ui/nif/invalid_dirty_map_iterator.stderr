@@ -1,0 +1,5 @@
+error: the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIFs
+ --> tests/ui/nif/invalid_dirty_map_iterator.rs:4:22
+  |
+4 | fn invalid(iterator: rustler::MapIterator<'_>) -> usize {
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^

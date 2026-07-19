@@ -1,0 +1,11 @@
+error: lifetime may not live long enough
+ --> tests/ui/call_arena/map_iterator_lifetime_escape.rs:2:5
+  |
+1 | fn escape<'call>(term: rustler::Term<'call>) -> rustler::MapIterator<'static> {
+  |           ----- lifetime `'call` defined here
+2 |     rustler::MapIterator::new(term).unwrap()
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'call` must outlive `'static`
+  |
+  = note: requirement occurs because of the type `MapIterator<'_>`, which makes the generic argument `'_` invariant
+  = note: the struct `MapIterator<'a>` is invariant over the parameter `'a`
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

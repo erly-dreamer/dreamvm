@@ -89,6 +89,15 @@ defmodule PortedNif do
     map_duplicate_arrays: {:error, :badarg},
     map_duplicate_term_arrays: {:error, :badarg},
     map_duplicate_pairs: {:error, :badarg},
+    map_iterator_empty: {0, true, 0, true, true, true},
+    map_iterator_singleton: {1, true, 1, true, true, true},
+    map_iterator_odd: {3, true, 3, true, true, true},
+    map_iterator_even: {4, true, 4, true, true, true},
+    map_iterator_small_limit: {32, true, 32, true, true, true},
+    map_iterator_hamt: {33, true, 33, true, true, true},
+    map_iterator_exact_keys: {2, true, 2, true, true, true},
+    map_iterator_compound: {2, true, 2, true, true, true},
+    map_iterator_badarg: {:error, :badarg},
     range_bounds: {2, 5},
     range_without_step: {2, 5},
     descending_range: {:error, :badarg},
@@ -131,6 +140,8 @@ defmodule PortedNif do
 
     %{code: tagged_code, label: tagged_label} = tagged_fields
     tagged_keys = tagged_fields |> Map.keys() |> Enum.sort()
+    small_limit_map = Map.new(1..32, &{&1, &1 * 10})
+    hamt_map = Map.new(1..33, &{&1, &1 * 10})
 
     [
       checksum_empty: Native.checksum(<<>>),
@@ -222,6 +233,16 @@ defmodule PortedNif do
       map_duplicate_arrays: capture_error(fn -> Native.map_duplicate_arrays() end),
       map_duplicate_term_arrays: capture_error(fn -> Native.map_duplicate_term_arrays() end),
       map_duplicate_pairs: capture_error(fn -> Native.map_duplicate_pairs() end),
+      map_iterator_empty: map_iterator_report(%{}),
+      map_iterator_singleton: map_iterator_report(%{only: 1}),
+      map_iterator_odd: map_iterator_report(%{a: 1, b: 2, c: 3}),
+      map_iterator_even: map_iterator_report(%{a: 1, b: 2, c: 3, d: 4}),
+      map_iterator_small_limit: map_iterator_report(small_limit_map),
+      map_iterator_hamt: map_iterator_report(hamt_map),
+      map_iterator_exact_keys: map_iterator_report(%{1 => :integer, 1.0 => :float}),
+      map_iterator_compound:
+        map_iterator_report(%{{:tuple, [1, 2]} => %{nested: <<3, 4>>}, :atom => [5, 6]}),
+      map_iterator_badarg: capture_error(fn -> Native.map_iterator_decode_count(:not_a_map) end),
       range_bounds: Native.range_bounds(2..5),
       range_without_step: Native.range_bounds(%{__struct__: Range, first: 2, last: 5}),
       descending_range: capture_error(fn -> Native.range_bounds(5..2//-1) end),
@@ -240,6 +261,26 @@ defmodule PortedNif do
       inspect_atom: Native.inspect_term(:hello),
       inspect_partial_bits: Native.inspect_term(<<1::1>>)
     ]
+  end
+
+  defp map_iterator_report(map) do
+    {forward, reverse, mixed, exhausted} = Native.map_iterator_paths(map)
+    mixed_pairs = Enum.map(mixed, fn {_front, key, value} -> {key, value} end)
+    expected_sides = Enum.take(Stream.cycle([true, false]), map_size(map))
+
+    contents_match =
+      Enum.all?([forward, reverse, mixed_pairs], fn pairs ->
+        length(pairs) == map_size(map) and Map.new(pairs) === map
+      end)
+
+    {
+      Native.map_iterator_decode_count(map),
+      reverse == Enum.reverse(forward),
+      length(mixed),
+      Enum.map(mixed, fn {front, _key, _value} -> front end) == expected_sides,
+      contents_match,
+      exhausted
+    }
   end
 
   defp capture_error(fun) do

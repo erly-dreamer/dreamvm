@@ -1,6 +1,6 @@
 //! DREAM-native implementation of the ported NIF example.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{CancelToken, Exception, ReprView, Term, bif, bif_module};
@@ -67,6 +67,8 @@ register_nif_interception! {
         ERL_OPTION_NONE_BIF,
         LIST_HELPERS_BIF,
         LIST_ITERATOR_SUM_BIF,
+        MAP_ITERATOR_DECODE_COUNT_BIF,
+        MAP_ITERATOR_PATHS_BIF,
         TUPLE_HELPERS_BIF,
         BINARY_HELPERS_BIF,
         INSPECT_TERM_BIF,
@@ -706,6 +708,77 @@ fn list_iterator_sum(value: Term) -> Result<i64, Exception> {
         }
     }
     sum_list(&value).ok_or_else(|| Exception::error(Term::atom(atom("nif_panicked"))))
+}
+
+type MapPair = (Term, Term);
+type TaggedMapPair = (bool, Term, Term);
+
+fn snapshot_map_pairs(map: &Term) -> Option<Vec<MapPair>> {
+    match map.view() {
+        ReprView::Map(map) => Some(map.iter().cloned().collect()),
+        ReprView::HamtMap(map) => Some(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+#[bif]
+fn map_iterator_decode_count(map: Term) -> Result<usize, Exception> {
+    snapshot_map_pairs(&map)
+        .map(|pairs| pairs.len())
+        .ok_or_else(Exception::badarg)
+}
+
+fn map_pair_list(pairs: Vec<MapPair>) -> Term {
+    pairs.into_iter().rev().fold(Term::nil(), |tail, pair| {
+        Term::cons(Term::tuple(vec![pair.0, pair.1]), tail)
+    })
+}
+
+fn tagged_map_pair_list(pairs: Vec<TaggedMapPair>) -> Term {
+    pairs
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, (front, key, value)| {
+            Term::cons(
+                Term::tuple(vec![
+                    Term::atom(atom(if front { "true" } else { "false" })),
+                    key,
+                    value,
+                ]),
+                tail,
+            )
+        })
+}
+
+#[bif]
+fn map_iterator_paths(map: Term) -> Result<Term, Exception> {
+    let pairs = snapshot_map_pairs(&map).ok_or_else(Exception::badarg)?;
+    let forward = pairs.clone();
+    let reverse = pairs.iter().rev().cloned().collect();
+    let mut iterator = VecDeque::from(pairs);
+    let mut mixed = Vec::new();
+    loop {
+        let Some((key, value)) = iterator.pop_front() else {
+            break;
+        };
+        mixed.push((true, key, value));
+
+        let Some((key, value)) = iterator.pop_back() else {
+            break;
+        };
+        mixed.push((false, key, value));
+    }
+    let exhausted = iterator.pop_front().is_none() && iterator.pop_back().is_none();
+    Ok(Term::tuple(vec![
+        map_pair_list(forward),
+        map_pair_list(reverse),
+        tagged_map_pair_list(mixed),
+        Term::atom(atom(if exhausted { "true" } else { "false" })),
+    ]))
 }
 
 #[bif]

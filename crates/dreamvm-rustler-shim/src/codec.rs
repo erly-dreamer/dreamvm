@@ -618,6 +618,7 @@ mod tests {
     use std::panic::{self, AssertUnwindSafe};
 
     use super::*;
+    use crate::MapIterator;
 
     struct TestTimeslice;
 
@@ -994,6 +995,85 @@ mod tests {
                 Term::map_from_arrays(env, &[1_i64], &[10_i64, 20]),
                 Err(Error::BadArg)
             ));
+        });
+    }
+
+    #[test]
+    fn map_iterator_preserves_double_ended_cursor_laws_for_both_map_reprs() {
+        with_env(|env| {
+            assert!(MapIterator::new(1_i64.encode(env)).is_none());
+            assert!(matches!(
+                <MapIterator<'_> as Decoder<'_>>::decode(1_i64.encode(env)),
+                Err(Error::BadArg)
+            ));
+
+            for size in 0_i64..=5 {
+                let map = Term::map_from_pairs(
+                    env,
+                    &(0..size).map(|key| (key, key * 10)).collect::<Vec<_>>(),
+                )
+                .expect_ok();
+                let forward = MapIterator::new(map)
+                    .unwrap()
+                    .map(|(key, value)| {
+                        (
+                            key.decode::<i64>().expect_ok(),
+                            value.decode::<i64>().expect_ok(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let reverse = crate::types::map::MapIterator::new(map)
+                    .unwrap()
+                    .rev()
+                    .map(|(key, value)| {
+                        (
+                            key.decode::<i64>().expect_ok(),
+                            value.decode::<i64>().expect_ok(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reverse, forward.iter().rev().copied().collect::<Vec<_>>());
+
+                let steps = usize::try_from(size).unwrap() + 2;
+                for schedule in 0..(1_usize << steps) {
+                    let mut expected = std::collections::VecDeque::from(forward.clone());
+                    let mut iterator = MapIterator::new(map).unwrap();
+                    for step in 0..steps {
+                        let from_back = schedule & (1 << step) != 0;
+                        let actual = if from_back {
+                            iterator.next_back()
+                        } else {
+                            iterator.next()
+                        }
+                        .map(|(key, value)| {
+                            (
+                                key.decode::<i64>().expect_ok(),
+                                value.decode::<i64>().expect_ok(),
+                            )
+                        });
+                        let wanted = if from_back {
+                            expected.pop_back()
+                        } else {
+                            expected.pop_front()
+                        };
+                        assert_eq!(actual, wanted, "size={size}, schedule={schedule:b}");
+                    }
+                    assert!(iterator.next().is_none());
+                    assert!(iterator.next_back().is_none());
+                }
+            }
+
+            for size in [32_i64, 33] {
+                let map = Term::map_from_pairs(
+                    env,
+                    &(0..size).map(|key| (key, key * 10)).collect::<Vec<_>>(),
+                )
+                .expect_ok();
+                let expected_size = usize::try_from(size).unwrap();
+                assert_eq!(MapIterator::new(map).unwrap().count(), expected_size);
+                assert_eq!(MapIterator::new(map).unwrap().rev().count(), expected_size);
+                assert_eq!(matches!(map.raw().view(), ReprView::HamtMap(_)), size == 33);
+            }
         });
     }
 
