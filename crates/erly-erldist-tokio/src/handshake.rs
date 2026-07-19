@@ -1,18 +1,23 @@
 //! Async dist handshake driver.
 //!
 //! Drives the sans-io `Handshake` state machine from `erly-erldist` over
-//! `tokio::net::TcpStream`, covering both the initiator (outbound
-//! [`connect`]) and acceptor (inbound, via [`DistListener`]) handshake
-//! paths.
+//! any `S: AsyncRead + AsyncWrite + Unpin + Send`. Plain TCP
+//! (`S = TcpStream`) is the default stream type for both the outbound
+//! [`connect`] path and the inbound (via [`DistListener`]) paths. Tests
+//! and downstream wrappers can substitute an in-memory duplex pipe or a
+//! fault-injecting wrapper as `S` via [`connect_with_stream`] /
+//! [`accept_with_stream`].
 //!
 //! [`connect`]: crate::connect
 //! [`DistListener`]: crate::DistListener
+//! [`connect_with_stream`]: crate::connect_with_stream
+//! [`accept_with_stream`]: crate::accept_with_stream
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
@@ -74,13 +79,13 @@ pub(crate) fn map_close_reason(reason: CloseReason) -> DistTokioError {
 /// 2. Async TCP connect with `options.connect_timeout`.
 /// 3. Full initiator dist handshake with `options.handshake_timeout`.
 ///
-/// Returns a fully-established [`DistConnection`].
+/// Returns a fully-established [`DistConnection<TcpStream>`].
 pub async fn connect(
     local: &HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<TcpStream>, DistTokioError> {
     options.validate()?;
 
     // Step 1: EPMD lookup.
@@ -149,10 +154,60 @@ pub async fn connect(
 
     // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
     // f_setopts_pre_nodeup). Best-effort; connection still works if ignored.
+    // TCP-specific: applied here before the stream enters the generic
+    // handshake driver, which is parameterised over `S: AsyncRead +
+    // AsyncWrite + Unpin + Send`.
     stream.set_nodelay(true).ok();
 
     // Step 3: async handshake.
     run_handshake(stream, local, peer, cookie, options, 0).await
+}
+
+/// Drive the initiator dist handshake over an arbitrary stream.
+///
+/// This is the public seam for callers that need a non-TCP transport: an
+/// in-memory `tokio::io::DuplexStream` (see `tests/in_memory_transport.rs`),
+/// a fault-injecting or recording wrapper, or a future QUIC stream. The
+/// caller is responsible for any transport-specific setup (e.g. `TCP_NODELAY`
+/// for `TcpStream`, which the [`connect`](crate::connect) and
+/// [`connect_at`](crate::connect_at) constructors apply for plain TCP).
+///
+/// Marks `#[doc(hidden)]` because the surface is aimed at test rigs and
+/// advanced integrations; production callers should use
+/// [`connect`](crate::connect) / [`connect_at`](crate::connect_at), which
+/// handle the EPMD lookup and TCP setup.
+#[doc(hidden)]
+pub async fn connect_with_stream<S>(
+    stream: S,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &ConnectOptions,
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    options.validate()?;
+    run_handshake(stream, local, peer, cookie, options, 0).await
+}
+
+/// Drive the acceptor dist handshake over an arbitrary stream.
+///
+/// Companion to [`connect_with_stream`]: the listener side, taking an
+/// already-accepted stream. The caller is responsible for any
+/// transport-specific setup on the stream before handing it over.
+#[doc(hidden)]
+pub async fn accept_with_stream<S>(
+    stream: S,
+    local: &HandshakeIdentity,
+    cookie: &str,
+    options: &AcceptOptions,
+    accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    run_acceptor_handshake(stream, local, cookie, options, accept_predicate).await
 }
 
 /// Test helper: bypass EPMD and connect directly to a known address.
@@ -165,7 +220,7 @@ pub async fn connect_at(
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<TcpStream>, DistTokioError> {
     options.validate()?;
 
     let stream = time::timeout(options.connect_timeout, TcpStream::connect(addr))
@@ -184,14 +239,17 @@ pub async fn connect_at(
 // Initiator handshake state machine
 // ---------------------------------------------------------------------------
 
-async fn run_handshake(
-    mut stream: TcpStream,
+async fn run_handshake<S>(
+    mut stream: S,
     local: &HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
     peer_creation_hint: u32,
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let hs_timeout = options.handshake_timeout;
 
     let (mut handshake, initial_bytes) = Handshake::initiate(
@@ -342,16 +400,21 @@ async fn run_handshake(
 // Acceptor handshake state machine
 // ---------------------------------------------------------------------------
 
-/// Run the acceptor handshake on an already-accepted `TcpStream`.
-pub(crate) async fn run_acceptor_handshake(
-    mut stream: TcpStream,
+/// Run the acceptor handshake on an already-accepted stream.
+///
+/// The stream can be any `S: AsyncRead + AsyncWrite + Unpin + Send`; the
+/// listener's accept path hands in a `TcpStream` and is responsible for any
+/// TCP-specific setup (e.g. `TCP_NODELAY`) before calling this driver.
+pub(crate) async fn run_acceptor_handshake<S>(
+    mut stream: S,
     local: &HandshakeIdentity,
     cookie: &str,
     options: &AcceptOptions,
     accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
-) -> Result<DistConnection, DistTokioError> {
-    stream.set_nodelay(true).ok();
-
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let hs_timeout = options.handshake_timeout;
 
     // Read the send_name frame: 2-byte length prefix + body.
@@ -463,15 +526,18 @@ pub(crate) async fn run_acceptor_handshake(
     }
 }
 
-async fn run_acceptor_state_machine(
-    mut stream: TcpStream,
+async fn run_acceptor_state_machine<S>(
+    mut stream: S,
     local: &HandshakeIdentity,
     cookie: &str,
     options: &AcceptOptions,
     initial_bytes: &[u8],
     mode: AcceptorMode,
     accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
     match mode {
@@ -543,14 +609,17 @@ async fn run_acceptor_state_machine(
     .await
 }
 
-async fn dispatch_acceptor_events(
-    stream: &mut TcpStream,
+async fn dispatch_acceptor_events<S>(
+    stream: &mut S,
     handshake: &mut Handshake,
     options: &AcceptOptions,
     accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
     events: Vec<HandshakeEvent>,
     missing_flags: &mut DFlags,
-) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError> {
+) -> Result<Option<(PeerInfo, DFlags)>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let hs_timeout = options.handshake_timeout;
     let mut pending = VecDeque::from(events);
     while let Some(event) = pending.pop_front() {
@@ -626,13 +695,16 @@ async fn dispatch_acceptor_events(
     Ok(None)
 }
 
-async fn finish_acceptor_handshake(
-    stream: TcpStream,
+async fn finish_acceptor_handshake<S>(
+    stream: S,
     handshake: Handshake,
     (peer_info, negotiated_flags): (PeerInfo, DFlags),
     local: &HandshakeIdentity,
     options: &AcceptOptions,
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (connection, remainder) = handshake
         .into_connection_with_remainder()
         .expect("HandshakeComplete was observed");
@@ -659,8 +731,8 @@ async fn finish_acceptor_handshake(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-async fn build_dist_connection(
-    stream: TcpStream,
+async fn build_dist_connection<S>(
+    stream: S,
     connection: Connection,
     peer_info: PeerInfo,
     negotiated_flags: DFlags,
@@ -669,7 +741,10 @@ async fn build_dist_connection(
     local_node_name: NodeName,
     local_creation: u32,
     remainder: Vec<u8>,
-) -> Result<DistConnection, DistTokioError> {
+) -> Result<DistConnection<S>, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut state = AsyncDistState::new(
         connection,
         peer_info,

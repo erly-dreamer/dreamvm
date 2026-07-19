@@ -3,7 +3,13 @@
 //! Holds the post-handshake [`AsyncDistState`] (every field the async I/O
 //! loop needs except the transport itself) plus the blocking and
 //! non-blocking write-buffer flush helpers used by [`DistConnection`].
-//! Plain TCP only; TLS lives in a sibling crate.
+//!
+//! All helpers are generic over `S: AsyncRead + AsyncWrite + Unpin + Send`,
+//! so plain TCP (`S = TcpStream`), TLS (`S = TlsStream<TcpStream>`), an
+//! in-memory duplex pipe (`S = tokio::io::DuplexStream`), and any
+//! fault-injecting or recording wrapper are interchangeable as the
+//! transport. Plain TCP remains the default instantiation via the
+//! `DistConnection<S = TcpStream>` default type parameter.
 //!
 //! [`DistConnection`]: crate::DistConnection
 
@@ -11,8 +17,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use erly_erldist::{
     AtomCacheStats, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage, NodeDownReason,
@@ -33,8 +38,8 @@ pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 /// Post-handshake state for the tokio distribution adapter.
 ///
 /// Holds every field the async I/O loop needs except the transport itself.
-/// The transport is `tokio::net::TcpStream` and lives in
-/// [`DistConnection`].
+/// The transport is some `S: AsyncRead + AsyncWrite + Unpin + Send` and
+/// lives in [`DistConnection`].
 ///
 /// [`DistConnection`]: crate::DistConnection
 pub(crate) struct AsyncDistState {
@@ -352,7 +357,7 @@ impl AsyncDistState {
 }
 
 // ---------------------------------------------------------------------------
-// Async I/O helpers for TcpStream
+// Async I/O helpers generic over the stream type
 // ---------------------------------------------------------------------------
 
 /// Flush the state's write buffer to the stream, returning only when every
@@ -363,10 +368,13 @@ impl AsyncDistState {
 /// delivered to the OS. On failure the caller receives the typed
 /// `DistTokioError::Write(io::Error)` and is expected to map it to
 /// `Closed` and `SendNetTickFailed` as appropriate.
-pub(crate) async fn flush_write_buf(
-    stream: &mut TcpStream,
+pub(crate) async fn flush_write_buf<S>(
+    stream: &mut S,
     state: &mut AsyncDistState,
-) -> Result<(), DistTokioError> {
+) -> Result<(), DistTokioError>
+where
+    S: AsyncWrite + Unpin,
+{
     if state.write_buf.is_empty() {
         return Ok(());
     }
@@ -389,34 +397,48 @@ pub(crate) async fn flush_write_buf(
 ///
 /// The accumulating-producer counterpart of [`flush_write_buf`]: where that
 /// awaits until EVERY byte lands (so a slow peer stalls the sending task), this
-/// never awaits; it drives `TcpStream::try_write` until the socket returns
-/// `WouldBlock` (or the buffer empties), then returns. The residual bytes stay
-/// in `write_buf` and accumulate across calls, which is exactly what a
-/// `+zdbbl`-style back-pressure watermark on `pending_write_bytes` needs: a slow
-/// peer's buffer grows across sends instead of blocking the caller.
+/// never awaits; it drives a single `poll_write` (with a no-op waker) per call
+/// until the stream returns `Pending` (treated as `WouldBlock`) or the buffer
+/// empties, then returns. The residual bytes stay in `write_buf` and accumulate
+/// across calls, which is exactly what a `+zdbbl`-style back-pressure watermark
+/// on `pending_write_bytes` needs: a slow peer's buffer grows across sends
+/// instead of blocking the caller.
 ///
 /// Only the flushed prefix is removed from `write_buf`; `bytes_sent` /
 /// `last_write_at` / backpressure lifecycle are updated for the flushed amount.
-/// A real socket error (anything other than `WouldBlock`) is returned as
-/// [`DistTokioError::Write`]; the caller maps it to a close as with
+/// A real socket error (anything other than `WouldBlock` / `Pending`) is
+/// returned as [`DistTokioError::Write`]; the caller maps it to a close as with
 /// [`flush_write_buf`].
-pub(crate) fn try_flush_write_buf(
-    stream: &TcpStream,
+pub(crate) fn try_flush_write_buf<S>(
+    stream: &mut S,
     state: &mut AsyncDistState,
-) -> Result<usize, DistTokioError> {
+) -> Result<usize, DistTokioError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if state.write_buf.is_empty() {
         return Ok(0);
     }
+    // A no-op waker: we poll the AsyncWrite method once and interpret
+    // `Pending` as "socket not writable right now". No task is registered for
+    // wakeup; the serve loop re-drives this each cycle. This is the same
+    // pattern the TLS sibling uses for its non-blocking flush.
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+
     let total = state.write_buf.len();
     let mut flushed = 0usize;
     while flushed < total {
-        match stream.try_write(&state.write_buf[flushed..]) {
+        match Pin::new(&mut *stream).poll_write(&mut cx, &state.write_buf[flushed..]) {
             // A successful zero-length write is not expected; treat it as
             // "socket not accepting more" to avoid spinning.
-            Ok(0) => break,
-            Ok(n) => flushed += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(DistTokioError::Write(e)),
+            Poll::Ready(Ok(0)) => break,
+            Poll::Ready(Ok(n)) => flushed += n,
+            // Pending = WouldBlock for a no-op waker; the socket is not
+            // accepting more bytes right now. Stop and leave the residual queued.
+            Poll::Pending => break,
+            Poll::Ready(Err(e)) => return Err(DistTokioError::Write(e)),
         }
     }
     if flushed > 0 {
@@ -659,14 +681,14 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let client = TcpStream::connect(addr).await.expect("connect");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
         let (mut server, _) = listener.accept().await.expect("accept");
 
         let mut state = make_state_with_flags(DFlags::default());
 
         // Empty buffer: nothing to flush.
         assert_eq!(
-            super::try_flush_write_buf(&client, &mut state).expect("empty flush ok"),
+            super::try_flush_write_buf(&mut client, &mut state).expect("empty flush ok"),
             0
         );
 
@@ -676,7 +698,7 @@ mod tests {
         state.write_buf.extend_from_slice(&payload);
         let sent_before = state.bytes_sent;
 
-        let flushed = super::try_flush_write_buf(&client, &mut state).expect("flush ok");
+        let flushed = super::try_flush_write_buf(&mut client, &mut state).expect("flush ok");
         assert_eq!(flushed, payload.len(), "all queued bytes flushed");
         assert!(state.write_buf.is_empty(), "buffer drained after flush");
         assert_eq!(
@@ -702,9 +724,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let client = TcpStream::connect(addr).await.expect("connect");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
         // Accept but NEVER read: the peer's receive window fills, then our send
-        // buffer fills, so `try_write` reports `WouldBlock`.
+        // buffer fills, so `poll_write` (with no-op waker) returns `Pending`.
         let (_server, _) = listener.accept().await.expect("accept");
 
         let mut state = make_state_with_flags(DFlags::default());
@@ -718,7 +740,7 @@ mod tests {
                 .write_buf
                 .extend(std::iter::repeat_n(0xA5u8, 64 * 1024));
             let queued = state.write_buf.len();
-            let flushed = super::try_flush_write_buf(&client, &mut state).expect("flush ok");
+            let flushed = super::try_flush_write_buf(&mut client, &mut state).expect("flush ok");
             // Never blocks: it returns promptly with however much fit.
             assert!(flushed <= queued);
             if flushed == 0 {

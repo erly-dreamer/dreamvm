@@ -1,9 +1,14 @@
 //! Async tokio adapter for the Erlang distribution protocol.
 //!
 //! Drives the sans-io `Handshake` and [`Connection`] state machines from
-//! [`erly_erldist`] over `tokio::net::TcpStream`, owning the socket lifetime,
-//! the framing buffer, the keepalive (tick) timer, and write coalescing. No
-//! blocking I/O, no `std::net` socket types.
+//! [`erly_erldist`] over any stream implementing
+//! `AsyncRead + AsyncWrite + Unpin + Send`, owning the stream lifetime,
+//! the framing buffer, the keepalive (tick) timer, and write coalescing.
+//! Plain TCP (`S = tokio::net::TcpStream`) is the default instantiation;
+//! the type alias [`TcpDistConnection`] spells it out for callers that
+//! prefer an explicit name. Other concrete streams (an in-memory duplex
+//! pipe, a TLS stream, a fault-injecting or recording wrapper) are
+//! interchangeable as `S`. No blocking I/O, no `std::net` socket types.
 //!
 //! ## Quick start
 //!
@@ -56,10 +61,23 @@
 //! callback is driven by the VM rather than calling `recv` on a socket
 //! directly. This crate does that driving for you on tokio.
 //!
+//! ## Pluggable transport
+//!
+//! [`DistConnection`] is generic over `S: AsyncRead + AsyncWrite + Unpin +
+//! Send` with a default of `TcpStream`. The TCP instantiation is exported
+//! as [`TcpDistConnection`] for callers that prefer an explicit name. A
+//! non-TCP stream (an in-memory `tokio::io::DuplexStream`, a recording or
+//! fault-injecting wrapper, a future QUIC stream) can be driven by the
+//! same machinery; see `tests/in_memory_transport.rs` for an end-to-end
+//! example. The `connect` and `connect_at` constructors and the
+//! [`DistListener`] accept path instantiate `S = TcpStream`; callers that
+//! need a different stream type construct it themselves and feed it
+//! through [`connect_with_stream`] / [`accept_with_stream`].
+//!
 //! ## Main entry points
 //!
 //! - [`connect`] - establish an outbound connection (EPMD lookup, TCP
-//!   connect, full handshake) and return a [`DistConnection`].
+//!   connect, full handshake) and return a [`DistConnection<TcpStream>`].
 //! - [`bind`] - start a listening node registered with EPMD, returning a
 //!   [`DistListener`] that accepts inbound connections.
 //! - [`DistConnection`] - an established connection. Drive it with
@@ -88,11 +106,11 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Tokio, plain TCP only. [`DistConnection`] owns a `tokio::net::TcpStream`;
-//! each [`DistConnection::poll`] call awaits inbound bytes for up to one tick
-//! interval and returns the decoded events. The type is `Send` but not
-//! `Sync`; share it via `tokio::sync::Mutex<DistConnection>` when more than
-//! one task needs access.
+//! Tokio, plain TCP only via the default `S = TcpStream`. [`DistConnection`]
+//! owns the stream; each [`DistConnection::poll`] call awaits inbound bytes
+//! for up to one tick interval and returns the decoded events. The type is
+//! `Send` but not `Sync`; share it via `tokio::sync::Mutex<DistConnection>`
+//! when more than one task needs access.
 //!
 //! For TLS distribution, use `erly-erldist-tls-tokio`, the rustls sibling.
 
@@ -118,11 +136,20 @@ pub use erly_erldist::{
 // Re-export epmd types useful for configuration.
 pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration};
 
+// Re-export tokio stream / io traits so callers can name the bounds on `S`
+// without adding tokio as a direct dependency when they only need the trait
+// bounds.
+pub use tokio::io::{AsyncRead, AsyncWrite};
+// Re-export the default stream type so callers can write
+// `DistConnection<TcpStream>` (or `TcpDistConnection`) without adding tokio
+// as a direct dependency.
+pub use tokio::net::TcpStream;
+
 // Per-module public surface.
 pub use connection::DistConnection;
 pub use error::DistTokioError;
 pub use events::{DistConnectionEvent, DistConnectionStats};
-pub use handshake::{connect, connect_at};
+pub use handshake::{accept_with_stream, connect, connect_at, connect_with_stream};
 pub use listener::{
     AcceptedDistHandshake, DistListener, DistListenerNoEpmd, bind, bind_without_epmd,
 };
@@ -130,3 +157,13 @@ pub use options::{
     AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAssigner,
     WaitPendingResolver,
 };
+
+/// The plaintext TCP instantiation of [`DistConnection`].
+///
+/// `DistConnection<TcpStream>` is what [`connect`] / [`connect_at`] return
+/// and what [`DistListener::accept`] yields. The alias is provided for
+/// callers that prefer an explicit name over the default type parameter
+/// on [`DistConnection`].
+///
+/// [`DistListener::accept`]: DistListener::accept
+pub type TcpDistConnection = DistConnection<TcpStream>;

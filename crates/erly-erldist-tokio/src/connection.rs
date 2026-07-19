@@ -1,13 +1,14 @@
 //! Post-handshake async distribution connection over tokio.
 //!
-//! Owns `tokio::net::TcpStream` and drives the sans-io `Connection` state
-//! machine from `erly-erldist` via async reads and writes. Implements the
+//! Owns a stream of type `S: AsyncRead + AsyncWrite + Unpin + Send` (default
+//! `TcpStream`) and drives the sans-io `Connection` state machine from
+//! `erly-erldist` via async reads and writes. Implements the
 //! [`AsyncAdapter`] trait.
 
 use std::fmt;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 
@@ -27,26 +28,41 @@ use crate::transport::{AsyncDistState, flush_write_buf, try_flush_write_buf};
 
 /// A fully-established async Erlang distribution connection.
 ///
-/// Owns the `tokio::net::TcpStream` and delegates all post-handshake protocol
-/// logic to an internal state wrapper around the `erly-erldist` sans-io
-/// `Connection` state machine.
+/// Generic over the stream type `S: AsyncRead + AsyncWrite + Unpin + Send`.
+/// The default instantiation is `DistConnection<TcpStream>`, also exported
+/// as [`crate::TcpDistConnection`] for callers that want an explicit name
+/// for the plaintext TCP shape. Any stream implementing the bounds can be
+/// driven by the same machinery: an in-memory `tokio::io::DuplexStream`
+/// (used by the `in_memory_transport` test), a fault-injecting or recording
+/// wrapper, or a future QUIC stream.
 ///
-/// `DistConnection` is `Send`: all fields are `Send`. It does **not** implement
-/// `Sync` because the internal state holds a `VecDeque` and other non-`Sync`
-/// fields; wrap with `tokio::sync::Mutex` for multi-task sharing.
+/// Owns the stream and delegates all post-handshake protocol logic to an
+/// internal state wrapper around the `erly-erldist` sans-io `Connection`
+/// state machine.
+///
+/// `DistConnection<S>` is `Send` whenever `S: Send` (which the bound already
+/// requires): all fields are `Send`. It does **not** implement `Sync` because
+/// the internal state holds a `VecDeque` and other non-`Sync` fields; wrap
+/// with `tokio::sync::Mutex` for multi-task sharing.
 ///
 /// Cancellation safety: `poll().await` is NOT cancellation-safe in the
 /// strong sense (partial reads from the OS may be silently discarded if the
 /// future is dropped mid-read). Use `select!` with a dedicated task or
 /// `tokio::sync::oneshot` to interrupt.
-pub struct DistConnection {
+pub struct DistConnection<S = TcpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     // `Option` so we can take ownership on `close()` / drop without unsafe.
     // Invariant: `Some` for the entire live lifetime.
-    pub(crate) socket: Option<TcpStream>,
+    pub(crate) socket: Option<S>,
     pub(crate) state: AsyncDistState,
 }
 
-impl fmt::Debug for DistConnection {
+impl<S> fmt::Debug for DistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DistConnection")
             .field("peer_info", &self.state.peer_info)
@@ -63,7 +79,10 @@ impl fmt::Debug for DistConnection {
     }
 }
 
-impl DistConnection {
+impl<S> DistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         self.state.peer_info()
@@ -144,7 +163,7 @@ impl DistConnection {
         if self.state.closed_signaled {
             return Err(DistTokioError::Closed);
         }
-        let stream = self.socket.as_ref().ok_or(DistTokioError::Closed)?;
+        let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
         try_flush_write_buf(stream, &mut self.state)
     }
 
@@ -305,7 +324,7 @@ impl DistConnection {
         // error); only a REAL transport error surfaces as `Err`, folded to a
         // close exactly as the blocking flush did.
         let flush_result = if !self.state.write_buf.is_empty() {
-            Some(try_flush_write_buf(&*stream, &mut self.state))
+            Some(try_flush_write_buf(stream, &mut self.state))
         } else {
             None
         };
@@ -412,7 +431,10 @@ impl DistConnection {
     }
 }
 
-impl Drop for DistConnection {
+impl<S> Drop for DistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     fn drop(&mut self) {
         // Synchronous drop: just take the socket and let the OS close it.
         // We cannot await here, so we skip the graceful shutdown flush.
@@ -425,7 +447,10 @@ impl Drop for DistConnection {
 // AsyncAdapter impl
 // ---------------------------------------------------------------------------
 
-impl AsyncAdapter for DistConnection {
+impl<S> AsyncAdapter for DistConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     type Error = DistTokioError;
 
     async fn send(&mut self, msg: DistMessage) -> Result<(), DistTokioError> {

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time;
 
@@ -106,7 +106,7 @@ impl DistListener {
     }
 
     /// Accept the next incoming connection, waiting indefinitely.
-    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError> {
+    pub async fn accept(&mut self) -> Result<DistConnection<TcpStream>, DistTokioError> {
         self.accept_handshake().await?.complete().await
     }
 
@@ -123,7 +123,7 @@ impl DistListener {
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<DistConnection>, DistTokioError> {
+    ) -> Result<Option<DistConnection<TcpStream>>, DistTokioError> {
         // acquire_owned waits until a permit is available; the outer timeout
         // covers the full wait (permit + TCP accept). This is the key
         // difference from accept_handshake, which uses try_acquire_owned and
@@ -148,6 +148,10 @@ impl DistListener {
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
+        // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
+        // f_setopts_pre_nodeup). TCP-specific: applied here at the listener
+        // boundary before the stream enters the generic handshake driver.
+        stream.set_nodelay(true).ok();
         Ok(AcceptedDistHandshake {
             stream,
             local: self.local.clone(),
@@ -176,6 +180,8 @@ impl DistListener {
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
+        // TCP_NODELAY at the listener boundary; see `accept_with_permit`.
+        stream.set_nodelay(true).ok();
 
         Ok(AcceptedDistHandshake {
             stream,
@@ -388,7 +394,7 @@ impl DistListenerNoEpmd {
     }
 
     /// Accept the next incoming connection.
-    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError> {
+    pub async fn accept(&mut self) -> Result<DistConnection<TcpStream>, DistTokioError> {
         self.accept_handshake().await?.complete().await
     }
 
@@ -402,7 +408,7 @@ impl DistListenerNoEpmd {
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<DistConnection>, DistTokioError> {
+    ) -> Result<Option<DistConnection<TcpStream>>, DistTokioError> {
         let handshake = match time::timeout(timeout, self.accept_with_permit()).await {
             Ok(result) => result?,
             Err(_elapsed) => return Ok(None),
@@ -422,6 +428,8 @@ impl DistListenerNoEpmd {
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
+        // TCP_NODELAY at the listener boundary; see DistListener counterpart.
+        stream.set_nodelay(true).ok();
         Ok(AcceptedDistHandshake {
             stream,
             local: self.local.clone(),
@@ -447,6 +455,8 @@ impl DistListenerNoEpmd {
             .accept()
             .await
             .map_err(DistTokioError::Accept)?;
+        // TCP_NODELAY at the listener boundary; see DistListener counterpart.
+        stream.set_nodelay(true).ok();
 
         Ok(AcceptedDistHandshake {
             stream,
@@ -472,7 +482,7 @@ pub struct AcceptedDistHandshake {
 
 impl AcceptedDistHandshake {
     /// Complete the dist acceptor handshake.
-    pub async fn complete(self) -> Result<DistConnection, DistTokioError> {
+    pub async fn complete(self) -> Result<DistConnection<TcpStream>, DistTokioError> {
         run_acceptor_handshake(
             self.stream,
             &self.local,
