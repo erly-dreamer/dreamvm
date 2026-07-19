@@ -130,8 +130,11 @@ vectors, and bit-syntax command vectors; generated code reaches them only by
 stable `CodeCtx` ordinals. Direct local calls pair their backend-local text
 relocation with the callee's exact context, including SCC two-phase bindings,
 tail wrappers, and shared fused/resume bodies. This size-negotiated extension
-bumps the native ABI from 1.0 to 1.1. Process-local helper imports remain the
-data-binding blocker before object emission. Runtime JIT state now uses
+bumps the native ABI from 1.0 to 1.1. The stable runtime-helper catalog then
+advances it to 1.2: 69 explicit semantic ordinals bind through a validated
+process-lifetime `RuntimeCtx` table, and generated code calls the selected
+address indirectly without private helper symbols or addresses in reusable
+text. Runtime JIT state now uses
 exact raw source identity or a process-local synthetic discriminator, and only
 the live generation may publish through the current-code MFA dispatch slot;
 committed old/current real-BEAM coverage pins concurrent post-reload warming.

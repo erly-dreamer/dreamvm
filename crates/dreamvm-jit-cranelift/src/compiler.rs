@@ -59,7 +59,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, UserFuncName, Value,
+    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -67,7 +67,9 @@ use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
-use dreamvm_native_code::{NativeFunctionIdentity, NativeFunctionRole};
+use dreamvm_native_code::{
+    NativeFunctionIdentity, NativeFunctionRole, NativeHelper, RuntimeHelperBinding,
+};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
 
@@ -90,7 +92,8 @@ use crate::context::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
     CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
     MATERIAL_LITERAL_FLAG, MaterialOperand, MaterialRef, MaterializationStore,
-    PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET, register_binding, unregister_binding,
+    PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET, RUNTIME_CTX_HELPERS_OFFSET, register_binding,
+    unregister_binding,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{JitCodeCtx, registered_code_ctx};
@@ -108,25 +111,6 @@ use crate::frame::{
     JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE, JITFRAME_PROCESS_STEP_WAIT,
     JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
 };
-use crate::shims::{
-    shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
-    shim_bif1, shim_bif2, shim_bs_get_binary2, shim_bs_match, shim_bs_start_match, shim_deallocate,
-    shim_filter_rem_ne_zero, shim_get_hd, shim_get_list, shim_get_map_elements,
-    shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
-    shim_has_map_fields, shim_heap_need, shim_is_any_native_record, shim_is_atom, shim_is_binary,
-    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
-    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
-    shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid,
-    shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
-    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
-    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_process_remove_message,
-    shim_process_send, shim_process_wait_drain, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_raw_tail_unwind,
-    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
-    shim_test_arity, shim_typed_current_spill,
-};
-
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
 use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
@@ -835,123 +819,6 @@ impl JitCompiler {
             })?;
         jit_builder.memory_provider(Box::new(arena));
 
-        // Register all shim symbols.
-        jit_builder.symbol("shim_move_x_x", shim_move_x_x as *const u8);
-        jit_builder.symbol("shim_move_lit_x", shim_move_lit_x as *const u8);
-        jit_builder.symbol("shim_move_x_y", shim_move_x_y as *const u8);
-        jit_builder.symbol("shim_move_y_x", shim_move_y_x as *const u8);
-        jit_builder.symbol("shim_move_lit_y", shim_move_lit_y as *const u8);
-        jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
-        jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
-        jit_builder.symbol("shim_heap_need", shim_heap_need as *const u8);
-        jit_builder.symbol("shim_append_call_ext", shim_append_call_ext as *const u8);
-        jit_builder.symbol(
-            "shim_append_nil_rhs_cached_x",
-            shim_append_nil_rhs_cached_x as *const u8,
-        );
-        jit_builder.symbol("shim_append_nil_rhs_x", shim_append_nil_rhs_x as *const u8);
-        jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
-        jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
-        jit_builder.symbol("shim_bs_start_match", shim_bs_start_match as *const u8);
-        jit_builder.symbol("shim_bs_match", shim_bs_match as *const u8);
-        jit_builder.symbol("shim_bs_get_binary2", shim_bs_get_binary2 as *const u8);
-        jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
-        jit_builder.symbol("shim_is_ge", shim_is_ge as *const u8);
-        jit_builder.symbol("shim_is_lt", shim_is_lt as *const u8);
-        jit_builder.symbol("shim_is_integer", shim_is_integer as *const u8);
-        jit_builder.symbol("shim_is_atom", shim_is_atom as *const u8);
-        jit_builder.symbol("shim_is_pid", shim_is_pid as *const u8);
-        jit_builder.symbol("shim_is_nil", shim_is_nil as *const u8);
-        jit_builder.symbol("shim_is_list", shim_is_list as *const u8);
-        jit_builder.symbol("shim_is_nonempty_list", shim_is_nonempty_list as *const u8);
-        jit_builder.symbol("shim_is_tuple", shim_is_tuple as *const u8);
-        jit_builder.symbol("shim_is_map", shim_is_map as *const u8);
-        jit_builder.symbol("shim_is_float", shim_is_float as *const u8);
-        jit_builder.symbol("shim_is_number", shim_is_number as *const u8);
-        jit_builder.symbol("shim_is_binary", shim_is_binary as *const u8);
-        jit_builder.symbol("shim_is_reference", shim_is_reference as *const u8);
-        jit_builder.symbol("shim_is_port", shim_is_port as *const u8);
-        jit_builder.symbol("shim_is_function", shim_is_function as *const u8);
-        jit_builder.symbol("shim_is_function2", shim_is_function2 as *const u8);
-        jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
-        jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
-        jit_builder.symbol("shim_test_arity", shim_test_arity as *const u8);
-        jit_builder.symbol("shim_is_tagged_tuple", shim_is_tagged_tuple as *const u8);
-        jit_builder.symbol(
-            "shim_select_tuple_arity",
-            shim_select_tuple_arity as *const u8,
-        );
-        jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
-        jit_builder.symbol(
-            "shim_get_tuple_element",
-            shim_get_tuple_element as *const u8,
-        );
-        jit_builder.symbol("shim_get_hd", shim_get_hd as *const u8);
-        jit_builder.symbol("shim_get_tl", shim_get_tl as *const u8);
-        jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
-        jit_builder.symbol("shim_get_map_elements", shim_get_map_elements as *const u8);
-        jit_builder.symbol("shim_has_map_fields", shim_has_map_fields as *const u8);
-        jit_builder.symbol(
-            "shim_is_any_native_record",
-            shim_is_any_native_record as *const u8,
-        );
-        jit_builder.symbol("shim_is_native_record", shim_is_native_record as *const u8);
-        jit_builder.symbol(
-            "shim_get_record_elements",
-            shim_get_record_elements as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_is_record_accessible",
-            shim_is_record_accessible as *const u8,
-        );
-        jit_builder.symbol("shim_get_record_field", shim_get_record_field as *const u8);
-        jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
-        jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
-        jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
-        jit_builder.symbol("shim_put_record", shim_put_record as *const u8);
-        jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
-        jit_builder.symbol("shim_store_bool", shim_store_bool as *const u8);
-        jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
-        jit_builder.symbol(
-            "shim_filter_rem_ne_zero",
-            shim_filter_rem_ne_zero as *const u8,
-        );
-        jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
-        jit_builder.symbol(
-            "shim_typed_current_spill",
-            shim_typed_current_spill as *const u8,
-        );
-        jit_builder.symbol("shim_raw_tail_unwind", shim_raw_tail_unwind as *const u8);
-        jit_builder.symbol(
-            "shim_process_exit_continue",
-            shim_process_exit_continue as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_process_exit_wait",
-            shim_process_exit_wait as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_process_exit_wait_timeout",
-            shim_process_exit_wait_timeout as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_process_loop_rec_peek",
-            shim_process_loop_rec_peek as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_process_loop_rec_end",
-            shim_process_loop_rec_end as *const u8,
-        );
-        jit_builder.symbol("shim_process_send", shim_process_send as *const u8);
-        jit_builder.symbol(
-            "shim_process_remove_message",
-            shim_process_remove_message as *const u8,
-        );
-        jit_builder.symbol(
-            "shim_process_wait_drain",
-            shim_process_wait_drain as *const u8,
-        );
-
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
             jit_module,
@@ -1626,7 +1493,7 @@ fn function_instruction_range(module: &DreamModule, func_ir: &FunctionIr) -> (us
 // The 5-arg shim signature
 // ---------------------------------------------------------------------------
 
-fn shim_sig(m: &impl Module) -> cranelift_codegen::ir::Signature {
+fn helper_sig(m: &impl Module) -> cranelift_codegen::ir::Signature {
     let mut sig = m.make_signature();
     for _ in 0..5 {
         sig.params.push(AbiParam::new(I64));
@@ -1644,14 +1511,6 @@ fn main_sig(m: &impl Module, call_conv: Option<CallConv>) -> cranelift_codegen::
     sig.params.push(AbiParam::new(I64)); // ctx_ptr
     sig.returns.push(AbiParam::new(I64)); // status
     sig
-}
-
-fn declare_shim(
-    m: &mut impl Module,
-    name: &str,
-    sig: &cranelift_codegen::ir::Signature,
-) -> Result<FuncId, JitError> {
-    Ok(m.declare_function(name, Linkage::Import, sig)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -2438,8 +2297,7 @@ fn emit_cont_pop_dispatch(
 #[allow(clippy::too_many_arguments)]
 fn emit_typed_cont_pop_dispatch(
     builder: &mut FunctionBuilder<'_>,
-    shim_ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     stack_base: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
@@ -2458,8 +2316,7 @@ fn emit_typed_cont_pop_dispatch(
     builder.seal_block(ok_block);
     emit_store_int(
         builder,
-        jit_module,
-        shim_ids,
+        helper_abi,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -2599,8 +2456,7 @@ fn emit_fused_entry_dispatch(
 
 fn emit_unwind_continuation_drain(
     builder: &mut FunctionBuilder<'_>,
-    shim_ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2652,10 +2508,12 @@ fn emit_unwind_continuation_drain(
         builder.seal_block(spill_block);
         let rip = builder.ins().iconst(I64, site.resume_ip);
         let lenv = builder.ins().iconst(I64, site.y_len);
-        let fref = jit_module.declare_func_in_func(shim_ids.spill_frame, builder.func);
-        builder
-            .ins()
-            .call(fref, &[frame_ptr, ctx_ptr, rip, lenv, zero]);
+        emit_helper_call(
+            builder,
+            helper_abi,
+            NativeHelper::SpillFrame,
+            [frame_ptr, ctx_ptr, rip, lenv, zero],
+        );
         builder.ins().jump(loop_block, &[]);
 
         builder.switch_to_block(next);
@@ -2668,8 +2526,7 @@ fn emit_unwind_continuation_drain(
 
 fn emit_typed_unwind_continuation_drain(
     builder: &mut FunctionBuilder<'_>,
-    shim_ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2724,14 +2581,16 @@ fn emit_typed_unwind_continuation_drain(
         builder.switch_to_block(spill_block);
         builder.seal_block(spill_block);
         emit_materialize_typed_y_frame(
-            builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, payload, site.y_len,
+            builder, helper_abi, frame_ptr, ctx_ptr, zero, payload, site.y_len,
         );
         let rip = builder.ins().iconst(I64, site.resume_ip);
         let lenv = builder.ins().iconst(I64, site.y_len);
-        let fref = jit_module.declare_func_in_func(shim_ids.spill_frame, builder.func);
-        builder
-            .ins()
-            .call(fref, &[frame_ptr, ctx_ptr, rip, lenv, zero]);
+        emit_helper_call(
+            builder,
+            helper_abi,
+            NativeHelper::SpillFrame,
+            [frame_ptr, ctx_ptr, rip, lenv, zero],
+        );
         builder.ins().jump(loop_block, &[]);
 
         builder.switch_to_block(next);
@@ -2745,8 +2604,7 @@ fn emit_typed_unwind_continuation_drain(
 #[allow(clippy::too_many_arguments)]
 fn emit_materialize_typed_current_frame(
     builder: &mut FunctionBuilder<'_>,
-    shim_ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2754,13 +2612,9 @@ fn emit_materialize_typed_current_frame(
     y0: Option<cranelift_codegen::ir::Value>,
     y_len: i64,
 ) {
-    emit_store_int(
-        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, x0, 0,
-    );
+    emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, x0, 0);
     if let Some(y0) = y0 {
-        emit_materialize_typed_y_frame(
-            builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, y0, y_len,
-        );
+        emit_materialize_typed_y_frame(builder, helper_abi, frame_ptr, ctx_ptr, zero, y0, y_len);
     } else {
         let lenv = builder.ins().iconst(I64, y_len);
         builder
@@ -2772,8 +2626,7 @@ fn emit_materialize_typed_current_frame(
 #[allow(clippy::too_many_arguments)]
 fn emit_materialize_typed_y_frame(
     builder: &mut FunctionBuilder<'_>,
-    shim_ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2789,8 +2642,7 @@ fn emit_materialize_typed_y_frame(
     }
     emit_store_int(
         builder,
-        jit_module,
-        shim_ids,
+        helper_abi,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -2799,8 +2651,7 @@ fn emit_materialize_typed_y_frame(
     );
     emit_move_x_y_shim(
         builder,
-        shim_ids,
-        jit_module,
+        helper_abi,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -2810,8 +2661,7 @@ fn emit_materialize_typed_y_frame(
     let cleanup = builder.ins().iconst(I64, 0);
     emit_store_int(
         builder,
-        jit_module,
-        shim_ids,
+        helper_abi,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -2869,79 +2719,6 @@ fn emit_body(
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
 
-    // Declare shims.
-    let sig = shim_sig(jit_module);
-    let shim_ids = ShimIds {
-        move_x_x: declare_shim(jit_module, "shim_move_x_x", &sig)?,
-        move_lit_x: declare_shim(jit_module, "shim_move_lit_x", &sig)?,
-        move_x_y: declare_shim(jit_module, "shim_move_x_y", &sig)?,
-        move_y_x: declare_shim(jit_module, "shim_move_y_x", &sig)?,
-        move_lit_y: declare_shim(jit_module, "shim_move_lit_y", &sig)?,
-        allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
-        deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
-        heap_need: declare_shim(jit_module, "shim_heap_need", &sig)?,
-        append_call_ext: declare_shim(jit_module, "shim_append_call_ext", &sig)?,
-        append_nil_rhs_cached_x: declare_shim(jit_module, "shim_append_nil_rhs_cached_x", &sig)?,
-        append_nil_rhs_x: declare_shim(jit_module, "shim_append_nil_rhs_x", &sig)?,
-        bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
-        bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
-        bs_start_match: declare_shim(jit_module, "shim_bs_start_match", &sig)?,
-        bs_match: declare_shim(jit_module, "shim_bs_match", &sig)?,
-        bs_get_binary2: declare_shim(jit_module, "shim_bs_get_binary2", &sig)?,
-        is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
-        is_ge: declare_shim(jit_module, "shim_is_ge", &sig)?,
-        is_lt: declare_shim(jit_module, "shim_is_lt", &sig)?,
-        is_integer: declare_shim(jit_module, "shim_is_integer", &sig)?,
-        is_atom: declare_shim(jit_module, "shim_is_atom", &sig)?,
-        is_pid: declare_shim(jit_module, "shim_is_pid", &sig)?,
-        is_nil: declare_shim(jit_module, "shim_is_nil", &sig)?,
-        is_list: declare_shim(jit_module, "shim_is_list", &sig)?,
-        is_nonempty_list: declare_shim(jit_module, "shim_is_nonempty_list", &sig)?,
-        is_tuple: declare_shim(jit_module, "shim_is_tuple", &sig)?,
-        is_map: declare_shim(jit_module, "shim_is_map", &sig)?,
-        is_float: declare_shim(jit_module, "shim_is_float", &sig)?,
-        is_number: declare_shim(jit_module, "shim_is_number", &sig)?,
-        is_binary: declare_shim(jit_module, "shim_is_binary", &sig)?,
-        is_reference: declare_shim(jit_module, "shim_is_reference", &sig)?,
-        is_port: declare_shim(jit_module, "shim_is_port", &sig)?,
-        is_function: declare_shim(jit_module, "shim_is_function", &sig)?,
-        is_function2: declare_shim(jit_module, "shim_is_function2", &sig)?,
-        is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
-        is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
-        test_arity: declare_shim(jit_module, "shim_test_arity", &sig)?,
-        is_tagged_tuple: declare_shim(jit_module, "shim_is_tagged_tuple", &sig)?,
-        select_tuple_arity: declare_shim(jit_module, "shim_select_tuple_arity", &sig)?,
-        select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
-        get_tuple_element: declare_shim(jit_module, "shim_get_tuple_element", &sig)?,
-        get_hd: declare_shim(jit_module, "shim_get_hd", &sig)?,
-        get_tl: declare_shim(jit_module, "shim_get_tl", &sig)?,
-        get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
-        get_map_elements: declare_shim(jit_module, "shim_get_map_elements", &sig)?,
-        has_map_fields: declare_shim(jit_module, "shim_has_map_fields", &sig)?,
-        is_any_native_record: declare_shim(jit_module, "shim_is_any_native_record", &sig)?,
-        is_native_record: declare_shim(jit_module, "shim_is_native_record", &sig)?,
-        get_record_elements: declare_shim(jit_module, "shim_get_record_elements", &sig)?,
-        is_record_accessible: declare_shim(jit_module, "shim_is_record_accessible", &sig)?,
-        get_record_field: declare_shim(jit_module, "shim_get_record_field", &sig)?,
-        put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
-        put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
-        put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
-        put_record: declare_shim(jit_module, "shim_put_record", &sig)?,
-        put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
-        store_bool: declare_shim(jit_module, "shim_store_bool", &sig)?,
-        store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
-        spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
-        typed_current_spill: declare_shim(jit_module, "shim_typed_current_spill", &sig)?,
-        raw_tail_unwind: declare_shim(jit_module, "shim_raw_tail_unwind", &sig)?,
-        process_exit_continue: declare_shim(jit_module, "shim_process_exit_continue", &sig)?,
-        process_exit_wait: declare_shim(jit_module, "shim_process_exit_wait", &sig)?,
-        process_loop_rec_peek: declare_shim(jit_module, "shim_process_loop_rec_peek", &sig)?,
-        process_loop_rec_end: declare_shim(jit_module, "shim_process_loop_rec_end", &sig)?,
-        process_send: declare_shim(jit_module, "shim_process_send", &sig)?,
-        process_remove_message: declare_shim(jit_module, "shim_process_remove_message", &sig)?,
-        process_wait_drain: declare_shim(jit_module, "shim_process_wait_drain", &sig)?,
-    };
-
     // Rebuild the (deterministic) main signature for this Context. The function
     // is already declared by the caller under `func_id` with this same signature.
     let main_sig = main_sig(jit_module, call_conv);
@@ -2952,6 +2729,9 @@ fn emit_body(
     let mut state = State::new();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let helper_abi = HelperCallAbi {
+        signature: builder.import_signature(helper_sig(jit_module)),
+    };
 
     // Pre-allocate the entry block. Label-target blocks are created per inline
     // instance inside `emit_instrs` (the head is instance 0), so a spliced
@@ -3051,7 +2831,7 @@ fn emit_body(
     emit_instrs(
         &mut builder,
         &mut state,
-        &shim_ids,
+        &helper_abi,
         jit_module,
         module,
         &label_map,
@@ -3102,6 +2882,8 @@ fn emit_body(
     maybe_dump_clif(module, func_ir, func_id, &ctx.func);
     #[cfg(test)]
     assert_material_addresses_are_not_embedded(&ctx.func, &state.materials);
+    #[cfg(test)]
+    assert_helper_addresses_are_not_embedded(&ctx.func);
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
 
@@ -3133,6 +2915,28 @@ fn assert_material_addresses_are_not_embedded(
                         "generated code embedded flagged material address {value:#x} at {inst}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn assert_helper_addresses_are_not_embedded(function: &Function) {
+    let addresses: Vec<usize> = crate::shims::runtime_helper_bindings()
+        .iter()
+        .map(|binding| binding.address())
+        .collect();
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            if let cranelift_codegen::ir::InstructionData::UnaryImm {
+                opcode: cranelift_codegen::ir::Opcode::Iconst,
+                imm,
+            } = function.dfg.insts[inst]
+            {
+                assert!(
+                    !addresses.contains(&(imm.bits() as usize)),
+                    "generated code embedded a private runtime-helper address at {inst}"
+                );
             }
         }
     }
@@ -3424,6 +3228,9 @@ fn emit_main_wrapper(
     let status = builder.inst_results(call)[0];
     builder.ins().return_(&[status]);
     builder.finalize();
+
+    #[cfg(test)]
+    assert_helper_addresses_are_not_embedded(&ctx.func);
 
     jit_module.define_function(wrapper_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
@@ -3934,8 +3741,6 @@ fn emit_list_filter_rem_ne_zero(
     func_id: FuncId,
     plan: ListFilterRemNeZeroPlan,
 ) -> Result<(), JitError> {
-    let sig = shim_sig(jit_module);
-    let shim_id = declare_shim(jit_module, "shim_filter_rem_ne_zero", &sig)?;
     let main_sig = main_sig(jit_module, None);
 
     let mut ctx = Context::new();
@@ -3943,6 +3748,9 @@ fn emit_list_filter_rem_ne_zero(
 
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let helper_abi = HelperCallAbi {
+        signature: builder.import_signature(helper_sig(jit_module)),
+    };
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
     builder.switch_to_block(entry_block);
@@ -3953,11 +3761,12 @@ fn emit_list_filter_rem_ne_zero(
     let list_x = builder.ins().iconst(I64, 0);
     let divisor_x = builder.ins().iconst(I64, 1);
     let cost_pack = builder.ins().iconst(I64, plan.cost_pack as i64);
-    let fref = jit_module.declare_func_in_func(shim_id, builder.func);
-    let call = builder
-        .ins()
-        .call(fref, &[frame_ptr, ctx_ptr, list_x, divisor_x, cost_pack]);
-    let status = builder.inst_results(call)[0];
+    let status = emit_helper_call(
+        &mut builder,
+        &helper_abi,
+        NativeHelper::FilterRemNeZero,
+        [frame_ptr, ctx_ptr, list_x, divisor_x, cost_pack],
+    );
     builder.ins().return_(&[status]);
     builder.finalize();
 
@@ -4998,7 +4807,7 @@ fn fused_tail_body_inputs(
 fn emit_instrs(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
-    shim_ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     jit_module: &mut impl Module,
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
@@ -5334,7 +5143,7 @@ fn emit_instrs(
             }
             let src_x = window.append_src_x;
             flush_lattice_x(
-                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice, src_x,
+                builder, helper_abi, frame_ptr, ctx_ptr, zero, &lattice, src_x,
             );
             if charge {
                 let cost = instrs[idx..window.end]
@@ -5351,10 +5160,10 @@ fn emit_instrs(
             }
             STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let src_v = builder.ins().iconst(I64, src_x as i64);
-            let ret = call_shim!(
+            let ret = call_helper!(
                 builder,
-                jit_module,
-                shim_ids.append_nil_rhs_cached_x,
+                helper_abi,
+                NativeHelper::AppendNilRhsCachedX,
                 frame_ptr,
                 ctx_ptr,
                 src_v,
@@ -5376,7 +5185,7 @@ fn emit_instrs(
             }
             let src_x = window.src_x;
             flush_lattice_x(
-                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice, src_x,
+                builder, helper_abi, frame_ptr, ctx_ptr, zero, &lattice, src_x,
             );
             if charge {
                 let cost = instrs[idx..idx + 4]
@@ -5394,13 +5203,13 @@ fn emit_instrs(
             STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let src_v = builder.ins().iconst(I64, src_x as i64);
             let append_shim = if window.cacheable {
-                shim_ids.append_nil_rhs_cached_x
+                NativeHelper::AppendNilRhsCachedX
             } else {
-                shim_ids.append_nil_rhs_x
+                NativeHelper::AppendNilRhsX
             };
-            let ret = call_shim!(
+            let ret = call_helper!(
                 builder,
-                jit_module,
+                helper_abi,
                 append_shim,
                 frame_ptr,
                 ctx_ptr,
@@ -5455,15 +5264,7 @@ fn emit_instrs(
                     | Instruction::CallOnly { .. }
             )
         {
-            flush_lattice(
-                builder,
-                jit_module,
-                shim_ids,
-                frame_ptr,
-                ctx_ptr,
-                zero,
-                &mut lattice,
-            );
+            flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
         }
         // #207 EXACT (CFG-aware): charge this instruction's `StandardCost` into the
         // block that will execute it, matching the interpreter's per-dispatch
@@ -5506,8 +5307,7 @@ fn emit_instrs(
                 };
                 emit_heap_need_check(
                     builder,
-                    jit_module,
-                    shim_ids,
+                    helper_abi,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -5758,8 +5558,7 @@ fn emit_instrs(
                     let lower = lattice.x_lower_bounds.get(&(*src_x as usize)).copied();
                     emit_inline_move_x_y_immediate(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -5810,18 +5609,9 @@ fn emit_instrs(
                         }
                         // Not propagatable: flush, then emit the real Move so
                         // the slab is coherent for the shim.
-                        flush_lattice(
-                            builder,
-                            jit_module,
-                            shim_ids,
-                            frame_ptr,
-                            ctx_ptr,
-                            zero,
-                            &mut lattice,
-                        );
+                        flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                         emit_move(
-                            builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src,
-                            *dst,
+                            builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
                         );
                         block_terminated = false;
                         continue;
@@ -5834,8 +5624,7 @@ fn emit_instrs(
                             let lower = lattice.x_lower_bounds.get(&(*s as usize)).copied();
                             emit_inline_move_x_y_immediate(
                                 builder,
-                                jit_module,
-                                shim_ids,
+                                helper_abi,
                                 frame_ptr,
                                 ctx_ptr,
                                 zero,
@@ -5861,8 +5650,7 @@ fn emit_instrs(
                             let raw = builder.ins().iconst(I64, n);
                             set_lattice_y_with_lower(&mut lattice, d, raw, Some(n));
                             emit_move(
-                                builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
-                                src, *dst,
+                                builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
                             );
                             block_terminated = false;
                             continue;
@@ -5874,8 +5662,7 @@ fn emit_instrs(
                     if let Operand::Register(Register::X(s)) = src {
                         flush_lattice_x(
                             builder,
-                            jit_module,
-                            shim_ids,
+                            helper_abi,
                             frame_ptr,
                             ctx_ptr,
                             zero,
@@ -5885,7 +5672,7 @@ fn emit_instrs(
                     }
                 }
                 emit_move(
-                    builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src, *dst,
+                    builder, state, helper_abi, frame_ptr, ctx_ptr, zero, src, *dst,
                 );
             }
 
@@ -5912,8 +5699,7 @@ fn emit_instrs(
                 };
                 emit_heap_need_check(
                     builder,
-                    jit_module,
-                    shim_ids,
+                    helper_abi,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -5933,8 +5719,7 @@ fn emit_instrs(
                 if inline_immediate_y_frame && *stack_need == 1 {
                     emit_inline_allocate_one(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -5945,10 +5730,10 @@ fn emit_instrs(
                     continue;
                 }
                 let n = builder.ins().iconst(I64, *stack_need as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.allocate,
+                    helper_abi,
+                    NativeHelper::Allocate,
                     frame_ptr,
                     ctx_ptr,
                     n,
@@ -5966,9 +5751,7 @@ fn emit_instrs(
                     builder.ins().brif(ret, fail, &[], cont, &[]);
                     builder.seal_block(fail);
                     builder.switch_to_block(fail);
-                    store_lattice_values(
-                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice,
-                    );
+                    store_lattice_values(builder, helper_abi, frame_ptr, ctx_ptr, zero, &lattice);
                     builder.ins().jump(deopt_block, &[]);
                 } else {
                     builder.ins().brif(ret, deopt_block, &[], cont, &[]);
@@ -5989,18 +5772,16 @@ fn emit_instrs(
                     continue;
                 }
                 if inline_immediate_y_frame && *n == 1 {
-                    emit_inline_deallocate_one(
-                        builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
-                    );
+                    emit_inline_deallocate_one(builder, helper_abi, frame_ptr, ctx_ptr, zero);
                     clear_lattice_y(&mut lattice);
                     block_terminated = false;
                     continue;
                 }
                 let nv = builder.ins().iconst(I64, *n as i64);
-                call_shim!(
+                call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.deallocate,
+                    helper_abi,
+                    NativeHelper::Deallocate,
                     frame_ptr,
                     ctx_ptr,
                     nv,
@@ -6018,10 +5799,10 @@ fn emit_instrs(
                 let np = load_material_address(builder, ctx_ptr, nil_ptr);
                 for &yi in regs {
                     let d = builder.ins().iconst(I64, yi as i64);
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.move_lit_y,
+                        helper_abi,
+                        NativeHelper::MoveLiteralY,
                         frame_ptr,
                         ctx_ptr,
                         np,
@@ -6075,8 +5856,7 @@ fn emit_instrs(
                 {
                     emit_fixnum_arith(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -6098,8 +5878,7 @@ fn emit_instrs(
                 {
                     emit_fixnum_cmp_bool(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -6116,18 +5895,9 @@ fn emit_instrs(
                 // Generic BIF path: the operands are read from the X slab by
                 // `shim_bif2`, so any lattice-held value must be flushed first
                 // (its slab occupant is stale).
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
-                let (ai, bi) = materialize_two(
-                    state, builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, a, b,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
+                let (ai, bi) =
+                    materialize_two(state, builder, helper_abi, frame_ptr, ctx_ptr, zero, a, b);
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
                 // Allocate a per-call-site scratch slot (A.10 fix): consecutive
@@ -6140,10 +5910,10 @@ fn emit_instrs(
                 // guarded = fail.0 != 0 (fail label of 0 means unguarded/always-raises).
                 let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
                 let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.bif2,
+                    helper_abi,
+                    NativeHelper::Bif2,
                     frame_ptr,
                     ctx_ptr,
                     bif_v,
@@ -6159,10 +5929,10 @@ fn emit_instrs(
                 if let Register::Y(yi) = dst {
                     let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, *yi as i64);
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.move_x_y,
+                        helper_abi,
+                        NativeHelper::MoveXY,
                         frame_ptr,
                         ctx_ptr,
                         s,
@@ -6179,9 +5949,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ai = materialize_one(
-                    state, builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, a,
-                );
+                let ai = materialize_one(state, builder, helper_abi, frame_ptr, ctx_ptr, zero, a);
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let av = builder.ins().iconst(I64, ai as i64);
                 // Allocate a per-call-site scratch slot (A.10 fix): same counter
@@ -6191,10 +5959,10 @@ fn emit_instrs(
                 let di = x_or_scratch(*dst, scratch);
                 let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
                 let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.bif1,
+                    helper_abi,
+                    NativeHelper::Bif1,
                     frame_ptr,
                     ctx_ptr,
                     bif_v,
@@ -6210,10 +5978,10 @@ fn emit_instrs(
                 if let Register::Y(yi) = dst {
                     let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, *yi as i64);
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.move_x_y,
+                        helper_abi,
+                        NativeHelper::MoveXY,
                         frame_ptr,
                         ctx_ptr,
                         s,
@@ -6281,23 +6049,15 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_eq_exact,
+                    helper_abi,
+                    NativeHelper::IsEqExact,
                     frame_ptr,
                     ctx_ptr,
                     av,
@@ -6366,23 +6126,15 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_ge,
+                    helper_abi,
+                    NativeHelper::IsGe,
                     frame_ptr,
                     ctx_ptr,
                     av,
@@ -6450,23 +6202,15 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = emit_material_operand(builder, ctx_ptr, ae);
                 let bv = emit_material_operand(builder, ctx_ptr, be);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_lt,
+                    helper_abi,
+                    NativeHelper::IsLt,
                     frame_ptr,
                     ctx_ptr,
                     av,
@@ -6519,15 +6263,7 @@ fn emit_instrs(
                         }
                         _ => {}
                     }
-                    flush_lattice(
-                        builder,
-                        jit_module,
-                        shim_ids,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        &mut lattice,
-                    );
+                    flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 }
                 let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 match src {
@@ -6559,10 +6295,10 @@ fn emit_instrs(
                         builder.seal_block(shim_block);
                         let e = encode_cmp_operand(state, src);
                         let v_enc = emit_material_operand(builder, ctx_ptr, e);
-                        let ret = call_shim!(
+                        let ret = call_helper!(
                             builder,
-                            jit_module,
-                            shim_ids.is_integer,
+                            helper_abi,
+                            NativeHelper::IsInteger,
                             frame_ptr,
                             ctx_ptr,
                             v_enc,
@@ -6587,10 +6323,10 @@ fn emit_instrs(
                         // Y-register or other: original shim path.
                         let e = encode_cmp_operand(state, src);
                         let v_enc = emit_material_operand(builder, ctx_ptr, e);
-                        let ret = call_shim!(
+                        let ret = call_helper!(
                             builder,
-                            jit_module,
-                            shim_ids.is_integer,
+                            helper_abi,
+                            NativeHelper::IsInteger,
                             frame_ptr,
                             ctx_ptr,
                             v_enc,
@@ -6612,10 +6348,10 @@ fn emit_instrs(
                 }
                 let e = encode_cmp_operand(state, src);
                 let v = emit_material_operand(builder, ctx_ptr, e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_atom,
+                    helper_abi,
+                    NativeHelper::IsAtom,
                     frame_ptr,
                     ctx_ptr,
                     v,
@@ -6659,29 +6395,29 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let shim_id = match instr {
-                    Instruction::IsPid { .. } => shim_ids.is_pid,
-                    Instruction::IsList { .. } => shim_ids.is_list,
-                    Instruction::IsNil { .. } => shim_ids.is_nil,
-                    Instruction::IsNonemptyList { .. } => shim_ids.is_nonempty_list,
-                    Instruction::IsTuple { .. } => shim_ids.is_tuple,
-                    Instruction::IsMap { .. } => shim_ids.is_map,
-                    Instruction::IsFloat { .. } => shim_ids.is_float,
-                    Instruction::IsNumber { .. } => shim_ids.is_number,
-                    Instruction::IsBinary { .. } => shim_ids.is_binary,
-                    Instruction::IsReference { .. } => shim_ids.is_reference,
-                    Instruction::IsPort { .. } => shim_ids.is_port,
-                    Instruction::IsFunction { .. } => shim_ids.is_function,
-                    Instruction::IsBoolean { .. } => shim_ids.is_boolean,
-                    Instruction::IsBitstring { .. } => shim_ids.is_bitstring,
+                let helper = match instr {
+                    Instruction::IsPid { .. } => NativeHelper::IsPid,
+                    Instruction::IsList { .. } => NativeHelper::IsList,
+                    Instruction::IsNil { .. } => NativeHelper::IsNil,
+                    Instruction::IsNonemptyList { .. } => NativeHelper::IsNonemptyList,
+                    Instruction::IsTuple { .. } => NativeHelper::IsTuple,
+                    Instruction::IsMap { .. } => NativeHelper::IsMap,
+                    Instruction::IsFloat { .. } => NativeHelper::IsFloat,
+                    Instruction::IsNumber { .. } => NativeHelper::IsNumber,
+                    Instruction::IsBinary { .. } => NativeHelper::IsBinary,
+                    Instruction::IsReference { .. } => NativeHelper::IsReference,
+                    Instruction::IsPort { .. } => NativeHelper::IsPort,
+                    Instruction::IsFunction { .. } => NativeHelper::IsFunction,
+                    Instruction::IsBoolean { .. } => NativeHelper::IsBoolean,
+                    Instruction::IsBitstring { .. } => NativeHelper::IsBitstring,
                     // The outer pattern restricts `instr` to exactly the
                     // type-test variants above; no other case is reachable.
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
                 let e = encode_process_operand(state, src);
                 let v = emit_material_operand(builder, ctx_ptr, e);
-                let ret = call_shim!(
-                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, v, zero, zero
+                let ret = call_helper!(
+                    builder, helper_abi, helper, frame_ptr, ctx_ptr, v, zero, zero
                 );
                 let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
@@ -6705,10 +6441,10 @@ fn emit_instrs(
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let ar_e = encode_cmp_operand(state, arity);
                 let av = emit_material_operand(builder, ctx_ptr, ar_e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_function2,
+                    helper_abi,
+                    NativeHelper::IsFunction2,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6737,10 +6473,10 @@ fn emit_instrs(
                 let src_e = encode_process_operand(state, src);
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let av = builder.ins().iconst(I64, *arity as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.test_arity,
+                    helper_abi,
+                    NativeHelper::TestArity,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6778,10 +6514,10 @@ fn emit_instrs(
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let iv = builder.ins().iconst(I64, *index as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.get_tuple_element,
+                    helper_abi,
+                    NativeHelper::GetTupleElement,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6796,10 +6532,10 @@ fn emit_instrs(
                 if let Register::Y(yi) = dst {
                     let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, i64::from(*yi));
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.move_x_y,
+                        helper_abi,
+                        NativeHelper::MoveXY,
                         frame_ptr,
                         ctx_ptr,
                         s,
@@ -6817,16 +6553,16 @@ fn emit_instrs(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let shim_id = match instr {
-                    Instruction::GetHd { .. } => shim_ids.get_hd,
-                    Instruction::GetTl { .. } => shim_ids.get_tl,
+                let helper = match instr {
+                    Instruction::GetHd { .. } => NativeHelper::GetHd,
+                    Instruction::GetTl { .. } => NativeHelper::GetTl,
                     _ => unreachable!("outer pattern restricts to GetHd/GetTl"),
                 };
                 let src_e = encode_cmp_operand(state, src);
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let dv = builder.ins().iconst(I64, di as i64);
-                let ret = call_shim!(
-                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, dv, zero
+                let ret = call_helper!(
+                    builder, helper_abi, helper, frame_ptr, ctx_ptr, sv, dv, zero
                 );
                 let cont = builder.create_block();
                 builder.ins().brif(ret, deopt_block, &[], cont, &[]);
@@ -6849,10 +6585,10 @@ fn emit_instrs(
                 let packed =
                     ((encode_get_list_dst(*hd) as u64) << 32) | (encode_get_list_dst(*tl) as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.get_list,
+                    helper_abi,
+                    NativeHelper::GetList,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6887,10 +6623,10 @@ fn emit_instrs(
                 let kptr = state.pin_encodings(encs);
                 let kpv = load_material_address(builder, ctx_ptr, kptr);
                 let cv = builder.ins().iconst(I64, count as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.has_map_fields,
+                    helper_abi,
+                    NativeHelper::HasMapFields,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6926,10 +6662,10 @@ fn emit_instrs(
                 let pptr = state.pin_encodings(flat);
                 let pv = load_material_address(builder, ctx_ptr, pptr);
                 let cv = builder.ins().iconst(I64, count as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.get_map_elements,
+                    helper_abi,
+                    NativeHelper::GetMapElements,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6959,10 +6695,10 @@ fn emit_instrs(
                 }
                 let src_e = encode_cmp_operand(state, src);
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_any_native_record,
+                    helper_abi,
+                    NativeHelper::IsAnyNativeRecord,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -6996,10 +6732,10 @@ fn emit_instrs(
                 let mv = emit_material_operand(builder, ctx_ptr, mod_e);
                 let name_e = encode_cmp_operand(state, name);
                 let nv = emit_material_operand(builder, ctx_ptr, name_e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_native_record,
+                    helper_abi,
+                    NativeHelper::IsNativeRecord,
                     frame_ptr,
                     ctx_ptr,
                     rv,
@@ -7043,10 +6779,10 @@ fn emit_instrs(
                 let pptr = state.pin_encodings(flat);
                 let pv = load_material_address(builder, ctx_ptr, pptr);
                 let cv = builder.ins().iconst(I64, count as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.get_record_elements,
+                    helper_abi,
+                    NativeHelper::GetRecordElements,
                     frame_ptr,
                     ctx_ptr,
                     rv,
@@ -7074,10 +6810,10 @@ fn emit_instrs(
                 let rv = emit_material_operand(builder, ctx_ptr, rec_e);
                 let scope_e = encode_cmp_operand(state, scope);
                 let scv = emit_material_operand(builder, ctx_ptr, scope_e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_record_accessible,
+                    helper_abi,
+                    NativeHelper::IsRecordAccessible,
                     frame_ptr,
                     ctx_ptr,
                     rv,
@@ -7121,10 +6857,10 @@ fn emit_instrs(
                 let idf_ptr = state.pin_encodings(vec![id_e, field_e]);
                 let iv = load_material_address(builder, ctx_ptr, idf_ptr);
                 let dv = builder.ins().iconst(I64, di as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.get_record_field,
+                    helper_abi,
+                    NativeHelper::GetRecordField,
                     frame_ptr,
                     ctx_ptr,
                     rv,
@@ -7162,10 +6898,10 @@ fn emit_instrs(
                 let hv = emit_material_operand(builder, ctx_ptr, he);
                 let tv = emit_material_operand(builder, ctx_ptr, te);
                 let dv = builder.ins().iconst(I64, di as i64);
-                call_shim!(
+                call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.put_list,
+                    helper_abi,
+                    NativeHelper::PutList,
                     frame_ptr,
                     ctx_ptr,
                     hv,
@@ -7200,10 +6936,10 @@ fn emit_instrs(
                 let epv = load_material_address(builder, ctx_ptr, eptr);
                 let packed = (count << 32) | (di as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
-                call_shim!(
+                call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.put_tuple,
+                    helper_abi,
+                    NativeHelper::PutTuple,
                     frame_ptr,
                     ctx_ptr,
                     epv,
@@ -7213,10 +6949,10 @@ fn emit_instrs(
                 if let Register::Y(yi) = dst {
                     let s = builder.ins().iconst(I64, scratch as i64);
                     let d = builder.ins().iconst(I64, i64::from(*yi));
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.move_x_y,
+                        helper_abi,
+                        NativeHelper::MoveXY,
                         frame_ptr,
                         ctx_ptr,
                         s,
@@ -7236,23 +6972,15 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let src_enc = encode_process_operand(state, src);
                 let dst_enc = encode_register(*dst);
                 let src_v = emit_material_operand(builder, ctx_ptr, src_enc);
                 let dst_v = builder.ins().iconst(I64, dst_enc as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.bs_start_match,
+                    helper_abi,
+                    NativeHelper::BsStartMatch,
                     frame_ptr,
                     ctx_ptr,
                     src_v,
@@ -7282,24 +7010,16 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let ctx_enc = encode_process_operand(state, ctx);
                 let (cmds_ptr, cmds_len) = state.pin_bs_commands(commands.clone());
                 let ctx_v = emit_material_operand(builder, ctx_ptr, ctx_enc);
                 let cptr_v = load_material_address(builder, ctx_ptr, cmds_ptr);
                 let clen_v = builder.ins().iconst(I64, cmds_len as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.bs_match,
+                    helper_abi,
+                    NativeHelper::BsMatch,
                     frame_ptr,
                     ctx_ptr,
                     ctx_v,
@@ -7340,15 +7060,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let ms_enc = encode_process_operand(state, ms);
                 let size_enc = encode_process_operand(state, size);
                 let dst_enc = encode_register(*dst);
@@ -7356,10 +7068,10 @@ fn emit_instrs(
                 let ms_v = emit_material_operand(builder, ctx_ptr, ms_enc);
                 let sz_v = emit_material_operand(builder, ctx_ptr, size_enc);
                 let pk_v = builder.ins().iconst(I64, packed as i64);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.bs_get_binary2,
+                    helper_abi,
+                    NativeHelper::BsGetBinary2,
                     frame_ptr,
                     ctx_ptr,
                     ms_v,
@@ -7390,10 +7102,10 @@ fn emit_instrs(
                     unreachable!("process pre-scan deopts LoopRec Y dst")
                 };
                 let dst_v = builder.ins().iconst(I64, i64::from(*dst_x));
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.process_loop_rec_peek,
+                    helper_abi,
+                    NativeHelper::ProcessLoopRecPeek,
                     frame_ptr,
                     ctx_ptr,
                     dst_v,
@@ -7419,10 +7131,10 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.process_loop_rec_end,
+                    helper_abi,
+                    NativeHelper::ProcessLoopRecEnd,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -7463,10 +7175,10 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.process_remove_message,
+                    helper_abi,
+                    NativeHelper::ProcessRemoveMessage,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -7485,10 +7197,10 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.process_send,
+                    helper_abi,
+                    NativeHelper::ProcessSend,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -7507,10 +7219,10 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.process_wait_drain,
+                    helper_abi,
+                    NativeHelper::ProcessWaitDrain,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -7572,14 +7284,13 @@ fn emit_instrs(
                 let pv = load_material_address(builder, ctx_ptr, pptr);
                 let packed = (count << 32) | (di as u64);
                 let pkv = builder.ins().iconst(I64, packed as i64);
-                let shim_id = match instr {
-                    Instruction::PutMapAssoc { .. } => shim_ids.put_map_assoc,
-                    Instruction::PutMapExact { .. } => shim_ids.put_map_exact,
+                let helper = match instr {
+                    Instruction::PutMapAssoc { .. } => NativeHelper::PutMapAssoc,
+                    Instruction::PutMapExact { .. } => NativeHelper::PutMapExact,
                     _ => unreachable!("outer pattern restricts to PutMap{{Assoc,Exact}}"),
                 };
-                let ret = call_shim!(
-                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, pv, pkv
-                );
+                let ret =
+                    call_helper!(builder, helper_abi, helper, frame_ptr, ctx_ptr, sv, pv, pkv);
                 let cont = builder.create_block();
                 // ret==0: handled (small Map); ret==1: HamtMap/non-map/miss -> deopt.
                 builder.ins().brif(ret, deopt_block, &[], cont, &[]);
@@ -7630,10 +7341,10 @@ fn emit_instrs(
                 let packed = (count << 32) | (di as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
                 let isv = load_material_address(builder, ctx_ptr, idsrc_ptr);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.put_record,
+                    helper_abi,
+                    NativeHelper::PutRecord,
                     frame_ptr,
                     ctx_ptr,
                     upv,
@@ -7672,10 +7383,10 @@ fn emit_instrs(
                     ))),
                 );
                 let tv = emit_material_operand(builder, ctx_ptr, tag_e);
-                let ret = call_shim!(
+                let ret = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.is_tagged_tuple,
+                    helper_abi,
+                    NativeHelper::IsTaggedTuple,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -7712,10 +7423,10 @@ fn emit_instrs(
                 let fail_n = fail.0 as u64;
                 let packed = ((cases_len as u64) << 32) | fail_n;
                 let pv = builder.ins().iconst(I64, packed as i64);
-                let target = call_shim!(
+                let target = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.select_tuple_arity,
+                    helper_abi,
+                    NativeHelper::SelectTupleArity,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -7775,15 +7486,7 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 }
-                flush_lattice(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    &mut lattice,
-                );
+                flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                 let src_e = encode_cmp_operand(state, src);
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
@@ -7796,10 +7499,10 @@ fn emit_instrs(
                 let fail_n = fail.0 as u64;
                 let packed = ((cases_len as u64) << 32) | fail_n;
                 let pv = builder.ins().iconst(I64, packed as i64);
-                let target = call_shim!(
+                let target = call_helper!(
                     builder,
-                    jit_module,
-                    shim_ids.select_val,
+                    helper_abi,
+                    NativeHelper::SelectVal,
                     frame_ptr,
                     ctx_ptr,
                     sv,
@@ -7859,8 +7562,7 @@ fn emit_instrs(
                             }
                             flush_lattice(
                                 builder,
-                                jit_module,
-                                shim_ids,
+                                helper_abi,
                                 frame_ptr,
                                 ctx_ptr,
                                 zero,
@@ -7870,30 +7572,30 @@ fn emit_instrs(
                         let av = builder.ins().iconst(I64, *ai as i64);
                         let bv = builder.ins().iconst(I64, *bi as i64);
                         let tmp = builder.ins().iconst(I64, 1019i64);
-                        call_shim!(
+                        call_helper!(
                             builder,
-                            jit_module,
-                            shim_ids.move_x_x,
+                            helper_abi,
+                            NativeHelper::MoveXX,
                             frame_ptr,
                             ctx_ptr,
                             av,
                             tmp,
                             zero
                         );
-                        call_shim!(
+                        call_helper!(
                             builder,
-                            jit_module,
-                            shim_ids.move_x_x,
+                            helper_abi,
+                            NativeHelper::MoveXX,
                             frame_ptr,
                             ctx_ptr,
                             bv,
                             av,
                             zero
                         );
-                        call_shim!(
+                        call_helper!(
                             builder,
-                            jit_module,
-                            shim_ids.move_x_x,
+                            helper_abi,
+                            NativeHelper::MoveXX,
                             frame_ptr,
                             ctx_ptr,
                             tmp,
@@ -7913,8 +7615,7 @@ fn emit_instrs(
                         if lattice.active {
                             flush_lattice(
                                 builder,
-                                jit_module,
-                                shim_ids,
+                                helper_abi,
                                 frame_ptr,
                                 ctx_ptr,
                                 zero,
@@ -7926,22 +7627,26 @@ fn emit_instrs(
                         // Step 1/2: copy each operand into its scratch X slot.
                         for (reg, scratch) in [(a, SWAP_T_A), (b, SWAP_T_B)] {
                             let (shim, src) = match reg {
-                                Register::X(i) => (shim_ids.move_x_x, i64::from(*i)),
-                                Register::Y(i) => (shim_ids.move_y_x, i64::from(*i)),
+                                Register::X(i) => (NativeHelper::MoveXX, i64::from(*i)),
+                                Register::Y(i) => (NativeHelper::MoveYX, i64::from(*i)),
                             };
                             let sv = builder.ins().iconst(I64, src);
                             let dv = builder.ins().iconst(I64, scratch);
-                            call_shim!(builder, jit_module, shim, frame_ptr, ctx_ptr, sv, dv, zero);
+                            call_helper!(
+                                builder, helper_abi, shim, frame_ptr, ctx_ptr, sv, dv, zero
+                            );
                         }
                         // Step 3/4: write each scratch to the OTHER operand.
                         for (scratch, reg) in [(SWAP_T_B, a), (SWAP_T_A, b)] {
                             let (shim, dst) = match reg {
-                                Register::X(i) => (shim_ids.move_x_x, i64::from(*i)),
-                                Register::Y(i) => (shim_ids.move_x_y, i64::from(*i)),
+                                Register::X(i) => (NativeHelper::MoveXX, i64::from(*i)),
+                                Register::Y(i) => (NativeHelper::MoveXY, i64::from(*i)),
                             };
                             let sv = builder.ins().iconst(I64, scratch);
                             let dv = builder.ins().iconst(I64, dst);
-                            call_shim!(builder, jit_module, shim, frame_ptr, ctx_ptr, sv, dv, zero);
+                            call_helper!(
+                                builder, helper_abi, shim, frame_ptr, ctx_ptr, sv, dv, zero
+                            );
                         }
                         block_terminated = false;
                     }
@@ -8297,8 +8002,7 @@ fn emit_instrs(
                     builder.seal_block(unwind);
                     emit_leaf_unwind_frames(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -8337,7 +8041,7 @@ fn emit_instrs(
                             emit_instrs(
                                 builder,
                                 state,
-                                shim_ids,
+                                helper_abi,
                                 jit_module,
                                 module,
                                 label_map,
@@ -8456,15 +8160,7 @@ fn emit_instrs(
                         }
                         clear_lattice_x(&mut lattice);
                     } else if lattice.active {
-                        flush_lattice(
-                            builder,
-                            jit_module,
-                            shim_ids,
-                            frame_ptr,
-                            ctx_ptr,
-                            zero,
-                            &mut lattice,
-                        );
+                        flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                     }
                     let fc = if fused_tail && raw_tail_budget_state {
                         raw_tail_budget.value(builder)
@@ -8561,15 +8257,7 @@ fn emit_instrs(
                     // passing, so it is excluded from the catch-all; this path
                     // is the gap.)
                     if lattice.active {
-                        flush_lattice(
-                            builder,
-                            jit_module,
-                            shim_ids,
-                            frame_ptr,
-                            ctx_ptr,
-                            zero,
-                            &mut lattice,
-                        );
+                        flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                     }
                     let callee_ctx = load_local_context(builder, ctx_ptr, callee.context_ordinal);
                     let fref = jit_module.declare_func_in_func(callee.func_id, builder.func);
@@ -8614,9 +8302,7 @@ fn emit_instrs(
                     for i in 0..arity {
                         if let Some(&v) = lattice.vals.get(&i) {
                             backedge_args.push(v);
-                            emit_store_int(
-                                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, v, i,
-                            );
+                            emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, i);
                         } else {
                             let x_base = builder.ins().load(
                                 I64,
@@ -8710,20 +8396,12 @@ fn emit_instrs(
                     continue;
                 }
                 if is_static_append_call_ext(instr) {
-                    flush_lattice(
-                        builder,
-                        jit_module,
-                        shim_ids,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        &mut lattice,
-                    );
+                    flush_lattice(builder, helper_abi, frame_ptr, ctx_ptr, zero, &mut lattice);
                     STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let ret = call_shim!(
+                    let ret = call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.append_call_ext,
+                        helper_abi,
+                        NativeHelper::AppendCallExt,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -8745,8 +8423,7 @@ fn emit_instrs(
                     }
                     emit_fixnum_arith(
                         builder,
-                        jit_module,
-                        shim_ids,
+                        helper_abi,
                         frame_ptr,
                         ctx_ptr,
                         zero,
@@ -8909,8 +8586,7 @@ fn emit_instrs(
             };
             emit_typed_cont_pop_dispatch(
                 builder,
-                shim_ids,
-                jit_module,
+                helper_abi,
                 frame_ptr,
                 stack_base,
                 ctx_ptr,
@@ -9011,10 +8687,10 @@ fn emit_instrs(
                     let packed = builder
                         .ins()
                         .iconst(I64, pack_resume_and_len(pending.resume_ip, arity as i64));
-                    let status = call_shim!(
+                    let status = call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.raw_tail_unwind,
+                        helper_abi,
+                        NativeHelper::RawTailUnwind,
                         frame_ptr,
                         ctx_ptr,
                         raw0,
@@ -9025,9 +8701,7 @@ fn emit_instrs(
                     continue;
                 }
                 for (idx, raw) in params.into_iter().take(arity).enumerate() {
-                    emit_store_int(
-                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, raw, idx,
-                    );
+                    emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, raw, idx);
                 }
             }
             UnwindMaterialization::TypedCurrent => {
@@ -9043,10 +8717,10 @@ fn emit_instrs(
                     let packed = builder
                         .ins()
                         .iconst(I64, pack_resume_and_len(pending.resume_ip, pending.y_len));
-                    call_shim!(
+                    call_helper!(
                         builder,
-                        jit_module,
-                        shim_ids.typed_current_spill,
+                        helper_abi,
+                        NativeHelper::TypedCurrentSpill,
                         frame_ptr,
                         ctx_ptr,
                         x0,
@@ -9058,8 +8732,7 @@ fn emit_instrs(
                 }
                 emit_materialize_typed_current_frame(
                     builder,
-                    shim_ids,
-                    jit_module,
+                    helper_abi,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -9077,10 +8750,10 @@ fn emit_instrs(
                 .jump(shared, &[BlockArg::from(rip), BlockArg::from(lenv)]);
             continue;
         }
-        call_shim!(
+        call_helper!(
             builder,
-            jit_module,
-            shim_ids.spill_frame,
+            helper_abi,
+            NativeHelper::SpillFrame,
             frame_ptr,
             ctx_ptr,
             rip,
@@ -9096,10 +8769,10 @@ fn emit_instrs(
         let params = builder.block_params(shared);
         let rip = params[0];
         let lenv = params[1];
-        call_shim!(
+        call_helper!(
             builder,
-            jit_module,
-            shim_ids.spill_frame,
+            helper_abi,
+            NativeHelper::SpillFrame,
             frame_ptr,
             ctx_ptr,
             rip,
@@ -9115,8 +8788,7 @@ fn emit_instrs(
         if typed_hot_state {
             emit_typed_unwind_continuation_drain(
                 builder,
-                shim_ids,
-                jit_module,
+                helper_abi,
                 frame_ptr,
                 ctx_ptr,
                 zero,
@@ -9125,8 +8797,7 @@ fn emit_instrs(
         } else {
             emit_unwind_continuation_drain(
                 builder,
-                shim_ids,
-                jit_module,
+                helper_abi,
                 frame_ptr,
                 ctx_ptr,
                 zero,
@@ -9141,11 +8812,11 @@ fn emit_instrs(
             .ins()
             .iconst(I64, pack_resume_and_len(pending.resume_ip, pending.y_len));
         let shim = match pending.step {
-            ProcessExitStep::Continue => shim_ids.process_exit_continue,
-            ProcessExitStep::Wait => shim_ids.process_exit_wait,
+            ProcessExitStep::Continue => NativeHelper::ProcessExitContinue,
+            ProcessExitStep::Wait => NativeHelper::ProcessExitWait,
         };
-        let status = call_shim!(
-            builder, jit_module, shim, frame_ptr, ctx_ptr, packed, zero, zero
+        let status = call_helper!(
+            builder, helper_abi, shim, frame_ptr, ctx_ptr, packed, zero, zero
         );
         builder.ins().return_(&[status]);
     }
@@ -10253,93 +9924,53 @@ fn process_region_admit(
 }
 
 // ---------------------------------------------------------------------------
-// Shim IDs bundle
-// ---------------------------------------------------------------------------
-
-struct ShimIds {
-    move_x_x: FuncId,
-    move_lit_x: FuncId,
-    move_x_y: FuncId,
-    move_y_x: FuncId,
-    move_lit_y: FuncId,
-    allocate: FuncId,
-    deallocate: FuncId,
-    heap_need: FuncId,
-    append_call_ext: FuncId,
-    append_nil_rhs_cached_x: FuncId,
-    append_nil_rhs_x: FuncId,
-    bif2: FuncId,
-    bif1: FuncId,
-    bs_start_match: FuncId,
-    bs_match: FuncId,
-    bs_get_binary2: FuncId,
-    is_eq_exact: FuncId,
-    is_ge: FuncId,
-    is_lt: FuncId,
-    is_integer: FuncId,
-    is_atom: FuncId,
-    is_pid: FuncId,
-    is_nil: FuncId,
-    is_list: FuncId,
-    is_nonempty_list: FuncId,
-    is_tuple: FuncId,
-    is_map: FuncId,
-    is_float: FuncId,
-    is_number: FuncId,
-    is_binary: FuncId,
-    is_reference: FuncId,
-    is_port: FuncId,
-    is_function: FuncId,
-    is_function2: FuncId,
-    is_boolean: FuncId,
-    is_bitstring: FuncId,
-    test_arity: FuncId,
-    is_tagged_tuple: FuncId,
-    select_tuple_arity: FuncId,
-    select_val: FuncId,
-    get_tuple_element: FuncId,
-    get_hd: FuncId,
-    get_tl: FuncId,
-    get_list: FuncId,
-    get_map_elements: FuncId,
-    has_map_fields: FuncId,
-    is_any_native_record: FuncId,
-    is_native_record: FuncId,
-    get_record_elements: FuncId,
-    is_record_accessible: FuncId,
-    get_record_field: FuncId,
-    put_list: FuncId,
-    put_map_assoc: FuncId,
-    put_map_exact: FuncId,
-    put_record: FuncId,
-    put_tuple: FuncId,
-    store_bool: FuncId,
-    store_int: FuncId,
-    spill_frame: FuncId,
-    typed_current_spill: FuncId,
-    raw_tail_unwind: FuncId,
-    process_exit_continue: FuncId,
-    process_exit_wait: FuncId,
-    process_loop_rec_peek: FuncId,
-    process_loop_rec_end: FuncId,
-    process_send: FuncId,
-    process_remove_message: FuncId,
-    process_wait_drain: FuncId,
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Macro to call a 5-argument shim and return the i64 result.
-macro_rules! call_shim {
-    ($builder:expr, $module:expr, $id:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $a4:expr) => {{
-        let fref = $module.declare_func_in_func($id, $builder.func);
-        let call = $builder.ins().call(fref, &[$a0, $a1, $a2, $a3, $a4]);
-        $builder.inst_results(call)[0]
-    }};
+/// One imported helper-call signature shared by every call in an emitted body.
+struct HelperCallAbi {
+    signature: SigRef,
 }
-use call_shim;
+
+/// Call a stable runtime-helper ordinal and return its i64 result.
+macro_rules! call_helper {
+    ($builder:expr, $abi:expr, $id:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $a4:expr) => {{ emit_helper_call($builder, $abi, $id, [$a0, $a1, $a2, $a3, $a4]) }};
+}
+use call_helper;
+
+fn emit_helper_call(
+    builder: &mut FunctionBuilder<'_>,
+    abi: &HelperCallAbi,
+    helper: NativeHelper,
+    args: [Value; 5],
+) -> Value {
+    let runtime = builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        args[1],
+        CODE_CTX_RUNTIME_OFFSET,
+    );
+    let entries = builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        runtime,
+        RUNTIME_CTX_HELPERS_OFFSET,
+    );
+    let ordinal = usize::try_from(helper.ordinal().get()).expect("helper ordinal fits usize");
+    let byte_offset = ordinal
+        .checked_mul(std::mem::size_of::<RuntimeHelperBinding>())
+        .and_then(|offset| offset.checked_add(RuntimeHelperBinding::ADDRESS_OFFSET))
+        .and_then(|offset| i32::try_from(offset).ok())
+        .expect("runtime-helper address offset fits i32");
+    let address = builder.ins().load(
+        I64,
+        MemFlagsData::trusted().with_readonly(),
+        entries,
+        byte_offset,
+    );
+    let call = builder.ins().call_indirect(abi.signature, address, &args);
+    builder.inst_results(call)[0]
+}
 
 /// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
 /// positioned on a fresh, sealed "epoch unchanged" block.
@@ -10437,8 +10068,7 @@ fn emit_ext_unwind_deopt_guard(
 fn emit_move(
     builder: &mut FunctionBuilder<'_>,
     state: &mut State,
-    ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10449,10 +10079,10 @@ fn emit_move(
         (Operand::Register(Register::X(s)), Register::X(d)) => {
             let sv = builder.ins().iconst(I64, *s as i64);
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_x_x,
+                helper_abi,
+                NativeHelper::MoveXX,
                 frame_ptr,
                 ctx_ptr,
                 sv,
@@ -10463,10 +10093,10 @@ fn emit_move(
         (Operand::Register(Register::X(s)), Register::Y(d)) => {
             let sv = builder.ins().iconst(I64, *s as i64);
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_x_y,
+                helper_abi,
+                NativeHelper::MoveXY,
                 frame_ptr,
                 ctx_ptr,
                 sv,
@@ -10477,10 +10107,10 @@ fn emit_move(
         (Operand::Register(Register::Y(s)), Register::X(d)) => {
             let sv = builder.ins().iconst(I64, *s as i64);
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_y_x,
+                helper_abi,
+                NativeHelper::MoveYX,
                 frame_ptr,
                 ctx_ptr,
                 sv,
@@ -10492,10 +10122,10 @@ fn emit_move(
             let ptr = state.pin_literal(t.as_term().clone());
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_lit_x,
+                helper_abi,
+                NativeHelper::MoveLiteralX,
                 frame_ptr,
                 ctx_ptr,
                 pv,
@@ -10507,10 +10137,10 @@ fn emit_move(
             let ptr = state.pin_literal(t.as_term().clone());
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_lit_y,
+                helper_abi,
+                NativeHelper::MoveLiteralY,
                 frame_ptr,
                 ctx_ptr,
                 pv,
@@ -10522,10 +10152,10 @@ fn emit_move(
             // Y->Y: use X[1023] as scratch.
             let sv = builder.ins().iconst(I64, *s as i64);
             let scratch = builder.ins().iconst(I64, 1023i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_y_x,
+                helper_abi,
+                NativeHelper::MoveYX,
                 frame_ptr,
                 ctx_ptr,
                 sv,
@@ -10533,10 +10163,10 @@ fn emit_move(
                 zero
             );
             let dv = builder.ins().iconst(I64, d as i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_x_y,
+                helper_abi,
+                NativeHelper::MoveXY,
                 frame_ptr,
                 ctx_ptr,
                 scratch,
@@ -10549,8 +10179,7 @@ fn emit_move(
 
 fn emit_move_x_y_shim(
     builder: &mut FunctionBuilder<'_>,
-    ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10559,10 +10188,10 @@ fn emit_move_x_y_shim(
 ) {
     let sv = builder.ins().iconst(I64, src_x as i64);
     let dv = builder.ins().iconst(I64, dst_y as i64);
-    call_shim!(
+    call_helper!(
         builder,
-        jit_module,
-        ids.move_x_y,
+        helper_abi,
+        NativeHelper::MoveXY,
         frame_ptr,
         ctx_ptr,
         sv,
@@ -10573,8 +10202,7 @@ fn emit_move_x_y_shim(
 
 fn emit_inline_allocate_one(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10595,7 +10223,7 @@ fn emit_inline_allocate_one(
         builder.ins().brif(has_space, ok, &[], fail, &[]);
         builder.seal_block(fail);
         builder.switch_to_block(fail);
-        store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+        store_lattice_values(builder, helper_abi, frame_ptr, ctx_ptr, zero, lattice);
         builder.ins().jump(deopt_block, &[]);
     } else {
         builder.ins().brif(has_space, ok, &[], deopt_block, &[]);
@@ -10632,8 +10260,7 @@ fn adjust_native_stack_words(
 
 fn emit_inline_deallocate_one(
     builder: &mut FunctionBuilder<'_>,
-    ids: &ShimIds,
-    jit_module: &mut impl Module,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10676,10 +10303,10 @@ fn emit_inline_deallocate_one(
     builder.seal_block(slow);
     builder.switch_to_block(slow);
     let one = builder.ins().iconst(I64, 1);
-    call_shim!(
+    call_helper!(
         builder,
-        jit_module,
-        ids.deallocate,
+        helper_abi,
+        NativeHelper::Deallocate,
         frame_ptr,
         ctx_ptr,
         one,
@@ -10694,8 +10321,7 @@ fn emit_inline_deallocate_one(
 
 fn emit_inline_move_x_y_immediate(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -10785,13 +10411,9 @@ fn emit_inline_move_x_y_immediate(
     builder.seal_block(slow);
     builder.switch_to_block(slow);
     if let Some(&raw) = lattice.vals.get(&src_x) {
-        emit_store_int(
-            builder, jit_module, ids, frame_ptr, ctx_ptr, zero, raw, src_x,
-        );
+        emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, raw, src_x);
     }
-    emit_move_x_y_shim(
-        builder, ids, jit_module, frame_ptr, ctx_ptr, zero, src_x, dst_y,
-    );
+    emit_move_x_y_shim(builder, helper_abi, frame_ptr, ctx_ptr, zero, src_x, dst_y);
     builder.ins().jump(done, &[]);
 
     builder.seal_block(done);
@@ -11308,37 +10930,34 @@ fn lattice_transfer(
 #[allow(clippy::too_many_arguments)]
 fn flush_lattice(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     lattice: &mut UnboxedLattice,
 ) {
-    store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+    store_lattice_values(builder, helper_abi, frame_ptr, ctx_ptr, zero, lattice);
     clear_lattice_values(lattice);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn store_lattice_values(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     lattice: &UnboxedLattice,
 ) {
     for (&i, &v) in lattice.vals.iter() {
-        emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, i);
+        emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, i);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn flush_lattice_x(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -11348,7 +10967,7 @@ fn flush_lattice_x(
     let Some(&v) = lattice.vals.get(&x) else {
         return;
     };
-    emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, x);
+    emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, x);
 }
 
 fn emit_guarded_x_fixnum_value(
@@ -11395,8 +11014,7 @@ fn record_lattice_operand(
 #[allow(clippy::too_many_arguments)]
 fn emit_store_int(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -11448,10 +11066,10 @@ fn emit_store_int(
     builder.seal_block(slow);
     builder.switch_to_block(slow);
     let dst_v = builder.ins().iconst(I64, dst_x as i64);
-    call_shim!(
+    call_helper!(
         builder,
-        jit_module,
-        ids.store_int,
+        helper_abi,
+        NativeHelper::StoreInt,
         frame_ptr,
         ctx_ptr,
         value,
@@ -11701,8 +11319,7 @@ fn record_cmp_success_lower_bound(
 /// terminated.
 fn emit_fixnum_arith(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -11825,7 +11442,7 @@ fn emit_fixnum_arith(
         let lower = arith_result_lower_bound(lattice, op, a, b);
         set_lattice_x_with_lower(lattice, dst_x, r, lower);
     } else {
-        emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, r, dst_x);
+        emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, r, dst_x);
     }
 }
 
@@ -12060,8 +11677,7 @@ fn emit_small_int_select_val(
 /// fact for that register is invalidated.
 fn emit_fixnum_cmp_bool(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -12101,10 +11717,10 @@ fn emit_fixnum_cmp_bool(
 
     builder.switch_to_block(true_block);
     let one = builder.ins().iconst(I64, 1);
-    call_shim!(
+    call_helper!(
         builder,
-        jit_module,
-        ids.store_bool,
+        helper_abi,
+        NativeHelper::StoreBool,
         frame_ptr,
         ctx_ptr,
         one,
@@ -12114,10 +11730,10 @@ fn emit_fixnum_cmp_bool(
     builder.ins().jump(cont, &[]);
 
     builder.switch_to_block(false_block);
-    call_shim!(
+    call_helper!(
         builder,
-        jit_module,
-        ids.store_bool,
+        helper_abi,
+        NativeHelper::StoreBool,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -12193,8 +11809,7 @@ fn emit_fixnum_cmp(
 fn materialize_two(
     state: &mut State,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -12209,10 +11824,10 @@ fn materialize_two(
         Operand::Register(Register::Y(i)) => {
             let s = builder.ins().iconst(I64, *i as i64);
             let d = builder.ins().iconst(I64, 1022i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_y_x,
+                helper_abi,
+                NativeHelper::MoveYX,
                 frame_ptr,
                 ctx_ptr,
                 s,
@@ -12225,10 +11840,10 @@ fn materialize_two(
             let ptr = state.pin_literal(t.as_term().clone());
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_lit_x,
+                helper_abi,
+                NativeHelper::MoveLiteralX,
                 frame_ptr,
                 ctx_ptr,
                 pv,
@@ -12245,10 +11860,10 @@ fn materialize_two(
         Operand::Register(Register::Y(i)) => {
             let s = builder.ins().iconst(I64, *i as i64);
             let d = builder.ins().iconst(I64, 1021i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_y_x,
+                helper_abi,
+                NativeHelper::MoveYX,
                 frame_ptr,
                 ctx_ptr,
                 s,
@@ -12261,10 +11876,10 @@ fn materialize_two(
             let ptr = state.pin_literal(t.as_term().clone());
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1021i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_lit_x,
+                helper_abi,
+                NativeHelper::MoveLiteralX,
                 frame_ptr,
                 ctx_ptr,
                 pv,
@@ -12280,8 +11895,7 @@ fn materialize_two(
 fn materialize_one(
     state: &mut State,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -12293,10 +11907,10 @@ fn materialize_one(
         Operand::Register(Register::Y(i)) => {
             let s = builder.ins().iconst(I64, *i as i64);
             let d = builder.ins().iconst(I64, 1022i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_y_x,
+                helper_abi,
+                NativeHelper::MoveYX,
                 frame_ptr,
                 ctx_ptr,
                 s,
@@ -12309,10 +11923,10 @@ fn materialize_one(
             let ptr = state.pin_literal(t.as_term().clone());
             let pv = load_material_address(builder, ctx_ptr, ptr);
             let dv = builder.ins().iconst(I64, 1022i64);
-            call_shim!(
+            call_helper!(
                 builder,
-                jit_module,
-                ids.move_lit_x,
+                helper_abi,
+                NativeHelper::MoveLiteralX,
                 frame_ptr,
                 ctx_ptr,
                 pv,
@@ -12346,8 +11960,7 @@ enum HeapNeedFailure {
 #[allow(clippy::too_many_arguments)]
 fn emit_leaf_unwind_frames(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -12357,10 +11970,10 @@ fn emit_leaf_unwind_frames(
     for activation in std::iter::once(current).chain(callers.iter().rev().copied()) {
         let rip = builder.ins().iconst(I64, activation.resume_ip as i64);
         let y_len = builder.ins().iconst(I64, activation.y_len as i64);
-        call_shim!(
+        call_helper!(
             builder,
-            jit_module,
-            ids.spill_frame,
+            helper_abi,
+            NativeHelper::SpillFrame,
             frame_ptr,
             ctx_ptr,
             rip,
@@ -12373,8 +11986,7 @@ fn emit_leaf_unwind_frames(
 #[allow(clippy::too_many_arguments)]
 fn emit_heap_need_check(
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut impl Module,
-    ids: &ShimIds,
+    helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -12420,10 +12032,10 @@ fn emit_heap_need_check(
     });
 
     let need = builder.ins().iconst(I64, i64::from(words));
-    let shortfall = call_shim!(
+    let shortfall = call_helper!(
         builder,
-        jit_module,
-        ids.heap_need,
+        helper_abi,
+        NativeHelper::HeapNeed,
         frame_ptr,
         ctx_ptr,
         need,
@@ -12436,7 +12048,7 @@ fn emit_heap_need_check(
         builder.switch_to_block(fail);
         builder.seal_block(fail);
         if lattice.active {
-            store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+            store_lattice_values(builder, helper_abi, frame_ptr, ctx_ptr, zero, lattice);
         }
         match failure {
             HeapNeedFailure::Existing(block) => {
@@ -12445,8 +12057,7 @@ fn emit_heap_need_check(
             HeapNeedFailure::LeafResume { resume_ip, y_len } => {
                 emit_leaf_unwind_frames(
                     builder,
-                    jit_module,
-                    ids,
+                    helper_abi,
                     frame_ptr,
                     ctx_ptr,
                     zero,
@@ -14915,6 +14526,67 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
     use dreamvm_native_code::{ArtifactFunctionSymbol, ArtifactKeyDigest};
+
+    #[test]
+    fn every_catalog_helper_lowers_indirectly_without_an_external_declaration() {
+        let bif_table = Arc::new(BifTable::new());
+        let compiler = JitCompiler::new(bif_table).expect("test JIT module");
+        let signature = main_sig(&compiler.jit_module, None);
+        let mut function = Function::with_name_signature(UserFuncName::user(0, 0), signature);
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+        let helper_abi = HelperCallAbi {
+            signature: builder.import_signature(helper_sig(&compiler.jit_module)),
+        };
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let frame = builder.block_params(block)[0];
+        let code_ctx = builder.block_params(block)[1];
+        let zero = builder.ins().iconst(I64, 0);
+
+        for helper in NativeHelper::ALL {
+            emit_helper_call(
+                &mut builder,
+                &helper_abi,
+                helper,
+                [frame, code_ctx, zero, zero, zero],
+            );
+        }
+        builder.ins().return_(&[zero]);
+        builder.finalize();
+
+        assert!(function.dfg.ext_funcs.is_empty());
+        assert_eq!(function.dfg.signatures.len(), 1);
+        let indirect_calls = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .filter(|&inst| {
+                matches!(
+                    function.dfg.insts[inst],
+                    cranelift_codegen::ir::InstructionData::CallIndirect { .. }
+                )
+            })
+            .count();
+        assert_eq!(indirect_calls, NativeHelper::COUNT);
+        assert_helper_addresses_are_not_embedded(&function);
+
+        // Keep specialized emitters and future compiler paths from bypassing
+        // the ordinal route through a private JIT symbol import.
+        let source = include_str!("compiler.rs");
+        for forbidden in [
+            ["Linkage::", "Import"].concat(),
+            ["jit_builder.", "symbol("].concat(),
+            ["declare_", "shim"].concat(),
+        ] {
+            assert!(
+                !source.contains(&forbidden),
+                "forbidden helper route: {forbidden}"
+            );
+        }
+    }
 
     #[cfg(feature = "unsafe-jit")]
     static OBSERVED_EXT_CODE_CTX: AtomicUsize = AtomicUsize::new(0);

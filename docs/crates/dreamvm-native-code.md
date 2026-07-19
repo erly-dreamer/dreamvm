@@ -17,8 +17,9 @@ compile or execute code.
   versioned native contexts.
 - Opaque `RuntimeCtx`, `CodeCtx`, and `NativeFrame` pointer types plus the
   generated entry and immutable entry/context target contracts.
-- `HelperOrdinal` and `HelperSignatureId` without a copied catalog of current
-  JIT shim names.
+- Typed `NativeHelper` operations with explicit persistent ordinals, one pinned
+  calling-signature ID, the append-only catalog version, runtime bindings, and
+  complete table validation without exposing current JIT shim names.
 - `PersistentArtifactKey`, its exact value-only dimensions, canonical binary
   encoding, runtime-archive identities, and digest.
 - `NativeFunctionIdentity`, `NativeFunctionRole`, and
@@ -50,11 +51,12 @@ compile or execute code.
 ### Deferred (with engineering reason)
 
 - Public concrete `RuntimeCtx`, `CodeCtx`, and `NativeFrame` fields remain
-  opaque. The JIT now proves private ABI-headed concrete layouts and invokes
-  them through the shared two-pointer entry, but publishing those fields before
-  helper binding is complete would freeze an incomplete ABI. The current 1.1
-  ABI is a size-negotiated extension of 1.0: a larger 1.1 context satisfies an
-  older prefix requirement, while new generated code rejects a 1.0 or
+  opaque. The JIT proves private ABI-headed layouts, invokes them through the
+  shared two-pointer entry, and binds the validated helper catalog through its
+  runtime context. Publishing that JIT-specific projection before an object
+  consumer proves the minimum common layout would freeze adapter details. The
+  current 1.2 ABI is a size-negotiated extension: an older prefix requirement
+  accepts a larger compatible context, while new code rejects an older or
   truncated context.
 - A submitted link-time registry waits for the generated-build consumer that
   can test archive retention, duplicate handling, and dead stripping end to
@@ -71,7 +73,10 @@ compile or execute code.
   negotiation.
 - Opaque context/frame pointers and the native entry/target contract are
   nameable without a Cranelift dependency or unsafe invocation.
-- Helper identifiers have pinned transparent representations.
+- Helper identifiers have pinned transparent representations; all 69 current
+  semantic operations have explicit discriminants and audit order, and table
+  validation rejects incompatible versions, short tables, wrong ordinals or
+  signatures, and null addresses before generated code can run.
 - A persistent key accepts raw BEAM identity, rejects Synthetic identity, and
   canonically covers every code-, target-, runtime-, and cost-relevant
   dimension accepted by ADR 0038.

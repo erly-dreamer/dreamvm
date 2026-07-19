@@ -16,7 +16,8 @@ use dreamvm_ir::BsMatchCommand;
 #[cfg(test)]
 use dreamvm_native_code::AbiVersion;
 use dreamvm_native_code::{
-    AbiHeader, AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION, NativeTarget,
+    AbiHeader, AbiKind, AbiLayout, AbiRequirement, HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION,
+    NativeTarget, RuntimeHelperBinding, validate_runtime_helper_table,
 };
 use dreamvm_term::Term;
 
@@ -28,6 +29,10 @@ pub(crate) struct JitRuntimeCtx {
     pub(crate) header: AbiHeader,
     /// Address of the owning VM's atomic code-load epoch.
     pub(crate) epoch_addr: usize,
+    /// Version and dense bindings for generated runtime-helper calls.
+    pub(crate) helper_version: dreamvm_native_code::AbiVersion,
+    pub(crate) helper_entries_len: u32,
+    pub(crate) helper_entries: *const RuntimeHelperBinding,
 }
 
 /// Immutable context for one generated function's runtime bindings.
@@ -56,6 +61,8 @@ pub(crate) const CODE_CTX_LOCAL_CONTEXTS_OFFSET: i32 =
     std::mem::offset_of!(JitCodeCtx, local_contexts) as i32;
 pub(crate) const RUNTIME_CTX_EPOCH_OFFSET: i32 =
     std::mem::offset_of!(JitRuntimeCtx, epoch_addr) as i32;
+pub(crate) const RUNTIME_CTX_HELPERS_OFFSET: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, helper_entries) as i32;
 
 /// Owns every allocation reached through [`JitCodeCtx`].
 ///
@@ -309,6 +316,12 @@ impl CodeBinding {
     pub(crate) fn batch(specs: Vec<CodeBindingSpec>) -> Vec<Arc<Self>> {
         assert!(!specs.is_empty(), "a binding group needs at least one body");
 
+        let helper_entries = crate::shims::runtime_helper_bindings();
+        validate_runtime_helper_table(HELPER_CATALOG_VERSION, helper_entries)
+            .expect("the built-in JIT helper table must match its native ABI catalog");
+        let helper_entries_len = u32::try_from(helper_entries.len())
+            .expect("the JIT helper table length must fit its stable runtime context field");
+
         let mut runtimes = Vec::with_capacity(specs.len());
         let mut slot_addrs = Vec::with_capacity(specs.len());
         let mut materials = Vec::with_capacity(specs.len());
@@ -326,6 +339,9 @@ impl CodeBinding {
                     .epoch_owner
                     .as_ref()
                     .map_or(0, |epoch| epoch.atomic_addr()),
+                helper_version: HELPER_CATALOG_VERSION,
+                helper_entries_len,
+                helper_entries: helper_entries.as_ptr(),
             });
             runtimes.push(runtime);
             slot_addrs.push(
@@ -544,6 +560,15 @@ mod tests {
         let code = &binding.group.codes[binding.index];
         assert_eq!(runtime.header.kind(), AbiKind::RUNTIME_CTX);
         assert_eq!(runtime.header.layout(), AbiLayout::of::<JitRuntimeCtx>());
+        assert_eq!(runtime.helper_version, HELPER_CATALOG_VERSION);
+        assert_eq!(
+            runtime.helper_entries_len as usize,
+            dreamvm_native_code::NativeHelper::COUNT
+        );
+        assert_eq!(
+            runtime.helper_entries,
+            crate::shims::runtime_helper_bindings().as_ptr()
+        );
         assert_eq!(code.header.kind(), AbiKind::CODE_CTX);
         assert_eq!(code.header.layout(), AbiLayout::of::<JitCodeCtx>());
         assert_eq!(code.runtime, std::ptr::from_ref(runtime.as_ref()));
@@ -551,6 +576,11 @@ mod tests {
         assert_eq!(code.materials_len, 0);
         assert_eq!(code.local_contexts_len, 0);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, header), 0);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, epoch_addr), 24);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, helper_version), 32);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, helper_entries_len), 36);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, helper_entries), 40);
+        assert_eq!(std::mem::size_of::<JitRuntimeCtx>(), 48);
         assert_eq!(std::mem::offset_of!(JitCodeCtx, header), 0);
         assert_eq!(std::mem::offset_of!(JitFrame, header), 0);
         let frame_header = JitFrame::abi_header();

@@ -85,11 +85,15 @@ guessed ahead of that audit.
 
 ### Stable helper identity, not Rust symbol names
 
-Generated code imports runtime operations by a stable `HelperOrdinal` and
+Generated code selects runtime operations by a stable `HelperOrdinal` and
 `HelperSignatureId`. The ordinal names one ABI operation; the signature ID
-names its complete calling convention and value layout. The runtime will bind
+names its complete calling convention and value layout. The runtime binds
 them through a versioned table reachable from `RuntimeCtx`, and generated code
-will call indirectly.
+calls indirectly. The initial catalog is version 1.0 with 69 explicit semantic
+ordinals and one complete five-word-to-one-word signature ID. Runtime binding
+rejects a mismatched version, short table, wrong dense ordinal, wrong signature,
+or null address before publishing a code context; the hot call path only loads
+the prevalidated address.
 
 The existing JIT shim names are implementation details and do not become the
 artifact ABI. Cranelift-generated libcalls must be explicitly allowlisted and
@@ -219,9 +223,8 @@ and deployment material. Until then, those files are deliberately unchanged.
 2. Make Cranelift emission generic over `cranelift_module::Module` while
    leaving JIT finalization and pointer extraction in a JIT adapter.
 3. Replace embedded literals, table addresses, epochs, dispatch slots, and
-   helper addresses with `CodeCtx`-relative identities; make runtime JIT keys
-   generation-specific. Literal/table/runtime allocation addresses are now
-   removed; stable helper identities remain.
+   helper addresses with context-relative identities; make runtime JIT keys
+   generation-specific. This step is implemented.
 4. Add deterministic `cranelift-object` emission and object/manifest
    inspection tests.
 5. Link and retain artifacts through generated `dreamvm build` crates.
@@ -259,16 +262,21 @@ The address-removal audit for step 3 is now exact:
   through the direct code-context argument, with deterministic slot ordinals
   and owner-retained epochs/slots. This proves rebinding without freezing the
   private JIT context fields as a public Rust layout;
-- shim imports use implementation symbol names whose `JITBuilder` bindings are
-  process-local Rust function addresses, rather than stable helper ordinals
-  reached through `RuntimeCtx`;
+- all generated runtime calls, including the specialized list-filter path, use
+  the explicit 69-operation helper catalog. `JitRuntimeCtx` points at a
+  process-lifetime table validated once at binding construction; generated
+  code loads the prevalidated address by ordinal and calls indirectly. Private
+  shim symbols and helper addresses do not enter Cranelift imports or text;
+  structural tests audit every catalog operation and reject a symbol-import
+  route. The unused process-exit timeout shim is explicitly excluded;
 - the private `JitFrame`, `JitCodeCtx`, and `JitRuntimeCtx` layouts are
   ABI-headed; binding construction validates reusable contexts and invocation
   uses the opaque `NativeFrame`/`CodeCtx` entry pair directly. Call-scoped BIF,
   module, unwind, continuation, and process services live in the frame rather
   than a reusable context. The material/local-callee table extension is native
-  ABI 1.1: its full layout satisfies an older 1.0 prefix requirement, while new
-  code rejects a 1.0 or truncated context; and
+  ABI 1.1, and the helper table advances it to 1.2: the full layout satisfies an
+  older compatible prefix requirement, while new code rejects an older or
+  truncated context; and
 - same-module call-outs can retain `FuncId`s from earlier JIT batches in one
   long-lived module namespace. Their direct text relocations are paired with
   the callee's exact context through deterministic binding tables. Two-phase
@@ -282,11 +290,11 @@ are declared together. The two remaining cross-batch local edges are the S3d
 native callee compiled before its head and a recursion SCC's non-member native
 call-out compiled before the SCC. Object emission must explicitly choose
 whether those edges close inside one per-module object or become deterministic
-manifest imports. No object backend is added until that graph and the remaining
-helper bindings are real.
+manifest imports. No object backend is added until those two earlier-batch
+edges have an explicit object symbol-graph decision.
 
-Those are blockers to reusable objects, not reasons to add an object backend
-before the contexts and symbol graph exist.
+Those edges are blockers to reusable objects, not reasons to add an object
+backend before the symbol graph exists.
 
 ## Consequences
 

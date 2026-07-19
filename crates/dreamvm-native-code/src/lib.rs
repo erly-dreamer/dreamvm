@@ -45,6 +45,7 @@
 
 mod abi;
 mod artifact;
+mod helper;
 mod registration;
 mod symbol;
 mod target;
@@ -58,6 +59,10 @@ pub use artifact::{
     ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions,
     CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey,
     RuntimeIdentity,
+};
+pub use helper::{
+    FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
+    RuntimeHelperBinding, UnknownHelperOrdinal, validate_runtime_helper_table,
 };
 pub use registration::{ArtifactEntryOrdinal, StaticArtifactRegistration, StaticEntryDescriptor};
 pub use symbol::{

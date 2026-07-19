@@ -7,10 +7,10 @@ pub const ABI_MAGIC: [u8; 8] = *b"DREAMABI";
 
 /// Current native ABI version.
 ///
-/// Version 1.1 adds the materialization and local-callee context tables to the
-/// size-negotiated `CodeCtx` prefix. A 1.1 provider can satisfy a 1.0 consumer;
-/// a 1.0 provider cannot satisfy code requiring the larger 1.1 layout.
-pub const NATIVE_ABI_VERSION: AbiVersion = AbiVersion::new(1, 1);
+/// Version 1.2 adds the validated runtime-helper table to the size-negotiated
+/// `RuntimeCtx` prefix. A newer provider can satisfy an older prefix consumer;
+/// an older provider cannot satisfy code requiring the larger layout.
+pub const NATIVE_ABI_VERSION: AbiVersion = AbiVersion::new(1, 2);
 
 /// Identifies which opaque layout follows an [`AbiHeader`].
 #[repr(transparent)]

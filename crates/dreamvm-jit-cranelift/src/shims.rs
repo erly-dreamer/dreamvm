@@ -1,8 +1,8 @@
 //! Shim functions called from JIT-compiled code.
 //!
 //! Each shim receives a `*mut JitFrame` (plus context and arguments) and
-//! implements one BEAM-level operation. Shims are registered as symbols in
-//! the `JITBuilder` so Cranelift can resolve them at link time.
+//! implements one BEAM-level operation. Generated code reaches the selected
+//! implementations through the validated runtime-helper table.
 //!
 //! ## Feature gating (ADR 0009 section 4)
 //!
@@ -748,6 +748,10 @@ mod shims_impl {
     ///
     /// `packed` stores `(resume_ip << 32) | y_len`; `timeout_ip` is the
     /// module-level timeout instruction and `timeout_ms` is relative.
+    // This implementation is retained for the interpreted process-exit shape,
+    // but no generated instruction can select it yet; the helper-catalog audit
+    // proves that it stays outside the native ABI.
+    #[allow(dead_code)]
     pub extern "C" fn shim_process_exit_wait_timeout(
         frame: *mut JitFrame,
         _code_ctx: u64,
@@ -3037,6 +3041,7 @@ mod shims_safe {
 
     macro_rules! safe_stub {
         ($name:ident) => {
+            #[allow(dead_code)]
             pub extern "C" fn $name(
                 _frame: *mut JitFrame,
                 _ctx: u64,
@@ -3129,6 +3134,7 @@ mod shims_safe {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "unsafe-jit")]
+#[allow(unused_imports)]
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
@@ -3176,6 +3182,7 @@ pub use shims_impl::{
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
+#[allow(unused_imports)]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
@@ -3222,6 +3229,105 @@ pub use shims_safe::{
     shim_typed_current_spill_impl as shim_typed_current_spill,
 };
 
+/// Process-lifetime helper implementations in stable catalog order.
+///
+/// The `OnceLock` makes the process-local address projection explicit: the
+/// table is built once from the selected real-or-stub functions and then
+/// borrowed by every runtime context for the rest of the process. Binding
+/// construction validates the complete table before publishing a context.
+pub(crate) fn runtime_helper_bindings() -> &'static [dreamvm_native_code::RuntimeHelperBinding] {
+    use std::sync::OnceLock;
+
+    use dreamvm_native_code::{NativeHelper, RuntimeHelperBinding};
+
+    static TABLE: OnceLock<Box<[RuntimeHelperBinding]>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let entries: Box<[RuntimeHelperBinding]> = NativeHelper::ALL
+                .into_iter()
+                .map(|helper| RuntimeHelperBinding::new(helper, helper_address(helper)))
+                .collect();
+            entries
+        })
+        .as_ref()
+}
+
+fn helper_address(helper: dreamvm_native_code::NativeHelper) -> usize {
+    use dreamvm_native_code::NativeHelper;
+
+    match helper {
+        NativeHelper::MoveXX => shim_move_x_x as *const () as usize,
+        NativeHelper::MoveLiteralX => shim_move_lit_x as *const () as usize,
+        NativeHelper::MoveXY => shim_move_x_y as *const () as usize,
+        NativeHelper::MoveYX => shim_move_y_x as *const () as usize,
+        NativeHelper::MoveLiteralY => shim_move_lit_y as *const () as usize,
+        NativeHelper::Allocate => shim_allocate as *const () as usize,
+        NativeHelper::Deallocate => shim_deallocate as *const () as usize,
+        NativeHelper::HeapNeed => shim_heap_need as *const () as usize,
+        NativeHelper::AppendCallExt => shim_append_call_ext as *const () as usize,
+        NativeHelper::AppendNilRhsCachedX => shim_append_nil_rhs_cached_x as *const () as usize,
+        NativeHelper::AppendNilRhsX => shim_append_nil_rhs_x as *const () as usize,
+        NativeHelper::Bif2 => shim_bif2 as *const () as usize,
+        NativeHelper::Bif1 => shim_bif1 as *const () as usize,
+        NativeHelper::BsStartMatch => shim_bs_start_match as *const () as usize,
+        NativeHelper::BsMatch => shim_bs_match as *const () as usize,
+        NativeHelper::BsGetBinary2 => shim_bs_get_binary2 as *const () as usize,
+        NativeHelper::IsEqExact => shim_is_eq_exact as *const () as usize,
+        NativeHelper::IsGe => shim_is_ge as *const () as usize,
+        NativeHelper::IsLt => shim_is_lt as *const () as usize,
+        NativeHelper::IsInteger => shim_is_integer as *const () as usize,
+        NativeHelper::IsAtom => shim_is_atom as *const () as usize,
+        NativeHelper::IsPid => shim_is_pid as *const () as usize,
+        NativeHelper::IsNil => shim_is_nil as *const () as usize,
+        NativeHelper::IsList => shim_is_list as *const () as usize,
+        NativeHelper::IsNonemptyList => shim_is_nonempty_list as *const () as usize,
+        NativeHelper::IsTuple => shim_is_tuple as *const () as usize,
+        NativeHelper::IsMap => shim_is_map as *const () as usize,
+        NativeHelper::IsFloat => shim_is_float as *const () as usize,
+        NativeHelper::IsNumber => shim_is_number as *const () as usize,
+        NativeHelper::IsBinary => shim_is_binary as *const () as usize,
+        NativeHelper::IsReference => shim_is_reference as *const () as usize,
+        NativeHelper::IsPort => shim_is_port as *const () as usize,
+        NativeHelper::IsFunction => shim_is_function as *const () as usize,
+        NativeHelper::IsFunction2 => shim_is_function2 as *const () as usize,
+        NativeHelper::IsBoolean => shim_is_boolean as *const () as usize,
+        NativeHelper::IsBitstring => shim_is_bitstring as *const () as usize,
+        NativeHelper::TestArity => shim_test_arity as *const () as usize,
+        NativeHelper::IsTaggedTuple => shim_is_tagged_tuple as *const () as usize,
+        NativeHelper::SelectTupleArity => shim_select_tuple_arity as *const () as usize,
+        NativeHelper::SelectVal => shim_select_val as *const () as usize,
+        NativeHelper::GetTupleElement => shim_get_tuple_element as *const () as usize,
+        NativeHelper::GetHd => shim_get_hd as *const () as usize,
+        NativeHelper::GetTl => shim_get_tl as *const () as usize,
+        NativeHelper::GetList => shim_get_list as *const () as usize,
+        NativeHelper::GetMapElements => shim_get_map_elements as *const () as usize,
+        NativeHelper::HasMapFields => shim_has_map_fields as *const () as usize,
+        NativeHelper::IsAnyNativeRecord => shim_is_any_native_record as *const () as usize,
+        NativeHelper::IsNativeRecord => shim_is_native_record as *const () as usize,
+        NativeHelper::GetRecordElements => shim_get_record_elements as *const () as usize,
+        NativeHelper::IsRecordAccessible => shim_is_record_accessible as *const () as usize,
+        NativeHelper::GetRecordField => shim_get_record_field as *const () as usize,
+        NativeHelper::PutList => shim_put_list as *const () as usize,
+        NativeHelper::PutMapAssoc => shim_put_map_assoc as *const () as usize,
+        NativeHelper::PutMapExact => shim_put_map_exact as *const () as usize,
+        NativeHelper::PutRecord => shim_put_record as *const () as usize,
+        NativeHelper::PutTuple => shim_put_tuple as *const () as usize,
+        NativeHelper::StoreBool => shim_store_bool as *const () as usize,
+        NativeHelper::StoreInt => shim_store_int as *const () as usize,
+        NativeHelper::FilterRemNeZero => shim_filter_rem_ne_zero as *const () as usize,
+        NativeHelper::SpillFrame => shim_spill_frame as *const () as usize,
+        NativeHelper::TypedCurrentSpill => shim_typed_current_spill as *const () as usize,
+        NativeHelper::RawTailUnwind => shim_raw_tail_unwind as *const () as usize,
+        NativeHelper::ProcessExitContinue => shim_process_exit_continue as *const () as usize,
+        NativeHelper::ProcessExitWait => shim_process_exit_wait as *const () as usize,
+        NativeHelper::ProcessLoopRecPeek => shim_process_loop_rec_peek as *const () as usize,
+        NativeHelper::ProcessLoopRecEnd => shim_process_loop_rec_end as *const () as usize,
+        NativeHelper::ProcessSend => shim_process_send as *const () as usize,
+        NativeHelper::ProcessRemoveMessage => shim_process_remove_message as *const () as usize,
+        NativeHelper::ProcessWaitDrain => shim_process_wait_drain as *const () as usize,
+    }
+}
+
 #[cfg(all(test, feature = "unsafe-jit"))]
 mod tests {
     use std::ptr;
@@ -3234,9 +3340,16 @@ mod tests {
     };
 
     use super::{
-        shim_bif1, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool,
-        shim_store_int,
+        runtime_helper_bindings, shim_bif1, shim_filter_rem_ne_zero,
+        shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
     };
+
+    #[test]
+    fn runtime_catalog_excludes_the_unused_wait_timeout_shim() {
+        assert!(runtime_helper_bindings().iter().all(|binding| {
+            binding.address() != shim_process_exit_wait_timeout as *const () as usize
+        }));
+    }
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {

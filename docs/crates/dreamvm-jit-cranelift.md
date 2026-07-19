@@ -262,7 +262,7 @@ without that feature, `run_or_interpret` remains a safe interpreter path. The
 workspace's normal CLI feature set enables JIT execution, while an
 interpreter-only CLI build remains supported and tested.
 
-Cranelift construction and symbol registration use safe APIs. Generated code
+Cranelift construction and runtime binding use safe APIs. Generated code
 is placed in one contiguous arena reservation per compiler, sized under
 PC-rel32 reach, so colocated JIT-to-JIT calls cannot produce the relocation
 overflow that cranelift's finalize pass turns into a panic; host shim and
@@ -277,8 +277,8 @@ module in a partial state.
 
 Cranelift declaration, definition, wrapper construction, and instruction
 lowering are generic over `cranelift_module::Module`. The active adapter remains
-strictly JIT-only: it creates the `JITBuilder`, registers process-local shim
-addresses, owns arena memory, finalizes definitions behind the panic/poison
+strictly JIT-only: it creates the `JITBuilder`, binds the process-lifetime
+runtime-helper table, owns arena memory, finalizes definitions behind the panic/poison
 boundary, extracts executable pointers, publishes dispatch entries, and (under
 `unsafe-jit`) invokes generated code. No object backend or AOT product is
 present.
@@ -305,11 +305,16 @@ from a parallel deterministic binding table. SCC binding groups allocate all
 contexts before resolving those links, avoiding ownership cycles; wrappers and
 shared/fused resume bodies retain the exact store they execute against.
 
-This additive, size-negotiated `CodeCtx` extension bumps the shared native ABI
-from 1.0 to 1.1. A full 1.1 context satisfies an older prefix-only 1.0 consumer;
-new code rejects a 1.0 or truncated context. Shim imports still name
-process-local Rust implementation symbols. Those helper inputs must move behind
-stable runtime identities before an `ObjectModule` adapter is valid.
+The additive material/local-context and helper-table extensions advance the
+shared native ABI from 1.0 through 1.2. A full 1.2 context satisfies an older
+compatible prefix consumer; new code rejects an older or truncated context.
+Generated helper calls load one of 69 explicitly ordered bindings from
+`JitRuntimeCtx` and call it indirectly. Binding construction validates catalog
+version, length, ordinal, signature, and non-null address once; no helper
+bounds or signature check occurs in the generated hot path. Private shim names
+and Rust function addresses no longer enter Cranelift imports or reusable text.
+The unused process-exit timeout shim remains private and is deliberately absent
+from the catalog.
 
 Local native declarations now have a backend-neutral identity: the complete
 artifact-key digest namespaces a BEAM entry label plus typed definition role,

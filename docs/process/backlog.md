@@ -634,7 +634,11 @@ flake means the isolation is incomplete.
   deterministic binding tables; two-phase SCC groups cover member cycles,
   wrappers, fused bodies, and resumed bodies without ownership cycles. The
   size-negotiated context addition advances the native ABI from 1.0 to 1.1.
-  Next, replace process-local helper imports with stable runtime identities.
+  Stable runtime-helper binding advances it to 1.2: 69 explicit semantic
+  ordinals resolve through a process-lifetime table validated once at context
+  construction, while generated calls load and invoke the selected address
+  indirectly. Private helper symbols and addresses no longer enter imports or
+  reusable text.
   Deterministic artifact-local symbols now use the exact artifact digest,
   entry label, and typed role; the JIT keeps a separate reload namespace. Close
   the two remaining earlier-batch
