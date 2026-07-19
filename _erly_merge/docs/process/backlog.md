@@ -26,6 +26,60 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
+### dreamvm-driven (cross-repo)
+
+Items surfaced from the dreamvm workspace docs (`docs/decisions/0035-pluggable-distribution-transport.md`,
+`docs/process/backlog.md` "Erly consumption", `docs/perf/experiments/dist-io-uring.md`,
+`docs/design/remaining-perf-rigs.md`). Each is implemented erly-first
+then consumed dreamvm-side; see the per-crate scope-doc Deferred
+entries for implementation detail.
+
+- **ADR 0035 (pluggable transport trait).** dreamvm ADR 0035
+  (proposed; needs cross-repo sign-off) recommends Option B:
+  generalise `erly-erldist-tokio::DistConnection` (and the TLS
+  sibling's `TlsDistConnection`) over
+  `AsyncRead + AsyncWrite + Unpin + Send` rather than the concrete
+  `TcpStream` / `TlsStream<TcpStream>` they currently hard-wire.
+  Unlocks dreamvm's in-memory transport (testing-experience pillar
+  4 prerequisite), byte-level fault injection, and mTLS variants;
+  lets dreamvm's `DistTransport` enum collapse to one generic
+  parameter; writes the I/O driver once (in erly) rather than
+  twice. dreamvm accepts ADR 0035 in lockstep when this lands.
+  Detail: `docs/crates/erly-erldist-tokio.md` Deferred (mirror
+  entry in `docs/crates/erly-erldist-tls-tokio.md`).
+
+- **`erly-rpc-tokio::AsyncClient` lacks an `erpc` method.**
+  `erly-rpc` (sans-io codec) already implements `Rpc::erpc_call` /
+  `Rpc::erpc_cast` via the modern `spawn_request` path; the async
+  driver tier surfaces only the legacy rex `run_rpc`. dreamvm's
+  `dist_storm` rig wanted to drive an `erpc` method against a DREAM
+  daemon responder but couldn't, forcing it to use a C-BEAM `erl`
+  baseline instead. Add `AsyncClient::erpc_call(_with_options)` /
+  `erpc_cast` (and matching `DriverCmd::IssueErpcCall` /
+  `IssueErpcCast` arms) that delegate to the codec's existing
+  erpc paths. Detail: `docs/crates/erly-rpc-tokio.md` Deferred.
+
+- **`net_kernel:dflag_unicode_io/1`.** dreamvm backlog routes this
+  to `erly-net-kernel-tokio` when a distribution consumer needs
+  it. Shipped: `encode_dflag_unicode_io_call` / `parse_dflag_unicode_io_reply`
+  in `erly-net-kernel` plus thin wrappers on the `-blocking` and `-tokio`
+  siblings. Detail: `docs/crates/erly-net-kernel.md`.
+
+- **io_uring socket backend for `erly-erldist-tokio`.** dreamvm
+  perf experiments attribute the residual small-message RTT
+  (~1.15-1.46x of C-BEAM, host-noise-dominated) to per-round-trip
+  syscall + async-task-wakeup overhead, not CPU work; the
+  zero-copy predecessor branch already showed near-bar. io_uring
+  batches submission-queue socket I/O, collapsing the per-RTT
+  read+write syscall pair. Build behind a Linux-only Cargo feature
+  flag (default off); wire bytes must be byte-identical (the ETF
+  round-trip oracle + live-node test gate it). ADR 0009 governs
+  the unsafe surface: per-crate feature gate, default-off, and a
+  >=20% improvement criterion on the RTT workload. Detail:
+  `docs/crates/erly-erldist-tokio.md` Deferred.
+
+### Other cross-cutting
+
 - **`erly-erldist-tls-tokio` API parity fills (from the dreamvm
   audit).** Two additive helpers the plaintext dist tier already
   has but the TLS tier lacks, forcing dreamvm to hand-roll around

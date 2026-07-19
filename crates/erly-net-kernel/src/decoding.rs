@@ -6,6 +6,8 @@
 //! - [`parse_get_net_ticktime_reply`]: decodes the `get_net_ticktime/0`
 //!   integer / tuple / atom reply.
 //! - [`parse_allowed_reply`]: decodes the `allowed/0` `{ok, [node()]}` / `ignored` reply.
+//! - [`parse_dflag_unicode_io_reply`]: decodes the `dflag_unicode_io/1`
+//!   boolean reply.
 //! - [`parse_set_net_ticktime_reply`]: decodes the `set_net_ticktime/1,2`
 //!   atom / tuple reply.
 //! - [`parse_allow_reply`]: decodes the `allow/1` `ok` / `error` / `ignored`
@@ -405,6 +407,55 @@ pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNode
     }
 
     Ok(AllowedNodes::Restricted(atoms))
+}
+
+// ---------------------------------------------------------------------------
+// dflag_unicode_io
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `net_kernel:dflag_unicode_io/1`.
+///
+/// OTP's `dflag_unicode_io/1` is a C-implemented BIF
+/// (`erts/emulator/beam/dist.c` lines 6669-6685) that returns the bare
+/// atoms `true` or `false`: `true` when the pid's originating node is
+/// the local node or the dist channel to it negotiated
+/// `DFLAG_UNICODE_IO` (`0x1000`, `erts/emulator/beam/dist.h` line 42),
+/// `false` otherwise.
+///
+/// Unlike the gen_server-backed queries in this codec, this BIF does
+/// not route through `request/1` / `retry_request_maybe/1`, so the bare
+/// atom `ignored` is not part of its documented reply shape. If a future
+/// OTP build were to return `ignored`, the decoder surfaces it as
+/// [`NetKernelError::UnexpectedReply`] rather than coercing it to a
+/// boolean: a sentinel that the BIF does not produce today is a wire
+/// shape mismatch, not a "no unicode io" answer (see the
+/// "Coercing malformed input at a format boundary" pitfall in
+/// `AGENTS.md`).
+///
+/// A non-pid argument raises `badarg` on the peer; over RPC that surfaces
+/// as a `{badrpc, {'EXIT', badarg}}` envelope, which this decoder lifts
+/// into [`NetKernelError::BadRpc`] via the standard `is_badrpc` first check.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1` spec
+/// line 233; C BIF in `erts/emulator/beam/dist.c` lines 6669-6685.
+pub fn parse_dflag_unicode_io_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<bool, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(a) if a.as_str() == "true" => Ok(true),
+        Term::Atom(a) if a.as_str() == "false" => Ok(false),
+        other => Err(NetKernelError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------

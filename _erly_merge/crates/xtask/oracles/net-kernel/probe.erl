@@ -4,7 +4,8 @@
 %%                          differential oracle.
 %%
 %% Pins the four `net_kernel` query BIF decoders (`nodename/0`,
-%% `get_state/0`, `get_net_ticktime/0`, `allowed/0`) and the two
+%% `get_state/0`, `get_net_ticktime/0`, `allowed/0`), the pid-argument
+%% query BIF decoder (`dflag_unicode_io/1`), and the two
 %% mutation BIF decoders (`set_net_ticktime/1,2`, `allow/1`) against
 %% the real OTP runtime.
 %%
@@ -35,7 +36,7 @@
 %% Input TSV format (one line per scenario):
 %%   description -- human-readable label, echoed back in the oracle
 %%   bif         -- one of: nodename | get_state | get_net_ticktime | allowed
-%%                    | set_net_ticktime | allow
+%%                    | dflag_unicode_io | set_net_ticktime | allow
 %%   peer        -- one of: dist_peer | nodist_peer
 %%   extra       -- bif-specific, see build_args/2:
 %%                    allowed_restricted     (allowed) sets up a restriction first
@@ -108,6 +109,20 @@ run_scenario(DistPeerNode, NodistPeer, Line) ->
 %% ---------------------------------------------------------------------------
 %% invoke/5 -- dispatch on (bif, peer, extra)
 %% ---------------------------------------------------------------------------
+
+%% dflag_unicode_io/1 takes a pid argument. We pass a peer-local pid
+%% (whereis(kernel_sup) on the distributed peer, or whereis(init) on
+%% the non-distributed peer, where kernel_sup is not running). The BIF
+%% evaluates the local-pid branch in pid_dist_entry and returns `true`
+%% unconditionally (erts/emulator/beam/dist.c:6678-6680). The peer-local
+%% pid is fetched via a setup round trip; `Extra` is unused.
+invoke(DistPeerNode, _NodistPeer, "dflag_unicode_io", "dist_peer", _Extra) ->
+    Pid = rpc:call(DistPeerNode, erlang, whereis, [kernel_sup]),
+    rpc:call(DistPeerNode, net_kernel, dflag_unicode_io, [Pid]);
+
+invoke(_DistPeerNode, NodistPeer, "dflag_unicode_io", "nodist_peer", _Extra) ->
+    Pid = peer:call(NodistPeer, erlang, whereis, [init]),
+    peer:call(NodistPeer, net_kernel, dflag_unicode_io, [Pid]);
 
 invoke(DistPeerNode, _NodistPeer, Bif, "dist_peer", Extra) ->
     maybe_setup_allowed(DistPeerNode, Extra),

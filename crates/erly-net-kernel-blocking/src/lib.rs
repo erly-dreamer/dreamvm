@@ -95,10 +95,11 @@ pub use error::NetKernelClientError;
 // do not need a second dep just to name the codec types.
 pub use erly_net_kernel::{
     Active, AllowOutcome, AllowedNodes, Deliver, DistState, InetOpt, Linger, Mode, NameDomain,
-    NameType, NetKernelError, NetTicktime, NetTicktimeChange, NodeName, Packet, RpcEnvelope,
+    NameType, NetKernelError, NetTicktime, NetTicktimeChange, NodeName, Packet, Pid, RpcEnvelope,
     SendTimeout, SetoptsOutcome, StartedKind, TermDescription, encode_allow_call,
-    encode_allowed_call, encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
-    encode_set_net_ticktime_call, encode_setopts_call, parse_allow_reply, parse_allowed_reply,
+    encode_allowed_call, encode_dflag_unicode_io_call, encode_get_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
+    parse_allow_reply, parse_allowed_reply, parse_dflag_unicode_io_reply,
     parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
     parse_set_net_ticktime_reply, parse_setopts_reply,
 };

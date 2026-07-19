@@ -8,7 +8,8 @@
 //! - `reply_hex` -- `term_to_binary` hex of the raw reply (rpc:call result
 //!   for the distributed peer; peer:call result for the non-distributed peer).
 //! - `bif`       -- which decoder to invoke: `nodename` | `get_state` |
-//!   `get_net_ticktime` | `allowed` | `set_net_ticktime` | `allow`.
+//!   `get_net_ticktime` | `allowed` | `dflag_unicode_io` | `set_net_ticktime`
+//!   | `allow`.
 //! - `peer`      -- which peer was used: `dist_peer` | `nodist_peer`.
 //! - `extra`     -- optional setup / argument descriptor: `allowed_restricted`
 //!   | `"T:TP"` (set_net_ticktime seconds:transition_period) | `invalid`
@@ -16,8 +17,10 @@
 //!
 //! The probe starts one distributed peer (longnames, 127.0.0.1) and one
 //! non-distributed peer (net_kernel not running). The non-distributed peer
-//! exercises the `ignored` sentinel path for all three BIFs that can return
-//! it. The distributed peer exercises the normal reply shapes.
+//! exercises the `ignored` sentinel path for all gen_server-backed BIFs
+//! that can return it; `dflag_unicode_io/1` is a C BIF that does not
+//! produce that sentinel. The distributed peer exercises the normal
+//! reply shapes.
 //!
 //! Design note: assertions pin TYPED SHAPE rather than exact wire values.
 //! The `get_state` map contains the environment-specific node name; the test
@@ -31,6 +34,15 @@
 //! rpc:call. The shortnames path is covered by the hand-built decoding unit
 //! tests in `tests/decoding.rs` via constructed Term values.
 //!
+//! `dflag_unicode_io/1` coverage: the probe passes a peer-local pid
+//! (`whereis(kernel_sup)` on the distributed peer, `whereis(init)` on the
+//! non-distributed peer) so the BIF's local-pid short-circuit fires and
+//! returns `true`. The `false` arm is not exercised by this oracle -- doing
+//! so would require a peer connected to a node that did not negotiate
+//! `DFLAG_UNICODE_IO`, which is not practical to provision against modern
+//! OTP peers (the flag is in the default set). The `false` and `ignored`
+//! decoder paths are covered by the hand-built decoding unit tests.
+//!
 //! Test runs by default -- committed bytes need no live OTP at test time.
 //!
 //! See ADR 0008 for the oracle discipline.
@@ -38,8 +50,9 @@
 use erly_etf::{Term, decode_with_prefix};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply,
-    parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply,
+    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_dflag_unicode_io_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/net_kernel_oracle.toml");
@@ -102,6 +115,7 @@ fn net_kernel_decoders_match_otp() {
             "get_state" => assert_get_state(entry, reply),
             "get_net_ticktime" => assert_get_net_ticktime(entry, reply),
             "allowed" => assert_allowed(entry, reply),
+            "dflag_unicode_io" => assert_dflag_unicode_io(entry, reply),
             "set_net_ticktime" => assert_set_net_ticktime(entry, reply),
             "allow" => assert_allow(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
@@ -305,6 +319,36 @@ fn assert_allowed(entry: &Entry, reply: Term) {
             "{}: unexpected (peer, extra) combination: ({peer:?}, {extra:?})",
             entry.description
         ),
+    }
+}
+
+/// `net_kernel:dflag_unicode_io/1` -- `true` when the pid's dist entry
+/// is the local node (which is the case for a peer-local pid) or has
+/// `DFLAG_UNICODE_IO` set on its connection; `false` otherwise. The probe
+/// passes a peer-local pid so the BIF's local-pid short-circuit fires
+/// (`erts/emulator/beam/dist.c:6678-6680`); both dist_peer and
+/// nodist_peer scenarios therefore surface `true`. The `false` and
+/// `ignored` decoder paths are covered by the hand-built decoding unit
+/// tests in `tests/decoding.rs` (the probe cannot exercise `false` --
+/// DFLAG_UNICODE_IO is in the default flag set every modern OTP peer
+/// negotiates, and `ignored` is not produced by this C BIF).
+fn assert_dflag_unicode_io(entry: &Entry, reply: Term) {
+    let result = parse_dflag_unicode_io_reply(reply, "net_kernel:dflag_unicode_io/1")
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: parse_dflag_unicode_io_reply failed: {e:?}",
+                entry.description
+            )
+        });
+    match entry.peer.as_str() {
+        "dist_peer" | "nodist_peer" => {
+            assert!(
+                result,
+                "{}: expected true for a peer-local pid, got {result}",
+                entry.description
+            );
+        }
+        other => panic!("{}: unknown peer type: {other:?}", entry.description),
     }
 }
 

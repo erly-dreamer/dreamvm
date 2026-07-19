@@ -36,6 +36,9 @@
 //! - `get_state/0` returns a map describing how distribution was started.
 //! - `get_net_ticktime/0` returns the current net tick time in seconds.
 //! - `allowed/0` returns the list of explicitly allowed node names.
+//! - `dflag_unicode_io/1` returns whether the connection to a pid's
+//!   node negotiated `DFLAG_UNICODE_IO` (a C-implemented BIF, not a
+//!   gen_server call).
 //!
 //! Three mutation BIFs are also covered:
 //!
@@ -58,12 +61,15 @@
 //! - [`encode_nodename_call`], [`encode_get_state_call`],
 //!   [`encode_get_net_ticktime_call`], [`encode_allowed_call`] (all
 //!   zero-arity queries).
+//! - [`encode_dflag_unicode_io_call`] (pid-argument query: whether the
+//!   connection to a pid's node negotiated `DFLAG_UNICODE_IO`).
 //! - [`encode_set_net_ticktime_call`], [`encode_allow_call`],
 //!   [`encode_setopts_call`] (mutations).
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_nodename_reply`], [`parse_get_state_reply`],
 //!   [`parse_get_net_ticktime_reply`], [`parse_allowed_reply`].
+//! - [`parse_dflag_unicode_io_reply`] (returns `bool`).
 //! - [`parse_set_net_ticktime_reply`], [`parse_allow_reply`],
 //!   [`parse_setopts_reply`].
 //!
@@ -100,12 +106,14 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
-    parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
+    parse_allow_reply, parse_allowed_reply, parse_dflag_unicode_io_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
+    RpcEnvelope, encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
+    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_set_net_ticktime_call, encode_setopts_call,
 };
 pub use error::{NetKernelError, TermDescription};
 pub use types::{
@@ -117,3 +125,9 @@ pub use types::{
 // option model without adding `erly-inet-opts` as a direct dep. The
 // `net_kernel:setopts/2` codec (`encode_setopts_call`) takes `&[InetOpt]`.
 pub use erly_inet_opts::{Active, Deliver, InetOpt, Linger, Mode, Packet, SendTimeout};
+
+// Re-export `Pid` from `erly-symbols` so callers of
+// `encode_dflag_unicode_io_call` can name its argument type without adding
+// `erly-symbols` as a direct dep. The `net_kernel:dflag_unicode_io/1` codec
+// takes a `Pid`.
+pub use erly_symbols::Pid;

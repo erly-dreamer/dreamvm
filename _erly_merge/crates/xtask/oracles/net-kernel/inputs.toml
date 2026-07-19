@@ -2,8 +2,9 @@
 #
 # Each [[input]] covers one distinct reply-shape category (or
 # behavioural guarantee) from the four net_kernel query BIFs
-# (nodename/0, get_state/0, get_net_ticktime/0, allowed/0) or the
-# two mutation BIFs (set_net_ticktime/1,2, allow/1).
+# (nodename/0, get_state/0, get_net_ticktime/0, allowed/0), the
+# pid-argument query BIF (dflag_unicode_io/1), or the two mutation
+# BIFs (set_net_ticktime/1,2, allow/1).
 #
 # The probe starts two kinds of OTP peers:
 #
@@ -12,9 +13,9 @@
 #                 rpc:call/4. (The probe itself runs as a longnames node
 #                 so only longnames peers are reachable via rpc:call.)
 #   NodistPeer -- a non-distributed peer (no -name/-sname). The net_kernel
-#                 gen_server is not running; BIFs return the `ignored`
-#                 sentinel. Calls are made via peer:call/4 (the peer
-#                 module's own channel, not distribution).
+#                 gen_server is not running; gen_server-backed BIFs return
+#                 the `ignored` sentinel. Calls are made via peer:call/4
+#                 (the peer module's own channel, not distribution).
 #
 # Note on shortnames: the probe controller must start as longnames to
 # reach the distributed peer via rpc:call; a shortnames peer is
@@ -31,6 +32,7 @@
 #                    get_state          net_kernel:get_state/0
 #                    get_net_ticktime   net_kernel:get_net_ticktime/0
 #                    allowed            net_kernel:allowed/0
+#                    dflag_unicode_io   net_kernel:dflag_unicode_io/1
 #                    set_net_ticktime   net_kernel:set_net_ticktime/2
 #                    allow              net_kernel:allow/1
 #   peer        -- one of:
@@ -51,6 +53,18 @@
 # synchronous escript run). The allow block's `ok` scenario uses the
 # empty-list no-op form (order-independent; see net_kernel.erl doc lines
 # 259) so it is unaffected by the earlier allowed_restricted setup call.
+#
+# dflag_unicode_io coverage note: the BIF is a C-implemented nif
+# (erts/emulator/beam/dist.c:6669-6685) that does not route through
+# `request/1` / `retry_request_maybe/1`, so the `ignored` sentinel is
+# not part of its reply shape. The probe fetches a peer-local pid
+# (whereis(kernel_sup) on the distributed peer, whereis(init) on the
+# non-distributed peer) and passes it to the BIF. With a peer-local pid
+# the BIF's local-pid short-circuit fires (dist.c:6678-6680) and
+# returns `true`; a `false` scenario would require a peer connected to
+# a node that did not negotiate DFLAG_UNICODE_IO, which is not
+# practical to provision in this single-host probe (DFLAG_UNICODE_IO
+# is in the default flag set every modern OTP peer negotiates).
 
 # ---------------------------------------------------------------------------
 # nodename/0
@@ -119,6 +133,28 @@ extra       = "allowed_restricted"
 [[input]]
 description = "allowed returns Ignored when net_kernel not running"
 bif         = "allowed"
+peer        = "nodist_peer"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# dflag_unicode_io/1 -- covers the `true` reply for a peer-local pid.
+# The BIF's local-pid short-circuit (dist.c:6678-6680) fires; the
+# `false` arm is not practical to exercise in a single-host probe
+# (DFLAG_UNICODE_IO is in the default flag set every modern OTP peer
+# negotiates, so a non-unicode-io peer is not provisionable here). The
+# `ignored` sentinel is not produced by this BIF (it is a C BIF, not
+# gen_server-backed). See inputs.toml header for detail.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "dflag_unicode_io returns true for a peer-local pid on the distributed peer"
+bif         = "dflag_unicode_io"
+peer        = "dist_peer"
+extra       = "-"
+
+[[input]]
+description = "dflag_unicode_io returns true for a peer-local pid on the non-distributed peer"
+bif         = "dflag_unicode_io"
 peer        = "nodist_peer"
 extra       = "-"
 

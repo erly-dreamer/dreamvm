@@ -29,8 +29,8 @@ use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime,
     NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind, parse_allow_reply,
-    parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
-    parse_set_net_ticktime_reply, parse_setopts_reply,
+    parse_allowed_reply, parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply,
+    parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 use erly_otp_harness::mock::atom_term;
 use erly_symbols::Atom;
@@ -41,6 +41,7 @@ const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
 const SET_NET_TICKTIME: &str = "net_kernel:set_net_ticktime";
 const ALLOW: &str = "net_kernel:allow";
 const SETOPTS: &str = "net_kernel:setopts";
+const DFLAG_UNICODE_IO: &str = "net_kernel:dflag_unicode_io";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -590,6 +591,60 @@ fn allowed_non_atom_in_node_list_is_unexpected_reply() {
 }
 
 // ===========================================================================
+// dflag_unicode_io
+// ===========================================================================
+
+#[test]
+fn dflag_unicode_io_true_atom_returns_true() {
+    let reply = atom_term("true");
+    let result = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect("dflag_unicode_io");
+    assert!(result, "true atom must decode to bool true");
+}
+
+#[test]
+fn dflag_unicode_io_false_atom_returns_false() {
+    let reply = atom_term("false");
+    let result = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect("dflag_unicode_io");
+    assert!(!result, "false atom must decode to bool false");
+}
+
+#[test]
+fn dflag_unicode_io_ignored_atom_is_unexpected_reply() {
+    // dflag_unicode_io/1 is a C BIF (not gen_server-backed); the bare atom
+    // `ignored` is not part of its documented reply shape. If a future OTP
+    // build returned `ignored`, surfacing it as UnexpectedReply rather than
+    // coercing to bool keeps the decoder from fabricating a typed value
+    // from a sentinel the BIF does not produce today.
+    let reply = atom_term("ignored");
+    let err = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for `ignored`, got {err:?}"
+    );
+}
+
+#[test]
+fn dflag_unicode_io_unknown_atom_is_unexpected_reply() {
+    let reply = atom_term("maybe");
+    let err = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn dflag_unicode_io_non_atom_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let err = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn dflag_unicode_io_tuple_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("extra")]);
+    let err = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+// ===========================================================================
 // get_net_ticktime -- bare zero cases
 // ===========================================================================
 
@@ -875,6 +930,32 @@ fn allowed_badrpc_nodedown_surfaces_bad_rpc() {
 fn allowed_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_allowed_reply(badrpc(reason.clone()), ALLOWED).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn dflag_unicode_io_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_dflag_unicode_io_reply(reply, DFLAG_UNICODE_IO).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:dflag_unicode_io",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn dflag_unicode_io_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_dflag_unicode_io_reply(badrpc(reason.clone()), DFLAG_UNICODE_IO).unwrap_err();
     let NetKernelError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc");
     };

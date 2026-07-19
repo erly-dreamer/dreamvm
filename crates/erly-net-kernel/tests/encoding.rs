@@ -11,9 +11,9 @@
 
 use erly_etf::Term;
 use erly_net_kernel::{
-    Active, InetOpt, RpcEnvelope, encode_allow_call, encode_allowed_call,
-    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
-    encode_set_net_ticktime_call, encode_setopts_call,
+    Active, InetOpt, Pid, RpcEnvelope, encode_allow_call, encode_allowed_call,
+    encode_dflag_unicode_io_call, encode_get_net_ticktime_call, encode_get_state_call,
+    encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
 };
 use erly_symbols::Atom;
 
@@ -112,6 +112,46 @@ fn allowed_label() {
 #[test]
 fn allowed_envelope_is_clone() {
     let env: RpcEnvelope = encode_allowed_call();
+    let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// dflag_unicode_io
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dflag_unicode_io_module_and_function() {
+    let pid = Pid::new(Atom::known("peer@host"), 0, 42, 1);
+    let env = encode_dflag_unicode_io_call(pid);
+    assert_eq!(env.module.as_str(), "net_kernel");
+    assert_eq!(env.function.as_str(), "dflag_unicode_io");
+}
+
+#[test]
+fn dflag_unicode_io_args_is_singleton_pid_list() {
+    let pid = Pid::new(Atom::known("peer@host"), 35, 7, 2);
+    let env = encode_dflag_unicode_io_call(pid.clone());
+    match env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert_eq!(elements[0], Term::Pid(pid));
+            assert_eq!(*tail, Term::Nil);
+        }
+        other => panic!("expected a one-element list, got {other:?}"),
+    }
+}
+
+#[test]
+fn dflag_unicode_io_label() {
+    let pid = Pid::new(Atom::known("peer@host"), 0, 0, 1);
+    let env = encode_dflag_unicode_io_call(pid);
+    assert_eq!(env.label, "net_kernel:dflag_unicode_io");
+}
+
+#[test]
+fn dflag_unicode_io_envelope_is_clone() {
+    let pid = Pid::new(Atom::known("peer@host"), 0, 0, 1);
+    let env: RpcEnvelope = encode_dflag_unicode_io_call(pid);
     let _clone = env.clone();
 }
 

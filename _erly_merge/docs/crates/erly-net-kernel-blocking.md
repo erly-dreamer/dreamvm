@@ -36,13 +36,16 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(NetKernelClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
-- Seven typed methods, one per BIF -- four queries (`nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`) and three mutations (`set_net_ticktime`,
-  `allow`, `setopts`) -- each of which encodes its arguments via the sans-io
-  sibling's encoder, drives the RPC round trip, and decodes the reply
-  via the sibling's decoder. `setopts` takes a typed `&[InetOpt]` (from
-  `erly-inet-opts`, re-exported through the codec) plus the target node
-  atom (or `new`).
+- One typed method per BIF: five queries (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`, `dflag_unicode_io`) and three mutations
+  (`set_net_ticktime`, `allow`, `setopts`) -- each of which encodes its
+  arguments via the sans-io sibling's encoder, drives the RPC round
+  trip, and decodes the reply via the sibling's decoder. `setopts`
+  takes a typed `&[InetOpt]` (from `erly-inet-opts`, re-exported
+  through the codec) plus the target node atom (or `new`).
+  `dflag_unicode_io` takes a `Pid` argument (from `erly-symbols`,
+  re-exported through the codec) selecting which pid's connection to
+  inspect.
 - `NetKernelClientError` -- the blocking error type, with nine variants
   covering both codec-side failures (re-surfaced via
   `From<NetKernelError>`) and blocking-only failures (`Connect`, `Adapter`,
@@ -163,20 +166,21 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- The six single-node-oracle-able methods (`nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`, `set_net_ticktime`, `allow`) work
-  end-to-end against a real OTP node (realotp integration test).
-  `set_net_ticktime` and `allow` use the safe, non-disruptive round trips
-  documented in the codec's Notes section (increase-only ticktime;
-  empty-list allow). `setopts` is covered by mock-adapter reply-unwrapping
-  tests only; its realotp coverage is deferred on the 2-node-dist blocker
-  (see Deferred).
+- The single-node-oracle-able methods (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`, `dflag_unicode_io`, `set_net_ticktime`,
+  `allow`) work end-to-end against a real OTP node (realotp integration
+  test). `set_net_ticktime` and `allow` use the safe, non-disruptive
+  round trips documented in the codec's Notes section (increase-only
+  ticktime; empty-list allow). `setopts` is covered by mock-adapter
+  reply-unwrapping tests only; its realotp coverage is deferred on the
+  2-node-dist blocker (see Deferred).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a BadRpc decode-path
   error for every method, `MockAdapter::dropping_after_send` surfaces as
   `NodeDown` (the `Status::Unknown -> NodeDown` routing path is exercised).
 - Reply-unwrapping tests cover the happy and malformed paths for each
   BIF, including `setopts` (`Ok` / `Error(noconnection)` / `Ignored` /
+  `UnexpectedReply`) and `dflag_unicode_io` (`true` / `false` /
   `UnexpectedReply`).
 - `From<NetKernelError>` flattens each codec variant into the matching
   live variant.
@@ -210,7 +214,7 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 - **Real-OTP integration test** (`tests/realotp.rs`): self-skips when
   the OTP toolchain is absent (via `OtpFixture::start` returning `None
   => return`); runs by default when the toolchain is present. Exercises
-  the six single-node-oracle-able BIFs end-to-end against an ephemeral
+  the single-node-oracle-able BIFs end-to-end against an ephemeral
   `erl` node from `erly-otp-harness::OtpFixture` (`setopts` is excluded --
   see Deferred). Assertions:
   - `nodename()` matches the fixture peer node name.

@@ -2,7 +2,8 @@
 # erly-net-kernel's BIF decoders
 # (parse_nodename_reply / parse_get_state_reply /
 #  parse_get_net_ticktime_reply / parse_allowed_reply /
-#  parse_set_net_ticktime_reply / parse_allow_reply).
+#  parse_dflag_unicode_io_reply / parse_set_net_ticktime_reply /
+#  parse_allow_reply).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-net-kernel-oracle
@@ -81,6 +82,20 @@ bif = "allowed"
 peer = "nodist_peer"
 extra = "-"
 reply_hex = "83770769676e6f726564"
+
+[[entry]]
+description = "dflag_unicode_io returns true for a peer-local pid on the distributed peer"
+bif = "dflag_unicode_io"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "dflag_unicode_io returns true for a peer-local pid on the non-distributed peer"
+bif = "dflag_unicode_io"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770474727565"
 
 [[entry]]
 description = "set_net_ticktime returns Unchanged for the current value"

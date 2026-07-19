@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_net_kernel::{
-    AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodeName as NetKernelNodeName,
-    SetoptsOutcome, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
-    parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodeName as NetKernelNodeName, Pid,
+    SetoptsOutcome, encode_allow_call, encode_allowed_call, encode_dflag_unicode_io_call,
+    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_set_net_ticktime_call, encode_setopts_call, parse_allow_reply, parse_allowed_reply,
+    parse_dflag_unicode_io_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
     parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
@@ -168,6 +169,30 @@ impl<A: AsyncAdapter + Send + 'static> NetKernelClient<A> {
     pub async fn allowed(&self) -> Result<AllowedNodes, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_allowed_call()).await?;
         parse_allowed_reply(reply, "net_kernel:allowed").map_err(Into::into)
+    }
+
+    // ----- dflag_unicode_io -----
+
+    /// Query `net_kernel:dflag_unicode_io/1`.
+    ///
+    /// `pid` is the pid whose originating node's connection is inspected.
+    /// Returns `true` when the peer's dist entry for that pid's node
+    /// negotiated `DFLAG_UNICODE_IO` (or when the pid is local to the
+    /// peer), `false` otherwise. The BIF is C-implemented
+    /// (`erts/emulator/beam/dist.c` lines 6669-6685); unlike the
+    /// gen_server-backed queries in this family, `dflag_unicode_io/1`
+    /// does not return the bare atom `ignored`.
+    ///
+    /// A non-pid argument raises `badarg` on the peer; over RPC that
+    /// surfaces as `BadRpc { reason: {'EXIT', badarg} }`.
+    ///
+    /// Reference: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1`
+    /// spec line 233; C BIF in `erts/emulator/beam/dist.c` lines
+    /// 6669-6685; `DFLAG_UNICODE_IO` defined in
+    /// `erts/emulator/beam/dist.h` line 42.
+    pub async fn dflag_unicode_io(&self, pid: Pid) -> Result<bool, NetKernelClientError> {
+        let reply = self.0.run_rpc(encode_dflag_unicode_io_call(pid)).await?;
+        parse_dflag_unicode_io_reply(reply, "net_kernel:dflag_unicode_io").map_err(Into::into)
     }
 
     // ----- set_net_ticktime -----

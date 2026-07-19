@@ -2,7 +2,8 @@
 //!                    `net_kernel` module)
 //!
 //! Covers the four query BIF decoders (`nodename`, `get_state`,
-//! `get_net_ticktime`, `allowed`) and the two mutation BIF decoders
+//! `get_net_ticktime`, `allowed`), the pid-argument query BIF decoder
+//! (`dflag_unicode_io`), and the two mutation BIF decoders
 //! (`set_net_ticktime`, `allow`).
 //!
 //! The probe (`oracles/net-kernel/probe.erl`) starts two OTP peers:
@@ -12,12 +13,15 @@
 //!     to reach the distributed peer; shortnames peers are unreachable in
 //!     this configuration.)
 //!   - `NodistPeer` -- non-distributed (no -name/-sname); net_kernel is not
-//!     running; BIFs return the `ignored` sentinel; calls via `peer:call/4`.
+//!     running; gen_server-backed BIFs return the `ignored` sentinel; calls
+//!     via `peer:call/4`. (`dflag_unicode_io/1` is a C BIF, not
+//!     gen_server-backed, so it returns `true` for a peer-local pid here.)
 //!
 //! For each scenario the probe:
 //!
 //!   1. Optionally sets up peer state (e.g. calls `net_kernel:allow/1`
-//!      for the `allowed_restricted` extra).
+//!      for the `allowed_restricted` extra, or fetches a peer-local pid
+//!      for `dflag_unicode_io`).
 //!   2. Builds the BIF's argument list from `(bif, extra)` (see
 //!      `build_args/2` in the probe) and invokes it on the declared peer,
 //!      capturing the raw reply -- the exact wire shape the
@@ -50,7 +54,7 @@ struct NetKernelInput {
     /// Human-readable scenario label, echoed back by the probe.
     description: String,
     /// The BIF to call: `nodename` | `get_state` | `get_net_ticktime` |
-    /// `allowed` | `set_net_ticktime` | `allow`.
+    /// `allowed` | `dflag_unicode_io` | `set_net_ticktime` | `allow`.
     bif: String,
     /// Which peer to call against: `dist_peer` | `nodist_peer`.
     peer: String,
@@ -139,7 +143,8 @@ pub fn gen_net_kernel_oracle() -> Result<(), String> {
          # erly-net-kernel's BIF decoders\n\
          # (parse_nodename_reply / parse_get_state_reply /\n\
          #  parse_get_net_ticktime_reply / parse_allowed_reply /\n\
-         #  parse_set_net_ticktime_reply / parse_allow_reply).\n\
+         #  parse_dflag_unicode_io_reply / parse_set_net_ticktime_reply /\n\
+         #  parse_allow_reply).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-net-kernel-oracle\n\

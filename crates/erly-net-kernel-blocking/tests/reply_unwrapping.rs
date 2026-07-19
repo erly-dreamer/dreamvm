@@ -16,7 +16,7 @@ use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_blocking::{
     AllowOutcome, AllowedNodes, DistState, InetOpt, NetKernelClient, NetKernelClientError,
-    NetTicktime, NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind,
+    NetTicktime, NetTicktimeChange, NodeName, Pid, SetoptsOutcome, StartedKind,
 };
 use erly_symbols::Atom;
 
@@ -28,6 +28,10 @@ fn build_live(replies: Vec<Term>) -> NetKernelClient<MockAdapter> {
 fn build_failing_live() -> NetKernelClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
     NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn make_pid() -> Pid {
+    Pid::new(Atom::known("nonode@nohost"), 0, 0, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +209,36 @@ fn allowed_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(42);
     let mut live = build_live(vec![reply]);
     let err = live.allowed().unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `dflag_unicode_io` with `true` returns `true`.
+#[test]
+fn dflag_unicode_io_true_returns_true() {
+    let reply = atom_term("true");
+    let mut live = build_live(vec![reply]);
+    let result = live.dflag_unicode_io(make_pid()).expect("dflag_unicode_io");
+    assert!(result, "true atom must round-trip to bool true");
+}
+
+/// `dflag_unicode_io` with `false` returns `false`.
+#[test]
+fn dflag_unicode_io_false_returns_false() {
+    let reply = atom_term("false");
+    let mut live = build_live(vec![reply]);
+    let result = live.dflag_unicode_io(make_pid()).expect("dflag_unicode_io");
+    assert!(!result, "false atom must round-trip to bool false");
+}
+
+/// `dflag_unicode_io` with a malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn dflag_unicode_io_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let mut live = build_live(vec![reply]);
+    let err = live.dflag_unicode_io(make_pid()).unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

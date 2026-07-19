@@ -23,13 +23,16 @@ the async connection-driving wrapper:
   constructor for sharing an adapter across BIF families or wiring a
   non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
   unit tests.
-- One typed async method per BIF: four queries (`nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`) and three mutations (`set_net_ticktime`,
-  `allow`, `setopts`). Each encodes via the sans-io sibling's encoder,
-  drives the async RPC round trip via `AsyncClient::run_rpc`, and decodes
-  the reply via the sibling's decoder. `setopts` takes a typed `&[InetOpt]`
-  (from `erly-inet-opts`, re-exported through the codec) plus the target
-  node atom (or `new`).
+- One typed async method per BIF: five queries (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`, `dflag_unicode_io`) and three mutations
+  (`set_net_ticktime`, `allow`, `setopts`). Each encodes via the sans-io
+  sibling's encoder, drives the async RPC round trip via
+  `AsyncClient::run_rpc`, and decodes the reply via the sibling's decoder.
+  `setopts` takes a typed `&[InetOpt]` (from `erly-inet-opts`, re-exported
+  through the codec) plus the target node atom (or `new`).
+  `dflag_unicode_io` takes a `Pid` argument (from `erly-symbols`,
+  re-exported through the codec) selecting which pid's connection to
+  inspect.
 - `NetKernelClientError` -- the async error type, mirroring the blocking
   sibling's variants with `DistTokioError` in place of `DistBlockingError`
   and `DriverGone` added for async driver-task failure. Implements
@@ -43,8 +46,8 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 ## In scope
 
 - `NetKernelClient<A: AsyncAdapter>` with the same BIF surface as the
-  blocking sibling (`nodename`, `get_state`, `get_net_ticktime`, `allowed`,
-  `set_net_ticktime`, `allow`, `setopts`).
+  blocking sibling (`nodename`, `get_state`, `get_net_ticktime`,
+  `allowed`, `dflag_unicode_io`, `set_net_ticktime`, `allow`, `setopts`).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
@@ -98,12 +101,13 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 ## Definition of done for v0.1
 
-- All seven async methods (`nodename`, `get_state`, `get_net_ticktime`,
-  `allowed`, `set_net_ticktime`, `allow`, `setopts`) round-trip end-to-end
-  via `MockAsyncAdapter`.
+- Every async method (`nodename`, `get_state`, `get_net_ticktime`,
+  `allowed`, `dflag_unicode_io`, `set_net_ticktime`, `allow`, `setopts`)
+  round-trips end-to-end via `MockAsyncAdapter`.
 - Reply-unwrapping tests cover the happy and malformed paths for each BIF
   (in `tests/reply_unwrapping.rs`), including `setopts` (`Ok` /
-  `Error(noconnection)` / `Ignored` / `UnexpectedReply`).
+  `Error(noconnection)` / `Ignored` / `UnexpectedReply`) and
+  `dflag_unicode_io` (`true` / `false` / `UnexpectedReply`).
 - Live-only error variants are exercised: adapter send error surfaces as
   `NodeDown` (async tier drains wakers before returning), `BadRpc` envelope
   is caught and mapped, `DriverGone` variant exists and displays correctly.
@@ -144,11 +148,13 @@ microseconds. Benchmarks not earned (deferred-with-trigger per ADR 0015).
   - Happy-path "reply through async drive loop" sanity tests per BIF,
     including `set_net_ticktime`'s three success outcomes
     (Unchanged/ChangeInitiated/OngoingChangeTo), `allow`'s three
-    outcomes (Allowed/Rejected/Ignored), and `setopts`'s
+    outcomes (Allowed/Rejected/Ignored), `dflag_unicode_io`'s two
+    outcomes (true/false), and `setopts`'s
     Ok/Error/Ignored outcomes.
   - Malformed reply paths (non-atom nodename, non-map get_state, bad
-    get_net_ticktime tuple, bad allowed reply, bad set_net_ticktime
-    reply, bad allow reply, bad setopts reply).
+    get_net_ticktime tuple, bad allowed reply, bad dflag_unicode_io
+    reply, bad set_net_ticktime reply, bad allow reply, bad setopts
+    reply).
   - Live-only failure variants: adapter send error (`build_failing_live`
     surfaces as `NodeDown` via waker drain), `BadRpc` envelope mapping,
     display assertions.

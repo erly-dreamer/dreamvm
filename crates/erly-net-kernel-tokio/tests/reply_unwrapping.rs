@@ -15,7 +15,8 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_tokio::{
     AllowOutcome, AllowedNodes, ClosedReason, DistState, InetOpt, NetKernelClient,
-    NetKernelClientError, NetTicktime, NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind,
+    NetKernelClientError, NetTicktime, NetTicktimeChange, NodeName, Pid, SetoptsOutcome,
+    StartedKind,
 };
 use erly_symbols::Atom;
 
@@ -32,6 +33,10 @@ fn build_live(replies: Vec<Term>) -> NetKernelClient<MockAsyncAdapter> {
 fn build_failing_live() -> NetKernelClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
     NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn make_pid() -> Pid {
+    Pid::new(Atom::known("nonode@nohost"), 0, 0, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +169,30 @@ async fn allowed_ignored_returns_ignored() {
         matches!(result, AllowedNodes::Ignored),
         "expected Ignored, got {result:?}"
     );
+}
+
+/// `dflag_unicode_io` with `true` returns `true`.
+#[tokio::test]
+async fn dflag_unicode_io_true_returns_true() {
+    let reply = atom_term("true");
+    let live = build_live(vec![reply]);
+    let result = live
+        .dflag_unicode_io(make_pid())
+        .await
+        .expect("dflag_unicode_io");
+    assert!(result, "true atom must round-trip to bool true");
+}
+
+/// `dflag_unicode_io` with `false` returns `false`.
+#[tokio::test]
+async fn dflag_unicode_io_false_returns_false() {
+    let reply = atom_term("false");
+    let live = build_live(vec![reply]);
+    let result = live
+        .dflag_unicode_io(make_pid())
+        .await
+        .expect("dflag_unicode_io");
+    assert!(!result, "false atom must round-trip to bool false");
 }
 
 /// `set_net_ticktime` with `unchanged` returns `Unchanged`.
@@ -314,6 +343,18 @@ async fn allowed_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(42);
     let live = build_live(vec![reply]);
     let err = live.allowed().await.unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `dflag_unicode_io` with a malformed reply surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn dflag_unicode_io_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let live = build_live(vec![reply]);
+    let err = live.dflag_unicode_io(make_pid()).await.unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

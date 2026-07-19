@@ -35,6 +35,12 @@ Query BIFs:
 - `net_kernel:allowed/0` -- returns the list of explicitly allowed nodes,
   or `ignored` when the gen_server is unavailable. Available since OTP 26.0
   (exported; documented since OTP 28.0).
+- `net_kernel:dflag_unicode_io/1` -- C-implemented BIF
+  (`erts/emulator/beam/dist.c:6669-6685`) returning `true` when the
+  pid's dist entry is the local node or carries `DFLAG_UNICODE_IO`
+  (`0x1000`, `erts/emulator/beam/dist.h:42`); `false` otherwise. Not
+  gen_server-backed, so the bare atom `ignored` is not part of its
+  reply shape. Takes a `pid()` argument per the OTP spec.
 
 Mutation BIFs:
 
@@ -77,6 +83,9 @@ References:
     lines 1256-1259
   - `allowed/0` spec lines 274-275; declaration line 276;
     handler lines 1222-1223; `since => OTP 28.0` annotation line 273
+  - `dflag_unicode_io/1` spec line 233; C BIF in
+    `erts/emulator/beam/dist.c` lines 6669-6685; `DFLAG_UNICODE_IO`
+    flag value `0x1000` defined in `erts/emulator/beam/dist.h` line 42
   - `set_net_ticktime/1,2` spec lines 427-433, 438-443; functions
     lines 434-445; `handle_call({new_ticktime,...})` lines 1261-1312;
     `ticktime_res/1` lines 680-682
@@ -98,6 +107,9 @@ pub fn encode_nodename_call() -> RpcEnvelope;
 pub fn encode_get_state_call() -> RpcEnvelope;
 pub fn encode_get_net_ticktime_call() -> RpcEnvelope;
 pub fn encode_allowed_call() -> RpcEnvelope;
+
+// Pid-argument query encoder.
+pub fn encode_dflag_unicode_io_call(pid: Pid) -> RpcEnvelope;  // Pid from erly-symbols
 
 // Mutation encoders.
 pub fn encode_set_net_ticktime_call(seconds: u64, transition_period: u64) -> RpcEnvelope;
@@ -167,6 +179,10 @@ pub fn parse_get_net_ticktime_reply(
 pub fn parse_allowed_reply(
     term: Term, call: &'static str,
 ) -> Result<AllowedNodes, NetKernelError>;
+
+pub fn parse_dflag_unicode_io_reply(
+    term: Term, call: &'static str,
+) -> Result<bool, NetKernelError>;
 
 // Mutation decoders.
 pub fn parse_set_net_ticktime_reply(
@@ -271,6 +287,56 @@ OTP spec: `-spec allowed() -> {ok, Nodes} | ignored when Nodes :: [node()].`
 (`net_kernel.erl` lines 274-275). Available since OTP 26.0 (exported);
 documented with `since => OTP 28.0` annotation. The handler shape is
 identical across OTP 26.0-29.0.
+
+### `dflag_unicode_io` reply shape
+
+OTP's `dflag_unicode_io/1` is a C-implemented BIF (registered in
+`erts/emulator/beam/bif.tab` against the `net_kernel` module; the
+Erlang stub at `net_kernel.erl` lines 235-236 raises `undef`). The C
+BIF in `erts/emulator/beam/dist.c` lines 6669-6685:
+
+```c
+BIF_RETTYPE net_kernel_dflag_unicode_io_1(BIF_ALIST_1)
+{
+    DistEntry *de;
+    Uint64 f;
+    if (is_not_pid(BIF_ARG_1)) {
+        BIF_ERROR(BIF_P, BADARG);
+    }
+    de = pid_dist_entry(BIF_ARG_1);
+    ASSERT(de != NULL);
+    if (de == erts_this_dist_entry) {
+        BIF_RET(am_true);
+    }
+    erts_de_rlock(de);
+    f = de->dflags;
+    erts_de_runlock(de);
+    BIF_RET(((f & DFLAG_UNICODE_IO) ? am_true : am_false));
+}
+```
+
+Returns the bare atoms `true` or `false`: `true` when the pid's
+originating node is the local node (`erts_this_dist_entry`) or the dist
+channel to it carries `DFLAG_UNICODE_IO` (`0x1000`,
+`erts/emulator/beam/dist.h` line 42); `false` otherwise. A non-pid
+argument raises `badarg`, which over RPC surfaces as a
+`{badrpc, {'EXIT', badarg}}` envelope that the decoder lifts into
+`BadRpc` via the standard first-check.
+
+Unlike the gen_server-backed queries, this BIF does not route through
+`request/1` / `retry_request_maybe/1`, so the bare atom `ignored` is
+not part of its documented reply shape. If a future OTP build returned
+`ignored`, the decoder surfaces it as `UnexpectedReply` rather than
+coercing to a boolean -- a sentinel the BIF does not produce today is
+a wire-shape mismatch, not a typed answer (see the "Coercing malformed
+input at a format boundary" pitfall in `AGENTS.md`).
+
+OTP spec (`net_kernel.erl` line 233):
+`-spec dflag_unicode_io(pid()) -> boolean().`
+
+Reference: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1` spec
+line 233; C BIF in `erts/emulator/beam/dist.c` lines 6669-6685;
+`DFLAG_UNICODE_IO` defined in `erts/emulator/beam/dist.h` line 42.
 
 ### `set_net_ticktime` reply shape
 
@@ -484,15 +550,23 @@ cannot fail.
 
 ## Definition of done for v0.1
 
-- All seven encoders return correctly-shaped `RpcEnvelope`s per the
-  OTP source citations above.
-- All seven decoders implemented: `nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`, `set_net_ticktime`, `allow`, `setopts`.
+- Every encoder returns a correctly-shaped `RpcEnvelope` per the
+  OTP source citations above (`encode_nodename_call`,
+  `encode_get_state_call`, `encode_get_net_ticktime_call`,
+  `encode_allowed_call`, `encode_dflag_unicode_io_call`,
+  `encode_set_net_ticktime_call`, `encode_allow_call`,
+  `encode_setopts_call`).
+- Every decoder is implemented: `parse_nodename_reply`,
+  `parse_get_state_reply`, `parse_get_net_ticktime_reply`,
+  `parse_allowed_reply`, `parse_dflag_unicode_io_reply`,
+  `parse_set_net_ticktime_reply`, `parse_allow_reply`,
+  `parse_setopts_reply`.
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`), including the `set_net_ticktime` two-argument
   integer encoding (SmallInteger/Integer/BigInt tiers), the `allow`
-  node-atom-list encoding, and the `setopts` `[NodeOrNew, OptList]`
-  two-argument shape.
+  node-atom-list encoding, the `setopts` `[NodeOrNew, OptList]`
+  two-argument shape, and the `dflag_unicode_io` pid-argument
+  singleton-list shape.
 - Decoder unit tests cover:
   - `nodename` (bare atom -> Named, bare `ignored` -> Ignored, non-atom -> UnexpectedReply);
   - `get_state` (full static/shortnames, full dynamic/longnames,
@@ -505,6 +579,10 @@ cannot fail.
     `{ok, [n1, n2]}` -> Restricted multi, `ignored` -> Ignored,
     non-ok tuple -> UnexpectedReply, bare integer -> UnexpectedReply,
     non-atom in node list -> UnexpectedReply).
+  - `dflag_unicode_io` (`true` -> true, `false` -> false, `ignored` ->
+    UnexpectedReply (the BIF is C-implemented and does not produce this
+    sentinel), unknown atom -> UnexpectedReply, non-atom reply ->
+    UnexpectedReply, tuple reply -> UnexpectedReply).
   - `set_net_ticktime` (`unchanged`, `change_initiated`, `ignored`,
     `ongoing_change_to` tuple with SmallInteger/BigInt inner value, wrong
     tuple tag, non-pos int in tuple, unknown atom, bare integer ->
@@ -518,11 +596,11 @@ cannot fail.
     unknown atom -> UnexpectedReply, bare integer -> UnexpectedReply).
 - Differential oracle (ADR 0008 + ADR 0017): committed under
   `crates/erly-net-kernel/tests/fixtures/net_kernel_oracle.toml`.
-  16 scenarios covering all six BIF decoders: nodename Named/Ignored,
-  get_state Static-longnames/No, get_net_ticktime Seconds/Ignored,
-  allowed Open/Restricted/Ignored, set_net_ticktime
-  Unchanged/ChangeInitiated/OngoingChangeTo/Ignored, allow
-  Allowed/Rejected/Ignored. Generated by
+  Scenarios cover nodename Named/Ignored, get_state Static-longnames/No,
+  get_net_ticktime Seconds/Ignored, allowed Open/Restricted/Ignored,
+  dflag_unicode_io true (peer-local pid) for dist_peer and nodist_peer,
+  set_net_ticktime Unchanged/ChangeInitiated/OngoingChangeTo/Ignored,
+  allow Allowed/Rejected/Ignored. Generated by
   `cargo xtask gen-net-kernel-oracle` against OTP 29.0.1.
   The shortnames NameDomain path is not covered by the oracle (the
   probe controller must use longnames to reach the distributed peer
@@ -531,7 +609,12 @@ cannot fail.
   scenarios only ever increase the DistPeer's tick time (never decrease --
   see the Notes section); the `allow` `ok` scenario uses the empty-list
   no-op form so it does not permanently restrict the DistPeer's
-  allow-list.
+  allow-list. The `dflag_unicode_io` oracle does not exercise the
+  `false` arm (a faithful `false` scenario would need a peer connected
+  to a node that did not negotiate `DFLAG_UNICODE_IO`, which is not
+  practical to provision against modern OTP peers); the `false` and
+  `ignored` decoder paths are covered by the hand-built decoding unit
+  tests via constructed Term values.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer
   DAG over `erly-rpc` per ADR 0009 (no `erly-erldist` dep).
 - All five workspace gates green.
@@ -566,21 +649,26 @@ not panics. No DoS hardening, no adversarial-input expectations.
   (SmallInteger/Integer/BigInt); `allow` pins the node-atom-list encoding
   and the empty-list no-op form; `setopts` pins the two-arg
   `[NodeOrNew, OptList]` shape for both the `new` and named-node targets
-  and the empty-option-list `[]` form.
+  and the empty-option-list `[]` form; `dflag_unicode_io` pins the
+  single-element pid-argument list.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply
   `Term` values directly and call `parse_*_reply` functions; assert typed
   results and per-error-variant shape. Sans-io; no `Adapter`, no
-  `NetKernelClient`. All seven BIFs covered including `allowed/0`'s
+  `NetKernelClient`. Every BIF is covered, including `allowed/0`'s
   three reply shapes (Open, Restricted, Ignored), `setopts/2`'s
   `ok` / `{error, Reason}` / `ignored` shapes (with a non-atom `Reason`
-  rejected as `UnexpectedReply`), and malformed inputs. Each decoder's
-  `is_badrpc` detection is covered in the "BadRpc detection" section.
+  rejected as `UnexpectedReply`), `dflag_unicode_io/1`'s `true` / `false`
+  shapes plus `ignored` rejected as `UnexpectedReply` (the BIF is
+  C-implemented and does not produce this sentinel), and malformed
+  inputs. Each decoder's `is_badrpc` detection is covered in the
+  "BadRpc detection" section.
 - **Blocking-driven invariants** (in `erly-net-kernel-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF, including
-  `allowed()`, `set_net_ticktime()`, `allow()`, and `setopts()`.
+  `allowed()`, `dflag_unicode_io()`, `set_net_ticktime()`, `allow()`,
+  and `setopts()`.
 - **Real-OTP integration** (in `erly-net-kernel-blocking::tests::realotp`):
-  end-to-end against an `OtpFixture` ephemeral node, covering the six
+  end-to-end against an `OtpFixture` ephemeral node, covering the
   single-node-oracle-able BIFs. `set_net_ticktime` only ever increases the
   fixture's tick time (Unchanged for the current value, then
   ChangeInitiated for a strictly higher value); `allow` uses the empty-list
@@ -589,8 +677,11 @@ not panics. No DoS hardening, no adversarial-input expectations.
   peer's lifetime, and a named-node target mutates the very socket carrying
   the RPC reply), the same 2-node-dist blocker as `connect_node` /
   `disconnect`; its encode/decode is covered by the unit + mock tests
-  above. The `-blocking` crate inherits oracle discipline per ADR 0016
-  (adapter-crate carve-out).
+  above. `dflag_unicode_io` is covered by the oracle (its `true` scenario
+  runs against both peers); the `false` oracle scenario needs the same
+  2-node-dist blocker (a non-`DFLAG_UNICODE_IO` peer), so the `false`
+  arm is covered by the unit + mock tests above. The `-blocking` crate
+  inherits oracle discipline per ADR 0016 (adapter-crate carve-out).
 - **Differential oracle** (`tests/oracle.rs`, ADR 0008 + ADR 0017):
   drives `cargo xtask gen-net-kernel-oracle` to regenerate
   `tests/fixtures/net_kernel_oracle.toml` from the real OTP runtime.
@@ -599,7 +690,8 @@ not panics. No DoS hardening, no adversarial-input expectations.
   against typed shape invariants (not exact byte values):
   nodename Named contains '@'; get_state dist peer has started=Static
   and name_domain=Longnames; get_net_ticktime Seconds > 0; allowed
-  Restricted list non-empty; set_net_ticktime scenarios assert the
+  Restricted list non-empty; dflag_unicode_io asserts `true` for the
+  peer-local pid on both peers; set_net_ticktime scenarios assert the
   specific Unchanged/ChangeInitiated/OngoingChangeTo(65) outcome per
   scenario; allow scenarios assert Allowed/Rejected/Ignored per scenario.
   The shortnames NameDomain path is covered
@@ -607,6 +699,9 @@ not panics. No DoS hardening, no adversarial-input expectations.
   `setopts/2` has no oracle scenario: a faithful outcome requires a second
   connected peer (see Real-OTP integration above), so `gen-net-kernel-oracle`
   is unchanged by this BIF; its coverage is the unit + mock tests.
+  `dflag_unicode_io/1`'s oracle pins the `true` arm only; the `false`
+  arm cannot be oracle-covered against modern OTP peers (DFLAG_UNICODE_IO
+  is in the default flag set).
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`): 6
   proptest cases (256 each) covering the six query / ticktime / allow BIF
   decoders:

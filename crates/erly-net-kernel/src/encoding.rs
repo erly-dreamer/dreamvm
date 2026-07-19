@@ -10,6 +10,10 @@
 //! All four query BIFs take no arguments; each encoder produces an
 //! `RpcEnvelope` with an empty argument list (`Term::Nil`).
 //!
+//! One entry point per pid-argument query BIF:
+//!
+//! - [`encode_dflag_unicode_io_call`] -- `net_kernel:dflag_unicode_io/1`
+//!
 //! One entry point per mutation BIF:
 //!
 //! - [`encode_set_net_ticktime_call`] -- `net_kernel:set_net_ticktime/2`
@@ -21,13 +25,16 @@
 //! - `get_state/0` lines 328-339 (spec lines 324-327)
 //! - `get_net_ticktime/0` lines 465-466 (spec lines 462-464)
 //! - `allowed/0` line 276 (spec lines 274-275; `handle_call(allowed)` lines 1222-1223)
+//! - `dflag_unicode_io/1` spec line 233; C BIF in `erts/emulator/beam/dist.c`
+//!   lines 6669-6685 (the Erlang stub at lines 235-236 raises `undef`; the
+//!   real implementation is the C BIF).
 //! - `set_net_ticktime/1,2` lines 434-445 (spec lines 427-433, 438-443)
 //! - `allow/1` line 266 (spec lines 264-265)
 //! - `setopts/2` lines 3006-3007 (spec lines 3001-3004)
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_inet_opts::{InetOpt, opts_to_term};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -105,6 +112,46 @@ pub fn encode_allowed_call() -> RpcEnvelope {
         function: Atom::known("allowed"),
         args: Term::Nil,
         label: "net_kernel:allowed",
+    }
+}
+
+/// Encode a `net_kernel:dflag_unicode_io/1` envelope.
+///
+/// OTP's `dflag_unicode_io/1` is a C-implemented BIF (registered against
+/// the `net_kernel` module in `erts/emulator/beam/bif.tab`; the Erlang
+/// stub in `net_kernel.erl` lines 235-236 raises `undef`). The C
+/// implementation in `erts/emulator/beam/dist.c` lines 6669-6685 looks
+/// up the dist entry for the pid's originating node and returns whether
+/// that connection negotiated `DFLAG_UNICODE_IO` (`0x1000`, defined in
+/// `erts/emulator/beam/dist.h` line 42). A pid whose origin is the
+/// local node returns `true` unconditionally (the local node always
+/// carries the flag in `erts_this_dist_entry`).
+///
+/// Unlike the gen_server-backed queries, `dflag_unicode_io/1` does not
+/// route through `request/1` / `retry_request_maybe/1`, so the bare
+/// atom `ignored` is not part of its reply shape. A non-pid argument
+/// raises `badarg`; that surfaces over RPC as a `{badrpc, {'EXIT',
+/// badarg}}` envelope, which the decoder lifts into [`crate::error::
+/// NetKernelError::BadRpc`] via the standard first-check.
+///
+/// `pid` is the typed `Pid` (from `erly-symbols`) the BIF inspects.
+/// When the call is RPC'd to a peer, the peer executes the BIF against
+/// its own connection state: a pid local to the peer returns `true`;
+/// a pid on a node the peer has a dist channel to returns whether that
+/// channel negotiated `DFLAG_UNICODE_IO`; a pid whose origin the peer
+/// has no entry for surfaces as `false` from the C BIF.
+///
+/// Returns the bare atom `true` or the bare atom `false`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1` spec
+/// line 233; C BIF in `erts/emulator/beam/dist.c` lines 6669-6685;
+/// `DFLAG_UNICODE_IO` defined in `erts/emulator/beam/dist.h` line 42.
+pub fn encode_dflag_unicode_io_call(pid: Pid) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("net_kernel"),
+        function: Atom::known("dflag_unicode_io"),
+        args: list1(Term::Pid(pid)),
+        label: "net_kernel:dflag_unicode_io",
     }
 }
 
