@@ -1,23 +1,25 @@
 # erly-erldist-tokio
 
 Status: ready
-Release: v0.1
+Release: v0.2
 Layer: 5
 Peer-OTP: 26.0+ (the default supported peer range)
 
 ## What this crate is
 
 Tokio implementation of the `AsyncAdapter` trait for the
-Erlang distribution protocol. Wraps `tokio::net::TcpStream`
-with the same EPMD lookup, handshake, framing, and decode
-logic as `erly-erldist-blocking`, but driven by async I/O
-throughout. Consumed by `erly-rpc-tokio`, `erly-dist-pool-
-tokio`, `erly-node-tokio`, and the `erly-X-tokio`
-capability clients.
+Erlang distribution protocol. Drives the sans-io `Connection` /
+`Handshake` state machines from `erly-erldist` over any stream
+implementing `AsyncRead + AsyncWrite + Unpin + Send`. Plain TCP
+(`S = tokio::net::TcpStream`) is the default instantiation; a
+non-TCP stream (an in-memory duplex pipe, a fault-injecting or
+recording wrapper, a future QUIC stream) is interchangeable as
+`S`. Consumed by `erly-rpc-tokio`, `erly-dist-pool-tokio`,
+`erly-node-tokio`, and the `erly-X-tokio` capability clients.
 
-Sibling of `erly-erldist-blocking`. Both implement
-adapters over the same sans-io `erly-erldist` codec; they
-differ only in the I/O driver.
+Sibling of `erly-erldist-blocking`. Both implement adapters over
+the same sans-io `erly-erldist` codec; they differ only in the
+I/O driver.
 
 ## Scope
 
@@ -35,7 +37,20 @@ pub use erly_erldist::{
 // Re-exports from erly-epmd-tokio.
 pub use erly_epmd_tokio::{EpmdClient, EpmdRegistration};
 
-pub struct DistConnection { /* opaque */ }
+// Re-exports of tokio io traits + the default stream type, so callers
+// can name `DistConnection<S>` bounds without adding tokio as a direct dep.
+pub use tokio::io::{AsyncRead, AsyncWrite};
+pub use tokio::net::TcpStream;
+
+/// Generic over the stream type. Default `S = TcpStream`; any
+/// `S: AsyncRead + AsyncWrite + Unpin + Send` is interchangeable as the
+/// transport.
+pub struct DistConnection<S = TcpStream>
+where S: AsyncRead + AsyncWrite + Unpin + Send
+{ /* opaque */ }
+
+/// Plaintext TCP alias: `DistConnection<TcpStream>`.
+pub type TcpDistConnection = DistConnection<TcpStream>;
 
 pub struct ConnectOptions {
     pub epmd_address: SocketAddr,
@@ -67,7 +82,7 @@ pub async fn connect(
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
-) -> Result<DistConnection, DistTokioError>;
+) -> Result<DistConnection<TcpStream>, DistTokioError>;
 
 // Test helper: bypass EPMD, connect directly to a known address.
 pub async fn connect_at(
@@ -76,15 +91,37 @@ pub async fn connect_at(
     peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
-) -> Result<DistConnection, DistTokioError>;
+) -> Result<DistConnection<TcpStream>, DistTokioError>;
 
-impl AsyncAdapter for DistConnection {
+/// Public seam for non-TCP transports: drive the initiator handshake over
+/// any `S: AsyncRead + AsyncWrite + Unpin + Send`. `#[doc(hidden)]` (test /
+/// advanced use).
+pub async fn connect_with_stream<S>(
+    stream: S,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &ConnectOptions,
+) -> Result<DistConnection<S>, DistTokioError>
+where S: AsyncRead + AsyncWrite + Unpin + Send;
+
+/// Acceptor twin of `connect_with_stream`. `#[doc(hidden)]`.
+pub async fn accept_with_stream<S>(
+    stream: S,
+    local: &HandshakeIdentity,
+    cookie: &str,
+    options: &AcceptOptions,
+    accept_predicate: &(dyn Fn(&NodeName) -> AcceptDecision + Send + Sync),
+) -> Result<DistConnection<S>, DistTokioError>
+where S: AsyncRead + AsyncWrite + Unpin + Send;
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncAdapter for DistConnection<S> {
     type Error = DistTokioError;
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
 }
 
-impl DistConnection {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     pub fn peer(&self) -> &PeerInfo;
     pub fn negotiated_flags(&self) -> DFlags;
     pub fn atom_cache_stats(&self) -> Option<AtomCacheStats>;
@@ -263,6 +300,58 @@ pub enum DistTokioError {
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
 
+### What's in v0.2 (ADR 0035 pluggable transport)
+
+`DistConnection` becomes generic over `S: AsyncRead + AsyncWrite +
+Unpin + Send` with a default of `TcpStream`. Plain TCP remains the
+default instantiation (`DistConnection<TcpStream>` alias
+`TcpDistConnection`); any stream implementing the bounds is now
+interchangeable as the transport. The I/O driver is written once
+in this crate (transport.rs's `flush_write_buf` and
+`try_flush_write_buf`), parameterised over `S`.
+
+- `pub struct DistConnection<S = TcpStream>` with the bounds on `S`.
+  Default type parameter keeps every downstream consumer
+  (`erly-cluster-tokio`, `erly-rpc-tokio`, `erly-dist-pool-tokio`,
+  `erly-node-tokio`, the `erly-X-tokio` clients) source-compatible:
+  no turbofish required at existing call sites that referenced
+  `erly_erldist_tokio::DistConnection` as a default-tp agent
+  parameter.
+- `pub type TcpDistConnection = DistConnection<TcpStream>;` for
+  callers that prefer an explicit name.
+- Two `#[doc(hidden)] pub` seams for non-TCP transports:
+  `connect_with_stream<S>(stream, local, peer, cookie, options)` and
+  `accept_with_stream<S>(stream, local, cookie, options, predicate)`.
+  They drive the full dist handshake over any `S` and return a
+  `DistConnection<S>`. `connect` / `connect_at` and the listener
+  accept path remain TCP-specific (`S = TcpStream`).
+- TCP-specific setup (`set_nodelay`) moved from the generic
+  handshake driver into the TCP-specific call sites (the listener
+  accept path and the `connect` / `connect_at` TCP setup), since
+  `set_nodelay` is `TcpStream`-specific and does not belong in a
+  generic-over-`S` driver.
+- `try_flush_write_buf` switched from `TcpStream::try_write`
+  (TCP-specific) to `Pin::poll_write` with a noop waker (generic
+  over `S: AsyncWrite + Unpin`), treating `Pending` as `WouldBlock`.
+  Same non-blocking semantics, same backpressure properties; works
+  for any `AsyncWrite` stream. The TLS sibling already used this
+  pattern for its non-blocking flush.
+- New test `tests/in_memory_transport.rs`: drives a
+  `DistConnection<tokio::io::DuplexStream>` pair end-to-end through
+  an in-process byte pipe (no TCP, no EPMD, no listener). Both sides
+  complete the dist handshake over the pipe via the new seams and
+  exchange a real `RegSend` message in both directions. A second
+  case verifies the `Closed`-exactly-once contract on peer drop.
+  This is the proof that dreamvm's in-memory transport use case
+  (ADR 0035 Option B's load-bearing claim) is realisable on top
+  of the generic driver.
+
+The v0.1 -> v0.2 bump is pre-1.0 semver minor: the default type
+parameter makes the change source-compatible at the call site, but
+cargo's pre-1.0 version selection still requires downstream
+`version = "0.2"` bumps in every consumer's `Cargo.toml`. The
+workspace sweep is included in the v0.2 commit set.
+
 ### Out of scope
 
 #### Out-of-domain
@@ -274,8 +363,20 @@ pub enum DistTokioError {
   core / `LocalSet` callers.
 
 #### Deferred
-- None at v0.1. The crate ships as a complete I/O adapter for
-  the dist protocol over tokio.
+- **io_uring socket backend.** Behind a Linux-only Cargo feature
+  flag (default off), collapse the per-round-trip read+write
+  syscall pair via `io_uring` submission queues. dreamvm's perf
+  experiment (`docs/perf/experiments/dist-io-uring.md` in the
+  dreamvm workspace) profiles the small-message RTT (~1.15-1.46x
+  of C-BEAM, host-noise-dominated) and attributes the residual
+  to syscall + async-task-wakeup overhead; the zero-copy
+  predecessor branch already showed near-bar. ADR 0009 governs
+  the unsafe surface: per-crate feature gate, default-off, and a
+  >=20% improvement criterion on the RTT workload measured
+  against the tokio baseline on a quiesced host. Builds on the
+  v0.2 generic-over-stream shape (the io_uring backend composes
+  as a different concrete `S`). Wire bytes must be byte-identical
+  (the ETF round-trip oracle + live-node test gate it).
 
 ## Definition of done for v0.1
 
@@ -307,7 +408,6 @@ pub enum DistTokioError {
   acceptor error propagation tests
   `acceptor_rejects_dynamic_name_without_assigner` and
   `acceptor_eof_after_send_name_returns_closed_during_handshake`
-  in `tests/unit.rs`.
 
 ## Trust model
 

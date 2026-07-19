@@ -1,17 +1,22 @@
 # erly-erldist-tls-tokio
 
 Status: ready
-Release: v0.1
+Release: v0.2
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range
 
 ## What this crate is
 
 Tokio implementation of `AsyncAdapter` over TLS-protected
-distribution sockets. Wraps `tokio-rustls` over
-`tokio::net::TcpStream`. Mirrors `erly-erldist-tls-blocking`
-in handshake, verifier, and config shape; differs only in
-the I/O driver.
+distribution sockets. Wraps `tokio-rustls` over a base stream
+of type `S` (default `tokio::net::TcpStream`); the TLS stream
+is `TlsStream<S>`. The default `TlsDistConnection<TcpStream>`
+covers the OTP `inet_tls_dist` shape, TLS over TCP. A non-TCP
+base stream (an in-memory duplex pipe for tests, a fault-
+injecting or recording wrapper) is interchangeable as `S`,
+driven by the same I/O machinery. Mirrors `erly-erldist-tls-
+blocking` in handshake, verifier, and config shape; differs
+only in the I/O driver.
 
 Sibling of `erly-erldist-tls-blocking`. Both implement
 adapters over the same sans-io `erly-erldist` codec plus
@@ -31,7 +36,12 @@ pub use erly_erldist::{
 pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
 pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
 
-pub struct TlsDistConnection { /* opaque */ }
+pub struct TlsDistConnection<S = TcpStream>
+where S: AsyncRead + AsyncWrite + Unpin + Send
+{ /* opaque */ }
+
+/// The TLS-over-TCP instantiation: `TlsDistConnection<TcpStream>`.
+pub type TcpTlsDistConnection = TlsDistConnection<TcpStream>;
 
 /// Cumulative statistics for a `TlsDistConnection`.
 pub struct TlsDistConnectionStats {
@@ -95,7 +105,7 @@ pub async fn connect(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError>;
+) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError>;
 
 /// Connect directly to `peer_addr`, bypassing EPMD.
 pub async fn connect_at(
@@ -104,9 +114,9 @@ pub async fn connect_at(
     peer: &NodeName,
     cookie: &str,
     options: &TlsConnectOptions,
-) -> Result<TlsDistConnection, TlsDistTokioError>;
+) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError>;
 
-impl AsyncAdapter for TlsDistConnection {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncAdapter for TlsDistConnection<S> {
     type Error = TlsDistTokioError;
 
     async fn send(&mut self, msg: DistMessage)
@@ -121,7 +131,7 @@ impl AsyncAdapter for TlsDistConnection {
         -> Result<Vec<DistEvent>, Self::Error>;
 }
 
-impl TlsDistConnection {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     pub fn peer(&self) -> &PeerInfo;
     pub fn negotiated_flags(&self) -> DFlags;
     pub fn atom_cache_stats(&self) -> Option<AtomCacheStats>;
@@ -165,10 +175,10 @@ impl TlsDistListener {
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
     pub fn creation(&self) -> u32;
-    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError>;
+    pub async fn accept(&mut self) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError>;
     pub async fn accept_with_timeout(
         &mut self, timeout: Duration,
-    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError>;
+    ) -> Result<Option<TlsDistConnection<TcpStream>>, TlsDistTokioError>;
 }
 
 /// A TLS distribution listener without EPMD registration (testing / external
@@ -178,10 +188,10 @@ pub struct TlsDistListenerNoEpmd { /* opaque */ }
 impl TlsDistListenerNoEpmd {
     pub fn local_addr(&self) -> SocketAddr;
     pub fn listen_port(&self) -> u16;
-    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError>;
+    pub async fn accept(&mut self) -> Result<TlsDistConnection<TcpStream>, TlsDistTokioError>;
     pub async fn accept_with_timeout(
         &mut self, timeout: Duration,
-    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError>;
+    ) -> Result<Option<TlsDistConnection<TcpStream>>, TlsDistTokioError>;
 }
 
 pub struct TlsAcceptOptions {
@@ -276,6 +286,42 @@ pub enum TlsDistTokioError {
   `net_kernel:set_node(Node, Creation)`.
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
+
+### What's in v0.2 (ADR 0035 pluggable transport)
+
+`TlsDistConnection` becomes generic over the underlying stream
+type `S` (default `tokio::net::TcpStream`); the TLS stream is
+`TlsStream<S>`. The default `TlsDistConnection<TcpStream>` (also
+exported as `TcpTlsDistConnection`) covers the OTP `inet_tls_dist`
+shape -- TLS over TCP. A non-TCP base stream (an in-memory duplex
+pipe for tests, a fault-injecting or recording wrapper) is
+interchangeable as `S`, driven by the same I/O machinery.
+
+The TLS sibling stays as a distinct type rather than collapsing to
+`DistConnection<S>` with `S = TlsStream<TcpStream>`. Collapsing
+would force every TLS-specific constructor (PEM loading, cert
+verifier hooks, ALPN control) through a generic that does not need
+them, and would lose the TLS-specific accessors
+(`negotiated_tls_version`, `negotiated_cipher_suite`,
+`peer_certificate`) that read from `TlsStream::get_ref().1`.
+`TlsDistConnection<S>` wraps `TlsStream<S>` and owns that surface
+directly.
+
+- `pub struct TlsDistConnection<S = TcpStream>` with the bounds on
+  `S`; `pub type TcpTlsDistConnection = TlsDistConnection<TcpStream>;`
+  for callers that prefer an explicit name.
+- Re-exports of `tokio::io::{AsyncRead, AsyncWrite}`,
+  `tokio::net::TcpStream`, and `tokio_rustls::TlsStream` so callers
+  can name the bounds and the `TlsStream<S>` shape without adding
+  tokio / tokio-rustls as direct deps.
+- The TLS handshake path stays TCP-specific (`connect`, `connect_at`,
+  and `TlsDistListener::accept` instantiate `S = TcpStream`). The
+  plaintext sibling carries the `connect_with_stream` /
+  `accept_with_stream` public seams for non-TCP transports; a
+  future refinement could expose TLS-over-arbitrary-`S` variants
+  gated on a caller need.
+
+The v0.1 -> v0.2 bump is pre-1.0 semver minor.
 
 ### Cancellation safety
 

@@ -34,19 +34,18 @@ Items surfaced from the dreamvm workspace docs (`docs/decisions/0035-pluggable-d
 then consumed dreamvm-side; see the per-crate scope-doc Deferred
 entries for implementation detail.
 
-- **ADR 0035 (pluggable transport trait).** dreamvm ADR 0035
-  (proposed; needs cross-repo sign-off) recommends Option B:
-  generalise `erly-erldist-tokio::DistConnection` (and the TLS
-  sibling's `TlsDistConnection`) over
-  `AsyncRead + AsyncWrite + Unpin + Send` rather than the concrete
-  `TcpStream` / `TlsStream<TcpStream>` they currently hard-wire.
-  Unlocks dreamvm's in-memory transport (testing-experience pillar
-  4 prerequisite), byte-level fault injection, and mTLS variants;
-  lets dreamvm's `DistTransport` enum collapse to one generic
-  parameter; writes the I/O driver once (in erly) rather than
-  twice. dreamvm accepts ADR 0035 in lockstep when this lands.
-  Detail: `docs/crates/erly-erldist-tokio.md` Deferred (mirror
-  entry in `docs/crates/erly-erldist-tls-tokio.md`).
+- **ADR 0035 (pluggable transport trait).** Shipped in
+  `erly-erldist-tokio` v0.2 and `erly-erldist-tls-tokio` v0.2.
+  `DistConnection<S = TcpStream>` and `TlsDistConnection<S =
+  TcpStream>` parameterise over `S: AsyncRead + AsyncWrite + Unpin +
+  Send`. Plain TCP remains the default instantiation; an in-memory
+  `tokio::io::DuplexStream` is interchangeable as `S`. The
+  `tests/in_memory_transport.rs` proof-of-concept drives a
+  `DistConnection<DuplexStream>` pair end-to-end through a duplex
+  pipe (no TCP, no EPMD, no listener), exercising the handshake +
+  one round-trip `RegSend` in both directions. dreamvm consumes
+  erly-side next: flips its ADR 0035 from Proposed to Accepted and
+  collapses its `DistTransport` enum to one generic parameter.
 
 - **`erly-rpc-tokio::AsyncClient` lacks an `erpc` method.**
   `erly-rpc` (sans-io codec) already implements `Rpc::erpc_call` /
@@ -75,8 +74,10 @@ entries for implementation detail.
   flag (default off); wire bytes must be byte-identical (the ETF
   round-trip oracle + live-node test gate it). ADR 0009 governs
   the unsafe surface: per-crate feature gate, default-off, and a
-  >=20% improvement criterion on the RTT workload. Detail:
-  `docs/crates/erly-erldist-tokio.md` Deferred.
+  >=20% improvement criterion on the RTT workload. Builds on the
+  v0.2 generic-over-stream shape (the io_uring backend composes
+  as a different concrete `S`). Detail: `docs/crates/erly-erldist-tokio.md`
+  Deferred.
 
 ### Other cross-cutting
 
