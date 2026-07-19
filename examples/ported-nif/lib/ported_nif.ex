@@ -440,6 +440,19 @@ defmodule PortedNif do
   def rustler_init_report_probe, do: Native.init_report()
 
   @doc false
+  def rustler_scheduler_thread_probe do
+    normal = Native.scheduler_thread_normal()
+    dirty_cpu = Native.scheduler_thread_dirty_cpu()
+    dirty_io = Native.scheduler_thread_dirty_io()
+    dirty_child = Native.scheduler_thread_dirty_child()
+    true = normal
+    true = dirty_cpu
+    true = dirty_io
+    {true, false} = dirty_child
+    {normal, dirty_cpu, dirty_io, dirty_child}
+  end
+
+  @doc false
   def rustler_leaf_probe do
     ready = normalize_rustler_leaf(:ready)
     falsey = normalize_rustler_leaf(false)

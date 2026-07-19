@@ -14,6 +14,11 @@ rejection, Latin-1 atom creation and existing-only lookup, atom text conversion,
 `error_tuple`, process lookup by direct pid or registered name, fresh call-scoped
 references, and OTP's serial-before-number local-pid ordering:
 
+The Rustler-only comparison additionally checks
+`thread::is_scheduler_thread()` in normal, dirty CPU, dirty I/O, and module-load
+callback contexts. A child host thread spawned inside dirty work reports false,
+showing that scheduler context does not leak through thread creation.
+
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
@@ -90,6 +95,7 @@ The shim path and the hand-written port are different migration choices:
 | `NifUnitEnum`, `NifTaggedEnum`, `NifUntaggedEnum` | Keep Rustler's atom, tagged, and first-matching newtype enum codecs | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
 | `NifResult`, `Error`, `Return`, and aliases | Keep the Rustler return shapes; the corpus covers every `Error` variant, a term/result alias, and both `Return` arms | Return the intended value directly, or `Result<T, Exception>` for a raise |
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
+| `thread::is_scheduler_thread` | Query the current Rustler callback context; normal, both dirty classes, and the load callback report true | No hand-written twin is needed; this is a Rustler source-compatibility query rather than a BEAM value protocol |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal-process `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
@@ -186,6 +192,13 @@ subbinary compatibility; the offset-sharing binary backlog owns the fix.
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
 not have an API-compatible replacement. Model long-lived or callback-driven
 work as a DREAM native process and communicate through its mailbox instead.
+
+The standalone `rustler::thread::is_scheduler_thread()` query is supported
+without those worker APIs. It is true only while DREAM dispatches a Rustler
+normal NIF, dirty CPU/I/O worker body, or load callback. An unmanaged host
+thread or a direct off-slot shim call observes false. This is a context query,
+not permission to use dirty VM/process capabilities; resource destructor and
+`down` callback contexts remain undocumented until those callbacks exist.
 
 An unchanged Rustler `DirtyCpu` or `DirtyIo` body ignores DREAM's synthesized
 token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`

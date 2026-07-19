@@ -234,6 +234,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   an unmodified body stays a non-goal (below).
   `SchedulerFlags` is available both at the crate root and under `schedule`,
   with exact upstream values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
+- Scheduler context: `thread::is_scheduler_thread()` is supported independently
+  of Rustler's declined worker-spawn family. It returns true inside normal NIF
+  bodies, dirty CPU/I/O worker bodies, and the optional module-load callback,
+  and false on unmanaged host threads or direct off-slot shim calls. The marker
+  is installed only around Rustler dispatch, nests safely, and unwinds through
+  an RAII guard; DREAM does not add a scheduler-loop flag or infer dirty VM
+  capabilities from it. Resource destructor and `down` callback contexts remain
+  unclassified until those callbacks are executable.
 - `Env<'call>` for bounded scheduling and normal-process capabilities.
   `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a

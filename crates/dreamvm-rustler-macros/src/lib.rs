@@ -334,6 +334,11 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let schedule_option = schedule
         .dream_schedule()
         .map(|schedule| quote! { schedule = #schedule });
+    // Every normal Rustler NIF selects the Env registration pole, including a
+    // source function that does not spell an Env parameter. The semantic codec
+    // lowering injects EnvOps so decode/body/return share one arena; the BIF
+    // macro also relies on this invariant when installing Rustler's normal
+    // scheduler-thread query guard. Dirty calls use their worker-only guard.
     let env_option = (!schedule.is_dirty()).then(|| quote! { wants_env = true });
     // Rustler's source-compatible baseline is fixed at one reduction and must
     // never be silently replaced by DREAM-native calibration. The body owns

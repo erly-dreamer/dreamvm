@@ -54,6 +54,13 @@
 //! D2's owned dirty VM atom-admission capability. Scheduling either shape as
 //! `Normal` is the current migration.
 //!
+//! [`thread::is_scheduler_thread`] matches Rustler inside normal NIF bodies,
+//! dirty CPU/I/O worker bodies, and the optional module-load callback. It is
+//! false on unmanaged host threads and direct off-slot shim calls. This narrow
+//! dispatch marker does not expose Rustler's permanently declined worker-spawn
+//! family and makes no claim about unfinished resource destructor or `down`
+//! callback contexts.
+//!
 //! `NewBinary` is supported for normal calls. Resource types may implement
 //! [`Resource`], use [`resource_impl`], register manually through
 //! [`Env::register`], and run an optional `init!(..., load = callback)` in the
@@ -93,6 +100,18 @@ pub mod dynamic;
 /// Call-scoped environment compatibility path.
 pub mod env {
     pub use crate::{Env, SendError};
+}
+/// Scheduler-context inspection for portable Rustler source.
+pub mod thread {
+    /// Check whether this call is running in an ERTS-style scheduler context.
+    ///
+    /// DREAM reports `true` only while dispatching a Rustler-compatible normal
+    /// NIF, dirty CPU/I/O worker body, or module-load callback. Unmanaged host
+    /// threads and direct off-slot shim calls report `false`.
+    #[inline]
+    pub fn is_scheduler_thread() -> bool {
+        dreamvm_bif_traits::scheduler_thread::is_scheduler_thread()
+    }
 }
 /// NIF error compatibility path.
 pub mod error {
@@ -1628,21 +1647,23 @@ pub mod __private {
         ) = (&timeslice, &registration);
 
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
-                &capabilities,
-                |capabilities, scope, _| {
-                    let env = super::Env {
-                        timeslice: capabilities.0,
-                        registration: Some(capabilities.1),
-                        process: None,
-                        scope: Some(scope),
-                        call_id: std::marker::PhantomData,
-                    };
-                    let load_info = super::Term::from_raw(env, load_info);
-                    callback(env, load_info)
-                },
-            )
-            .body
+            dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                    &capabilities,
+                    |capabilities, scope, _| {
+                        let env = super::Env {
+                            timeslice: capabilities.0,
+                            registration: Some(capabilities.1),
+                            process: None,
+                            scope: Some(scope),
+                            call_id: std::marker::PhantomData,
+                        };
+                        let load_info = super::Term::from_raw(env, load_info);
+                        callback(env, load_info)
+                    },
+                )
+                .body
+            })
         }))
         .unwrap_or(false)
     }
@@ -2478,6 +2499,7 @@ mod tests {
             &mut timeslice,
             RawTerm::int(42),
             |env, load_info| {
+                assert!(thread::is_scheduler_thread());
                 assert_eq!(load_info.raw(), &RawTerm::int(42));
                 env.register::<InitResource>().unwrap();
                 assert!(schedule::consume_timeslice(env, 17));
@@ -2485,6 +2507,7 @@ mod tests {
             },
         );
         assert!(loaded);
+        assert!(!thread::is_scheduler_thread());
         assert_eq!(timeslice.consumed, vec![17]);
         assert!(
             transaction
@@ -2503,6 +2526,7 @@ mod tests {
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
         ));
+        assert!(!thread::is_scheduler_thread());
     }
 
     #[test]

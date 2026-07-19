@@ -113,6 +113,30 @@ fn dirty_consume_again(env: rustler::Env<'_>, percent: i32) -> bool {
     rustler::schedule::consume_timeslice(env, percent)
 }
 
+#[rustler::nif]
+fn scheduler_thread_normal() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn scheduler_thread_dirty_cpu() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn scheduler_thread_dirty_io() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn scheduler_thread_dirty_child() -> (bool, bool) {
+    let current = rustler::thread::is_scheduler_thread();
+    let child = std::thread::spawn(rustler::thread::is_scheduler_thread)
+        .join()
+        .expect("scheduler-thread child query");
+    (current, child)
+}
+
 #[test]
 fn init_binds_the_module_at_crate_root() {
     assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
@@ -249,4 +273,110 @@ fn dirty_consume_timeslice_is_a_no_op_in_both_dirty_classes() {
         panic!("dirty-IO consume_timeslice must return directly off-slot");
     };
     assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+}
+
+#[test]
+fn normal_scheduler_query_tracks_only_attributed_generated_dispatch_and_cleans_up() {
+    use dreamvm_bif_traits::BifProcess;
+    use dreamvm_error::{Exception, NativeOutcome};
+    use dreamvm_term::ReprView;
+
+    struct Process;
+    impl BifProcess for Process {
+        type Ctx<'a> = ();
+
+        fn set_exception(&mut self, _exc: Exception) {}
+        fn charge_reductions(&mut self, _cost: u32) {}
+        fn apply_fun(
+            &mut self,
+            _fun_term: &dreamvm_term::Term,
+            _args: &[dreamvm_term::Term],
+            _ctx: Option<&mut ()>,
+        ) -> Result<dreamvm_term::Term, Exception> {
+            unreachable!("scheduler query does not apply a fun")
+        }
+    }
+
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    let pid = erly_symbols::Pid::new(node, 1, 0, 0);
+    let attributed_pid = dreamvm_term::Pid::new(pid.clone());
+    let mut process = Process;
+    let mut ctx = ();
+    let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, pid);
+
+    let NativeOutcome::Return(off_slot) = scheduler_thread_normal_shim(&mut env, &[]) else {
+        panic!("direct normal query returns synchronously");
+    };
+    assert!(matches!(off_slot.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+
+    dreamvm_resources::async_bif::set_current_pid(attributed_pid);
+    let NativeOutcome::Return(attributed) = scheduler_thread_normal_shim(&mut env, &[]) else {
+        panic!("attributed normal query returns synchronously");
+    };
+    assert!(matches!(attributed.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
+    assert!(!rustler::thread::is_scheduler_thread());
+
+    let NativeOutcome::Except(panic) =
+        panic_with_term_shim(&mut env, &[dreamvm_term::Term::int(1)])
+    else {
+        panic!("generated normal Rustler panic must be contained");
+    };
+    assert_eq!(
+        panic.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
+    assert!(!rustler::thread::is_scheduler_thread());
+    dreamvm_resources::async_bif::clear_current_pid();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_scheduler_query_is_false_off_slot_and_true_on_both_workers() {
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_term::ReprView;
+
+    assert!(!rustler::thread::is_scheduler_thread());
+    for direct in [
+        scheduler_thread_dirty_cpu_shim(&[]),
+        scheduler_thread_dirty_io_shim(&[]),
+    ] {
+        let NativeOutcome::Return(value) = direct else {
+            panic!("direct off-slot dirty query must return synchronously");
+        };
+        assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+    }
+    let NativeOutcome::Return(direct_child) = scheduler_thread_dirty_child_shim(&[]) else {
+        panic!("direct off-slot dirty child query must return synchronously");
+    };
+    let direct_child = direct_child.as_tuple().expect("two query results");
+    assert!(direct_child.iter().all(
+        |value| matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "false")
+    ));
+
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+    for dispatch in [
+        scheduler_thread_dirty_cpu_shim as fn(&[dreamvm_term::Term]) -> NativeOutcome,
+        scheduler_thread_dirty_io_shim,
+    ] {
+        dreamvm_resources::async_bif::set_current_pid(pid.clone());
+        let outcome = dispatch(&[]);
+        dreamvm_resources::async_bif::clear_current_pid();
+        let NativeOutcome::Trap(completion) = outcome else {
+            panic!("attributed dirty query must offload behind a trap");
+        };
+        let value = completion.await.expect("dirty query worker succeeds");
+        assert!(matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
+        assert!(!rustler::thread::is_scheduler_thread());
+    }
+
+    dreamvm_resources::async_bif::set_current_pid(pid);
+    let child_outcome = scheduler_thread_dirty_child_shim(&[]);
+    dreamvm_resources::async_bif::clear_current_pid();
+    let NativeOutcome::Trap(completion) = child_outcome else {
+        panic!("attributed dirty child query must offload behind a trap");
+    };
+    let value = completion.await.expect("dirty child query succeeds");
+    let values = value.as_tuple().expect("worker and child query tuple");
+    assert!(matches!(values[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
+    assert!(matches!(values[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "false"));
 }

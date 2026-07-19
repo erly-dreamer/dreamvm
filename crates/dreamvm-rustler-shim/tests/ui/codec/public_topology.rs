@@ -86,6 +86,7 @@ fn module_paths_compile() {
         stringify!(string),
         stringify!(tuple),
     );
+    let _scheduler_query: fn() -> bool = rustler::thread::is_scheduler_thread;
 }
 
 fn main() {

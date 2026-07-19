@@ -21,6 +21,7 @@ mod introspection;
 mod kernel;
 mod native_spawn;
 pub mod pole;
+pub mod scheduler_thread;
 pub use env::{BifEnv, Env, Priority, RegisterError};
 pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};

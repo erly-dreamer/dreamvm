@@ -213,6 +213,31 @@ The crate may instead own only resource declarations or a load callback. A bare
 empty `init!` remains unsupported because it gives DREAM no compiled native
 surface to activate.
 
+### Ask whether this Rustler callback is scheduler-managed
+
+Rustler code that adjusts behavior by callback context can keep the standalone
+query unchanged:
+
+```rust
+#[rustler::nif]
+fn managed_callback() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+```
+
+It returns `true` in a normal NIF, a `DirtyCpu` or `DirtyIo` worker body, and
+the optional `init!(..., load = callback)` callback. It returns `false` on an
+unmanaged Rust thread and when a generated shim is called directly outside a
+live scheduler slot. DREAM marks only the Rustler callback boundary, not the
+whole scheduler loop, and nesting or panic unwinding restores the previous
+state.
+
+This query does not grant an `Env`, atom admission, process access, or another
+dirty capability. Rustler's `thread::spawn`, `JobSpawner`, and `ThreadSpawner`
+remain unavailable because they depend on the declined handleless `OwnedEnv`
+send model. Resource destructor and `down` callback contexts are intentionally
+not promised until those callbacks themselves are implemented.
+
 ### Register resource types during module load
 
 Use Rustler's normal resource declarations when a crate needs to establish its

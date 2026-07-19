@@ -23,6 +23,9 @@ static LOAD_INFO: AtomicI64 = AtomicI64::new(i64::MIN);
 static AUTO_REREGISTRATION_REJECTED: AtomicBool = AtomicBool::new(false);
 static MANUAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+// 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
+// A boolean could not distinguish an omitted callback from a false result.
+static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct AutomaticResource;
 
@@ -35,6 +38,8 @@ struct ManualResource;
 impl rustler::Resource for ManualResource {}
 
 fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
+    let is_scheduler_thread = rustler::thread::is_scheduler_thread();
+    LOAD_THREAD_CONTEXT.store(if is_scheduler_thread { 1 } else { 2 }, Ordering::Relaxed);
     let Ok(load_info) = i64::decode(load_info) else {
         return false;
     };
@@ -53,17 +58,42 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         rustler::schedule::consume_timeslice(env, 100),
         Ordering::Relaxed,
     );
-    manual_registered
+    manual_registered && is_scheduler_thread
 }
 
 #[rustler::nif]
-fn init_report() -> (i64, bool, bool, bool) {
+fn init_report() -> (i64, bool, bool, bool, i64) {
     (
         LOAD_INFO.load(Ordering::Relaxed),
         AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
         MANUAL_REGISTERED.load(Ordering::Relaxed),
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
+        LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
     )
+}
+
+#[rustler::nif]
+fn scheduler_thread_normal() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn scheduler_thread_dirty_cpu() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn scheduler_thread_dirty_io() -> bool {
+    rustler::thread::is_scheduler_thread()
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn scheduler_thread_dirty_child() -> (bool, bool) {
+    let current = rustler::thread::is_scheduler_thread();
+    let child = std::thread::spawn(rustler::thread::is_scheduler_thread)
+        .join()
+        .expect("scheduler-thread child query");
+    (current, child)
 }
 
 #[rustler::nif]

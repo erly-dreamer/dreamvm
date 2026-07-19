@@ -17,6 +17,12 @@ impls live in the runtime crates that consume them
 `ProcessImpl<P>`; `dreamvm-bif-erlang::ExportRegistry` implements
 `ExportLookup`).
 
+The small `scheduler_thread` module is the other runtime-neutral seam. It owns
+a nested thread-local depth used only around Rustler-compatible dispatch. Its
+RAII guard is `!Send` and restores the prior depth during unwinding. This is
+not a scheduler-loop flag: ordinary DREAM-native BIFs and unrelated work on
+the same OS thread do not enter it.
+
 ## Design background
 
 Process-aware native code needs a process type for higher-order calls,
@@ -79,6 +85,12 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     const COST_MULTIPLIER_NUMERATOR: u32;
     const COST_MULTIPLIER_DENOMINATOR: u32;
 }
+
+pub mod scheduler_thread {
+    pub fn is_scheduler_thread() -> bool;
+    #[doc(hidden)]
+    pub fn with_scheduler_thread<R>(body: impl FnOnce() -> R) -> R;
+}
 ```
 
 `ExportLookup` is the per-Scheduler view of the loaded-module export
@@ -98,6 +110,13 @@ callers.
 `SchedulingPolicy` mirrors the same-named trait in `dreamvm-interp`
 (which provides a blanket impl); the duplication exists so the macro
 doesn't need to reach into `dreamvm-interp`.
+
+`scheduler_thread` supports Rustler's standalone context query without
+turning scheduler identity into global mutable runtime state. The Rustler
+macro enters it for an attributed normal NIF and inside each dirty worker; the
+shim enters it around the optional load callback. Direct/off-slot calls remain
+false. Resource destructor and `down` callbacks are not executable yet, so
+this seam deliberately does not classify them.
 
 `EnvBifRegistration` is the link-time inventory row for a
 `#[bif(wants_env = true)]` declaration. Its function pointer and executable

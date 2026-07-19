@@ -2015,7 +2015,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         )
     })?;
 
-    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); lifecycle = PortedNif.load_nif_lifecycle_probe(); init_report = PortedNif.rustler_init_report_probe(); leaf = PortedNif.rustler_leaf_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\"); IO.puts(\"PORTED_NIF_LOAD_LIFECYCLE=\" <> Base.encode64(:erlang.term_to_binary(lifecycle))); IO.puts(\"PORTED_NIF_INIT=\" <> Base.encode64(:erlang.term_to_binary(init_report))); IO.puts(\"PORTED_NIF_LEAF=\" <> Base.encode64(:erlang.term_to_binary(leaf)))";
+    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); lifecycle = PortedNif.load_nif_lifecycle_probe(); init_report = PortedNif.rustler_init_report_probe(); leaf = PortedNif.rustler_leaf_probe(); scheduler_thread = PortedNif.rustler_scheduler_thread_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\"); IO.puts(\"PORTED_NIF_LOAD_LIFECYCLE=\" <> Base.encode64(:erlang.term_to_binary(lifecycle))); IO.puts(\"PORTED_NIF_INIT=\" <> Base.encode64(:erlang.term_to_binary(init_report))); IO.puts(\"PORTED_NIF_LEAF=\" <> Base.encode64(:erlang.term_to_binary(leaf))); IO.puts(\"PORTED_NIF_SCHEDULER_THREAD=\" <> Base.encode64(:erlang.term_to_binary(scheduler_thread)))";
     let oracle = Command::new("mise")
         .current_dir(&example)
         .env("MIX_ENV", "dev")
@@ -2038,11 +2038,13 @@ fn cmd_check_ported_nif() -> Result<(), String> {
     let stock_lifecycle = oracle_lines.next().unwrap_or_default();
     let stock_init = oracle_lines.next().unwrap_or_default();
     let stock_leaf = oracle_lines.next().unwrap_or_default();
+    let stock_scheduler_thread = oracle_lines.next().unwrap_or_default();
     if !expected.starts_with("PORTED_NIF=")
         || stock_subbinary != "PORTED_NIF_SUBBINARY=128/1048576/128"
         || !stock_lifecycle.starts_with("PORTED_NIF_LOAD_LIFECYCLE=")
         || !stock_init.starts_with("PORTED_NIF_INIT=")
         || !stock_leaf.starts_with("PORTED_NIF_LEAF=")
+        || !stock_scheduler_thread.starts_with("PORTED_NIF_SCHEDULER_THREAD=")
         || oracle_lines.next().is_some()
     {
         return Err(format!(
@@ -2144,9 +2146,10 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         );
     }
 
-    let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), InitReport='Elixir.PortedNif':rustler_init_report_probe(), Leaf='Elixir.PortedNif':rustler_leaf_probe(), Encoded=base64:encode(term_to_binary(Corpus)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), InitEncoded=base64:encode(term_to_binary(InitReport)), LeafEncoded=base64:encode(term_to_binary(Leaf)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_LOAD_LIFECYCLE=~s~nPORTED_NIF_INIT=~s~nPORTED_NIF_LEAF=~s~n\", [Encoded,Bytes,Referenced,Copied,LifecycleEncoded,InitEncoded,LeafEncoded]), halt(0).";
-    let rustler_expected =
-        format!("{dream_expected}\n{stock_lifecycle}\n{stock_init}\n{stock_leaf}");
+    let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), InitReport='Elixir.PortedNif':rustler_init_report_probe(), Leaf='Elixir.PortedNif':rustler_leaf_probe(), SchedulerThread='Elixir.PortedNif':rustler_scheduler_thread_probe(), Encoded=base64:encode(term_to_binary(Corpus)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), InitEncoded=base64:encode(term_to_binary(InitReport)), LeafEncoded=base64:encode(term_to_binary(Leaf)), SchedulerThreadEncoded=base64:encode(term_to_binary(SchedulerThread)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_LOAD_LIFECYCLE=~s~nPORTED_NIF_INIT=~s~nPORTED_NIF_LEAF=~s~nPORTED_NIF_SCHEDULER_THREAD=~s~n\", [Encoded,Bytes,Referenced,Copied,LifecycleEncoded,InitEncoded,LeafEncoded,SchedulerThreadEncoded]), halt(0).";
+    let rustler_expected = format!(
+        "{dream_expected}\n{stock_lifecycle}\n{stock_init}\n{stock_leaf}\n{stock_scheduler_thread}"
+    );
     check_source_free_erl_eval(
         &example,
         &rustler_output,

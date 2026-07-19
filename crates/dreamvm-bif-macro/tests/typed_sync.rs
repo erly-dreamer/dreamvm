@@ -72,6 +72,16 @@ fn typed_with_env(_env: &mut dyn EnvOps, value: u64) -> u64 {
     value + 1
 }
 
+#[bif(
+    module = "typed_sync_test",
+    name = "native_scheduler_marker",
+    arity = 0,
+    cost = 1
+)]
+fn native_scheduler_marker() -> bool {
+    dreamvm_bif_traits::scheduler_thread::is_scheduler_thread()
+}
+
 fn returned(outcome: NativeOutcome) -> Term {
     match outcome {
         NativeOutcome::Return(term) => term,
@@ -147,6 +157,21 @@ fn raw_terms_remain_an_escape_hatch() {
         returned(raw_borrow_shim(std::slice::from_ref(&value))),
         value
     );
+}
+
+#[test]
+fn dream_native_bif_does_not_enter_the_rustler_scheduler_marker() {
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+    dreamvm_resources::async_bif::set_current_pid(pid);
+    let result = returned(native_scheduler_marker_shim(&[]));
+    dreamvm_resources::async_bif::clear_current_pid();
+
+    assert_eq!(
+        result.as_atom().map(|atom| atom.atom().as_str()),
+        Some("false")
+    );
+    assert!(!dreamvm_bif_traits::scheduler_thread::is_scheduler_thread());
 }
 
 #[test]

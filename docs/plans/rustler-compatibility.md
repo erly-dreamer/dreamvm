@@ -99,10 +99,15 @@ evidence attached to every Rustler row.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.
+- [x] Ship standalone `thread::is_scheduler_thread` with exact normal,
+  DirtyCpu, DirtyIo, module-load callback, and unmanaged/off-slot observations.
+  Keep it independent of the permanently declined worker-spawn family and do
+  not classify resource destructor/down callbacks before they are executable.
 - [ ] Close capability-bearing, feature, and resource topology that cannot be
-  represented by an empty path alone, including `serde`, the scheduler-thread
-  query, and resources. `types::elixir_struct` is shipped with its exact
-  construction/inspection behavior. NIF-version spellings now resolve in
+  represented by an empty path alone, including `serde` and resources.
+  `types::elixir_struct` and the standalone scheduler-thread query are shipped
+  with their exact construction/inspection and callback-context behavior.
+  NIF-version spellings now resolve in
   the exact upstream chain as compatibility/minimum markers rather than C-ABI
   selectors; keep raw C-facing paths in the permanent-boundary section below.
 

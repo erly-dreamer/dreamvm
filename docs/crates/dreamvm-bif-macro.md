@@ -161,6 +161,14 @@ is no scheduler to retain and resume a trap. It receives a never-cancelled
 token. This form is useful for focused unit tests, but does not weaken the
 attributed scheduler contract.
 
+When the private `__dreamvm_authoring = "rustler"` marker is present, generated
+code also brackets the Rustler callback with
+`dreamvm_bif_traits::scheduler_thread`. An attributed normal environment shim
+enters the marker around the Rustler inner call. A dirty shim enters it only in
+the worker closure, never during a direct off-slot call. The marker therefore
+matches Rustler's callback context without adding a flag to the scheduler loop
+or changing DREAM-native `#[bif]` execution.
+
 `dirty_cpu` and `dirty_io` currently use the same tracked worker mechanism.
 Their different names do not select different executors today.
 
@@ -210,6 +218,12 @@ whether `cost` was written, preserves the source kind, derives scheduling class
 from `schedule`, and records the selected charge owner and authoring surface.
 Each registration also carries the declaring Cargo package and Rust module
 path. Runtime dispatch evaluates the model and never consults the metadata.
+
+The Rustler authoring marker has one runtime effect beyond metadata: it selects
+the scheduler-context guard described above. The branch is resolved during
+macro expansion, so ordinary DREAM-native shims contain no query, guard, or
+thread-local access. Module-load callbacks are outside `#[bif]` lowering and
+enter the same guard in the Rustler shim itself.
 
 Every form also submits one `BifDeclaration` to a shared metadata inventory.
 This does not participate in dispatch. It gives wrapper interception checks one
