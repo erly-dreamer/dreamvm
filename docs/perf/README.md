@@ -36,7 +36,10 @@ in [the Rust interop performance guide](../rust-interop/15-performance.md).
 Maintainers investigating default native-function costs can collect physical-
 work evidence with the fail-closed
 [advisory native-cost measurement](native-cost-calibration.md) runbook. That
-evidence does not derive reductions or change runtime costs.
+evidence does not derive reductions or change runtime costs. The
+[NIF ergonomics and cost plan](../plans/nif-ergonomics-and-cost.md) records the
+current pause boundary. Startup work is sequenced in the
+[boot performance plan](../plans/boot-performance.md).
 
 Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and

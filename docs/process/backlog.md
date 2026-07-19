@@ -5,6 +5,11 @@ the current direction, and the [roadmap](../design/02-roadmap.md) describes the
 milestone outcomes. Remove an entry when it is complete; Git history and the
 owning design or scope document preserve the result.
 
+The four current focused programs have bounded sequencing and completion gates
+under [`docs/plans/`](../plans/). Keep this backlog for work outside those
+plans, and link rather than copy a focused plan when the same item appears in a
+milestone queue.
+
 Use the narrowest owner for new work:
 
 - Put crate-local work in the crate's `docs/crates/<name>.md` deferred section.
@@ -181,12 +186,11 @@ alone.
 
 #### Measured lanes
 
-- Run a bounded checkpoint/restore spike for the fast-scaling story: CRIU on
-  a booted `dreamvm` daemon (and a Firecracker snapshot if the host allows),
-  measuring restore-to-first-request and cataloguing the sharp edges
-  (listening sockets, EPMD registration, time rebase, entropy). The output
-  feeds the boot-snapshot design's resume-hook contract in triggered work;
-  do not build a test-only or VM-native snapshot mechanism from this spike.
+- Reopen the bounded CRIU/Firecracker checkpoint experiment only under the
+  [checkpoint and restore research contract](../design/checkpoint-restore.md).
+  It requires a checkpoint-aware application, lifecycle-hook ownership, stable
+  artifact provenance, and an agreed host environment. Do not build a
+  test-only or VM-native snapshot mechanism from an OS-image spike.
 - Measure the reduction-accounting tax. The control surface is monomorphic
   scaffolding, not a shipped knob: `SchedulingPolicy` carries `SLOT_BUDGET`,
   `ALLOW_PREEMPTION`, cost multipliers, `CostModel`, and `YieldStrategy` as
@@ -602,62 +606,15 @@ flake means the isolation is incomplete.
 
 ## v0.9 and pre-1.0 work
 
-- **Pre-lowered boot images.** ADR 0039 accepts the internal ownership,
-  deterministic envelope, symbolic binding, exact selected-source admission,
-  and same-source raw-fallback contracts. The two internal format stages are
-  complete: `dreamvm-ir` owns the exhaustive relocatable codec and recorded
-  atom plan, and `dreamvm-boot-image` owns the bounded sans-I/O envelope and
-  typed applicability boundary. The code-server stage now admits only exact
-  embedded OTP/Elixir source winners, validates symbolically before live atom
-  binding, falls back to the same raw bytes on pre-mutation rejection, and
-  shares that seam across ordinary loader paths. Continue with
-  (4) CLI generation from the finalized runtime ZIP and
-  generated-project carrying,
-  and (5) fixed runtime boot-set differential coverage and startup/size/page-
-  fault/RSS measurement. Defer application images, compression or mmap,
-  parallel admission, cross-version decoding, image-only runtimes, remote
-  artifact trust, snapshots, and combined AOT packaging until that evidence
-  exists.
-- **Build-time AOT.** ADR 0038 and `dreamvm-native-code` establish the internal
-  native ABI, exact deterministic artifact key, target boundary, and inert
-  static descriptors. Shared Cranelift lowering is backend-neutral while JIT
-  finalization and executable-pointer ownership remain in the JIT adapter.
-  Runtime JIT state is generation-specific: exact raw source identity or a
-  process-local synthetic discriminator separates old and current bodies, and
-  only current code may publish through an MFA dispatch slot. ABI-headed
-  immutable JIT bindings now remove epoch and dispatch-slot allocation
-  addresses from emitted code; deterministic first-encounter ordinals select
-  retained slots. The private JIT frame/code layouts now implement the
-  ABI-headed two-pointer entry directly and keep call-scoped services out of
-  reusable contexts. Typed per-body stores now remove literal, select-table,
-  operand-vector, and bit-syntax-command allocation addresses from reusable
-  code, including nested flagged literal operands. Direct same-module calls
-  retain their text relocations while loading the callee's exact context from
-  deterministic binding tables; two-phase SCC groups cover member cycles,
-  wrappers, fused bodies, and resumed bodies without ownership cycles. The
-  size-negotiated context addition advances the native ABI from 1.0 to 1.1.
-  Stable runtime-helper binding advances it to 1.2: 69 explicit semantic
-  ordinals resolve through a process-lifetime table validated once at context
-  construction, while generated calls load and invoke the selected address
-  indirectly. Private helper symbols and addresses no longer enter imports or
-  reusable text.
-  Deterministic artifact-local symbols now use the exact artifact digest,
-  entry label, and typed role; the JIT keeps a separate reload namespace. The
-  canonical value-only per-module artifact plan closes S3d callees and SCC
-  non-member call-outs inside one definition graph, resolves BEAM entry labels
-  to their actual callable roles, and classifies catalog entries separately
-  from internal bodies. Its fixed artifact policy is immune to JIT benchmark
-  environment controls. Next, emit per-module `cranelift-object` objects and
-  manifests from that graph. The first adapter may gate on an ordinary leaf;
-  before admitting SCC, fused, tail-body, or wrapper definitions, add their
-  canonical value-only emission recipes to the plan rather than rediscovering
-  recursion structure in the adapter. Then link and retain artifacts in
-  generated `dreamvm build` executables, and bind only exact committed
-  generations through the existing slots. Bytecode and IR remain for deopt and
-  tracing. Initial
-  artifacts are static build inputs, not runtime-loaded sidecars. Supporting
-  multiple OTP versions still requires a per-version compatibility program;
-  AOT only changes startup cost.
+- **Pre-lowered boot images.** Continue the exact finalized-archive generation,
+  runtime carrying, differential, and measurement work in the
+  [boot performance plan](../plans/boot-performance.md). ADR 0039 and the crate
+  scopes remain the artifact and admission authorities.
+- **Build-time AOT.** The symbol-graph prerequisite is complete and the program
+  is paused before definition-recipe expansion and object emission. The
+  [build-time AOT plan](../plans/aot.md) retains the open object, assembly,
+  registration, equivalence, and measurement phases; ADR 0038 and the native/JIT
+  crate scopes remain the contract authorities.
 - **Deployment targets.** Design WASM, embedded, and unikernel targets when the
   beyond-BEAM program starts. They are parked, not declined.
 - **Distribution serve loop.** Extract the duplicated daemon
@@ -710,9 +667,11 @@ trigger.
   `arc_swap` module snapshots.
 - **IR specialization.** Count interpreter type tests provable by type-chunk
   facts in a Mix compile. Build nothing without at least a 2% ceiling.
-- **Boot snapshots.** After the AOT boot-set increment, consider serialized
-  post-boot state for tooling or serverless/unikernel cold start. Restoration
-  must rebase time and let supervision replace external resource holders.
+- **Boot snapshots.** Reopen only through the
+  [checkpoint and restore research contract](../design/checkpoint-restore.md),
+  after the OS-image ladder proves a concrete workload and lifecycle. Tooling,
+  serverless/unikernel, and fork-per-test consumers must share that contract;
+  do not create a separate test-only format.
 - **Compiled eval cache.** When short-lived tooling work resumes, evaluate an
   on-disk `erl -eval` cache keyed by expression and DREAM version.
 - **Sandboxed WASM NIFs.** Share the v0.9 WASM deployment design if either

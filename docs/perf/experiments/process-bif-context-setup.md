@@ -49,9 +49,8 @@ where the persistent capacity parks between slots (a `Scheduler` field
 here, since `ProcessBifCtx` owns the Vec for the slot and has no field
 to hand back to).
 
-Attribution is via an LD_PRELOAD malloc counter
-(`~/dreamvm-test-perf/scripts/sched-wakeup-malloc-slope.sh`): the
-per-round-trip malloc slope is deterministic and host-noise-immune,
+Attribution used an LD_PRELOAD malloc counter; the per-round-trip malloc slope
+is deterministic and host-noise-immune,
 which matters because a wall-clock A/B of a ~2-malloc/round-trip delta
 is noise-bound on a busy host (needs quiet-host A/B). Measured on the
 `pingpong` and `gs_pingpong` rigs:

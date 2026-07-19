@@ -52,9 +52,9 @@ the wakeup chain.
 
 This is **primarily an erly change**, not a `dreamvm-distribution` one -- the RTT
 path lives in `erly-rpc-tokio` / `erly-erldist-tokio` / `erly-erldist`. Per the
-erly-pool pattern (erly is a path-dep; direct edits break in-flight dreamvm
-builds), io_uring work goes through `~/projects/erly/.claude/agent-pool/slot-*`.
-The dreamvm side is only the rig + the verdict.
+cross-repository ownership rule, the erly change must land and be verified in
+the erly repository before DREAM updates its path dependency. The DREAM side is
+only the rig and the verdict.
 
 ## Risks
 

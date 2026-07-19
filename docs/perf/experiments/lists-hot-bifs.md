@@ -69,13 +69,11 @@ the current crate:
   A miss rebuilds the result instead of performing repeated `Vec::remove`
   shifts.
 
-Measurement commands, powersave governor:
+Measurement commands, powersave governor. The original allocation A/B used a
+local malloc-counter wrapper; the retained repository commands reproduce the
+Criterion rows without depending on that external harness:
 
 ```bash
-SAMPLE_SIZE=40 MEASUREMENT_TIME=1 WARM_UP_TIME=1 \
-  /home/devuser/dreamvm-test-perf/scripts/perf-lists-search-ab.sh \
-  save lists-delete-subtract-before
-
 cargo bench -p dreamvm-bif-lists --bench lists_search -- lists_delete_2 \
   --sample-size 40 --measurement-time 1 --warm-up-time 1 \
   --baseline-lenient lists-delete-subtract-before

@@ -9,8 +9,8 @@ center of gravity now.
 
 ## The cost model, DREAM today vs OTP
 
-One message hop in ring today (references in
-`~/dreamvm-jit-next-steps.md` and the negative-probe run docs):
+One message hop in ring today (see the retained process-row experiments and
+negative-probe run records under `docs/perf/`):
 
 1. receiver executes `wait` -> scheduler parks it (status flip, task map)
 2. sender `!` -> op_send -> try_deliver_local_pid_user_fast (table

@@ -4,6 +4,9 @@ This page helps a maintainer resume work without relying on an earlier session.
 Read [AGENTS.md](../../AGENTS.md) first for the project contract, build commands,
 and common pitfalls.
 
+This repository is self-contained. No home-directory bootstrap, session plan,
+or external documentation checkout is required or authoritative for grounding.
+
 ## Project posture
 
 DREAM is a Rust implementation of a BEAM-compatible virtual machine built on
@@ -34,6 +37,7 @@ the reasoning and boundaries in more detail.
 - Inspect `git status --short`, the current diff, and recent commits. Preserve
   unfamiliar worktree changes.
 - Read [plan.md](plan.md) for the active project direction.
+- Follow the relevant [maintainer plan](../plans/) for the current focused arc.
 - Read the relevant [crate scope document](../crates/) before changing a crate.
 - Consult [backlog.md](backlog.md) when selecting or placing durable unfinished
   work.
@@ -79,6 +83,7 @@ session log in the plan.
 - [Documentation index](../README.md): task and audience routes.
 - [Architecture](../design/01-architecture.md): crate layers and ownership.
 - [Roadmap](../design/02-roadmap.md): milestone direction.
+- [Maintainer plans](../plans/): active and intentionally paused focused arcs.
 - [Rust interop](../rust-interop/README.md): native SDK and Rust/BEAM boundary.
 - [Working loop](loop.md): implement, verify, route findings, and commit.
 - [Orchestration](orchestration.md): parallel worktree and integration rules.

@@ -6,6 +6,8 @@ completion ledger and design sequence for the high-level Rustler 0.37 surface;
 the [crate scope](../crates/dreamvm-rustler-shim.md) remains the authority on
 what exists today. Public guidance must summarize current supported behavior
 without importing this audit history or advertising a design-gated row.
+The [focused maintainer plan](../plans/rustler-compatibility.md) summarizes the
+program order and completion gates without replacing this ledger.
 
 Authorities: the shim's scope doc
 (`docs/crates/dreamvm-rustler-shim.md`), the BIF-authoring decision

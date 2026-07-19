@@ -384,7 +384,7 @@ through every time reader) landed first. On top of it:
   than tens of seconds.
 - **BEAM veneer (pillar 3's `dreamvm_test` / `DreamVM.Test.Clock`).** The
   BEAM-facing door landed, capability-gated per
-  [ADR 0036](decisions/0036-biftable-capability-axis.md): `dreamvm_test:freeze/0`
+  [ADR 0036](../decisions/0036-biftable-capability-axis.md): `dreamvm_test:freeze/0`
   / `advance/1` / `unfreeze/0` / `compress/0` (Rust `#[bif]`s over the same
   `VirtualClock`) plus the `DreamVM.Test.Clock` Elixir companion, absent on a
   production VM and driving BEAM timeout tests on a clock-capable one. Design +
@@ -510,10 +510,11 @@ DREAM: boot the application once, snapshot the VM, and start every test from
 a copy-on-write fork of that snapshot. Suite setup cost collapses to
 per-suite instead of per-test, and every test still gets pristine state.
 
-Blocked on: the VM-native snapshot/restore program (the serverless boot work).
-When that lands, the test fixture is nearly free — design the snapshot
-contract with the fork-for-tests consumer in mind, not only the
-serverless one. Do not build a test-only snapshot mechanism first.
+Blocked on the later-wave
+[checkpoint and restore program](checkpoint-restore.md). If its OS-image
+evidence eventually justifies a VM-native format, design the contract with the
+fork-for-tests consumer in mind, not only the serverless one. Do not build a
+test-only snapshot mechanism first.
 
 ### 9. Cross-boundary hooks
 

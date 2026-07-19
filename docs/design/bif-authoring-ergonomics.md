@@ -1,5 +1,9 @@
 # BIF authoring ergonomics and cost calibration
 
+The [NIF ergonomics and cost plan](../plans/nif-ergonomics-and-cost.md) records
+the current portfolio boundary and reopen conditions. This document remains the
+authority for the authoring decision, implementation status, and analysis.
+
 ## Decision (2026-07-18)
 
 The maintainer settled the direction; the detailed analysis below stands, with

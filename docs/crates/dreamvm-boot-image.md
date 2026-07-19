@@ -3,6 +3,9 @@
 Status: implemented internal envelope and code-server admission consumer; no
 CLI producer or runnable user workflow.
 
+The remaining producer, carrying, and measurement sequence is tracked in the
+[boot performance plan](../plans/boot-performance.md).
+
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

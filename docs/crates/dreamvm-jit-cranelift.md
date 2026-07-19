@@ -1,5 +1,9 @@
 # dreamvm-jit-cranelift
 
+The [build-time AOT plan](../plans/aot.md) records the current pause boundary
+and the later object/assembly program. This scope remains authoritative for the
+JIT and artifact-planning contracts implemented here.
+
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

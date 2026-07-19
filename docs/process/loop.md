@@ -6,8 +6,8 @@ guard against lost findings, not a reporting ritual.
 ## Work a coherent slice
 
 - Inspect the worktree and recent commits before editing.
-- Read [plan.md](plan.md), the relevant crate scope document, and any ADR that
-  owns the boundary being changed.
+- Read [plan.md](plan.md), the relevant [focused maintainer plan](../plans/),
+  crate scope document, and any ADR that owns the boundary being changed.
 - Choose the smallest slice that produces a useful, testable result. Make
   reasonable reversible decisions without waiting for routine confirmation.
 - Prefer a failing regression or external compile proof before fixing a bug.

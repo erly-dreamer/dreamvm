@@ -29,8 +29,10 @@ The rest of the tree is written primarily for maintainers and contributors:
 - [Per-crate scope documents](crates/README.md)
 - [Performance methods and evidence](perf/README.md)
 - [Repository orientation](process/bootstrap.md),
-  [current work](process/plan.md), [backlog](process/backlog.md), and the
-  [working loop](process/loop.md)
+  [current work](process/plan.md), [focused maintainer plans](plans/),
+  [backlog](process/backlog.md), and the [working loop](process/loop.md)
+- [Checkpoint and restore research contract](design/checkpoint-restore.md), a
+  later-wave design rather than a currently supported feature
 - [Upstream issues](upstream-issues.md) and
   [ecosystem footguns](upstream-footguns.md)
 

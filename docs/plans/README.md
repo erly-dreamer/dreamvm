@@ -1,0 +1,44 @@
+# Maintainer plans
+
+These plans turn the current project direction into bounded programs of work.
+They name outcomes, ordering, dependencies, and completion gates without
+duplicating the crate scopes, ADRs, compatibility ledgers, or measurement
+records that remain authoritative for their individual contracts.
+
+The current portfolio is:
+
+- [Rustler compatibility](rustler-compatibility.md): finish the supported
+  high-level Rustler 0.37 surface up to DREAM's permanent semantic boundaries.
+- [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
+  authoring and advisory-measurement surface coherent; further cost automation
+  is paused at the empty-overlay boundary.
+- [Boot performance](boot-performance.md): produce, carry, and measure the
+  first exact-source OTP BootImage while preserving raw BEAM fallback.
+- [Build-time AOT](aot.md): paused after the completed symbol-graph seam and
+  before object emission and executable integration.
+
+The four plans are intentionally not release diaries. Completed implementation
+belongs in crate scopes and public documentation, durable decisions in ADRs,
+and experimental evidence in `docs/perf/`. Cross-cutting unfinished work that
+is not part of one of these active or paused programs belongs in the
+[backlog](../process/backlog.md).
+
+Checkpoint/restore is a researched later-wave program, not an active fifth
+plan. Its reopen conditions and experiment contract live in
+[checkpoint and restore](../design/checkpoint-restore.md).
+
+Other later-wave work remains routed to its existing authority:
+
+- measured runtime optimization to the [performance status](../perf/status.md),
+  experiments, and [backlog](../process/backlog.md);
+- LiveView and compiler-observatory follow-ons to
+  [Rust LiveView](../design/rust-liveview.md) and the
+  [compiler observatory](../design/compiler-observatory.md);
+- virtual time, code overlays, invariant monitors, snapshot consumers, and the
+  capability-gated test veneer to the
+  [testing experience design](../design/testing-experience.md);
+- toolchain updates, assembly expansion, the child-command resolver, release
+  acceptance, and runtime-boundary audits to the backlog and their linked
+  scopes; and
+- WASM, embedded, and unikernel exploration to the roadmap and backlog until a
+  concrete deployment program opens.

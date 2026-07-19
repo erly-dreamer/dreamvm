@@ -8,8 +8,9 @@ process rows (`ring`, `gen_server`) pay in every hot receive/send op, as a
 behavior-neutral substrate for the follow-up wake-classification and
 process-op-JIT lanes?
 
-This is Recommendation 2 from `~/dreamvm-jit-next-steps.md`. The bar is
-behavior-neutral with counters neutral-or-better; a direct win is a bonus, a
+This tests the stable current-process-slot recommendation retained in the
+process-row studies. The bar is behavior-neutral with counters
+neutral-or-better; a direct win is a bonus, a
 regression >1% on either focused row is a stop-and-investigate. Wake
 classification / preflip (Recommendation 3) is explicitly a follow-up lane and
 is NOT in this change.

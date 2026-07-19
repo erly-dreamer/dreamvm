@@ -1,5 +1,9 @@
 # dreamvm-native-code
 
+The [build-time AOT plan](../plans/aot.md) records the current pause boundary
+and the sequence after reopening. This scope remains authoritative for the
+crate's contract.
+
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

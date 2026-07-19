@@ -2,8 +2,9 @@
 
 This page maps DREAM's milestones. It describes outcomes, not the implementation
 queue. Current work lives in [the plan](../process/plan.md), detailed unfinished
-work lives in [the backlog](../process/backlog.md), and measured performance
-lives under [docs/perf](../perf/README.md).
+work lives in the [focused maintainer plans](../plans/) and
+[backlog](../process/backlog.md), and measured performance lives under
+[docs/perf](../perf/README.md).
 
 ## Current position
 

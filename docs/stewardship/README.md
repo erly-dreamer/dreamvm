@@ -3,8 +3,9 @@
 These pages define the project-wide rules used to evaluate features, fixes,
 refactors, and release work. They are written for maintainers and contributors.
 Current priorities live in [the plan](../process/plan.md), unfinished work lives
-in [the backlog](../process/backlog.md), and architectural decisions live in
-[the ADRs](../decisions/README.md).
+in the [focused maintainer plans](../plans/) and
+[backlog](../process/backlog.md), and architectural decisions live in the
+[ADRs](../decisions/README.md).
 
 ## Find the relevant rule
 
