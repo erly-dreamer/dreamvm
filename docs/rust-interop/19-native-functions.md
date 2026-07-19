@@ -282,12 +282,18 @@ is idempotent; a different Rust type claiming that name is an error.
 Normal NIFs may now construct and return `ResourceArc<T>`, accept owned
 `ResourceArc<T>` or borrowed `&T` arguments, and inspect a checked borrow with
 `Term::try_get_resource`. See [Using Rustler resources](20-rustler-resources.md)
-for the complete example and ownership model. Allocation during this load
-callback, destructor/down execution, resource monitors, dirty resource values,
-and resource-backed binary aliasing are not available yet. A callback may use
-the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`; do not
-rely on other `Env` verbs. As on stock BEAM, side effects performed by callback
-code outside the registration transaction cannot be rolled back.
+for the complete example and ownership model. Do not allocate a `ResourceArc`
+during this callback: Rustler's constructor reaches `enif_alloc_resource`,
+for which ERTS has an internal checked-build assertion saying "not allowed in
+load/upgrade" and no defined supported behavior. Rustler 0.37 exposes no
+upgrade callback. DREAM contains the constructor panic and records the attempt
+as a sticky initialization violation, so catching it cannot make DREAM's load
+commit; the load is vetoed and no candidate types are published. A callback may
+use the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`;
+do not rely on other `Env` verbs. As on stock BEAM, side effects performed by
+callback code outside the registration transaction cannot be rolled back.
+Destructor/down execution, resource monitors, dirty resource values, and
+resource-backed binary aliasing remain unavailable.
 
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is
@@ -765,11 +771,14 @@ This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
 normal-resource capability, not general `Env` support. `NewBinary`,
 `MapIterator`, `make_ref`, `whereis_pid`, and normal-call `ResourceArc` codecs
 work through this arena. Portable `binary_to_term` works in normal and
-initialization calls. Resource callbacks, monitors, binaries, load-callback
-allocation, dirty resource values, and the remaining `Env` verbs are unfinished
-compatibility work; a crate that uses those paths currently needs a
-DREAM-native port. Hand-written `Encoder` and `Decoder` implementations and all
-eight derives above are supported for normal NIF signatures.
+initialization calls. Resource callbacks, monitors, binaries, dirty resource
+values, and the remaining `Env` verbs are unfinished compatibility work; a
+crate that uses those paths currently needs a DREAM-native port. Load-callback
+resource allocation is different: upstream defines no supported behavior for
+it, so DREAM deliberately vetoes its load callback instead of treating
+allocation there as a future compatibility feature.
+Hand-written `Encoder` and `Decoder` implementations and all eight derives
+above are supported for normal NIF signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

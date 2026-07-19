@@ -135,9 +135,18 @@ The supported value and codec path is for normal NIF calls. Use
 the shim emits a focused compile error for dirty `ResourceArc` signatures.
 Borrowed `&T` values are call-scoped and likewise cannot move to dirty work.
 
+Do not allocate a `ResourceArc` in the module load callback. Rustler's
+constructor calls `enif_alloc_resource`; ERTS has an internal checked-build
+assertion that this is "not allowed in load/upgrade" and defines no supported
+behavior for the call. Rustler 0.37 exposes no upgrade callback. DREAM masks
+normal-call allocation authority while its load callback runs; an attempted
+constructor panic is contained and marks a sticky violation, vetoing the load
+without publishing the candidate resource types even when callback code catches
+the panic. Source verification and DREAM's rejection test therefore replace a
+stock-runtime oracle here.
+
 The following remain separate work:
 
-- allocating a `ResourceArc` inside the module-load callback;
 - environment-taking `destructor` and process-monitor `down` callbacks;
 - `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
 - resource-backed binaries; and

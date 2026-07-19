@@ -172,6 +172,18 @@ evidence attached to every Rustler row.
   `Term::try_get_resource`, type naming, and registration-order selection.
 - [x] Keep Rustler last-term destruction distinct from DREAM's force-close and
   tombstone lifecycle; neither contract may be approximated by the other.
+- [x] Source-verify that Rustler's `ResourceArc::new` reaches
+  `enif_alloc_resource` and that ERTS has an internal checked-build assertion
+  calling it "not allowed in load/upgrade", with no defined supported result.
+  Treat this as a rejected boundary rather than a provisional-generation
+  feature: mask any ambient normal-call capability, contain the constructor
+  panic, record a sticky violation so user `catch_unwind` cannot bypass DREAM's
+  load veto, and prove that the payload drops exactly once and rejected state
+  remains unpublished. Prove that the sticky shim scope clears with a later
+  independent registration; retain the same-VM abort/retry proof in
+  `aborted_resource_registration_does_not_leak_a_searchable_type`. Use source
+  anchors plus the focused DREAM test; do not execute assertion-protected
+  upstream behavior as a stock oracle.
 - [ ] Add the common `#[resource_impl]` destructor/down callback profile after
   defining its scheduler-owned Env and monitor lifecycle.
 - [ ] Add independent process monitoring and demonitoring for resources with

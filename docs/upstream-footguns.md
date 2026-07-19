@@ -11,6 +11,31 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 
 ## Native APIs with status and output values
 
+### `ResourceArc::new` has no supported initialization behavior
+
+- **Audit:** does a Rustler compatibility layer let a module initialization
+  callback inherit ordinary-call resource allocation authority?
+- **What bit us:** Rustler 0.37.4's `ResourceArc::new` unconditionally calls
+  `enif_alloc_resource`. OTP's ERTS source has an internal checked-build
+  assertion that the resource type already has its committed owner links and
+  marks the call "not allowed in load/upgrade"; upstream defines no supported
+  result. The safe-looking Rust constructor does not guard this context itself,
+  and Rustler 0.37 exposes no upgrade callback.
+- **DREAM behavior:** its load callback may register resource types but may not
+  allocate them. The shim masks any outer normal-call capability; an attempted
+  constructor marks a sticky initialization violation before panicking, so user
+  `catch_unwind` cannot bypass the load veto. The rejection publishes no
+  candidate set and drops the payload once.
+- **Mitigation and proof:** keep allocation authority exclusive to normal calls
+  for an exact committed generation. Use the focused shim rejection test and
+  source verification rather than running undefined, assertion-protected
+  behavior as a stock-runtime oracle. Same-VM abort/retry remains covered by
+  `aborted_resource_registration_does_not_leak_a_searchable_type` in the code
+  server lifecycle tests.
+- **Authority:** Rustler 0.37.4 `src/resource/arc.rs::ResourceArc::new`; pinned
+  OTP `erts/emulator/beam/erl_nif.c::enif_alloc_resource`; OTP ERTS NIF
+  reference, resource-object lifecycle section.
+
 ### `erts_active_export_entry` does not mean “currently loaded function”
 
 - **Audit:** does a safe `EXPORT_EXT` decoder treat OTP's

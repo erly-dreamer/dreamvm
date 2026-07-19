@@ -337,12 +337,17 @@ proof, not a forced mapping):
 - Resource callbacks and extended ownership. Registration, ordinary-call
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
   codecs, exact generation/type rejection, and ordinary final `Drop` are
-  shipped. Allocation in the load callback still needs a provisional
-  generation owner. `Monitor` remains an opaque callback-signature placeholder;
-  env-taking destructor/down callbacks, independent monitor/demonitor, and
-  resource-backed binaries require scheduler-owned designs. Target death must
-  invoke `down` without closing the resource, so DREAM's single-owner
-  force-close facility remains deliberately separate.
+  shipped. Resource allocation in initialization is not a remaining
+  compatibility feature: ERTS has an internal checked-build assertion that it
+  is not allowed in load/upgrade contexts and defines no supported result.
+  Rustler 0.37 exposes no upgrade callback; in DREAM's load callback the shim
+  masks normal-call authority and records a sticky initialization violation so
+  an attempted `ResourceArc::new` safely vetoes the load even if callback code
+  catches its panic. `Monitor` remains an opaque callback-signature
+  placeholder; env-taking destructor/down callbacks, independent
+  monitor/demonitor, and resource-backed binaries require scheduler-owned
+  designs. Target death must invoke `down` without closing the resource, so
+  DREAM's single-owner force-close facility remains deliberately separate.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the

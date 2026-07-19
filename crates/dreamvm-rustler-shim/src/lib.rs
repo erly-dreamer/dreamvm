@@ -68,9 +68,14 @@
 //! exact module-generation transaction. Automatic declarations run before the
 //! callback; false, panic, or registration failure vetoes the load. Normal
 //! calls support [`ResourceArc`] construction, owned and borrowed decoding,
-//! stable reference-term encoding, and `Term::try_get_resource`. Allocation in
-//! the load callback, destructor/down execution, monitoring, resource-backed
-//! binaries, and dirty resource values are unfinished.
+//! stable reference-term encoding, and `Term::try_get_resource`. OTP's ERTS
+//! source has an internal checked-build assertion that allocation is not
+//! allowed in its load/upgrade contexts; it defines no supported result there.
+//! DREAM masks any ambient normal-call authority and records an attempted
+//! load-callback [`ResourceArc::new`] before it panics. The attempt safely
+//! vetoes DREAM's load even if callback code catches the panic. Destructor/down
+//! execution, monitoring, resource-backed binaries, and dirty resource values
+//! remain unfinished.
 //! Normal-call [`Env::send`] supports same-VM [`LocalPid`] delivery with exact
 //! dead/exiting failure; general send targets and reference operations beyond
 //! [`Env::make_ref`] are still unfinished. The process and atom operations
@@ -101,6 +106,81 @@ mod call_arena;
 mod codec;
 #[doc(hidden)]
 pub mod dynamic;
+mod init_resource_allocation {
+    std::thread_local! {
+        static VIOLATIONS: std::cell::RefCell<Vec<bool>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    pub(crate) fn with_scope<R>(body: impl FnOnce() -> R) -> (R, bool) {
+        let guard = InitResourceAllocationGuard::install();
+        let result = body();
+        let violated = guard.finish();
+        (result, violated)
+    }
+
+    pub(crate) fn mark_attempt() -> bool {
+        VIOLATIONS.with(|violations| {
+            let mut violations = violations.borrow_mut();
+            let active = !violations.is_empty();
+            for violated in violations.iter_mut() {
+                *violated = true;
+            }
+            active
+        })
+    }
+
+    struct InitResourceAllocationGuard {
+        depth: usize,
+        active: bool,
+        _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl InitResourceAllocationGuard {
+        fn install() -> Self {
+            let depth = VIOLATIONS.with(|violations| {
+                let mut violations = violations.borrow_mut();
+                let depth = violations.len();
+                violations.push(false);
+                depth
+            });
+            Self {
+                depth,
+                active: true,
+                _thread_bound: std::marker::PhantomData,
+            }
+        }
+
+        fn pop(&self) -> bool {
+            VIOLATIONS.with(|violations| {
+                let mut violations = violations.borrow_mut();
+                assert_eq!(
+                    violations.len(),
+                    self.depth + 1,
+                    "init resource-allocation scopes must leave in same-thread LIFO order"
+                );
+                violations
+                    .pop()
+                    .expect("the installed init resource-allocation scope must exist")
+            })
+        }
+
+        fn finish(mut self) -> bool {
+            let violated = self.pop();
+            self.active = false;
+            violated
+        }
+    }
+
+    impl Drop for InitResourceAllocationGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.pop();
+            }
+        }
+    }
+}
 mod resource;
 /// Call-scoped environment compatibility path.
 pub mod env {
@@ -555,8 +635,10 @@ impl<'call> Env<'call> {
     ///
     /// Like Rustler, registration is valid only in the initialization
     /// environment. Calling it from an ordinary or dirty NIF returns
-    /// [`ResourceInitError`]. This slice registers type metadata only;
-    /// `ResourceArc` allocation remains unsupported.
+    /// [`ResourceInitError`]. This callback registers type metadata only.
+    /// ERTS defines no supported resource-allocation behavior in load/upgrade
+    /// contexts, so [`ResourceArc::new`] is valid only in a later normal NIF
+    /// call.
     pub fn register<T: Resource>(&self) -> Result<(), ResourceInitError> {
         let capability = self.registration.ok_or(ResourceInitError)?;
         capability
@@ -1718,23 +1800,37 @@ pub mod __private {
         ) = (&timeslice, &registration);
 
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
-                    &capabilities,
-                    |capabilities, scope, _| {
-                        let env = super::Env {
-                            timeslice: capabilities.0,
-                            registration: Some(capabilities.1),
-                            process: None,
-                            scope: Some(scope),
-                            call_id: std::marker::PhantomData,
-                        };
-                        let load_info = super::Term::from_raw(env, load_info);
-                        callback(env, load_info)
-                    },
-                )
-                .body
-            })
+            // ERTS `enif_alloc_resource` has an internal checked-build
+            // assertion that a resource type already has its committed owner
+            // links (`erl_nif.c`: "not allowed in load/upgrade"); upstream
+            // defines no supported result here. Mask an outer normal NIF's
+            // exact-generation capability so a re-entrant DREAM load callback
+            // cannot allocate against that unrelated committed generation.
+            // The sticky scope also vetoes the load if callback code catches
+            // the constructor panic and returns `true`.
+            let (accepted, allocation_attempted) =
+                super::init_resource_allocation::with_scope(|| {
+                    dreamvm_resources::with_loaded_resource_call(None, || {
+                        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                            super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                                &capabilities,
+                                |capabilities, scope, _| {
+                                    let env = super::Env {
+                                        timeslice: capabilities.0,
+                                        registration: Some(capabilities.1),
+                                        process: None,
+                                        scope: Some(scope),
+                                        call_id: std::marker::PhantomData,
+                                    };
+                                    let load_info = super::Term::from_raw(env, load_info);
+                                    callback(env, load_info)
+                                },
+                            )
+                            .body
+                        })
+                    })
+                });
+            accepted && !allocation_attempted
         }))
         .unwrap_or(false)
     }
@@ -2549,6 +2645,18 @@ mod tests {
 
     impl Resource for InitResource {}
 
+    struct InitAllocationProbe {
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Resource for InitAllocationProbe {}
+
+    impl Drop for InitAllocationProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[derive(Default)]
     struct TestInitTimeslice {
         consumed: Vec<i32>,
@@ -2712,6 +2820,117 @@ mod tests {
             |_env, _load_info| panic!("load callback panic"),
         ));
         assert!(!thread::is_scheduler_thread());
+    }
+
+    #[test]
+    fn load_callback_resource_allocation_is_vetoed_without_leaking_attempt_state() {
+        use dreamvm_resources::{
+            LoadedResourceCallCapability, NativeResourceDomain, NativeResourceOpenMode,
+            NativeResourceRegistration, with_loaded_resource_call,
+        };
+
+        let mut outer_transaction =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "outer-owner");
+        outer_transaction
+            .register(NativeResourceRegistration::new::<InitAllocationProbe>())
+            .unwrap();
+        let outer_set = std::sync::Arc::new(
+            outer_transaction
+                .finish()
+                .bind_to_domain(std::sync::Arc::new(NativeResourceDomain::new()), "mod"),
+        );
+        outer_set
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        assert!(outer_set.lease_for::<InitAllocationProbe>().is_some());
+        let outer_capability = LoadedResourceCallCapability::new(
+            "mod",
+            std::sync::Arc::clone(&outer_set),
+            erly_symbols::Atom::known("load-allocation-test@localhost"),
+        );
+
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let constructor_panicked = std::cell::Cell::new(false);
+        let mut rejected =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "attempt-owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
+
+        let loaded = with_loaded_resource_call(Some(outer_capability), || {
+            let loaded = __private::run_init_callback(
+                &mut rejected,
+                &mut timeslice,
+                &mut external_term,
+                RawTerm::nil(),
+                |env, _load_info| {
+                    env.register::<InitAllocationProbe>().unwrap();
+                    let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _allocation = ResourceArc::new(InitAllocationProbe {
+                            drops: std::sync::Arc::clone(&drops),
+                        });
+                    }));
+                    constructor_panicked.set(attempted.is_err());
+                    // User code caught the constructor panic and explicitly
+                    // accepts, but the sticky initialization violation must
+                    // still veto the load.
+                    true
+                },
+            );
+            assert!(
+                dreamvm_resources::current_loaded_resource_call().is_some(),
+                "the rejected initialization callback must restore outer call authority"
+            );
+            loaded
+        });
+
+        assert!(
+            !loaded,
+            "allocation during initialization must veto the load"
+        );
+        assert!(constructor_panicked.get());
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the rejected constructor payload must drop exactly once"
+        );
+        assert!(dreamvm_resources::current_loaded_resource_call().is_none());
+
+        let rejected = std::sync::Arc::new(rejected.finish());
+        assert!(rejected.contains_name(std::any::type_name::<InitAllocationProbe>()));
+        assert!(!rejected.is_bound());
+        assert!(rejected.lease_for::<InitAllocationProbe>().is_none());
+        assert!(
+            !rejected.is_resource_type_searchable(std::any::type_name::<InitAllocationProbe>())
+        );
+        drop(rejected);
+
+        // The sticky shim scope is gone after rejection, so an independent
+        // registration can proceed. Same-VM abort/retry is covered by the
+        // code-server lifecycle tests.
+        let mut subsequent =
+            dreamvm_resources::NativeResourceTransaction::new("mod", "subsequent-owner");
+        assert!(__private::run_init_callback(
+            &mut subsequent,
+            &mut timeslice,
+            &mut external_term,
+            RawTerm::nil(),
+            |env, _load_info| {
+                env.register::<InitAllocationProbe>().unwrap();
+                true
+            },
+        ));
+        let subsequent = std::sync::Arc::new(
+            subsequent
+                .finish()
+                .bind_to_domain(std::sync::Arc::new(NativeResourceDomain::new()), "mod"),
+        );
+        subsequent
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        assert!(
+            subsequent.is_resource_type_searchable(std::any::type_name::<InitAllocationProbe>())
+        );
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[allow(unsafe_code)]

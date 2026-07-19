@@ -138,9 +138,14 @@ reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
 re-encode an old allocation. Env-taking destructor/down callbacks, resource
-monitors, load-callback allocation, dirty resources, and resource-backed
-binary ownership remain separate work and must reuse this identity rather than
-adding close semantics.
+monitors, dirty resources, and resource-backed binary ownership remain separate
+work and must reuse this identity rather than adding close semantics. Resource
+allocation during NIF initialization is not future work: ERTS has an internal
+checked-build assertion that it is not allowed in load/upgrade contexts and
+defines no supported result. DREAM's Rustler load callback records a sticky
+initialization violation and rejects the attempt without publishing the
+candidate registration set, even if callback code catches the constructor
+panic.
 
 `loaded_resource_call` is the internal normal-call bridge into that substrate.
 The interpreter installs one immutable capability containing the exact
@@ -154,8 +159,11 @@ through B to the stale A frame. Guards cannot move between threads and restore
 the prior frame on ordinary return or unwind; accessors return owned clones,
 never a borrow into thread-local storage. With no active outer capability the
 `None` path avoids a TLS write. The shim consumes this scope for normal-call
-`ResourceArc` allocation and codecs; dirty workers and initialization callbacks
-do not yet receive resource allocation authority.
+`ResourceArc` allocation and codecs. Dirty workers do not yet receive resource
+allocation authority. DREAM's initialization callback deliberately receives a
+masking `None` frame: ERTS defines no supported `enif_alloc_resource` behavior
+in its load/upgrade contexts, so even re-entrant initialization cannot inherit
+an outer normal call's generation capability.
 
 Each VM domain owns a searchable resource-type table keyed by BEAM module and
 registered name. Successful CREATE publishes a complete generation set

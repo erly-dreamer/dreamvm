@@ -18,15 +18,18 @@ use crate::{Decoder, Encoder, Env, Error, NifResult, Resource, Term};
 /// inside `T` when the resource needs mutation.
 ///
 /// Construction is available only while a normal NIF call from the resource's
-/// registered module generation is running. Encoding may occur from any later
-/// normal call in the same DREAM VM. Decoding is stricter: the current module
-/// generation must own the exact registered resource type.
+/// registered module generation is running. ERTS defines no supported resource
+/// allocation behavior in its load/upgrade contexts; DREAM safely vetoes an
+/// attempted allocation in its Rustler load callback. Encoding may occur from
+/// any later normal call in the same DREAM VM. Decoding is stricter: the current
+/// module generation must own the exact registered resource type.
 ///
 /// # Panics
 ///
-/// [`new`](Self::new) panics outside a scoped normal NIF call or when `T` was
-/// not registered by that exact module generation. Encoding panics outside a
-/// scoped normal call or when the destination belongs to another DREAM VM.
+/// [`new`](Self::new) panics outside a scoped normal NIF call—including during
+/// DREAM's Rustler module-load callback—or when `T` was not registered by that
+/// exact module generation. Encoding panics outside a scoped normal call or
+/// when the destination belongs to another DREAM VM.
 ///
 /// See the [Rustler resources guide](../../../docs/rust-interop/20-rustler-resources.md)
 /// for a complete Rust and Elixir example, the owned-versus-borrowed choice,
@@ -52,6 +55,9 @@ where
     /// Store `data` in a new resource allocation owned by the current module
     /// generation.
     pub fn new(data: T) -> Self {
+        if crate::init_resource_allocation::mark_attempt() {
+            panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
+        }
         let capability = current_capability("rustler::ResourceArc::new");
         let lease = capability.resources().lease_for::<T>().unwrap_or_else(|| {
             panic!(
