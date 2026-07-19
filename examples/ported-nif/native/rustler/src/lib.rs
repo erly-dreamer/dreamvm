@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use rustler::{
-    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, OwnedBinary,
-    Reference,
+    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, NewBinary,
+    OwnedBinary, Reference,
 };
 
 rustler::atoms! {
@@ -117,6 +117,22 @@ fn build_bytes(n: i64) -> OwnedBinary {
         *byte = i as u8;
     }
     bin
+}
+
+// `NewBinary` keeps mutable bytes tied to this normal call. Consuming
+// conversion freezes the buffer before either a Binary or Term is exposed.
+// The zero-length case is valid on both Rustler and DREAM.
+#[rustler::nif]
+fn build_new_binaries<'a>(env: rustler::Env<'a>) -> (Binary<'a>, rustler::Term<'a>, Binary<'a>) {
+    let mut binary = NewBinary::new(env, 4);
+    binary.as_mut_slice().copy_from_slice(b"beXm");
+    binary[2] = b'a';
+
+    let mut term = rustler::types::binary::NewBinary::new(env, 4);
+    term.copy_from_slice(b"term");
+
+    let empty = NewBinary::new(env, 0);
+    (binary.into(), term.into(), empty.into())
 }
 
 #[rustler::nif]

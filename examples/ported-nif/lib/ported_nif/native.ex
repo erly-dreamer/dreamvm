@@ -25,6 +25,7 @@ defmodule PortedNif.Native do
   def subrange_sum(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
   def make_subbinary(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
   def build_bytes(_n), do: :erlang.nif_error(:nif_not_loaded)
+  def build_new_binaries(), do: :erlang.nif_error(:nif_not_loaded)
   def echo_pid(_pid), do: :erlang.nif_error(:nif_not_loaded)
   def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
   def echo_term(_term), do: :erlang.nif_error(:nif_not_loaded)

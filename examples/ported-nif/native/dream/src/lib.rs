@@ -28,6 +28,7 @@ register_nif_interception! {
         SUBRANGE_SUM_BIF,
         MAKE_SUBBINARY_BIF,
         BUILD_BYTES_BIF,
+        BUILD_NEW_BINARIES_BIF,
         ECHO_PID_BIF,
         ECHO_REF_BIF,
         ECHO_TERM_BIF,
@@ -195,6 +196,15 @@ fn make_subbinary(binary: &[u8], offset: usize, length: usize) -> Result<Bytes, 
 #[bif]
 fn build_bytes(n: i64) -> Bytes {
     Bytes::from((0..n).map(|i| i as u8).collect::<Vec<u8>>())
+}
+
+#[bif]
+fn build_new_binaries() -> (Bytes, Bytes, Bytes) {
+    (
+        Bytes::from(b"beam".to_vec()),
+        Bytes::from(b"term".to_vec()),
+        Bytes::from(Vec::new()),
+    )
 }
 
 #[bif]

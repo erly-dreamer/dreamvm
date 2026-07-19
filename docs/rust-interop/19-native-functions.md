@@ -212,7 +212,49 @@ nil = PortedNif.Native.find(%{}, "Ada")
 {:error, "negative"} = PortedNif.Native.validate(-1)
 ```
 
-The existing Elixir wrapper calls the function in the usual way:
+### Build a binary during one call
+
+Use `NewBinary` when a normal NIF knows the final byte length and wants a
+mutable buffer tied to that call. Fill it, then consume it into `Binary` or
+`Term` before returning:
+
+```rust
+use rustler::{Binary, Env, NewBinary, Term};
+
+#[rustler::nif]
+fn build_new_binaries<'a>(env: Env<'a>) -> (Binary<'a>, Term<'a>, Binary<'a>) {
+    let mut binary = NewBinary::new(env, 4);
+    binary.copy_from_slice(b"beXm");
+    binary[2] = b'a';
+
+    let mut term = rustler::types::binary::NewBinary::new(env, 4);
+    term.copy_from_slice(b"term");
+
+    (binary.into(), term.into(), NewBinary::new(env, 0).into())
+}
+```
+
+The checked example returns two filled binaries and one valid empty binary:
+
+```elixir
+{"beam", "term", <<>>} = PortedNif.Native.build_new_binaries()
+```
+
+The borrow and builder cannot outlive the NIF call or cross to another thread.
+`NewBinary` is not an encoder, decoder, resizable buffer, or replacement for
+`OwnedBinary`; consuming conversion is what makes its bytes visible as a BEAM
+term. A zero-length builder is valid. DREAM does not yet support `NewBinary`
+inside a dirty NIF: dirty environments have no call-scoped term arena, so
+`NewBinary::new` fails loudly there instead of claiming compatibility.
+
+Initialize every byte before converting it. Rustler leaves new storage
+unspecified. DREAM zero-initializes it for safe access, but that is not a
+portable value guarantee. DREAM currently copies completed nonempty bytes into
+its immutable term backing at freeze time. That storage strategy may change,
+so use this API for its ownership shape rather than a cross-runtime zero-copy
+promise.
+
+The Elixir wrapper calls the earlier functions in the usual way:
 
 ```elixir
 1410 = PortedNif.Native.checksum(<<0, 1, 2, 255>>)
@@ -303,6 +345,7 @@ The current subset includes:
 - primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;
+- normal-call `NewBinary` builders consumed into `Binary` or `Term`;
 - normal-call conversion through Rustler's `Decoder` and `Encoder`, including
   application-defined codecs like `UserId` above;
 - all five product derives and `NifUnitEnum`, `NifTaggedEnum`, and
@@ -332,10 +375,11 @@ compatible no-op returning `false`. Return promptly when it reports `true`;
 the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
 This is a bounded call-scoped arena and scheduling capability, not general
-`Env` support. Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`,
-and the other `Env` term/message/reference verbs are not supported by the shim
-today. They are unfinished compatibility work. A crate that uses them
-currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
+`Env` support. `NewBinary` works in normal calls through this arena. Rustler
+resources, `ResourceArc`, `MapIterator`, and the other `Env`
+term/message/reference verbs are not supported by the shim today. They are
+unfinished compatibility work. A crate that uses them currently needs a
+DREAM-native port. Hand-written `Encoder` and `Decoder`
 implementations and all eight derives above are supported for normal NIF
 signatures.
 

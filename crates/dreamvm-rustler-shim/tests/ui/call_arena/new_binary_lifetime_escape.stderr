@@ -1,0 +1,11 @@
+error: lifetime may not live long enough
+ --> tests/ui/call_arena/new_binary_lifetime_escape.rs:2:5
+  |
+1 | fn widen<'short>(binary: rustler::NewBinary<'short>) -> rustler::NewBinary<'static> {
+  |          ------ lifetime `'short` defined here
+2 |     binary
+  |     ^^^^^^ returning this value requires that `'short` must outlive `'static`
+  |
+  = note: requirement occurs because of the type `NewBinary<'_>`, which makes the generic argument `'_` invariant
+  = note: the struct `NewBinary<'a>` is invariant over the parameter `'a`
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

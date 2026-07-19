@@ -5,10 +5,10 @@ and shows the corresponding hand-written DREAM port. It runs the same corpus
 three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
 pids, references, options, tagged results, maps, ranges, paths, truthiness,
 Erlang-style options, list/tuple/map/binary/iodata helpers, term inspection, a
-custom codec, product and enum derives, semantic return and error variants,
-aliases, bad arguments,
-decode/body/encode panics, a nested direct-Term round trip, and normal/dirty
-timeslice observations):
+call-scoped mutable `NewBinary`, a custom codec, product and enum derives,
+semantic return and error variants, aliases, bad arguments, decode/body/encode
+panics, a nested direct-Term round trip, and normal/dirty timeslice
+observations):
 
 1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -65,6 +65,7 @@ The shim path and the hand-written port are different migration choices:
 | --- | --- | --- |
 | `#[rustler::nif]` and `rustler::init!` | Keep the Rustler declarations unchanged | Declare `#[bif]` functions and the wrapper's NIF interception |
 | `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
+| `NewBinary` | Fill a normal-call mutable buffer, then consume it into `Binary` or `Term` | Return DREAM `Bytes`; the checked twin produces the same final binaries |
 | `Option`, tagged `Result`, `HashMap`, `RangeInclusive`, paths, `Truthy`, and `ErlOption` | Keep Rustler's ordinary value signatures and exact BEAM shapes | Use the corresponding DREAM codec types or spell the wire shape explicitly |
 | `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
@@ -94,19 +95,25 @@ is not available.
 The fixture exercises the narrow call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
 the same call on dirty work returns `false`. General `Env` term, message, and
-reference verbs are still unsupported. Rustler resources, `ResourceArc`,
-`NewBinary`, and `MapIterator` are also unfinished compatibility work, so
-crates that use them currently need a hand-written port. The product and enum
-derives and hand-written custom codecs are supported for normal NIF signatures.
-A timeslice request asks
-whether the NIF should return soon; do not replace it with a guessed BIF cost.
+reference verbs are still unsupported. `NewBinary` is supported for normal
+calls: its mutable builder must be consumed into `Binary` or `Term`, and the
+corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
+the buffer and currently copies completed nonempty bytes when freezing;
+portable source must initialize every byte and cannot assume zero-copy or ERTS
+small-binary placement. Rustler resources, `ResourceArc`, and `MapIterator` are
+unfinished compatibility work. Dirty environments also cannot construct
+`NewBinary` because DREAM has no call-scoped term arena there; the shim fails
+loudly instead. Crates that need those surfaces currently require a
+hand-written port. The product and enum derives and hand-written custom codecs
+are supported for normal NIF signatures. A timeslice request asks whether the
+NIF should return soon; do not replace it with a guessed BIF cost.
 
 It also exercises the normal-call arena through direct and aliased fallible
 `Term<'call>` returns, `Return`, and application codecs. Dirty,
 cross-environment, and cross-thread Term shapes are not part of this checked
-surface. DREAM roots a clone of the incoming
-owning term; production arena builds share compound backing, while the safe
-fallback may rebuild it. The observable value remains the same on both paths.
+surface. DREAM roots a clone of the incoming owning term; production arena
+builds share compound backing, while the safe fallback may rebuild it. The
+observable value remains the same on both paths.
 
 The corpus also pins representation-sensitive edges. `Binary::from_iolist`
 exposes flattened bytes but encodes back to the original iolist shape. Map

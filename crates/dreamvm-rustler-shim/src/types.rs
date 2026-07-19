@@ -451,8 +451,7 @@ pub mod erlang_option {
     pub use super::ErlOption;
 }
 
-/// Binary compatibility paths. `NewBinary` remains deliberately absent until
-/// its mutable environment-owned allocation contract is available.
+/// Binary compatibility paths.
 pub mod binary {
-    pub use crate::{Binary, OwnedBinary};
+    pub use crate::{Binary, NewBinary, OwnedBinary};
 }

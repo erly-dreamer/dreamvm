@@ -41,11 +41,11 @@
 //! body runs to completion just as it does on stock BEAM. A hand-written DREAM
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
-//! Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`, and general
-//! `Env` term/message/reference operations are not supported yet. They are
-//! unfinished compatibility work, not permanently declined surfaces. The
-//! normal-call arena supports the documented safe term helpers, but does not
-//! imply dirty-term support or other `Env` verbs.
+//! `NewBinary` is supported for normal calls. Rustler resources and
+//! `ResourceArc`, `MapIterator`, and general `Env` term/message/reference
+//! operations are unfinished compatibility work, not permanently declined
+//! surfaces. The normal-call arena supports the documented safe term helpers,
+//! but does not imply dirty-term support or other `Env` verbs.
 //!
 //! DREAM does permanently decline the general C `erl_nif` ABI and dynamic
 //! `.so` loading, handleless `OwnedEnv` and arbitrary-thread send patterns,
@@ -57,7 +57,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 mod call_arena;
 mod codec;
@@ -420,6 +420,101 @@ impl dreamvm_nif::Decode for Reference {
     #[inline]
     fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
         erly_symbols::Ref::decode(term).map(Reference)
+    }
+}
+
+/// A newly allocated mutable binary tied to one normal NIF call.
+///
+/// Fill the buffer, then consume it into [`Binary`] or [`Term`] before
+/// returning it to BEAM:
+///
+/// ```no_run
+/// # fn make<'a>(env: rustler::Env<'a>) -> rustler::Binary<'a> {
+/// let mut output = rustler::NewBinary::new(env, 4);
+/// output.copy_from_slice(b"beam");
+/// output.into()
+/// # }
+/// ```
+///
+/// Like Rustler 0.37, `NewBinary` is neither an [`Encoder`] nor a [`Decoder`]
+/// and cannot be resized or retained after its call. Consuming conversion is
+/// the ownership boundary: DREAM keeps the bytes mutable only in this builder,
+/// then freezes and roots an immutable term after mutable access has ended.
+///
+/// Upstream Rustler leaves newly allocated binary bytes unspecified. DREAM
+/// zero-initializes them because safe Rust cannot expose uninitialized bytes,
+/// but portable source must still write every byte it later observes. DREAM's
+/// current representation copies completed nonempty bytes into immutable term
+/// backing at freeze time. That is an implementation detail: this API promises
+/// the resulting bytes and call lifetime, not zero-copy or ERTS small-binary
+/// placement.
+pub struct NewBinary<'a> {
+    bytes: Vec<u8>,
+    env: Env<'a>,
+}
+
+impl<'a> NewBinary<'a> {
+    /// Allocate a mutable binary builder in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the allocation request exceeds Rust's buffer limits or when
+    /// `env` belongs to a dirty NIF. Out-of-memory behavior follows the global
+    /// Rust allocator. DREAM does not expose call-scoped terms in dirty bodies
+    /// yet.
+    #[inline]
+    pub fn new(env: Env<'a>, size: usize) -> Self {
+        assert!(
+            env.scope.is_some(),
+            "rustler::NewBinary requires a normal call environment"
+        );
+        Self {
+            bytes: vec![0_u8; size],
+            env,
+        }
+    }
+
+    /// Borrow the complete buffer.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Mutably borrow the complete buffer.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl<'a> From<NewBinary<'a>> for Term<'a> {
+    #[inline]
+    fn from(new_binary: NewBinary<'a>) -> Self {
+        Term::from_raw(new_binary.env, RawTerm::binary(new_binary.bytes))
+    }
+}
+
+impl<'a> From<NewBinary<'a>> for Binary<'a> {
+    #[inline]
+    fn from(new_binary: NewBinary<'a>) -> Self {
+        let term = Term::from(new_binary);
+        Binary::from_term(term).expect("a newly frozen binary term is a binary")
+    }
+}
+
+impl Deref for NewBinary<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for NewBinary<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
     }
 }
 
@@ -1400,6 +1495,47 @@ mod tests {
             dreamvm_nif::encode_to_term(&bin),
             dreamvm_nif::encode_to_term(&dreamvm_nif::Bytes::from(vec![1, 2, 3, 0, 0])),
         );
+    }
+
+    #[test]
+    fn new_binary_mutates_then_freezes_into_binary_or_term() {
+        let binary = with_term_call(&TestTimeslice, |env| {
+            let mut output = NewBinary::new(env, 4);
+            output.as_mut_slice().copy_from_slice(&[1, 2, 3, 4]);
+            output[2] = 9;
+            assert_eq!(output.as_slice(), &[1, 2, 9, 4]);
+
+            let binary = Binary::from(output);
+            assert_eq!(binary.as_slice(), &[1, 2, 9, 4]);
+            binary.to_term(env)
+        });
+        assert!(
+            matches!(binary.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == [1, 2, 9, 4])
+        );
+
+        let term = with_term_call(&TestTimeslice, |env| {
+            let mut output = NewBinary::new(env, 4);
+            output.copy_from_slice(b"term");
+            Term::from(output)
+        });
+        assert!(matches!(term.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == b"term"));
+
+        let empty = with_term_call(&TestTimeslice, |env| {
+            let output = NewBinary::new(env, 0);
+            assert!(output.is_empty());
+            Term::from(output)
+        });
+        assert!(matches!(
+            empty.view(),
+            dreamvm_term::ReprView::Binary(bytes) if bytes.is_empty()
+        ));
+
+        let dirty = std::panic::catch_unwind(|| {
+            __private::with_dirty_env(|env| {
+                let _ = NewBinary::new(env, 0);
+            });
+        });
+        assert!(dirty.is_err());
     }
 
     #[test]

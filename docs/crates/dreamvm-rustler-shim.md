@@ -89,15 +89,23 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
   is absent under the safe-Rust policy.
+- `NewBinary<'call>` -- a mutable builder tied to one normal NIF call. Source
+  fills its slice and consumes it into `Binary<'call>` or `Term<'call>`; DREAM
+  freezes and roots immutable bytes only at that conversion boundary. A
+  zero-length builder is valid. DREAM safely zero-initializes new storage and
+  currently copies completed nonempty bytes into the immutable term
+  representation, so portable source must initialize bytes and must not rely
+  on zero-copy or ERTS small-binary placement. Dirty terms remain outside the
+  call arena.
 - `Term<'call>` -- a public `Copy`, invariant handle into the safe normal-call
   arena, not a re-export of DREAM's owning term. `get_env`, same-call
   `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
-  binary, and iodata helpers are supported. Every generated normal NIF routes raw arguments
-  through one live Env pole even when source omits `Env`; the wrapper roots
-  incoming terms, decodes through Rustler's traits, applies semantic return
-  conversion, and moves the selected root out after the brand ends. Direct,
-  `NifResult<Term>`, alias, and `Return::Term` paths are checked. Dirty,
-  cross-environment, and thread-transfer term shapes remain rejected.
+  binary, and iodata helpers are supported. Every generated normal NIF routes
+  raw arguments through one live Env pole even when source omits `Env`; the
+  wrapper roots incoming terms, decodes through Rustler's traits, applies
+  semantic return conversion, and moves the selected root out after the brand
+  ends. Direct, `NifResult<Term>`, alias, and `Return::Term` paths are checked.
+  Dirty, cross-environment, and thread-transfer term shapes remain rejected.
   `Debug` is a DREAM representation diagnostic, and Rust hash values are not
   portable between DREAM and ERTS. DREAM ordering exact-tiebreaks values such
   as integer `1` and float `1.0`, where Rustler's coercing comparison reports a
@@ -126,8 +134,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `bool`, `f32`/`f64`, UTF-8 strings, vectors/slices, unit and tuples through
   arity seven, `Option` (`nil`), tagged `Result`, `HashMap`, inclusive ranges,
   `Path`/`PathBuf`, `Truthy`, `ErlOption` (`undefined`), `Atom`, `Binary`,
-  `LocalPid`, `Reference`, and `BigInt`. It
-  intentionally preserves Rustler-specific edges: narrow integers decode
+  `LocalPid`, `Reference`, and `BigInt`. It intentionally preserves
+  Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
   integer terms representable as `i64`, `f32` rejects non-finite narrowing,
   and an improper list panics at Rustler's NIF panic boundary. Generated normal
@@ -152,9 +160,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   bounds follow Rustler 0.37, and invalid declarations receive stable
   diagnostics rather than macro panics.
 - Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
-  the safe binary/owned-binary surface; `TermType` and term predicates; list
-  iteration/construction/length/cell/reverse/prepend; tuple get/make; exact
-  map construction/get/size/put/remove/update; and binary/iodata conversion.
+  the safe binary/owned-binary/NewBinary surface; `TermType` and term
+  predicates; list iteration/construction/length/cell/reverse/prepend; tuple
+  get/make; exact map construction/get/size/put/remove/update; and
+  binary/iodata conversion.
   Map constructors reject duplicate exact BEAM keys. A `HashMap<K, V>` decoder
   can still be lossy when distinct BEAM keys decode to the same custom Rust
   key; the last visited value wins, and map visitation order is not portable.
@@ -206,12 +215,11 @@ proof, not a forced mapping):
   implementations and differential cases.
   The generated normal-NIF seam consumes ordinary codec implementations
   directly; DREAM's native codec remains unchanged.
-- Leaf types gated on an ownership design (roadmap 4 tail): `NewBinary`
-  (`NewBinary::new(env, size)` needs an arena-backed mutable-then-frozen
-  builder), and `MapIterator`
-  (needs a public pair-cursor in `dreamvm-nif` plus the loud map-**order**
-  caveat -- DREAM orders map keys canonically, OTP by atom-table index, so an
-  order-sensitive fold can legitimately diverge across the dual run).
+- Leaf types gated on an ownership design (roadmap 4 tail): `MapIterator`
+  (needs a call-scoped pair snapshot with stable forward/reverse cursor laws
+  within each iterator instance). Upstream does not promise a portable map
+  pair order, so source intended for both runtimes must keep its result
+  independent of visitation order.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
   bounds, and error behavior, but copies today. The ported-NIF representation
   probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for

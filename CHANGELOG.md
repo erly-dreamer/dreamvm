@@ -35,6 +35,15 @@ preserve upstream atom and tuple/map shapes, snake-case names, directional and
 generic bounds, field failures, and declaration-order first-success decoding.
 The same-source stock-BEAM/shim/native oracle covers overlapping untagged
 decoders and canonicalizes only Rustler-unspecified map visitation order.
+Rustler `NewBinary` source now builds mutable bytes inside a normal call and
+consumes them into `Binary` or `Term` through the same call arena. Root and
+module paths, lifetime confinement, and the non-codec trait boundary have
+compile-time coverage. The stock-BEAM/shim/native oracle checks fully
+initialized mutation, both consuming conversions, and a zero-length buffer.
+DREAM safely zero-initializes and currently copies completed nonempty bytes at
+freeze time; callers must initialize bytes and cannot assume zero-copy or ERTS
+storage placement. Dirty environments remain unsupported because they do not
+carry DREAM's call-scoped term arena.
 
 Server-side TLS accepts now preserve OTP's pre-handshake socket contract:
 `ssl:peername/1`, `ssl:sockname/1`, and `ssl:controlling_process/2` work on the
