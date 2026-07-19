@@ -168,9 +168,12 @@ invocation order on each repetition: AB, then BA, then AB again. The report
 builder rejects a missing repetition, a population that differs from
 `wall_repetitions`, or observations recorded all-A-then-all-B. This limits
 ordering drift without pretending that paired samples make a busy host suitable
-for closeout. Optional perf/resource collections remain enabled-then-disabled
-aggregate corroboration. The disk and C-BEAM reference rows are unpaired
-populations and still retain their raw samples.
+for closeout. One persistent Python helper reads the monotonic clock around
+each process invocation, so system-time adjustments cannot distort a sample
+and clock-helper interpreter startup stays outside every timed interval.
+Optional perf/resource collections remain enabled-then-disabled aggregate
+corroboration. The disk and C-BEAM reference rows are unpaired populations and
+still retain their raw samples.
 
 The repeated process rows observe a warm host page cache. Minor and major
 faults, peak RSS, archive size, and executable size are useful policy evidence,
@@ -270,30 +273,70 @@ changing OTP's load order.
 Do not run the A/B while the host is concurrently compiling or benchmarking.
 After following `../quiet-host-measurement.md`, use these exact commands from
 the workspace root (the reports live under the worktree's disk-backed Cargo
-target):
+target). CPUs 0-7 are the homogeneous performance-core set on the current
+measurement host; verify the topology with `lscpu -e` and substitute one
+homogeneous set on a different host. Affinity does not make a busy host quiet.
+These rows use a warm host page cache and do not claim first-access latency:
 
 ```console
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | \
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-mkdir -p "$TARGET_DIR/perf/cold-start"
-OTP_ZIP_POLICY=deflated \
-  REPS=10 \
-  FULL_EVIDENCE=1 \
-  REQUIRE_CLEAN=1 \
-  REPORT_OUT="$TARGET_DIR/perf/cold-start/deflated.json" \
-  scripts/perf-cold-start.sh
-OTP_ZIP_POLICY=boot-beams-stored \
-  REPS=10 \
-  FULL_EVIDENCE=1 \
-  REQUIRE_CLEAN=1 \
-  REPORT_OUT="$TARGET_DIR/perf/cold-start/boot-beams-stored.json" \
-  scripts/perf-cold-start.sh
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')" \
+  || exit 1
+[ -n "$TARGET_DIR" ] || exit 1
+mkdir -p "$TARGET_DIR/perf/cold-start" || exit 1
+set -o pipefail
+run_cold_start_policy() {
+  local policy="$1"
+  local report="$TARGET_DIR/perf/cold-start/$policy.json"
+  local log="$TARGET_DIR/perf/cold-start/$policy.log"
+  local harness_status tee_status
+  local -a statuses
+
+  if ! rm -f -- "$report" "$log"; then
+    echo "cannot remove prior evidence for $policy" >&2
+    return 1
+  fi
+  taskset -c 0-7 env OTP_ZIP_POLICY="$policy" \
+    REPS=10 \
+    FULL_EVIDENCE=1 \
+    REQUIRE_CLEAN=1 \
+    REPORT_OUT="$report" \
+    scripts/perf-cold-start.sh 2>&1 | tee "$log"
+  statuses=("${PIPESTATUS[@]}")
+  harness_status="${statuses[0]}"
+  tee_status="${statuses[1]}"
+
+  if [ "$tee_status" -ne 0 ]; then
+    echo "tee failed for $policy" >&2
+    return 1
+  fi
+  if [ ! -s "$log" ] || [ ! -s "$report" ]; then
+    echo "missing new nonempty evidence for $policy" >&2
+    return 1
+  fi
+  if ! python3 scripts/perf_cold_start_report.py value \
+    --report "$report" --row cold_start/kernel_boot_to_ready \
+    --precision 6 >/dev/null; then
+    echo "invalid canonical report for $policy" >&2
+    return 1
+  fi
+  if [ "$harness_status" -ne 0 ]; then
+    echo "$policy retained a valid report, but the historical <100ms row missed" >&2
+  fi
+  sha256sum "$report" "$log"
+}
+run_cold_start_policy deflated || exit 1
+run_cold_start_policy boot-beams-stored || exit 1
 ```
 
 Keep both canonical reports. A default-policy decision must compare the
 integrated embedded boot row, process wall row, archive digest/size, per-method
 byte totals, host/toolchain identity, and run noise; the historical synthetic
-kernel row is not the decision boundary for this archive change.
+kernel row is not the decision boundary for this archive change. The rig writes
+and validates its canonical report before returning nonzero for a historical
+threshold miss, so the wrapper retains that evidence while still rejecting
+earlier harness failures, a failed `tee`, stale or empty paths, and malformed
+reports.
 
 ## Gleam short-tooling workload
 

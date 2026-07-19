@@ -98,9 +98,10 @@ cold-start report records the counterfactual on a quiet host.
   The paired Criterion row, stock-executable maintainer override, shared trace
   source, and optional full-evidence collectors are implemented. The canonical
   report retains Criterion lower/point/upper intervals and AB/BA interleaved
-  ordered primary process wall observations with median and median absolute
-  deviation. Its parser checks explicit sequence and repetition labels against
-  the recorded repetition count, validates the report's summaries, and
+  ordered primary process wall observations from a persistent Python monotonic
+  clock helper, with median and median absolute deviation. Its parser checks
+  explicit sequence and repetition labels against the recorded repetition
+  count, validates the report's summaries, and
   preserves the existing diagnostic population digests. Optional perf/resource
   collections remain aggregate corroboration; repeat variability emitted by
   perf is retained. `REQUIRE_CLEAN=1` and recorded CPU affinity/governor

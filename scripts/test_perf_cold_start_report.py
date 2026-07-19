@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from io import StringIO
 from pathlib import Path
 
 
@@ -23,6 +24,7 @@ from perf_cold_start_report import (  # noqa: E402
     parse_criterion_rows,
     parse_perf_stat,
     parse_wall_observations_tsv,
+    serve_monotonic_clock,
 )
 
 
@@ -34,6 +36,24 @@ ROWS = [
     "cold_start_integrated/embedded_otp_boot_to_ready",
     "cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
 ]
+
+
+class MonotonicClockTests(unittest.TestCase):
+    def test_one_timestamp_is_emitted_per_request(self) -> None:
+        values = iter([123, 456, 789])
+        output = StringIO()
+
+        serve_monotonic_clock(["\n", "\n", "\n"], output, lambda: next(values))
+
+        self.assertEqual(output.getvalue(), "123\n456\n789\n")
+
+    def test_default_clock_does_not_move_backward(self) -> None:
+        output = StringIO()
+
+        serve_monotonic_clock(["\n", "\n"], output)
+
+        first, second = (int(value) for value in output.getvalue().splitlines())
+        self.assertLessEqual(first, second)
 
 
 def row(name: str, low: str, middle: str, high: str, unit: str) -> str:

@@ -37,6 +37,12 @@ the results land in one known place (`status.md`).
    core-type-independent: an unpinned workload may land on either core class
    per run, so for a cycle or wall verdict pin both sides to one core class
    (for example `taskset -c 0-7` for the P-cores) and say so in the run record.
+   The maintained cold-start commands use CPUs 0-7 because that is the
+   homogeneous performance-core set on the current measurement host. Inspect
+   `lscpu -e` and substitute a verified homogeneous set elsewhere; CPU affinity
+   does not turn a host with competing work into a quiet host. The cold-start
+   policy comparison deliberately observes a warm page cache and must not be
+   described as first-access latency or a cache-eviction experiment.
    Counter baselines from different hosts are never directly comparable;
    re-measure both sides of a ratio on the same host and core class.
 

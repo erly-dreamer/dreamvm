@@ -126,7 +126,30 @@ PYEOF
 
 SCRATCH="$(mktemp -d "$TARGET_DIR/perf-cold-start-scratch.XXXXXX")" \
   || fail "cannot create report scratch directory"
-trap 'rm -rf "$SCRATCH"' EXIT
+MONOTONIC_CLOCK_PID_VALUE=""
+MONOTONIC_CLOCK_READ_FD=""
+MONOTONIC_CLOCK_WRITE_FD=""
+stop_monotonic_clock() {
+  local wait_status=0
+  if [ -n "$MONOTONIC_CLOCK_WRITE_FD" ]; then
+    exec {MONOTONIC_CLOCK_WRITE_FD}>&- || true
+    MONOTONIC_CLOCK_WRITE_FD=""
+  fi
+  if [ -n "$MONOTONIC_CLOCK_PID_VALUE" ]; then
+    wait "$MONOTONIC_CLOCK_PID_VALUE" || wait_status=$?
+    MONOTONIC_CLOCK_PID_VALUE=""
+  fi
+  if [ -n "$MONOTONIC_CLOCK_READ_FD" ]; then
+    exec {MONOTONIC_CLOCK_READ_FD}<&- || true
+    MONOTONIC_CLOCK_READ_FD=""
+  fi
+  return "$wait_status"
+}
+cleanup() {
+  stop_monotonic_clock >/dev/null 2>&1 || true
+  rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
 LOW_OUT="$SCRATCH/cold-start-low-level.txt"
 INTEGRATED_OUT="$SCRATCH/cold-start-integrated.txt"
 BASE_REPORT="$SCRATCH/base-report.json"
@@ -353,17 +376,41 @@ python3 "$REPORT_PY" add-diagnostics --report "$BASE_REPORT" \
   --enabled-log "$ENABLED_LOG" --disabled-log "$DISABLED_LOG" \
   >"$DIAGNOSTIC_REPORT" || fail "cannot add admission diagnostics to report"
 
+# Keep one Python monotonic-clock helper alive for the complete primary wall
+# population. Starting a fresh clock-helper Python interpreter for each
+# timestamp would add its startup to every measured command; `date +%s%N`
+# would instead observe the adjustable real-time clock.
+coproc MONOTONIC_CLOCK { python3 "$REPORT_PY" monotonic-clock; }
+MONOTONIC_CLOCK_PID_VALUE="${MONOTONIC_CLOCK_PID:-}"
+MONOTONIC_CLOCK_READ_FD="${MONOTONIC_CLOCK[0]:-}"
+MONOTONIC_CLOCK_WRITE_FD="${MONOTONIC_CLOCK[1]:-}"
+[ -n "$MONOTONIC_CLOCK_PID_VALUE" ] \
+  && [ -n "$MONOTONIC_CLOCK_READ_FD" ] \
+  && [ -n "$MONOTONIC_CLOCK_WRITE_FD" ] \
+  || fail "cannot capture monotonic clock helper"
+kill -0 "$MONOTONIC_CLOCK_PID_VALUE" >/dev/null 2>&1 \
+  || fail "cannot start monotonic clock helper"
+
+monotonic_now() {
+  local destination="$1"
+  local value
+  printf '\n' >&"$MONOTONIC_CLOCK_WRITE_FD" || return 1
+  IFS= read -r value <&"$MONOTONIC_CLOCK_READ_FD" || return 1
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  printf -v "$destination" '%s' "$value"
+}
+
 record_wall_sample() {
   local label="$1"
   local sample_number="$2"
   local runner="$3"
   local start end elapsed_ms
-  start="$(date +%s%N)" || return 1
+  monotonic_now start || return 1
   if ! "$runner" >/dev/null 2>&1; then
     echo "perf-cold-start: $label sample $sample_number failed" >&2
     return 1
   fi
-  end="$(date +%s%N)" || return 1
+  monotonic_now end || return 1
   elapsed_ms="$(awk -v ns="$((end - start))" \
     'BEGIN { printf "%.6f", ns / 1000000.0 }')" || return 1
   WALL_SEQUENCE=$((WALL_SEQUENCE + 1))
@@ -491,6 +538,7 @@ measure_wall_single disk_cli_erl_halt run_disk_cli \
   || fail "disk CLI wall-clock measurement failed"
 measure_wall_single otp_cli_erl_halt run_otp_cli \
   || fail "OTP CLI wall-clock measurement failed"
+stop_monotonic_clock || fail "monotonic clock helper failed"
 
 python3 "$REPORT_PY" add-wall --report "$DIAGNOSTIC_REPORT" \
   --samples-file "$WALL_SAMPLES" \

@@ -10,8 +10,9 @@ import json
 import math
 import re
 import statistics
+import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, TextIO
 
 
 SCHEMA_VERSION = 4
@@ -29,6 +30,22 @@ MIN_RUNNING_PERCENT = 99.0
 
 class ReportError(ValueError):
     """The benchmark output or assembled report is incomplete or ambiguous."""
+
+
+def serve_monotonic_clock(
+    requests: Iterable[str],
+    output: TextIO,
+    clock: Callable[[], int] = time.monotonic_ns,
+) -> None:
+    """Write one monotonic nanosecond timestamp for every input line.
+
+    The shell rig keeps this helper alive across all primary wall samples. That
+    avoids both wall-clock adjustments and per-sample Python interpreter
+    startup in the measured interval.
+    """
+
+    for _ in requests:
+        print(clock(), file=output, flush=True)
 
 
 def _clean_lines(text: str) -> list[str]:
@@ -1009,12 +1026,22 @@ def _parse_args() -> argparse.Namespace:
     evidence.add_argument("--enabled-resources", required=True, type=Path)
     evidence.add_argument("--disabled-resources", required=True, type=Path)
 
+    subcommands.add_parser(
+        "monotonic-clock",
+        help="serve one monotonic nanosecond timestamp per standard-input line",
+    )
+
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
     try:
+        if args.command == "monotonic-clock":
+            sys = __import__("sys")
+            serve_monotonic_clock(sys.stdin, sys.stdout)
+            return 0
+
         if args.command == "build":
             texts = [path.read_text(encoding="utf-8", errors="replace") for path in args.bench_output]
             subject = json.loads(args.subject_json)
