@@ -38,6 +38,22 @@ struct ManualResource;
 #[rustler::resource_impl(register = false, name = "ported-nif-manual")]
 impl rustler::Resource for ManualResource {}
 
+struct CounterResource {
+    value: AtomicI64,
+}
+
+#[rustler::resource_impl(name = "ported-nif-counter")]
+impl rustler::Resource for CounterResource {}
+
+struct WrongResource;
+
+#[rustler::resource_impl(name = "ported-nif-wrong")]
+impl rustler::Resource for WrongResource {}
+
+struct UnregisteredResource;
+
+impl rustler::Resource for UnregisteredResource {}
+
 fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
     let is_scheduler_thread = rustler::thread::is_scheduler_thread();
     LOAD_THREAD_CONTEXT.store(if is_scheduler_thread { 1 } else { 2 }, Ordering::Relaxed);
@@ -101,6 +117,72 @@ fn scheduler_thread_dirty_child() -> (bool, bool) {
         .join()
         .expect("scheduler-thread child query");
     (current, child)
+}
+
+#[rustler::nif]
+fn resource_new(value: i64) -> rustler::ResourceArc<CounterResource> {
+    rustler::ResourceArc::new(CounterResource {
+        value: AtomicI64::new(value),
+    })
+}
+
+#[rustler::nif]
+fn resource_from(value: i64) -> rustler::ResourceArc<CounterResource> {
+    CounterResource {
+        value: AtomicI64::new(value),
+    }
+    .into()
+}
+
+#[rustler::nif]
+fn resource_read_owned(resource: rustler::ResourceArc<CounterResource>) -> i64 {
+    resource.value.load(Ordering::SeqCst)
+}
+
+#[rustler::nif]
+fn resource_read_borrowed(resource: &CounterResource) -> i64 {
+    resource.value.load(Ordering::SeqCst)
+}
+
+#[rustler::nif]
+fn resource_add_borrowed(resource: &CounterResource, amount: i64) -> i64 {
+    resource.value.fetch_add(amount, Ordering::SeqCst) + amount
+}
+
+#[rustler::nif]
+fn resource_echo(
+    resource: rustler::ResourceArc<CounterResource>,
+) -> rustler::ResourceArc<CounterResource> {
+    resource
+}
+
+#[rustler::nif]
+fn resource_clone_pair(
+    resource: rustler::ResourceArc<CounterResource>,
+) -> (
+    rustler::ResourceArc<CounterResource>,
+    rustler::ResourceArc<CounterResource>,
+) {
+    (resource.clone(), resource)
+}
+
+#[rustler::nif]
+fn resource_shape(term: rustler::Term<'_>) -> (bool, bool, bool) {
+    (
+        term.is_ref(),
+        term.get_type() == rustler::TermType::Ref,
+        term.try_get_resource::<CounterResource>().is_some(),
+    )
+}
+
+#[rustler::nif]
+fn resource_wrong_type(_resource: rustler::ResourceArc<WrongResource>) -> bool {
+    true
+}
+
+#[rustler::nif]
+fn resource_unregistered() -> rustler::ResourceArc<UnregisteredResource> {
+    rustler::ResourceArc::new(UnregisteredResource)
 }
 
 #[rustler::nif]

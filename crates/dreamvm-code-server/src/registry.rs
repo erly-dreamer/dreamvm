@@ -1248,6 +1248,23 @@ impl CodeServer {
         }
     }
 
+    /// Whether a linked module-keyed NIF interception has completed for its
+    /// exact current code generation.
+    ///
+    /// `Some(false)` deliberately distinguishes a wrapper that is merely
+    /// present in a scheduler dispatch table from one whose `load_nif`
+    /// transaction committed. `None` means the module has no linked
+    /// interception and therefore does not need this additional readiness
+    /// authority.
+    #[doc(hidden)]
+    pub fn module_nif_interception_ready(&self, module: &Atom) -> Option<bool> {
+        crate::nif_interception::module_interception(module.as_str())?;
+        Some(
+            self.lookup_current(module)
+                .is_some_and(|current| self.module_nif_resources(&current).is_some()),
+        )
+    }
+
     /// Number of native resource types committed for an exact owned generation.
     ///
     /// Returns `None` for an unregistered, foreign, or in-flight generation.

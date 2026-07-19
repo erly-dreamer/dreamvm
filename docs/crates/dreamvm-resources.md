@@ -101,7 +101,7 @@ allocation and codecs.
 
 `native_resource` builds the allocation half on top of that lease. Its
 `NativeResourceArc<T>` and `ErasedNativeResource` handles clone one immutable
-`Arc` allocation, so typed Rust ownership and future BEAM-term ownership retain
+`Arc` allocation, so typed Rust ownership and current BEAM-term ownership retain
 the same identity rather than copying `T`. The allocation stores one explicitly
 supplied `dreamvm_term::Ref`; typed, erased, cloned, and reconstructed handles
 all expose that stable identity without minting it from process-global state.
@@ -118,8 +118,8 @@ force-close operation, or tombstone. Dropping any typed or erased handle only
 releases that owner's `Arc`; ordinary Rust `Drop` runs exactly once after the
 final mixed owner disappears. A panicking `Drop` is contained inside the quiet
 native panic boundary so it cannot unwind through term GC or `Arc` machinery.
-This is the GC last-term semantic split: a future resource term will own an
-erased handle and release it normally, while existing `ResourceRef` terms keep
+This is the GC last-term semantic split: a Rustler magic-reference term owns an
+erased handle and releases it normally, while existing `ResourceRef` terms keep
 their explicit-close contract.
 
 A `NativeResourceRegistration` marked as requesting an env-taking destructor
@@ -131,12 +131,16 @@ Supporting `destructor(self, env)` requires a scheduler-owned finalizer
 environment and shutdown policy; silently treating ordinary call context as a
 destructor environment is not allowed.
 
-This layer now registers types and owns the immutable erased allocation
-substrate. It does not yet expose Rustler `ResourceArc`, encode or decode
-resource terms, dispatch env-taking destructor or `down` callbacks, monitor
-processes, or define resource-backed binary ownership. Those integrations must
-reuse the exact allocation and lease rather than adding close semantics or a
-second identity.
+This layer registers types and owns the immutable erased allocation substrate.
+The Rustler shim now exposes `ResourceArc` and normal-call resource codecs over
+that substrate: a magic-reference term owns an erased allocation clone and
+reuses the allocation's stable reference identity. Owned decode reconstructs a
+typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
+generation/type leases govern decode, while same-domain later generations may
+re-encode an old allocation. Env-taking destructor/down callbacks, resource
+monitors, load-callback allocation, dirty resources, and resource-backed
+binary ownership remain separate work and must reuse this identity rather than
+adding close semantics.
 
 `loaded_resource_call` is the internal normal-call bridge into that substrate.
 The interpreter installs one immutable capability containing the exact
@@ -149,8 +153,9 @@ must mask an active outer generation. Lookups inspect only the top frame, so an
 through B to the stale A frame. Guards cannot move between threads and restore
 the prior frame on ordinary return or unwind; accessors return owned clones,
 never a borrow into thread-local storage. With no active outer capability the
-`None` path avoids a TLS write. This plumbing does not yet allocate a
-`ResourceArc`, expose a shim API, or make dirty workers resource-capable.
+`None` path avoids a TLS write. The shim consumes this scope for normal-call
+`ResourceArc` allocation and codecs; dirty workers and initialization callbacks
+do not yet receive resource allocation authority.
 
 Each VM domain owns a searchable resource-type table keyed by BEAM module and
 registered name. Successful CREATE publishes a complete generation set

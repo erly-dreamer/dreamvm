@@ -1,0 +1,166 @@
+# Keep Rustler resources when moving a NIF to DREAM
+
+DREAM can run the common Rustler resource pattern unchanged: allocate shared
+Rust state in a normal NIF, return an opaque handle to BEAM code, and accept
+that handle in later normal NIF calls. The same Rust source can run with
+Rustler 0.37.4 on stock BEAM and with DREAM's Rustler shim.
+
+## Start with a counter
+
+Put synchronization inside the resource value. Cloning `ResourceArc` shares
+the counter; it does not copy it.
+
+```rust
+use std::sync::atomic::{AtomicI64, Ordering};
+
+struct Counter {
+    value: AtomicI64,
+}
+
+#[rustler::resource_impl(name = "my-counter")]
+impl rustler::Resource for Counter {}
+
+#[rustler::nif]
+fn new_counter(initial: i64) -> rustler::ResourceArc<Counter> {
+    rustler::ResourceArc::new(Counter {
+        value: AtomicI64::new(initial),
+    })
+}
+
+#[rustler::nif]
+fn add(counter: &Counter, amount: i64) -> i64 {
+    counter.value.fetch_add(amount, Ordering::SeqCst) + amount
+}
+
+#[rustler::nif]
+fn read(counter: rustler::ResourceArc<Counter>) -> i64 {
+    counter.value.load(Ordering::SeqCst)
+}
+
+rustler::init!("Elixir.MyApp.Native");
+```
+
+The BEAM side treats the returned value as an opaque reference:
+
+```elixir
+counter = MyApp.Native.new_counter(10)
+15 = MyApp.Native.add(counter, 5)
+15 = MyApp.Native.read(counter)
+
+send(worker, {:counter, counter})
+```
+
+Sending the term to another local process shares the same Rust allocation.
+The process cannot inspect `Counter`; it can only pass the handle to native
+functions that registered the matching resource type.
+
+The checked [ported-NIF example](../../examples/ported-nif/) contains this
+pattern and compares its normalized behavior on stock Rustler, the DREAM shim,
+and a hand-written DREAM implementation.
+
+## Build the ownership model
+
+There are two kinds of owner, but one allocation:
+
+| Owner | What cloning does | How it reaches `Counter` |
+| --- | --- | --- |
+| Rust `ResourceArc<Counter>` | Adds a shared owner | `Deref<Target = Counter>` |
+| Local BEAM resource term | Adds a shared owner when the term is copied or sent | Decode it in a matching normal NIF |
+
+The value remains alive while either kind of owner exists. Its ordinary Rust
+`Drop` runs once after the final mixed owner disappears. There is no explicit
+close operation and no tombstone state in the Rustler-compatible resource
+path. That is intentionally different from DREAM-native `Resource<T>`, whose
+API supports explicit close and owner cleanup.
+
+BEAM observes the resource as a reference. Repeated encodings of one
+`ResourceArc` retain one stable reference identity, so exact equality, map-key
+identity, ordering, and hashing continue to describe the same allocation.
+The payload itself stays opaque.
+
+## Choose owned or borrowed decoding
+
+Use an owned `ResourceArc<T>` argument when Rust code must keep a handle after
+the immediate borrow or return it to BEAM:
+
+```rust
+#[rustler::nif]
+fn echo(counter: rustler::ResourceArc<Counter>) -> rustler::ResourceArc<Counter> {
+    counter
+}
+```
+
+Use `&T` when the function only needs the value during this normal call:
+
+```rust
+#[rustler::nif]
+fn read_borrowed(counter: &Counter) -> i64 {
+    counter.value.load(Ordering::SeqCst)
+}
+```
+
+The borrowed decoder is anchored in the call's rooted term. Rust will reject
+code that tries to return that reference as `'static` or move it beyond the
+call. `Term::try_get_resource::<T>()` exposes the same checked borrow when a
+function starts from a `rustler::Term<'call>`.
+
+Both decoders require the exact registered Rust type in the exact loaded
+module generation. A wrong type, an ordinary reference, or an unrelated
+opaque reference raises `badarg` through an ordinary NIF argument decoder.
+
+## Understand registration and code versions
+
+`#[resource_impl]` registers automatic resource declarations before the
+optional `init!(..., load = callback)` callback. A type declared with
+`register = false` must instead be registered through `Env::register::<T>()`
+inside that callback. Allocation in an ordinary NIF succeeds only when its
+current module generation registered `T`; an unregistered allocation panics,
+matching Rustler's high-level behavior.
+
+Code replacement gives the new module generation a distinct resource-type
+identity. An old allocation may remain alive and may still be encoded inside
+the same DREAM VM, but new code cannot decode it as its newly registered type.
+Old code running under its retained generation can still decode its old value.
+This avoids silently treating two generations' callback code and type
+contracts as interchangeable.
+
+Resources are VM-local handles. They may move between processes in one DREAM
+VM, but encoding one into another DREAM VM is rejected. They also do not have a
+portable ETF representation.
+
+## Current limits
+
+The supported value and codec path is for normal NIF calls. Use
+`schedule = "Normal"` for functions with `ResourceArc` arguments or returns;
+the shim emits a focused compile error for dirty `ResourceArc` signatures.
+Borrowed `&T` values are call-scoped and likewise cannot move to dirty work.
+
+The following remain separate work:
+
+- allocating a `ResourceArc` inside the module-load callback;
+- environment-taking `destructor` and process-monitor `down` callbacks;
+- `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
+- resource-backed binaries; and
+- recovering a live resource payload after local ETF encoding and decoding.
+
+For the last item, DREAM currently decodes the reference identity but not its
+opaque in-memory payload, so a later resource decode returns `badarg`. Do not
+use ETF as a local resource cache or transport. Pass the original term between
+local processes instead.
+
+Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
+the shim by design. If a crate needs those APIs or one of the limits above,
+use a hand-written DREAM-native port or keep that path on stock BEAM for now.
+
+## Pick the DREAM-native API for new code
+
+`ResourceArc` exists so supported Rustler source can remain unchanged. New
+DREAM-native code normally starts with
+`dreamvm_native::resources::Resource<T>`, which integrates with DREAM's native
+resource registration, explicit close behavior, and owner tracking. The two
+APIs intentionally keep their different lifecycle contracts rather than
+sharing a misleading facade.
+
+See [Writing native functions](19-native-functions.md) for choosing between
+the Rustler and DREAM-native authoring doors, and [Terms and codecs](02-terms-and-codec.md)
+for the wider boundary model.

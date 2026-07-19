@@ -20,6 +20,8 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.compile_fail("tests/ui/nif/invalid_dirty_nested_atom.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_fallible.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_result_value.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_resource_arc.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_resource_return.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_qualified_error.rs");
     tests.compile_fail("tests/ui/nif/invalid_env_later.rs");
     tests.compile_fail("tests/ui/nif/invalid_final_name.rs");

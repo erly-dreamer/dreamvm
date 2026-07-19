@@ -46,6 +46,9 @@ defmodule PortedNif do
     local_pid_serial_order: -1,
     ref_roundtrip: true,
     reference_helpers: {true, true, true},
+    resource_values:
+      {10, 20, 15, 15, true, true, {true, true, true}, {:error, :badarg}, {:error, :nif_panicked},
+       15},
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
     custom_badarg: {:error, :badarg},
@@ -129,6 +132,10 @@ defmodule PortedNif do
   ]
 
   def corpus do
+    # Keep this dynamic resource constructor as the first call into Native.
+    # It proves a pre-registered wrapper still completes @on_load, retries the
+    # apply, and installs the exact resource capability before native dispatch.
+    resource_values = resource_report()
     ref = make_ref()
     native_ref = Native.make_reference()
     compressed = :erlang.term_to_binary(List.duplicate(:ok, 1_024), compressed: 9)
@@ -188,6 +195,7 @@ defmodule PortedNif do
       ref_roundtrip: Native.echo_ref(ref) == ref,
       reference_helpers:
         {is_reference(native_ref), native_ref != ref, Native.echo_ref(native_ref) == native_ref},
+      resource_values: resource_values,
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
       custom_codec: Native.custom_codec(41),
       custom_badarg: capture_error(fn -> Native.custom_codec(:not_an_integer) end),
@@ -309,6 +317,45 @@ defmodule PortedNif do
       fun.()
     catch
       :error, reason -> {:error, reason}
+    end
+  end
+
+  defp resource_report do
+    new_resource = apply(Native, :resource_new, [10])
+    from_resource = Native.resource_from(20)
+    {first_clone, second_clone} = Native.resource_clone_pair(new_resource)
+
+    {
+      Native.resource_read_owned(new_resource),
+      Native.resource_read_borrowed(from_resource),
+      Native.resource_add_borrowed(new_resource, 5),
+      Native.resource_read_owned(new_resource),
+      first_clone === second_clone,
+      Native.resource_echo(new_resource) === new_resource,
+      Native.resource_shape(new_resource),
+      capture_error(fn -> Native.resource_wrong_type(new_resource) end),
+      capture_error(fn -> Native.resource_unregistered() end),
+      resource_cross_process_read(new_resource)
+    }
+  end
+
+  defp resource_cross_process_read(resource) do
+    parent = self()
+
+    child =
+      spawn(fn ->
+        receive do
+          {:read, child_resource} ->
+            send(parent, {:resource_read, self(), Native.resource_read_owned(child_resource)})
+        end
+      end)
+
+    send(child, {:read, resource})
+
+    receive do
+      {:resource_read, ^child, value} -> value
+    after
+      1_000 -> :timeout
     end
   end
 

@@ -32,6 +32,11 @@ just ported-nif
 Use the first example to learn DREAM's full native API. Use the second to
 decide whether an existing Rustler crate fits the shim or needs a port.
 
+Existing Rustler resources can keep their normal-call `ResourceArc` allocation,
+owned and borrowed arguments, and opaque BEAM handles. Start with
+[Using Rustler resources](20-rustler-resources.md) for the smallest complete
+example, ownership model, and current callback/dirty limits.
+
 ## Door A: write a DREAM-native function
 
 A native crate depends on the `dreamvm-native` facade. DREAM calls a
@@ -274,8 +279,11 @@ generation commits only when registration succeeds and the callback returns
 return a load error. Exact repeated registration of the same Rust type and name
 is idempotent; a different Rust type claiming that name is an error.
 
-This is registration support, not resource-value support. `ResourceArc`,
-resource arguments and returns, destructor/down execution, resource monitors,
+Normal NIFs may now construct and return `ResourceArc<T>`, accept owned
+`ResourceArc<T>` or borrowed `&T` arguments, and inspect a checked borrow with
+`Term::try_get_resource`. See [Using Rustler resources](20-rustler-resources.md)
+for the complete example and ownership model. Allocation during this load
+callback, destructor/down execution, resource monitors, dirty resource values,
 and resource-backed binary aliasing are not available yet. A callback may use
 the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`; do not
 rely on other `Env` verbs. As on stock BEAM, side effects performed by callback
@@ -470,8 +478,9 @@ The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
   `DirtyCpu`, and `DirtyIo` scheduling;
-- registration-only `Resource`, `#[rustler::resource_impl]`, manual
-  `Env::register`, resource-only modules, and optional `load` callbacks;
+- `ResourceArc` construction, cloning, dereferencing, stable normal-call term
+  encoding, owned and borrowed decoding, checked term borrows, automatic and
+  manual registration, resource-only modules, and optional `load` callbacks;
 - primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;
@@ -752,14 +761,15 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
-This is a bounded call-scoped arena, scheduling, atom, ETF, and process capability,
-not general `Env` support. `NewBinary`, `MapIterator`, `make_ref`, and
-`whereis_pid` work in normal calls through this arena. Portable
-`binary_to_term` works in normal and initialization calls. `ResourceArc` and
-the remaining `Env` verbs are unfinished compatibility work; a crate that uses
-them currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
-implementations and all eight derives above are supported for normal NIF
-signatures.
+This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
+normal-resource capability, not general `Env` support. `NewBinary`,
+`MapIterator`, `make_ref`, `whereis_pid`, and normal-call `ResourceArc` codecs
+work through this arena. Portable `binary_to_term` works in normal and
+initialization calls. Resource callbacks, monitors, binaries, load-callback
+allocation, dirty resource values, and the remaining `Env` verbs are unfinished
+compatibility work; a crate that uses those paths currently needs a
+DREAM-native port. Hand-written `Encoder` and `Decoder` implementations and all
+eight derives above are supported for normal NIF signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

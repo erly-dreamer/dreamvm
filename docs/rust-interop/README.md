@@ -158,6 +158,7 @@ Every example above uses the public SDK and has automated coverage.
 - [Failures and cancellation](05-lifecycle.md)
 - [Calling BEAM from Rust](06-imports.md)
 - [Writing native functions](19-native-functions.md)
+- [Using Rustler resources](20-rustler-resources.md)
 - [Rust process recipes](cookbook.md)
 - [Performance at the boundary](15-performance.md)
 - [Known limitations](../known-limitations.md)

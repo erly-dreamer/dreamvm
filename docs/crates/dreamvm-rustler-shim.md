@@ -334,29 +334,15 @@ proof, not a forced mapping):
   `{byte_size(Sub), referenced_byte_size(Sub),
   referenced_byte_size(binary:copy(Sub))}`. The B-2 backlog item owns the
   shared-window representation and its cross-runtime coverage.
-- Resource allocation and term codecs. Registration-only `Resource`,
-  `#[resource_impl]`, the deprecated `resource!` macro, init-env
-  `Env::register`, and optional load callbacks are shipped. Automatic
-  declarations are registered before the callback; repeating the exact Rust
-  type and name is idempotent, while a different type claiming the same name
-  or exceeding the 1,024-type generation bound aborts the attempt. Callback
-  side effects outside the registration transaction cannot be rolled back.
-  `Monitor` is presently only an opaque, `Copy`-compatible callback-signature
-  placeholder; applications cannot construct it, compare operational monitor
-  identities, or receive a `down` callback until resource values and monitoring
-  exist.
-- `ResourceArc`. Resources are part of ADR 0025's Rust-native
-  spine and are required for shim completion, but DREAM's current
-  mutex/close-oriented `Resource<T>` is not a 1:1 facade for Rustler's
-  immutable resource identity. The design must prove one identity across Rust
-  and BEAM handles, exactly-once final payload destruction, a defined callback
-  context and panic boundary, multiple arbitrary target monitors with
-  independent demonitor, and resource-binary aliasing that keeps the
-  allocation alive. Target death invokes `down`; it does not close or destroy
-  the resource, so DREAM's single-owner close cleanup is not that mechanism.
-  The registration transaction records coordination metadata only; its
-  `TypeId` and registered name are not a promise that this is sufficient for
-  the future allocation, callback-vtable, or codec design.
+- Resource callbacks and extended ownership. Registration, ordinary-call
+  `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
+  codecs, exact generation/type rejection, and ordinary final `Drop` are
+  shipped. Allocation in the load callback still needs a provisional
+  generation owner. `Monitor` remains an opaque callback-signature placeholder;
+  env-taking destructor/down callbacks, independent monitor/demonitor, and
+  resource-backed binaries require scheduler-owned designs. Target death must
+  invoke `down` without closing the resource, so DREAM's single-owner
+  force-close facility remains deliberately separate.
 
 A design gate is an interim state, not a completion classification. At
 completion every public Rustler 0.37.4 item is either supported under the

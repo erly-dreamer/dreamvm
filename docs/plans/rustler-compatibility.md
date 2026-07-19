@@ -163,14 +163,17 @@ evidence attached to every Rustler row.
   reconstruction identity, correct and rejected borrowed downcasts, mixed-owner
   final `Drop`, panic containment, and unchanged lease type/domain behavior
   before adding a term owner or public shim API.
-- [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
+- [x] Implement erased immutable Rustler resource allocations and `ResourceArc`
   identity with exact VM, module-generation, and type leases.
-- [ ] Prove rollback, duplicate registration, stale and cross-VM rejection,
-  old-generation survival, and exactly-once destruction before adding sugar.
-- [ ] Add ordinary resource argument/return codecs, type naming, registration
-  order, and the common `#[resource_impl]` callback profile.
-- [ ] Keep Rustler last-term destruction distinct from DREAM's force-close and
+- [x] Prove rollback, duplicate registration, stale and cross-VM rejection,
+  old-generation survival, and exactly-once destruction for the normal-call
+  value/codec slice.
+- [x] Add ordinary resource argument/return codecs, borrowed `&T` decode,
+  `Term::try_get_resource`, type naming, and registration-order selection.
+- [x] Keep Rustler last-term destruction distinct from DREAM's force-close and
   tombstone lifecycle; neither contract may be approximated by the other.
+- [ ] Add the common `#[resource_impl]` destructor/down callback profile after
+  defining its scheduler-owned Env and monitor lifecycle.
 - [ ] Add independent process monitoring and demonitoring for resources with
   exact callback context and panic handling.
 - [ ] Add resource-backed binary aliasing only after the backing allocation is
@@ -215,7 +218,7 @@ behavior is supported.
   caveats where upstream leaves behavior unspecified, and permanent declines.
 - [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
   another explicitly justified differential proof.
-- [ ] Load and resource tests cover two independent VMs, generation transitions,
+- [x] Load and resource tests cover two independent VMs, generation transitions,
   callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
 - [ ] Assembly proves a nontrivial unchanged Rustler dependency graph, not only a

@@ -1,7 +1,10 @@
 //! DREAM-native implementation of the ported NIF example.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
+use dreamvm_native::__private::term::{MagicPayload, Ref as TermRef};
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{CancelToken, Exception, ReprView, Term, bif, bif_module};
 use dreamvm_native::codec::{BigInt, Bytes, IoData};
@@ -39,6 +42,16 @@ register_nif_interception! {
         ECHO_REF_BIF,
         MAKE_REFERENCE_BIF,
         ECHO_TERM_BIF,
+        RESOURCE_NEW_BIF,
+        RESOURCE_FROM_BIF,
+        RESOURCE_READ_OWNED_BIF,
+        RESOURCE_READ_BORROWED_BIF,
+        RESOURCE_ADD_BORROWED_BIF,
+        RESOURCE_ECHO_BIF,
+        RESOURCE_CLONE_PAIR_BIF,
+        RESOURCE_SHAPE_BIF,
+        RESOURCE_WRONG_TYPE_BIF,
+        RESOURCE_UNREGISTERED_BIF,
         CUSTOM_CODEC_BIF,
         DERIVED_MAP_ECHO_BIF,
         DERIVED_TUPLE_ECHO_BIF,
@@ -379,6 +392,95 @@ fn make_reference(env: &mut dyn EnvOps) -> Ref {
 #[bif]
 fn echo_term(term: Term) -> Term {
     term
+}
+
+struct DreamCounterResource {
+    _reference: TermRef,
+    value: AtomicI64,
+}
+
+struct DreamWrongResource;
+
+fn counter_resource(term: &Term) -> Result<&DreamCounterResource, Exception> {
+    term.magic_payload()
+        .and_then(|payload| payload.downcast_ref::<DreamCounterResource>())
+        .ok_or_else(Exception::badarg)
+}
+
+fn make_counter_resource(env: &mut dyn EnvOps, value: i64) -> Term {
+    let reference = TermRef::new(env.make_ref());
+    let resource = Arc::new(DreamCounterResource {
+        _reference: reference.clone(),
+        value: AtomicI64::new(value),
+    });
+    Term::magic_reference(reference, MagicPayload::new(resource))
+}
+
+#[bif(wants_env = true)]
+fn resource_new(env: &mut dyn EnvOps, value: i64) -> Term {
+    make_counter_resource(env, value)
+}
+
+#[bif(wants_env = true)]
+fn resource_from(env: &mut dyn EnvOps, value: i64) -> Term {
+    make_counter_resource(env, value)
+}
+
+#[bif]
+fn resource_read_owned(resource: Term) -> Result<i64, Exception> {
+    Ok(counter_resource(&resource)?.value.load(Ordering::SeqCst))
+}
+
+#[bif]
+fn resource_read_borrowed(resource: Term) -> Result<i64, Exception> {
+    Ok(counter_resource(&resource)?.value.load(Ordering::SeqCst))
+}
+
+#[bif]
+fn resource_add_borrowed(resource: Term, amount: i64) -> Result<i64, Exception> {
+    Ok(counter_resource(&resource)?
+        .value
+        .fetch_add(amount, Ordering::SeqCst)
+        + amount)
+}
+
+#[bif]
+fn resource_echo(resource: Term) -> Result<Term, Exception> {
+    let _ = counter_resource(&resource)?;
+    Ok(resource)
+}
+
+#[bif]
+fn resource_clone_pair(resource: Term) -> Result<Term, Exception> {
+    let _ = counter_resource(&resource)?;
+    Ok(Term::tuple(vec![resource.clone(), resource]))
+}
+
+#[bif]
+fn resource_shape(resource: Term) -> (bool, bool, bool) {
+    (
+        resource.is_reference(),
+        matches!(resource.view(), ReprView::Ref(_)),
+        counter_resource(&resource).is_ok(),
+    )
+}
+
+#[bif]
+fn resource_wrong_type(resource: Term) -> Result<bool, Exception> {
+    let matches_wrong = resource
+        .magic_payload()
+        .and_then(|payload| payload.downcast_ref::<DreamWrongResource>())
+        .is_some();
+    if matches_wrong {
+        Ok(true)
+    } else {
+        Err(Exception::badarg())
+    }
+}
+
+#[bif]
+fn resource_unregistered() -> Result<Term, Exception> {
+    Err(Exception::error(Term::atom(atom("nif_panicked"))))
 }
 
 #[bif]

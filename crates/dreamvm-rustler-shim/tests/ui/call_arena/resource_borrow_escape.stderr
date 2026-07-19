@@ -1,0 +1,7 @@
+error: lifetime may not live long enough
+ --> tests/ui/call_arena/resource_borrow_escape.rs:6:5
+  |
+5 | fn escape(term: rustler::Term<'_>) -> &'static Counter {
+  |           ---- has type `rustler::Term<'1>`
+6 |     term.try_get_resource::<Counter>().unwrap()
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`

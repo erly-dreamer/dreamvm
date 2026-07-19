@@ -166,12 +166,19 @@ fn load_registered_resources(server: &mut CodeServer, module: &DreamModule) {
 fn pending_binding_commits_and_aborts_with_its_exact_generation() {
     let mut server = CodeServer::new();
     let name = atom(MODULE);
+    assert_eq!(server.module_nif_interception_ready(&name), Some(false));
+    assert_eq!(
+        server.module_nif_interception_ready(&atom("prim_tty")),
+        None,
+        "legacy/static NIF interceptions do not require a module-keyed binding"
+    );
     let (candidate, info) = module(MODULE, 1);
     let token = server
         .stage_module(Arc::clone(&candidate), info, None)
         .expect("first candidate stages");
 
     load_successfully(&mut server, &candidate);
+    assert_eq!(server.module_nif_interception_ready(&name), Some(false));
     assert_eq!(
         server.begin_module_nif_load(&candidate),
         ModuleNifLoadResult::Reload
@@ -190,6 +197,7 @@ fn pending_binding_commits_and_aborts_with_its_exact_generation() {
         server.commit_staged_module(retry_token),
         Ok(LoadResult::Loaded)
     );
+    assert_eq!(server.module_nif_interception_ready(&name), Some(true));
     assert_eq!(
         server.begin_module_nif_load(&retry),
         ModuleNifLoadResult::Reload

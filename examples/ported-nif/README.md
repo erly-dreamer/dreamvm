@@ -102,6 +102,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env::send` + `env::SendError` | Send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
+| Normal-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, and a handle sent to another local process | The comparison port uses an example-local magic reference with the same opaque shared-state behavior; new DREAM-native code normally uses `dreamvm_native::resources` |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
 | Built-in atoms, Elixir-struct helpers, ETF, and term hashes | Keep the exact accessors, `atoms!` expressions, `types::elixir_struct`, `Term::to_binary`, VM-local `hash_internal`, and portable `hash_phash2`; the stock/shim-only probe normalizes their documented portability boundaries | Use DREAM's native atom/map/ETF/hash APIs according to the port's actual protocol rather than emulating Rustler's internal hash |
@@ -142,14 +143,16 @@ calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
-small-binary placement. Rustler resource declaration and module-load
-registration work, but `ResourceArc`, resource codecs, callbacks after load,
-monitoring, and resource-backed binaries remain unfinished. Dirty environments also cannot construct
+small-binary placement. Rustler resource declaration, module-load registration,
+and normal-call `ResourceArc` values/codecs work. Allocation during the load
+callback, callbacks after load, monitoring, and resource-backed binaries remain
+unfinished. Dirty environments also cannot construct
 `NewBinary` because DREAM has no call-scoped term arena there; the shim fails
-loudly instead. Crates that need those surfaces currently require a
-hand-written port. The product and enum derives and hand-written custom codecs
-are supported for normal NIF signatures. A timeslice request asks whether the
-NIF should return soon; do not replace it with a guessed BIF cost.
+loudly instead, and dirty `ResourceArc` signatures receive a focused compile
+error. Crates that need those surfaces currently require a hand-written port.
+The product and enum derives and hand-written custom codecs are supported for
+normal NIF signatures. A timeslice request asks whether the NIF should return
+soon; do not replace it with a guessed BIF cost.
 
 It also exercises the normal-call arena through direct and aliased fallible
 `Term<'call>` returns, `Return`, and application codecs. Dirty,

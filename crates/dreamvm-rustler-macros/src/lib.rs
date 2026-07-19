@@ -310,6 +310,7 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     if schedule.is_dirty() {
         validate_dirty_term_shape(&user_fn)?;
         validate_dirty_atom_shape(&user_fn)?;
+        validate_dirty_resource_shape(&user_fn)?;
 
         if let Some((env_pattern, env_type)) = &env_param {
             lower_call_scoped_env(&mut user_fn, env_pattern, env_type, true);
@@ -537,6 +538,32 @@ fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
                 "dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Resource terms currently depend on the normal call's exact VM and loaded
+/// module-generation capability. Keep owned `ResourceArc` values off dirty
+/// workers until that capability can be moved there without weakening decode
+/// identity or destructor ownership.
+fn validate_dirty_resource_shape(user_fn: &ItemFn) -> syn::Result<()> {
+    const DIAGNOSTIC: &str = "dirty Rustler ResourceArc arguments and returns require DREAM's owned dirty resource-call capability; use `schedule = \"Normal\"` for now";
+
+    for input in &user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
+        if type_contains_named_path(&param.ty, &["ResourceArc"]) {
+            return Err(syn::Error::new_spanned(&param.ty, DIAGNOSTIC));
+        }
+    }
+
+    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, &["ResourceArc"]))
+    {
+        return Err(syn::Error::new_spanned(&user_fn.sig.output, DIAGNOSTIC));
     }
     Ok(())
 }

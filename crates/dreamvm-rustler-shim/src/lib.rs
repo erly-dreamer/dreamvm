@@ -66,9 +66,11 @@
 //! [`Resource`], use [`resource_impl`], register manually through
 //! [`Env::register`], and run an optional `init!(..., load = callback)` in the
 //! exact module-generation transaction. Automatic declarations run before the
-//! callback; false, panic, or registration failure vetoes the load. This is
-//! registration only: `ResourceArc`, resource codecs, destructor/down
-//! execution, monitoring, and resource-backed binaries are unfinished.
+//! callback; false, panic, or registration failure vetoes the load. Normal
+//! calls support [`ResourceArc`] construction, owned and borrowed decoding,
+//! stable reference-term encoding, and `Term::try_get_resource`. Allocation in
+//! the load callback, destructor/down execution, monitoring, resource-backed
+//! binaries, and dirty resource values are unfinished.
 //! Normal-call [`Env::send`] supports same-VM [`LocalPid`] delivery with exact
 //! dead/exiting failure; general send targets and reference operations beyond
 //! [`Env::make_ref`] are still unfinished. The process and atom operations
@@ -99,6 +101,7 @@ mod call_arena;
 mod codec;
 #[doc(hidden)]
 pub mod dynamic;
+mod resource;
 /// Call-scoped environment compatibility path.
 pub mod env {
     pub use crate::{Env, SendError};
@@ -134,6 +137,7 @@ pub use dreamvm_rustler_macros::{
     NifUntaggedEnum, init, nif, resource_impl,
 };
 pub use dynamic::TermType;
+pub use resource::ResourceArc;
 pub use schedule::SchedulerFlags;
 pub use types::{ErlOption, ListIterator, MapIterator};
 
@@ -245,6 +249,17 @@ impl<'call> Term<'call> {
         T: Decoder<'call>,
     {
         Decoder::decode(self)
+    }
+
+    /// Borrow a registered resource value carried by this term.
+    ///
+    /// The borrow remains valid for this normal NIF call because the call arena
+    /// roots the term and therefore retains its erased resource owner. A term
+    /// from another VM, module generation, or registered Rust type returns
+    /// `None`.
+    #[inline]
+    pub fn try_get_resource<T: Resource>(&self) -> Option<&'call T> {
+        resource::borrow_resource(*self)
     }
 
     /// Return this atom term's Unicode string representation.
@@ -915,10 +930,9 @@ pub struct ResourceInitError;
 
 /// A Rust type that may be registered as a Rustler resource.
 ///
-/// DREAM currently supports declaration and transactional registration only.
-/// Allocation (`ResourceArc`), term codecs, and monitor callbacks remain
-/// follow-on work, so the callback methods are recorded for source
-/// compatibility but cannot yet run.
+/// DREAM supports normal-call allocation and term codecs through
+/// [`ResourceArc`]. Monitor callbacks remain follow-on work, so the callback
+/// methods are recorded for source compatibility but cannot yet run.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;

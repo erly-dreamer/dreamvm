@@ -11421,6 +11421,32 @@ fn linked_resource_call_owner(
     (entry.native_impl == interception.native_impl).then_some(interception)
 }
 
+/// Whether one exact process-BIF slot belongs to a native module whose BEAM
+/// wrapper must complete its load transaction before native dispatch.
+fn process_bif_target_requires_wrapper(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    module: &str,
+) -> bool {
+    let Some(entry) = process_bif_table.entry_view(idx) else {
+        return false;
+    };
+    if entry.module != module {
+        return false;
+    }
+    dreamvm_code_server::nif_interception::module_interception(module)
+        .is_some_and(|interception| entry.native_impl == interception.native_impl)
+}
+
+/// Whether dispatch-table presence is sufficient for a native wrapper call.
+///
+/// Only an explicitly unready module-keyed interception overrides ordinary
+/// dispatch presence. Built-in/static wrapper surfaces have no such entry and
+/// retain their existing fast path.
+fn native_wrapper_dispatch_ready(module_present: bool, interception_ready: Option<bool>) -> bool {
+    module_present && interception_ready != Some(false)
+}
+
 /// Resolve one exact pending/current/old `DreamModule` generation while the
 /// code-server lock is held, then return only owned state.
 fn exact_loaded_resource_call_route(
@@ -21586,8 +21612,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // wrapper load. Preloaded modules have the same property. Native-only
         // DREAM modules with no BEAM file also retain their existing behavior;
         // there is no load transaction to run.
-        if let Some((target_module, target_function, autoload_possible)) =
-            self.native_target_needs_autoload(module_name, func_name, arity, static_bif_hint)
+        if let Some((target_module, target_function, autoload_possible)) = self
+            .native_target_needs_autoload(
+                module_name,
+                func_name,
+                arity,
+                static_bif_hint,
+                process_bif_hint,
+            )
         {
             return Handled(self.signal_autoload(
                 trace_label,
@@ -22239,14 +22271,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         function_name: &str,
         arity: u32,
         static_bif_hint: Option<BifRef>,
+        process_bif_hint: Option<u32>,
     ) -> Option<(AtomIndex, AtomIndex, bool)> {
-        // Direct call sites carry their table resolution in the lowered
-        // ExtFunc. Dynamic apply sites have no hint and perform the same MFA
-        // lookup they need for eventual BIF dispatch. Wrapper policy itself is
-        // immutable table metadata, never a code-path inference.
-        let bif =
-            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, function_name, arity))?;
-        if !self.bif_table.requires_wrapper(bif) {
+        // Direct call sites carry their exact static- or process-BIF table
+        // resolution in the lowered ExtFunc. Dynamic apply sites have no hint
+        // and repeat the same static-before-process lookup order used by the
+        // eventual dispatch below. Process-BIF slots cannot use BifTable's
+        // indexed wrapper bit, so validate their exact native owner against the
+        // immutable NIF-interception registry instead.
+        let process_table = self.proc_ctx.as_ref().map(|ctx| ctx.process_bif_table);
+        let requires_wrapper = if let Some(idx) = process_bif_hint {
+            process_table.is_some_and(|table| {
+                process_bif_target_requires_wrapper(table, idx as usize, module_name)
+            })
+        } else if let Some(bif) =
+            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, function_name, arity))
+        {
+            self.bif_table.requires_wrapper(bif)
+        } else {
+            process_table
+                .and_then(|table| {
+                    table
+                        .lookup(module_name, function_name, arity)
+                        .map(|idx| (table, idx))
+                })
+                .is_some_and(|(table, idx)| {
+                    process_bif_target_requires_wrapper(table, idx, module_name)
+                })
+        };
+        if !requires_wrapper {
             return None;
         }
 
@@ -22259,15 +22312,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // The staged on_load process may call back into its own module even
         // though that module is intentionally absent from the public table.
-        if self.cur_module.name == module || modules.contains_key(&module) {
+        if self.cur_module.name == module {
             return None;
         }
 
-        if ctx
-            .code_server
-            .as_ref()
-            .is_some_and(|server| server.lock().unwrap().is_preloaded(module.atom()))
-        {
+        let interception_ready = if let Some(server) = ctx.code_server.as_ref() {
+            let server = server.lock().unwrap();
+            if server.is_preloaded(module.atom()) {
+                return None;
+            }
+            // Wrapper bytecode can be pre-registered for dispatch before its
+            // `on_load` transaction has established the exact current native
+            // binding. Presence alone is therefore insufficient authority.
+            server.module_nif_interception_ready(module.atom())
+        } else {
+            // Standalone/unit dispatch contexts have no module-keyed load
+            // authority to consult. Preserve the historical module-table
+            // readiness rule rather than inventing an unresolvable autoload.
+            None
+        };
+        if native_wrapper_dispatch_ready(modules.contains_key(&module), interception_ready) {
             return None;
         }
 
@@ -33655,6 +33719,95 @@ mod tests {
             take_loaded_resource_route_observation().expect("shared MFA body resource capability");
         assert!(Arc::ptr_eq(observed.resources(), &expected_resources));
         assert_eq!(observed.local_node(), &expected_local_node);
+    }
+
+    /// Process-BIF wrapper policy follows the interception's exact native
+    /// owner, including non-Rustler slots that share the intercepted module.
+    #[test]
+    fn process_bif_wrapper_policy_uses_exact_native_owner() {
+        let table = ProcessBifTable::new();
+        let rustler = table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_consume_timeslice", 1)
+            .expect("Rustler Env BIF");
+        let same_module_dream_env = table
+            .lookup(__DREAM_RUSTLER_MODULE, "dream_env_resource_scope_probe", 0)
+            .expect("DREAM Env BIF in intercepted module");
+        let mismatched_owner = table
+            .lookup(
+                DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+                "mismatched_owner_resource_scope_probe",
+                0,
+            )
+            .expect("mismatched-owner Env BIF");
+
+        assert!(process_bif_target_requires_wrapper(
+            &table,
+            rustler,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(process_bif_target_requires_wrapper(
+            &table,
+            same_module_dream_env,
+            __DREAM_RUSTLER_MODULE,
+        ));
+        assert!(!process_bif_target_requires_wrapper(
+            &table,
+            mismatched_owner,
+            DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+        ));
+        assert!(!process_bif_target_requires_wrapper(
+            &table,
+            rustler,
+            DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+        ));
+
+        assert!(native_wrapper_dispatch_ready(true, None));
+        assert!(native_wrapper_dispatch_ready(true, Some(true)));
+        assert!(!native_wrapper_dispatch_ready(true, Some(false)));
+        assert!(!native_wrapper_dispatch_ready(false, Some(true)));
+    }
+
+    #[test]
+    fn wrapper_dispatch_table_remains_authoritative_without_a_code_server() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let target_name = atom_table.intern("prim_tty").unwrap();
+        let target = Arc::new(DreamModule::with_defaults(
+            target_name.clone(),
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let driver_name = atom_table.intern("wrapper_no_code_server_driver").unwrap();
+        let driver = DreamModule::with_defaults(
+            driver_name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let pid = process_table.spawn(SpawnOpts::default());
+        let mut process = Process::new(Pid::new(pid));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
+            target_name,
+            target,
+        )])));
+        ctx.code_server = None;
+
+        let dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &driver, &bif_table, Some(&mut ctx));
+        let bif = bif_table
+            .lookup("prim_tty", "isatty", 1)
+            .expect("static prim_tty wrapper BIF");
+        assert!(
+            dispatcher
+                .native_target_needs_autoload("prim_tty", "isatty", 1, Some(bif), None)
+                .is_none()
+        );
     }
 
     /// Exact current and retained-old calls use their own committed set, while

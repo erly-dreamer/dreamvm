@@ -104,22 +104,26 @@ impl Scheduler {
         module: &AtomIndex,
         caller: &ErlPid,
     ) -> AutoloadRequest {
-        if self.env.modules.read().unwrap().contains(module) {
+        let in_dispatch = self.env.modules.read().unwrap().contains(module);
+        let erl_atom = module.atom().clone();
+        let (current_loaded, interception_ready) = {
+            let code_server = self.env.code_server.lock().unwrap();
+            (
+                code_server.lookup_current(&erl_atom).is_some(),
+                code_server.module_nif_interception_ready(&erl_atom),
+            )
+        };
+        // Ordinary dispatch presence remains authoritative. A module-keyed
+        // NIF wrapper is ready only after its exact current `load_nif` binding
+        // commits; boot assembly may have made its bytecode visible earlier.
+        if in_dispatch && interception_ready != Some(false) {
             return AutoloadRequest::Ready;
         }
 
         // A transitional immediate loader may already have installed current
         // code without publishing scheduler dispatch. Publish that current
         // generation, never a pending candidate.
-        let erl_atom = module.atom().clone();
-        if self
-            .env
-            .code_server
-            .lock()
-            .unwrap()
-            .lookup_current(&erl_atom)
-            .is_some()
-        {
+        if current_loaded && interception_ready != Some(false) {
             return match self.publish_current_code_server_module(&erl_atom) {
                 Ok(()) => AutoloadRequest::Ready,
                 Err(error) => AutoloadRequest::Failed(AutoloadFailure::Failed(error)),
@@ -239,17 +243,26 @@ impl Scheduler {
         let import_precheck = self.check_autoload_candidate(&candidate);
         let mut code_server = self.env.code_server.lock().unwrap();
         if let Some(current) = code_server.lookup_current(module.atom()) {
-            let completion = match self.validate_autoload_candidate(&current) {
-                Ok(()) => {
-                    let mut modules = self.env.modules.write().unwrap();
-                    modules.register(current);
-                    self.env
-                        .module_generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    self.env.code_load_epoch.bump();
-                    AutoloadCompletion::Loaded
+            let completion = if code_server.module_nif_interception_ready(module.atom())
+                == Some(false)
+            {
+                AutoloadCompletion::Failed(format!(
+                    "module {} has current wrapper code without a committed native binding",
+                    module.atom().as_str()
+                ))
+            } else {
+                match self.validate_autoload_candidate(&current) {
+                    Ok(()) => {
+                        let mut modules = self.env.modules.write().unwrap();
+                        modules.register(current);
+                        self.env
+                            .module_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                        self.env.code_load_epoch.bump();
+                        AutoloadCompletion::Loaded
+                    }
+                    Err(error) => AutoloadCompletion::Failed(error),
                 }
-                Err(error) => AutoloadCompletion::Failed(error),
             };
             // Keep the code-server guard through dispatch publication so no
             // observer can see the generation without its callable module.
@@ -443,6 +456,12 @@ impl Scheduler {
         module: &erly_symbols::Atom,
     ) -> Result<(), String> {
         let code_server = self.env.code_server.lock().unwrap();
+        if code_server.module_nif_interception_ready(module) == Some(false) {
+            return Err(format!(
+                "module {} has current wrapper code without a committed native binding",
+                module.as_str()
+            ));
+        }
         let candidate = code_server
             .lookup_current(module)
             .ok_or_else(|| format!("module {} stopped being current", module.as_str()))?;
@@ -600,7 +619,14 @@ impl Scheduler {
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
         // Read lock: held only for the boolean check, released immediately.
-        if self.env.modules.read().unwrap().contains(module) {
+        let in_dispatch = self.env.modules.read().unwrap().contains(module);
+        let interception_ready = self
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .module_nif_interception_ready(module.atom());
+        if in_dispatch && interception_ready != Some(false) {
             return Ok(true);
         }
 
@@ -622,12 +648,16 @@ impl Scheduler {
             Ok(dreamvm_code_server::EnsureLoaded::AlreadyLoaded) => {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
-                let already_dm = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap()
-                    .lookup_current(&erl_atom);
+                let already_dm = {
+                    let code_server = self.env.code_server.lock().unwrap();
+                    if code_server.module_nif_interception_ready(&erl_atom) == Some(false) {
+                        return Err(format!(
+                            "module {} has current wrapper code without a committed native binding",
+                            erl_atom.as_str()
+                        ));
+                    }
+                    code_server.lookup_current(&erl_atom)
+                };
                 // Read lock: held only for the boolean check, released before
                 // `register_module` acquires the write lock.
                 let not_in_dispatch = !self.env.modules.read().unwrap().contains(module);
@@ -941,6 +971,34 @@ mod tests {
     use super::*;
     use crate::autoload::BeginFlight;
 
+    const INTERCEPTED_WRAPPER: &str = "dreamvm_sched_uncommitted_nif_wrapper_test";
+
+    struct InterceptedWrapperResource;
+
+    dreamvm_code_server::inventory::submit! {
+        dreamvm_code_server::nif_interception::ModuleNifInterception {
+            module: INTERCEPTED_WRAPPER,
+            native_impl: env!("CARGO_PKG_NAME"),
+            load: None,
+            verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
+                provenance: "scheduler uncommitted wrapper test",
+                min: "0.0.0",
+                max: "0.0.0",
+            },
+        }
+    }
+
+    dreamvm_resources::inventory::submit! {
+        dreamvm_resources::NativeResourceDeclaration {
+            module: INTERCEPTED_WRAPPER,
+            native_impl: env!("CARGO_PKG_NAME"),
+            registration: dreamvm_resources::NativeResourceRegistration::new::<
+                InterceptedWrapperResource,
+            >()
+            .with_name("scheduler-uncommitted-wrapper"),
+        }
+    }
+
     fn caller(id: u32) -> ErlPid {
         ErlPid::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("test node"),
@@ -966,6 +1024,29 @@ mod tests {
             info,
             source: None,
         }
+    }
+
+    fn intercepted_wrapper_fixture(
+        scheduler: &Scheduler,
+        md5_byte: u8,
+    ) -> (Arc<dreamvm_ir::DreamModule>, dreamvm_loader::LoadedModuleInfo) {
+        let name = scheduler
+            .env
+            .atom_table
+            .intern(INTERCEPTED_WRAPPER)
+            .unwrap();
+        let module = Arc::new(dreamvm_ir::DreamModule::with_defaults(
+            name,
+            Vec::new(),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: erly_symbols::Atom::from_utf8(INTERCEPTED_WRAPPER.as_bytes()).unwrap(),
+            md5: [md5_byte; 16],
+            on_load: None,
+        };
+        (module, info)
     }
 
     #[test]
@@ -1102,5 +1183,88 @@ mod tests {
             Some((_, AutoloadCompletion::Failed(detail)))
                 if detail.contains("pending") || detail.contains("on_load")
         ));
+    }
+
+    #[test]
+    fn dispatch_presence_does_not_bypass_an_uncommitted_module_nif_wrapper() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let (wrapper, _) = intercepted_wrapper_fixture(&scheduler, 1);
+        let module = wrapper.name.clone();
+        scheduler.register_module(wrapper);
+
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .module_nif_interception_ready(module.atom()),
+            Some(false)
+        );
+        assert!(matches!(
+            scheduler.request_module_autoload(&module, &caller(3)),
+            AutoloadRequest::Parked
+        ));
+    }
+
+    #[test]
+    fn current_wrapper_without_a_native_binding_is_never_published_ready() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let (current, info) = intercepted_wrapper_fixture(&scheduler, 1);
+        let module = current.name.clone();
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&current), info),
+            dreamvm_code_server::LoadResult::Loaded
+        );
+
+        let waiter = caller(4);
+        let flight = match scheduler
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .begin(&module, &waiter)
+        {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        let (_, prepared_info) = intercepted_wrapper_fixture(&scheduler, 2);
+        scheduler.install_prepared_autoload(
+            module.clone(),
+            flight,
+            PreparedModule {
+                candidate: current,
+                info: prepared_info,
+                source: None,
+            },
+        );
+
+        assert!(!scheduler.env.modules.read().unwrap().contains(&module));
+        assert!(matches!(
+            scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(&waiter),
+            Some((_, AutoloadCompletion::Failed(detail)))
+                if detail.contains("without a committed native binding")
+        ));
+        assert!(matches!(
+            scheduler.ensure_module_loaded(&module),
+            Err(detail) if detail.contains("without a committed native binding")
+        ));
+        assert!(!scheduler.env.modules.read().unwrap().contains(&module));
     }
 }
