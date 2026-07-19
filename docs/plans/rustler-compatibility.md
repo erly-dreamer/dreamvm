@@ -157,6 +157,12 @@ evidence attached to every Rustler row.
   Release the code-server lock before native code; this prerequisite alone does
   not expose `ResourceArc` or codecs. Benchmark its one-lock/one-frame cost with
   the public value/codec slice rather than introducing a premature cache.
+- [x] Give each immutable native allocation one caller-supplied stable
+  `dreamvm_term::Ref`, expose typed and erased identity borrows, and support a
+  lifetime-safe erased `downcast_ref<T>(&self)`. Prove typed/erased clone and
+  reconstruction identity, correct and rejected borrowed downcasts, mixed-owner
+  final `Drop`, panic containment, and unchanged lease type/domain behavior
+  before adding a term owner or public shim API.
 - [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
   identity with exact VM, module-generation, and type leases.
 - [ ] Prove rollback, duplicate registration, stale and cross-VM rejection,

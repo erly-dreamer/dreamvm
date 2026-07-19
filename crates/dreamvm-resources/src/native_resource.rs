@@ -17,6 +17,7 @@ use crate::native_registration::NativeResourceTypeLease;
 
 trait ErasedNativeResourceAllocation: Send + Sync {
     fn lease(&self) -> &NativeResourceTypeLease;
+    fn reference(&self) -> &dreamvm_term::Ref;
     fn value(&self) -> &dyn std::any::Any;
     fn value_type_id(&self) -> TypeId;
 }
@@ -26,11 +27,16 @@ struct NativeResourceAllocation<T: Send + Sync + 'static> {
     // It is always `Some` while any handle can observe this allocation.
     value: Option<T>,
     lease: NativeResourceTypeLease,
+    reference: dreamvm_term::Ref,
 }
 
 impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResourceAllocation<T> {
     fn lease(&self) -> &NativeResourceTypeLease {
         &self.lease
+    }
+
+    fn reference(&self) -> &dreamvm_term::Ref {
+        &self.reference
     }
 
     fn value(&self) -> &dyn std::any::Any {
@@ -116,9 +122,13 @@ pub struct NativeResourceArc<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     /// Allocate `value` under its exact committed VM/generation/type lease.
+    ///
+    /// `reference` is the caller-minted stable identity reused by every typed,
+    /// erased, and future term owner of this allocation.
     pub fn new(
         value: T,
         lease: NativeResourceTypeLease,
+        reference: dreamvm_term::Ref,
     ) -> Result<Self, NativeResourceTypeMismatch> {
         if lease.type_id() != TypeId::of::<T>() {
             return Err(NativeResourceTypeMismatch::new::<T>(lease.type_id()));
@@ -127,6 +137,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             allocation: Arc::new(NativeResourceAllocation {
                 value: Some(value),
                 lease,
+                reference,
             }),
             _type: PhantomData,
         })
@@ -135,6 +146,11 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     /// Exact committed resource-type lease retained by this allocation.
     pub fn lease(&self) -> &NativeResourceTypeLease {
         self.allocation.lease()
+    }
+
+    /// Stable BEAM reference identity retained by this allocation.
+    pub fn reference(&self) -> &dreamvm_term::Ref {
+        self.allocation.reference()
     }
 
     /// Clone this allocation into the type-erased form intended for term owners.
@@ -186,6 +202,7 @@ impl<T: Send + Sync + 'static> std::fmt::Debug for NativeResourceArc<T> {
         formatter
             .debug_struct("NativeResourceArc")
             .field("lease", self.lease())
+            .field("reference", self.reference())
             .finish_non_exhaustive()
     }
 }
@@ -203,6 +220,20 @@ impl ErasedNativeResource {
     /// Exact committed resource-type lease retained by this allocation.
     pub fn lease(&self) -> &NativeResourceTypeLease {
         self.allocation.lease()
+    }
+
+    /// Stable BEAM reference identity retained by this allocation.
+    pub fn reference(&self) -> &dreamvm_term::Ref {
+        self.allocation.reference()
+    }
+
+    /// Borrow the allocation's value when its concrete Rust type matches `T`.
+    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Result<&T, NativeResourceTypeMismatch> {
+        let actual = self.allocation.value_type_id();
+        self.allocation
+            .value()
+            .downcast_ref::<T>()
+            .ok_or_else(|| NativeResourceTypeMismatch::new::<T>(actual))
     }
 
     /// Reconstruct a typed handle when the allocation's Rust type matches `T`.
@@ -238,6 +269,7 @@ impl std::fmt::Debug for ErasedNativeResource {
         formatter
             .debug_struct("ErasedNativeResource")
             .field("lease", self.lease())
+            .field("reference", self.reference())
             .finish_non_exhaustive()
     }
 }
@@ -264,14 +296,28 @@ mod tests {
         )
     }
 
+    fn reference(id: u32) -> dreamvm_term::Ref {
+        dreamvm_term::Ref::new(
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[id, 0, 0])
+                .unwrap(),
+        )
+    }
+
     fn allocation<T: Send + Sync + 'static>(value: T) -> NativeResourceArc<T> {
         let set = committed_set::<T>();
-        NativeResourceArc::new(value, set.lease_for::<T>().unwrap()).unwrap()
+        NativeResourceArc::new(value, set.lease_for::<T>().unwrap(), reference(1)).unwrap()
     }
 
     #[test]
     fn typed_and_erased_clones_keep_stable_allocation_identity() {
-        let typed = allocation(String::from("value"));
+        let expected_reference = reference(17);
+        let set = committed_set::<String>();
+        let typed = NativeResourceArc::new(
+            String::from("value"),
+            set.lease_for::<String>().unwrap(),
+            expected_reference.clone(),
+        )
+        .unwrap();
         let typed_clone = typed.clone();
         let erased = typed.erase();
         let erased_clone = erased.clone();
@@ -281,7 +327,25 @@ mod tests {
         assert!(typed.same_allocation(&reconstructed));
         assert!(typed.same_erased_allocation(&erased));
         assert!(erased.same_allocation(&erased_clone));
+        assert_eq!(typed.reference(), &expected_reference);
+        assert_eq!(typed_clone.reference(), &expected_reference);
+        assert_eq!(erased.reference(), &expected_reference);
+        assert_eq!(erased_clone.reference(), &expected_reference);
+        assert_eq!(reconstructed.reference(), &expected_reference);
         assert_eq!(&*reconstructed, "value");
+    }
+
+    #[test]
+    fn erased_handle_borrows_the_correct_type_and_rejects_the_wrong_type() {
+        let typed = allocation(String::from("value"));
+        let erased = typed.erase();
+
+        let borrowed = erased.downcast_ref::<String>().unwrap();
+        assert!(std::ptr::eq::<String>(&*typed, borrowed));
+
+        let mismatch = erased.downcast_ref::<Vec<u8>>().unwrap_err();
+        assert_eq!(mismatch.expected(), TypeId::of::<Vec<u8>>());
+        assert_eq!(mismatch.actual(), TypeId::of::<String>());
     }
 
     #[test]
@@ -307,10 +371,17 @@ mod tests {
         let typed_clone = typed.clone();
         let erased = typed.erase();
         let erased_clone = erased.clone();
+        let reconstructed = erased.downcast::<CountDrop>().unwrap();
+
+        assert!(std::ptr::eq::<CountDrop>(
+            erased.downcast_ref::<CountDrop>().unwrap(),
+            &*reconstructed,
+        ));
 
         drop(typed);
         drop(erased);
         drop(typed_clone);
+        drop(reconstructed);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(erased_clone);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -323,7 +394,7 @@ mod tests {
         let generation = committed_set::<Value>();
         let weak_generation = Arc::downgrade(&generation);
         let lease = generation.lease_for::<Value>().unwrap();
-        let resource = NativeResourceArc::new(Value, lease).unwrap();
+        let resource = NativeResourceArc::new(Value, lease, reference(2)).unwrap();
         let erased = resource.erase();
 
         drop(generation);
@@ -346,10 +417,31 @@ mod tests {
     #[test]
     fn allocation_rejects_a_lease_for_another_rust_type() {
         let set = committed_set::<u64>();
-        let mismatch = NativeResourceArc::new(3_u32, set.lease_for::<u64>().unwrap()).unwrap_err();
+        let mismatch = NativeResourceArc::new(3_u32, set.lease_for::<u64>().unwrap(), reference(3))
+            .unwrap_err();
 
         assert_eq!(mismatch.expected(), TypeId::of::<u32>());
         assert_eq!(mismatch.actual(), TypeId::of::<u64>());
+    }
+
+    #[test]
+    fn reference_identity_does_not_change_lease_type_or_domain_identity() {
+        struct Value;
+
+        let set = committed_set::<Value>();
+        let first =
+            NativeResourceArc::new(Value, set.lease_for::<Value>().unwrap(), reference(4)).unwrap();
+        let second =
+            NativeResourceArc::new(Value, set.lease_for::<Value>().unwrap(), reference(5)).unwrap();
+        let other_set = committed_set::<Value>();
+        let other =
+            NativeResourceArc::new(Value, other_set.lease_for::<Value>().unwrap(), reference(4))
+                .unwrap();
+
+        assert!(first.lease().same_type(second.lease()));
+        assert!(first.lease().same_domain(second.lease()));
+        assert!(!first.lease().same_type(other.lease()));
+        assert!(!first.lease().same_domain(other.lease()));
     }
 
     #[test]

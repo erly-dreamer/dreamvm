@@ -102,11 +102,15 @@ allocation and codecs.
 `native_resource` builds the allocation half on top of that lease. Its
 `NativeResourceArc<T>` and `ErasedNativeResource` handles clone one immutable
 `Arc` allocation, so typed Rust ownership and future BEAM-term ownership retain
-the same identity rather than copying `T`. Typed access is a stable borrowed
-`&T` through `Deref`; mutation is expressed by `T`'s own interior-mutability
-types. The allocation retains its exact committed lease, including after the
-code server purges the generation binding. Erased reconstruction checks the
-concrete Rust type and rejects a mismatch rather than casting by registration
+the same identity rather than copying `T`. The allocation stores one explicitly
+supplied `dreamvm_term::Ref`; typed, erased, cloned, and reconstructed handles
+all expose that stable identity without minting it from process-global state.
+Typed access is a stable borrowed `&T` through `Deref`; erased access can either
+reconstruct an owned typed handle or lend a `&T` whose lifetime is bounded by
+the erased owner. Mutation is expressed by `T`'s own interior-mutability types.
+The allocation retains its exact committed lease, including after the code
+server purges the generation binding. Both erased access paths check the
+concrete Rust type and reject a mismatch rather than casting by registration
 name or by a process-global `TypeId` table.
 
 This lifecycle is deliberately distinct from `Resource<T>`. It has no mutex,
