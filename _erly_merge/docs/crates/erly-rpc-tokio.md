@@ -1,7 +1,7 @@
 # erly-rpc-tokio
 
 Status: ready
-Release: v0.1
+Release: v0.2
 Layer: 5
 Peer-OTP: not directly applicable (driver tier)
 
@@ -258,6 +258,28 @@ pub enum ProactiveCancel {
   the waker on the same read; no separate `take_status` helper
   is needed (the blocking driver uses the same `poll(id)`).
 
+### What's in v0.2
+
+- `erpc_call` / `erpc_call_with_timeout` /
+  `erpc_call_with_options` / `erpc_call_with_options_and_timeout`
+  on `AsyncClient`, delegating to `Rpc::erpc_call_with_options`
+  (modern `spawn_request` path) via the new
+  `DriverCmd::IssueErpcCall` arm.
+- `erpc_cast` on `AsyncClient`, fire-and-forget via
+  `Rpc::erpc_cast` and the new `DriverCmd::IssueErpcCast` arm.
+- `AsyncRpcDriver::issue_erpc_call` / `issue_erpc_cast`
+  primitives hosting-side callers can compose into their own
+  select loops.
+- `CallOutcome::SpawnNotNegotiated` and
+  `DriveError::SpawnNotNegotiated { label }` so the wrapper
+  error type can carry the spawn-not-negotiated failure without
+  stringifying.
+- `CastFailure` enum for the cast command's send outcome.
+- Re-export of `ErpcOptions`, `ErpcReply`, and
+  `SpawnNotNegotiated` from the crate root so callers of the
+  erpc family do not need a direct `erly-rpc` dep to name the
+  types.
+
 Tracing is intentionally absent: ADR 0028 permits tracing only
 at the pool tier and above, and `erly-rpc-tokio` is below it.
 
@@ -268,6 +290,11 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
 - **Blocking driver.** In `erly-rpc-blocking`.
 
 #### Deferred
+- **`erpc_multicall` / `erpc_send_request` + `wait_response` +
+  `check_response` families.** Larger surfaces; not demanded by
+  the consumer (dreamvm's `dist_storm`) that motivated the
+  single-call `erpc_call` / `erpc_cast` addition in v0.2.
+  Deferred until a caller needs them.
 - **Multi-pending stress test (100 concurrent `run_rpc`).** The
   current `MockAsyncAdapter` captures one alias at a time (single-
   slot); exercising 100 independent concurrent calls requires a

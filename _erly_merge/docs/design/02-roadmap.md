@@ -552,7 +552,7 @@ when the crate actually lands. Scope docs at
 | `erly-epmd-host-tokio`        | 5    | 2     | ready (v0.1) |
 | `erly-erldist-tokio`          | 5    | 2     | ready (v0.1) |
 | `erly-erldist-tls-tokio`      | 5    | 2     | ready (v0.1) |
-| `erly-rpc-tokio`              | 5    | 2     | ready (v0.1) |
+| `erly-rpc-tokio`              | 5    | 2     | ready (v0.2) |
 | `erly-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `erly-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `erly-cluster`                | 6    | 5     | ready (v0.1) |
