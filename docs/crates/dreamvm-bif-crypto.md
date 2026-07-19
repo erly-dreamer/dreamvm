@@ -137,12 +137,10 @@ implementations in the default build; the optional backend fills the exotic
 families named above.
 
 `eddh` (the OTP-29 name for Edwards-curve Diffie-Hellman) is backed for x25519
-in the default build. Over x25519 the primitive is plain X25519, so DREAM routes
-`generate_key`/`compute_key(eddh, x25519)` to the same x25519-dalek path as
-`ecdh`, byte-identical to OTP and cross-interoperable with it. `eddh/x448`
-follows the same optional-OpenSSL boundary as `ecdh/x448` (`notsup` by default);
-this matches the family-level advertisement used for `eddsa` (ed25519 backed,
-ed448 optional).
+and x448 in the default build. DREAM routes both curves through the same RFC
+7748 primitives as `ecdh`: x25519-dalek and the pure-Rust `x448` crate. The
+results are byte-identical to OTP and the `eddh` and `ecdh` names interoperate
+over the corresponding curve.
 
 Public-key output is often randomized. Tests compare deterministic known-answer
 vectors where possible and otherwise cross-verify OTP-generated signatures,
@@ -227,8 +225,8 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- SRP, X448, and RSA X9.31 signatures are available with `c-openssl`; X9.31
-  encryption remains unsupported, matching the pinned OTP build.
+- SRP and RSA X9.31 signatures are available with `c-openssl`; X9.31 encryption
+  remains unsupported, matching the pinned OTP build.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and

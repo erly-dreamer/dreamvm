@@ -665,34 +665,52 @@ fn generate_key_eddsa_ed448_returns_notsup() {
     eprintln!("generate_key_eddsa_ed448_returns_notsup: error:notsup as expected");
 }
 
-// ---------------------------------------------------------------------------
-// Error/notsup cases
-// ---------------------------------------------------------------------------
-
 #[test]
-#[cfg(not(feature = "c-openssl"))]
-fn generate_key_x448_without_openssl_returns_notsup() {
+fn generate_key_x448_uses_safe_rust_backend() {
     let bif_table = BifTable::new();
-    let bif_ref = bif_table
+    let bif2_ref = bif_table
         .lookup("crypto", "generate_key", 2)
         .expect("generate_key/2 registered");
+    let bif3_ref = bif_table
+        .lookup("crypto", "generate_key", 3)
+        .expect("generate_key/3 registered");
 
-    // The default build has no X448 backend. It raises notsup like OTP does on
-    // an OpenSSL build without the curve.
-    let result =
-        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x448")]));
-
-    let err = result.expect_err("x448 must raise notsup");
-    let reason = match err.value.into_repr_owned() {
-        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
-        other => panic!("expected atom reason, got {other:?}"),
-    };
-    assert_eq!(
-        reason, "notsup",
-        "x448 must raise error:notsup without the optional backend"
+    // X448 is backed by the pure-Rust `x448` crate on every build. Exercise the
+    // randomized /2 path here; fixed-key OTP vectors live in x448_oracle.rs.
+    let fresh = unwrap_or_panic(
+        bif_table.dispatch(bif2_ref, &[atom_term("ecdh"), atom_term("x448")]),
+        "generate_key/2 x448",
     );
+    let (fresh_public, fresh_private) = unpack_tuple2(fresh, "fresh x448 keypair");
+    let fresh_public = binary_bytes(fresh_public, "x448 public key");
+    let fresh_private = binary_bytes(fresh_private, "x448 private key");
+    assert_eq!(fresh_public.len(), 56, "X448 public key must be 56 bytes");
+    assert_eq!(fresh_private.len(), 56, "X448 private key must be 56 bytes");
 
-    eprintln!("generate_key_x448_without_openssl_returns_notsup: error:notsup as expected");
+    // The returned private scalar is intentionally unclamped, matching OTP.
+    // Supplying it to /3 must reproduce both halves byte-for-byte.
+    let derived = unwrap_or_panic(
+        bif_table.dispatch(
+            bif3_ref,
+            &[
+                atom_term("ecdh"),
+                atom_term("x448"),
+                bin_term(fresh_private.clone()),
+            ],
+        ),
+        "generate_key/3 x448 rederive",
+    );
+    let (derived_public, derived_private) = unpack_tuple2(derived, "derived x448 keypair");
+    assert_eq!(
+        binary_bytes(derived_public, "derived x448 public key"),
+        fresh_public,
+        "X448 /3 must re-derive the same public key"
+    );
+    assert_eq!(
+        binary_bytes(derived_private, "derived x448 private key"),
+        fresh_private,
+        "X448 /3 must return the supplied private key unchanged"
+    );
 }
 
 // ---------------------------------------------------------------------------
