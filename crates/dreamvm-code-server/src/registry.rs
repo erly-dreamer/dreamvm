@@ -264,12 +264,38 @@ enum ModuleNifBinding {
     /// Registration committed for this generation.
     Loaded {
         resources: Arc<dreamvm_resources::NativeResourceSet>,
+        searchable: bool,
     },
 }
 
 impl ModuleNifBinding {
     fn is_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
+    }
+
+    fn publish_resource_types(&mut self) -> Result<(), dreamvm_resources::NativeResourceOpenError> {
+        if let Self::Loaded {
+            resources,
+            searchable,
+        } = self
+            && !*searchable
+        {
+            resources.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)?;
+            *searchable = true;
+        }
+        Ok(())
+    }
+
+    fn unlink_resource_types(&mut self) {
+        if let Self::Loaded {
+            resources,
+            searchable,
+        } = self
+            && *searchable
+        {
+            resources.unlink_resource_types();
+            *searchable = false;
+        }
     }
 }
 
@@ -379,6 +405,14 @@ pub enum PendingModuleError {
         /// Candidate that cannot commit until initialization finalizes.
         module: Atom,
     },
+    /// The candidate's resource types could not enter the VM table.
+    #[error("candidate for module {module} could not publish resource types: {source}")]
+    ResourceType {
+        /// Module whose candidate could not publish.
+        module: Atom,
+        /// Exact VM-local CREATE conflict.
+        source: dreamvm_resources::NativeResourceOpenError,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -457,12 +491,23 @@ impl PartialEq for ModuleNifLoadResult {
 
 impl Eq for ModuleNifLoadResult {}
 
-/// A module NIF attempt no longer owns the generation slot it began against.
+/// A module NIF load could not publish its exact generation state.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
-#[error("module NIF load attempt for {module} is stale")]
-pub struct ModuleNifFinalizeError {
-    /// Module whose exact generation or attempt has changed.
-    pub module: Atom,
+pub enum ModuleNifFinalizeError {
+    /// The attempt no longer owns the generation slot it began against.
+    #[error("module NIF load attempt for {module} is stale")]
+    Stale {
+        /// Module whose exact generation or attempt has changed.
+        module: Atom,
+    },
+    /// CREATE found a resource type still searchable in this VM.
+    #[error("module NIF load for {module} could not open its resource types: {source}")]
+    ResourceType {
+        /// Module whose resource registration failed.
+        module: Atom,
+        /// Exact VM-local resource-table conflict.
+        source: dreamvm_resources::NativeResourceOpenError,
+    },
 }
 
 /// Outcome of moving a module's current generation to old.
@@ -811,6 +856,17 @@ impl CodeServer {
                     module: name.clone(),
                 });
             }
+            if let Some(nif) = entry
+                .pending
+                .as_mut()
+                .and_then(|pending| pending.nif.as_mut())
+                && let Err(source) = nif.publish_resource_types()
+            {
+                return Err(PendingModuleError::ResourceType {
+                    module: name.clone(),
+                    source,
+                });
+            }
             let candidate = entry.pending.take().expect("candidate was just observed");
 
             let result = if entry.curr.is_some() {
@@ -884,7 +940,10 @@ impl CodeServer {
                     module: name.clone(),
                 });
             }
-            entry.pending.take().expect("candidate was just observed");
+            let mut candidate = entry.pending.take().expect("candidate was just observed");
+            if let Some(nif) = &mut candidate.nif {
+                nif.unlink_resource_types();
+            }
             entry.curr.is_none() && entry.old.is_none()
         };
         if remove_entry {
@@ -1108,24 +1167,24 @@ impl CodeServer {
             code_server_id,
             attempt_id,
             target,
-            ..
+            interception,
         } = attempt;
         if code_server_id != self.code_server_id {
-            return Err(ModuleNifFinalizeError { module });
+            return Err(ModuleNifFinalizeError::Stale { module });
         }
         let Some(entry) = self.modules.get_mut(&module) else {
-            return Err(ModuleNifFinalizeError { module });
+            return Err(ModuleNifFinalizeError::Stale { module });
         };
 
-        let binding = match target {
+        let (binding, publish_now) = match target {
             ModuleNifLoadTarget::Pending { generation } => {
                 let Some(pending) = entry.pending.as_mut() else {
-                    return Err(ModuleNifFinalizeError { module });
+                    return Err(ModuleNifFinalizeError::Stale { module });
                 };
                 if pending.generation != generation {
-                    return Err(ModuleNifFinalizeError { module });
+                    return Err(ModuleNifFinalizeError::Stale { module });
                 }
-                &mut pending.nif
+                (&mut pending.nif, false)
             }
             ModuleNifLoadTarget::Current { module: target } => {
                 if !entry
@@ -1133,9 +1192,9 @@ impl CodeServer {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &target))
                 {
-                    return Err(ModuleNifFinalizeError { module });
+                    return Err(ModuleNifFinalizeError::Stale { module });
                 }
-                &mut entry.nif
+                (&mut entry.nif, true)
             }
         };
         if !matches!(
@@ -1144,12 +1203,31 @@ impl CodeServer {
                 attempt_id: active
             }) if *active == attempt_id
         ) {
-            return Err(ModuleNifFinalizeError { module });
+            return Err(ModuleNifFinalizeError::Stale { module });
         }
 
-        *binding = resources.map(|resources| ModuleNifBinding::Loaded {
-            resources: Arc::new(resources.bind_to_domain(resource_domain)),
-        });
+        let finalized_binding = match resources {
+            Some(resources) => {
+                let resources =
+                    Arc::new(resources.bind_to_domain(resource_domain, interception.module));
+                let opened = if publish_now {
+                    resources.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+                } else {
+                    resources
+                        .preflight_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+                };
+                if let Err(source) = opened {
+                    *binding = None;
+                    return Err(ModuleNifFinalizeError::ResourceType { module, source });
+                }
+                Some(ModuleNifBinding::Loaded {
+                    resources,
+                    searchable: publish_now,
+                })
+            }
+            None => None,
+        };
+        *binding = finalized_binding;
         Ok(())
     }
 
@@ -1165,7 +1243,7 @@ impl CodeServer {
         module: &DreamModule,
     ) -> Option<Arc<dreamvm_resources::NativeResourceSet>> {
         match self.module_nif_binding(module)? {
-            ModuleNifBinding::Loaded { resources } => Some(Arc::clone(resources)),
+            ModuleNifBinding::Loaded { resources, .. } => Some(Arc::clone(resources)),
             ModuleNifBinding::Loading { .. } => None,
         }
     }
@@ -1176,7 +1254,7 @@ impl CodeServer {
     #[doc(hidden)]
     pub fn module_nif_resource_count(&self, module: &DreamModule) -> Option<usize> {
         match self.module_nif_binding(module)? {
-            ModuleNifBinding::Loaded { resources } => Some(resources.len()),
+            ModuleNifBinding::Loaded { resources, .. } => Some(resources.len()),
             ModuleNifBinding::Loading { .. } => None,
         }
     }
@@ -1244,6 +1322,9 @@ impl CodeServer {
         entry.curr = None;
         entry.info = None;
         entry.source_path = None;
+        if let Some(nif) = &mut entry.nif {
+            nif.unlink_resource_types();
+        }
         entry.nif = None;
         if entry.old.is_some() {
             entry.curr = entry.old.take();
@@ -1287,6 +1368,9 @@ impl CodeServer {
         // Re-promote old -> curr, discarding the current (rolled-back) version.
         // Symmetric with the on_load Keep=false restore: info and source_path
         // both follow curr so is_loaded reports the restored generation's path.
+        if let Some(nif) = &mut entry.nif {
+            nif.unlink_resource_types();
+        }
         entry.curr = entry.old.take();
         entry.info = entry.info_old.take();
         entry.source_path = entry.source_path_old.take();
@@ -1659,6 +1743,9 @@ impl CodeServer {
             entry.old = None;
             entry.info_old = None;
             entry.source_path_old = None;
+            if let Some(nif) = &mut entry.nif_old {
+                nif.unlink_resource_types();
+            }
             entry.nif_old = None;
         }
     }

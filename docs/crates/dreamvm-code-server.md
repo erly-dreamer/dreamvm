@@ -324,14 +324,25 @@ are responsible for propagating that marker from their resource trait. Plain
 Rust `Drop` does not require that callback environment and remains eligible for
 the subsequent allocation slice.
 
-The domain currently supplies VM identity, not the complete OTP resource-type
-table. Before `ResourceArc` allocation is exposed, it must gain weak live-type
-ownership keyed by module and registered name. OTP retains a purged type while
-resource instances use it, so a later CREATE-only registration of the same key
-fails until the last lease disappears; TAKEOVER is the separate operation that
-may inherit those objects. The registry must use weak ownership, and DREAM does
-not yet implement TAKEOVER. ResourceArc, codecs, callbacks, monitoring, and
-resource-backed binaries remain open in the Rustler compatibility plan.
+The domain also owns OTP's searchable resource-type distinction. A pending NIF
+finalization preflights CREATE but remains unpublished; committing that BEAM
+generation atomically enters weak `(BEAM module, registered name)` owners. A
+NIF loaded directly into an already-current generation publishes at successful
+finalization. Staging, failed finalization, and abort publish nothing, while
+rollback unlinks a discarded published set. CREATE remains blocked while the
+owning generation is current or deleted-but-unpurged old code. Independent code
+servers have independent tables.
+
+Purge unlinks the old set before dropping the code-server binding. A retained
+allocation may keep its exact old lease alive privately, but it does not keep
+the type searchable or block a later CREATE; the later generation receives a
+distinct lease and cannot decode old values. This matches pinned OTP
+`erl_nif.c::find_resource_type`, `prepare_opened_rt`, `erts_unload_nif`, and
+`run_resource_dtor`. The earlier opposite premise confused refcount lifetime
+with membership in `resource_type_list`. Rustler 0.37.4 always requests CREATE.
+TAKEOVER remains loudly unsupported because DREAM does not implement callback
+and existing-instance inheritance. ResourceArc, codecs, callbacks, monitoring,
+and resource-backed binaries remain open in the Rustler compatibility plan.
 
 Repeating the call in one generation reports `reload`; a candidate whose
 predecessor is loaded reports unsupported `upgrade`; old code reports

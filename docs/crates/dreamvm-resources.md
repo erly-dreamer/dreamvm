@@ -132,12 +132,26 @@ substrate. It does not yet expose Rustler `ResourceArc`, encode or decode
 resource terms, dispatch env-taking destructor or `down` callbacks, monitor
 processes, or define resource-backed binary ownership. Those integrations must
 reuse the exact allocation and lease rather than adding close semantics or a
-second identity. The VM domain also needs weak live-type
-ownership keyed by module and registered name. OTP keeps a purged resource
-type discoverable while an instance retains it: a later CREATE-only load of
-the same key must fail until that lease dies, unless a supported TAKEOVER
-succeeds. That registry must be weak so it enforces the collision without
-keeping stale types alive. DREAM does not yet support resource-type takeover.
+second identity.
+
+Each VM domain owns a searchable resource-type table keyed by BEAM module and
+registered name. Successful CREATE publishes a complete generation set
+atomically; an existing searchable key rejects the whole set without a partial
+prefix. Entries are weak, so the table cannot retain an abandoned generation.
+Staging and failed registration publish nothing, while abort and failed
+outer-load rollback explicitly unlink a set that had finalized tentatively.
+The same name in another BEAM module or VM remains independent. Duplicate names
+inside one transaction retain the earlier exact typed rules.
+
+Purge unlinks the old generation even when an allocation retains its exact
+lease. The detached old type remains valid for those old values, but a later
+CREATE may publish a distinct same-key type immediately; old and new leases do
+not decode as the same type. This follows pinned OTP's
+`erl_nif.c::find_resource_type`, `prepare_opened_rt`, `erts_unload_nif`, and
+`run_resource_dtor`: purge removes the owner from `resource_type_list`, while
+allocation refcounts can keep the unlinked type alive privately. Rustler 0.37.4
+requests `ERL_NIF_RT_CREATE` only. DREAM rejects TAKEOVER loudly because it has
+not implemented OTP's callback and existing-instance inheritance protocol.
 
 `OnOwnerDown` is separate and opt-in. It is behavior, not registration
 boilerplate. `ResourceOwner` captures a pid together with a weak reference to

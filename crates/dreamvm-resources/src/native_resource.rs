@@ -260,7 +260,7 @@ mod tests {
         Arc::new(
             transaction
                 .finish()
-                .bind_to_domain(Arc::new(NativeResourceDomain::new())),
+                .bind_to_domain(Arc::new(NativeResourceDomain::new()), "module"),
         )
     }
 

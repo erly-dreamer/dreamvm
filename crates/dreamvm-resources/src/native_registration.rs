@@ -8,7 +8,7 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Hard correctness bound for resource types owned by one module generation.
 ///
@@ -160,23 +160,69 @@ impl std::fmt::Display for NativeResourceRegistrationError {
 
 impl std::error::Error for NativeResourceRegistrationError {}
 
-/// VM-local identity shared by every committed resource set in one VM.
+/// VM-local identity and searchable type table shared by one VM's resource sets.
 ///
 /// Identity is the allocation, not a numeric process-global id. Keeping this
 /// token opaque lets a compatibility facade reject cross-VM resource terms
-/// without installing a global `TypeId` registry.
+/// without installing a global `TypeId` registry. Searchable entries retain
+/// their exact generation only weakly.
 #[derive(Debug)]
 pub struct NativeResourceDomain {
-    _private: (),
+    searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
 }
 
 impl NativeResourceDomain {
     /// Mint one resource identity domain for a VM owner such as `CodeServer`.
     #[doc(hidden)]
     pub fn new() -> Self {
-        Self { _private: () }
+        Self {
+            searchable: Mutex::new(HashMap::new()),
+        }
     }
 }
+
+/// Operation requested while opening a linked native resource type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeResourceOpenMode {
+    /// Create a new `(BEAM module, registered name)` type.
+    Create,
+    /// Inherit an existing type and its instances.
+    Takeover,
+}
+
+/// A committed resource set could not enter its VM's searchable type table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeResourceOpenError {
+    /// CREATE found a still-searchable type with the same module-local name.
+    AlreadyExists {
+        /// BEAM module that owns the conflicting name.
+        module: &'static str,
+        /// Registered resource type name.
+        name: &'static str,
+    },
+    /// DREAM does not implement OTP's callback/instance takeover protocol.
+    UnsupportedTakeover {
+        /// BEAM module whose resource set requested takeover.
+        module: &'static str,
+    },
+}
+
+impl std::fmt::Display for NativeResourceOpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyExists { module, name } => write!(
+                formatter,
+                "native resource type {module}:{name} already exists in this VM"
+            ),
+            Self::UnsupportedTakeover { module } => write!(
+                formatter,
+                "native resource type takeover is unsupported for module {module}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NativeResourceOpenError {}
 
 /// Immutable native resource types owned by one loaded module generation.
 ///
@@ -190,6 +236,7 @@ pub struct NativeResourceSet {
     by_name: HashMap<&'static str, NativeResourceRegistration>,
     active_by_type: HashMap<TypeId, &'static str>,
     domain: Option<Arc<NativeResourceDomain>>,
+    module: Option<&'static str>,
 }
 
 impl NativeResourceSet {
@@ -244,19 +291,137 @@ impl NativeResourceSet {
     /// Called once by the code server at successful load finalization. An
     /// already-bound set indicates an ownership bug and fails loudly.
     #[doc(hidden)]
-    pub fn bind_to_domain(mut self, domain: Arc<NativeResourceDomain>) -> Self {
+    pub fn bind_to_domain(
+        mut self,
+        domain: Arc<NativeResourceDomain>,
+        module: &'static str,
+    ) -> Self {
         assert!(
-            self.domain.is_none(),
+            self.domain.is_none() && self.module.is_none(),
             "native resource set cannot be committed into more than one VM domain"
         );
-        // RESOURCE-ARC FOLLOW-UP: once allocations can retain these sets, the
-        // domain must also keep weak `(module, registered_name)` ownership.
-        // OTP leaves a purged resource type discoverable while any instance
-        // retains it, so a later CREATE-only load of the same key fails until
-        // that lease dies (or TAKEOVER succeeds). Do not model that as a strong
-        // registry: the domain must not itself keep stale resource types alive.
         self.domain = Some(domain);
+        self.module = Some(module);
         self
+    }
+
+    /// Enter every type in this VM-bound set into its VM's searchable table.
+    ///
+    /// CREATE preflights the complete set under one lock, so a conflict cannot
+    /// publish a prefix. Reopening the exact set is idempotent. The table stores
+    /// only weak owners: code-server generation bindings, leases, and
+    /// allocations decide lifetime.
+    #[doc(hidden)]
+    pub fn open_resource_types(
+        self: &Arc<Self>,
+        mode: NativeResourceOpenMode,
+    ) -> Result<(), NativeResourceOpenError> {
+        let module = self.ensure_supported_open_mode(mode)?;
+        let domain = self
+            .domain
+            .as_ref()
+            .expect("only a VM-bound native resource set can open types");
+        let mut searchable = domain
+            .searchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        searchable.retain(|_, owner| owner.strong_count() != 0);
+
+        let names = self.check_create_conflicts(module, &searchable)?;
+        let owner = Arc::downgrade(self);
+        for name in names {
+            searchable.insert((module, name), Weak::clone(&owner));
+        }
+        Ok(())
+    }
+
+    /// Validate CREATE without making a pending generation searchable.
+    #[doc(hidden)]
+    pub fn preflight_resource_types(
+        self: &Arc<Self>,
+        mode: NativeResourceOpenMode,
+    ) -> Result<(), NativeResourceOpenError> {
+        let module = self.ensure_supported_open_mode(mode)?;
+        let domain = self
+            .domain
+            .as_ref()
+            .expect("only a VM-bound native resource set can open types");
+        let mut searchable = domain
+            .searchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        searchable.retain(|_, owner| owner.strong_count() != 0);
+        self.check_create_conflicts(module, &searchable)?;
+        Ok(())
+    }
+
+    fn ensure_supported_open_mode(
+        &self,
+        mode: NativeResourceOpenMode,
+    ) -> Result<&'static str, NativeResourceOpenError> {
+        let module = self
+            .module
+            .expect("only a VM-bound native resource set can open types");
+        if mode == NativeResourceOpenMode::Takeover {
+            Err(NativeResourceOpenError::UnsupportedTakeover { module })
+        } else {
+            Ok(module)
+        }
+    }
+
+    fn check_create_conflicts(
+        self: &Arc<Self>,
+        module: &'static str,
+        searchable: &HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>,
+    ) -> Result<Vec<&'static str>, NativeResourceOpenError> {
+        let mut names: Vec<_> = self.by_name.keys().copied().collect();
+        names.sort_unstable();
+        for name in &names {
+            if let Some(existing) = searchable.get(&(module, *name))
+                && !Weak::ptr_eq(existing, &Arc::downgrade(self))
+            {
+                return Err(NativeResourceOpenError::AlreadyExists { module, name });
+            }
+        }
+        Ok(names)
+    }
+
+    /// Remove this generation's types from the VM's searchable table.
+    ///
+    /// This models OTP purge, not final allocation release. Existing leases and
+    /// allocations keep this exact detached set alive, but a later CREATE may
+    /// install a distinct same-key type immediately after unlink.
+    #[doc(hidden)]
+    pub fn unlink_resource_types(self: &Arc<Self>) {
+        let (Some(domain), Some(module)) = (&self.domain, self.module) else {
+            return;
+        };
+        let owner = Arc::downgrade(self);
+        let mut searchable = domain
+            .searchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        searchable.retain(|(entry_module, name), existing| {
+            !(*entry_module == module
+                && self.by_name.contains_key(name)
+                && Weak::ptr_eq(existing, &owner))
+                && existing.strong_count() != 0
+        });
+    }
+
+    /// Whether this exact generation remains searchable for `name`.
+    #[doc(hidden)]
+    pub fn is_resource_type_searchable(self: &Arc<Self>, name: &str) -> bool {
+        let (Some(domain), Some(module)) = (&self.domain, self.module) else {
+            return false;
+        };
+        let searchable = domain
+            .searchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        searchable
+            .get(&(module, name))
+            .is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(self)))
     }
 
     /// Retain the active registration for `type_id` and this exact generation.
@@ -410,6 +575,22 @@ mod tests {
     struct First;
     struct Second;
 
+    fn bound_set<T: Send + Sync + 'static>(
+        domain: &Arc<NativeResourceDomain>,
+        module: &'static str,
+        name: &'static str,
+    ) -> Arc<NativeResourceSet> {
+        let mut transaction = NativeResourceTransaction::new(module, "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<T>().with_name(name))
+            .unwrap();
+        Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(domain), module),
+        )
+    }
+
     inventory::submit! {
         NativeResourceDeclaration {
             module: "native_registration_test",
@@ -529,7 +710,11 @@ mod tests {
             transaction
                 .register(NativeResourceRegistration::new::<First>().with_name(name))
                 .unwrap();
-            Arc::new(transaction.finish().bind_to_domain(Arc::clone(domain)))
+            Arc::new(
+                transaction
+                    .finish()
+                    .bind_to_domain(Arc::clone(domain), "module"),
+            )
         }
 
         let first_vm = Arc::new(NativeResourceDomain::new());
@@ -570,7 +755,7 @@ mod tests {
         transaction
             .register(NativeResourceRegistration::new::<First>().with_name("retained"))
             .unwrap();
-        let generation = Arc::new(transaction.finish().bind_to_domain(domain));
+        let generation = Arc::new(transaction.finish().bind_to_domain(domain, "module"));
         let weak_generation = Arc::downgrade(&generation);
         let lease = generation.lease_for::<First>().unwrap();
 
@@ -579,6 +764,123 @@ mod tests {
         assert_eq!(lease.name(), "retained");
         drop(lease);
         assert!(weak_generation.upgrade().is_none());
+    }
+
+    #[test]
+    fn create_is_scoped_by_vm_module_and_registered_name() {
+        let first_vm = Arc::new(NativeResourceDomain::new());
+        let second_vm = Arc::new(NativeResourceDomain::new());
+        let first = bound_set::<First>(&first_vm, "module", "shared");
+        first
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        first
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .expect("reopening the exact owner is idempotent");
+
+        let conflicting = bound_set::<Second>(&first_vm, "module", "shared");
+        assert_eq!(
+            conflicting.open_resource_types(NativeResourceOpenMode::Create),
+            Err(NativeResourceOpenError::AlreadyExists {
+                module: "module",
+                name: "shared"
+            })
+        );
+        assert!(!conflicting.is_resource_type_searchable("shared"));
+
+        let other_module = bound_set::<Second>(&first_vm, "other-module", "shared");
+        other_module
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let other_vm = bound_set::<Second>(&second_vm, "module", "shared");
+        other_vm
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+    }
+
+    #[test]
+    fn create_conflict_cannot_publish_a_prefix_of_the_candidate_set() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let existing = bound_set::<Second>(&domain, "module", "z-conflict");
+        existing
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<First>().with_name("a-free"))
+            .unwrap();
+        transaction
+            .register(NativeResourceRegistration::new::<Second>().with_name("z-conflict"))
+            .unwrap();
+        let candidate = Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::clone(&domain), "module"),
+        );
+
+        assert_eq!(
+            candidate.open_resource_types(NativeResourceOpenMode::Create),
+            Err(NativeResourceOpenError::AlreadyExists {
+                module: "module",
+                name: "z-conflict"
+            })
+        );
+        assert!(!candidate.is_resource_type_searchable("a-free"));
+    }
+
+    #[test]
+    fn purge_unlinks_searchability_while_old_lease_retains_exact_identity() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let old = bound_set::<First>(&domain, "module", "shared");
+        old.open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let old_lease = old.lease_for::<First>().unwrap();
+
+        let replacement = bound_set::<First>(&domain, "module", "shared");
+        assert!(matches!(
+            replacement.open_resource_types(NativeResourceOpenMode::Create),
+            Err(NativeResourceOpenError::AlreadyExists { .. })
+        ));
+
+        old.unlink_resource_types();
+        assert!(!old.is_resource_type_searchable("shared"));
+        replacement
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        let replacement_lease = replacement.lease_for::<First>().unwrap();
+        assert!(!old_lease.same_type(&replacement_lease));
+        assert!(old_lease.same_domain(&replacement_lease));
+        assert_eq!(old_lease.name(), "shared");
+    }
+
+    #[test]
+    fn searchable_table_does_not_retain_an_abandoned_owner() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let abandoned = bound_set::<First>(&domain, "module", "shared");
+        let weak = Arc::downgrade(&abandoned);
+        abandoned
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .unwrap();
+        drop(abandoned);
+        assert!(weak.upgrade().is_none());
+
+        let replacement = bound_set::<Second>(&domain, "module", "shared");
+        replacement
+            .open_resource_types(NativeResourceOpenMode::Create)
+            .expect("a dead weak owner cannot block CREATE");
+    }
+
+    #[test]
+    fn takeover_is_loudly_unsupported_without_registry_mutation() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let candidate = bound_set::<First>(&domain, "module", "shared");
+
+        assert_eq!(
+            candidate.open_resource_types(NativeResourceOpenMode::Takeover),
+            Err(NativeResourceOpenError::UnsupportedTakeover { module: "module" })
+        );
+        assert!(!candidate.is_resource_type_searchable("shared"));
     }
 
     #[test]

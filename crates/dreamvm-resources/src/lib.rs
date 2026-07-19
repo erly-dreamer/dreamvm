@@ -102,8 +102,9 @@ pub use native_panic::{
 #[doc(hidden)]
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeLoadTimeslice, NativeResourceDeclaration,
-    NativeResourceDomain, NativeResourceRegistration, NativeResourceRegistrationError,
-    NativeResourceSet, NativeResourceTransaction, NativeResourceTypeLease,
+    NativeResourceDomain, NativeResourceOpenError, NativeResourceOpenMode,
+    NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSet,
+    NativeResourceTransaction, NativeResourceTypeLease,
 };
 #[doc(hidden)]
 pub use native_resource::{ErasedNativeResource, NativeResourceArc, NativeResourceTypeMismatch};
