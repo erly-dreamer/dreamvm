@@ -1,0 +1,403 @@
+//! Immutable allocations for linked native compatibility resources.
+//!
+//! This substrate is intentionally separate from [`crate::Resource`]. Rustler
+//! resources expose stable shared `&T` access and have no explicit-close or
+//! tombstone state. Typed and erased handles below therefore own the same
+//! immutable `Arc` allocation. The payload leaves that allocation only from
+//! its final `Drop`, after every kind of handle has gone away.
+
+use std::any::TypeId;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use crate::native_panic::CaughtDispatch;
+use crate::native_registration::NativeResourceTypeLease;
+
+trait ErasedNativeResourceAllocation: Send + Sync {
+    fn lease(&self) -> &NativeResourceTypeLease;
+    fn value(&self) -> &dyn std::any::Any;
+    fn value_type_id(&self) -> TypeId;
+}
+
+struct NativeResourceAllocation<T: Send + Sync + 'static> {
+    // `Option` exists only so `Drop` can move the value into a catch boundary.
+    // It is always `Some` while any handle can observe this allocation.
+    value: Option<T>,
+    lease: NativeResourceTypeLease,
+}
+
+impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResourceAllocation<T> {
+    fn lease(&self) -> &NativeResourceTypeLease {
+        &self.lease
+    }
+
+    fn value(&self) -> &dyn std::any::Any {
+        self.value
+            .as_ref()
+            .expect("live native resource allocation must retain its value")
+    }
+
+    fn value_type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
+    fn drop(&mut self) {
+        let value = self
+            .value
+            .take()
+            .expect("native resource allocation value can only be dropped once");
+
+        // A resource can become unreachable while term GC is running. Keep a
+        // user `Drop` panic inside the same quiet native boundary used for
+        // synchronous native dispatch, so it cannot unwind through `Arc` or GC
+        // ownership machinery and does not trigger the daemon crash path.
+        let _caught_dispatch = CaughtDispatch::new();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+            // Dropping a caught `panic_any` payload can itself run user `Drop`
+            // code and panic outside the catch boundary. This allocation is
+            // already terminal, so leak that exceptional payload rather than
+            // permit a second unwind through `Arc` or term GC.
+            std::mem::forget(payload);
+        }
+    }
+}
+
+/// Type mismatch between a linked resource lease and a requested Rust type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeResourceTypeMismatch {
+    expected: TypeId,
+    actual: TypeId,
+}
+
+impl NativeResourceTypeMismatch {
+    fn new<T: 'static>(actual: TypeId) -> Self {
+        Self {
+            expected: TypeId::of::<T>(),
+            actual,
+        }
+    }
+
+    /// Rust type requested by the typed allocation or downcast.
+    pub fn expected(&self) -> TypeId {
+        self.expected
+    }
+
+    /// Rust type retained by the exact registered allocation.
+    pub fn actual(&self) -> TypeId {
+        self.actual
+    }
+}
+
+impl std::fmt::Display for NativeResourceTypeMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "native resource type mismatch: expected {:?}, found {:?}",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for NativeResourceTypeMismatch {}
+
+/// Immutable typed handle to one linked native resource allocation.
+///
+/// Clones share stable allocation identity. [`Deref`] lends the resource as
+/// `&T` for as long as this handle is borrowed; synchronization for mutation is
+/// deliberately owned by `T` through ordinary Rust interior mutability.
+pub struct NativeResourceArc<T: Send + Sync + 'static> {
+    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+    _type: PhantomData<T>,
+}
+
+impl<T: Send + Sync + 'static> NativeResourceArc<T> {
+    /// Allocate `value` under its exact committed VM/generation/type lease.
+    pub fn new(
+        value: T,
+        lease: NativeResourceTypeLease,
+    ) -> Result<Self, NativeResourceTypeMismatch> {
+        if lease.type_id() != TypeId::of::<T>() {
+            return Err(NativeResourceTypeMismatch::new::<T>(lease.type_id()));
+        }
+        Ok(Self {
+            allocation: Arc::new(NativeResourceAllocation {
+                value: Some(value),
+                lease,
+            }),
+            _type: PhantomData,
+        })
+    }
+
+    /// Exact committed resource-type lease retained by this allocation.
+    pub fn lease(&self) -> &NativeResourceTypeLease {
+        self.allocation.lease()
+    }
+
+    /// Clone this allocation into the type-erased form intended for term owners.
+    pub fn erase(&self) -> ErasedNativeResource {
+        ErasedNativeResource {
+            allocation: Arc::clone(&self.allocation),
+        }
+    }
+
+    /// Whether two typed handles own the same allocation.
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+
+    /// Whether this typed handle and an erased handle own the same allocation.
+    pub fn same_erased_allocation(&self, other: &ErasedNativeResource) -> bool {
+        Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
+impl<T: Send + Sync + 'static> Clone for NativeResourceArc<T> {
+    fn clone(&self) -> Self {
+        Self {
+            allocation: Arc::clone(&self.allocation),
+            _type: PhantomData,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Deref for NativeResourceArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.allocation
+            .value()
+            .downcast_ref::<T>()
+            .expect("typed native resource handle must retain its allocation type")
+    }
+}
+
+impl<T: Send + Sync + 'static> AsRef<T> for NativeResourceArc<T> {
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T: Send + Sync + 'static> std::fmt::Debug for NativeResourceArc<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeResourceArc")
+            .field("lease", self.lease())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Type-erased clone of one immutable linked native resource allocation.
+///
+/// Dropping this handle only releases its `Arc`. It has no close operation and
+/// no tombstone state; the final typed or erased owner runs the payload's
+/// ordinary Rust [`Drop`] exactly once.
+pub struct ErasedNativeResource {
+    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+}
+
+impl ErasedNativeResource {
+    /// Exact committed resource-type lease retained by this allocation.
+    pub fn lease(&self) -> &NativeResourceTypeLease {
+        self.allocation.lease()
+    }
+
+    /// Reconstruct a typed handle when the allocation's Rust type matches `T`.
+    pub fn downcast<T: Send + Sync + 'static>(
+        &self,
+    ) -> Result<NativeResourceArc<T>, NativeResourceTypeMismatch> {
+        let actual = self.allocation.value_type_id();
+        if actual != TypeId::of::<T>() {
+            return Err(NativeResourceTypeMismatch::new::<T>(actual));
+        }
+        Ok(NativeResourceArc {
+            allocation: Arc::clone(&self.allocation),
+            _type: PhantomData,
+        })
+    }
+
+    /// Whether two erased handles own the same allocation.
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
+impl Clone for ErasedNativeResource {
+    fn clone(&self) -> Self {
+        Self {
+            allocation: Arc::clone(&self.allocation),
+        }
+    }
+}
+
+impl std::fmt::Debug for ErasedNativeResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ErasedNativeResource")
+            .field("lease", self.lease())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::native_registration::{
+        NativeResourceDomain, NativeResourceRegistration, NativeResourceSet,
+        NativeResourceTransaction,
+    };
+
+    fn committed_set<T: Send + Sync + 'static>() -> Arc<NativeResourceSet> {
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        transaction
+            .register(NativeResourceRegistration::new::<T>().with_name("resource"))
+            .unwrap();
+        Arc::new(
+            transaction
+                .finish()
+                .bind_to_domain(Arc::new(NativeResourceDomain::new())),
+        )
+    }
+
+    fn allocation<T: Send + Sync + 'static>(value: T) -> NativeResourceArc<T> {
+        let set = committed_set::<T>();
+        NativeResourceArc::new(value, set.lease_for::<T>().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn typed_and_erased_clones_keep_stable_allocation_identity() {
+        let typed = allocation(String::from("value"));
+        let typed_clone = typed.clone();
+        let erased = typed.erase();
+        let erased_clone = erased.clone();
+        let reconstructed = erased.downcast::<String>().unwrap();
+
+        assert!(typed.same_allocation(&typed_clone));
+        assert!(typed.same_allocation(&reconstructed));
+        assert!(typed.same_erased_allocation(&erased));
+        assert!(erased.same_allocation(&erased_clone));
+        assert_eq!(&*reconstructed, "value");
+    }
+
+    #[test]
+    fn borrowed_value_supports_rust_interior_mutability() {
+        let resource = allocation(AtomicUsize::new(4));
+        resource.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(resource.load(Ordering::Relaxed), 7);
+        assert!(std::ptr::eq::<AtomicUsize>(&*resource, resource.as_ref()));
+    }
+
+    #[test]
+    fn final_mixed_typed_and_erased_owner_drops_value_exactly_once() {
+        struct CountDrop(Arc<AtomicUsize>);
+
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let typed = allocation(CountDrop(Arc::clone(&drops)));
+        let typed_clone = typed.clone();
+        let erased = typed.erase();
+        let erased_clone = erased.clone();
+
+        drop(typed);
+        drop(erased);
+        drop(typed_clone);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(erased_clone);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn allocation_retains_exact_lease_after_generation_binding_is_purged() {
+        struct Value;
+
+        let generation = committed_set::<Value>();
+        let weak_generation = Arc::downgrade(&generation);
+        let lease = generation.lease_for::<Value>().unwrap();
+        let resource = NativeResourceArc::new(Value, lease).unwrap();
+        let erased = resource.erase();
+
+        drop(generation);
+        drop(resource);
+        assert!(weak_generation.upgrade().is_some());
+        assert_eq!(erased.lease().name(), "resource");
+        drop(erased);
+        assert!(weak_generation.upgrade().is_none());
+    }
+
+    #[test]
+    fn erased_handle_rejects_a_cross_type_downcast() {
+        let erased = allocation(17_u64).erase();
+        let mismatch = erased.downcast::<u32>().unwrap_err();
+
+        assert_eq!(mismatch.expected(), TypeId::of::<u32>());
+        assert_eq!(mismatch.actual(), TypeId::of::<u64>());
+    }
+
+    #[test]
+    fn allocation_rejects_a_lease_for_another_rust_type() {
+        let set = committed_set::<u64>();
+        let mismatch = NativeResourceArc::new(3_u32, set.lease_for::<u64>().unwrap()).unwrap_err();
+
+        assert_eq!(mismatch.expected(), TypeId::of::<u32>());
+        assert_eq!(mismatch.actual(), TypeId::of::<u64>());
+    }
+
+    #[test]
+    fn panicking_value_drop_is_contained_inside_the_native_boundary() {
+        struct PanickingDrop(Arc<AtomicUsize>);
+
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                assert!(crate::native_panic::in_caught_dispatch());
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("resource drop panic");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = allocation(PanickingDrop(Arc::clone(&drops)));
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| drop(resource)));
+
+        assert!(outcome.is_ok());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(!crate::native_panic::in_caught_dispatch());
+    }
+
+    #[test]
+    fn panicking_panic_payload_drop_cannot_escape_the_native_boundary() {
+        struct PanickingPayload(Arc<AtomicUsize>);
+
+        impl Drop for PanickingPayload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("panic payload drop panic");
+            }
+        }
+
+        struct PanicsWithPayload(Arc<AtomicUsize>);
+
+        impl Drop for PanicsWithPayload {
+            fn drop(&mut self) {
+                std::panic::panic_any(PanickingPayload(Arc::clone(&self.0)));
+            }
+        }
+
+        let payload_drops = Arc::new(AtomicUsize::new(0));
+        let resource = allocation(PanicsWithPayload(Arc::clone(&payload_drops)));
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| drop(resource)));
+
+        assert!(outcome.is_ok());
+        assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
+        assert!(!crate::native_panic::in_caught_dispatch());
+    }
+}

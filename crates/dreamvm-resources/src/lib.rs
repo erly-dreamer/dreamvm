@@ -18,6 +18,11 @@
 //! typed and erased clones observe a closed tombstone; typed access through
 //! [`Resource::with_value`] returns [`ResourceError::AlreadyClosed`].
 //!
+//! Linked compatibility resources use a separate, workspace-internal
+//! [`NativeResourceArc`] allocation. It provides stable borrowed access and
+//! destroys its value only after the final typed or erased owner; it never
+//! inherits `Resource<T>`'s explicit-close or tombstone behavior.
+//!
 //! [`NifResource`] adds registered, host-process-wide per-type live counts.
 //! [`Resource::new`] is the ordinary constructor for a registered resource.
 //! [`OnOwnerDown`] is a separate opt-in lifecycle callback fired by the
@@ -62,6 +67,8 @@ pub mod native_panic;
 #[doc(hidden)]
 pub mod native_registration;
 #[doc(hidden)]
+pub mod native_resource;
+#[doc(hidden)]
 pub mod native_trap;
 mod nif_resource;
 pub mod os_monitor;
@@ -98,6 +105,8 @@ pub use native_registration::{
     NativeResourceDomain, NativeResourceRegistration, NativeResourceRegistrationError,
     NativeResourceSet, NativeResourceTransaction, NativeResourceTypeLease,
 };
+#[doc(hidden)]
+pub use native_resource::{ErasedNativeResource, NativeResourceArc, NativeResourceTypeMismatch};
 #[doc(hidden)]
 pub use nif_resource::load_count;
 pub use nif_resource::{

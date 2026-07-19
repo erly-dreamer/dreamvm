@@ -96,8 +96,27 @@ exact set plus its selected type registration. Exact type identity compares
 the generation set, registered name, and Rust type; VM ownership compares the
 domain independently of generation. Two VMs linking the same module and Rust
 type therefore remain distinct, while a lease can outlive delete and purge of
-its code-server binding. This is the ownership substrate for future
-`ResourceArc` allocation and codecs, not an allocation implementation.
+its code-server binding. This is the ownership substrate for `ResourceArc`
+allocation and codecs.
+
+`native_resource` builds the allocation half on top of that lease. Its
+`NativeResourceArc<T>` and `ErasedNativeResource` handles clone one immutable
+`Arc` allocation, so typed Rust ownership and future BEAM-term ownership retain
+the same identity rather than copying `T`. Typed access is a stable borrowed
+`&T` through `Deref`; mutation is expressed by `T`'s own interior-mutability
+types. The allocation retains its exact committed lease, including after the
+code server purges the generation binding. Erased reconstruction checks the
+concrete Rust type and rejects a mismatch rather than casting by registration
+name or by a process-global `TypeId` table.
+
+This lifecycle is deliberately distinct from `Resource<T>`. It has no mutex,
+force-close operation, or tombstone. Dropping any typed or erased handle only
+releases that owner's `Arc`; ordinary Rust `Drop` runs exactly once after the
+final mixed owner disappears. A panicking `Drop` is contained inside the quiet
+native panic boundary so it cannot unwind through term GC or `Arc` machinery.
+This is the GC last-term semantic split: a future resource term will own an
+erased handle and release it normally, while existing `ResourceRef` terms keep
+their explicit-close contract.
 
 A `NativeResourceRegistration` marked as requesting an env-taking destructor
 is rejected with `UnsupportedCustomDestructor` and aborts the local
@@ -108,12 +127,12 @@ Supporting `destructor(self, env)` requires a scheduler-owned finalizer
 environment and shutdown policy; silently treating ordinary call context as a
 destructor environment is not allowed.
 
-This layer registers types only. It does not allocate Rustler resource values,
-encode or decode resource terms, dispatch destructor or `down` callbacks, or
-define resource-backed binary ownership. The future `ResourceArc` design may
-reuse this transaction boundary, but must separately prove erased allocation
-identity, callback-vtable lifetime, codecs, monitoring, and exactly-once final
-destruction. Before allocations land, the VM domain also needs weak live-type
+This layer now registers types and owns the immutable erased allocation
+substrate. It does not yet expose Rustler `ResourceArc`, encode or decode
+resource terms, dispatch env-taking destructor or `down` callbacks, monitor
+processes, or define resource-backed binary ownership. Those integrations must
+reuse the exact allocation and lease rather than adding close semantics or a
+second identity. The VM domain also needs weak live-type
 ownership keyed by module and registered name. OTP keeps a purged resource
 type discoverable while an instance retains it: a later CREATE-only load of
 the same key must fail until that lease dies, unless a supported TAKEOVER
