@@ -249,6 +249,41 @@ fn runtime_bundle_carries_and_activates_the_valid_image() {
 }
 
 #[test]
+fn runtime_bundle_without_image_preserves_the_same_raw_module() {
+    let (zip, image, _) = valid_artifacts();
+    let bundle = RuntimeBundle::otp(zip, ApplicationBundle::empty())
+        .unwrap()
+        .with_otp_boot_image(image, OTP_RELEASE)
+        .unwrap();
+    let without_image = bundle.clone().without_otp_boot_image();
+    let module = atom("factorial");
+    let atoms = AtomTable::default();
+    let bifs = BifTable::new();
+
+    let mut enabled_path = CodePath::new();
+    bundle.install(&mut enabled_path);
+    let enabled_resolved = enabled_path.resolve_module(&module).unwrap().unwrap();
+    let enabled =
+        prepare_resolved_module(&module, &enabled_resolved, &TableLowerer(&atoms), &bifs).unwrap();
+
+    let mut disabled_path = CodePath::new();
+    without_image.install(&mut disabled_path);
+    let disabled_resolved = disabled_path.resolve_module(&module).unwrap().unwrap();
+    let disabled =
+        prepare_resolved_module(&module, &disabled_resolved, &TableLowerer(&atoms), &bifs).unwrap();
+
+    assert!(matches!(enabled.admission, BootImageAdmission::Accepted));
+    assert!(matches!(
+        disabled.admission,
+        BootImageAdmission::NotConsidered
+    ));
+    assert_eq!(enabled_resolved.bytes, disabled_resolved.bytes);
+    assert_eq!(enabled.info, disabled.info);
+    assert_eq!(enabled.module.functions, disabled.module.functions);
+    assert_eq!(enabled.module.instructions, disabled.module.instructions);
+}
+
+#[test]
 fn corrupt_runtime_bundle_image_is_a_typed_same_source_fallback() {
     let raw = dreamvm_test_fixtures::fixture_bytes("factorial");
     let bundle = RuntimeBundle::otp(runtime_zip(raw), ApplicationBundle::empty())

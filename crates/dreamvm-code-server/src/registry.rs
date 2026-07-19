@@ -1055,11 +1055,6 @@ impl CodeServer {
                 source,
             })?
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
-        let timed = tracing::enabled!(
-            target: "dreamvm_code_server::load",
-            tracing::Level::TRACE
-        );
-        let prepare_started = timed.then(std::time::Instant::now);
         let prepared =
             crate::prepare_resolved_module(module, &resolved, atoms, bifs).map_err(|error| {
                 match error {
@@ -1081,21 +1076,6 @@ impl CodeServer {
                     },
                 }
             })?;
-        if let Some(started) = prepare_started {
-            let admission = match &prepared.admission {
-                crate::BootImageAdmission::Accepted => "accepted",
-                crate::BootImageAdmission::RawFallback(_) => "raw_fallback",
-                crate::BootImageAdmission::NotConsidered => "not_considered",
-            };
-            tracing::trace!(
-                target: "dreamvm_code_server::load",
-                module = module.as_str(),
-                bytes = resolved.bytes.len(),
-                prepare_us = started.elapsed().as_micros(),
-                admission,
-                "module prepared"
-            );
-        }
         self.load_module(Arc::new(prepared.module), prepared.info);
         // Record the resolved path so `code:is_loaded/1` can return it.
         // For .ez archive entries the path is the virtual path (archive + in-archive

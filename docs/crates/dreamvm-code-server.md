@@ -226,13 +226,18 @@ preloaded-module loading. Reflection continues to read and parse raw BEAM.
 The existing `dreamvm_code_server::load` TRACE target retains raw parse/lower
 timings and now also reports unified preparation time plus `accepted`,
 `raw_fallback`, or `not_considered`, so later boot measurements can distinguish
-saved lowering work from fallback cost.
+saved lowering work from fallback cost. The unified event is emitted at the
+shared preparation boundary, so code-server loads, scheduler autoload, and
+explicit code-service resolution are counted once through the same seam.
 
 `RuntimeBundle` carries the optional OTP image independently from its required
 raw archive and attaches it after registering archive handles, without changing
 path order. A malformed carried image is retained as a typed format rejection
 so the exact selected raw entry remains usable; the public programmatic
-`CodePath::attach_boot_image` seam stays transactional. The CLI producer and
+`CodePath::attach_boot_image` seam stays transactional.
+`RuntimeBundle::without_otp_boot_image` consumes a bundle and removes only the
+optional attachment for same-executable maintainer diagnostics; its profile,
+raw archives, and application payloads remain unchanged. The CLI producer and
 generated-project assembly verify and copy the exact archive/image pair for OTP
 and Elixir profiles, while the minimal profile carries neither. This is a
 supported transparent accelerator workflow, not an image-only runtime or a

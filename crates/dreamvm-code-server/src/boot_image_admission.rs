@@ -120,6 +120,36 @@ pub fn prepare_resolved_module(
     atoms: &impl AtomLowerer,
     bifs: &impl BifResolver,
 ) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
+    let timed = tracing::enabled!(
+        target: "dreamvm_code_server::load",
+        tracing::Level::TRACE
+    );
+    let started = timed.then(std::time::Instant::now);
+    let prepared = prepare_resolved_module_inner(expected, resolved, atoms, bifs);
+    if let (Some(started), Ok(prepared)) = (started, &prepared) {
+        let admission = match &prepared.admission {
+            BootImageAdmission::Accepted => "accepted",
+            BootImageAdmission::RawFallback(_) => "raw_fallback",
+            BootImageAdmission::NotConsidered => "not_considered",
+        };
+        tracing::trace!(
+            target: "dreamvm_code_server::load",
+            module = expected.as_str(),
+            bytes = resolved.bytes.len(),
+            prepare_us = started.elapsed().as_micros(),
+            admission,
+            "module prepared"
+        );
+    }
+    prepared
+}
+
+fn prepare_resolved_module_inner(
+    expected: &Atom,
+    resolved: &ResolvedModule,
+    atoms: &impl AtomLowerer,
+    bifs: &impl BifResolver,
+) -> Result<PreparedResolvedModule, PrepareResolvedModuleError> {
     let Some(origin) = resolved.boot_image_origin() else {
         return prepare_raw(
             expected,

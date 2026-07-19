@@ -39,12 +39,23 @@ and timing boundaries are:
 | `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. |
 | `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive layout validation. |
 | `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that validated OTP bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
+| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same executable, archive, and readiness boundary after consuming the bundle through `RuntimeBundle::without_otp_boot_image`; only optional image attachment is absent. |
 
 The integrated boot rows return the running `Vm` from Criterion's timed
 routine. `BatchSize::PerIteration` ends the measurement before Criterion drops
 that value, so teardown is excluded. The disk and embedded rows cross the same
 readiness boundary. They must not be compared directly with the narrower
 historical bar row.
+
+The stock executable also recognizes the presence of
+`DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE` for this maintainer counterfactual
+(`DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1` is the canonical invocation).
+The variable is intentionally read only by the stock `dreamvm` composition
+root: it does not change `compiled_runtime_bundle`, generated application
+semantics, or the public assembly contract. A valid comparison records one
+binary hash and invokes that exact binary once normally and once with the
+variable present. This is diagnostic instrumentation, not a user-facing
+enablement switch.
 
 The integrated benchmark lives in `dreamvm-cli` because that crate owns the
 production build-time archive. Run it with only the OTP payload enabled. The
@@ -128,6 +139,11 @@ benchmark build nor perf-event privileges:
 ```console
 python3 scripts/test_perf_cold_start_report.py
 ```
+
+The paired Criterion row and disable seam are available now, but the canonical
+report does not yet aggregate the pair, admission traces, hardware counters,
+faults, or RSS. Until that report schema lands, ad hoc output remains a harness
+smoke rather than closeout evidence.
 
 ## Hypothesis
 

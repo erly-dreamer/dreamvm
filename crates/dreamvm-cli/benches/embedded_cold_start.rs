@@ -11,7 +11,7 @@
 //   cargo bench -p dreamvm-cli --bench embedded_cold_start \
 //     --no-default-features --features unsafe-arena,embedded-otp
 //
-// The three stable rows share the public `Vm::start_blocking` readiness
+// The four stable rows share the public `Vm::start_blocking` readiness
 // boundary:
 //
 // - `cold_start_integrated/disk_otp_boot_to_ready` starts kernel and stdlib
@@ -21,6 +21,9 @@
 //   benchmark by `dreamvm-cli`'s production build script.
 // - `cold_start_integrated/embedded_otp_boot_to_ready` starts kernel and stdlib
 //   from that bundle. Bundle construction is batched setup and is not timed.
+// - `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` starts
+//   the same raw archive from the same executable after removing only the
+//   optional image attachment.
 //
 // `BatchSize::PerIteration` makes Criterion end each measurement before it
 // drops the returned `Vm`, so VM teardown is outside both boot rows.
@@ -37,6 +40,10 @@ use dreamvm_test_toolchain::OtpInstallation;
 fn embedded_otp_bundle() -> dreamvm_cli::RuntimeBundle {
     compiled_runtime_bundle(RuntimeProfile::Otp, ApplicationBundle::empty())
         .expect("the benchmark must be built with embedded OTP and without embedded Elixir")
+}
+
+fn embedded_otp_bundle_without_image() -> dreamvm_cli::RuntimeBundle {
+    embedded_otp_bundle().without_otp_boot_image()
 }
 
 fn is_otp_only_build() -> bool {
@@ -70,6 +77,14 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     // Validate the compiled archive before Criterion starts so a bad build
     // fails as a prerequisite rather than becoming a timing sample.
     let archive = embedded_otp_bundle();
+    assert!(
+        archive.has_otp_boot_image(),
+        "the enabled counterfactual must carry the compiled image"
+    );
+    assert!(
+        !embedded_otp_bundle_without_image().has_otp_boot_image(),
+        "the disabled counterfactual must remove only the image attachment"
+    );
     let otp_archive = archive
         .otp_archive()
         .expect("the OTP profile must contain an OTP archive");
@@ -145,6 +160,14 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         b.iter_batched(
             || VmConfig::new().runtime_bundle(embedded_otp_bundle()),
             |config| Vm::start_blocking(config).expect("embedded OTP must boot to ready"),
+            BatchSize::PerIteration,
+        );
+    });
+
+    group.bench_function("embedded_otp_boot_to_ready_image_disabled", |b| {
+        b.iter_batched(
+            || VmConfig::new().runtime_bundle(embedded_otp_bundle_without_image()),
+            |config| Vm::start_blocking(config).expect("raw embedded OTP must boot to ready"),
             BatchSize::PerIteration,
         );
     });

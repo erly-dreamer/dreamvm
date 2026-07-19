@@ -290,6 +290,17 @@ impl RuntimeBundle {
         Ok(self)
     }
 
+    /// Remove the optional OTP boot accelerator while retaining its raw archive.
+    ///
+    /// This consuming seam exists for same-executable diagnostics and
+    /// counterfactual measurements. It does not change the runtime profile,
+    /// archive bytes, application payloads, or ordinary code-path behavior.
+    #[must_use]
+    pub fn without_otp_boot_image(mut self) -> Self {
+        self.otp_boot_image = None;
+        self
+    }
+
     /// The selected OTP archive, if any.
     pub fn otp_archive(&self) -> Option<&EmbeddedArchive> {
         self.otp.as_ref()
@@ -474,6 +485,21 @@ mod tests {
             .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
             .unwrap();
         assert!(otp.has_otp_boot_image());
+
+        let without_image = otp.without_otp_boot_image();
+        assert!(without_image.has_otp());
+        assert!(!without_image.has_otp_boot_image());
+        assert_eq!(
+            without_image
+                .otp_archive()
+                .expect("raw OTP archive remains authoritative")
+                .read_module_bytes(
+                    &Path::new(EMBEDDED_OTP_ROOT).join("lib/stdlib-1/ebin"),
+                    "lists",
+                )
+                .as_deref(),
+            Some(b"OTP".as_slice())
+        );
 
         let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
         let elixir = RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())

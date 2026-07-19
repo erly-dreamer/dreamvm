@@ -18,9 +18,10 @@ details.
 ## Workflow
 
 Checked items are prerequisites already on main. The deterministic CLI producer,
-generated-project carrying path, and runtime activation now exist. The remaining
-decision is evidence: the workflow makes no startup-performance claim until a
-same-executable counterfactual is recorded on a quiet host.
+generated-project carrying path, runtime activation, same-executable disable
+seam, and shared per-module admission timing now exist. The remaining decision
+is evidence: the workflow makes no startup-performance claim until the existing
+cold-start report records the counterfactual on a quiet host.
 
 ### B0 — trustworthy startup evidence
 
@@ -86,6 +87,8 @@ same-executable counterfactual is recorded on a quiet host.
 - [ ] Add same-executable image-enabled and image-disabled rows with accepted,
   raw, and not-considered counts; fallback reasons; parse/lower/prepare time;
   instructions, cycles, task-clock, faults, RSS, sizes, and exact provenance.
+  The paired Criterion row, stock-executable maintainer override, and shared
+  trace source are implemented; report aggregation and the evidence run remain.
 
 ## Completion gates
 

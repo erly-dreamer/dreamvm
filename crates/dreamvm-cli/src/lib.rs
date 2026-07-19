@@ -1496,8 +1496,11 @@ pub fn run() -> ExitCode {
     } else {
         RuntimeProfile::Minimal
     };
-    let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty())
+    let mut bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty())
         .expect("compiled runtime features must match their selected profile");
+    if std::env::var_os("DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE").is_some() {
+        bundle = bundle.without_otp_boot_image();
+    }
     run_with_bundle(bundle)
 }
 
