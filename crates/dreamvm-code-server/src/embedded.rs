@@ -386,15 +386,41 @@ impl EmbeddedArchive {
                 ));
             }
         };
+        let compression = if file.compression() == zip::CompressionMethod::Stored {
+            "stored"
+        } else if file.compression() == zip::CompressionMethod::Deflated {
+            "deflated"
+        } else {
+            "other"
+        };
+        let compressed_bytes = file.compressed_size();
+        let uncompressed_bytes = file.size();
+        let timed = tracing::enabled!(
+            target: "dreamvm_code_server::load",
+            tracing::Level::TRACE
+        );
+        let read_started = timed.then(std::time::Instant::now);
         let mut bytes = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut bytes).map_err(|error| {
             ModuleReadError::io(
                 ModuleSourceKind::EmbeddedArchive,
                 source,
-                Some(entry),
+                Some(entry.clone()),
                 &error,
             )
         })?;
+        if let Some(read_started) = read_started {
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module,
+                entry,
+                compression,
+                compressed_bytes,
+                uncompressed_bytes,
+                entry_read_us = read_started.elapsed().as_micros(),
+                "embedded module read"
+            );
+        }
         Ok(Some(bytes))
     }
 

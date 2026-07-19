@@ -994,6 +994,23 @@ impl CodePath {
     /// first failure is returned. `Ok(None)` therefore means every source was
     /// checked successfully and the module was absent.
     pub fn resolve_module(&self, module: &Atom) -> Result<Option<ResolvedModule>, ModuleReadError> {
+        let timed = tracing::enabled!(
+            target: "dreamvm_code_server::load",
+            tracing::Level::TRACE
+        );
+        let started = timed.then(std::time::Instant::now);
+        let trace_success = |source: &'static str, bytes: usize| {
+            if let Some(started) = started.as_ref() {
+                tracing::trace!(
+                    target: "dreamvm_code_server::load",
+                    module = module.as_str(),
+                    source,
+                    bytes,
+                    resolve_us = started.elapsed().as_micros(),
+                    "module resolved"
+                );
+            }
+        };
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         let mut first_error = None;
         for dir in &self.dirs {
@@ -1001,6 +1018,7 @@ impl CodePath {
             for archive in self.embedded_archives() {
                 match archive.resolve_module_bytes(dir, module.as_str()) {
                     Ok(Some(bytes)) => {
+                        trace_success("embedded_archive", bytes.len());
                         return Ok(Some(ResolvedModule {
                             filename: dir.join(&filename),
                             bytes,
@@ -1020,6 +1038,7 @@ impl CodePath {
             let candidate = dir.join(&filename);
             match std::fs::read(&candidate) {
                 Ok(bytes) => {
+                    trace_success("filesystem", bytes.len());
                     return Ok(Some(ResolvedModule {
                         filename: candidate,
                         bytes,
@@ -1036,6 +1055,7 @@ impl CodePath {
             // Case 2: .ez archive entry.
             match ez_archive::resolve_module_from_archive_entry(dir, module.as_str()) {
                 Ok(Some(resolved)) => {
+                    trace_success("ez_archive", resolved.bytes.len());
                     return Ok(Some(ResolvedModule {
                         filename: resolved.filename,
                         bytes: resolved.bytes,
@@ -1049,6 +1069,7 @@ impl CodePath {
             // Case 3: primary-archive virtual path (escript ZIP).
             match self.resolve_from_primary_archive(dir, module.as_str()) {
                 Ok(Some(bytes)) => {
+                    trace_success("primary_archive", bytes.len());
                     return Ok(Some(ResolvedModule {
                         filename: dir.join(&filename),
                         bytes,
@@ -1064,6 +1085,7 @@ impl CodePath {
         if let Some((archive_path, _)) = &self.primary_archive {
             match self.resolve_from_primary_archive(archive_path, module.as_str()) {
                 Ok(Some(bytes)) => {
+                    trace_success("primary_archive", bytes.len());
                     return Ok(Some(ResolvedModule {
                         filename: archive_path.join(&filename),
                         bytes,

@@ -33,11 +33,12 @@ cold-start report records the counterfactual on a quiet host.
   ordinary module parsing and loading remain demand-driven.
 - [ ] Rebaseline on a quiet host after the active boot slices land, with
   repeatable raw observations rather than a shipping-performance claim.
-- [x] Add per-stage/per-directive timing and loaded-module counts where they can
+- [x] Add per-stage timing and committed-generation counts where they can
   explain a decision without materially perturbing the path being measured.
-  Conditional production trace points distinguish raw parse and lower work from
-  aggregate module preparation, and the report records unique prepared/raw
-  module counts without enabling that instrumentation on ordinary runs.
+  Conditional production trace points distinguish resolution, embedded-entry
+  read/decompression/copy, raw parse/lower, aggregate preparation, and
+  code-server generation publication. Scheduler-directive microtiming is not
+  part of this decision and remains intentionally absent.
 
 ### B1 — cheaper authoritative archive access
 
@@ -98,6 +99,10 @@ cold-start report records the counterfactual on a quiet host.
   trace source, report aggregation, optional full-evidence collectors, and
   deterministic parser coverage are implemented; the quiet-host evidence run
   remains.
+- [x] Add paired same-binary short-tooling wall rows for a tiny Erlang escript,
+  an Elixir evaluation, and a dependency-free warmed Gleam run. Keep language
+  work outside the hardware-counter/resource collector unless the net result
+  needs deeper attribution.
 
 ## Completion gates
 

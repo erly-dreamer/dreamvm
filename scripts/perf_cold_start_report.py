@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 import math
 import re
@@ -12,8 +13,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PROVENANCE_PREFIX = "DREAM_COLD_START_PROVENANCE "
+IMAGE_DISABLED_SUFFIX = "_image_disabled"
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 UNIT = r"(?:ns|us|µs|μs|ms|s)"
@@ -181,7 +183,11 @@ def decode_report(payload: str) -> dict[str, Any]:
     return report
 
 
-def add_wall_rows(report: dict[str, Any], rows: dict[str, float]) -> dict[str, Any]:
+def add_wall_rows(
+    report: dict[str, Any],
+    rows: dict[str, float],
+    required_pairs: Iterable[str] = (),
+) -> dict[str, Any]:
     """Return a report extended with explicitly named wall-clock rows."""
 
     decoded = decode_report(encode_report(report))
@@ -194,6 +200,16 @@ def add_wall_rows(report: dict[str, Any], rows: dict[str, float]) -> dict[str, A
         for name, value in rows.items()
     ):
         raise ReportError("wall-clock rows must be a non-empty numeric mapping")
+    missing_pairs = [
+        base
+        for base in required_pairs
+        if base not in rows or f"{base}{IMAGE_DISABLED_SUFFIX}" not in rows
+    ]
+    if missing_pairs:
+        raise ReportError(
+            "wall-clock rows are missing enabled/disabled pairs: "
+            + ", ".join(missing_pairs)
+        )
     decoded["wall_rows_ms"] = dict(rows)
     return decoded
 
@@ -210,14 +226,45 @@ def _non_negative_number(value: Any, field: str) -> float:
     return number
 
 
+def _non_negative_integer(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ReportError(f"{field} must be a non-negative integer")
+    return value
+
+
+def _population_sha256(values: Iterable[Any]) -> str:
+    canonical = json.dumps(
+        sorted(values), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def parse_boot_diagnostics(text: str) -> dict[str, Any]:
     """Aggregate one JSON tracing transcript from a complete successful boot."""
 
     admissions = {"accepted": 0, "raw_fallback": 0, "not_considered": 0}
     fallback_reasons: dict[str, int] = defaultdict(int)
-    timings = {"parse": 0.0, "lower": 0.0, "prepare": 0.0}
+    timings = {
+        "resolve": 0.0,
+        "archive_read": 0.0,
+        "parse": 0.0,
+        "lower": 0.0,
+        "prepare": 0.0,
+        "publish": 0.0,
+    }
     prepared_modules: list[str] = []
+    resolved_modules: list[str] = []
+    embedded_resolved_modules: list[str] = []
+    resolved_records: list[tuple[str, str, int]] = []
     raw_modules: list[str] = []
+    archive_modules: list[str] = []
+    archive_records: list[tuple[str, str, int, int]] = []
+    published_modules: list[str] = []
+    resolved_sources: dict[str, int] = defaultdict(int)
+    compression_counts: dict[str, int] = defaultdict(int)
+    resolved_bytes = 0
+    archive_compressed_bytes = 0
+    archive_uncompressed_bytes = 0
 
     for line_number, line in enumerate(text.splitlines(), 1):
         try:
@@ -235,7 +282,61 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
         if not isinstance(fields, dict):
             continue
         message = fields.get("message")
-        if target == "dreamvm_code_server::load" and message == "module prepared":
+        if target == "dreamvm_code_server::load" and message == "module resolved":
+            module = fields.get("module")
+            source = fields.get("source")
+            if not isinstance(module, str) or not module:
+                raise ReportError(f"diagnostic line {line_number} has no resolved module")
+            if source not in {
+                "embedded_archive",
+                "filesystem",
+                "ez_archive",
+                "primary_archive",
+            }:
+                raise ReportError(
+                    f"diagnostic line {line_number} has unknown source {source!r}"
+                )
+            resolved_modules.append(module)
+            resolved_sources[source] += 1
+            if source == "embedded_archive":
+                embedded_resolved_modules.append(module)
+            module_bytes = _non_negative_integer(
+                fields.get("bytes"), f"diagnostic line {line_number} resolved bytes"
+            )
+            resolved_bytes += module_bytes
+            resolved_records.append((module, source, module_bytes))
+            timings["resolve"] += _non_negative_number(
+                fields.get("resolve_us"), f"diagnostic line {line_number} resolve_us"
+            )
+        elif target == "dreamvm_code_server::load" and message == "embedded module read":
+            module = fields.get("module")
+            compression = fields.get("compression")
+            if not isinstance(module, str) or not module:
+                raise ReportError(f"diagnostic line {line_number} has no archive module")
+            if compression not in {"stored", "deflated", "other"}:
+                raise ReportError(
+                    f"diagnostic line {line_number} has unknown compression {compression!r}"
+                )
+            archive_modules.append(module)
+            compression_counts[compression] += 1
+            compressed_bytes = _non_negative_integer(
+                fields.get("compressed_bytes"),
+                f"diagnostic line {line_number} compressed_bytes",
+            )
+            uncompressed_bytes = _non_negative_integer(
+                fields.get("uncompressed_bytes"),
+                f"diagnostic line {line_number} uncompressed_bytes",
+            )
+            archive_compressed_bytes += compressed_bytes
+            archive_uncompressed_bytes += uncompressed_bytes
+            archive_records.append(
+                (module, compression, compressed_bytes, uncompressed_bytes)
+            )
+            timings["archive_read"] += _non_negative_number(
+                fields.get("entry_read_us"),
+                f"diagnostic line {line_number} entry_read_us",
+            )
+        elif target == "dreamvm_code_server::load" and message == "module prepared":
             module = fields.get("module")
             admission = fields.get("admission")
             if not isinstance(module, str) or not module:
@@ -261,6 +362,22 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
                 fields.get("lower_us"), f"diagnostic line {line_number} lower_us"
             )
         elif (
+            target == "dreamvm_code_server::load"
+            and message == "module generation published"
+        ):
+            module = fields.get("module")
+            outcome = fields.get("outcome")
+            if not isinstance(module, str) or not module:
+                raise ReportError(f"diagnostic line {line_number} has no published module")
+            if outcome not in {"loaded", "upgraded"}:
+                raise ReportError(
+                    f"diagnostic line {line_number} has unknown publication {outcome!r}"
+                )
+            published_modules.append(module)
+            timings["publish"] += _non_negative_number(
+                fields.get("publish_us"), f"diagnostic line {line_number} publish_us"
+            )
+        elif (
             target == "dreamvm_code_server::boot_image"
             and message == "boot-image admission fell back to selected raw BEAM"
         ):
@@ -271,6 +388,10 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
 
     if not prepared_modules:
         raise ReportError("diagnostic transcript has no prepared modules")
+    if not resolved_modules:
+        raise ReportError("diagnostic transcript has no resolved modules")
+    if not published_modules:
+        raise ReportError("diagnostic transcript has no published generations")
     expected_raw = admissions["raw_fallback"] + admissions["not_considered"]
     if len(raw_modules) != expected_raw:
         raise ReportError(
@@ -278,12 +399,46 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
         )
     if sum(fallback_reasons.values()) != admissions["raw_fallback"]:
         raise ReportError("diagnostic fallback reasons do not match raw_fallback count")
+    if sorted(archive_modules) != sorted(embedded_resolved_modules):
+        raise ReportError(
+            "diagnostic embedded archive reads do not match embedded resolutions by module"
+        )
     return {
         "prepared_modules": len(prepared_modules),
         "unique_modules": len(set(prepared_modules)),
+        "resolved_modules": len(resolved_modules),
+        "unique_resolved_modules": len(set(resolved_modules)),
+        "published_generations": len(published_modules),
+        "unique_published_modules": len(set(published_modules)),
+        "module_population_sha256": {
+            "resolved": _population_sha256(resolved_modules),
+            "prepared": _population_sha256(prepared_modules),
+            "published": _population_sha256(published_modules),
+        },
+        "record_population_sha256": {
+            "resolved": _population_sha256(resolved_records),
+            "embedded_reads": _population_sha256(archive_records),
+        },
+        "resolved_sources": dict(sorted(resolved_sources.items())),
+        "compression_counts": dict(sorted(compression_counts.items())),
+        "bytes": {
+            "resolved": resolved_bytes,
+            "archive_compressed": archive_compressed_bytes,
+            "archive_uncompressed": archive_uncompressed_bytes,
+        },
         "admission_counts": admissions,
         "fallback_reasons": dict(sorted(fallback_reasons.items())),
         "timings_us": {name: round(value, 6) for name, value in timings.items()},
+        # Kept only until paired validation below, then omitted from the report.
+        "_module_populations": {
+            "resolved": sorted(resolved_modules),
+            "prepared": sorted(prepared_modules),
+            "published": sorted(published_modules),
+        },
+        "_record_populations": {
+            "resolved": sorted(resolved_records),
+            "embedded_reads": sorted(archive_records),
+        },
     }
 
 
@@ -304,8 +459,25 @@ def add_boot_diagnostics(
     if (
         enabled["prepared_modules"] != disabled["prepared_modules"]
         or enabled["unique_modules"] != disabled["unique_modules"]
+        or enabled["resolved_modules"] != disabled["resolved_modules"]
+        or enabled["unique_resolved_modules"] != disabled["unique_resolved_modules"]
+        or enabled["published_generations"] != disabled["published_generations"]
+        or enabled["unique_published_modules"] != disabled["unique_published_modules"]
+        or enabled["module_population_sha256"]
+        != disabled["module_population_sha256"]
+        or enabled["_module_populations"] != disabled["_module_populations"]
+        or enabled["record_population_sha256"]
+        != disabled["record_population_sha256"]
+        or enabled["_record_populations"] != disabled["_record_populations"]
     ):
-        raise ReportError("enabled and disabled boots prepared different module populations")
+        raise ReportError(
+            "enabled and disabled boots have different populations across resolution, "
+            "archive-read, preparation, or publication"
+        )
+    enabled.pop("_module_populations")
+    disabled.pop("_module_populations")
+    enabled.pop("_record_populations")
+    disabled.pop("_record_populations")
     decoded["boot_image_diagnostics"] = {
         "enabled": enabled,
         "disabled": disabled,
@@ -429,6 +601,13 @@ def _parse_args() -> argparse.Namespace:
     wall = subcommands.add_parser("add-wall", help="add named wall-clock rows")
     wall.add_argument("--report", required=True, type=Path)
     wall.add_argument("--row", action="append", required=True, metavar="NAME=MS")
+    wall.add_argument(
+        "--require-pair",
+        action="append",
+        default=[],
+        metavar="BASE",
+        help="require BASE and BASE_image_disabled rows",
+    )
 
     diagnostics = subcommands.add_parser(
         "add-diagnostics", help="add paired boot-image trace summaries"
@@ -469,7 +648,7 @@ def main() -> int:
                     rows[name] = float(value)
                 except ValueError as error:
                     raise ReportError(f"wall-clock row {raw!r} is not numeric") from error
-            print(encode_report(add_wall_rows(report, rows)))
+            print(encode_report(add_wall_rows(report, rows, args.require_pair)))
             return 0
 
         if args.command == "add-diagnostics":

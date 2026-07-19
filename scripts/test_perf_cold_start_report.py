@@ -161,8 +161,36 @@ def trace_event(target: str, **fields: object) -> str:
     return __import__("json").dumps({"target": target, "fields": fields}) + "\n"
 
 
-def diagnostic(admission: str, module: str = "erl_eval") -> str:
+def diagnostic(
+    admission: str,
+    module: str = "erl_eval",
+    *,
+    source: str | None = None,
+    compression: str = "deflated",
+    compressed_bytes: int = 60,
+    uncompressed_bytes: int = 100,
+) -> str:
+    source = source or ("filesystem" if module == "file" else "embedded_archive")
     output = trace_event(
+        "dreamvm_code_server::load",
+        message="module resolved",
+        module=module,
+        source=source,
+        bytes=100,
+        resolve_us=5,
+    )
+    if source == "embedded_archive":
+        output += trace_event(
+            "dreamvm_code_server::load",
+            message="embedded module read",
+            module=module,
+            entry=f"lib/kernel/ebin/{module}.beam",
+            compression=compression,
+            compressed_bytes=compressed_bytes,
+            uncompressed_bytes=uncompressed_bytes,
+            entry_read_us=7,
+        )
+    output += trace_event(
         "dreamvm_code_server::load",
         message="module prepared",
         module=module,
@@ -184,6 +212,13 @@ def diagnostic(admission: str, module: str = "erl_eval") -> str:
             module=module,
             reason="raw digest mismatch",
         )
+    output += trace_event(
+        "dreamvm_code_server::load",
+        message="module generation published",
+        module=module,
+        outcome="loaded",
+        publish_us=3,
+    )
     return output
 
 
@@ -202,7 +237,44 @@ class EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(
             report["boot_image_diagnostics"]["disabled"]["timings_us"],
-            {"parse": 20.0, "lower": 40.0, "prepare": 60.0},
+            {
+                "resolve": 10.0,
+                "archive_read": 7.0,
+                "parse": 20.0,
+                "lower": 40.0,
+                "prepare": 60.0,
+                "publish": 6.0,
+            },
+        )
+        self.assertEqual(
+            report["boot_image_diagnostics"]["enabled"]["compression_counts"],
+            {"deflated": 1},
+        )
+        self.assertEqual(
+            report["boot_image_diagnostics"]["enabled"]["published_generations"],
+            2,
+        )
+        populations = report["boot_image_diagnostics"]["enabled"]
+        self.assertNotIn("_module_populations", populations)
+        self.assertEqual(
+            set(populations["module_population_sha256"]),
+            {"resolved", "prepared", "published"},
+        )
+        self.assertTrue(
+            all(
+                len(digest) == 64
+                for digest in populations["module_population_sha256"].values()
+            )
+        )
+        self.assertEqual(
+            set(populations["record_population_sha256"]),
+            {"resolved", "embedded_reads"},
+        )
+        self.assertTrue(
+            all(
+                len(digest) == 64
+                for digest in populations["record_population_sha256"].values()
+            )
         )
 
     def test_fallback_reason_histogram_is_preserved(self) -> None:
@@ -213,18 +285,84 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(parsed["fallback_reasons"], {"raw digest mismatch": 2})
 
     def test_diagnostics_reject_incomplete_raw_and_fallback_records(self) -> None:
+        raw_event = trace_event(
+            "dreamvm_code_server::load",
+            message="load",
+            module="erl_eval",
+            parse_us=10,
+            lower_us=20,
+        )
         with self.assertRaisesRegex(ReportError, "raw load count"):
-            add_boot_diagnostics(self.report(), diagnostic("accepted"), diagnostic("not_considered").splitlines()[0])
+            add_boot_diagnostics(
+                self.report(),
+                diagnostic("accepted"),
+                diagnostic("not_considered").replace(raw_event, ""),
+            )
+        fallback_event = trace_event(
+            "dreamvm_code_server::boot_image",
+            message="boot-image admission fell back to selected raw BEAM",
+            module="erl_eval",
+            reason="raw digest mismatch",
+        )
         with self.assertRaisesRegex(ReportError, "fallback reasons"):
             add_boot_diagnostics(
                 self.report(),
                 diagnostic("accepted"),
-                "".join(diagnostic("raw_fallback").splitlines(keepends=True)[:2]),
+                diagnostic("raw_fallback").replace(fallback_event, ""),
             )
 
     def test_malformed_relevant_diagnostic_json_is_rejected(self) -> None:
         with self.assertRaisesRegex(ReportError, "malformed relevant diagnostic"):
             parse_boot_diagnostics("{dreamvm_code_server bad json}\n")
+
+    def test_embedded_read_requires_an_embedded_resolution(self) -> None:
+        with self.assertRaisesRegex(ReportError, "archive reads"):
+            parse_boot_diagnostics(
+                diagnostic("not_considered").replace(
+                    '"source": "embedded_archive"', '"source": "filesystem"'
+                )
+            )
+
+    def test_paired_diagnostics_require_the_same_module_populations(self) -> None:
+        enabled = diagnostic("accepted", "erl_eval") + diagnostic(
+            "not_considered", "file"
+        )
+        disabled = diagnostic("not_considered", "lists") + diagnostic(
+            "not_considered", "file"
+        )
+        with self.assertRaisesRegex(ReportError, "different populations"):
+            add_boot_diagnostics(self.report(), enabled, disabled)
+
+    def test_paired_diagnostics_reject_per_module_source_swaps(self) -> None:
+        enabled = diagnostic(
+            "accepted", "erl_eval", source="embedded_archive"
+        ) + diagnostic("not_considered", "file", source="filesystem")
+        disabled = diagnostic(
+            "not_considered", "erl_eval", source="filesystem"
+        ) + diagnostic("not_considered", "file", source="embedded_archive")
+        with self.assertRaisesRegex(ReportError, "different populations"):
+            add_boot_diagnostics(self.report(), enabled, disabled)
+
+    def test_paired_diagnostics_reject_archive_metadata_mismatch(self) -> None:
+        enabled = diagnostic("accepted", compression="deflated")
+        disabled = diagnostic(
+            "not_considered",
+            compression="stored",
+            compressed_bytes=100,
+            uncompressed_bytes=100,
+        )
+        with self.assertRaisesRegex(ReportError, "different populations"):
+            add_boot_diagnostics(self.report(), enabled, disabled)
+
+    def test_wall_rows_can_require_enabled_disabled_pairs(self) -> None:
+        with self.assertRaisesRegex(ReportError, "enabled/disabled pairs"):
+            add_wall_rows(self.report(), {"gleam_run_warm": 1.0}, ["gleam_run_warm"])
+        paired = add_wall_rows(
+            self.report(),
+            {"gleam_run_warm": 1.0, "gleam_run_warm_image_disabled": 1.1},
+            ["gleam_run_warm"],
+        )
+        self.assertEqual(paired["wall_rows_ms"]["gleam_run_warm"], 1.0)
 
     def test_perf_parser_sums_hybrid_rows(self) -> None:
         parsed = parse_perf_stat(

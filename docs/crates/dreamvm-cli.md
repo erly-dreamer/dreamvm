@@ -169,6 +169,13 @@ and returns to the same raw BEAM bytes before live mutation. No startup
 improvement is claimed before comparative measurement. `dreamvm-boot-image`
 owns the envelope and the code server owns exact-source admission and fallback.
 
+The maintainer cold-start rig compares that optional image with the same
+executable after removing only its attachment. It also runs lightweight real
+Erlang, Elixir, and warmed Gleam commands through the same hashed executable.
+Those rows are evidence instrumentation rather than latency guarantees or
+user-facing image controls; the public runtime continues to select and fall
+back transparently.
+
 `doctor` hashes those carried bytes independently and compares them with the
 generated provenance. The `minimal` profile records no runtime archive, `otp`
 records the OTP archive, and `elixir` records both OTP and Elixir.

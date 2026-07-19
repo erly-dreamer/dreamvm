@@ -223,12 +223,17 @@ sources are raw-only. `prepare_resolved_module` owns the shared validation,
 binding, typed fallback, and no-retry boundary used by code-server ensure,
 scheduler autoload, explicit path-based code operations, and transient
 preloaded-module loading. Reflection continues to read and parse raw BEAM.
-The existing `dreamvm_code_server::load` TRACE target retains raw parse/lower
-timings and now also reports unified preparation time plus `accepted`,
-`raw_fallback`, or `not_considered`, so later boot measurements can distinguish
-saved lowering work from fallback cost. The unified event is emitted at the
-shared preparation boundary, so code-server loads, scheduler autoload, and
-explicit code-service resolution are counted once through the same seam.
+The `dreamvm_code_server::load` TRACE target reports successful source
+resolution, embedded-entry read, raw parse/lower, unified preparation, and
+code-generation publication. Embedded-entry read time deliberately includes
+output allocation and copying and, for Deflated entries, decompression; it is
+not presented as a pure inflate timer. Resolution surrounds source access, so
+its time includes embedded-entry read time; those two totals are nested and
+must not be added together. Preparation records `accepted`,
+`raw_fallback`, or `not_considered`. Publication counts committed code-server
+generations, not scheduler directives or transient preparation. These
+conditional maintainer events let cold-start reports attribute the load path
+without adding default-on timing to ordinary execution.
 
 `RuntimeBundle` carries the optional OTP image independently from its required
 raw archive and attaches it after registering archive handles, without changing

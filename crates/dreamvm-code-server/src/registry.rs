@@ -774,6 +774,11 @@ impl CodeServer {
         &mut self,
         token: StagedModuleToken,
     ) -> Result<LoadResult, PendingModuleError> {
+        let timed = tracing::enabled!(
+            target: "dreamvm_code_server::load",
+            tracing::Level::TRACE
+        );
+        let started = timed.then(std::time::Instant::now);
         let name = token.module;
         if token.code_server_id != self.code_server_id {
             return Err(PendingModuleError::StaleCandidate { module: name });
@@ -831,6 +836,20 @@ impl CodeServer {
             &interception_module,
             attributes.as_ref().map(|attributes| attributes.as_term()),
         );
+        if let Some(started) = started {
+            let outcome = match &result {
+                LoadResult::Loaded => "loaded",
+                LoadResult::Upgraded => "upgraded",
+                LoadResult::NotPurged => "not_purged",
+            };
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module = interception_module,
+                outcome,
+                publish_us = started.elapsed().as_micros(),
+                "module generation published"
+            );
+        }
         Ok(result)
     }
 

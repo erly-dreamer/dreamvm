@@ -6,7 +6,9 @@
 # <100 ms bar input. Integrated rows use the public embedding boundary to
 # separate disk OTP boot, embedded bundle validation, and embedded OTP boot.
 # Binary wall-clock rows explicitly force disk or embedded OTP so ambient
-# `DREAM_OTP_ROOT` cannot silently change the subject.
+# `DREAM_OTP_ROOT` cannot silently change the subject. Paired short-tooling
+# rows exercise real Erlang escript, Elixir evaluation, and a warmed
+# dependency-free Gleam run through the same hashed executable.
 #
 # Usage:
 #   scripts/perf-cold-start.sh
@@ -108,7 +110,8 @@ print(pathlib.Path(sys.argv[1]).resolve(strict=True))
 PYEOF
 )" || fail "cannot canonicalize DREAM_BIN"
 
-SCRATCH="$(mktemp -d)" || fail "cannot create report scratch directory"
+SCRATCH="$(mktemp -d "$TARGET_DIR/perf-cold-start-scratch.XXXXXX")" \
+  || fail "cannot create report scratch directory"
 trap 'rm -rf "$SCRATCH"' EXIT
 LOW_OUT="$SCRATCH/cold-start-low-level.txt"
 INTEGRATED_OUT="$SCRATCH/cold-start-integrated.txt"
@@ -118,6 +121,58 @@ WALL_REPORT="$SCRATCH/wall-report.json"
 FINAL_REPORT="$SCRATCH/report.json"
 ENABLED_LOG="$SCRATCH/image-enabled.jsonl"
 DISABLED_LOG="$SCRATCH/image-disabled.jsonl"
+ERLANG_PROBE="$SCRATCH/short-tool.escript"
+GLEAM_PROJECT="$SCRATCH/gleam-short-tool"
+COMPAT_DIR="$SCRATCH/compat"
+mkdir -p "$GLEAM_PROJECT/src" "$COMPAT_DIR" \
+  || fail "cannot create short-tooling fixtures"
+cat >"$ERLANG_PROBE" <<'EOF'
+#!/usr/bin/env escript
+main(_) -> ok.
+EOF
+cat >"$GLEAM_PROJECT/gleam.toml" <<'EOF'
+name = "dream_boot_probe"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+EOF
+cat >"$GLEAM_PROJECT/src/dream_boot_probe.gleam" <<'EOF'
+pub fn main() {
+  Nil
+}
+EOF
+GLEAM_BIN="$(mise which gleam)" || fail "cannot resolve the pinned Gleam executable"
+[ -x "$GLEAM_BIN" ] || fail "pinned Gleam executable is not runnable: $GLEAM_BIN"
+GLEAM_BIN="$(python3 - "$GLEAM_BIN" <<'PYEOF'
+import pathlib, sys
+print(pathlib.Path(sys.argv[1]).resolve(strict=True))
+PYEOF
+)" || fail "cannot canonicalize the pinned Gleam executable"
+GLEAM_VERSION="$("$GLEAM_BIN" --version)" || fail "cannot read the pinned Gleam version"
+TOOLING_FIXTURE_SHA256="$(python3 - "$ERLANG_PROBE" "$GLEAM_PROJECT" <<'PYEOF'
+import hashlib, pathlib, sys
+digest = hashlib.sha256()
+paths = [pathlib.Path(sys.argv[1]), *sorted(pathlib.Path(sys.argv[2]).rglob("*"))]
+for path in paths:
+    if not path.is_file():
+        continue
+    relative = path.name if path == pathlib.Path(sys.argv[1]) else path.relative_to(sys.argv[2]).as_posix()
+    digest.update(relative.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(path.read_bytes())
+print(digest.hexdigest())
+PYEOF
+)" || fail "cannot hash short-tooling fixtures"
+"$DREAM_BIN" link "$COMPAT_DIR" >/dev/null \
+  || fail "cannot create same-binary compatibility entries"
+
+# Compile the dependency-free Gleam fixture once outside timing. Each measured
+# `gleam run` still performs the real up-to-date build check and launches its
+# Erlang target through the compatibility `erl` entry.
+(cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
+  PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" build --no-print-progress) >/dev/null 2>&1 \
+  || fail "cannot warm the Gleam short-tooling fixture"
 
 echo
 echo "perf-cold-start: running historical low-level Criterion rows..."
@@ -150,11 +205,13 @@ HOST="$(uname -srm)"
 SUBJECT_JSON="$(python3 - \
   "$GIT_REVISION" "$GIT_DIRTY" "$OTP_ROOT" "$OTP_PIN" "$OTP_REL" "$OTP_VERSION" \
   "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" \
-  "$OTP_ZIP_POLICY" "$FULL_EVIDENCE" <<'PYEOF'
+  "$OTP_ZIP_POLICY" "$FULL_EVIDENCE" "$GLEAM_BIN" "$GLEAM_VERSION" \
+  "$TOOLING_FIXTURE_SHA256" <<'PYEOF'
 import hashlib, json, os, pathlib, sys
 (
     revision, dirty, otp_root, otp_pin, otp_release, otp_version,
     cargo, rustc, host, reps, binary, otp_zip_policy, full_evidence,
+    gleam_binary, gleam_version, tooling_fixture_sha256,
 ) = sys.argv[1:]
 binary_path = pathlib.Path(binary)
 digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
@@ -178,6 +235,13 @@ subject = {
     "dream_binary": str(binary_path),
     "dream_binary_sha256": digest,
     "dream_binary_bytes": binary_path.stat().st_size,
+    "short_tooling": {
+        "fixture_sha256": tooling_fixture_sha256,
+        "gleam_binary": gleam_binary,
+        "gleam_binary_sha256": hashlib.sha256(pathlib.Path(gleam_binary).read_bytes()).hexdigest(),
+        "gleam_version": gleam_version,
+        "warmup": "dependency-free Gleam build once, then one untimed enabled and disabled invocation per workload",
+    },
     "commands": {
         "low_level": "cargo bench -p dreamvm --bench cold_start",
         "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
@@ -186,6 +250,12 @@ subject = {
         "embedded_cli_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
         "disk_cli": "env DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
         "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
+        "erlang_escript_short": "env -u DREAM_OTP_ROOT dreamvm escript <fixture>",
+        "erlang_escript_short_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm escript <fixture>",
+        "elixir_eval_short": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT dreamvm elixir -e IO.write(:ok)",
+        "elixir_eval_short_image_disabled": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm elixir -e IO.write(:ok)",
+        "gleam_run_warm": "env -u DREAM_OTP_ROOT PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
+        "gleam_run_warm_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
     },
 }
 print(json.dumps(subject, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
@@ -245,6 +315,36 @@ median_wall_ms() {
   ns_to_ms "$median_ns"
 }
 
+run_gleam_short_tool() {
+  (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
+    PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" run --no-print-progress)
+}
+
+run_gleam_short_tool_image_disabled() {
+  (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
+    DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" run --no-print-progress)
+}
+
+# One untimed invocation of each side keeps first-use filesystem and language
+# setup out of the paired medians. The fixture digest and this policy are part
+# of report provenance.
+env -u DREAM_OTP_ROOT "$DREAM_BIN" escript "$ERLANG_PROBE" >/dev/null 2>&1 \
+  || fail "Erlang short-tooling warmup failed"
+env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  "$DREAM_BIN" escript "$ERLANG_PROBE" >/dev/null 2>&1 \
+  || fail "image-disabled Erlang short-tooling warmup failed"
+env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
+  "$DREAM_BIN" elixir -e 'IO.write(:ok)' >/dev/null 2>&1 \
+  || fail "Elixir short-tooling warmup failed"
+env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
+  DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  "$DREAM_BIN" elixir -e 'IO.write(:ok)' >/dev/null 2>&1 \
+  || fail "image-disabled Elixir short-tooling warmup failed"
+run_gleam_short_tool >/dev/null 2>&1 || fail "Gleam short-tooling warmup failed"
+run_gleam_short_tool_image_disabled >/dev/null 2>&1 \
+  || fail "image-disabled Gleam short-tooling warmup failed"
+
 echo "perf-cold-start: measuring explicit enabled, disabled, disk, and OTP wall rows ($REPS each)..." >&2
 EMBEDDED_CLI_MS="$(median_wall_ms embedded_cli_erl_halt \
   env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).')" \
@@ -259,12 +359,43 @@ DISK_CLI_MS="$(median_wall_ms disk_cli_erl_halt \
 OTP_CLI_MS="$(median_wall_ms otp_cli_erl_halt \
   mise exec -- erl -noshell -eval 'halt(0).')" \
   || fail "OTP CLI wall-clock measurement failed"
+ERLANG_TOOL_MS="$(median_wall_ms erlang_escript_short \
+  env -u DREAM_OTP_ROOT "$DREAM_BIN" escript "$ERLANG_PROBE")" \
+  || fail "Erlang short-tooling measurement failed"
+ERLANG_TOOL_DISABLED_MS="$(median_wall_ms erlang_escript_short_image_disabled \
+  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  "$DREAM_BIN" escript "$ERLANG_PROBE")" \
+  || fail "image-disabled Erlang short-tooling measurement failed"
+ELIXIR_TOOL_MS="$(median_wall_ms elixir_eval_short \
+  env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
+  "$DREAM_BIN" elixir -e 'IO.write(:ok)')" \
+  || fail "Elixir short-tooling measurement failed"
+ELIXIR_TOOL_DISABLED_MS="$(median_wall_ms elixir_eval_short_image_disabled \
+  env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
+  DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  "$DREAM_BIN" elixir -e 'IO.write(:ok)')" \
+  || fail "image-disabled Elixir short-tooling measurement failed"
+GLEAM_TOOL_MS="$(median_wall_ms gleam_run_warm run_gleam_short_tool)" \
+  || fail "Gleam short-tooling measurement failed"
+GLEAM_TOOL_DISABLED_MS="$(median_wall_ms gleam_run_warm_image_disabled \
+  run_gleam_short_tool_image_disabled)" \
+  || fail "image-disabled Gleam short-tooling measurement failed"
 
 python3 "$REPORT_PY" add-wall --report "$DIAGNOSTIC_REPORT" \
   --row "embedded_cli_erl_halt=$EMBEDDED_CLI_MS" \
   --row "embedded_cli_erl_halt_image_disabled=$EMBEDDED_DISABLED_CLI_MS" \
   --row "disk_cli_erl_halt=$DISK_CLI_MS" \
-  --row "otp_cli_erl_halt=$OTP_CLI_MS" >"$WALL_REPORT" \
+  --row "otp_cli_erl_halt=$OTP_CLI_MS" \
+  --row "erlang_escript_short=$ERLANG_TOOL_MS" \
+  --row "erlang_escript_short_image_disabled=$ERLANG_TOOL_DISABLED_MS" \
+  --row "elixir_eval_short=$ELIXIR_TOOL_MS" \
+  --row "elixir_eval_short_image_disabled=$ELIXIR_TOOL_DISABLED_MS" \
+  --row "gleam_run_warm=$GLEAM_TOOL_MS" \
+  --row "gleam_run_warm_image_disabled=$GLEAM_TOOL_DISABLED_MS" \
+  --require-pair embedded_cli_erl_halt \
+  --require-pair erlang_escript_short \
+  --require-pair elixir_eval_short \
+  --require-pair gleam_run_warm >"$WALL_REPORT" \
   || fail "cannot add wall-clock rows to report"
 
 if [ "$FULL_EVIDENCE" = 1 ]; then
@@ -377,6 +508,12 @@ echo "  embedded_cli_erl_halt             : $EMBEDDED_CLI_MS ms (median of $REPS
 echo "  embedded_cli_image_disabled       : $EMBEDDED_DISABLED_CLI_MS ms (median of $REPS)"
 echo "  disk_cli_erl_halt                 : $DISK_CLI_MS ms (median of $REPS)"
 echo "  otp_cli_erl_halt                  : $OTP_CLI_MS ms (median of $REPS)"
+echo "  erlang_escript_short              : $ERLANG_TOOL_MS ms (median of $REPS)"
+echo "  erlang_escript_image_disabled     : $ERLANG_TOOL_DISABLED_MS ms (median of $REPS)"
+echo "  elixir_eval_short                 : $ELIXIR_TOOL_MS ms (median of $REPS)"
+echo "  elixir_eval_image_disabled        : $ELIXIR_TOOL_DISABLED_MS ms (median of $REPS)"
+echo "  gleam_run_warm                    : $GLEAM_TOOL_MS ms (median of $REPS)"
+echo "  gleam_run_warm_image_disabled     : $GLEAM_TOOL_DISABLED_MS ms (median of $REPS)"
 echo
 echo "--- Canonical JSON report ---"
 cat "$FINAL_REPORT"

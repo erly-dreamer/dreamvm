@@ -127,9 +127,21 @@ The rig prints a canonical JSON report and optionally writes it through
 - embedded OTP archive SHA-256, archive size, virtual ebin count, plus Stored
   and Deflated entry counts and compressed/uncompressed byte totals;
 - embedded image SHA-256, byte length, and module count; and
-- paired enabled/disabled admission counts, unique prepared-module counts,
-  fallback-reason histograms, and summed parse/lower/prepare microseconds from
-  the shared production trace points.
+- paired enabled/disabled resolution sources, embedded-entry compression and
+  byte totals, admission counts, unique prepared and published-module counts,
+  stable resolved/prepared/published module-population digests plus detailed
+  resolution and embedded-read record-population digests, fallback-reason
+  histograms, and summed resolve, archive-read, parse, lower, prepare, and
+  generation-publication microseconds from conditional production trace points;
+  and
+- paired real short-tooling wall rows for a tiny Erlang escript, an Elixir
+  evaluation, and a dependency-free warmed `gleam run`, including the fixture,
+  pinned Gleam executable, and warm-up provenance.
+
+Resolution time surrounds the selected source access and therefore includes
+embedded-entry read time. The report keeps both totals to distinguish source
+selection from ZIP read/decompression work, but they are nested observations,
+not additive stages.
 
 The default run needs no perf-event privileges. `FULL_EVIDENCE=1` additionally
 records `perf stat -x, -r "$REPS"` instructions, cycles, and task-clock for both
@@ -138,6 +150,12 @@ time. It also runs each exact DREAM child through a fresh `RUSAGE_CHILDREN`
 observer and records median wall time, median minor/major page-fault deltas, and
 peak RSS. These optional fields are observations for the quiet-host decision
 record, not a performance claim.
+
+The repeated process rows observe a warm host page cache. Minor and major
+faults, peak RSS, archive size, and executable size are useful policy evidence,
+but they are not a claim about first access after an OS cache eviction. The rig
+does not require privilege, drop global caches, or add a synthetic `mincore`
+policy to manufacture that claim.
 
 The report builder rejects a selector that differs from the benchmark's
 compiled archive provenance. This catches the easy failure mode where an A/B
@@ -233,6 +251,7 @@ TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 mkdir -p "$TARGET_DIR/perf/cold-start"
 OTP_ZIP_POLICY=deflated \
+  FULL_EVIDENCE=1 \
   REPORT_OUT="$TARGET_DIR/perf/cold-start/deflated.json" \
   scripts/perf-cold-start.sh
 OTP_ZIP_POLICY=boot-beams-stored \
@@ -246,14 +265,20 @@ integrated embedded boot row, process wall row, archive digest/size, per-method
 byte totals, host/toolchain identity, and run noise; the historical synthetic
 kernel row is not the decision boundary for this archive change.
 
-## Gleam multi-invocation amplification
+## Gleam short-tooling workload
 
-`gleam build`/`gleam run` spawns **20+ concurrent** `erl -noshell -boot
-no_dot_erlang -eval ...` toolchain-discovery probes per invocation, each paying
-the FULL boot (~1.2s DREAM vs ~0.1s OTP, ~10x -- `Gleam DIV-2`). A marginal
-per-boot win is multiplied 20x in the Gleam path -- cold-start is the single
-highest-leverage latency lever for the Gleam/escript/mix noshell story. Same
-boot-script-on-switch-interpreter cost, not a Gleam bug.
+The pinned Gleam 1.15 compiler does not support the older claim that one run
+necessarily starts more than twenty concurrent Erlang probes. Its current
+BEAM compiler keeps one `escript` child for compilation work within a compiler
+invocation, and `gleam run` then starts the Erlang target through `erl`. An
+up-to-date project may avoid compilation entirely.
+
+The maintained workload therefore measures the behavior that exists: one
+dependency-free project is built once outside timing, then each sample runs
+the real pinned `gleam run --no-print-progress` up-to-date check and Erlang
+target. A private compatibility directory points `erl` and `escript` at the
+same hashed DREAM binary used by the other process rows. This is a practical
+short-tooling row, not a multiplier extrapolation.
 
 ## Risks
 
