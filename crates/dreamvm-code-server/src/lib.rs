@@ -121,9 +121,9 @@ pub use embedded::{
 };
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
-    CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,
-    ModuleGeneration, ModuleSnapshot, PendingModule, PendingModuleError, RollbackResult,
-    StageModuleError, StagedModuleToken, kill_pids_in_old,
+    CodeServer, CodeServerError, DeleteResult, EnsureLoaded, LoadResult, LoadedFilename,
+    ModuleEntry, ModuleGeneration, ModuleNifLoadResult, ModuleSnapshot, PendingModule,
+    PendingModuleError, RollbackResult, StageModuleError, StagedModuleToken, kill_pids_in_old,
 };
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,

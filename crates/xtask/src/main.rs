@@ -1852,7 +1852,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         )
     })?;
 
-    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\")";
+    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); {bytes, referenced, copied} = PortedNif.subbinary_representation_probe(); lifecycle = PortedNif.load_nif_lifecycle_probe(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus))); IO.puts(\"PORTED_NIF_SUBBINARY=#{bytes}/#{referenced}/#{copied}\"); IO.puts(\"PORTED_NIF_LOAD_LIFECYCLE=\" <> Base.encode64(:erlang.term_to_binary(lifecycle)))";
     let oracle = Command::new("mise")
         .current_dir(&example)
         .env("MIX_ENV", "dev")
@@ -1872,8 +1872,10 @@ fn cmd_check_ported_nif() -> Result<(), String> {
     let mut oracle_lines = oracle_stdout.lines();
     let expected = oracle_lines.next().unwrap_or_default();
     let stock_subbinary = oracle_lines.next().unwrap_or_default();
+    let stock_lifecycle = oracle_lines.next().unwrap_or_default();
     if !expected.starts_with("PORTED_NIF=")
         || stock_subbinary != "PORTED_NIF_SUBBINARY=128/1048576/128"
+        || !stock_lifecycle.starts_with("PORTED_NIF_LOAD_LIFECYCLE=")
         || oracle_lines.next().is_some()
     {
         return Err(format!(
@@ -1975,12 +1977,14 @@ fn cmd_check_ported_nif() -> Result<(), String> {
         );
     }
 
+    let rustler_eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), {Bytes,Referenced,Copied}='Elixir.PortedNif':subbinary_representation_probe(), Lifecycle='Elixir.PortedNif':load_nif_lifecycle_probe(), Encoded=base64:encode(term_to_binary(Corpus)), LifecycleEncoded=base64:encode(term_to_binary(Lifecycle)), io:format(\"PORTED_NIF=~s~nPORTED_NIF_SUBBINARY=~B/~B/~B~nPORTED_NIF_LOAD_LIFECYCLE=~s~n\", [Encoded,Bytes,Referenced,Copied,LifecycleEncoded]), halt(0).";
+    let rustler_expected = format!("{dream_expected}\n{stock_lifecycle}");
     check_source_free_erl_eval(
         &example,
         &rustler_output,
         "ported-nif-rustler",
-        eval,
-        &dream_expected,
+        rustler_eval,
+        &rustler_expected,
         "ported NIF (Rustler through DREAM)",
     )?;
 

@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use dreamvm_error::Exception;
+use dreamvm_ir::DreamModule;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::{AtomTableLowerer, ProcessBifCtx};
@@ -29,7 +30,7 @@ pub(crate) fn dispatch_code_loading_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    caller_module: Option<&str>,
+    direct_caller: Option<&DreamModule>,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -485,8 +486,19 @@ pub(crate) fn dispatch_code_loading_bif(
         // OTP source: `erts/emulator/beam/erl_nif.c` `load_nif_2`;
         // `lib/kernel/src/prim_tty.erl` `load/0`.
         ("load_nif", 2) => {
-            let _ = ctx;
-            let path = charlist_to_string(&args[0]);
+            // OTP implements the direct form as an instruction so the caller's
+            // exact code generation is available. The ordinary BIF stub exists
+            // only to reject `apply(erlang, load_nif, ...)`.
+            let Some(caller) = direct_caller else {
+                return Some(Ok(load_nif_error(
+                    "bad_lib",
+                    "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
+                )));
+            };
+            let path = match charlist_to_string(&args[0]) {
+                Some(path) => path,
+                None => return Some(Err(Exception::badarg_no_interner())),
+            };
             // The load response is REGISTRY DATA: the Tier-0 NIF-package
             // interception registry (`dreamvm_code_server::nif_interception`,
             // v0.8 E2). A `.so` basename DREAM ships native kernels for is faked
@@ -498,9 +510,9 @@ pub(crate) fn dispatch_code_loading_bif(
             // holds the per-package rationale (crypto's ssh-kex rollback, the
             // password libs' raising `-on_load`, zstd's bang-match, prim_tty's
             // reload arm) and the `verified_against` provenance.
+            use dreamvm_code_server::ModuleNifLoadResult;
             use dreamvm_code_server::nif_interception;
-            let nif_base = path.as_deref().map(nif_basename);
-            let response = if let Some(entry) = nif_base.and_then(nif_interception::by_basename) {
+            let response = if let Some(entry) = nif_interception::by_basename(nif_basename(&path)) {
                 match entry.fake_load {
                     nif_interception::FakeLoad::AlreadyLoaded => atom("ok"),
                     nif_interception::FakeLoad::Reload => {
@@ -509,26 +521,24 @@ pub(crate) fn dispatch_code_loading_bif(
                         Term::tuple(vec![atom("error"), inner])
                     }
                 }
-            } else if caller_module.is_some_and(|module| {
-                // MODULE-KEYED fallback (the `rustler` drop-in shim). The shim's
-                // `init!("Mod")` registers only the CALLING module -- it has no
-                // `.so` basename to key on -- so a wrapper whose basename was not
-                // intercepted above is matched here by the module executing the
-                // `load_nif` call. Faking the load is sound because `Mod`'s
-                // functions are `#[bif]`s compiled into THIS DREAM build (the
-                // developer's own code, confirmed present by
-                // `module_has_native_bifs`), not an untrusted `.so`. NARROW: a
-                // registration with no linked `#[bif]` still fails load normally.
-                // See `ModuleNifInterception`'s trust note.
-                nif_interception::module_interception(module).is_some()
-                    && nif_interception::module_has_native_bifs(module)
-            }) {
-                atom("ok")
             } else {
-                // {error, {load, not_supported}} -- callers that hard-match
-                // on `ok` reject this loudly, the right BEAM signal.
-                let inner = Term::tuple(vec![atom("load"), atom("not_supported")]);
-                Term::tuple(vec![atom("error"), inner])
+                // MODULE-KEYED fallback (the `rustler` drop-in shim). Static
+                // inventory declares the linked implementation; the per-VM
+                // code server owns whether this exact pending/current/old
+                // generation loaded it.
+                let lifecycle = match ctx.code_server.as_deref() {
+                    Some(server) => server.lock().unwrap().load_module_nif(caller),
+                    None => {
+                        if nif_interception::module_interception(caller.name.atom().as_str())
+                            .is_some()
+                        {
+                            ModuleNifLoadResult::UnknownGeneration
+                        } else {
+                            ModuleNifLoadResult::NotIntercepted
+                        }
+                    }
+                };
+                module_nif_load_response(lifecycle, caller.name.atom().as_str())
             };
             Some(Ok(response))
         }
@@ -592,47 +602,22 @@ pub(crate) fn dispatch_code_loading_bif(
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
 
-            // What `delete_module/1` resolves to against the two-version
-            // registry, decided while the code-server lock is held and acted
-            // on after it is released.
-            enum Outcome {
-                /// Module had no current version -> `undefined`.
-                NotLoaded,
-                /// An old generation is occupied -> `badarg` (purge first).
-                OldOccupied,
-                /// Promoted curr -> old; drop from dispatch and return `true`.
-                Deleted,
-            }
-
             // Clone the Arc so the guard does not borrow `ctx` (we need `ctx`
             // mutably again for the dispatch desplice). Mirrors `code:delete`.
+            use dreamvm_code_server::DeleteResult;
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let outcome = match server_guard.as_deref_mut() {
                 // No code server -> nothing is loaded.
-                None => Outcome::NotLoaded,
-                Some(server) => match server.entry_mut(&m_atom) {
-                    None => Outcome::NotLoaded,
-                    Some(entry) => match (&entry.curr, &entry.old) {
-                        (None, None) => Outcome::NotLoaded,
-                        // An old generation already exists: must purge first.
-                        (_, Some(_)) => Outcome::OldOccupied,
-                        // Current present, old free: promote curr -> old.
-                        (Some(_), None) => {
-                            entry.old = entry.curr.take();
-                            entry.info_old = entry.info.take();
-                            entry.source_path_old = entry.source_path.take();
-                            Outcome::Deleted
-                        }
-                    },
-                },
+                None => DeleteResult::NotLoaded,
+                Some(server) => server.delete_current(&m_atom),
             };
             drop(server_guard);
 
             match outcome {
-                Outcome::NotLoaded => Some(Ok(atom("undefined"))),
-                Outcome::OldOccupied => Some(Err(Exception::badarg_no_interner())),
-                Outcome::Deleted => {
+                DeleteResult::NotLoaded => Some(Ok(atom("undefined"))),
+                DeleteResult::OldOccupied => Some(Err(Exception::badarg_no_interner())),
+                DeleteResult::Deleted => {
                     // Invalidate the interp dispatch table for the deleted
                     // module (the OTP delete-then-reload-on-next-call contract).
                     if let Ok(idx) = ctx.atom_table.intern(m_atom.as_str()) {
@@ -757,6 +742,59 @@ fn nif_basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+fn charlist_from_str(value: &str) -> Term {
+    value.chars().rev().fold(Term::nil(), |tail, ch| {
+        Term::cons(Term::int(i64::from(u32::from(ch))), tail)
+    })
+}
+
+fn load_nif_error(reason: &str, text: &str) -> Term {
+    let atom = |value: &str| {
+        Term::atom(erly_symbols::Atom::from_utf8(value.as_bytes()).expect("static atom"))
+    };
+    Term::tuple(vec![
+        atom("error"),
+        Term::tuple(vec![atom(reason), charlist_from_str(text)]),
+    ])
+}
+
+fn module_nif_load_response(
+    result: dreamvm_code_server::ModuleNifLoadResult,
+    module: &str,
+) -> Term {
+    use dreamvm_code_server::ModuleNifLoadResult;
+
+    match result {
+        ModuleNifLoadResult::Loaded => {
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"))
+        }
+        ModuleNifLoadResult::Reload => load_nif_error(
+            "reload",
+            "NIF library already loaded (reload disallowed since OTP 20).",
+        ),
+        ModuleNifLoadResult::Upgrade => {
+            load_nif_error("upgrade", "Upgrade not supported by this NIF library.")
+        }
+        ModuleNifLoadResult::OldCode => load_nif_error(
+            "old_code",
+            &format!("Calling load_nif from old module '{module}' not allowed"),
+        ),
+        ModuleNifLoadResult::UnknownGeneration => load_nif_error(
+            "bad_lib",
+            "The calling module generation is not registered in this DREAM VM.",
+        ),
+        ModuleNifLoadResult::NotIntercepted | ModuleNifLoadResult::UnsupportedNoOwnedFunctions => {
+            let atom = |value: &str| {
+                Term::atom(erly_symbols::Atom::from_utf8(value.as_bytes()).expect("static atom"))
+            };
+            Term::tuple(vec![
+                atom("error"),
+                Term::tuple(vec![atom("load"), atom("not_supported")]),
+            ])
+        }
+    }
+}
+
 fn charlist_to_string(term: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = term;
@@ -782,8 +820,29 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::nif_basename;
+    use super::{charlist_to_string, load_nif_error, module_nif_load_response, nif_basename};
+    use dreamvm_code_server::ModuleNifLoadResult;
     use dreamvm_code_server::nif_interception::{FakeLoad, by_basename};
+    use dreamvm_term::{ReprView, Term};
+
+    fn assert_load_error(term: &Term, expected_reason: &str, expected_text: &str) {
+        let ReprView::Tuple(outer) = term.view() else {
+            panic!("load_nif response is not a tuple: {term:?}");
+        };
+        assert_eq!(outer.len(), 2);
+        assert!(matches!(outer[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "error"));
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("load_nif reason is not a tuple: {:?}", outer[1]);
+        };
+        assert_eq!(inner.len(), 2);
+        assert!(
+            matches!(inner[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == expected_reason)
+        );
+        assert_eq!(
+            charlist_to_string(&inner[1]).as_deref(),
+            Some(expected_text)
+        );
+    }
 
     /// `crypto:on_load/0` loads its NIF by the path
     /// `filename:join([code:priv_dir(crypto), "lib", "crypto"])`, then RETURNS
@@ -845,5 +904,49 @@ mod tests {
     fn nif_basename_bare_name_and_windows_separator() {
         assert_eq!(nif_basename("prim_tty"), "prim_tty");
         assert_eq!(nif_basename(r"C:\app\priv\bcrypt_nif"), "bcrypt_nif");
+    }
+
+    #[test]
+    fn module_nif_lifecycle_results_use_otp_reason_and_string_shapes() {
+        assert_load_error(
+            &module_nif_load_response(ModuleNifLoadResult::Reload, "sample"),
+            "reload",
+            "NIF library already loaded (reload disallowed since OTP 20).",
+        );
+        assert_load_error(
+            &module_nif_load_response(ModuleNifLoadResult::Upgrade, "sample"),
+            "upgrade",
+            "Upgrade not supported by this NIF library.",
+        );
+        assert_load_error(
+            &module_nif_load_response(ModuleNifLoadResult::OldCode, "sample"),
+            "old_code",
+            "Calling load_nif from old module 'sample' not allowed",
+        );
+        assert_load_error(
+            &load_nif_error(
+                "bad_lib",
+                "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
+            ),
+            "bad_lib",
+            "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
+        );
+    }
+
+    #[test]
+    fn nif_path_decoder_rejects_non_strings_and_improper_lists() {
+        let improper = Term::cons(
+            Term::int(i64::from(u32::from('a'))),
+            Term::atom(erly_symbols::Atom::from_utf8(b"tail").expect("atom")),
+        );
+        let non_character = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"a").expect("atom")),
+            Term::nil(),
+        );
+        let invalid_scalar = Term::cons(Term::int(0x11_0000), Term::nil());
+
+        assert_eq!(charlist_to_string(&improper), None);
+        assert_eq!(charlist_to_string(&non_character), None);
+        assert_eq!(charlist_to_string(&invalid_scalar), None);
     }
 }

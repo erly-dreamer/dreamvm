@@ -852,8 +852,8 @@ impl Scheduler {
         // Spawn the on_load runner process: Module:on_load_fn() with no args.
         // The process runs the on_load function and the scheduler drives it
         // to completion below. No args -- on_load functions are always arity 0.
-        let runner_pid = self.spawn(
-            (*dm).clone(),
+        let runner_pid = self.spawn_module_arc(
+            dm,
             EntryPoint {
                 function: fn_atom_idx,
                 args: vec![],

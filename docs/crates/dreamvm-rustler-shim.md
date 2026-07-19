@@ -59,19 +59,22 @@ replacements register a basename-keyed `NifInterception` that lists every
 supplies neither a basename (nothing loads) nor a function list.
 
 So `init!` registers a `ModuleNifInterception` keyed purely on the module. At
-`load_nif` time, when no basename interception matches, DREAM keys on the module
-executing the call and reports `ok` -- but only when that module actually has
-linked `#[bif]`s (`module_has_native_bifs`). This is a deliberate trust
+`load_nif` time, when no basename interception matches, DREAM keys on the exact
+module generation executing the direct call and reports `ok` once -- but only
+when that declaration's native crate actually owns linked `#[bif]`s under the
+same module (`module_has_owned_native_bifs`). This is a deliberate trust
 decision, recorded in `docs/stewardship/trust-model.md`: faking module `M`'s
 load is sound because `M`'s functions are the developer's own code compiled into
 this executable and confirmed present, not an untrusted `.so`; there is no
 external `.so` ABI, so a permissive version range is correct and the fake is
-narrowly triggered. Today that check is `module_has_native_bifs`, so a bare
-`init!` with no `#[nif]` still fails the load. That is a current limitation,
-not the final contract: resource-only modules, full `init!` grammar, optional
-load callbacks, and per-load-attempt transactional state are required work
-described below. The shipped interception is strictly additive: the
-basename-keyed path and its verified version ranges are untouched.
+narrowly triggered. Loaded state belongs to each VM's code server and follows
+the pending/current/old generation through commit, abort, delete, rollback, and
+purge. A repeated call reports OTP's `reload`; replacement reports `upgrade`
+because Rustler 0.37 supplies no upgrade callback; old code reports `old_code`;
+and `apply/3` reports `bad_lib`. A bare `init!` with no owned `#[nif]` still
+fails the load. Resource-only modules, optional load callbacks, and staged
+resource registration remain required work described below. The basename-keyed
+path and its verified version ranges are untouched.
 
 ## Type surface
 
@@ -225,13 +228,13 @@ proof, not a forced mapping):
   `{byte_size(Sub), referenced_byte_size(Sub),
   referenced_byte_size(binary:copy(Sub))}`. The B-2 backlog item owns the
   shared-window representation and its cross-runtime coverage.
-- Full `init!` parsing and optional load callbacks. Rustler registers collected
-  resource types before invoking the callback. DREAM must instead stage only
-  the candidate module generation's loaded state and resource types, invoke
-  the callback once for that load attempt, commit on `true`, and abort on
-  `false` or panic without mutating the process-global BIF inventory or an
-  earlier committed generation. This also removes the current zero-function
-  resource-only-module limitation.
+- Optional load callbacks and resource registration. Exact candidate/current/
+  old loaded state is already per VM and transactional. Rustler registers every
+  collected resource type before invoking the callback, so DREAM must extend
+  that generation transaction with staged resource types, invoke the callback
+  once outside the code-server lock, commit on `true`, and abort on `false` or
+  panic without mutating an earlier committed generation. This also removes the
+  current zero-function resource-only-module limitation.
 - `Resource` / `ResourceArc`. Resources are part of ADR 0025's Rust-native
   spine and are required for shim completion, but DREAM's current
   mutex/close-oriented `Resource<T>` is not a 1:1 facade for Rustler's

@@ -184,6 +184,36 @@ fn next_user(value: UserId) -> UserId {
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
+### Let the wrapper load once per module version
+
+An ordinary Rustler wrapper marks a small BEAM function as `on_load`. That
+function calls `erlang:load_nif/2` directly from the wrapper module. Keep that
+wrapper unchanged: on DREAM, `init!` links the Rust functions into the
+executable and the direct call activates them for that exact module version.
+There is no shared library to deploy.
+
+The loaded state belongs to the VM, not to the host process. Starting two DREAM
+VMs in one Rust program loads the registration independently in each VM. Within
+one VM it follows BEAM code versions:
+
+- the first direct call from a pending or current version returns `ok`;
+- a second call from the same version returns `{error, {reload, Text}}`;
+- a replacement of an already-loaded version returns
+  `{error, {upgrade, Text}}`, because the supported Rustler 0.37 entry has no
+  upgrade callback;
+- a call from old code returns `{error, {old_code, Text}}`; and
+- calling through `apply/3` returns `{error, {bad_lib, Text}}`, because OTP
+  requires `load_nif/2` to be a direct call from its own module.
+
+`Text` is a BEAM string intended for people; match on the reason atom. Failed
+`on_load` candidates do not change the previous version, and delete, rollback,
+and purge carry or remove the registration with the same code generation.
+
+This path currently requires at least one `#[nif]` owned by the crate that
+called `init!`. Resource-only modules and `load = callback` remain unsupported:
+Rustler registers resources before invoking that callback, so DREAM rejects the
+option until resource registration can join the same per-VM transaction.
+
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is
 different from `NifResult<T>`, whose error arm controls how the NIF itself

@@ -63,7 +63,12 @@ in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
 result contract.
 
 The executable module, `LoadedModuleInfo`, and loaded filename move between
-generations together. The full decoded `ModuleRepr` is a transient parse and
+generations together. A linked module-keyed Rustler registration is generation
+state too: it starts empty on a pending candidate, moves to current on commit,
+then follows that exact module to old on replacement or delete and disappears
+on abort or purge. The process-wide interception inventory only declares what
+the executable contains; each `CodeServer` records its own loaded state, so two
+VMs in one process load independently. The full decoded `ModuleRepr` is a transient parse and
 lowering input; installed generations retain only the durable module name, OTP
 MD5, and optional `on_load` MFA. Reflection and exact raw-source identity remain
 on `DreamModule`. `LoadedFilename` preserves OTP's term distinction between a
@@ -264,6 +269,18 @@ the verified range warns but does not reject the module.
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.
 
+Module-keyed Rustler declarations use a second, narrower path because no shared
+library basename exists. The exact executing `DreamModule` identifies pending,
+current, or old code. While an `on_load` candidate exists, OTP targets that
+candidate even if current code made the direct call; old or foreign code is
+still rejected before mutation. Initial load attaches the declaration only
+when the same native crate owns at least one linked BIF for that module.
+Repeating the call in one generation reports `reload`; a candidate whose
+predecessor is loaded reports unsupported `upgrade`; old code reports
+`old_code`. Dynamic `apply/3` never carries direct code identity and is rejected
+before registry mutation, matching OTP's `load_nif/2` stub. No callback runs
+while the code-server lock is held.
+
 Scheduled explicit `code:*` operations reach the registry through
 `dreamvm-sched`'s per-VM code service. The service serializes generation-changing
 requests, prepares filesystem candidates off-thread, and takes the documented
@@ -283,6 +300,8 @@ transactional store, not an executor or worker pool.
   distinct `CodeServerError` cases. OTP-facing operations normalize the first
   two only where OTP's public contract requires `nofile` or `error`.
 - A failed `on_load` never leaves the candidate generation callable.
+- Module-keyed NIF load state cannot cross a VM or code generation, and a BIF
+  owned by another native crate cannot validate an interception declaration.
 - Bundle constructors validate before exposing installable handles. Malformed
   or contradictory embedded content fails closed.
 - Unknown boot instructions and malformed release artifacts are typed parse

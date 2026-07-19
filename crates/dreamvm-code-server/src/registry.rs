@@ -125,6 +125,12 @@ pub struct PendingModule {
     module: Arc<DreamModule>,
     info: LoadedModuleInfo,
     source_path: Option<LoadedFilename>,
+    /// Module-keyed Rustler registration attached to this exact candidate.
+    ///
+    /// The declaration inventory is process-wide and immutable; whether it has
+    /// been loaded is VM-local generation state and therefore travels with the
+    /// candidate through commit or abort.
+    nif: Option<LoadedModuleNif>,
     generation: u64,
 }
 
@@ -222,6 +228,10 @@ pub struct ModuleEntry {
     /// while running the older code -- the active generation and the reported
     /// filename diverge.
     pub source_path_old: Option<LoadedFilename>,
+    /// Module-keyed Rustler registration loaded for `curr`.
+    nif: Option<LoadedModuleNif>,
+    /// Module-keyed Rustler registration loaded for `old`.
+    nif_old: Option<LoadedModuleNif>,
     /// Candidate generation awaiting an `on_load` decision.
     ///
     /// Kept private so callers cannot publish or discard a candidate without
@@ -239,10 +249,20 @@ impl ModuleEntry {
             info_old: None,
             source_path: None,
             source_path_old: None,
+            nif: None,
+            nif_old: None,
             pending: None,
         }
     }
 }
+
+/// A module-keyed Rustler registration loaded into one exact code generation.
+///
+/// This first lifecycle slice supports linked functions only, so the binding
+/// has no callback-private or resource state yet. Keeping a distinct value
+/// instead of a module-wide flag makes the generation transitions explicit.
+#[derive(Debug, Clone, Copy)]
+struct LoadedModuleNif;
 
 // ---------------------------------------------------------------------------
 // LoadResult
@@ -314,6 +334,43 @@ pub enum RollbackResult {
     /// old generation was already purged). Nothing was changed; the caller must
     /// treat this as a failed rollback rather than silently proceeding.
     NoPriorGeneration,
+}
+
+/// Outcome of loading a linked, module-keyed Rustler registration.
+///
+/// The code server returns typed lifecycle state and leaves construction of
+/// OTP-shaped terms to the interpreter boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleNifLoadResult {
+    /// The calling module has no module-keyed interception declaration.
+    NotIntercepted,
+    /// The registration was attached to the exact calling generation.
+    Loaded,
+    /// The target generation already has the registration attached.
+    Reload,
+    /// A predecessor generation has a registration, but this Rustler surface
+    /// has no upgrade callback.
+    Upgrade,
+    /// The call came from the old generation.
+    OldCode,
+    /// The module name is registered, but the executing module object is not
+    /// any generation owned by this code server.
+    UnknownGeneration,
+    /// The declaration has no linked function owned by its declaring crate.
+    /// Resource-only registrations remain unsupported until resources are
+    /// transactional per VM and generation.
+    UnsupportedNoOwnedFunctions,
+}
+
+/// Outcome of moving a module's current generation to old.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteResult {
+    /// No current generation is loaded.
+    NotLoaded,
+    /// An old generation already occupies the slot and must be purged first.
+    OldOccupied,
+    /// The complete current generation moved to old.
+    Deleted,
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +630,7 @@ impl CodeServer {
             module,
             info,
             source_path,
+            nif: None,
             generation,
         });
         Ok(StagedModuleToken {
@@ -629,6 +687,7 @@ impl CodeServer {
                 entry.old = entry.curr.take();
                 entry.info_old = entry.info.take();
                 entry.source_path_old = entry.source_path.take();
+                entry.nif_old = entry.nif.take();
                 LoadResult::Upgraded
             } else {
                 LoadResult::Loaded
@@ -638,6 +697,7 @@ impl CodeServer {
             entry.curr = Some(candidate.module);
             entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
+            entry.nif = candidate.nif;
             (result, interception_module, attributes)
         };
 
@@ -781,6 +841,126 @@ impl CodeServer {
         }
     }
 
+    /// Attach a linked module-keyed Rustler registration to the exact calling
+    /// code generation.
+    ///
+    /// OTP implements `load_nif/2` as an instruction because the caller's
+    /// program counter identifies current, old, or the `on_load` candidate.
+    /// DREAM uses `DreamModule` object identity for the same purpose. The
+    /// immutable registration inventory only declares availability; this
+    /// per-code-server state records whether one VM loaded it.
+    pub fn load_module_nif(&mut self, caller: &DreamModule) -> ModuleNifLoadResult {
+        use crate::nif_interception::{module_has_owned_native_bifs, module_interception};
+
+        let module = caller.name.atom().as_str();
+        let Some(interception) = module_interception(module) else {
+            return ModuleNifLoadResult::NotIntercepted;
+        };
+        if !module_has_owned_native_bifs(interception) {
+            return ModuleNifLoadResult::UnsupportedNoOwnedFunctions;
+        }
+
+        let Some(entry) = self.modules.get_mut(caller.name.atom()) else {
+            return ModuleNifLoadResult::UnknownGeneration;
+        };
+
+        if entry
+            .old
+            .as_deref()
+            .is_some_and(|old| std::ptr::eq(old, caller))
+        {
+            return ModuleNifLoadResult::OldCode;
+        }
+
+        let caller_is_pending = entry
+            .pending
+            .as_ref()
+            .is_some_and(|pending| std::ptr::eq(pending.module.as_ref(), caller));
+        let caller_is_current = entry
+            .curr
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, caller));
+        if !caller_is_pending && !caller_is_current {
+            return ModuleNifLoadResult::UnknownGeneration;
+        }
+
+        // While an on_load candidate exists, OTP targets that candidate even
+        // if the direct instruction happened to run from the current code.
+        // Caller identity still rejects old/foreign code; module on_load state
+        // selects `this_mi` (`erl_nif.c::erts_load_nif`).
+        if let Some(pending) = entry.pending.as_mut() {
+            let predecessor_has_nif = if entry.curr.is_some() {
+                entry.nif.is_some()
+            } else {
+                entry.nif_old.is_some()
+            };
+            if pending.nif.is_some() {
+                return ModuleNifLoadResult::Reload;
+            }
+            if predecessor_has_nif {
+                return ModuleNifLoadResult::Upgrade;
+            }
+            pending.nif = Some(LoadedModuleNif);
+            return ModuleNifLoadResult::Loaded;
+        }
+
+        if caller_is_current {
+            if entry.nif.is_some() {
+                return ModuleNifLoadResult::Reload;
+            }
+            if entry.nif_old.is_some() {
+                return ModuleNifLoadResult::Upgrade;
+            }
+            entry.nif = Some(LoadedModuleNif);
+            return ModuleNifLoadResult::Loaded;
+        }
+
+        // A pending caller cannot reach this branch because its slot was
+        // observed above; keep the fallback loud if a transition invariant is
+        // ever broken.
+        ModuleNifLoadResult::UnknownGeneration
+    }
+
+    /// Move the complete current generation to old without installing a
+    /// replacement.
+    ///
+    /// Pending candidates are independent and remain staged. Callers map the
+    /// typed outcome to `code:delete/1` or raw `erlang:delete_module/1` terms.
+    pub fn delete_current(&mut self, name: &Atom) -> DeleteResult {
+        let Some(entry) = self.modules.get_mut(name) else {
+            return DeleteResult::NotLoaded;
+        };
+        if entry.old.is_some() {
+            return DeleteResult::OldOccupied;
+        }
+        if entry.curr.is_none() {
+            return DeleteResult::NotLoaded;
+        }
+        entry.old = entry.curr.take();
+        entry.info_old = entry.info.take();
+        entry.source_path_old = entry.source_path.take();
+        entry.nif_old = entry.nif.take();
+        DeleteResult::Deleted
+    }
+
+    /// Discard an immediately committed generation after a failed legacy
+    /// `on_load`, restoring the complete old generation when one exists.
+    pub(crate) fn discard_failed_current(&mut self, name: &Atom) {
+        let Some(entry) = self.modules.get_mut(name) else {
+            return;
+        };
+        entry.curr = None;
+        entry.info = None;
+        entry.source_path = None;
+        entry.nif = None;
+        if entry.old.is_some() {
+            entry.curr = entry.old.take();
+            entry.info = entry.info_old.take();
+            entry.source_path = entry.source_path_old.take();
+            entry.nif = entry.nif_old.take();
+        }
+    }
+
     /// Reverse the most recent [`LoadResult::Upgraded`] swap: re-promote `old`
     /// back to `curr`, discarding the current generation.
     ///
@@ -818,6 +998,7 @@ impl CodeServer {
         entry.curr = entry.old.take();
         entry.info = entry.info_old.take();
         entry.source_path = entry.source_path_old.take();
+        entry.nif = entry.nif_old.take();
         RollbackResult::RolledBack
     }
 
@@ -1128,13 +1309,6 @@ impl CodeServer {
         }
     }
 
-    /// Mutable access to a module entry by name.
-    ///
-    /// Used by the legacy immediate-load `on_load` rollback path.
-    pub fn entry_mut(&mut self, name: &Atom) -> Option<&mut ModuleEntry> {
-        self.modules.get_mut(name)
-    }
-
     /// Iterator over all registered module entries.
     pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleEntry)> {
         self.modules.iter()
@@ -1213,6 +1387,7 @@ impl CodeServer {
             entry.old = None;
             entry.info_old = None;
             entry.source_path_old = None;
+            entry.nif_old = None;
         }
     }
 }
@@ -1586,10 +1761,7 @@ mod tests {
 
         // Registry shape after code:delete/1: the complete current
         // generation becomes old and the current slot is empty.
-        let entry = cs.entry_mut(&name).expect("loaded module has an entry");
-        entry.old = entry.curr.take();
-        entry.info_old = entry.info.take();
-        entry.source_path_old = entry.source_path.take();
+        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
         assert!(
             cs.can_load(&name),
             "delete leaves room for replacement code"
@@ -1747,9 +1919,7 @@ mod tests {
         let name = make_atom("m");
         let (dm, repr) = make_module("m");
         cs.load_module(dm, repr);
-        let entry = cs.entry_mut(&name).unwrap();
-        entry.old = entry.curr.take();
-        entry.info_old = entry.info.take();
+        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
         assert!(cs.can_load(&name), "empty current slot can be reloaded");
     }
 

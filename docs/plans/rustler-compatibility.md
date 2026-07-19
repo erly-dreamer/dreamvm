@@ -71,8 +71,14 @@ evidence attached to every Rustler row.
 
 - [x] Intercept linked function-bearing `load_nif` modules by BEAM module when
   a curated basename interception does not apply.
-- [ ] Define pending, current, and old native module generations and their
+- [x] Define pending, current, and old native module generations and their
   ownership across initial load, repeat load, replacement, delete, and purge.
+- [x] Bind linked functions to the exact calling `DreamModule` generation,
+  reject `apply` and same-name foreign module objects, and validate both the
+  BEAM module and linked Rust owner without widening interception globally.
+- [x] Preserve loaded state across commit, abort, delete, purge, legacy
+  `on_load` rollback, and two independent `CodeServer` instances, with
+  OTP-compatible `reload`, `upgrade`, `old_code`, and `bad_lib` results.
 - [ ] Stage linked functions, loaded state, and candidate resource types in one
   transaction; commit on a successful callback and roll back on `false`, panic,
   or error without publishing a partial generation.

@@ -312,7 +312,7 @@ pub fn by_module(module: &str) -> Option<&'static NifInterception> {
 /// (`validate_function_coverage`): the module's functions are the `#[bif]`s the
 /// shim's `#[nif]` lowering compiled into this DREAM build, discovered from the
 /// linked [`BifDeclaration`](dreamvm_error::BifDeclaration) inventory at load
-/// time (see [`module_has_native_bifs`]) rather than enumerated here.
+/// time (see [`module_has_owned_native_bifs`]) rather than enumerated here.
 ///
 /// ## Trust model (this is a trust-boundary decision)
 ///
@@ -351,13 +351,18 @@ pub fn module_interception(module: &str) -> Option<&'static ModuleNifInterceptio
     inventory::iter::<ModuleNifInterception>().find(|i| i.module == module)
 }
 
-/// Whether any linked `#[bif]` is registered under `module`.
+/// Whether the declaring crate linked at least one `#[bif]` under the
+/// intercepted module.
 ///
 /// The narrow trigger for a module-keyed `load_nif` fake (see
 /// [`ModuleNifInterception`]): DREAM reports a module's NIF as loaded only when
-/// the module actually has native functions compiled in.
-pub fn module_has_native_bifs(module: &str) -> bool {
-    inventory::iter::<dreamvm_error::BifDeclaration>().any(|decl| decl.module == module)
+/// the exact native implementation that submitted `init!` also supplied a
+/// linked function. A different crate's BIF under the same BEAM module cannot
+/// validate the declaration.
+pub fn module_has_owned_native_bifs(interception: &ModuleNifInterception) -> bool {
+    inventory::iter::<dreamvm_error::BifDeclaration>().any(|decl| {
+        decl.module == interception.module && decl.native_impl == interception.native_impl
+    })
 }
 
 /// An invalid link-time interception declaration.
@@ -882,9 +887,16 @@ mod tests {
     fn module_native_bif_probe_has_no_false_positive() {
         // A module name no linked #[bif] could carry -> the narrow trigger stays
         // shut, so a bare `init!` with no `#[nif]` never gets a faked load.
-        assert!(!module_has_native_bifs(
-            "Elixir.Definitely.Not.A.Native.Module.XYZ"
-        ));
+        static MISSING: ModuleNifInterception = ModuleNifInterception {
+            module: "Elixir.Definitely.Not.A.Native.Module.XYZ",
+            native_impl: "missing-native",
+            verified_against: VerifiedAgainst {
+                provenance: "test",
+                min: "0",
+                max: "0",
+            },
+        };
+        assert!(!module_has_owned_native_bifs(&MISSING));
     }
 
     #[test]

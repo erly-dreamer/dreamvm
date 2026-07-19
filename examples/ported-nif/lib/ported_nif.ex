@@ -292,6 +292,17 @@ defmodule PortedNif do
   end
 
   @doc false
+  def load_nif_lifecycle_probe do
+    {
+      normalize_load_nif_error(Native.reload_nif()),
+      normalize_load_nif_error(Native.load_nif_via_apply())
+    }
+  end
+
+  defp normalize_load_nif_error({:error, {reason, text}}), do: {reason, is_list(text)}
+  defp normalize_load_nif_error(other), do: other
+
+  @doc false
   def subbinary_representation_probe do
     parent = :binary.copy(<<0>>, 1024 * 1024)
     subbinary = Native.make_subbinary(parent, 123, 128)

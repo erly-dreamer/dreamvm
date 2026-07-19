@@ -205,7 +205,7 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 | --- | --- | --- |
 | Package/[patch] identity, package `rustler` 0.37.0 | **supported** | `crates/dreamvm-rustler-shim/`; exact-pin compatibility is proven by the checked ported-NIF assembly. |
 | Bounded `#[nif]` / `init!` lowering to `#[bif]` | **partial / design-gated** | Normal semantic argument/return/panic conversion and the supported grammar are checked; load callbacks, dirty term ownership, and broader types remain. |
-| Module-keyed `load_nif` interception without `.so` | **supported** for modules with linked functions | `crates/dreamvm-code-server/src/nif_interception.rs`; resource-only modules and transactional loaded generations remain section 7 work. |
+| Module-keyed `load_nif` interception without `.so` | **supported** for modules with owned linked functions | Loaded state is per VM and exact pending/current/old generation; direct initial load, reload, unsupported upgrade, old-code rejection, apply rejection, abort, delete, rollback, and purge are covered. Resource-only modules, resource registration, and load callbacks remain section 7 work. |
 | Rustler-local ordinary codec paths | **supported** | Checked examples cover application codecs plus primitives, containers, options/results, maps, ranges, paths, truthiness, Erlang options, binaries, and identities. Derives and feature modules remain itemized above. |
 | Safe `Binary<'a>` and `OwnedBinary` paths | **supported except the named subbinary representation caveat** | Direct/iodata input, term/ownership conversion, mutation/resize/release, and safe traits are checked. Checked subbinary is value-correct but copies; the representation probe pins the resulting `referenced_byte_size` difference. Raw/unchecked paths remain declined or absent. |
 | Normal `Term<'call>` arena | **supported for safe ordinary-call shapes** | A `Copy`, invariant handle supports semantic returns, inspection, and list/map/tuple/binary/iodata helpers. Dirty, cross-environment, and thread-transfer shapes are rejected. |
@@ -220,8 +220,8 @@ from similarly shaped DREAM types:
 
 | Evidence | What it proves | What it does not prove |
 | --- | --- | --- |
-| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with exact stock crates and the shim; its three ETF legs cover application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws across both map representations, list/tuple/binary/iodata helpers, `NewBinary` mutation/conversion/zero length, inspection, panics, scheduling, and direct terms. Named-map and iterator output normalize only unspecified map visitation order; tagged shape and untagged declaration-order selection remain exact. | General Env constructors, cross-environment/dirty terms, resources, callbacks, raw APIs, or Cargo feature parity. |
-| `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui}.rs` | External-facade compile behavior for macro grammar, semantic normal conversion including ordinary nested codecs/helpers, lifetime/thread/cross-call exclusion, dirty terms, malformed options, and loud init rejection. | Load transactions, resources, and unshipped generated/feature families. |
+| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with exact stock crates and the shim; its three ETF value legs cover application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws across both map representations, list/tuple/binary/iodata helpers, `NewBinary` mutation/conversion/zero length, inspection, panics, scheduling, and direct terms. A stock-Rustler/DREAM-shim lifecycle leg additionally compares direct repeated load (`reload` with string text) and applied load (`bad_lib` with string text). Named-map and iterator output normalize only unspecified map visitation order; tagged shape and untagged declaration-order selection remain exact. | General Env constructors, cross-environment/dirty terms, resources, callbacks, raw APIs, or Cargo feature parity. |
+| `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui}.rs` | External-facade compile behavior for macro grammar, semantic normal conversion including ordinary nested codecs/helpers, lifetime/thread/cross-call exclusion, dirty terms, malformed options, and loud init rejection. | Runtime load lifecycle, resources, and unshipped generated/feature families. |
 | `crates/dreamvm-rustler-shim/tests/smoke.rs` and shim unit tests | Generated module/name/arity/cost metadata, one Env-pole selection and root promotion, exact normal semantic outcomes and Latin-1 limits, dirty no-op/fallible composition, and helper units. | Stock compatibility unless the same case also appears in the ETF oracle. |
 | `crates/dreamvm-interp/src/lib.rs` test `rustler_consume_timeslice_charges_the_live_process_budget` | Production Env-registration dispatch; descriptor-plus-body ownership; 100%, 90+10, four 25%, 1%, low/high clamp, and fallible normal paths against one live process budget. | A stock differential for every sequence; the current stock corpus directly checks only normal and dirty 100%. |
 
@@ -629,10 +629,10 @@ crate by definition has Rust source.
 The dependency structure is: section 5's call arena, Rustler-local value layer,
 and generated normal conversion seam have landed. Ordinary codec/helper
 families have also landed. The seam unlocks derives (section 6), feature
-families, and the codec face of resources
-(section 7). Transactional load/resource work is
-otherwise a separate large track. `OwnedEnv` is a certification and migration
-item, not an implementation step.
+families, and the codec face of resources (section 7). The exact-generation
+linked-function load lifecycle has also landed; transactional resource
+registration and callbacks remain a separate large track. `OwnedEnv` is a
+certification and migration item, not an implementation step.
 
 1. **Immediate correctness and census (landed):** dirty scheduling composes
    with the fallible-return fold, the public macro grammar rejects unsupported
@@ -647,9 +647,10 @@ item, not an implementation step.
 3. **Derives (landed)** (section 6): all five product derives and all three
    enum derives compile through the shim, with their exact shapes and edge
    behavior in the three-leg oracle.
-4. **Transactional load and resources** (section 7): design and land the
-   per-attempt transaction plus faithful identity, lifecycle, monitor, and
-   callback semantics. Its codec face consumes section 5.
+4. **Transactional resources and callbacks** (section 7): extend the landed
+   per-generation load state with per-attempt resource registration, then add
+   faithful resource identity, lifecycle, monitor, and callback semantics. Its
+   codec face consumes section 5.
 5. **Certification:** every matrix row reaches a terminal classification.
    Compile-reject the `OwnedEnv` family with the section 8 migration, and keep
    the same-source stock-BEAM/DREAM oracle as the support proof.

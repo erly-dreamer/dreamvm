@@ -198,24 +198,10 @@ impl PurgerState {
         match &result {
             OnLoadResult::Ok => {}
             OnLoadResult::Fail(_) => {
-                // Rollback: discard the failed curr. If old exists, restore it
-                // to curr so the previous version stays callable.
-                //
-                // OTP: `code_server.erl:1360` -- on Keep=false the old version
-                // stays current; `module_info/0` must reflect the old version.
-                if let Some(entry) = code_server.entry_mut(module_name) {
-                    entry.curr = None;
-                    entry.info = None;
-                    entry.source_path = None;
-                    if entry.old.is_some() {
-                        // Restore old -> curr. The module remains callable.
-                        entry.curr = entry.old.take();
-                        // Restore durable metadata and the source path for the
-                        // old (now current) generation.
-                        entry.info = entry.info_old.take();
-                        entry.source_path = entry.source_path_old.take();
-                    }
-                }
+                // OTP: `code_server.erl:1360` -- on Keep=false the complete
+                // old generation stays current. Keep code, metadata, filename,
+                // and module-keyed NIF state in one registry transition.
+                code_server.discard_failed_current(module_name);
             }
         }
         result

@@ -4,10 +4,21 @@ defmodule PortedNif.Native do
   @vsn "0.1.0"
 
   def load_nif do
+    :erlang.load_nif(nif_path(), 0)
+  end
+
+  def reload_nif do
+    :erlang.load_nif(nif_path(), 0)
+  end
+
+  def load_nif_via_apply do
+    apply(:erlang, :load_nif, [nif_path(), 0])
+  end
+
+  defp nif_path do
     :ported_nif
     |> :code.priv_dir()
     |> :filename.join(~c"libported_nif")
-    |> :erlang.load_nif(0)
   end
 
   def checksum(_binary), do: :erlang.nif_error(:nif_not_loaded)

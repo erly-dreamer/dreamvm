@@ -6316,8 +6316,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //   - old slot occupied  -> `false` (must purge first)
         //   - curr exists, old free -> promote curr->old, curr=None; `true`
         //
-        // The registry does not have a standalone `delete` operation; we
-        // implement it by directly manipulating the entry via `entry_mut`.
         ("delete", 1) => {
             let Some(m) = module_atom(&args[0]) else {
                 // `code.erl:702` head-guards `is_atom(Mod)` -> function_clause.
@@ -6326,20 +6324,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
-            let result = match server.entry_mut(&m) {
-                None => false, // module not loaded
-                Some(entry) => match (&entry.curr, &entry.old) {
-                    (None, _) => false,          // not currently loaded (only old present)
-                    (Some(_), Some(_)) => false, // old slot occupied, must purge first
-                    (Some(_), None) => {
-                        // Promote curr -> old; curr becomes None.
-                        entry.old = entry.curr.take();
-                        entry.info_old = entry.info.take();
-                        entry.source_path_old = entry.source_path.take();
-                        true
-                    }
-                },
-            };
+            let result = matches!(
+                server.delete_current(&m),
+                dreamvm_code_server::DeleteResult::Deleted
+            );
             drop(server_guard);
             // The module's current code is gone: drop it from the dispatch table
             // too, so the next external call misses and the auto-load hook
@@ -7716,12 +7704,12 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
 struct RuntimeBifCaller<'a> {
     pid: &'a erly_symbols::Pid,
     current_slot_reductions: u64,
-    /// The module whose code is currently executing this call, if known. The
-    /// `load_nif/2` handler uses it to answer the drop-in `rustler` shim's
-    /// module-keyed interception (the shim's `init!` registers only the module,
-    /// with no `.so` basename). `None` in the rare paths that lack a current
-    /// module (constructed / test entry points).
-    module: Option<&'a str>,
+    /// Exact module generation executing a direct external call instruction.
+    ///
+    /// `load_nif/2` needs code-object identity, not only the module name, to
+    /// distinguish pending, current, and old generations. Dynamic apply paths
+    /// deliberately pass `None`, matching OTP's rejecting BIF stub.
+    direct_module: Option<&'a DreamModule>,
 }
 
 /// A scheduler-state intercept's value plus any work it performed beyond the
@@ -7817,12 +7805,18 @@ fn dispatch_runtime_bif(
             });
         }
     }
-    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver, caller.module).map(
-        |result| RuntimeBifDispatch {
-            result,
-            extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
-        },
+    dispatch_erlang_runtime_bif(
+        func_name,
+        arity,
+        args,
+        ctx,
+        bif_resolver,
+        caller.direct_module,
     )
+    .map(|result| RuntimeBifDispatch {
+        result,
+        extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+    })
 }
 
 /// Fixed work hidden by an Erlang wrapper that DREAM intercepts directly.
@@ -7851,7 +7845,7 @@ fn dispatch_erlang_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    caller_module: Option<&str>,
+    direct_caller: Option<&DreamModule>,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7862,7 +7856,7 @@ fn dispatch_erlang_runtime_bif(
         args,
         ctx,
         bif_resolver,
-        caller_module,
+        direct_caller,
     ) {
         return Some(r);
     }
@@ -9772,9 +9766,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
             // Interp-level intercepts win over BIF / module dispatch, matching
-            // the `op_call_ext` (and `apply/3`) MFA precedence so a process BIF
-            // applied dynamically as `fun M:F/A` dispatches identically to a
-            // direct call (ADR 0008). These were unreachable on this path
+            // the `op_call_ext` (and `apply/3`) MFA precedence for ordinary
+            // process BIFs. `load_nif/2` is the intentional exception: OTP's
+            // direct instruction has generation identity, while this dynamic
+            // route reaches its rejecting `bad_lib` BIF stub. These intercepts
+            // were unreachable on this path
             // before: an external `fun erlang:erase/1` / `fun erlang:get/1`
             // dispatched through a native HO BIF (`lists:foreach`, `lists:map`)
             // fell into the native-BIF arm below and raised
@@ -9820,7 +9816,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         pid: self.pid.inner(),
                         current_slot_reductions: (P::SLOT_BUDGET as i64 - self.fcalls as i64).max(0)
                             as u64,
-                        module: self.module.as_ref().map(|m| m.name.atom().as_str()),
+                        // An external fun / apply reaches the ordinary BIF stub,
+                        // not OTP's generation-aware load_nif instruction.
+                        direct_module: None,
                     },
                 )
             {
@@ -17989,8 +17987,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
         let caller_pid = self.process.pid.inner().clone();
         // Borrows `self.cur_module` disjointly from the `self.proc_ctx` borrow
-        // below; the load_nif handler keys the drop-in shim's interception on it.
-        let caller_module = self.cur_module.name.atom().as_str();
+        // below; load_nif keys lifecycle state on this exact code object.
+        let caller_module = self.cur_module.as_ref();
         let rt_dispatch = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_runtime_bif(
                 module_name,
@@ -18003,7 +18001,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     pid: &caller_pid,
                     current_slot_reductions: (P::SLOT_BUDGET as i64 - self.process.fcalls as i64)
                         .max(0) as u64,
-                    module: Some(caller_module),
+                    direct_module: Some(caller_module),
                 },
             )
         })?;

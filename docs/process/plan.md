@@ -21,9 +21,9 @@ Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
 Finish the high-level Rustler 0.37 source shim so unchanged native code can be
 tested on stock Rustler and DREAM. Work proceeds through the remaining safe
-codec/helper tail, generation-aware load transactions, resource identity and
-callbacks, monitors, realistic ports, and a complete same-source differential
-ledger. The general C NIF ABI, handleless environments and arbitrary-thread
+codec/helper tail, transactional resource identity and callbacks, monitors,
+realistic ports, and a complete same-source differential ledger. The general C
+NIF ABI, handleless environments and arbitrary-thread
 send, and retrofitted cancellation into unmodified dirty bodies remain
 permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative

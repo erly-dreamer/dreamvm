@@ -19,7 +19,10 @@ observations):
    DREAM executable through the `rustler` compatibility shim.
 
 All three produce byte-identical corpus ETF. This proves the source exercised
-here, not compatibility with every Rustler API.
+here, not compatibility with every Rustler API. A separate stock-Rustler versus
+DREAM-shim lifecycle probe repeats `load_nif/2` directly and through `apply/3`,
+checking the `reload` and `bad_lib` reason/string shapes without imposing the
+module-keyed shim lifecycle on the hand-written basename interception.
 
 The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
 uses this fixture as the Rustler door and explains when to keep the shim path
