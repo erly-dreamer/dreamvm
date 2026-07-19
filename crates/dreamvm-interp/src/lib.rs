@@ -14616,7 +14616,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Runtime shape: read `x_regs[0..arity]` as args, dispatch the BIF,
     /// write the result to `x_regs[0]`, and tail-return -- the same shape
-    /// `op_call_ext_only` produces for a registered BIF.
+    /// `op_call_ext_only` produces for a registered BIF. Stateless handles
+    /// keep the ordinary `BifTable` path. Resolver sentinels are decoded back
+    /// to their `ProcessBifTable` slot so Env-holding Rustler NIFs never enter
+    /// the stateless dispatcher.
     fn op_nif_start_bif_intercept(
         &mut self,
         bif: BifRef,
@@ -14628,7 +14631,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arg_count)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        let dispatch_result = self.dispatch_bif(bif, &args);
+        let dispatch_result = if let Some(idx) = self.bif_table.process_bif_index(bif) {
+            let Some(ctx) = self.proc_ctx.as_mut() else {
+                return Err(InterpError::UnsupportedInstruction {
+                    opcode: 0,
+                    name: "nif_start_process_bif_without_context",
+                });
+            };
+            discard_pending_pdict_writes(self.process, ctx);
+            let outcome = with_caught_dispatch(|| {
+                dispatch_process_bif_with_args(idx, self.process, ctx, &args)
+            });
+            self.process
+                .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+            if matches!(&outcome, NativeOutcome::Return(_)) {
+                drain_pending_pdict_writes(self.process, ctx);
+                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+            } else {
+                discard_pending_pdict_writes(self.process, ctx);
+            }
+            outcome
+        } else {
+            self.dispatch_bif(bif, &args)
+        };
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;
@@ -32874,6 +32899,181 @@ mod tests {
         };
         assert!(matches!(
             error.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "negative_percent"
+        ));
+    }
+
+    /// A local BEAM call into a Rustler NIF stub reaches the function's
+    /// `nif_start` marker instead of the shared external-MFA funnel. Lowering
+    /// stores the Env registration as a process-BIF sentinel in that marker;
+    /// the opcode must decode it back to the process-table slot rather than
+    /// passing it to stateless `BifTable::dispatch` (which rejects sentinels).
+    /// The committed fixture is generated against the mise-pinned OTP with
+    /// `mise exec -- erlc +deterministic -o crates/dreamvm-interp/tests/fixtures
+    /// crates/dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.erl`.
+    #[test]
+    fn local_nif_start_dispatches_rustler_env_pole_from_real_beam() {
+        use std::sync::Arc;
+
+        use dreamvm_ir::FunctionIr;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut bif_table = BifTable::new();
+        bif_table.extend_process_bif_resolver();
+        let process_bif_table = ProcessBifTable::new();
+
+        let bytes = include_bytes!("../tests/fixtures/dreamvm_rustler_timeslice_test.beam");
+        let module = load_module(bytes, &atom_table, &bif_table);
+        let sentinel = module
+            .instructions
+            .iter()
+            .find_map(|instruction| match instruction {
+                Instruction::NifStartBifIntercept { bif, arity: 1 } => Some(*bif),
+                _ => None,
+            })
+            .expect("the real NIF stub must lower to NifStartBifIntercept");
+        let process_idx = bif_table
+            .process_bif_index(sentinel)
+            .expect("the intercept must carry a process-BIF sentinel");
+        assert_eq!(
+            process_bif_table.lookup(
+                "dreamvm_rustler_timeslice_test",
+                "rustler_consume_timeslice",
+                1,
+            ),
+            Some(process_idx),
+            "the sentinel offset must identify the Rustler Env registration"
+        );
+        assert_eq!(
+            process_bif_table.kind(process_idx),
+            Some(ProcessBifKind::Env)
+        );
+        assert_eq!(
+            process_bif_table.cost(process_idx, &[Term::int(1)]),
+            Some(1),
+            "the Rustler Env descriptor must retain its one-reduction base cost"
+        );
+        let fallible_idx = process_bif_table
+            .lookup(
+                "dreamvm_rustler_timeslice_test",
+                "rustler_fallible_consume_timeslice",
+                1,
+            )
+            .expect("fallible Rustler Env registration");
+        assert_eq!(
+            process_bif_table.kind(fallible_idx),
+            Some(ProcessBifKind::Env)
+        );
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let mut process = Process::new(Pid::new(caller));
+        process.x_regs[0] = Term::int(1);
+        let local_consume = atom_table.intern("local_consume").expect("function atom");
+        let function = module
+            .functions
+            .iter()
+            .find(|function: &&FunctionIr| function.name == local_consume && function.arity == 1)
+            .expect("local_consume/1 export");
+        process.ip = module
+            .label_offsets
+            .get(&function.entry)
+            .copied()
+            .expect("local_consume/1 entry label");
+        let starting_reductions = process.fcalls;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("the local Rustler Env NIF call must return without a sentinel panic");
+
+        match result.view() {
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                assert!(matches!(
+                    fields[0].view(),
+                    ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+                ));
+                assert!(matches!(
+                    fields[1].view(),
+                    ReprView::Atom(atom) if atom.atom().as_str() == "false"
+                ));
+            }
+            other => panic!("expected {{ok, false}} from local Env NIF, got {other:?}"),
+        }
+        let minimum_charge = starting_reductions - process.fcalls;
+        assert!(
+            minimum_charge >= 41,
+            "the local path must charge the one-reduction descriptor plus Rustler's clamped \
+             one-percent body charge; charged {minimum_charge}"
+        );
+
+        process.fcalls = LatencyPolicy::SLOT_BUDGET;
+        process.ip = module
+            .label_offsets
+            .get(&function.entry)
+            .copied()
+            .expect("local_consume/1 entry label");
+        process.call_stack.clear();
+        process.x_regs[0] = Term::int(100);
+        let full_result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("the full-timeslice local Rustler NIF call must return");
+        assert!(matches!(
+            full_result.view(),
+            ReprView::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(
+                        fields[1].view(),
+                        ReprView::Atom(atom) if atom.atom().as_str() == "true"
+                    )
+        ));
+        let full_charge = LatencyPolicy::SLOT_BUDGET - process.fcalls;
+        assert_eq!(
+            full_charge - minimum_charge,
+            3_960,
+            "the identical BEAM wrapper must expose Rustler's 4,000 vs 40 body charge delta"
+        );
+
+        let local_fallible = atom_table
+            .intern("local_fallible_consume")
+            .expect("fallible wrapper atom");
+        let fallible_function = module
+            .functions
+            .iter()
+            .find(|function: &&FunctionIr| function.name == local_fallible && function.arity == 1)
+            .expect("local_fallible_consume/1 export");
+        process.fcalls = LatencyPolicy::SLOT_BUDGET;
+        process.ip = module
+            .label_offsets
+            .get(&fallible_function.entry)
+            .copied()
+            .expect("local_fallible_consume/1 entry label");
+        process.call_stack.clear();
+        process.x_regs[0] = Term::int(-1);
+        let error = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect_err("the fallible local Rustler Env NIF must raise");
+        let InterpError::Exception(exception) = error else {
+            panic!("expected Rustler exception from fallible local NIF, got {error:?}");
+        };
+        assert!(matches!(
+            exception.value.view(),
             ReprView::Atom(atom) if atom.atom().as_str() == "negative_percent"
         ));
     }

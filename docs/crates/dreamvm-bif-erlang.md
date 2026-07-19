@@ -54,8 +54,10 @@ require that MFA to resolve before admitting artifact atoms in another VM.
 Process-aware entries use a separate table because the ordinary `BifFn`
 signature cannot carry mutable scheduler state. Resolver sentinels let IR
 lowering recognize those MFAs without making them callable through the
-stateless table. Attempting to dispatch such a sentinel through `BifTable` is
-an invariant violation.
+stateless table. `BifTable::process_bif_index` is the narrow inverse for an
+instruction that stores the generic handle shape: it accepts only a canonical
+resolver sentinel and returns its `ProcessBifTable` slot. Attempting to dispatch
+such a sentinel through `BifTable` remains an invariant violation.
 
 Every path returns `NativeOutcome`: a value, an exception, a trap, or a
 mailbox wait. User-supplied bad arguments become BEAM exceptions. Panics are

@@ -136,6 +136,9 @@ evidence attached to every Rustler row.
 
 - [x] Specify and implement a per-VM resource-type registry keyed by module
   generation and registered name, with immutable published inventory.
+- [x] Route local `nif_start` process-BIF sentinels through the live process/Env
+  table without changing the IR shape, pinned by a real Rustler Env-pole BEAM
+  fixture.
 - [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
   identity with exact VM, module-generation, and type leases.
 - [ ] Prove rollback, duplicate registration, stale and cross-VM rejection,

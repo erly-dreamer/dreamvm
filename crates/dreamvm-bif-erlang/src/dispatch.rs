@@ -723,6 +723,22 @@ impl BifTable {
         }
     }
 
+    /// Return the process-table slot encoded by a resolver sentinel.
+    ///
+    /// Process-aware MFAs use [`BifRef`] only as a lowering-time carrier; the
+    /// offset is not a stateless dispatch-table index. Execution engines use
+    /// this inverse when an instruction stores the generic handle shape but
+    /// still needs to route the call through `ProcessBifTable`.
+    ///
+    /// Returns `None` for stateless handles and for values outside the
+    /// resolver's canonical process-symbol range.
+    #[doc(hidden)]
+    pub fn process_bif_index(&self, bif: BifRef) -> Option<usize> {
+        let offset = bif.index().checked_sub(PROCESS_BIF_SENTINEL_BASE)? as usize;
+        self.process_symbols.get(offset)?;
+        Some(offset)
+    }
+
     /// Dispatch a BIF call by [`BifRef`].
     ///
     /// Retrieves the entry and invokes the BIF body shim with `args`. The
@@ -1089,6 +1105,23 @@ mod tests {
 
         let past_end = BifRef::new(PROCESS_BIF_SENTINEL_BASE + table.process_symbols.len() as u32);
         assert!(table.symbolize_bif(past_end).is_none());
+    }
+
+    #[test]
+    fn process_bif_sentinel_decodes_only_canonical_process_slots() {
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+
+        let static_bif = table.lookup("erlang", "+", 2).expect("registered BIF");
+        assert_eq!(table.process_bif_index(static_bif), None);
+
+        for offset in 0..table.process_symbols.len() {
+            let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
+            assert_eq!(table.process_bif_index(sentinel), Some(offset));
+        }
+
+        let past_end = BifRef::new(PROCESS_BIF_SENTINEL_BASE + table.process_symbols.len() as u32);
+        assert_eq!(table.process_bif_index(past_end), None);
     }
 
     // -----------------------------------------------------------------------

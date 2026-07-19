@@ -138,6 +138,13 @@ Every dispatch site that can invoke the same MFA must preserve the same
 precedence. This includes direct external calls, tail calls, dynamic apply,
 external funs, and higher-order BIF callbacks.
 
+A module-local call into a function declared by `-nifs([...])` does not pass
+through external-MFA resolution. Lowering replaces that function's `nif_start`
+marker with a local intercept. The intercept preserves the registration pole:
+ordinary handles dispatch through `BifTable`, while resolver sentinels decode
+to their `ProcessBifTable` slot so Env-holding Rustler NIFs receive the live
+process context instead of entering the stateless dispatcher.
+
 ### Code loading and invalidation
 
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
