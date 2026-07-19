@@ -665,6 +665,20 @@ mod tests {
                 .expect("test reference")
         }
 
+        fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+            let id = match name.as_str() {
+                "registered" => 70,
+                "dead_registered" => 71,
+                _ => return None,
+            };
+            Some(erly_symbols::Pid::new(
+                erly_symbols::Atom::known("dream@localhost"),
+                id,
+                0,
+                0,
+            ))
+        }
+
         fn intern_atom_latin1(&self, _bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
             panic!("the codec test process does not expose atom interning")
         }
@@ -674,11 +688,11 @@ mod tests {
         }
 
         fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
-            Some(pid.clone())
+            (pid.node().as_str() != "remote@invalid").then(|| pid.clone())
         }
 
-        fn is_process_alive(&self, _pid: &erly_symbols::Pid) -> bool {
-            panic!("the codec test process does not expose liveness")
+        fn is_process_alive(&self, pid: &erly_symbols::Pid) -> bool {
+            pid.id() != 71
         }
     }
 
@@ -910,6 +924,52 @@ mod tests {
             assert_eq!(Term::from(in_env), *made);
             assert!(made.is_ref());
             assert_ne!(Term::from(made), Term::from(env.make_ref()));
+        });
+    }
+
+    #[test]
+    fn whereis_pid_matches_rustlers_direct_and_registered_name_edges() {
+        with_process_env(|env| {
+            let node = erly_symbols::Atom::known("dream@localhost");
+            let live = LocalPid(erly_symbols::Pid::new(node.clone(), 70, 0, 0));
+            let dead = LocalPid(erly_symbols::Pid::new(node.clone(), 71, 0, 0));
+
+            assert_eq!(env.whereis_pid(live.clone()), Some(live));
+            assert_eq!(env.whereis_pid(dead.clone()), Some(dead));
+            assert_eq!(
+                env.whereis_pid(Atom::from_name("registered").unwrap()),
+                Some(LocalPid(erly_symbols::Pid::new(node.clone(), 70, 0, 0)))
+            );
+            assert_eq!(
+                env.whereis_pid(Atom::from_name("dead_registered").unwrap()),
+                None
+            );
+            assert_eq!(
+                env.whereis_pid(Atom::from_name("unregistered").unwrap()),
+                None
+            );
+            assert_eq!(env.whereis_pid(42_i64), None);
+
+            let port = root(
+                env,
+                RawTerm::port(dreamvm_term::Port::new(erly_symbols::Port::new(
+                    node.clone(),
+                    9,
+                    0,
+                ))),
+            );
+            assert_eq!(env.whereis_pid(port), None);
+
+            let remote = root(
+                env,
+                RawTerm::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+                    erly_symbols::Atom::known("remote@invalid"),
+                    0,
+                    0,
+                    0,
+                ))),
+            );
+            assert!(panic::catch_unwind(AssertUnwindSafe(|| env.whereis_pid(remote))).is_err());
         });
     }
 

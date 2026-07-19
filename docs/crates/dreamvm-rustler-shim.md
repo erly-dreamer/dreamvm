@@ -225,7 +225,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   reference creation, not a caller pid. Ordinary-only support is DREAM's
   current staging boundary. Initialization already has a private term arena
   and needs a narrow reference-mint capability; dirty calls need both that
-  capability and a term arena.
+  capability and a term arena. Ordinary `Env::whereis_pid` also reuses the
+  existing node-global process registry, canonical-local-pid check, and live
+  process observation. Direct local pids are returned without a liveness
+  check; atoms resolve only live processes; missing/dead names, direct port
+  terms, atoms registered to live local ports, and other shapes return `None`.
+  Rustler's direct remote-pid path
+  unwraps failed `LocalPid` decoding and therefore raises `nif_panicked`; the
+  shim preserves and differentially checks that surprising edge.
   `LocalPid` has exact equality and ordering, but is `Clone`
   rather than upstream's `Copy` because DREAM owns its canonical node atom.
   Its comparator follows OTP `enif_compare_pids`/`pid_common`: serial, process
@@ -240,8 +247,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   helpers consume this same arena. Process/atom operations invoked in a dirty
   or initialization environment fail loudly. `make_ref` also fails loudly
   there under the current staged implementation, rather than implying that
-  upstream needs process identity. General message, ETF, name-lookup, and
-  remaining reference verbs remain unavailable.
+  upstream needs process identity. `whereis_pid` is likewise ordinary-only in
+  the current shim. General message, ETF, and remaining reference verbs remain
+  unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -258,7 +266,7 @@ proof, not a forced mapping):
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
-  fresh reference creation, and `error_tuple`; `send`, `whereis_pid`, and
+  fresh reference creation, process-name lookup, and `error_tuple`; `send` and
   `binary_to_term` still require their named designs.
 - Cross-VM retained `LocalPid` identity. Decode, `Env::pid`, liveness,
   ordering, and re-encode are exact within one ordinary call. A linked Rust

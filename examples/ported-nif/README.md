@@ -11,8 +11,8 @@ semantic return and error variants, aliases, bad arguments, decode/body/encode
 panics, a nested direct-Term round trip, and normal/dirty timeslice
 observations). It also checks normal-process Env caller/liveness, remote-pid
 rejection, Latin-1 atom creation and existing-only lookup, atom text conversion,
-`error_tuple`, fresh call-scoped references, and OTP's serial-before-number
-local-pid ordering:
+`error_tuple`, process lookup by direct pid or registered name, fresh call-scoped
+references, and OTP's serial-before-number local-pid ordering:
 
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -86,6 +86,7 @@ The shim path and the hand-written port are different migration choices:
 | `Normal`, `DirtyCpu`, and `DirtyIo` | Keep the Rustler schedule option; repeated options use the final value | Select normal execution or `dirty_cpu` / `dirty_io` scheduling explicitly |
 | `Env<'call>` + `schedule::consume_timeslice` | Keep the first `Env` parameter; normal 100% reports exhaustion and dirty reports `false` | Charge through `EnvOps` in the normal twin; dirty is a no-op |
 | Normal-process `Env`, `Atom`, and `LocalPid` helpers | Keep caller pid/liveness, Latin-1 atom intern/existing lookup, atom text, `error_tuple`, and serial-before-number pid ordering; clone Atom/LocalPid values before consuming helpers when reused on DREAM | Route the same behavior through `EnvOps`; reject remote pids before the body |
+| `Env::whereis_pid` | Pass a local pid or registered process-name atom; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
 | Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
@@ -109,8 +110,9 @@ is not available.
 The fixture exercises the call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
 the same call on dirty work returns `false`. General `Env` term and message
-verbs, and reference verbs beyond `make_ref`, are still unsupported. Normal calls additionally expose the
-caller pid, local-pid liveness, Latin-1 atom helpers, atom text conversion, and
+verbs, and reference verbs beyond `make_ref`, are still unsupported. Normal
+calls additionally expose the caller pid, local-pid liveness,
+registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`; those process operations are not available in dirty or load
 environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
 currently stages it on the ordinary-call VM capability and term arena, so

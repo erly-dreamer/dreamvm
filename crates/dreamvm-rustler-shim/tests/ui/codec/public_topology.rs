@@ -36,6 +36,13 @@ fn binary_into_term<'a>(binary: Binary<'a>) -> rustler::Term<'a> {
     binary.into()
 }
 
+fn whereis_pid_contract<'a>(
+    env: Env<'a>,
+    name_or_pid: rustler::Term<'a>,
+) -> Option<LocalPid> {
+    env.whereis_pid(name_or_pid)
+}
+
 fn generic_aliases<'a, T: Decoder<'a> + Encoder>(
     value: T,
     option: ErlOption<T>,
@@ -77,6 +84,7 @@ fn main() {
     let _ = type_aliases;
     let _ = reference_contract;
     let _ = binary_into_term;
+    let _ = whereis_pid_contract;
     let _ = generic_aliases::<i64>;
     module_paths_compile();
     assert_copy::<Reference<'static>>();

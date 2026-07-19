@@ -34,8 +34,8 @@
 //! [`SchedulerFlags`] values; Rustler's safe root and `types` aliases/module
 //! paths for those shipped items; and the first bounded call-scoped [`Env`]
 //! operations: [`schedule::consume_timeslice`], process identity and liveness,
-//! fresh references, Latin-1 atom creation/lookup, and [`Env::error_tuple`]. [`MapIterator`]
-//! provides call-scoped,
+//! fresh references, registered-process lookup, Latin-1 atom creation/lookup,
+//! and [`Env::error_tuple`]. [`MapIterator`] provides call-scoped,
 //! double-ended map traversal; pair order is not portable between runtimes,
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
 //! documents its own representation and compatibility details. There is no blanket
@@ -260,9 +260,9 @@ impl<'call> Term<'call> {
 /// scheduling capability needed by [`schedule::consume_timeslice`]. The
 /// `#[nif]` macro constructs it for one call; application code cannot construct
 /// or retain one. Fresh reference creation is supported in ordinary process
-/// calls; messaging, process lookup, arbitrary term construction, and the
-/// other Rustler `Env` verbs remain unsupported until their own call-arena
-/// designs land.
+/// calls. Registered-process lookup is also supported for ordinary calls;
+/// messaging, arbitrary term construction, and the other Rustler `Env` verbs
+/// remain unsupported until their own call-arena designs land.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -342,6 +342,36 @@ impl<'call> Env<'call> {
         ))
     }
 
+    /// Resolve a local pid or a registered process name.
+    ///
+    /// This matches Rustler 0.37.4's two-stage behavior: a pid term is decoded
+    /// directly as [`LocalPid`] without checking whether the process is alive;
+    /// an atom is resolved through the VM's process-only name registry and is
+    /// returned only while the selected local process is live. Missing/dead
+    /// names, names registered to ports, and other term shapes return `None`.
+    ///
+    /// Upstream first recognizes any pid term and then unwraps local-pid
+    /// decoding. Consequently, a remote pid panics and becomes
+    /// `error:nif_panicked` at Rustler's NIF boundary rather than returning
+    /// `None`; DREAM preserves that edge. The operation currently requires an
+    /// ordinary process Env. Initialization and dirty support remain open.
+    #[inline]
+    pub fn whereis_pid(self, name_or_pid: impl Encoder) -> Option<LocalPid> {
+        // Acquire this before inspecting the term so every input shape obeys
+        // the same ordinary-process Env boundary. In particular, load and
+        // dirty environments must not turn a non-atom into a silent `None`.
+        let process = self.process_capability();
+        let name_or_pid = name_or_pid.encode(self);
+        if name_or_pid.is_pid() {
+            return Some(name_or_pid.decode().unwrap());
+        }
+
+        let name = name_or_pid.decode::<Atom>().ok()?;
+        let pid = process.whereis(&name.0)?;
+        let pid = process.canonical_local_pid(&pid)?;
+        process.is_process_alive(&pid).then_some(LocalPid(pid))
+    }
+
     /// Build Rustler's conventional `{error, reason}` return tuple.
     #[inline]
     pub fn error_tuple(self, reason: impl Encoder) -> Term<'call> {
@@ -390,6 +420,7 @@ trait TimesliceCapability {
 trait ProcessCapability {
     fn pid(&self) -> erly_symbols::Pid;
     fn make_ref(&self) -> erly_symbols::Ref;
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
     fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
@@ -422,6 +453,11 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
     fn make_ref(&self) -> erly_symbols::Ref {
         self.ops.borrow_mut().make_ref()
+    }
+
+    #[inline]
+    fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid> {
+        self.ops.borrow_mut().whereis(name)
     }
 
     #[inline]
@@ -2076,6 +2112,40 @@ mod tests {
             RawTerm::nil(),
             |env, _load_info| {
                 let _ = env.make_ref();
+                true
+            },
+        ));
+    }
+
+    #[test]
+    fn whereis_pid_is_loudly_gated_in_current_dirty_and_init_environments() {
+        let dirty = std::panic::catch_unwind(|| {
+            __private::with_dirty_env(|env| {
+                let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
+            });
+        });
+        assert!(dirty.is_err());
+
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let _ = env.whereis_pid(Atom::from_name("missing").unwrap());
+                true
+            },
+        ));
+
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let _ = env.whereis_pid(42_i64);
                 true
             },
         ));

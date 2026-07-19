@@ -238,6 +238,14 @@ fn env_atom_helpers<'a>(
     ))
 }
 
+// Rustler accepts any Encoder here. A term keeps the corpus focused on the
+// observable split between direct local pids, registered atoms, and all other
+// BEAM term shapes.
+#[rustler::nif]
+fn whereis_pid<'a>(env: rustler::Env<'a>, name_or_pid: rustler::Term<'a>) -> Option<LocalPid> {
+    env.whereis_pid(name_or_pid)
+}
+
 #[rustler::nif]
 fn local_pid_order(left: LocalPid, right: LocalPid) -> i64 {
     match left.cmp(&right) {

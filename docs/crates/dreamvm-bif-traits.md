@@ -152,8 +152,11 @@ self-identity (`self_pid`, read from the stored `caller`), the yield check
 cross-process verbs `send` / `link` / `unlink` / `monitor` / `demonitor` /
 `send_exit`. The VM-state verbs used by the Rustler normal-process Env also
 include Latin-1 atom intern/existing lookup, canonical-local-pid validation,
-and observed process liveness. They remain capability methods here because the
-shim cannot reach upward into the interpreter's atom or process tables.
+observed process liveness, and process-only registered-name lookup. They remain
+capability methods here because the shim cannot reach upward into the
+interpreter's atom or process tables. Rustler `Env::whereis_pid` composes the
+existing `whereis`, canonical-local-pid, and liveness verbs; it does not add a
+second registry seam.
 
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because

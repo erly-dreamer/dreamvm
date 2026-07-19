@@ -470,9 +470,9 @@ The current subset includes:
   compatibility/minimum markers rather than C-ABI selectors; and
 - a bounded `Env<'call>` surface for `rustler::schedule::consume_timeslice`,
   caller pid/liveness, Latin-1 atom creation and existing-only lookup, atom
-  text conversion, and `error_tuple`, plus `SchedulerFlags` at the crate root
-  and under `schedule` with values `Normal = 0`, `DirtyCpu = 1`, and
-  `DirtyIo = 2`.
+  text conversion, process-name lookup, fresh references, and `error_tuple`,
+  plus `SchedulerFlags` at the crate root and under `schedule` with values
+  `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
 stock-BEAM test as the reference and run the same calls through DREAM. The
@@ -530,6 +530,35 @@ module load callback have no ordinary caller capability; invoking `pid`, atom
 table operations, pid decoding/liveness, or similar process helpers there
 fails loudly.
 
+### Find a local process by name or pid
+
+Use Rustler's `Env::whereis_pid` when one argument may be either a registered
+process name or a local pid:
+
+```rust
+#[rustler::nif]
+fn find_process<'a>(
+    env: rustler::Env<'a>,
+    name_or_pid: rustler::Term<'a>,
+) -> Option<rustler::LocalPid> {
+    env.whereis_pid(name_or_pid)
+}
+```
+
+An atom returns the live local process registered under that name. An absent
+name, a name whose process has exited, a name registered to a port, a port
+term, or another term shape returns `nil`. Passing a local pid returns that pid
+directly, even if the process has already exited; this direct branch validates
+local identity but does not test liveness. Call `LocalPid::is_alive` separately
+when liveness matters.
+
+Rustler 0.37.4 has one surprising edge: it recognizes a remote pid as a pid,
+then unwraps decoding it as `LocalPid`. That panic reaches callers as
+`error:nif_panicked`; DREAM preserves the behavior for source compatibility
+rather than turning it into `nil`. Reject remote pids before this helper when
+they can come from untrusted input. DREAM currently supports this lookup only
+from an ordinary NIF Env; load and dirty environments remain unfinished.
+
 ### Create a reference for a reply tag
 
 A BEAM reference is a convenient unique tag for matching a later reply. In an
@@ -573,12 +602,12 @@ the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
 This is a bounded call-scoped arena, scheduling, atom, and process capability,
-not general `Env` support. `NewBinary`, `MapIterator`, and `make_ref` work in
-normal calls through this arena. `ResourceArc` and the other `Env` message/ETF
-verbs are not supported by the shim today. They are unfinished compatibility
-work. A crate that uses them currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
-implementations and all eight derives above are supported for normal NIF
-signatures.
+not general `Env` support. `NewBinary`, `MapIterator`, `make_ref`, and
+`whereis_pid` work in normal calls through this arena. `ResourceArc` and the
+other `Env` message/ETF verbs are not supported by the shim today. They are
+unfinished compatibility work. A crate that uses them currently needs a
+DREAM-native port. Hand-written `Encoder` and `Decoder` implementations and all
+eight derives above are supported for normal NIF signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

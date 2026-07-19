@@ -161,7 +161,7 @@ part of compatibility, not incidental conveniences.
 | Type or helper group | Upstream source anchor | Current state |
 | --- | --- | --- |
 | `Atom` methods/traits and built-in accessors | `rustler/src/types/atom.rs:10-152,244-288` | **partial / design-gated.** Root codec use, equality/hash, `atoms!`, `to_term`, `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and `Term::atom_to_string` are checked in a normal process call. `Copy` is permanently incompatible with DREAM's owned canonical `Arc<str>` identity; the shim is loudly `Clone`. `Send + Sync`, truthiness, and the full built-in accessor set remain to certify. Raw `as_c_arg` is declined. |
-| `LocalPid` methods/traits and `Env::{pid,is_process_alive}` | `rustler/src/types/local_pid.rs:8-89` | **partial / design-gated.** Within one ordinary call, generated codec echo, local-only decode (remote pid is `BadArg`), caller pid, observed liveness, equality, hash, and OTP's serial-then-number pid ordering are checked. Upstream `Copy` is permanently incompatible with DREAM's owned canonical node identity; the shim is loudly `Clone`. Cross-VM retained-value identity/re-encode remains unproven because the wrapper has no VM-domain token and multiple DREAM VMs can share linked Rust static state. Raw C conversions are declined. |
+| `LocalPid` methods/traits and `Env::{pid,is_process_alive,whereis_pid}` | `rustler/src/types/local_pid.rs:8-89`, `rustler/src/env.rs:134-164` | **partial / design-gated.** Within one ordinary call, generated codec echo, local-only decode (remote pid is `BadArg`), caller pid, observed liveness, equality, hash, OTP's serial-then-number pid ordering, and process-name lookup are checked. `whereis_pid` returns a directly supplied local pid without a liveness check; an atom resolves only a live registered process; missing/dead names, ports, and other terms return `None`. Rustler first recognizes any pid and unwraps local decoding, so a remote pid raises `nif_panicked`; DREAM preserves that source-verified edge. Upstream `Copy` is permanently incompatible with DREAM's owned canonical node identity; the shim is loudly `Clone`. Cross-VM retained-value identity/re-encode remains unproven because the wrapper has no VM-domain token and multiple DREAM VMs can share linked Rust static state. Raw C conversions are declined. |
 | `Reference<'a>` methods/traits and `Env::make_ref` | `rustler/src/types/reference.rs:9-63` | **supported for ordinary calls.** The shim has Rustler 0.37.4's exact call-scoped `Copy` term-wrapper shape, `Deref<Term>`, `From`/`TryFrom`, codecs, `in_env`, and infallible ordinary-call creation. The interpreter mints through the live `EnvOps`, using that VM's canonical local node and the counter shared by DREAM's reference sources; the shim fabricates neither. The three-leg oracle normalizes the fresh runtime-specific value into type, uniqueness, and round-trip observations. Rustler's operation needs an Env, not a caller pid. DREAM currently gates dirty and initialization calls because they lack the narrow mint capability and/or term arena; direct tests keep that staged limitation loud until those environments are wired correctly. |
 | `Term<'a>` core, inspection, list/map/tuple/binary extensions | `rustler/src/term.rs:15-167`, `rustler/src/dynamic.rs:47-118`, and `rustler/src/types/{atom,binary,list,map,tuple}.rs` | **supported for safe ordinary calls.** The call arena, `Term::decode`, inspection, list/map/tuple/binary/iodata helpers, and safe standard traits are covered. Raw `new`/`as_c_arg`, raw `get_erl_type`, numeric hash services, `Send + Sync`, dirty terms, and cross-environment movement are absent or declined at their named boundaries. `Debug`/hash output is implementation-specific; DREAM uses an exact ordering tie-breaker to preserve Rust's `Eq`/`Ord` law. |
 | `TermType` / `dynamic::get_type` / `Term::is_*` | `rustler/src/dynamic.rs:9-118` | **supported.** All upstream variants and predicates are checked, including the default-feature partial-bitstring distinction. |
@@ -176,7 +176,7 @@ part of compatibility, not incidental conveniences.
 
 | Surface | Upstream source anchor | Current state |
 | --- | --- | --- |
-| `Env::{error_tuple, send, whereis_pid, binary_to_term, binary_to_term_trusted}` and `env::SendError` | `rustler/src/env.rs:29-202` | **partial / design-gated.** Only the call lifetime and timeslice capability exist. Trusted ETF decode needs an explicit trust decision; raw `as_c_arg`/unsafe constructors are declined. |
+| `Env::{error_tuple, send, whereis_pid, binary_to_term, binary_to_term_trusted}` and `env::SendError` | `rustler/src/env.rs:29-202` | **partial / design-gated.** `error_tuple` and ordinary-call `whereis_pid` are supported; the latter reuses the VM's process-only registry plus canonical-local and liveness checks and has direct same-source coverage. `send` and ETF conversion remain gated; trusted ETF decode needs an explicit trust decision. Initialization/dirty lookup capability and raw `as_c_arg`/unsafe constructors remain unsupported or declined at their named boundaries. |
 | `schedule::{SchedulerFlags, consume_timeslice}` | `rustler/src/schedule.rs:5-14`; OTP behavior is separately verified in the scope/tests | **Supported.** `SchedulerFlags` has exact root/module topology and values `0/1/2`. `consume_timeslice` has checked normal 100% and dirty 100% observations, first-`Env` arity, and focused charge tests; broader cumulative sequences remain an oracle extension rather than a missing API. Unmodified dirty bodies deliberately remain run-to-completion. |
 | `OwnedEnv`, `SavedTerm` | `rustler/src/env.rs:204-350` | **permanently declined.** Use explicit VM/process handles and `OffHeapTerm`; no handleless process-global VM is introduced. |
 | `thread::{spawn, JobSpawner, ThreadSpawner}` | `rustler/src/thread.rs:7-64` | **permanently declined.** `spawn(env, body)` first captures the call-scoped caller PID, but the spawned worker then creates a handleless `OwnedEnv` and uses arbitrary-thread `send_and_clear`; `JobSpawner` exists to choose that worker. Port work to explicit host/runtime ownership. |
@@ -349,7 +349,7 @@ above is authoritative when a shorthand here could sound broader.
 
 | Rustler API (0.37.4 source) | DREAM substrate | Read |
 | --- | --- | --- |
-| `LocalPid` (`rustler/src/types/local_pid.rs:8-89`) | `erly_symbols::Pid` has `Encode`/`Decode` in `dreamvm-nif` | **Supported call-locally** for codec echo, local-only decode, caller PID, liveness, equality/hash, and OTP's serial-before-number ordering. Upstream `Copy` is a permanent representation boundary; the shim is `Clone`. Cross-VM retained-value re-encode needs a VM-domain token, and `Env::whereis_pid` remains section 5 work. Raw C conversions are declined. |
+| `LocalPid` (`rustler/src/types/local_pid.rs:8-89`) | `erly_symbols::Pid` has `Encode`/`Decode` in `dreamvm-nif`; ordinary `EnvOps` supplies local validation, liveness, and the process-only name registry | **Supported call-locally** for codec echo, local-only decode, caller PID, liveness, equality/hash, OTP's serial-before-number ordering, and `Env::whereis_pid`. Direct/registered/missing/dead/non-pid/port/remote behavior is source- and differential-checked, including the upstream remote-pid `nif_panicked` edge. Upstream `Copy` is a permanent representation boundary; the shim is `Clone`. Cross-VM retained-value re-encode still needs a VM-domain token. Raw C conversions are declined. |
 | `Reference<'a>` (`rustler/src/types/reference.rs:9-63`, a `Term` wrapper; `Env::make_ref`) | call-scoped `Term<'a>` plus the ordinary-call `EnvOps` route to the VM reference allocator | **Supported for ordinary calls.** Exact lifetime/`Copy`/`Deref<Term>` shape, conversions, codecs, same-call `in_env`, and VM-owned creation are compile- and differential-checked. Dirty/load support is staged on a narrow allocator plus suitable arena, not on caller identity. |
 | `MapIterator` (`rustler/src/types/map.rs:281-345`; double-ended, paired forward/reverse cursors) | Shim-local eager pair snapshot over sorted-map and HAMT views | **Supported for normal calls.** The iterator preserves stable forward/reverse cursor laws within each instance and yields each pair once under mixed traversal. Construction is O(map size). Upstream does not promise a portable map pair order, so cross-runtime source and the differential corpus keep results independent of visitation order. |
 | `Binary::make_subbinary` (`rustler/src/types/binary.rs:391-419`) | rooted call-arena bytes; no offset-sharing ordinary binary yet | **Partial.** Content, checked bounds, and `badarg` match; DREAM copies the selected bytes. The large-parent three-leg probe observes stock `{128,1048576,128}` versus DREAM `{128,128,128}` for byte size, referenced size, and copied referenced size. B-2 owns shared-window completion. The unchecked unsafe variant is absent under ADR 0009. |
@@ -430,9 +430,12 @@ than adding another clone merely to simplify the implementation.
 
 **(b) `Env` and its verbs.** `#[nif]` recognizes `Env` only in the first Rust
 parameter, excludes it from BEAM arity, and supplies an invariant-lifetime call
-capability for `schedule::consume_timeslice`. A normal Env now also names the
-direct-Term arena; dirty Env remains a no-op timeslice capability with no term
-arena. No other verb is exposed.
+capability for `schedule::consume_timeslice`. A normal Env also names the
+direct-Term arena and the shipped caller-pid, local validation/liveness, atom,
+fresh-reference, and process-name-lookup capabilities. Dirty Env remains a
+no-op timeslice capability with no term arena. Initialization has its private
+load-info arena and registration capability; its broader VM capabilities and
+dirty call terms remain separately gated.
 
 With the arena and brand in (a) settled, `Env<'call>` becomes the broader
 call-context handle carrying whatever call-scoped capability the remaining
@@ -443,16 +446,18 @@ Extension impls add caller PID/liveness, fresh references, resource
 registration, and resource monitor/demonitor
 (`rustler/src/types/{local_pid,reference}.rs` and
 `rustler/src/resource/{registration,arc}.rs`).
-`error_tuple` and encode support need no VM access. DREAM's call-scoped
-`EnvOps` already has caller PID, send, whereis, and general process effects;
+`error_tuple` and encode support need no VM access. Ordinary `whereis_pid` now
+uses `EnvOps`'s existing whereis, canonical-local-pid, and liveness operations;
+no parallel registry or global shortcut was added. DREAM's call-scoped
+`EnvOps` also has caller PID, send, and general process effects;
 ETF parsing and Rustler resource monitoring need their own narrow seams rather
 than being presumed present. Fresh-reference creation now uses the ordinary
 `EnvOps` route to the canonical VM allocator; it does not semantically require
 a caller pid. Future dirty/load support should split out that narrow capability
-and pair it with the appropriate arena. The remaining decision is how
-the `#[nif]` lowering supplies these capabilities. The first-parameter
-detection and normal `wants_env` lowering are now proven; extending the handle
-must preserve that call-only boundary.
+and pair it with the appropriate arena. The remaining decision for future
+dirty/load lowering is how the `#[nif]` lowering supplies these capabilities.
+The first-parameter detection and normal `wants_env` lowering are now proven;
+extending the handle must preserve that call-only boundary.
 
 **(c) Trait bridging under coherence -- landed for normal NIFs.** The shim
 now defines the exact `Encoder`/`Decoder<'a>` traits and explicit direct value
