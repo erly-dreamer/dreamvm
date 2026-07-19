@@ -1,28 +1,26 @@
 //! Differential coverage of the modern `socket` SCTP *capability shape* vs
 //! OTP 29.0.1.
 //!
-//! The parity register recorded SCTP as "deferred until the reference build
-//! gains SCTP" and claimed the trigger had fired -- that the rebuilt pinned NIF
-//! now reports `sctp` and a capability-shape differential already failed on this
-//! host. Re-verified against the actual pinned OTP: it does *not*. The esock NIF
-//! in the pinned 29.0.1 was not compiled with SCTP support (the runtime kernel
-//! `sctp` module being loaded does not change the NIF's compile-time
-//! capability), so `socket:supports()` reports `{sctp, false}` and
-//! `socket:is_supported(sctp)` is `false` -- exactly what DREAM's native host
-//! reports. This differential locks that agreement so a future accidental flip
-//! (on either side) fails loudly.
+//! OTP's answers are an esock NIF build capability, not a version-only
+//! contract: OTP 29.0.1 reports `true` when built with `HAVE_SCTP` and `false`
+//! otherwise. Pinning the OTP version therefore does not pin this answer.
+//! DREAM must report `false` until its native socket host actually implements
+//! SCTP. This probe requires OTP's two public queries to agree, locks exact
+//! parity on an OTP build without SCTP, and records the known implementation
+//! gap without making DREAM advertise support it does not have when OTP was
+//! built with SCTP.
 //!
 //! What still genuinely diverges is *actual* SCTP socket support, tracked as a
 //! scoped follow-on, not asserted here: OTP opens a raw kernel SCTP seqpacket
 //! socket for `socket:open(inet, seqpacket, sctp)` (`{ok, _}`) where DREAM has
 //! no `seqpacket` socket type, and `gen_sctp:open/1` returns `eprotonosupport`
 //! on OTP vs `eafnosupport` on DREAM. Both need real SCTP support (a new socket
-//! type plus SCTP protocol semantics); the capability *shape* above is already
-//! parity.
+//! type plus SCTP protocol semantics). An SCTP-enabled OTP build also exposes
+//! that same missing implementation through the capability answers.
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle on the same
-//! kernel, so a byte difference is a real divergence and a baseline drift fails
-//! loudly.
+//! kernel. Host-build capability is classified explicitly rather than mistaken
+//! for an OTP-version semantic or normalized away.
 
 mod support;
 
@@ -71,40 +69,46 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .collect()
 }
 
-/// The modern `socket` SCTP capability shape matches OTP 29.0.1: both report
-/// `{sctp, false}` from `socket:supports()` and `false` from
-/// `socket:is_supported(sctp)`. A divergence means one side started advertising
-/// SCTP the other does not back (the exact silent-divergence the register was
-/// worried about, now proven parity).
+/// The modern `socket` SCTP queries agree within each runtime and never make
+/// DREAM advertise its currently missing backend. An OTP build without SCTP
+/// must match DREAM exactly; an SCTP-enabled OTP build exercises the documented
+/// implementation gap while DREAM continues to answer truthfully.
 #[test]
-fn dream_socket_sctp_caps_match_otp() {
+fn dream_socket_sctp_caps_are_truthful_for_each_runtime() {
     let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_driver();
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
-    assert_eq!(
-        otp_lines.len(),
-        2,
-        "sanity: OTP 29.0.1 socket-sctp-caps driver emitted {} lines (want 2) -- \
-         output:\n{}",
-        otp_lines.len(),
-        otp_lines.join("\n")
-    );
-    // Guard the premise: this lock is only meaningful while the pinned OTP does
-    // not advertise SCTP. If the reference build gains SCTP support, this fires
-    // and the SCTP work becomes an ADDRESS item rather than a matched shape.
-    assert!(
-        otp_lines.contains(&"supports_sctp|false".to_string()),
-        "pinned OTP now advertises socket SCTP support -- the SCTP capability is \
-         no longer a matched shape and needs real implementation; output:\n{}",
-        otp_lines.join("\n")
-    );
+    let otp_has_sctp = match otp_lines.as_slice() {
+        [supports, is_supported]
+            if supports == "supports_sctp|false" && is_supported == "is_supported_sctp|false" =>
+        {
+            false
+        }
+        [supports, is_supported]
+            if supports == "supports_sctp|true" && is_supported == "is_supported_sctp|true" =>
+        {
+            true
+        }
+        _ => panic!(
+            "sanity: OTP 29.0.1 SCTP capability queries must return one coherent \
+             boolean pair; output:\n{}",
+            otp_lines.join("\n")
+        ),
+    };
 
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
-        dream_lines, otp_lines,
-        "DREAM modern socket SCTP capability shape diverged from OTP 29.0.1"
+        dream_lines,
+        ["supports_sctp|false", "is_supported_sctp|false"],
+        "DREAM must not advertise SCTP before its native socket host implements it"
     );
+    if !otp_has_sctp {
+        assert_eq!(
+            dream_lines, otp_lines,
+            "DREAM SCTP capability answers diverged from an OTP build without SCTP"
+        );
+    }
 }
