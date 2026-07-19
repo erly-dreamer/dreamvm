@@ -316,6 +316,24 @@ same linked module. A generation cannot be committed or deleted while its
 native load is in flight, which is the minimum serialization needed to keep
 callback execution outside the registry lock.
 
+Normal linked-native calls consume that exact lookup as a short code-server
+read transaction. The interpreter validates the process-BIF native owner,
+selects the exact executing generation for same-module calls or the target's
+current generation for cross-module calls, and clones the immutable set under
+the registry lock. The lock is released before the call environment is built
+or user native code runs. A synchronous external-fun call back into the same
+linked module may reuse the top loaded-call frame's already-resolved exact set;
+it does not consult a process-global or last-VM cache.
+
+Two callable generations of one Rustler module cannot both acquire committed
+resource sets today. When a predecessor already has a NIF binding, the
+replacement's `load_nif` reports unsupported `upgrade`, so it cannot finalize a
+second set. Exact-old routing is still required and is proven with a retained
+old binding plus an unbound replacement. After delete and purge, a later
+generation may CREATE a distinct set while allocations retain private old
+leases; exercising that value-level transition belongs to the `ResourceArc`
+lifecycle slice rather than fabricating simultaneous callable bindings here.
+
 Registration tracks the active name for each Rust `TypeId` in callback order;
 that map belongs to the committed generation, not the host process. An
 env-taking custom destructor marker is a typed registration veto until a

@@ -145,6 +145,32 @@ ordinary handles dispatch through `BifTable`, while resolver sentinels decode
 to their `ProcessBifTable` slot so Env-holding Rustler NIFs receive the live
 process context instead of entering the stateless dispatcher.
 
+Linked Rustler process-BIF calls also receive the exact committed resource set
+for their callable generation. Before constructing the mutable call `Env`, the
+interpreter verifies that the process-BIF entry's native owner matches the
+target module's module-keyed interception and that its authoring surface is
+Rustler, clones the set while holding the code-server lock, clones the process
+table's local-node identity, and releases the lock. The shared MFA funnel uses
+the exact executing module for a
+same-module call and the target's current generation for a cross-module call;
+the local `nif_start` intercept uses its exact module object. Synchronous
+external-fun re-entry reuses only a top-frame same-target capability so an old
+native frame remains old, while a different target resolves current code. An
+intervening process BIF or synchronous static external-fun dispatch installs a
+mask only when an outer capability is active. The single frame stack is nested
+and unwind-safe and never appears on public `EnvOps`.
+`Scheduler::run_one` preserves the necessary identity by seeding a fresh
+dispatcher with the task's exact `Arc<DreamModule>`; dispatcher park/resume
+state carries that same `Arc` rather than reconstructing a module by name.
+
+The fast authoring-surface rejection happens before interception inventory or
+the code-server mutex, so DREAM-native BIFs retain their existing dispatch
+cost. A matching Rustler call currently pays one resource-resolution lock,
+owned `Arc`/local-node clones, and one TLS frame. Benchmark that complete cost
+with the public `ResourceArc` value/codec slice; a cache before that consumer
+exists would add lifecycle invalidation complexity without representative
+evidence.
+
 ### Code loading and invalidation
 
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
@@ -387,6 +413,11 @@ In particular:
 - term representation and GC belong to `dreamvm-term` and `dreamvm-gc`;
 - BIF behavior belongs to the relevant `dreamvm-bif-*` crate;
 - JIT compilation belongs to `dreamvm-jit-cranelift`.
+
+The interpreter may install `dreamvm-resources`' workspace-internal loaded-call
+scope because it owns the exact dispatch and generation context. It must not
+depend on the Rustler shim or infer native resource ownership from a
+process-global or last-created VM.
 
 Same-layer dependencies are allowed only when they remain acyclic and the
 interpreter is adapting the owning subsystem to live process state.

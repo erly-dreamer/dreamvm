@@ -134,6 +134,20 @@ processes, or define resource-backed binary ownership. Those integrations must
 reuse the exact allocation and lease rather than adding close semantics or a
 second identity.
 
+`loaded_resource_call` is the internal normal-call bridge into that substrate.
+The interpreter installs one immutable capability containing the exact
+generation's module, `Arc<NativeResourceSet>`, and that VM's cloned local-node
+identity only while a matching linked Rustler process-BIF body runs. One nested
+thread-local stack holds `Option<capability>` frames: a matching call pushes
+`Some`, while an intervening synchronous native boundary pushes `None` when it
+must mask an active outer generation. Lookups inspect only the top frame, so an
+`A-old -> B -> A` re-entry resolves A's current generation rather than reaching
+through B to the stale A frame. Guards cannot move between threads and restore
+the prior frame on ordinary return or unwind; accessors return owned clones,
+never a borrow into thread-local storage. With no active outer capability the
+`None` path avoids a TLS write. This plumbing does not yet allocate a
+`ResourceArc`, expose a shim API, or make dirty workers resource-capable.
+
 Each VM domain owns a searchable resource-type table keyed by BEAM module and
 registered name. Successful CREATE publishes a complete generation set
 atomically; an existing searchable key rejects the whole set without a partial

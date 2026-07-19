@@ -62,6 +62,8 @@ mod error;
 pub mod fault_inject;
 pub mod http_delivery;
 pub mod io_accounting;
+#[doc(hidden)]
+pub mod loaded_resource_call;
 pub mod native_message_inbox;
 pub mod native_panic;
 #[doc(hidden)]
@@ -94,6 +96,11 @@ pub use dist_inbox::{
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
 pub use error::ResourceError;
+#[doc(hidden)]
+pub use loaded_resource_call::{
+    LoadedResourceCallCapability, current_loaded_resource_call, current_loaded_resource_generation,
+    with_loaded_resource_call,
+};
 pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,

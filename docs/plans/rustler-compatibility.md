@@ -139,6 +139,15 @@ evidence attached to every Rustler row.
 - [x] Route local `nif_start` process-BIF sentinels through the live process/Env
   table without changing the IR shape, pinned by a real Rustler Env-pole BEAM
   fixture.
+- [x] Install the internal normal-call resource capability around the shared
+  MFA funnel, local `nif_start`, and synchronous external-fun process-BIF
+  re-entry. Require Rustler authoring plus exact native-owner match before any
+  interception scan or lock. One nested `Option<capability>` frame must carry
+  module, exact committed set, and local-node identity; `None` masks an active
+  outer generation across an intervening process/static-external-fun boundary.
+  Release the code-server lock before native code; this prerequisite alone does
+  not expose `ResourceArc` or codecs. Benchmark its one-lock/one-frame cost with
+  the public value/codec slice rather than introducing a premature cache.
 - [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
   identity with exact VM, module-generation, and type leases.
 - [ ] Prove rollback, duplicate registration, stale and cross-VM rejection,

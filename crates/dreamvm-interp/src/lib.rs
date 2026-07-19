@@ -10004,8 +10004,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
                 // P6: the synchronous external-fun apply path dispatches directly
                 // (it can be reached outside the `dispatch_resolved_mfa` funnel via
-                // a native fun-apply callback), so guard the dispatch call.
-                return match self.dispatch_bif(bif_table.as_ref(), bif_ref, args) {
+                // a native fun-apply callback), so guard the dispatch call. A
+                // static BIF has no Rustler resource authority: mask an active
+                // outer frame while it runs, without adding TLS writes when no
+                // such frame exists.
+                let outcome = dreamvm_resources::with_loaded_resource_call(None, || {
+                    self.dispatch_bif(bif_table.as_ref(), bif_ref, args)
+                });
+                return match outcome {
                     NativeOutcome::Return(t) => Ok(t),
                     NativeOutcome::Except(e) => Err(e),
                     NativeOutcome::Yielding(_) => unreachable!(
@@ -10068,9 +10074,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .process_bif_table
                     .lookup(&mod_name, &fun_name, closure.arity)
             {
+                let loaded_resource_call =
+                    external_fun_loaded_resource_call_route(c.process_bif_table, idx, &mod_name, c);
                 // P6: guard the synchronous external-fun process-BIF dispatch too.
                 return match with_caught_dispatch(|| {
-                    dispatch_process_bif_with_args(idx, self, c, args)
+                    with_loaded_resource_call_route(loaded_resource_call, || {
+                        dispatch_process_bif_with_args(idx, self, c, args)
+                    })
                 }) {
                     NativeOutcome::Return(t) => {
                         c.signal_wakeups.extend(c.table.take_pending_wakeups());
@@ -11344,6 +11354,151 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
     let caller_id = process.pid.inner();
     if let Some(p) = ctx.table.get_mut(caller_id) {
         p.clear_pending_pdict_writes();
+    }
+}
+
+/// Owned loaded-resource state for one linked process-BIF invocation.
+///
+/// Resolution happens before the mutable call `Env` exists. The capability is
+/// owned so the code-server lock and process-table borrow can be released
+/// before user native code runs.
+struct LoadedResourceCallRoute {
+    capability: dreamvm_resources::LoadedResourceCallCapability,
+}
+
+impl LoadedResourceCallRoute {
+    fn new(
+        interception: &'static dreamvm_code_server::nif_interception::ModuleNifInterception,
+        resources: Arc<dreamvm_resources::NativeResourceSet>,
+        local_node: erly_symbols::Atom,
+    ) -> Self {
+        Self {
+            capability: dreamvm_resources::LoadedResourceCallCapability::new(
+                interception.module,
+                resources,
+                local_node,
+            ),
+        }
+    }
+}
+
+/// Require both the exact Rustler module declaration and the native owner of
+/// the selected process-BIF slot. A same-named BIF from another linked crate
+/// must never borrow this generation's resource registrations.
+fn linked_resource_call_owner(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    module: &str,
+) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
+    let entry = process_bif_table.entry_view(idx)?;
+    if entry.pole != dreamvm_error::BifCostPole::Env
+        || entry.module != module
+        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+    {
+        return None;
+    }
+    let interception = dreamvm_code_server::nif_interception::module_interception(module)?;
+    (entry.native_impl == interception.native_impl).then_some(interception)
+}
+
+/// Resolve one exact pending/current/old `DreamModule` generation while the
+/// code-server lock is held, then return only owned state.
+fn exact_loaded_resource_call_route(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    target: &DreamModule,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    let interception =
+        linked_resource_call_owner(process_bif_table, idx, target.name.atom().as_str())?;
+    let local_node = ctx.table.local_node().clone();
+    let resources = {
+        let code_server = ctx.code_server.as_ref()?;
+        let code_server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code_server.module_nif_resources(target)?
+    };
+    Some(LoadedResourceCallRoute::new(
+        interception,
+        resources,
+        local_node,
+    ))
+}
+
+/// Resolve a cross-module call against the code server's current generation.
+///
+/// The module-table snapshot is deliberately not authoritative here: it may
+/// lag a just-published replacement. The registry lock selects and clones the
+/// current executable plus its exact resource set as one operation.
+fn current_loaded_resource_call_route(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    module: &str,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
+    let module_atom = ctx.atom_table.by_name(interception.module)?;
+    let local_node = ctx.table.local_node().clone();
+    let resources = {
+        let code_server = ctx.code_server.as_ref()?;
+        let code_server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = code_server.lookup_current(module_atom.atom())?;
+        code_server.module_nif_resources(&target)?
+    };
+    Some(LoadedResourceCallRoute::new(
+        interception,
+        resources,
+        local_node,
+    ))
+}
+
+/// Select the exact executing generation for a same-module call and the target
+/// current generation for a cross-module call.
+fn mfa_loaded_resource_call_route(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    module: &str,
+    executing: &DreamModule,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    if executing.name.atom().as_str() == module {
+        exact_loaded_resource_call_route(process_bif_table, idx, executing, ctx)
+    } else {
+        current_loaded_resource_call_route(process_bif_table, idx, module, ctx)
+    }
+}
+
+/// External-fun re-entry is the one path that has no direct `DreamModule`
+/// argument for its caller. Reuse the innermost capability's exact generation
+/// only for the same linked target; a different module resolves current code.
+fn external_fun_loaded_resource_call_route(
+    process_bif_table: &ProcessBifTable,
+    idx: usize,
+    module: &str,
+    ctx: &ProcessBifCtx<'_>,
+) -> Option<LoadedResourceCallRoute> {
+    let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
+    let local_node = ctx.table.local_node().clone();
+    if let Some(resources) = dreamvm_resources::current_loaded_resource_generation(module) {
+        return Some(LoadedResourceCallRoute::new(
+            interception,
+            resources,
+            local_node,
+        ));
+    }
+    current_loaded_resource_call_route(process_bif_table, idx, module, ctx)
+}
+
+fn with_loaded_resource_call_route<R>(
+    route: Option<LoadedResourceCallRoute>,
+    body: impl FnOnce() -> R,
+) -> R {
+    match route {
+        Some(route) => dreamvm_resources::with_loaded_resource_call(Some(route.capability), body),
+        None => dreamvm_resources::with_loaded_resource_call(None, body),
     }
 }
 
@@ -14626,7 +14781,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         let arg_count = arity as usize;
         let args: Vec<Term> = (0..arg_count)
             .map(|i| self.process.x_regs[i].clone())
@@ -14639,8 +14793,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             };
             discard_pending_pdict_writes(self.process, ctx);
+            let loaded_resource_call =
+                exact_loaded_resource_call_route(ctx.process_bif_table, idx, module, ctx);
             let outcome = with_caught_dispatch(|| {
-                dispatch_process_bif_with_args(idx, self.process, ctx, &args)
+                with_loaded_resource_call_route(loaded_resource_call, || {
+                    dispatch_process_bif_with_args(idx, self.process, ctx, &args)
+                })
             });
             self.process
                 .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
@@ -21722,7 +21880,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
-                let result = dispatch_process_bif_slot(idx, self.process, ctx, arg_count);
+                let loaded_resource_call = mfa_loaded_resource_call_route(
+                    ctx.process_bif_table,
+                    idx,
+                    module_name,
+                    self.cur_module.as_ref(),
+                    ctx,
+                );
+                let result = with_loaded_resource_call_route(loaded_resource_call, || {
+                    dispatch_process_bif_slot(idx, self.process, ctx, arg_count)
+                });
                 // Charge any post-hoc body-computed reductions a process-BIF
                 // body recorded for a whole-term walk it just did (K3 Gap B
                 // residual: binary_to_term decodes the whole payload). `ctx`
@@ -31589,6 +31756,93 @@ fn raise_exception<P: SchedulingPolicy>(
 const __DREAM_RUSTLER_MODULE: &str = "dreamvm_rustler_timeslice_test";
 
 #[cfg(test)]
+const DREAM_RUSTLER_CROSS_RESOURCE_MODULE: &str = "dreamvm_rustler_resource_cross_test";
+
+#[cfg(test)]
+const DREAM_RUSTLER_MISMATCHED_OWNER_MODULE: &str = "dreamvm_rustler_owner_mismatch_test";
+
+#[cfg(test)]
+struct RustlerRouteResource;
+
+#[cfg(test)]
+struct RustlerCrossRouteResource;
+
+#[cfg(test)]
+struct RustlerMismatchedOwnerResource;
+
+#[cfg(test)]
+dreamvm_code_server::inventory::submit! {
+    dreamvm_code_server::nif_interception::ModuleNifInterception {
+        module: __DREAM_RUSTLER_MODULE,
+        native_impl: env!("CARGO_PKG_NAME"),
+        load: None,
+        verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
+            provenance: "interpreter loaded-resource route test",
+            min: "0.0.0",
+            max: "0.0.0",
+        },
+    }
+}
+
+#[cfg(test)]
+dreamvm_resources::inventory::submit! {
+    dreamvm_resources::NativeResourceDeclaration {
+        module: __DREAM_RUSTLER_MODULE,
+        native_impl: env!("CARGO_PKG_NAME"),
+        registration: dreamvm_resources::NativeResourceRegistration::new::<RustlerRouteResource>()
+            .with_name("rustler-route-resource"),
+    }
+}
+
+#[cfg(test)]
+dreamvm_code_server::inventory::submit! {
+    dreamvm_code_server::nif_interception::ModuleNifInterception {
+        module: DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+        native_impl: "mismatched-native-owner",
+        load: None,
+        verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
+            provenance: "interpreter mismatched-owner route test",
+            min: "0.0.0",
+            max: "0.0.0",
+        },
+    }
+}
+
+#[cfg(test)]
+dreamvm_resources::inventory::submit! {
+    dreamvm_resources::NativeResourceDeclaration {
+        module: DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+        native_impl: "mismatched-native-owner",
+        registration: dreamvm_resources::NativeResourceRegistration::new::<RustlerMismatchedOwnerResource>()
+            .with_name("rustler-mismatched-owner-resource"),
+    }
+}
+
+#[cfg(test)]
+dreamvm_code_server::inventory::submit! {
+    dreamvm_code_server::nif_interception::ModuleNifInterception {
+        module: DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+        native_impl: env!("CARGO_PKG_NAME"),
+        load: None,
+        verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
+            provenance: "interpreter cross-module resource route test",
+            min: "0.0.0",
+            max: "0.0.0",
+        },
+    }
+}
+
+#[cfg(test)]
+dreamvm_resources::inventory::submit! {
+    dreamvm_resources::NativeResourceDeclaration {
+        module: DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+        native_impl: env!("CARGO_PKG_NAME"),
+        registration: dreamvm_resources::NativeResourceRegistration::new::<RustlerCrossRouteResource>()
+            .with_name("rustler-cross-route-resource"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
@@ -32731,6 +32985,50 @@ mod tests {
         matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
     }
 
+    thread_local! {
+        static LOADED_RESOURCE_ROUTE_OBSERVATION:
+            std::cell::RefCell<Option<dreamvm_resources::LoadedResourceCallCapability>> =
+                const { std::cell::RefCell::new(None) };
+        static LOADED_RESOURCE_ROUTE_INVOCATIONS: std::cell::Cell<u32> =
+            const { std::cell::Cell::new(0) };
+        static LOADED_RESOURCE_LOCK_PROBE:
+            std::cell::RefCell<Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>> =
+                const { std::cell::RefCell::new(None) };
+    }
+
+    fn observe_loaded_resource_route() {
+        LOADED_RESOURCE_ROUTE_INVOCATIONS.with(|invocations| {
+            invocations.set(invocations.get().saturating_add(1));
+        });
+        LOADED_RESOURCE_ROUTE_OBSERVATION.with(|observation| {
+            observation.replace(dreamvm_resources::current_loaded_resource_call());
+        });
+        let lock_probe = LOADED_RESOURCE_LOCK_PROBE.with(|probe| probe.borrow().clone());
+        if let Some(code_server) = lock_probe {
+            assert!(
+                code_server.try_lock().is_ok(),
+                "the code-server lock must be released before a Rustler body runs"
+            );
+        }
+    }
+
+    fn take_loaded_resource_route_observation()
+    -> Option<dreamvm_resources::LoadedResourceCallCapability> {
+        LOADED_RESOURCE_ROUTE_OBSERVATION.with(|observation| observation.take())
+    }
+
+    fn take_loaded_resource_route_invocations() -> u32 {
+        LOADED_RESOURCE_ROUTE_INVOCATIONS.with(|invocations| invocations.replace(0))
+    }
+
+    fn set_loaded_resource_lock_probe(
+        code_server: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+    ) {
+        LOADED_RESOURCE_LOCK_PROBE.with(|probe| {
+            probe.replace(code_server);
+        });
+    }
+
     #[test]
     fn init_stop_0_sets_halt_code_zero_and_returns_ok() {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[]);
@@ -32764,6 +33062,7 @@ mod tests {
 
     #[rustler::nif]
     fn rustler_consume_timeslice(env: rustler::Env<'_>, percent: i32) -> bool {
+        observe_loaded_resource_route();
         rustler::schedule::consume_timeslice(env, percent)
     }
 
@@ -32772,11 +33071,115 @@ mod tests {
         env: rustler::Env<'_>,
         percent: i32,
     ) -> rustler::NifResult<bool> {
+        observe_loaded_resource_route();
         if percent < 0 {
             Err(rustler::Error::RaiseAtom("negative_percent"))
         } else {
             Ok(rustler::schedule::consume_timeslice(env, percent))
         }
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "dreamvm_rustler_resource_cross_test",
+        name = "resource_scope_probe",
+        arity = 0,
+        cost = 1,
+        __dreamvm_authoring = "rustler",
+        wants_env = true
+    )]
+    fn bif_test_cross_resource_scope(
+        _env: &mut dyn dreamvm_bif_traits::EnvOps,
+    ) -> Result<Term, Exception> {
+        observe_loaded_resource_route();
+        Ok(Term::atom(erly_symbols::Atom::known("true")))
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "dreamvm_rustler_timeslice_test",
+        name = "dream_env_resource_scope_probe",
+        arity = 0,
+        cost = 1,
+        wants_env = true
+    )]
+    fn bif_test_dream_env_resource_scope(
+        _env: &mut dyn dreamvm_bif_traits::EnvOps,
+    ) -> Result<Term, Exception> {
+        observe_loaded_resource_route();
+        Ok(Term::atom(erly_symbols::Atom::known("true")))
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "dreamvm_rustler_owner_mismatch_test",
+        name = "mismatched_owner_resource_scope_probe",
+        arity = 0,
+        cost = 1,
+        __dreamvm_authoring = "rustler",
+        wants_env = true
+    )]
+    fn bif_test_mismatched_owner_resource_scope(
+        _env: &mut dyn dreamvm_bif_traits::EnvOps,
+    ) -> Result<Term, Exception> {
+        observe_loaded_resource_route();
+        Ok(Term::atom(erly_symbols::Atom::known("true")))
+    }
+
+    #[dreamvm_bif_macro::bif(
+        module = "dreamvm_loaded_resource_static_test",
+        name = "static_scope_probe",
+        arity = 0,
+        cost = 1
+    )]
+    fn bif_test_static_resource_scope_probe() -> Result<Term, Exception> {
+        observe_loaded_resource_route();
+        Ok(Term::atom(erly_symbols::Atom::known("true")))
+    }
+
+    fn attach_test_native_resources(
+        code_server: &mut dreamvm_code_server::CodeServer,
+        module: &DreamModule,
+    ) -> Arc<dreamvm_resources::NativeResourceSet> {
+        let dreamvm_code_server::ModuleNifLoadResult::Started(attempt) =
+            code_server.begin_module_nif_load(module)
+        else {
+            panic!("test module must begin one fresh linked-native load");
+        };
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
+            attempt.module(),
+            attempt.native_impl(),
+        );
+        transaction
+            .register_collected()
+            .expect("test resource inventory must register");
+        code_server
+            .finalize_module_nif_load(attempt, Some(transaction.finish()))
+            .expect("test linked-native load must finalize");
+        code_server
+            .module_nif_resources(module)
+            .expect("finalized test generation owns resources")
+    }
+
+    fn resource_route_module(
+        atom_table: &AtomTable,
+        name: &str,
+        md5: [u8; 16],
+    ) -> (Arc<DreamModule>, dreamvm_loader::LoadedModuleInfo) {
+        let name_index = atom_table.intern(name).expect("test module atom");
+        let module = Arc::new(DreamModule::with_defaults(
+            name_index.clone(),
+            vec![dreamvm_ir::FunctionIr {
+                name: name_index,
+                arity: 0,
+                entry: Label(1),
+            }],
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test module atom"),
+            md5,
+            on_load: None,
+        };
+        (module, info)
     }
 
     fn returned_bool(outcome: NativeOutcome) -> bool {
@@ -32924,7 +33327,10 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
 
         let bytes = include_bytes!("../tests/fixtures/dreamvm_rustler_timeslice_test.beam");
-        let module = load_module(bytes, &atom_table, &bif_table);
+        let module_info = parse_beam(bytes)
+            .expect("real Rustler fixture must parse")
+            .loaded_info();
+        let module = Arc::new(load_module(bytes, &atom_table, &bif_table));
         let sentinel = module
             .instructions
             .iter()
@@ -32966,9 +33372,21 @@ mod tests {
             Some(ProcessBifKind::Env)
         );
 
+        let mut code_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            code_server.load_module(Arc::clone(&module), module_info.clone()),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let expected_resources = attach_test_native_resources(&mut code_server, &module);
+        let code_server = Arc::new(Mutex::new(code_server));
+
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
         let mut process = Process::new(Pid::new(caller));
+        // Mirror Scheduler::run_one's first-slot ownership handoff. The
+        // dispatcher must retain this exact Arc so code-server generation
+        // attachments remain distinguishable after an upgrade.
+        process.dispatch_module = Some(Arc::clone(&module));
         process.x_regs[0] = Term::int(1);
         let local_consume = atom_table.intern("local_consume").expect("function atom");
         let function = module
@@ -32983,7 +33401,10 @@ mod tests {
             .expect("local_consume/1 entry label");
         let starting_reductions = process.fcalls;
 
+        let expected_local_node = process_table.local_node().clone();
+        take_loaded_resource_route_observation();
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&code_server));
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
             &module,
@@ -32992,6 +33413,11 @@ mod tests {
             false,
         )
         .expect("the local Rustler Env NIF call must return without a sentinel panic");
+
+        let observed = take_loaded_resource_route_observation()
+            .expect("the real local NIF body must see its loaded-resource capability");
+        assert!(Arc::ptr_eq(observed.resources(), &expected_resources));
+        assert_eq!(observed.local_node(), &expected_local_node);
 
         match result.view() {
             ReprView::Tuple(fields) if fields.len() == 2 => {
@@ -33014,6 +33440,7 @@ mod tests {
         );
 
         process.fcalls = LatencyPolicy::SLOT_BUDGET;
+        process.dispatch_module = Some(Arc::clone(&module));
         process.ip = module
             .label_offsets
             .get(&function.entry)
@@ -33054,6 +33481,7 @@ mod tests {
             .find(|function: &&FunctionIr| function.name == local_fallible && function.arity == 1)
             .expect("local_fallible_consume/1 export");
         process.fcalls = LatencyPolicy::SLOT_BUDGET;
+        process.dispatch_module = Some(Arc::clone(&module));
         process.ip = module
             .label_offsets
             .get(&fallible_function.entry)
@@ -33075,6 +33503,425 @@ mod tests {
         assert!(matches!(
             exception.value.view(),
             ReprView::Atom(atom) if atom.atom().as_str() == "negative_percent"
+        ));
+
+        // Retain the exact fixture Arc as old code, then enter that old
+        // generation through the same local nif_start opcode. This exercises
+        // the scheduler's Arc handoff contract end to end: selecting by the
+        // replacement's module name would lose the old resource set.
+        let replacement = Arc::new((*module).clone());
+        let mut replacement_info = module_info;
+        replacement_info.md5[0] ^= 0xff;
+        assert_eq!(
+            code_server
+                .lock()
+                .unwrap()
+                .load_module(replacement, replacement_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        drop(ctx);
+
+        let old_caller = process_table.spawn(SpawnOpts::default());
+        let mut old_process = Process::new(Pid::new(old_caller));
+        old_process.dispatch_module = Some(Arc::clone(&module));
+        old_process.x_regs[0] = Term::int(1);
+        old_process.ip = module
+            .label_offsets
+            .get(&function.entry)
+            .copied()
+            .expect("old local_consume/1 entry label");
+        take_loaded_resource_route_observation();
+        let mut old_ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        old_ctx.code_server = Some(Arc::clone(&code_server));
+        dispatch_loop::<LatencyPolicy>(
+            &mut old_process,
+            &module,
+            &bif_table,
+            Some(&mut old_ctx),
+            false,
+        )
+        .expect("retained-old local Rustler NIF call");
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("retained-old NIF body capability")
+                .resources(),
+            &expected_resources,
+        ));
+    }
+
+    /// A real dispatcher `CallExt` reaches the shared MFA process-BIF funnel
+    /// and installs the target module's current resource generation. This is
+    /// intentionally not composed from the route and dispatch helpers in the
+    /// test: it pins the production instruction-to-body path end to end.
+    #[test]
+    fn shared_mfa_funnel_installs_cross_module_rustler_resources() {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut bif_table = BifTable::new();
+        bif_table.extend_process_bif_resolver();
+        let process_bif_table = ProcessBifTable::new();
+
+        let (target, target_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [11; 16]);
+        let mut code_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            code_server.load_module(Arc::clone(&target), target_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let expected_resources = attach_test_native_resources(&mut code_server, &target);
+        let code_server = Arc::new(Mutex::new(code_server));
+
+        let driver_name = atom_table
+            .intern("loaded_resource_shared_mfa_driver")
+            .expect("driver module atom");
+        let run = atom_table.intern("run").expect("driver function atom");
+        let target_module = atom_table
+            .intern(__DREAM_RUSTLER_MODULE)
+            .expect("target module atom");
+        let target_function = atom_table
+            .intern("rustler_consume_timeslice")
+            .expect("target function atom");
+        let mut labels = dreamvm_ir::LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let driver = Arc::new(DreamModule::with_defaults(
+            driver_name,
+            vec![FunctionIr {
+                name: run,
+                arity: 1,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExt {
+                    arity: 1,
+                    dest: ExtFunc {
+                        module: target_module,
+                        function: target_function,
+                        arity: 1,
+                        bif_slot: None,
+                    },
+                },
+                Instruction::Return,
+            ],
+            labels,
+        ));
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let expected_local_node = process_table.local_node().clone();
+        let mut process = Process::new(Pid::new(caller));
+        process.dispatch_module = Some(Arc::clone(&driver));
+        process.x_regs[0] = Term::int(1);
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&code_server));
+
+        take_loaded_resource_route_observation();
+        let result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &driver,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("shared MFA Rustler call");
+        assert!(matches!(
+            result.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "false"
+        ));
+        let observed =
+            take_loaded_resource_route_observation().expect("shared MFA body resource capability");
+        assert!(Arc::ptr_eq(observed.resources(), &expected_resources));
+        assert_eq!(observed.local_node(), &expected_local_node);
+    }
+
+    /// Exact current and retained-old calls use their own committed set, while
+    /// a cross-module call selects the target's current generation. The same
+    /// rules hold when a native body synchronously re-enters through an
+    /// external `fun M:F/A`: the same target consumes the old-generation top
+    /// frame and a different target resolves current code.
+    #[test]
+    fn loaded_resource_routes_current_old_and_cross_module_generations() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        fn external_fun(atom_table: &AtomTable, module: &str, function: &str, arity: u32) -> Term {
+            Term::fun(FunClosure {
+                module: atom_table.intern(module).expect("external-fun module"),
+                function: atom_table.intern(function).expect("external-fun function"),
+                arity,
+                fun_label: u32::MAX,
+                env: Vec::new(),
+                index: 0,
+                old_uniq: 0,
+                kind: dreamvm_term::FunKind::External,
+                creator: None,
+                new_uniq: None,
+            })
+        }
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut bif_table = BifTable::new();
+        bif_table.extend_process_bif_resolver();
+        let bif_table = Arc::new(bif_table);
+        let process_bif_table = ProcessBifTable::new();
+        let primary_idx = process_bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_consume_timeslice", 1)
+            .expect("primary Rustler Env BIF");
+        let cross_idx = process_bif_table
+            .lookup(
+                DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+                "resource_scope_probe",
+                0,
+            )
+            .expect("cross-module Env BIF");
+        let dream_env_idx = process_bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "dream_env_resource_scope_probe", 0)
+            .expect("ordinary DREAM Env BIF");
+        let mismatched_owner_idx = process_bif_table
+            .lookup(
+                DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+                "mismatched_owner_resource_scope_probe",
+                0,
+            )
+            .expect("mismatched-owner Rustler Env BIF");
+        assert_eq!(
+            process_bif_table
+                .entry_view(cross_idx)
+                .expect("cross registration metadata")
+                .cost_metadata
+                .authoring_surface,
+            dreamvm_error::NativeAuthoringSurface::Rustler,
+        );
+        assert_eq!(
+            process_bif_table
+                .entry_view(dream_env_idx)
+                .expect("DREAM registration metadata")
+                .cost_metadata
+                .authoring_surface,
+            dreamvm_error::NativeAuthoringSurface::DreamBif,
+        );
+        assert_eq!(
+            process_bif_table
+                .entry_view(mismatched_owner_idx)
+                .expect("mismatched registration metadata")
+                .cost_metadata
+                .authoring_surface,
+            dreamvm_error::NativeAuthoringSurface::Rustler,
+        );
+
+        let (current, current_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [1; 16]);
+        let (replacement, replacement_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [2; 16]);
+        let (cross, cross_info) =
+            resource_route_module(&atom_table, DREAM_RUSTLER_CROSS_RESOURCE_MODULE, [3; 16]);
+        let (mismatched_owner, _) =
+            resource_route_module(&atom_table, DREAM_RUSTLER_MISMATCHED_OWNER_MODULE, [4; 16]);
+        let mut code_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            code_server.load_module(Arc::clone(&current), current_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let current_resources = attach_test_native_resources(&mut code_server, &current);
+        assert_eq!(
+            code_server.load_module(Arc::clone(&cross), cross_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let cross_resources = attach_test_native_resources(&mut code_server, &cross);
+        let code_server = Arc::new(Mutex::new(code_server));
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let expected_local_node = process_table.local_node().clone();
+        let mut process = Process::new(Pid::new(caller));
+        process.bif_table = Some(Arc::clone(&bif_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&code_server));
+
+        take_loaded_resource_route_observation();
+        set_loaded_resource_lock_probe(Some(Arc::clone(&code_server)));
+        let current_route = mfa_loaded_resource_call_route(
+            &process_bif_table,
+            primary_idx,
+            __DREAM_RUSTLER_MODULE,
+            &current,
+            &ctx,
+        );
+        assert!(matches!(
+            with_loaded_resource_call_route(current_route, || {
+                dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
+            }),
+            NativeOutcome::Return(_)
+        ));
+        let observed_current =
+            take_loaded_resource_route_observation().expect("current generation call capability");
+        assert!(Arc::ptr_eq(
+            observed_current.resources(),
+            &current_resources,
+        ));
+        assert_eq!(observed_current.local_node(), &expected_local_node);
+        set_loaded_resource_lock_probe(None);
+
+        // Replacing code moves the resource-bearing generation to old. The
+        // replacement intentionally has no NIF binding: an exact old frame
+        // must still select the retained old set rather than target current.
+        assert_eq!(
+            code_server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&replacement), replacement_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        take_loaded_resource_route_observation();
+        let old_route = mfa_loaded_resource_call_route(
+            &process_bif_table,
+            primary_idx,
+            __DREAM_RUSTLER_MODULE,
+            &current,
+            &ctx,
+        );
+        assert!(matches!(
+            with_loaded_resource_call_route(old_route, || {
+                dispatch_process_bif_with_args(primary_idx, &mut process, &mut ctx, &[Term::int(1)])
+            }),
+            NativeOutcome::Return(_)
+        ));
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("old generation call capability")
+                .resources(),
+            &current_resources,
+        ));
+
+        take_loaded_resource_route_observation();
+        let cross_route = mfa_loaded_resource_call_route(
+            &process_bif_table,
+            cross_idx,
+            DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+            &current,
+            &ctx,
+        );
+        assert!(matches!(
+            with_loaded_resource_call_route(cross_route, || {
+                dispatch_process_bif_with_args(cross_idx, &mut process, &mut ctx, &[])
+            }),
+            NativeOutcome::Return(_)
+        ));
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("cross-module current call capability")
+                .resources(),
+            &cross_resources,
+        ));
+
+        // Authoring surface and native owner are both part of the authority
+        // gate. Bodies still run, but a None frame masks the active outer
+        // Rustler generation instead of leaking its resource set.
+        let outer_capability = dreamvm_resources::LoadedResourceCallCapability::new(
+            __DREAM_RUSTLER_MODULE,
+            Arc::clone(&current_resources),
+            expected_local_node.clone(),
+        );
+        dreamvm_resources::with_loaded_resource_call(Some(outer_capability), || {
+            for (idx, module, executing) in [
+                (dream_env_idx, __DREAM_RUSTLER_MODULE, current.as_ref()),
+                (
+                    mismatched_owner_idx,
+                    DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
+                    mismatched_owner.as_ref(),
+                ),
+            ] {
+                take_loaded_resource_route_observation();
+                take_loaded_resource_route_invocations();
+                let route = mfa_loaded_resource_call_route(
+                    &process_bif_table,
+                    idx,
+                    module,
+                    executing,
+                    &ctx,
+                );
+                assert!(route.is_none());
+                assert!(matches!(
+                    with_loaded_resource_call_route(route, || {
+                        dispatch_process_bif_with_args(idx, &mut process, &mut ctx, &[])
+                    }),
+                    NativeOutcome::Return(_)
+                ));
+                assert_eq!(take_loaded_resource_route_invocations(), 1);
+                assert!(take_loaded_resource_route_observation().is_none());
+            }
+
+            let static_fun = external_fun(
+                &atom_table,
+                "dreamvm_loaded_resource_static_test",
+                "static_scope_probe",
+                0,
+            );
+            take_loaded_resource_route_observation();
+            take_loaded_resource_route_invocations();
+            process
+                .apply_fun_inner(&static_fun, &[], Some(&mut ctx))
+                .expect("synchronous static external-fun probe");
+            assert_eq!(take_loaded_resource_route_invocations(), 1);
+            assert!(take_loaded_resource_route_observation().is_none());
+
+            assert!(Arc::ptr_eq(
+                dreamvm_resources::current_loaded_resource_call()
+                    .expect("outer capability restored after negative calls")
+                    .resources(),
+                &current_resources,
+            ));
+        });
+
+        // The synchronous external-fun path has no DreamModule argument. Its
+        // same-target call therefore consumes the exact old top frame even
+        // though the code server now has a different current generation.
+        let same_target_fun = external_fun(
+            &atom_table,
+            __DREAM_RUSTLER_MODULE,
+            "rustler_consume_timeslice",
+            1,
+        );
+        take_loaded_resource_route_observation();
+        let same_target_result = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&current_resources),
+                expected_local_node.clone(),
+            )),
+            || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
+        );
+        assert!(same_target_result.is_ok());
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("same-target external-fun capability")
+                .resources(),
+            &current_resources,
+        ));
+
+        let cross_target_fun = external_fun(
+            &atom_table,
+            DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
+            "resource_scope_probe",
+            0,
+        );
+        take_loaded_resource_route_observation();
+        let cross_target_result = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&current_resources),
+                expected_local_node,
+            )),
+            || process.apply_fun_inner(&cross_target_fun, &[], Some(&mut ctx)),
+        );
+        assert!(cross_target_result.is_ok());
+        assert!(Arc::ptr_eq(
+            take_loaded_resource_route_observation()
+                .expect("cross-target external-fun capability")
+                .resources(),
+            &cross_resources,
         ));
     }
 
