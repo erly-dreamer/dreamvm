@@ -33,8 +33,11 @@ cold-start report records the counterfactual on a quiet host.
   ordinary module parsing and loading remain demand-driven.
 - [ ] Rebaseline on a quiet host after the active boot slices land, with
   repeatable raw observations rather than a shipping-performance claim.
-- [ ] Add per-stage/per-directive timing and loaded-module counts where they can
+- [x] Add per-stage/per-directive timing and loaded-module counts where they can
   explain a decision without materially perturbing the path being measured.
+  Conditional production trace points distinguish raw parse and lower work from
+  aggregate module preparation, and the report records unique prepared/raw
+  module counts without enabling that instrumentation on ordinary runs.
 
 ### B1 — cheaper authoritative archive access
 
@@ -88,11 +91,13 @@ cold-start report records the counterfactual on a quiet host.
   admission failure reports a typed reason and follows the same raw source.
 - [x] Prove disk, `-pa`, `.ez`, escript, replacement-file, and `load_binary`
   winners preserve ordinary code-load behavior after runtime wiring.
-- [ ] Add same-executable image-enabled and image-disabled rows with accepted,
+- [x] Add same-executable image-enabled and image-disabled rows with accepted,
   raw, and not-considered counts; fallback reasons; parse/lower/prepare time;
   instructions, cycles, task-clock, faults, RSS, sizes, and exact provenance.
   The paired Criterion row, stock-executable maintainer override, and shared
-  trace source are implemented; report aggregation and the evidence run remain.
+  trace source, report aggregation, optional full-evidence collectors, and
+  deterministic parser coverage are implemented; the quiet-host evidence run
+  remains.
 
 ## Completion gates
 
