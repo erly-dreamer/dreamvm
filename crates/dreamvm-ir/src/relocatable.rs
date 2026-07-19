@@ -21,7 +21,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 1;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 2;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -393,6 +393,84 @@ fn symbolic_loaded_info(module: &DreamModule) -> LoadedModuleInfo {
     }
 }
 
+fn function_entry_offsets(
+    functions: &[FunctionIr],
+    label_offsets: &LabelOffsets,
+) -> Result<Vec<usize>, RelocatableCodecError> {
+    let mut entries = Vec::with_capacity(functions.len());
+    for function in functions {
+        let entry = label_offsets.get(&function.entry).copied().ok_or_else(|| {
+            RelocatableCodecError::InvalidModule(format!(
+                "function entry label {} is absent",
+                function.entry.0
+            ))
+        })?;
+        if entries.last().is_some_and(|prior| entry <= *prior) {
+            return Err(RelocatableCodecError::InvalidModule(
+                "function entries are duplicated or not in code order".to_owned(),
+            ));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn first_body_instruction_index(
+    instructions: &[Instruction],
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    instructions[start..end]
+        .iter()
+        .position(|instruction| {
+            !matches!(
+                instruction,
+                Instruction::Label { .. } | Instruction::Line { .. } | Instruction::FuncInfo { .. }
+            )
+        })
+        .map(|offset| start + offset)
+}
+
+fn validate_nif_start_layout(module: &DreamModule) -> Result<(), RelocatableCodecError> {
+    let intercept_count = module
+        .instructions
+        .iter()
+        .filter(|instruction| matches!(instruction, Instruction::NifStartBifIntercept { .. }))
+        .count();
+    if intercept_count == 0 {
+        return Ok(());
+    }
+    let entries = function_entry_offsets(&module.functions, &module.label_offsets)?;
+    let mut head_intercepts = 0;
+    for (index, function) in module.functions.iter().enumerate() {
+        let start = entries[index];
+        let end = entries
+            .get(index + 1)
+            .copied()
+            .unwrap_or(module.instructions.len());
+        let Some(body) = first_body_instruction_index(&module.instructions, start, end) else {
+            continue;
+        };
+        if let Instruction::NifStartBifIntercept { arity, .. } = &module.instructions[body] {
+            head_intercepts += 1;
+            if *arity != function.arity {
+                return Err(RelocatableCodecError::InvalidModule(format!(
+                    "nif_start intercept arity {} disagrees with containing function {}/{}",
+                    arity,
+                    function.name.atom(),
+                    function.arity,
+                )));
+            }
+        }
+    }
+    if head_intercepts != intercept_count {
+        return Err(RelocatableCodecError::InvalidModule(
+            "nif_start intercept is not the first body instruction of its function".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// An immutable atom namespace used only by the pre-admission validation pass.
 ///
 /// Constructing it parses just enough of the header to discover the admission
@@ -706,6 +784,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 
     fn module(&mut self, module: &DreamModule) -> Result<(), RelocatableCodecError> {
+        validate_nif_start_layout(module)?;
         self.atom(&module.name)?;
         self.count(module.functions.len())?;
         for function in &module.functions {
@@ -797,11 +876,10 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.u32(3);
                 self.u32(*index);
             }
-            Instruction::NifStart => self.u32(4),
-            Instruction::NifStartBifIntercept { bif: _, arity } => {
-                self.u32(5);
-                self.u32(*arity);
-            }
+            // Persist only the compiler marker. Native coverage and the live
+            // dispatch handle belong to the destination VM, while the
+            // containing FunctionIr supplies the authoritative arity.
+            Instruction::NifStart | Instruction::NifStartBifIntercept { .. } => self.u32(4),
             Instruction::OnLoad => self.u32(6),
             Instruction::Move { src, dst } => {
                 self.u32(7);
@@ -2285,47 +2363,18 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 label_offsets.insert(Label(*n), ip);
             }
         }
-        let mut function_entries = Vec::with_capacity(functions.len());
-        for function in &functions {
-            let entry = label_offsets.get(&function.entry).copied().ok_or_else(|| {
-                RelocatableCodecError::InvalidModule(format!(
-                    "function entry label {} is absent",
-                    function.entry.0
-                ))
-            })?;
-            if function_entries.last().is_some_and(|prior| entry <= *prior) {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "function entries are duplicated or not in code order".to_owned(),
-                ));
-            }
-            function_entries.push(entry);
-        }
-
-        let intercept_count = instructions
-            .iter()
-            .filter(|instruction| matches!(instruction, Instruction::NifStartBifIntercept { .. }))
-            .count();
-        let mut rebound_intercepts = 0;
+        let function_entries = function_entry_offsets(&functions, &label_offsets)?;
         for (index, function) in functions.iter().enumerate() {
             let start = function_entries[index];
             let end = function_entries
                 .get(index + 1)
                 .copied()
                 .unwrap_or(instructions.len());
-            for instruction in &mut instructions[start..end] {
-                let Instruction::NifStartBifIntercept { arity, .. } = instruction else {
-                    continue;
-                };
-                rebound_intercepts += 1;
-                if *arity != function.arity {
-                    return Err(RelocatableCodecError::InvalidModule(format!(
-                        "nif_start intercept arity {} disagrees with containing function {}/{}",
-                        *arity,
-                        function.name.atom(),
-                        function.arity,
-                    )));
-                }
-                *instruction =
+            let Some(body) = first_body_instruction_index(&instructions, start, end) else {
+                continue;
+            };
+            if matches!(instructions[body], Instruction::NifStart) {
+                instructions[body] =
                     match self
                         .bifs
                         .resolve_bif(name.atom(), function.name.atom(), function.arity)
@@ -2337,11 +2386,6 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                         None => Instruction::NifStart,
                     };
             }
-        }
-        if rebound_intercepts != intercept_count {
-            return Err(RelocatableCodecError::InvalidModule(
-                "nif_start intercept appears outside every function body".to_owned(),
-            ));
         }
         crate::lower::check_label_refs(&instructions, &label_offsets)
             .map_err(|err| RelocatableCodecError::InvalidModule(err.to_string()))?;
@@ -2407,14 +2451,10 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             },
             2 => Instruction::Label { n: self.u32()? },
             3 => Instruction::Line { index: self.u32()? },
+            // The containing function MFA reconstructs either the live
+            // intercept or this ordinary marker after function boundaries are
+            // validated. Schema 2 has no producer-coverage-specific tag.
             4 => Instruction::NifStart,
-            // This is a lowering marker, not a persisted required BIF. The
-            // containing function MFA reconstructs or downgrades it after all
-            // labels and function boundaries have been validated.
-            5 => Instruction::NifStartBifIntercept {
-                bif: BifRef::new(0),
-                arity: self.u32()?,
-            },
             6 => Instruction::OnLoad,
             7 => Instruction::Move {
                 src: self.operand()?,
@@ -3671,9 +3711,15 @@ mod tests {
     }
 
     #[test]
-    fn nif_intercept_rebinds_from_containing_function_or_restores_marker() {
-        let mut module = simple_module();
-        module.instructions = vec![
+    fn nif_start_wire_marker_rebinds_from_the_current_containing_mfa() {
+        let mut plain = simple_module();
+        plain.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::NifStart,
+            Instruction::Return,
+        ];
+        let mut intercepted = simple_module();
+        intercepted.instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::NifStartBifIntercept {
                 bif: BifRef::new(7),
@@ -3682,7 +3728,12 @@ mod tests {
             Instruction::Return,
         ];
         let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
-        let bytes = encode_relocatable_module(&module, &plan, &NoBifs).unwrap();
+        let bytes = encode_relocatable_module(&plain, &plan, &NoBifs).unwrap();
+        assert_eq!(
+            encode_relocatable_module(&intercepted, &plan, &NoBifs).unwrap(),
+            bytes,
+            "producer-side native coverage must not change persistent bytes",
+        );
 
         let covered_atoms = CountingLowerer::default();
         let covered = decode_relocatable_module(
@@ -3735,5 +3786,82 @@ mod tests {
             rebound_uncovered.module.instructions[1],
             Instruction::NifStart
         ));
+    }
+
+    #[test]
+    fn intercept_layout_is_validated_and_non_head_plain_marker_is_preserved() {
+        let plan = AtomAdmissionPlan::new(vec![atom("sample"), atom("run")]).unwrap();
+
+        let mut wrong_arity = simple_module();
+        wrong_arity.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::NifStartBifIntercept {
+                bif: BifRef::new(7),
+                arity: 1,
+            },
+            Instruction::Return,
+        ];
+        assert!(matches!(
+            encode_relocatable_module(&wrong_arity, &plan, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(detail))
+                if detail.contains("intercept arity")
+        ));
+
+        let mut late_intercept = simple_module();
+        late_intercept.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+            Instruction::NifStartBifIntercept {
+                bif: BifRef::new(7),
+                arity: 0,
+            },
+        ];
+        assert!(matches!(
+            encode_relocatable_module(&late_intercept, &plan, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(detail))
+                if detail.contains("first body instruction")
+        ));
+
+        let mut late_marker = simple_module();
+        late_marker.instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+            Instruction::NifStart,
+        ];
+        let bytes = encode_relocatable_module(&late_marker, &plan, &NoBifs).unwrap();
+        let lowerer = CountingLowerer::default();
+        let decoded = decode_relocatable_module(
+            &bytes,
+            &lowerer,
+            &NoBifs,
+            BeamSourceIdentity::Synthetic,
+            true,
+            RelocatableDecodeLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            decoded.module.instructions[2],
+            Instruction::NifStart
+        ));
+    }
+
+    #[test]
+    fn prior_relocatable_schema_is_rejected_before_live_admission() {
+        let (mut bytes, _) = encoded_simple();
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&1_u32.to_le_bytes());
+        let lowerer = CountingLowerer::default();
+
+        assert!(matches!(
+            decode_relocatable_module(
+                &bytes,
+                &lowerer,
+                &NoBifs,
+                BeamSourceIdentity::Synthetic,
+                true,
+                RelocatableDecodeLimits::default(),
+            ),
+            Err(RelocatableCodecError::UnsupportedVersion(1))
+        ));
+        assert_eq!(lowerer.attempts(), 0);
     }
 }

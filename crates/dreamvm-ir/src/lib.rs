@@ -492,6 +492,11 @@ pub enum Instruction {
     /// matching the C BEAM behaviour for a `-nifs([...])` function whose
     /// NIF failed to load.
     ///
+    /// Relocatable IR persists this function-head marker, not the producer's
+    /// coverage decision. Binding resolves the containing function MFA against
+    /// the destination VM and reconstructs either this marker or
+    /// [`Instruction::NifStartBifIntercept`].
+    ///
     /// OTP opcode 179.
     NifStart,
 
@@ -506,8 +511,12 @@ pub enum Instruction {
     /// without the dispatch, the local call jumped past the marker into
     /// the stub `erlang:nif_error(undef)` body even though
     /// `prim_tty:tty_create/1` is a registered DREAM BIF.
+    ///
+    /// This is live in-memory state, not persistent identity. Relocatable IR
+    /// encodes the same canonical marker as [`Instruction::NifStart`], then
+    /// derives the destination [`BifRef`] and arity from the containing MFA.
     NifStartBifIntercept {
-        /// The native BIF to dispatch (resolved at IR-lowering time).
+        /// The native BIF to dispatch for this live module binding.
         bif: BifRef,
         /// The function's arity -- also the number of x-registers to read
         /// as arguments. Carried because [`BifRef`] is just an index into

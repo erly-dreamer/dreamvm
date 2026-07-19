@@ -144,6 +144,11 @@ from their MFA. A `nif_start` interception is also reconstructed from the
 containing function's MFA against the current VM, so linked native coverage
 remains a bind-time decision.
 
+Relocatable-IR schema 2 implements that `nif_start` rule by canonicalizing the
+function-head plain and intercepted forms to one wire marker. Destination
+binding derives both the live handle and arity from the containing MFA; no
+producer-side native-coverage decision survives in the artifact.
+
 The envelope deliberately does not fingerprint the whole BIF inventory. An
 unrelated linked native crate or a generated cost overlay must not invalidate
 an otherwise usable OTP image. Reduction costs remain owned by the live BIF

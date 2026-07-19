@@ -217,8 +217,8 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
     assert_eq!(
         digest,
         [
-            227, 159, 69, 148, 17, 180, 214, 52, 44, 134, 62, 197, 247, 52, 191, 104, 79, 77, 83,
-            175, 49, 76, 71, 79, 109, 245, 111, 138, 129, 225, 35, 36,
+            73, 12, 218, 20, 142, 123, 162, 80, 208, 106, 184, 79, 215, 144, 247, 195, 215, 240,
+            137, 71, 8, 78, 82, 158, 127, 143, 223, 206, 14, 163, 81, 183,
         ],
         "schema-v1 canonical bytes changed"
     );
@@ -267,6 +267,16 @@ fn applicability_is_distinct_from_format_failure() {
             dimension: SchemaDimension::TypeFacts,
             image: SchemaVersions::CURRENT.type_facts,
             runtime: wrong_schema.schemas.type_facts,
+        })
+    );
+    let mut wrong_binding_schema = requirements();
+    wrong_binding_schema.schemas.bif_binding += 1;
+    assert_eq!(
+        image.applicability(&wrong_binding_schema),
+        ImageApplicability::Rejected(ApplicabilityRejection::SchemaMismatch {
+            dimension: SchemaDimension::BifBinding,
+            image: SchemaVersions::CURRENT.bif_binding,
+            runtime: wrong_binding_schema.schemas.bif_binding,
         })
     );
     let mut wrong_otp = requirements();

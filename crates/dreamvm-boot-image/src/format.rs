@@ -21,7 +21,7 @@ pub const LOWERING_SEMANTICS_SCHEMA_VERSION: u32 = 1;
 /// Current atom-plan applicability version.
 pub const ATOM_PLAN_SCHEMA_VERSION: u32 = 1;
 /// Current symbolic BIF-binding applicability version.
-pub const BIF_BINDING_SCHEMA_VERSION: u32 = 1;
+pub const BIF_BINDING_SCHEMA_VERSION: u32 = 2;
 /// Current literal/ETF applicability version.
 pub const LITERAL_ETF_SCHEMA_VERSION: u32 = 1;
 /// Current type-fact projection applicability version.

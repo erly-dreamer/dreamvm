@@ -18,7 +18,7 @@ use dreamvm_ir::{
     AtomAdmissionPlan, AtomLowerer, RecordingAtomLowerer, encode_relocatable_module, lower,
 };
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256, parse_beam};
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, BifRef, BifResolver};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
@@ -59,6 +59,60 @@ impl AtomLowerer for FailingLowerer {
             reason: "test atom cap".to_owned(),
         })
     }
+}
+
+struct AddedNifCoverage(BifTable);
+
+impl AddedNifCoverage {
+    fn new() -> Self {
+        Self(BifTable::new())
+    }
+}
+
+impl BifResolver for AddedNifCoverage {
+    fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        if module.as_str() == "factorial" && function.as_str() == "fact" && arity == 1 {
+            Some(BifRef::new(42))
+        } else {
+            self.0.resolve_bif(module, function, arity)
+        }
+    }
+
+    fn resolve_static_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.0.resolve_static_bif(module, function, arity)
+    }
+
+    fn resolve_process_bif_index(&self, module: &Atom, function: &Atom, arity: u32) -> Option<u32> {
+        self.0.resolve_process_bif_index(module, function, arity)
+    }
+}
+
+fn first_body_instruction(module: &dreamvm_ir::DreamModule, function: &str) -> usize {
+    let function_index = module
+        .functions
+        .iter()
+        .position(|candidate| candidate.name.atom().as_str() == function)
+        .expect("fixture function");
+    let start = module
+        .label_offsets
+        .get(&module.functions[function_index].entry)
+        .copied()
+        .expect("function entry label");
+    let end = module
+        .functions
+        .get(function_index + 1)
+        .and_then(|next| module.label_offsets.get(&next.entry).copied())
+        .unwrap_or(module.instructions.len());
+    (start..end)
+        .find(|index| {
+            !matches!(
+                module.instructions[*index],
+                dreamvm_ir::Instruction::Label { .. }
+                    | dreamvm_ir::Instruction::Line { .. }
+                    | dreamvm_ir::Instruction::FuncInfo { .. }
+            )
+        })
+        .expect("function body")
 }
 
 fn runtime_zip(raw: &[u8]) -> Vec<u8> {
@@ -173,6 +227,55 @@ fn exact_embedded_source_uses_validated_relocatable_payload() {
         resolved.bytes,
         dreamvm_test_fixtures::fixture_bytes("factorial")
     );
+}
+
+#[test]
+fn accepted_image_rebinds_plain_nif_start_from_the_current_vm_table() {
+    let raw = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+    let zip = runtime_zip(&raw);
+    let repr = parse_beam(&raw).unwrap();
+    let source_atoms = AtomTable::default();
+    let source_lowerer = TableLowerer(&source_atoms);
+    let recorder = RecordingAtomLowerer::new(&source_lowerer);
+    let source_bifs = BifTable::new();
+    let mut source_module = lower(&repr, &recorder, &source_bifs).unwrap();
+    let body = first_body_instruction(&source_module, "fact");
+    source_module.instructions[body] = dreamvm_ir::Instruction::NifStart;
+    let plan = recorder.plan();
+    let payload = encode_relocatable_module(&source_module, &plan, &source_bifs).unwrap();
+    let image = image_bytes(&zip, RawBeamSha256::digest(&raw), payload, plan);
+    let path = attached_path(zip, image);
+    let name = atom("factorial");
+    let resolved = path.resolve_module(&name).unwrap().unwrap();
+
+    let covered_atoms = AtomTable::default();
+    let covered = prepare_resolved_module(
+        &name,
+        &resolved,
+        &TableLowerer(&covered_atoms),
+        &AddedNifCoverage::new(),
+    )
+    .unwrap();
+    assert!(matches!(covered.admission, BootImageAdmission::Accepted));
+    assert!(matches!(
+        covered.module.instructions[body],
+        dreamvm_ir::Instruction::NifStartBifIntercept { bif, arity: 1 }
+            if bif == BifRef::new(42)
+    ));
+
+    let uncovered_atoms = AtomTable::default();
+    let uncovered = prepare_resolved_module(
+        &name,
+        &resolved,
+        &TableLowerer(&uncovered_atoms),
+        &BifTable::new(),
+    )
+    .unwrap();
+    assert!(matches!(uncovered.admission, BootImageAdmission::Accepted));
+    assert!(matches!(
+        uncovered.module.instructions[body],
+        dreamvm_ir::Instruction::NifStart
+    ));
 }
 
 #[test]

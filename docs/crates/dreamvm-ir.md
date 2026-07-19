@@ -151,7 +151,7 @@ source code-server admission; no CLI path produces or carries the payload yet.
 They are intentionally not a public boot-image promise or multi-module
 envelope.
 
-Schema version 1 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 2 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -160,11 +160,15 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-`NifStartBifIntercept` is the exception to persisted direct-BIF identity: its
-wire tag is a lowering marker tied to the containing function. Binding resolves
-that current function MFA and reconstructs the intercept when native coverage
-exists; otherwise it restores ordinary `NifStart`, allowing the compiler stub
-to retain its normal `undef` behavior.
+`NifStart` at a function body head and the live `NifStartBifIntercept` form
+share one canonical wire marker. The payload carries neither producer-side
+native coverage nor a numeric BIF handle. Binding resolves the containing MFA
+against the destination registry and reconstructs the intercept, using the
+containing `FunctionIr` arity, when current native coverage exists; otherwise
+the marker remains ordinary `NifStart`, allowing the compiler stub to retain
+its normal `undef` behavior. An intercepted form is valid only at that function
+head and must agree with the containing arity. Ordinary `NifStart` instructions
+elsewhere remain ordinary instructions and are not candidates for rebinding.
 
 `RecordingAtomLowerer` records unique atom-admission attempts in first-attempt
 order during ordinary lowering. Successful direct-BIF lowering admits its MFA

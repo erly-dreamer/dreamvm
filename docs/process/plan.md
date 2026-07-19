@@ -41,9 +41,10 @@ first row justify reopening. See the
 
 ### Boot performance — active
 
-Complete the first exact-source OTP BootImage workflow. First make persisted
-`nif_start` instructions rebind against the assembled VM, then generate the
-fixed no-dot OTP boot set from the finalized embedded ZIP, carry it through OTP
+Complete the first exact-source OTP BootImage workflow. Persisted function-head
+`nif_start` markers now rebind against the assembled VM without preserving
+producer-side native coverage. Next generate the fixed no-dot OTP boot set from
+the finalized embedded ZIP, carry it through OTP
 and Elixir runtime profiles, preserve typed same-source raw fallback, and
 measure image-enabled and image-disabled startup in the same executable. See
 the [boot performance plan](../plans/boot-performance.md).

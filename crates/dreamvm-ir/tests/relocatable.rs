@@ -51,10 +51,12 @@ fn off(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
 }
 
-/// One deliberately audited instance of every schema-bearing IR variant.
+/// One deliberately audited instance of every schema-bearing wire shape.
 ///
 /// The encoder's exhaustive match makes a new enum variant fail compilation;
 /// this corpus then has to be extended before its exact count can pass again.
+/// `NifStart` and `NifStartBifIntercept` deliberately share one persistent
+/// marker and have focused live-rebinding coverage in `relocatable.rs`.
 #[allow(clippy::too_many_lines)]
 fn every_instruction_variant() -> Vec<Instruction> {
     let module = indexed("sample", 0);
@@ -169,7 +171,6 @@ fn every_instruction_variant() -> Vec<Instruction> {
         },
         Instruction::Line { index: 1 },
         Instruction::NifStart,
-        Instruction::NifStartBifIntercept { bif, arity: 0 },
         Instruction::OnLoad,
         Instruction::Move {
             src: lit(),
@@ -730,8 +731,8 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     let instructions = every_instruction_variant();
     assert_eq!(
         instructions.len(),
-        130,
-        "audit every current Instruction variant"
+        129,
+        "audit every current persistent Instruction shape"
     );
     let mut labels = LabelOffsets::new();
     labels.insert(Label(1), 0);
@@ -823,7 +824,12 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     )
     .unwrap();
 
-    assert_eq!(decoded.module.instructions, module.instructions);
+    let mut rebound_instructions = module.instructions.clone();
+    rebound_instructions[3] = Instruction::NifStartBifIntercept {
+        bif: BifRef::new(7),
+        arity: 0,
+    };
+    assert_eq!(decoded.module.instructions, rebound_instructions);
     assert_eq!(decoded.module.functions, module.functions);
     assert_eq!(decoded.module.line_map, module.line_map);
     assert_eq!(decoded.module.metadata.exports, module.metadata.exports);

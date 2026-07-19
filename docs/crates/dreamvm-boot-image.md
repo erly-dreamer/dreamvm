@@ -128,6 +128,10 @@ not an artifact retry.
 The whole BIF inventory and dynamic reduction costs are not image identity.
 Required direct calls bind by MFA, external-call caches and NIF interception
 are reconstructed, and the live BIF/NIF table remains the cost authority.
+Relocatable-IR schema 2 persists function-head plain and intercepted
+`nif_start` forms as the same marker. Binding derives the destination handle
+and arity from the containing MFA, upgrading for current native coverage and
+otherwise leaving the marker plain; producer coverage is not preserved.
 
 ## Out of scope
 
