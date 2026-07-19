@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use dreamvm_loader::BeamSourceIdentity;
+use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo};
 use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm};
 use erly_symbols::{Atom, Mfa};
 
@@ -151,6 +151,56 @@ pub struct DecodedRelocatableModule {
     pub atom_plan: AtomAdmissionPlan,
 }
 
+/// One relocatable payload that passed complete symbolic validation.
+///
+/// Preparation resolves every required BIF by MFA and constructs a complete
+/// module in an isolated atom namespace. It therefore performs every fallible
+/// format and structural check before a live atom owner is touched. The
+/// prepared value then carries the validated admission plan and provenance
+/// summary into one live binding pass without repeating symbolic validation.
+pub struct PreparedRelocatableModule<'a> {
+    bytes: &'a [u8],
+    module_offset: usize,
+    atom_plan: AtomAdmissionPlan,
+    loaded: LoadedModuleInfo,
+    source_identity: BeamSourceIdentity,
+    keep_type_facts: bool,
+    limits: RelocatableDecodeLimits,
+}
+
+impl PreparedRelocatableModule<'_> {
+    /// Atom names in the exact order that live binding will replay them.
+    pub const fn atom_plan(&self) -> &AtomAdmissionPlan {
+        &self.atom_plan
+    }
+
+    /// Module name, OTP MD5, and compiler-emitted `on_load` identity proved by
+    /// the symbolic payload.
+    pub const fn loaded_info(&self) -> &LoadedModuleInfo {
+        &self.loaded
+    }
+
+    /// Bind the already-validated payload into live atom and BIF owners.
+    ///
+    /// A failure after this call starts may follow partial atom admission and
+    /// is therefore an ordinary module-load failure, not an artifact retry
+    /// signal.
+    pub fn bind(
+        self,
+        atoms: &impl AtomLowerer,
+        bifs: &impl BifResolver,
+    ) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
+        let mut dec = Decoder::new_at(self.bytes, self.module_offset, atoms, bifs, self.limits);
+        dec.bind_plan(&self.atom_plan)?;
+        let module = dec.module(self.source_identity, self.keep_type_facts)?;
+        debug_assert_eq!(dec.remaining(), 0);
+        Ok(DecodedRelocatableModule {
+            module,
+            atom_plan: self.atom_plan,
+        })
+    }
+}
+
 /// Typed failures at the relocatable IR format and binding boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum RelocatableCodecError {
@@ -258,20 +308,19 @@ pub fn encode_relocatable_module(
     Ok(enc.bytes)
 }
 
-/// Decode and bind one relocatable module.
+/// Validate one relocatable module without touching the live atom owner.
 ///
 /// `source_identity` comes from the artifact directory that admitted this
 /// payload; it is never read from the IR bytes. `keep_type_facts` is the live
 /// type-fact trust decision made from that directory's source `Type` version
 /// and the current diagnostic policy.
-pub fn decode_relocatable_module(
-    bytes: &[u8],
-    atoms: &impl AtomLowerer,
+pub fn prepare_relocatable_module<'a>(
+    bytes: &'a [u8],
     bifs: &impl BifResolver,
     source_identity: BeamSourceIdentity,
     keep_type_facts: bool,
     limits: RelocatableDecodeLimits,
-) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
+) -> Result<PreparedRelocatableModule<'a>, RelocatableCodecError> {
     if bytes.len() > limits.max_payload_bytes {
         return Err(RelocatableCodecError::Limit {
             what: "payload bytes",
@@ -288,21 +337,60 @@ pub fn decode_relocatable_module(
     let validation_bifs = ValidationBifResolver(bifs);
     let mut validation = Decoder::new(bytes, &validation_atoms, &validation_bifs, limits);
     let atom_plan = validation.header_and_atom_plan()?;
+    let module_offset = validation.pos;
     validation.bind_plan(&atom_plan)?;
-    let _symbolic_module = validation.module(source_identity, keep_type_facts)?;
+    let symbolic_module = validation.module(source_identity, keep_type_facts)?;
     if validation.remaining() != 0 {
         return Err(RelocatableCodecError::TrailingBytes(validation.remaining()));
     }
+    let loaded = symbolic_loaded_info(&symbolic_module);
 
-    // Only a payload that passed the complete symbolic pass may replay its
-    // admission plan into the live atom owner and resolve live BIF handles.
-    let mut dec = Decoder::new(bytes, atoms, bifs, limits);
-    let replayed_plan = dec.header_and_atom_plan()?;
-    debug_assert_eq!(replayed_plan, atom_plan);
-    dec.bind_plan(&atom_plan)?;
-    let module = dec.module(source_identity, keep_type_facts)?;
-    debug_assert_eq!(dec.remaining(), 0);
-    Ok(DecodedRelocatableModule { module, atom_plan })
+    Ok(PreparedRelocatableModule {
+        bytes,
+        module_offset,
+        atom_plan,
+        loaded,
+        source_identity,
+        keep_type_facts,
+        limits,
+    })
+}
+
+/// Decode and bind one relocatable module through the prepared boundary.
+pub fn decode_relocatable_module(
+    bytes: &[u8],
+    atoms: &impl AtomLowerer,
+    bifs: &impl BifResolver,
+    source_identity: BeamSourceIdentity,
+    keep_type_facts: bool,
+    limits: RelocatableDecodeLimits,
+) -> Result<DecodedRelocatableModule, RelocatableCodecError> {
+    prepare_relocatable_module(bytes, bifs, source_identity, keep_type_facts, limits)?
+        .bind(atoms, bifs)
+}
+
+fn symbolic_loaded_info(module: &DreamModule) -> LoadedModuleInfo {
+    let on_load = module
+        .functions
+        .iter()
+        .enumerate()
+        .find_map(|(index, function)| {
+            let start = module.label_offsets.get(&function.entry).copied()?;
+            let end = module
+                .functions
+                .get(index + 1)
+                .and_then(|next| module.label_offsets.get(&next.entry).copied())
+                .unwrap_or(module.instructions.len());
+            module.instructions[start..end]
+                .iter()
+                .any(|instruction| matches!(instruction, Instruction::OnLoad))
+                .then(|| Mfa::new(module.name.atom().clone(), function.name.atom().clone(), 0))
+        });
+    LoadedModuleInfo {
+        name: module.name.atom().clone(),
+        md5: module.metadata.md5,
+        on_load,
+    }
 }
 
 /// An immutable atom namespace used only by the pre-admission validation pass.
@@ -1782,6 +1870,24 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         Self {
             bytes,
             pos: 0,
+            atom_lowerer,
+            bifs,
+            limits,
+            atoms: Vec::new(),
+            atoms_by_name: HashMap::new(),
+        }
+    }
+
+    fn new_at(
+        bytes: &'a [u8],
+        pos: usize,
+        atom_lowerer: &'a A,
+        bifs: &'a B,
+        limits: RelocatableDecodeLimits,
+    ) -> Self {
+        Self {
+            bytes,
+            pos,
             atom_lowerer,
             bifs,
             limits,

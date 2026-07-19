@@ -22,7 +22,7 @@ mod identity;
 
 pub use applicability::{
     ApplicabilityRejection, ImageApplicability, ImageRequirements, ModuleApplicability,
-    ModuleExpectation, ModuleRejection, SchemaDimension,
+    ModuleExpectation, ModuleRejection, SchemaDimension, SourceModuleExpectation,
 };
 pub use format::{
     ATOM_PLAN_SCHEMA_VERSION, BIF_BINDING_SCHEMA_VERSION, BOOT_IMAGE_SCHEMA_VERSION, BootImage,

@@ -28,9 +28,10 @@ mod type_facts;
 pub use dreamvm_loader::BeamSourceIdentity;
 pub use lower::lower;
 pub use relocatable::{
-    AtomAdmissionPlan, DecodedRelocatableModule, RELOCATABLE_IR_SCHEMA_VERSION,
-    RecordingAtomLowerer, RelocatableCodecError, RelocatableDecodeLimits,
-    decode_relocatable_module, encode_relocatable_module,
+    AtomAdmissionPlan, DecodedRelocatableModule, PreparedRelocatableModule,
+    RELOCATABLE_IR_SCHEMA_VERSION, RecordingAtomLowerer, RelocatableCodecError,
+    RelocatableDecodeLimits, decode_relocatable_module, encode_relocatable_module,
+    prepare_relocatable_module,
 };
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
@@ -44,6 +45,16 @@ use std::sync::{Arc, OnceLock};
 use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Whether live policy permits compiler type facts from this source `Type`
+/// chunk version.
+///
+/// Raw lowering and relocatable artifact admission share this decision so an
+/// image cannot silently retain facts that the diagnostic kill switch or an
+/// unknown compiler schema would discard from ordinary loading.
+pub fn type_chunk_version_trusted(version: Option<u32>) -> bool {
+    lower::type_chunk_version_trusted(version)
+}
 
 // ---------------------------------------------------------------------------
 // Register

@@ -145,9 +145,10 @@ definition so external construction can enforce `-export_record`.
 ## Relocatable module boundary
 
 This crate owns the exhaustive, versioned wire representation of one lowered
-module. `encode_relocatable_module` and `decode_relocatable_module` are an
-internal artifact seam; no runtime or CLI path consumes the payload yet. They
-are intentionally not a public boot-image promise or multi-module envelope.
+module. `encode_relocatable_module`, `prepare_relocatable_module`, and
+`decode_relocatable_module` are an internal artifact seam; no code-server or
+CLI path consumes the payload yet. They are intentionally not a public
+boot-image promise or multi-module envelope.
 
 Schema version 1 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
@@ -170,14 +171,17 @@ atoms as well as producing the live handle, so the recorded plan is sufficient
 to symbolize every serialized field. Encoding fails if any module, metadata,
 term, record, or BIF atom is absent from that plan.
 
-Decode is deliberately transactional with respect to the live atom owner. A
-first pass parses the complete payload into plan-local symbolic identities,
-checks all bounds, UTF-8, tags, ETF trees, required BIF MFAs, labels, metadata,
-and trailing bytes, and builds a structurally valid module without admitting a
-live atom. Only then does the second pass replay the plan through
-`AtomLowerer`, bind BIFs, and construct the destination `DreamModule`. A late
-corrupt instruction, dangling label, missing BIF, or trailing byte therefore
-causes zero live atom-admission attempts.
+Decode is deliberately transactional with respect to the live atom owner.
+`prepare_relocatable_module` parses the complete payload into plan-local
+symbolic identities, checks all bounds, UTF-8, tags, ETF trees, required BIF
+MFAs, labels, metadata, and trailing bytes, and builds a structurally valid
+module without admitting a live atom. Its prepared value exposes the proved
+atom plan and loader metadata, then starts live binding after the already
+validated header and plan. `decode_relocatable_module` is the convenience path
+through those same prepare and bind phases. A late corrupt instruction,
+dangling label, missing BIF, or trailing byte therefore causes zero live
+atom-admission attempts; an atom-cap failure after binding starts remains a
+real module-load failure rather than an artifact retry.
 
 The payload carries functions, instructions, exports, attributes, compile
 metadata, MD5, line maps, optional trusted type facts, and native-record
@@ -205,7 +209,8 @@ DREAM currently accepts the version 3 and version 4 chunk semantics used by
 the pinned OTP line. Older, absent, unknown, or explicitly disabled facts
 produce an empty table, so runtime guards remain in place. The facts may affect
 optimized values but never memory safety. `DREAM_JIT_NO_TYPE_FACTS` disables
-the table at module-load time for diagnosis and performance comparison.
+the table at module-load time for diagnosis and performance comparison. Raw
+lowering and artifact admission use the same exported trust decision.
 
 ## Errors and trust boundary
 

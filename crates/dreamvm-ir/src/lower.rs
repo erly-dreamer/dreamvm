@@ -341,7 +341,7 @@ pub fn lower(
 /// `DREAM_JIT_NO_TYPE_FACTS` (any value) forces the untrusted path regardless
 /// of version. This provides a diagnostic and measurement control. It is read
 /// once per module load, not per operand.
-fn type_chunk_version_trusted(version: Option<u32>) -> bool {
+pub(crate) fn type_chunk_version_trusted(version: Option<u32>) -> bool {
     if std::env::var_os("DREAM_JIT_NO_TYPE_FACTS").is_some() {
         return false;
     }

@@ -43,6 +43,17 @@ pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
 pub struct RawBeamSha256([u8; 32]);
 
 impl RawBeamSha256 {
+    /// Hash one exact raw BEAM byte stream for persistent-artifact admission.
+    ///
+    /// Ordinary loading should continue to obtain this identity from
+    /// [`parse_beam`], which only returns it after the BEAM file is accepted.
+    /// Artifact admission is different: it compares the selected raw bytes
+    /// with a previously validated source before deciding whether parsing is
+    /// necessary for fallback.
+    pub fn digest(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
     /// Construct an identity from a previously computed canonical digest.
     ///
     /// Persistent artifact decoders use this after their own integrity and
@@ -360,8 +371,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
     // header and padding, rather than a selected chunk set; artifact identity
     // must change when any supplied byte changes. This is separate from
     // `module_md5()`.
-    let source_identity =
-        BeamSourceIdentity::RawBeam(RawBeamSha256(Sha256::digest(complete_input).into()));
+    let source_identity = BeamSourceIdentity::RawBeam(RawBeamSha256::digest(complete_input));
 
     Ok(ModuleRepr {
         source_identity,
@@ -459,6 +469,11 @@ mod tests {
             RawBeamSha256::new(digest.into_bytes()),
             digest,
             "validated artifact bytes reconstruct the canonical identity"
+        );
+        assert_eq!(
+            RawBeamSha256::digest(dreamvm_test_fixtures::fixture_bytes("factorial")),
+            digest,
+            "artifact admission hashes the exact same complete bytes"
         );
     }
 

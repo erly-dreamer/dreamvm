@@ -7,7 +7,7 @@ use dreamvm_ir::{
     FactBound, FunctionIr, Instruction, Label, LabelOffsets, MakeFun3Args, Operand, OperandRole,
     OperandTypeFact, RecordDef, RecordFieldDef, RecordingAtomLowerer, Register,
     RelocatableDecodeLimits, TypeFactKind, decode_relocatable_module, encode_relocatable_module,
-    lower,
+    lower, prepare_relocatable_module,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm, Term};
@@ -664,15 +664,25 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     // not source-process AtomIndex values.
     target_atoms.intern("unrelated_before_replay").unwrap();
     let target_lowerer = TableLowerer(&target_atoms);
-    let decoded = decode_relocatable_module(
+    let atoms_before_prepare = target_atoms.len();
+    let prepared = prepare_relocatable_module(
         &first,
-        &target_lowerer,
         &bifs,
         source_identity,
         true,
         RelocatableDecodeLimits::default(),
     )
-    .expect("decode fixture into a different atom table");
+    .expect("symbolically prepare fixture");
+    assert_eq!(
+        target_atoms.len(),
+        atoms_before_prepare,
+        "symbolic preparation must not touch the live atom table"
+    );
+    assert_eq!(prepared.atom_plan(), &plan);
+    assert_eq!(prepared.loaded_info(), &repr.loaded_info());
+    let decoded = prepared
+        .bind(&target_lowerer, &bifs)
+        .expect("bind fixture into a different atom table");
 
     assert_eq!(decoded.module.name.atom(), module.name.atom());
     assert_eq!(decoded.module.functions, module.functions);
@@ -686,6 +696,33 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
         rebound, first,
         "packed atom indices and rebuilt caches are omitted"
     );
+}
+
+#[test]
+fn prepared_payload_reports_compiler_emitted_on_load_without_live_admission() {
+    let source = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
+    let repr = parse_beam(source).expect("parse pinned on_load fixture");
+    let atoms = AtomTable::default();
+    let lowerer = TableLowerer(&atoms);
+    let recording = RecordingAtomLowerer::new(&lowerer);
+    let bifs = BifTable::new();
+    let module = lower(&repr, &recording, &bifs).expect("lower pinned on_load fixture");
+    let payload = encode_relocatable_module(&module, &recording.plan(), &bifs)
+        .expect("encode pinned on_load fixture");
+
+    let target_atoms = AtomTable::default();
+    let before = target_atoms.len();
+    let prepared = prepare_relocatable_module(
+        &payload,
+        &bifs,
+        repr.source_identity,
+        true,
+        RelocatableDecodeLimits::default(),
+    )
+    .expect("symbolically prepare on_load fixture");
+
+    assert_eq!(prepared.loaded_info(), &repr.loaded_info());
+    assert_eq!(target_atoms.len(), before);
 }
 
 #[test]

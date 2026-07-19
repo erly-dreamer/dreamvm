@@ -53,6 +53,12 @@ covers OTP's selected significant chunks for module compatibility, while raw
 identity changes when any input byte changes and is suitable for artifact or
 cache validation.
 
+`RawBeamSha256::digest` is the narrow exception for persistent-artifact
+admission. It hashes the exact already-selected fallback bytes before deciding
+whether BEAM parsing is necessary; it does not by itself claim that arbitrary
+bytes are a valid module. Ordinary loading continues to obtain raw identity
+only from a successful `parse_beam`.
+
 The BootImage boundary references `RawBeamSha256` and `LoadedModuleInfo` rather
 than defining another module-source identity. `RawBeamSha256::new` lets a
 validated artifact decoder reconstruct that exact value from canonical digest

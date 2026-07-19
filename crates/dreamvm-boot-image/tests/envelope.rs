@@ -6,7 +6,7 @@ use dreamvm_boot_image::{
     ApplicabilityRejection, ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath,
     FormatError, ImageApplicability, ImageRequirements, ModuleApplicability, ModuleExpectation,
     ModuleInput, ModuleLocator, ModuleRejection, SchemaDimension, SchemaVersions, SourceIdentity,
-    SourceLocator, SourceRole, VirtualRoot,
+    SourceLocator, SourceModuleExpectation, SourceRole, VirtualRoot,
 };
 use dreamvm_ir::AtomAdmissionPlan;
 use dreamvm_loader::{BeamSourceIdentity, LoadedModuleInfo, RawBeamSha256, parse_beam};
@@ -287,6 +287,18 @@ fn applicability_is_distinct_from_format_failure() {
     };
     assert!(matches!(
         image.select_module(&requirements(), &expected).unwrap(),
+        ModuleApplicability::Applicable(selected) if selected.payload() == b"opaque-a"
+    ));
+
+    let source_expected = SourceModuleExpectation {
+        source: expected.source.clone(),
+        entry: expected.entry.clone(),
+        raw_beam_sha256: expected.raw_beam_sha256,
+    };
+    assert!(matches!(
+        image
+            .select_source_module(&requirements(), &source_expected)
+            .unwrap(),
         ModuleApplicability::Applicable(selected) if selected.payload() == b"opaque-a"
     ));
 

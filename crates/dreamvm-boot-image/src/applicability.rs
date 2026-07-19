@@ -78,10 +78,41 @@ pub struct ModuleExpectation {
     pub type_chunk_version: Option<u32>,
 }
 
+/// Exact selected source and raw module identity available before BEAM parsing.
+///
+/// Runtime admission uses this narrower expectation so an applicable image can
+/// avoid disassembling the raw fallback. The selected payload must still prove
+/// that its symbolic module metadata agrees with the checksum-covered image
+/// directory before live atom admission begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceModuleExpectation {
+    /// Exact selected compressed archive.
+    pub source: SourceIdentity,
+    /// Canonical selected archive entry.
+    pub entry: EntryPath,
+    /// Exact selected raw BEAM digest.
+    pub raw_beam_sha256: RawBeamSha256,
+}
+
+impl SourceModuleExpectation {
+    /// Stable source/path lookup key.
+    pub fn locator(&self) -> ModuleLocator {
+        ModuleLocator::new(self.source.locator().clone(), self.entry.clone())
+    }
+}
+
 impl ModuleExpectation {
     /// Stable source/path lookup key.
     pub fn locator(&self) -> ModuleLocator {
         ModuleLocator::new(self.source.locator().clone(), self.entry.clone())
+    }
+
+    fn source_expectation(&self) -> SourceModuleExpectation {
+        SourceModuleExpectation {
+            source: self.source.clone(),
+            entry: self.entry.clone(),
+            raw_beam_sha256: self.raw_beam_sha256,
+        }
     }
 }
 
@@ -170,11 +201,16 @@ impl BootImage {
         ImageApplicability::Applicable
     }
 
-    /// Select and verify only one exact module after non-mutating applicability checks.
-    pub fn select_module(
+    /// Select one payload from an exact source and raw BEAM identity.
+    ///
+    /// This is the runtime fast-path check available before parsing the raw
+    /// fallback. The consumer remains responsible for validating the selected
+    /// symbolic module against [`SelectedModule::metadata`](crate::SelectedModule::metadata)
+    /// before mutating live VM state.
+    pub fn select_source_module(
         &self,
         requirements: &ImageRequirements,
-        expected: &ModuleExpectation,
+        expected: &SourceModuleExpectation,
     ) -> Result<ModuleApplicability<'_>, FormatError> {
         if let ImageApplicability::Rejected(reason) = self.applicability(requirements) {
             return Ok(ModuleApplicability::Rejected(ModuleRejection::Image(
@@ -209,6 +245,21 @@ impl BootImage {
                 ModuleRejection::RawBeamMismatch(locator),
             ));
         }
+        Ok(ModuleApplicability::Applicable(selected))
+    }
+
+    /// Select and verify only one exact module after non-mutating applicability checks.
+    pub fn select_module(
+        &self,
+        requirements: &ImageRequirements,
+        expected: &ModuleExpectation,
+    ) -> Result<ModuleApplicability<'_>, FormatError> {
+        let selected = self.select_source_module(requirements, &expected.source_expectation())?;
+        let ModuleApplicability::Applicable(selected) = selected else {
+            return Ok(selected);
+        };
+        let locator = expected.locator();
+        let metadata = selected.metadata();
         if metadata.loaded() != &expected.loaded {
             return Ok(ModuleApplicability::Rejected(
                 ModuleRejection::LoadedModuleInfoMismatch(locator),

@@ -1,6 +1,7 @@
 # dreamvm-boot-image
 
-Status: implemented internal envelope; no runtime or CLI consumer.
+Status: implemented internal envelope and prepared admission primitives; no
+code-server or CLI consumer.
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -69,6 +70,14 @@ stale image returns `ApplicabilityRejection` or `ModuleRejection` for a schema,
 OTP, source, raw BEAM, `LoadedModuleInfo`, or source `Type`-chunk mismatch.
 Those values are the future code server's typed reason to use the already
 selected raw source rather than advance to another code-path entry.
+
+Runtime admission can first use `SourceModuleExpectation` to check the exact
+selected archive, entry, and raw BEAM digest without parsing that fallback.
+The selected symbolic payload must then prove that its name, MD5, `on_load`
+identity, and atom plan agree with the checksum-covered directory metadata
+before live binding. `ModuleExpectation` remains the fuller check for callers
+that already possess loader-projected metadata. No code server attaches or
+consumes either path yet.
 
 ## Ownership boundaries
 
