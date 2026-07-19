@@ -146,11 +146,12 @@ features and carries an empty application bundle. An executable produced by
 - constructs an immutable application bundle from embedded archives; and
 - calls `run_with_bundle()` with that payload.
 
-The generator copies the distribution executable's exact OTP and Elixir ZIPs
-into `.dreamvm/runtime` and writes relative Cargo environment configuration for
-the extracted `dreamvm-cli` build script. Rebuilding a copied or ejected project
-therefore does not rediscover an ambient language installation or repack
-different runtime bytes.
+The generator copies the distribution executable's exact OTP ZIP, paired OTP
+BootImage, and optional Elixir ZIP into `.dreamvm/runtime`. It writes relative
+Cargo environment configuration for the extracted `dreamvm-cli` build script.
+Rebuilding a copied or ejected project therefore does not rediscover an ambient
+language installation, repack different runtime bytes, or repeat image
+lowering.
 
 ADR 0039 reserves a separate BootImage paired with the finalized runtime ZIP.
 When `embedded-otp` is enabled, the CLI build script derives the exact no-dot
@@ -160,11 +161,13 @@ production BIF table, and emits `embedded_boot_image.bin` beside
 unlowerable, or unencodable selected entry fails the build, and the image
 records the digest of the exact compressed ZIP bytes.
 
-That is currently a producer boundary only. The stock executable, generated
-projects, and `RuntimeBundle` do not carry, install, or consult the image, so
-runtime loading still follows the raw BEAM path and no public startup
-improvement is claimed. `dreamvm-boot-image` owns the envelope and the code
-server owns the later exact-source selection and fallback contract.
+OTP and Elixir profiles attach those bytes through `RuntimeBundle`; the minimal
+profile carries no image. Ordinary code-path selection remains authoritative,
+and only the exact embedded OTP archive winner may use the image. Structural,
+schema, release, archive, module, or symbolic-binding rejection is inspectable
+and returns to the same raw BEAM bytes before live mutation. No startup
+improvement is claimed before comparative measurement. `dreamvm-boot-image`
+owns the envelope and the code server owns exact-source admission and fallback.
 
 `doctor` hashes those carried bytes independently and compares them with the
 generated provenance. The `minimal` profile records no runtime archive, `otp`

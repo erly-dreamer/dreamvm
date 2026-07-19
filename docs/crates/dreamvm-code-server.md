@@ -228,8 +228,15 @@ timings and now also reports unified preparation time plus `accepted`,
 `raw_fallback`, or `not_considered`, so later boot measurements can distinguish
 saved lowering work from fallback cost.
 
-This is internal runtime plumbing. There is no CLI producer, generated-project
-carrying path, automatic attachment, or supported user workflow yet.
+`RuntimeBundle` carries the optional OTP image independently from its required
+raw archive and attaches it after registering archive handles, without changing
+path order. A malformed carried image is retained as a typed format rejection
+so the exact selected raw entry remains usable; the public programmatic
+`CodePath::attach_boot_image` seam stays transactional. The CLI producer and
+generated-project assembly verify and copy the exact archive/image pair for OTP
+and Elixir profiles, while the minimal profile carries neither. This is a
+supported transparent accelerator workflow, not an image-only runtime or a
+startup-performance claim.
 
 ## Boot and release artifacts
 
@@ -302,8 +309,9 @@ transactional store, not an executor or worker pool.
 - A failed `on_load` never leaves the candidate generation callable.
 - Module-keyed NIF load state cannot cross a VM or code generation, and a BIF
   owned by another native crate cannot validate an interception declaration.
-- Bundle constructors validate before exposing installable handles. Malformed
-  or contradictory embedded content fails closed.
+- Bundle constructors validate required archives before exposing installable
+  handles. Malformed or contradictory required content fails closed; malformed
+  optional image bytes remain an inspectable raw-fallback reason.
 - Unknown boot instructions and malformed release artifacts are typed parse
   errors from the erly readers; DREAM does not guess at an interpretation.
 - NIF registration collisions are startup errors. Wrapper-version drift is a

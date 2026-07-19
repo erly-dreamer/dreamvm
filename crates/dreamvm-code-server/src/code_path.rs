@@ -242,17 +242,28 @@ impl Eq for ResolvedModule {}
 
 #[derive(Clone)]
 struct AttachedBootImage {
-    image: Arc<BootImage>,
+    candidate: AttachedBootImageCandidate,
     requirements: ImageRequirements,
+}
+
+#[derive(Clone)]
+enum AttachedBootImageCandidate {
+    Valid(Arc<BootImage>),
+    Invalid(FormatError),
 }
 
 impl fmt::Debug for AttachedBootImage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AttachedBootImage")
-            .field("header", self.image.header())
-            .field("requirements", &self.requirements)
-            .finish()
+        let mut debug = formatter.debug_struct("AttachedBootImage");
+        match &self.candidate {
+            AttachedBootImageCandidate::Valid(image) => {
+                debug.field("header", image.header());
+            }
+            AttachedBootImageCandidate::Invalid(error) => {
+                debug.field("format_error", error);
+            }
+        }
+        debug.field("requirements", &self.requirements).finish()
     }
 }
 
@@ -264,8 +275,11 @@ pub(crate) struct ResolvedBootImageOrigin {
 }
 
 impl ResolvedBootImageOrigin {
-    pub(crate) fn image(&self) -> &BootImage {
-        &self.attachment.image
+    pub(crate) fn image(&self) -> Result<&BootImage, &FormatError> {
+        match &self.attachment.candidate {
+            AttachedBootImageCandidate::Valid(image) => Ok(image),
+            AttachedBootImageCandidate::Invalid(error) => Err(error),
+        }
     }
 
     pub(crate) fn requirements(&self) -> &ImageRequirements {
@@ -559,13 +573,38 @@ impl CodePath {
     ) -> Result<(), FormatError> {
         let image = BootImage::decode(bytes, DecodeLimits::default())?;
         self.boot_image = Some(AttachedBootImage {
-            image: Arc::new(image),
+            candidate: AttachedBootImageCandidate::Valid(Arc::new(image)),
             requirements: ImageRequirements {
                 schemas: SchemaVersions::CURRENT,
                 otp_release: otp_release.into(),
             },
         });
         Ok(())
+    }
+
+    /// Attach a bundled accelerator without making malformed optional bytes a
+    /// runtime-construction failure.
+    ///
+    /// Unlike the public transactional seam, a compiled runtime must retain a
+    /// decode failure long enough for an exact embedded source winner to report
+    /// typed raw fallback. Runtime bundles call this only after registering the
+    /// paired archive; the attachment is never a code-path entry.
+    pub(crate) fn attach_runtime_boot_image(
+        &mut self,
+        bytes: impl Into<Arc<[u8]>>,
+        otp_release: impl Into<String>,
+    ) {
+        let candidate = match BootImage::decode(bytes, DecodeLimits::default()) {
+            Ok(image) => AttachedBootImageCandidate::Valid(Arc::new(image)),
+            Err(error) => AttachedBootImageCandidate::Invalid(error),
+        };
+        self.boot_image = Some(AttachedBootImage {
+            candidate,
+            requirements: ImageRequirements {
+                schemas: SchemaVersions::CURRENT,
+                otp_release: otp_release.into(),
+            },
+        });
     }
 
     fn embedded_boot_image_origin(

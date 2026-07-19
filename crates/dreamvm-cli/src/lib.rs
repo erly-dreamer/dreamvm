@@ -1506,12 +1506,23 @@ pub fn compiled_runtime_bundle(
     profile: RuntimeProfile,
     applications: ApplicationBundle,
 ) -> Result<RuntimeBundle, RuntimeBundleError> {
-    RuntimeBundle::from_archives(
-        profile,
-        crate::embedded_otp::embedded_otp(),
-        crate::embedded_elixir::embedded_elixir(),
-        applications,
-    )
+    let otp = match profile {
+        RuntimeProfile::Minimal => None,
+        RuntimeProfile::Otp | RuntimeProfile::Elixir => crate::embedded_otp::embedded_otp(),
+    };
+    let elixir = (profile == RuntimeProfile::Elixir)
+        .then(crate::embedded_elixir::embedded_elixir)
+        .flatten();
+    let bundle = RuntimeBundle::from_archives(profile, otp, elixir, applications)?;
+    match (
+        bundle.has_otp(),
+        crate::embedded_otp::embedded_otp_boot_image(),
+    ) {
+        (true, Some(image)) => {
+            bundle.with_otp_boot_image(image, dreamvm_interp::pinned_otp_version())
+        }
+        _ => Ok(bundle),
+    }
 }
 
 /// Dispatch an Erlang or Elixir compatibility command selected by `argv[0]`.
@@ -2644,6 +2655,25 @@ mod unit_tests {
     // `ReprView` sites are test-only match patterns. Keep the import scoped to
     // tests so the module's production surface stays representation-free.
     use dreamvm_term::ReprView;
+
+    #[test]
+    fn compiled_runtime_carries_the_optional_image_with_otp_profiles() {
+        let profile = if cfg!(feature = "embedded-elixir") {
+            RuntimeProfile::Elixir
+        } else if cfg!(feature = "embedded-otp") {
+            RuntimeProfile::Otp
+        } else {
+            RuntimeProfile::Minimal
+        };
+        let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
+        assert_eq!(bundle.has_otp_boot_image(), cfg!(feature = "embedded-otp"));
+
+        let minimal =
+            compiled_runtime_bundle(RuntimeProfile::Minimal, ApplicationBundle::empty()).unwrap();
+        assert!(!minimal.has_otp());
+        assert!(!minimal.has_elixir());
+        assert!(!minimal.has_otp_boot_image());
+    }
 
     #[test]
     fn stock_cli_links_only_platform_native_services() {

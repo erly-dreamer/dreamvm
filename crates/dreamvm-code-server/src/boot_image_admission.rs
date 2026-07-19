@@ -135,10 +135,19 @@ pub fn prepare_resolved_module(
         entry: origin.entry().clone(),
         raw_beam_sha256: RawBeamSha256::digest(&resolved.bytes),
     };
-    let selected = match origin
-        .image()
-        .select_source_module(origin.requirements(), &expectation)
-    {
+    let image = match origin.image() {
+        Ok(image) => image,
+        Err(error) => {
+            return prepare_fallback(
+                expected,
+                resolved,
+                atoms,
+                bifs,
+                BootImageFallback::Format(error.clone()),
+            );
+        }
+    };
+    let selected = match image.select_source_module(origin.requirements(), &expectation) {
         Ok(ModuleApplicability::Applicable(selected)) => selected,
         Ok(ModuleApplicability::Rejected(reason)) => {
             return prepare_fallback(

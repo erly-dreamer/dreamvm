@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Read, Seek};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::{
     ApplicationBundle, CodePath, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive,
@@ -81,6 +82,12 @@ pub enum RuntimeBundleError {
         /// Profile that excludes Elixir.
         profile: RuntimeProfile,
     },
+    /// The executable supplied an OTP accelerator to a profile with no OTP.
+    #[error("the {profile} profile must not carry an OTP boot image")]
+    UnexpectedOtpBootImage {
+        /// Profile that excludes an OTP accelerator.
+        profile: RuntimeProfile,
+    },
     /// The OTP archive is not a readable runtime ZIP with the canonical layout.
     #[error("invalid OTP runtime archive: {0}")]
     InvalidOtpArchive(#[source] RuntimeArchiveError),
@@ -118,6 +125,23 @@ pub struct RuntimeBundle {
     otp: Option<EmbeddedArchive>,
     elixir: Option<EmbeddedArchive>,
     applications: ApplicationBundle,
+    otp_boot_image: Option<RuntimeBootImage>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RuntimeBootImage {
+    bytes: Arc<[u8]>,
+    runtime_otp_release: String,
+}
+
+impl fmt::Debug for RuntimeBootImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeBootImage")
+            .field("byte_len", &self.bytes.len())
+            .field("runtime_otp_release", &self.runtime_otp_release)
+            .finish()
+    }
 }
 
 impl RuntimeBundle {
@@ -128,6 +152,7 @@ impl RuntimeBundle {
             otp: None,
             elixir: None,
             applications,
+            otp_boot_image: None,
         }
     }
 
@@ -213,6 +238,7 @@ impl RuntimeBundle {
             otp,
             elixir,
             applications,
+            otp_boot_image: None,
         })
     }
 
@@ -234,6 +260,34 @@ impl RuntimeBundle {
     /// Whether this VM carries Elixir bytes.
     pub const fn has_elixir(&self) -> bool {
         self.elixir.is_some()
+    }
+
+    /// Whether this VM carries an optional accelerator for its OTP archive.
+    pub const fn has_otp_boot_image(&self) -> bool {
+        self.otp_boot_image.is_some()
+    }
+
+    /// Pair an optional pre-lowered image with this bundle's OTP archive.
+    ///
+    /// The bytes are intentionally not decoded here. A malformed, stale, or
+    /// incompatible accelerator must remain a typed raw-fallback decision when
+    /// the code path selects the paired archive; it must not invalidate an
+    /// otherwise usable runtime bundle.
+    pub fn with_otp_boot_image(
+        mut self,
+        bytes: impl Into<Arc<[u8]>>,
+        runtime_otp_release: impl Into<String>,
+    ) -> Result<Self, RuntimeBundleError> {
+        if self.otp.is_none() {
+            return Err(RuntimeBundleError::UnexpectedOtpBootImage {
+                profile: self.profile,
+            });
+        }
+        self.otp_boot_image = Some(RuntimeBootImage {
+            bytes: bytes.into(),
+            runtime_otp_release: runtime_otp_release.into(),
+        });
+        Ok(self)
     }
 
     /// The selected OTP archive, if any.
@@ -270,6 +324,9 @@ impl RuntimeBundle {
         }
         if let Some(elixir) = &self.elixir {
             path.add_embedded_archive(elixir.clone());
+        }
+        if let Some(image) = &self.otp_boot_image {
+            path.attach_runtime_boot_image(image.bytes.clone(), image.runtime_otp_release.clone());
         }
     }
 }
@@ -397,6 +454,33 @@ mod tests {
             RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty()).unwrap();
         assert!(elixir.has_otp());
         assert!(elixir.has_elixir());
+    }
+
+    #[test]
+    fn only_otp_profiles_may_carry_the_optional_boot_image() {
+        let error = RuntimeBundle::minimal(ApplicationBundle::empty())
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            RuntimeBundleError::UnexpectedOtpBootImage {
+                profile: RuntimeProfile::Minimal,
+            }
+        );
+
+        let otp_zip = zip("lib/stdlib-1/ebin/lists.beam", b"OTP");
+        let otp = RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty())
+            .unwrap()
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .unwrap();
+        assert!(otp.has_otp_boot_image());
+
+        let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
+        let elixir = RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())
+            .unwrap()
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .unwrap();
+        assert!(elixir.has_otp_boot_image());
     }
 
     #[test]

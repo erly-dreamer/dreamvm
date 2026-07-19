@@ -17,10 +17,10 @@ details.
 
 ## Workflow
 
-Checked items are prerequisites already on main. The deterministic CLI producer
-now exists, but BootImage is not a user-visible accelerator: generated projects
-and runtime bundles do not carry or consult its output, and there is no runnable
-image-enabled workflow.
+Checked items are prerequisites already on main. The deterministic CLI producer,
+generated-project carrying path, and runtime activation now exist. The remaining
+decision is evidence: the workflow makes no startup-performance claim until a
+same-executable counterfactual is recorded on a quiet host.
 
 ### B0 — trustworthy startup evidence
 
@@ -76,12 +76,12 @@ image-enabled workflow.
 - [x] Prove the real build-script artifact matches independent regeneration and
   fail loudly for missing, malformed, unlowerable, or unencodable selected
   modules.
-- [ ] Carry the optional image through `RuntimeBundle::register_archives` and
+- [x] Carry the optional image through `RuntimeBundle::register_archives` and
   generated runtime assembly beside `otp.zip`; OTP and Elixir profiles share
   it and the minimal profile carries none.
-- [ ] Reject a configured archive/image mismatch during assembly, while runtime
+- [x] Reject a configured archive/image mismatch during assembly, while runtime
   admission failure reports a typed reason and follows the same raw source.
-- [ ] Prove disk, `-pa`, `.ez`, escript, replacement-file, and `load_binary`
+- [x] Prove disk, `-pa`, `.ez`, escript, replacement-file, and `load_binary`
   winners preserve ordinary code-load behavior after runtime wiring.
 - [ ] Add same-executable image-enabled and image-disabled rows with accepted,
   raw, and not-considered counts; fallback reasons; parse/lower/prepare time;
@@ -94,17 +94,16 @@ image-enabled workflow.
   identity.
 - [x] Live NIF interception upgrades and downgrades at decode against the current
   VM table.
-- [ ] Generated/ejected projects reproduce the exact paired archive and image;
+- [x] Generated/ejected projects reproduce the exact paired archive and image;
   profile changes remove stale image content.
 - [ ] Differential coverage preserves boot transcript and observable module
   metadata, raw fallback, path shadowing, atom caps, `on_load`, reload,
   delete/purge, closures, stacktraces, and NIF behavior.
 - [ ] Quiet-host evidence compares enabled and disabled modes in the same binary
   before any shipping-default or public performance claim.
-- [x] Current user-facing assembly documentation explains the producer-only
-  boundary, lack of an enablement switch, and continued raw-BEAM runtime path.
-- [ ] User-facing assembly documentation explains the final optional accelerator
-  and its transparent fallback once a supported carrying workflow exists.
+- [x] User-facing assembly documentation explains the optional accelerator,
+  lack of an enablement switch, transparent fallback, and continued raw-BEAM
+  correctness path without making an unmeasured performance claim.
 
 ## Deferred extensions
 

@@ -87,3 +87,84 @@ where
     .map_err(|error| format!("cannot encode canonical OTP boot image: {error}"))?;
     Ok(image.canonical_bytes().to_vec())
 }
+
+/// Verify that configured image bytes are the complete canonical sibling of
+/// the exact finalized OTP ZIP.
+///
+/// Generated projects carry distribution-produced bytes instead of repeating
+/// lowering. The archive remains authoritative for release, source identity,
+/// and no-dot module selection; every selected payload checksum is also read so
+/// corruption cannot hide in an otherwise valid envelope until runtime.
+pub(crate) fn verify_otp_boot_image(
+    archive_bytes: &[u8],
+    image_bytes: &[u8],
+) -> Result<(), String> {
+    let selected = select_otp_boot_image_source(archive_bytes)?;
+    let image = BootImage::decode(image_bytes.to_vec(), DecodeLimits::default())
+        .map_err(|error| format!("cannot decode configured OTP boot image: {error}"))?;
+    if image.header().schemas != SchemaVersions::CURRENT {
+        return Err(format!(
+            "configured OTP boot image uses schemas {:?}, expected {:?}",
+            image.header().schemas,
+            SchemaVersions::CURRENT
+        ));
+    }
+    if image.header().otp_release != selected.otp_release {
+        return Err(format!(
+            "configured OTP boot image release {:?} does not match archive release {:?}",
+            image.header().otp_release,
+            selected.otp_release
+        ));
+    }
+
+    let expected_source = SourceIdentity::new(
+        SourceLocator::new(
+            SourceRole::OtpRuntime,
+            VirtualRoot::new(dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned())
+                .expect("embedded OTP root is canonical"),
+        ),
+        ArchiveSha256::digest(archive_bytes),
+    );
+    if image.sources() != std::slice::from_ref(&expected_source) {
+        return Err(
+            "configured OTP boot image source identity does not match the finalized archive"
+                .to_owned(),
+        );
+    }
+
+    let modules = image.modules();
+    if modules.len() != selected.modules.len() {
+        return Err(format!(
+            "configured OTP boot image has {} modules, expected the {}-module no-dot set",
+            modules.len(),
+            selected.modules.len()
+        ));
+    }
+    for (metadata, source) in modules.into_iter().zip(&selected.modules) {
+        if metadata.source() != &expected_source
+            || metadata.locator().entry().as_str() != source.entry
+            || metadata.raw_beam_sha256() != RawBeamSha256::digest(&source.bytes)
+        {
+            return Err(format!(
+                "configured OTP boot image entry {:?} does not match finalized archive entry {:?}",
+                metadata.locator().entry().as_str(),
+                source.entry
+            ));
+        }
+        image
+            .lookup(metadata.locator())
+            .map_err(|error| {
+                format!(
+                    "configured OTP boot image payload {:?} failed integrity validation: {error}",
+                    source.entry
+                )
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "configured OTP boot image lost selected entry {:?}",
+                    source.entry
+                )
+            })?;
+    }
+    Ok(())
+}

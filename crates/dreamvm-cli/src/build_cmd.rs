@@ -829,6 +829,7 @@ fn materialize_runtime_archives(
         crate_dir,
         profile,
         crate::embedded_otp::embedded_otp_zip(),
+        crate::embedded_otp::embedded_otp_boot_image(),
         crate::embedded_elixir::embedded_elixir_zip(),
     )
 }
@@ -837,6 +838,7 @@ fn materialize_runtime_archives_from(
     crate_dir: &Path,
     profile: ManifestRuntimeProfile,
     otp_archive: Option<&[u8]>,
+    otp_boot_image: Option<&[u8]>,
     elixir_archive: Option<&[u8]>,
 ) -> Result<MaterializedRuntimeArchives, String> {
     let runtime_dir = crate_dir.join(".dreamvm/runtime");
@@ -848,15 +850,23 @@ fn materialize_runtime_archives_from(
     })?;
 
     let otp_path = runtime_dir.join("otp.zip");
+    let otp_boot_image_path = runtime_dir.join("otp.boot-image");
     let elixir_path = runtime_dir.join("elixir.zip");
     let provenance = match profile {
         ManifestRuntimeProfile::Minimal => {
             remove_generated_file(&otp_path)?;
+            remove_generated_file(&otp_boot_image_path)?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives::default()
         }
         ManifestRuntimeProfile::Otp => {
             let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            write_carried_archive(
+                &otp_boot_image_path,
+                otp_boot_image,
+                "OTP boot image",
+                "embedded-otp",
+            )?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives {
                 otp_sha256: Some(otp_sha256),
@@ -865,6 +875,12 @@ fn materialize_runtime_archives_from(
         }
         ManifestRuntimeProfile::Elixir => {
             let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            write_carried_archive(
+                &otp_boot_image_path,
+                otp_boot_image,
+                "OTP boot image",
+                "embedded-otp",
+            )?;
             let elixir_sha256 =
                 write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
             MaterializedRuntimeArchives {
@@ -891,6 +907,9 @@ fn materialize_runtime_archives_from(
     ) {
         config.push_str(
             "DREAM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n",
+        );
+        config.push_str(
+            "DREAM_EMBED_OTP_BOOT_IMAGE = { value = \".dreamvm/runtime/otp.boot-image\", relative = true, force = true }\n",
         );
     }
     if profile == ManifestRuntimeProfile::Elixir {
@@ -3302,6 +3321,7 @@ mod tests {
             temp.path(),
             ManifestRuntimeProfile::Elixir,
             Some(b"exact-otp-archive"),
+            Some(b"exact-otp-boot-image"),
             Some(b"exact-elixir-archive"),
         )
         .unwrap();
@@ -3311,14 +3331,19 @@ mod tests {
             b"exact-otp-archive"
         );
         assert_eq!(
+            std::fs::read(temp.path().join(".dreamvm/runtime/otp.boot-image")).unwrap(),
+            b"exact-otp-boot-image"
+        );
+        assert_eq!(
             std::fs::read(temp.path().join(".dreamvm/runtime/elixir.zip")).unwrap(),
             b"exact-elixir-archive"
         );
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
         assert!(config.contains("DREAM_EMBED_OTP_ARCHIVE"));
+        assert!(config.contains("DREAM_EMBED_OTP_BOOT_IMAGE"));
         assert!(config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
-        assert_eq!(config.matches("relative = true").count(), 2);
-        assert_eq!(config.matches("force = true").count(), 2);
+        assert_eq!(config.matches("relative = true").count(), 3);
+        assert_eq!(config.matches("force = true").count(), 3);
         assert_eq!(
             provenance.otp_sha256.as_deref(),
             Some(sha256_hex(b"exact-otp-archive").as_str())
@@ -3333,25 +3358,43 @@ mod tests {
             ManifestRuntimeProfile::Minimal,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(minimal, MaterializedRuntimeArchives::default());
         assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
+        assert!(!temp.path().join(".dreamvm/runtime/otp.boot-image").exists());
         assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
         assert!(!config.contains("DREAM_EMBED_OTP_ARCHIVE"));
+        assert!(!config.contains("DREAM_EMBED_OTP_BOOT_IMAGE"));
         assert!(!config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
     }
 
     #[test]
     fn selected_runtime_requires_a_distribution_that_carries_it() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let error =
-            materialize_runtime_archives_from(temp.path(), ManifestRuntimeProfile::Otp, None, None)
-                .unwrap_err();
+        let error = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Otp,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
 
         assert!(error.contains("selected runtime needs OTP"));
         assert!(error.contains("built without `embedded-otp`"));
+
+        let error = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Otp,
+            Some(b"exact-otp-archive"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("selected runtime needs OTP boot image"));
     }
 
     /// Exercise the ejected project as an external Cargo consumer. The source
@@ -3419,6 +3462,12 @@ mod tests {
         copy_dir(&original_app, &copied_app);
         std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
         let copied_otp = std::fs::read(copied.join(".dreamvm/runtime/otp.zip")).unwrap();
+        let copied_image = std::fs::read(copied.join(".dreamvm/runtime/otp.boot-image")).unwrap();
+        assert_eq!(
+            copied_image,
+            crate::embedded_otp::embedded_otp_boot_image()
+                .expect("distribution carries its paired OTP boot image")
+        );
         assert_eq!(
             runtime_archives.otp_sha256.as_deref(),
             Some(sha256_hex(&copied_otp).as_str()),
@@ -3449,6 +3498,10 @@ mod tests {
             .env(
                 "DREAM_EMBED_OTP_ARCHIVE",
                 copied.join("wrong-ambient-otp.zip"),
+            )
+            .env(
+                "DREAM_EMBED_OTP_BOOT_IMAGE",
+                copied.join("wrong-ambient-otp.boot-image"),
             )
             .output()
             .expect("run cargo check on copied project");

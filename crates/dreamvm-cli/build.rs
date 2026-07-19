@@ -45,9 +45,10 @@
 //! would re-stat the whole install every build) -- an install is immutable per
 //! version, so the version stamp is the correctness key. Bump a pinned version
 //! (a new root/version) and the stamp mismatch forces a repack.
-//! The BootImage is regenerated from the finalized ZIP whenever this build
-//! script runs, then written only when its canonical bytes change. It has no
-//! independent source selector or cache key that could drift from the archive.
+//! A distribution build regenerates the BootImage from the finalized ZIP and
+//! writes only when its canonical bytes change. A generated application carries
+//! the exact sibling bytes and this script verifies their archive pairing before
+//! copying them into its own output directory.
 //!
 //! ## Version guard
 //!
@@ -114,6 +115,7 @@ const ELIXIR: EmbedConfig = EmbedConfig {
 /// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
 fn embed_otp() {
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_BOOT_IMAGE");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ZIP_POLICY");
     println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
     println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
@@ -132,7 +134,7 @@ fn embed_otp() {
 
     if let Some(path) = configured_archive("DREAM_EMBED_OTP_ARCHIVE") {
         install_archive(&OTP, &path, requested_policy);
-        produce_embedded_otp_boot_image();
+        finalize_embedded_otp_boot_image();
         return;
     }
 
@@ -169,18 +171,37 @@ fn embed_otp() {
     }
 
     write_embed(&OTP, &root, &version, policy);
-    produce_embedded_otp_boot_image();
+    finalize_embedded_otp_boot_image();
 }
 
-/// Generate the sibling image only after the exact ZIP bytes are finalized.
-fn produce_embedded_otp_boot_image() {
+/// Install or generate the sibling image only after the exact ZIP is finalized.
+fn finalize_embedded_otp_boot_image() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let archive_path = out_dir.join(OTP.zip_name);
     let archive = std::fs::read(&archive_path)
         .unwrap_or_else(|error| panic!("read finalized {}: {error}", archive_path.display()));
-    let bifs = dreamvm::build_bif_table();
-    let image = boot_image_producer::produce_otp_boot_image(&archive, &bifs)
-        .unwrap_or_else(|error| panic!("dreamvm-cli: failed to produce OTP boot image: {error}"));
+    let image = if let Some(path) = configured_archive("DREAM_EMBED_OTP_BOOT_IMAGE") {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "dreamvm-cli: cannot read configured OTP boot image {}: {error}",
+                path.display()
+            )
+        });
+        boot_image_producer::verify_otp_boot_image(&archive, &bytes).unwrap_or_else(|error| {
+            panic!(
+                "dreamvm-cli: configured OTP boot image {} does not match {}: {error}",
+                path.display(),
+                archive_path.display()
+            )
+        });
+        bytes
+    } else {
+        let bifs = dreamvm::build_bif_table();
+        boot_image_producer::produce_otp_boot_image(&archive, &bifs).unwrap_or_else(|error| {
+            panic!("dreamvm-cli: failed to produce OTP boot image: {error}")
+        })
+    };
     let image_path = out_dir.join(OTP_BOOT_IMAGE_NAME);
     write_if_changed(&image_path, &image);
     emit_size_note("embedded-boot-image", &image_path);

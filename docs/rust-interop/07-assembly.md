@@ -68,18 +68,21 @@ This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
-An `embedded-otp` source build also prepares a deterministic BootImage beside
-the finalized OTP archive. Think of it as precomputed module preparation for
-the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM does
-not maintain a separate module list. If any selected BEAM file is missing or
-cannot be parsed, lowered, or encoded, the build fails rather than producing a
-partial accelerator.
+An OTP or Elixir runtime also carries a deterministic BootImage beside its
+finalized OTP archive. Think of it as optional precomputed module preparation
+for the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM
+does not maintain a separate module list. Generated and ejected projects copy
+the exact archive and image together, so rebuilding them does not repeat this
+preparation or discover different runtime bytes from the host.
 
-This is currently preparation only. Assembled executables do not carry or
-consult the image, there is no user-facing switch to enable it, and startup
-continues through ordinary raw BEAM loading. Runtime wiring and comparative
-measurement remain later work, so this producer step makes no startup
-performance claim.
+There is no switch to manage. DREAM first resolves the ordinary code path and
+consults the image only when the winner is its exact paired embedded archive.
+A missing, corrupt, stale, or incompatible image records a diagnostic and
+loads the same raw BEAM bytes instead. Filesystem paths, `.ez` files, escripts,
+and explicit byte loading remain on the ordinary raw path. This preserves raw
+BEAM as the correctness source; the project does not claim a startup
+improvement until enabled and disabled modes have been measured in the same
+executable.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application

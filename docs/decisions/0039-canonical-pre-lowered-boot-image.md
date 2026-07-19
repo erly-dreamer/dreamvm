@@ -224,9 +224,11 @@ behavior without exposing internal campaign tracking.
 Application images, parallel admission, and AOT composition are not part of
 the first runtime slice.
 
-Steps 1-4 are implemented. The image is still attached only through an
-internal programmatic seam; steps 5-6 remain required before documentation or
-CLI surfaces may describe a supported BootImage workflow.
+Steps 1-5 and fixed embedded-runtime activation are implemented. OTP and Elixir
+profiles carry and attach the exact sibling image automatically, configured
+archive/image mismatches fail assembly, and pre-mutation rejection retains
+typed same-source raw fallback. Step 6's comparative measurement remains before
+any startup-performance claim or extension beyond the fixed OTP boot set.
 
 ## Deferred policy and optimization
 

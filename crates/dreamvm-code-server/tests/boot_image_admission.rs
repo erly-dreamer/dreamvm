@@ -10,9 +10,9 @@ use dreamvm_boot_image::{
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 };
 use dreamvm_code_server::{
-    BootImageAdmission, BootImageFallback, CodePath, CodeServer, EMBEDDED_OTP_ROOT,
-    EmbeddedArchive, EnsureLoaded, LoadedFilename, PrepareResolvedModuleError,
-    prepare_resolved_module,
+    ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer,
+    EMBEDDED_OTP_ROOT, EmbeddedArchive, EnsureLoaded, LoadedFilename, PrepareResolvedModuleError,
+    RuntimeBundle, prepare_resolved_module,
 };
 use dreamvm_ir::{
     AtomAdmissionPlan, AtomLowerer, RecordingAtomLowerer, encode_relocatable_module, lower,
@@ -227,6 +227,48 @@ fn exact_embedded_source_uses_validated_relocatable_payload() {
         resolved.bytes,
         dreamvm_test_fixtures::fixture_bytes("factorial")
     );
+}
+
+#[test]
+fn runtime_bundle_carries_and_activates_the_valid_image() {
+    let (zip, image, _) = valid_artifacts();
+    let bundle = RuntimeBundle::otp(zip, ApplicationBundle::empty())
+        .unwrap()
+        .with_otp_boot_image(image, OTP_RELEASE)
+        .unwrap();
+    let mut path = CodePath::new();
+    bundle.install(&mut path);
+
+    let module = atom("factorial");
+    let resolved = path.resolve_module(&module).unwrap().unwrap();
+    let atoms = AtomTable::default();
+    let prepared =
+        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
+            .unwrap();
+    assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
+}
+
+#[test]
+fn corrupt_runtime_bundle_image_is_a_typed_same_source_fallback() {
+    let raw = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let bundle = RuntimeBundle::otp(runtime_zip(raw), ApplicationBundle::empty())
+        .unwrap()
+        .with_otp_boot_image(b"not an image".as_slice(), OTP_RELEASE)
+        .unwrap();
+    let mut path = CodePath::new();
+    bundle.install(&mut path);
+
+    let module = atom("factorial");
+    let resolved = path.resolve_module(&module).unwrap().unwrap();
+    let atoms = AtomTable::default();
+    let prepared =
+        prepare_resolved_module(&module, &resolved, &TableLowerer(&atoms), &BifTable::new())
+            .unwrap();
+    assert_eq!(resolved.bytes, raw);
+    assert!(matches!(
+        prepared.admission,
+        BootImageAdmission::RawFallback(BootImageFallback::Format(_))
+    ));
 }
 
 #[test]

@@ -1,11 +1,11 @@
 # dreamvm-boot-image
 
-Status: implemented internal envelope, deterministic CLI build-time OTP
-producer, and code-server admission consumer; no carrying or runnable user
-workflow.
+Status: implemented envelope, deterministic CLI producer and carrying path,
+and exact-source code-server admission with raw fallback. Comparative startup
+measurement remains.
 
-The remaining carrying, runtime wiring, and measurement sequence is tracked in
-the [boot performance plan](../plans/boot-performance.md).
+The remaining differential evidence and measurement sequence is tracked in the
+[boot performance plan](../plans/boot-performance.md).
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -17,16 +17,17 @@ backend-neutral artifact boundary shared by build-time production and runtime
 admission. It does not lower BEAM code, resolve a code path, or install a
 module.
 
-This is an internal startup substrate, not an application-facing SDK or a
-currently usable capability. ADR 0039 defines the governing ownership,
-relocation, admission, and fallback contract.
+This is an internal startup substrate rather than an application-facing SDK.
+OTP and Elixir runtime profiles use it automatically; ADR 0039 defines the
+governing ownership, relocation, admission, and fallback contract.
 
 The CLI build script produces the OTP sibling image only after the embedded ZIP
 bytes are finalized. It discovers the exact module set from the archive's
 authoritative no-dot boot script, uses the production BIF table for lowering,
 and fails instead of omitting any selected module that cannot complete the
-parse/lower/encode pipeline. Executables do not carry or enable the resulting
-artifact yet.
+parse/lower/encode pipeline. Stock and generated executables carry the image
+beside the exact OTP ZIP and attach it through `RuntimeBundle`; the minimal
+profile carries neither artifact.
 
 ## Contract
 
