@@ -2701,7 +2701,8 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
 /// the underlying `gen_tcp` / `gen_udp` socket. DREAM shims `ssl:listen/2`
 /// natively (returning a `Resource` term, not an `#sslsocket{}` record),
 /// so the OTP dispatch can never match -- this BIF reads the local addr
-/// directly off the rustls listener / socket state.
+/// directly off the listener or socket state. Accepted sockets expose their
+/// TCP endpoint before `ssl:handshake/*`, as OTP's inets `httpd` requires.
 ///
 /// Returns `{error, badarg}` for a non-resource term or a stale resource.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "sockname", arity = 1, cost = 3)]
@@ -2716,7 +2717,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     // pointers), so the search order is order-independent.
     let local_addr = if let Some(ls) = lookup_tls_listener(&rref) {
         ls.with_value(|s| s.local_addr()).map_err(|_| badarg())?
-    } else if let Some(sock) = lookup_tls_socket(&rref) {
+    } else if let Some(sock) = lookup_tls_socket_any(&rref) {
         sock.with_value(|s| s.local_addr()).map_err(|_| badarg())?
     } else {
         return Ok(error_tuple(Term::atom(atom_badarg())));
@@ -2736,20 +2737,19 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/ssl/src/ssl.erl:peername/1` -- dispatches on the
 /// `#sslsocket{}` record shape to `tls_socket:peername/2` or
-/// `dtls_socket:peername/2`. DREAM stores connected TLS sockets as
+/// `dtls_socket:peername/2`. DREAM stores accepted and connected TLS sockets as
 /// `Resource` terms (see `bif_transport_accept_1_inner`), so OTP's
 /// clause-based dispatch can never match -- this BIF reads the peer
-/// address recorded at handshake-complete time directly off the
-/// `TlsSocketState`.
+/// address recorded at TCP-accept time directly off the `TlsSocketState`.
 ///
 /// Bandit / ThousandIsland call this from the per-connection handler
 /// (`DelegatingHandler:init/1`) right after acquiring the socket, so
 /// it is on the hot path for every accepted connection.
 ///
 /// Returns `{error, badarg}` for a non-resource term or for a listener
-/// resource (a listener has no peer; OTP returns `{error, einval}` in
-/// that case, but DREAM's Bandit path never invokes peername on a
-/// listener).
+/// resource (a listener has no peer; OTP returns `{error, einval}` in that
+/// case). Both a paused accepted socket and a connected socket return the
+/// address of their underlying TCP peer.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -2757,7 +2757,7 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
         _ => return Err(badarg()),
     };
 
-    let sock = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let sock = lookup_tls_socket_any(&rref).ok_or_else(badarg)?;
     let peer_addr = sock.with_value(|s| s.peer_addr()).map_err(|_| badarg())?;
     Ok(ok_tuple(sockname_term(peer_addr)))
 }
@@ -3033,10 +3033,11 @@ fn staged_transport_accept(
             }
         };
         match accepted {
-            Ok((start, peer_addr)) => {
+            Ok((start, peer_addr, local_addr)) => {
                 let paused = PausedHandshake {
                     start: Some(start),
                     peer_addr,
+                    local_addr,
                     config: hs_config,
                     binary_mode: listener_binary_mode,
                     listen_active,
@@ -3105,7 +3106,14 @@ fn capture_accept_state(
 async fn accept_to_paused(
     cell: &TlsListenerCell,
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-) -> Result<(tokio_rustls::server::StartHandshake<CountedTcp>, SocketAddr), std::io::Error> {
+) -> Result<
+    (
+        tokio_rustls::server::StartHandshake<CountedTcp>,
+        SocketAddr,
+        SocketAddr,
+    ),
+    std::io::Error,
+> {
     let listener_arc: Option<Arc<TcpListener>> =
         cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let listener = listener_arc.ok_or_else(|| {
@@ -3113,13 +3121,14 @@ async fn accept_to_paused(
     })?;
 
     let (tcp_stream, peer_addr) = listener.accept().await?;
+    let local_addr = tcp_stream.local_addr()?;
     let lazy = LazyConfigAcceptor::new(
         rustls::server::Acceptor::default(),
         CountingStream::new(tcp_stream, io_accounting),
     );
     tokio::pin!(lazy);
     let start = lazy.as_mut().await?;
-    Ok((start, peer_addr))
+    Ok((start, peer_addr, local_addr))
 }
 
 /// Drive a paused [`StartHandshake`] to a completed `ServerTlsStream`.
@@ -3170,7 +3179,7 @@ async fn accept_and_complete(
     config: HandshakeConfig,
     native_handle: Option<NativeCallbackHandle>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
-    let (start, peer_addr) = accept_to_paused(&cell, io_accounting).await?;
+    let (start, peer_addr, _local_addr) = accept_to_paused(&cell, io_accounting).await?;
     let tls_stream = drive_handshake_completion(start, config, native_handle).await?;
     Ok((tls_stream, peer_addr))
 }
@@ -3188,7 +3197,7 @@ pub async fn tls_listener_accept_sni(
     handle: &NativeCallbackHandle,
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
-    let (start, peer_addr) = accept_to_paused(cell, io_accounting).await?;
+    let (start, peer_addr, _local_addr) = accept_to_paused(cell, io_accounting).await?;
     let tls_stream = drive_handshake_completion(
         start,
         HandshakeConfig::SniFun(sni.clone()),
@@ -7582,10 +7591,14 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         _ => return Err(function_clause()),
     };
 
-    if let Some(socket_res) = lookup_tls_socket(&rref) {
-        let delivery_id = match socket_res.with_value(|ss| {
+    if let Some(socket_res) = lookup_tls_socket_any(&rref) {
+        let delivery_id = match socket_res.with_value_mut(|ss| {
             ss.set_owner(new_owner.clone());
-            ss.delivery_id()
+            if ss.is_connected() {
+                ss.delivery_id()
+            } else {
+                None
+            }
         }) {
             Ok(id) => id,
             Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
@@ -7667,10 +7680,14 @@ pub fn bif_controlling_process_2_proc_inner(
         _ => return Err(function_clause()),
     };
 
-    if let Some(socket_res) = lookup_tls_socket(&rref) {
-        let delivery_id = match socket_res.with_value(|socket| {
+    if let Some(socket_res) = lookup_tls_socket_any(&rref) {
+        let delivery_id = match socket_res.with_value_mut(|socket| {
             socket.set_owner(new_owner.clone());
-            socket.delivery_id()
+            if socket.is_connected() {
+                socket.delivery_id()
+            } else {
+                None
+            }
         }) {
             Ok(id) => id,
             Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
@@ -10428,7 +10445,7 @@ mod tests {
         };
         lookup_tls_socket(cref)
             .unwrap()
-            .with_value(|ss| ss.set_owner(worker_pid.clone()))
+            .with_value_mut(|ss| ss.set_owner(worker_pid.clone()))
             .unwrap();
 
         let armed = arm_pending_connect_active(&client);
@@ -11780,7 +11797,7 @@ mod tests {
         let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
 
         let owner = pid_of(&pid_term(63106));
-        async_bif::set_current_pid(owner);
+        async_bif::set_current_pid(owner.clone());
         let outcome = bif_transport_accept_1_inner(listener.clone()).expect("transport_accept");
         async_bif::clear_current_pid();
         clear_current_tls_registry();
@@ -11821,6 +11838,39 @@ mod tests {
         );
         set_current_tls_registry(Arc::clone(&vm_a));
         assert!(tls_socket_in_table(&accepted));
+        // OTP's accepted handshake socket exposes its underlying TCP endpoint
+        // metadata and accepts an ownership handoff before `ssl:handshake/*`.
+        // inets `httpd` relies on this exact ordering in
+        // `httpd_request_handler:init/1`.
+        assert!(
+            is_ok_tuple(&bif_peername_1_inner(accepted.clone()).expect("paused peername")),
+            "peername must work before handshake"
+        );
+        assert!(
+            is_ok_tuple(&bif_sockname_1_inner(accepted.clone()).expect("paused sockname")),
+            "sockname must work before handshake"
+        );
+        let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let new_owner = pid(63107);
+        let handoff = bif_controlling_process_2_proc_inner(
+            &owner,
+            accepted.clone(),
+            Term::pid(new_owner.clone()),
+            &mut table,
+        )
+        .expect("paused controlling_process");
+        assert!(
+            is_ok_atom(&handoff),
+            "paused ownership handoff must succeed"
+        );
+        let paused_owner = lookup_tls_socket_any(match accepted.view() {
+            ReprView::Resource(rref) => rref,
+            _ => unreachable!("accepted handle is a resource"),
+        })
+        .expect("paused socket remains registered")
+        .with_value(TlsSocketState::owner)
+        .expect("paused socket remains open");
+        assert_eq!(paused_owner, Some(new_owner.clone()));
         // Complete the paused handshake on the SAME handle -- the pause->connect
         // swap keeps the resource identity, so the client's connect finishes.
         let hs = t_handshake_1(accepted.clone()).expect("handshake completes the paused socket");
@@ -11830,6 +11880,7 @@ mod tests {
             accepted,
             "the completed socket is the same handle transport_accept returned"
         );
+        assert_eq!(owner_of(&accepted), Some(new_owner));
         ready_rx.recv().expect("client handshake ready");
         let _ = t_close_1(accepted);
         let _ = t_close_1(listener);

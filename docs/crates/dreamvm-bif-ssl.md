@@ -42,10 +42,10 @@ state or option. The confirmed gaps are listed below.
 
 ## Runtime model
 
-`TlsRegistry` is VM-owned. It stores listeners, connected sockets, and client
-session caches. Accept and connect operations capture that registry before
-moving to an asynchronous worker, so completion never depends on a thread-local
-fallback.
+`TlsRegistry` is VM-owned. It stores listeners, accepted sockets across their
+paused and connected states, and client session caches. Accept and connect
+operations capture that registry before moving to an asynchronous worker, so
+completion never depends on a thread-local fallback.
 
 Operations that may wait for a peer use `dreamvm_bif_inet::trap_io`. The
 scheduler parks the BEAM process while Tokio drives the handshake, read, write,
@@ -57,13 +57,16 @@ and write halves. A parked receive therefore does not prevent a concurrent
 send. Session metadata needed by inspection functions is captured before the
 split.
 
-Listeners and connected sockets retain their controlling pid. Active delivery
+Listeners and accepted sockets retain their controlling pid. Active delivery
 routes to the current owner, and process teardown closes resources still owned
-by the exiting process. `ssl:controlling_process/2` follows two OTP paths:
+by the exiting process. A server socket returned by `transport_accept/1,2`
+supports `peername/1`, `sockname/1`, and ownership transfer before
+`handshake/1,2,3`; the endpoint data and owner survive its in-place transition
+to a connected socket. `ssl:controlling_process/2` follows two OTP paths:
 
-- a connected TLS socket follows `ssl_gen_statem:new_user/2`; OTP permits the
-  handoff from any caller and does not move messages already delivered to the
-  old user's mailbox; and
+- an accepted or connected TLS socket follows `ssl_gen_statem:new_user/2`; OTP
+  permits the handoff from any caller and does not move messages already
+  delivered to the old user's mailbox; and
 - a TLS listener delegates to the TCP listener, so changing the owner requires
   the current owner. Requesting the already-current owner is an `ok` no-op.
 
@@ -100,13 +103,19 @@ The following differences are confirmed and remain work:
   current transport path support only TLS over TCP. Closing this requires a
   DTLS engine and datagram integration; it is a compatibility gap, not an
   out-of-domain feature.
-- **Staged handshakes are absent.** DREAM completes the handshake during
-  accept. `{handshake, hello}`, `handshake_continue/2,3`, and
-  `handshake_cancel/1` do not provide OTP's paused ClientHello workflow.
-- **The live rustls connection is unavailable after the read/write split.**
-  `update_keys/2`, `export_key_materials/4`, and the canonical `prf/5` form
-  return unsupported errors where OTP succeeds. A replacement split or stream
-  owner must retain controlled access to the rustls connection.
+- **Client-side ClientHello pauses are absent.** Server sockets use the staged
+  `transport_accept` and `handshake` flow, including `{handshake, hello}`,
+  `handshake_continue/2,3`, and `handshake_cancel/1`. The reported extension
+  map contains the SNI and ALPN fields rustls exposes and omits OTP-internal
+  fields it cannot derive. DREAM's client connector cannot pause at its own
+  ClientHello.
+- **Some post-handshake control edges differ.** The reader-mediated control
+  path supports TLS 1.3 `update_keys/2`, `export_key_materials/4`, and canonical
+  `prf/5`. rustls can only send a key update that asks the peer to rotate too,
+  so `update_keys(Socket, write)` has the wire behavior of `read_write` even
+  though both return `ok`. DREAM declines the legacy non-canonical `prf/5`
+  form, and returns `notsup` for TLS 1.2 multi- or empty-export requests where
+  OTP crashes its caller.
 - **TLS 1.2 renegotiation is absent.** TLS 1.3 correctly returns `notsup`, but
   OTP can renegotiate a TLS 1.2 connection and rustls cannot.
 - **Manual ticket export and replay are absent.** DREAM does not deliver OTP's

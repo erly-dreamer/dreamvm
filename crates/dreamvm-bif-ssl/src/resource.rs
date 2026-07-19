@@ -1135,6 +1135,8 @@ pub(crate) struct PausedHandshake {
     pub(crate) start: Option<StartHandshake<CountedTcp>>,
     /// Remote peer address, captured at TCP accept time.
     pub(crate) peer_addr: SocketAddr,
+    /// Local address, captured at TCP accept time.
+    pub(crate) local_addr: SocketAddr,
     /// The certificate/config source to complete the handshake with.
     pub(crate) config: HandshakeConfig,
     /// The `binary` / `list` payload mode inherited from the listener.
@@ -1311,22 +1313,36 @@ impl TlsSocketState {
         }
     }
 
-    /// Set the controlling process pid. Only reached for connected sockets
-    /// (`ssl:controlling_process/2` looks the socket up through the
-    /// connected-only `lookup_tls_socket`).
-    pub(crate) fn set_owner(&self, pid: Pid) {
-        self.connected().set_owner(pid);
+    /// Set the controlling process pid.
+    ///
+    /// OTP permits `ssl:controlling_process/2` on the socket returned by
+    /// `ssl:transport_accept/1,2`, before `ssl:handshake/*`. Preserve that
+    /// handoff in the paused arm so handshake completion installs the new
+    /// owner on the connected socket.
+    pub(crate) fn set_owner(&mut self, pid: Pid) {
+        match &mut self.lifecycle {
+            SocketLifecycle::Connected(c) => c.set_owner(pid),
+            SocketLifecycle::Handshaking(p) => p.owner = Some(pid),
+        }
     }
 
-    // --- connected-only delegating accessors -------------------------------
+    // --- lifecycle-wide endpoint accessors ---------------------------------
 
     pub fn peer_addr(&self) -> SocketAddr {
-        self.connected().peer_addr()
+        match &self.lifecycle {
+            SocketLifecycle::Connected(c) => c.peer_addr(),
+            SocketLifecycle::Handshaking(p) => p.peer_addr,
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.connected().local_addr()
+        match &self.lifecycle {
+            SocketLifecycle::Connected(c) => c.local_addr(),
+            SocketLifecycle::Handshaking(p) => p.local_addr,
+        }
     }
+
+    // --- connected-only delegating accessors -------------------------------
 
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
         self.connected().alpn_protocol()

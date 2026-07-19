@@ -48,13 +48,13 @@ top-level CLI does not yet expose a supported feature switch for it.
 
 DREAM's `ssl` backend supports the Phoenix HTTPS path, TLS 1.2 and 1.3,
 certificate verification, client and server certificates, SNI, ALPN, active
-delivery, and automatic session reuse. It does not support DTLS, paused
-ClientHello handshakes, TLS 1.2 renegotiation, manual ticket export/replay, or
-0-RTT early data. `ssl:update_keys/2`, `ssl:export_key_materials/4`, and the
-canonical `ssl:prf/5` form return unsupported errors because the current
-read/write split no longer retains access to rustls's live connection. OTP can
-succeed on those operations, so these are compatibility gaps rather than
-alternate implementations. See the
+delivery, automatic session reuse, and server-side paused ClientHello
+handshakes. The paused extension map includes the SNI and ALPN fields exposed
+by rustls; DREAM cannot pause the client connector at its own ClientHello. It
+does not support DTLS, TLS 1.2 renegotiation, manual ticket export/replay, or
+0-RTT early data. Post-handshake key updates and exporters are available, with
+two backend edges: rustls makes `ssl:update_keys(Socket, write)` request a peer
+update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs. See the
 [`dreamvm-bif-ssl` scope](crates/dreamvm-bif-ssl.md) for the exact boundary.
 
 ### Non-Unix spawned-port options

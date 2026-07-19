@@ -36,6 +36,12 @@ generic bounds, field failures, and declaration-order first-success decoding.
 The same-source stock-BEAM/shim/native oracle covers overlapping untagged
 decoders and canonicalizes only Rustler-unspecified map visitation order.
 
+Server-side TLS accepts now preserve OTP's pre-handshake socket contract:
+`ssl:peername/1`, `ssl:sockname/1`, and `ssl:controlling_process/2` work on the
+socket returned by `ssl:transport_accept/1,2`, and the endpoint and owner survive
+the staged handshake transition. The inets `httpd` HTTPS differential locks the
+real accept, handoff, inspect, handshake, and request-serving sequence.
+
 ## [0.7.0] -- 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing
