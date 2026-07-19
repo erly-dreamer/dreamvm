@@ -219,6 +219,10 @@ behavior without exposing internal campaign tracking.
 Application images, parallel admission, and AOT composition are not part of
 the first runtime slice.
 
+Steps 1-4 are implemented. The image is still attached only through an
+internal programmatic seam; steps 5-6 remain required before documentation or
+CLI surfaces may describe a supported BootImage workflow.
+
 ## Deferred policy and optimization
 
 The following remain deferred until the initial format and measurements exist:

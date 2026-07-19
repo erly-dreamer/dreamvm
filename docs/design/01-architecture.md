@@ -110,10 +110,11 @@ term or process contracts.
 
 The layer-7 `dreamvm-boot-image` crate owns a deterministic, bounded envelope
 for an exact embedded source's pre-lowered modules. The per-module relocatable
-codec remains owned by `dreamvm-ir`; source selection and admission remain
-unimplemented code-server work. The envelope has no I/O or runtime consumer,
-and the raw archive remains the required fallback. Boot images and AOT share
-exact raw-source provenance but remain independent artifacts.
+codec remains owned by `dreamvm-ir`; `dreamvm-code-server` owns exact selected-
+source admission and same-source raw fallback. The code server has an internal
+consumer, but no build or CLI path generates or carries the envelope yet. The
+raw archive remains the required fallback. Boot images and AOT share exact
+raw-source provenance but remain independent artifacts.
 
 BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
 families generally live at layer 6. BIFs that need VM services receive those

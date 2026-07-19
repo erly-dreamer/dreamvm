@@ -607,9 +607,11 @@ flake means the isolation is incomplete.
   and same-source raw-fallback contracts. The two internal format stages are
   complete: `dreamvm-ir` owns the exhaustive relocatable codec and recorded
   atom plan, and `dreamvm-boot-image` owns the bounded sans-I/O envelope and
-  typed applicability boundary. Neither has a runtime consumer. Continue with
-  (3) code-server validation, binding, fallback, and ordinary generation
-  transactions, (4) CLI generation from the finalized runtime ZIP and
+  typed applicability boundary. The code-server stage now admits only exact
+  embedded OTP/Elixir source winners, validates symbolically before live atom
+  binding, falls back to the same raw bytes on pre-mutation rejection, and
+  shares that seam across ordinary loader paths. Continue with
+  (4) CLI generation from the finalized runtime ZIP and
   generated-project carrying,
   and (5) fixed runtime boot-set differential coverage and startup/size/page-
   fault/RSS measurement. Defer application images, compression or mmap,

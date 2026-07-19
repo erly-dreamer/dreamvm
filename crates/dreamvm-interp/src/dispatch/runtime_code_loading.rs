@@ -733,9 +733,14 @@ fn load_preloaded_module_transient(
     let path_arc = ctx.code_path.clone()?;
     let path_guard = path_arc.read().unwrap();
     let resolved = path_guard.resolve_module(module).ok().flatten()?;
-    let repr = dreamvm_loader::parse_beam(&resolved.bytes).ok()?;
-    let dm = dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver).ok()?;
-    Some(Arc::new(dm))
+    let prepared = dreamvm_code_server::prepare_resolved_module(
+        module,
+        &resolved,
+        &AtomTableLowerer(ctx.atom_table),
+        bif_resolver,
+    )
+    .ok()?;
+    Some(Arc::new(prepared.module))
 }
 
 /// Decode a flat charlist `Term` into a Rust `String`.

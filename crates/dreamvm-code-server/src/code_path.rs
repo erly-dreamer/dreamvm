@@ -68,6 +68,11 @@ use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
+use dreamvm_boot_image::{
+    ArchiveSha256, BootImage, DecodeLimits, EntryPath, FormatError, ImageRequirements,
+    SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
+};
+
 use crate::ez_archive;
 
 /// The OTP object-file extension (`code:objfile_extension/0` -> `".beam"`).
@@ -203,12 +208,77 @@ impl ModuleReadError {
 }
 
 /// One self-consistent module resolution: the source name and bytes read from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedModule {
     /// Real or virtual filename used to identify the loaded code.
     pub filename: PathBuf,
     /// Raw `.beam` bytes read from `filename`.
     pub bytes: Vec<u8>,
+    boot_image_origin: Option<ResolvedBootImageOrigin>,
+}
+
+impl ResolvedModule {
+    /// Construct a raw-only resolution result with no persistent-image origin.
+    pub fn raw(filename: PathBuf, bytes: Vec<u8>) -> Self {
+        Self {
+            filename,
+            bytes,
+            boot_image_origin: None,
+        }
+    }
+
+    pub(crate) fn boot_image_origin(&self) -> Option<&ResolvedBootImageOrigin> {
+        self.boot_image_origin.as_ref()
+    }
+}
+
+impl PartialEq for ResolvedModule {
+    fn eq(&self, other: &Self) -> bool {
+        self.filename == other.filename && self.bytes == other.bytes
+    }
+}
+
+impl Eq for ResolvedModule {}
+
+#[derive(Clone)]
+struct AttachedBootImage {
+    image: Arc<BootImage>,
+    requirements: ImageRequirements,
+}
+
+impl fmt::Debug for AttachedBootImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AttachedBootImage")
+            .field("header", self.image.header())
+            .field("requirements", &self.requirements)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedBootImageOrigin {
+    attachment: AttachedBootImage,
+    source: SourceIdentity,
+    entry: EntryPath,
+}
+
+impl ResolvedBootImageOrigin {
+    pub(crate) fn image(&self) -> &BootImage {
+        &self.attachment.image
+    }
+
+    pub(crate) fn requirements(&self) -> &ImageRequirements {
+        &self.attachment.requirements
+    }
+
+    pub(crate) fn source(&self) -> &SourceIdentity {
+        &self.source
+    }
+
+    pub(crate) fn entry(&self) -> &EntryPath {
+        &self.entry
+    }
 }
 
 /// Files materialized for one code path's embedded archives.
@@ -330,6 +400,9 @@ pub struct CodePath {
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
     embedded_archives: Vec<crate::EmbeddedArchive>,
+    /// Optional pre-lowered accelerator. It is not a path entry and therefore
+    /// cannot participate in source selection or shadowing.
+    boot_image: Option<AttachedBootImage>,
     /// Lazy backing files used only when an embedded resource is opened through
     /// OTP's device-based file protocol. Clones share the store; independently
     /// constructed code paths do not.
@@ -342,6 +415,7 @@ impl Default for CodePath {
             dirs: Vec::new(),
             primary_archive: None,
             embedded_archives: Vec::new(),
+            boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
         }
     }
@@ -353,12 +427,15 @@ impl fmt::Debug for CodePath {
             .field("dirs", &self.dirs)
             .field("primary_archive", &self.primary_archive)
             .field("embedded_archives", &self.embedded_archives)
+            .field("boot_image", &self.boot_image)
             .finish()
     }
 }
 
 impl PartialEq for CodePath {
     fn eq(&self, other: &Self) -> bool {
+        // Accelerator attachment deliberately does not affect code-path
+        // identity: accepted and fallback loading have identical semantics.
         self.dirs == other.dirs
             && self.primary_archive == other.primary_archive
             && self.embedded_archives == other.embedded_archives
@@ -410,6 +487,7 @@ impl CodePath {
             dirs: dirs.into_iter().collect(),
             primary_archive: None,
             embedded_archives: Vec::new(),
+            boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
         }
     }
@@ -448,6 +526,7 @@ impl CodePath {
             dirs,
             primary_archive: None,
             embedded_archives: Vec::new(),
+            boot_image: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
         }
     }
@@ -466,6 +545,52 @@ impl CodePath {
         } else {
             self.embedded_archives.push(embedded);
         }
+    }
+
+    /// Attach one optional boot image for exact embedded-runtime admission.
+    ///
+    /// Decoding is transactional: malformed bytes return a typed error and
+    /// leave any prior attachment unchanged. The image never becomes a code
+    /// path entry; ordinary resolution always selects the raw source first.
+    pub fn attach_boot_image(
+        &mut self,
+        bytes: impl Into<Arc<[u8]>>,
+        otp_release: impl Into<String>,
+    ) -> Result<(), FormatError> {
+        let image = BootImage::decode(bytes, DecodeLimits::default())?;
+        self.boot_image = Some(AttachedBootImage {
+            image: Arc::new(image),
+            requirements: ImageRequirements {
+                schemas: SchemaVersions::CURRENT,
+                otp_release: otp_release.into(),
+            },
+        });
+        Ok(())
+    }
+
+    fn embedded_boot_image_origin(
+        &self,
+        archive: &crate::EmbeddedArchive,
+        dir: &Path,
+        module: &str,
+    ) -> Option<ResolvedBootImageOrigin> {
+        let attachment = self.boot_image.clone()?;
+        let role = match archive.root() {
+            crate::EMBEDDED_OTP_ROOT => SourceRole::OtpRuntime,
+            crate::EMBEDDED_ELIXIR_ROOT => SourceRole::ElixirRuntime,
+            _ => return None,
+        };
+        let root = VirtualRoot::new(archive.root().to_owned()).ok()?;
+        let entry = EntryPath::new(archive.module_entry_name(dir, module)?).ok()?;
+        let source = SourceIdentity::new(
+            SourceLocator::new(role, root),
+            ArchiveSha256::new(archive.sha256_bytes()),
+        );
+        Some(ResolvedBootImageOrigin {
+            attachment,
+            source,
+            entry,
+        })
     }
 
     /// Every registered embedded archive in lookup order.
@@ -840,6 +965,11 @@ impl CodePath {
                         return Ok(Some(ResolvedModule {
                             filename: dir.join(&filename),
                             bytes,
+                            boot_image_origin: self.embedded_boot_image_origin(
+                                archive,
+                                dir,
+                                module.as_str(),
+                            ),
                         }));
                     }
                     Ok(None) => {}
@@ -854,6 +984,7 @@ impl CodePath {
                     return Ok(Some(ResolvedModule {
                         filename: candidate,
                         bytes,
+                        boot_image_origin: None,
                     }));
                 }
                 Err(error) if clean_filesystem_miss(error.kind()) => {}
@@ -869,6 +1000,7 @@ impl CodePath {
                     return Ok(Some(ResolvedModule {
                         filename: resolved.filename,
                         bytes: resolved.bytes,
+                        boot_image_origin: None,
                     }));
                 }
                 Ok(None) => {}
@@ -881,6 +1013,7 @@ impl CodePath {
                     return Ok(Some(ResolvedModule {
                         filename: dir.join(&filename),
                         bytes,
+                        boot_image_origin: None,
                     }));
                 }
                 Ok(None) => {}
@@ -895,6 +1028,7 @@ impl CodePath {
                     return Ok(Some(ResolvedModule {
                         filename: archive_path.join(&filename),
                         bytes,
+                        boot_image_origin: None,
                     }));
                 }
                 Ok(None) => {}
@@ -1440,10 +1574,7 @@ mod tests {
 
         assert_eq!(
             path.resolve_module(&atom("found")).unwrap(),
-            Some(ResolvedModule {
-                filename: beam,
-                bytes: b"beam bytes".to_vec(),
-            })
+            Some(ResolvedModule::raw(beam, b"beam bytes".to_vec()))
         );
     }
 
@@ -1480,10 +1611,10 @@ mod tests {
 
         assert_eq!(
             path.resolve_module(&atom("choice")).unwrap(),
-            Some(ResolvedModule {
-                filename: healthy.join("choice.beam"),
-                bytes: b"later".to_vec(),
-            })
+            Some(ResolvedModule::raw(
+                healthy.join("choice.beam"),
+                b"later".to_vec(),
+            ))
         );
     }
 
@@ -1515,10 +1646,7 @@ mod tests {
         assert_eq!(path.which(&atom("inside")), Some(filename.clone()));
         assert_eq!(
             path.resolve_module(&atom("inside")).unwrap(),
-            Some(ResolvedModule {
-                filename,
-                bytes: b"archive beam".to_vec(),
-            })
+            Some(ResolvedModule::raw(filename, b"archive beam".to_vec()))
         );
     }
 
@@ -1550,10 +1678,10 @@ mod tests {
 
         assert_eq!(
             path.resolve_module(&atom("inside")).unwrap(),
-            Some(ResolvedModule {
-                filename: ebin.join("inside.beam"),
-                bytes: b"embedded beam".to_vec(),
-            })
+            Some(ResolvedModule::raw(
+                ebin.join("inside.beam"),
+                b"embedded beam".to_vec(),
+            ))
         );
     }
 
@@ -1582,10 +1710,10 @@ mod tests {
 
         assert_eq!(
             path.resolve_module(&atom("choice")).unwrap(),
-            Some(ResolvedModule {
-                filename: healthy.join("choice.beam"),
-                bytes: b"healthy".to_vec(),
-            })
+            Some(ResolvedModule::raw(
+                healthy.join("choice.beam"),
+                b"healthy".to_vec(),
+            ))
         );
     }
 
@@ -1922,10 +2050,10 @@ mod tests {
         let resolved = code_path.resolve_module(&m).unwrap();
         assert_eq!(
             resolved,
-            Some(ResolvedModule {
-                filename: archive_path.join("myapp/ebin/mymod.beam"),
-                bytes: fake_beam.to_vec(),
-            }),
+            Some(ResolvedModule::raw(
+                archive_path.join("myapp/ebin/mymod.beam"),
+                fake_beam.to_vec(),
+            )),
             "resolve_module must return archive bytes"
         );
     }
@@ -1990,10 +2118,10 @@ mod tests {
         let resolved = code_path.resolve_module(&m).unwrap();
         assert_eq!(
             resolved,
-            Some(ResolvedModule {
-                filename: archive_path.join("app/ebin/mod.beam"),
-                bytes: fake_beam.to_vec(),
-            }),
+            Some(ResolvedModule::raw(
+                archive_path.join("app/ebin/mod.beam"),
+                fake_beam.to_vec(),
+            )),
             "escript preamble must be skipped when reading from primary archive"
         );
     }

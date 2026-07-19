@@ -365,13 +365,20 @@ fn resolved_candidate(
         .resolve_module(&module)
         .map_err(|_| "nofile")?
         .ok_or("nofile")?;
-    prepare_candidate(
-        module,
-        LoadedFilename::Path(resolved.filename),
-        resolved.bytes,
-        atom_table,
+    let source = LoadedFilename::Path(resolved.filename.clone());
+    let prepared = dreamvm_code_server::prepare_resolved_module(
+        &module,
+        &resolved,
+        &SchedAtomLowerer(atom_table),
         bif_table,
     )
+    .map_err(|_| "badfile")?;
+    Ok(PreparedCandidate {
+        module,
+        candidate: Arc::new(prepared.module),
+        info: prepared.info,
+        source,
+    })
 }
 
 #[derive(Clone)]

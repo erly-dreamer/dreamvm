@@ -1,8 +1,9 @@
 //! Owns the internal, deterministic envelope for pre-lowered boot modules.
 //!
 //! This crate intentionally has no runnable workflow. It defines a synchronous,
-//! sans-I/O artifact boundary used by later build and runtime-admission work;
-//! no executable currently generates, selects, or installs a boot image.
+//! sans-I/O artifact boundary consumed by the code server's exact embedded-
+//! source admission path. No executable currently generates or carries a boot
+//! image, so the capability remains internal rather than a runnable workflow.
 //!
 //! [`BootImage::build`] canonicalizes value-owned source and module metadata
 //! around opaque relocatable payloads. [`BootImage::decode`] validates bounded

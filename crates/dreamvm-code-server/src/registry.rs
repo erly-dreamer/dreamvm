@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_ir::DreamModule;
-use dreamvm_loader::{LoadedModuleInfo, ModuleRepr};
+use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
@@ -836,12 +836,9 @@ impl CodeServer {
     /// 1. Resolves `<module>.beam` on `path` ([`CodePath::which`]). A miss is
     ///    [`CodeServerError::NoFile`] (OTP `{error, nofile}`).
     /// 2. Reads the file (synchronous `std::fs::read`).
-    /// 3. Parses it with `dreamvm_loader::parse_beam`.
-    /// 4. Lowers the `ModuleRepr` to a [`DreamModule`] via the caller-supplied
-    ///    `lower` closure. Lowering needs the VM's atom table and BIF resolver,
-    ///    which live above this crate; the closure threads them in without this
-    ///    crate depending on them.
-    /// 5. Registers both via [`CodeServer::load_module`].
+    /// 3. Consults an exact-source boot-image candidate when one is attached,
+    ///    otherwise parses and lowers the selected raw BEAM bytes.
+    /// 4. Registers both via [`CodeServer::load_module`].
     ///
     /// # Sync vs async I/O
     ///
@@ -851,22 +848,13 @@ impl CodeServer {
     /// [`crate::async_loader::load_beam_file`]; callers on the scheduler hot
     /// path use that and then call [`CodeServer::load_module`] directly.
     ///
-    /// # The lowering closure error type
-    ///
-    /// `lower` returns `Result<DreamModule, E>` where `E: Display`. The
-    /// concrete error (typically `dreamvm_ir::IrError`) is rendered into
-    /// [`CodeServerError::Lower`] so this crate need not name the IR error
-    /// type in its public surface.
-    pub fn ensure_loaded<F, E>(
+    pub fn ensure_loaded(
         &mut self,
         module: &Atom,
         path: &CodePath,
-        lower: F,
-    ) -> Result<EnsureLoaded, CodeServerError>
-    where
-        F: FnOnce(&ModuleRepr) -> Result<DreamModule, E>,
-        E: std::fmt::Display,
-    {
+        atoms: &impl dreamvm_ir::AtomLowerer,
+        bifs: &impl dreamvm_ir::BifResolver,
+    ) -> Result<EnsureLoaded, CodeServerError> {
         // Use `is_curr_loaded` (physical `curr` slot only), NOT `is_loaded`:
         // `is_loaded` includes `preloaded_set` entries that have no `curr` slot,
         // which would cause `ensure_loaded` to return `AlreadyLoaded` before the
@@ -886,45 +874,48 @@ impl CodeServer {
                 source,
             })?
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
-        let bytes = resolved.bytes;
-
-        // Phase 6.3 instrumentation: time each phase of the load.
-        // Timings are gated behind a tracing::enabled! check so the
-        // Instant::now() calls compile away when no subscriber is active at
-        // target "dreamvm_code_server::load" / TRACE. Enable with:
-        //   DREAM_LOG=dreamvm_code_server=trace
         let timed = tracing::enabled!(
             target: "dreamvm_code_server::load",
             tracing::Level::TRACE
         );
-
-        let t_parse = timed.then(std::time::Instant::now);
-        let repr = dreamvm_loader::parse_beam(&bytes).map_err(|e| CodeServerError::Parse {
-            module: module.as_str().to_string(),
-            detail: e.to_string(),
-        })?;
-        let parse_elapsed = t_parse.map(|t| t.elapsed());
-
-        let t_lower = timed.then(std::time::Instant::now);
-        let dream_module = lower(&repr).map_err(|e| CodeServerError::Lower {
-            module: module.as_str().to_string(),
-            detail: e.to_string(),
-        })?;
-        let lower_elapsed = t_lower.map(|t| t.elapsed());
-
-        if timed {
+        let prepare_started = timed.then(std::time::Instant::now);
+        let prepared =
+            crate::prepare_resolved_module(module, &resolved, atoms, bifs).map_err(|error| {
+                match error {
+                    crate::PrepareResolvedModuleError::RawParse { module, detail } => {
+                        CodeServerError::Parse { module, detail }
+                    }
+                    crate::PrepareResolvedModuleError::RawModuleName { expected, actual } => {
+                        let detail = format!(
+                            "code path resolved {expected} but the BEAM file defines {actual}"
+                        );
+                        CodeServerError::Parse {
+                            module: expected,
+                            detail,
+                        }
+                    }
+                    other => CodeServerError::Lower {
+                        module: module.as_str().to_owned(),
+                        detail: other.to_string(),
+                    },
+                }
+            })?;
+        if let Some(started) = prepare_started {
+            let admission = match &prepared.admission {
+                crate::BootImageAdmission::Accepted => "accepted",
+                crate::BootImageAdmission::RawFallback(_) => "raw_fallback",
+                crate::BootImageAdmission::NotConsidered => "not_considered",
+            };
             tracing::trace!(
                 target: "dreamvm_code_server::load",
                 module = module.as_str(),
-                bytes = bytes.len(),
-                parse_us = parse_elapsed.map(|d| d.as_micros()),
-                lower_us = lower_elapsed.map(|d| d.as_micros()),
-                "load"
+                bytes = resolved.bytes.len(),
+                prepare_us = started.elapsed().as_micros(),
+                admission,
+                "module prepared"
             );
         }
-
-        let info = repr.loaded_info();
-        self.load_module(Arc::new(dream_module), info);
+        self.load_module(Arc::new(prepared.module), prepared.info);
         // Record the resolved path so `code:is_loaded/1` can return it.
         // For .ez archive entries the path is the virtual path (archive + in-archive
         // sub-path); for regular files it is the absolute on-disk path.
@@ -1302,13 +1293,22 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Label};
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label};
     use dreamvm_loader::ModuleRepr;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use erly_symbols::Atom;
 
     fn make_atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("ascii atom")
+    }
+
+    struct TableLowerer<'a>(&'a AtomTable);
+
+    impl AtomLowerer for TableLowerer<'_> {
+        fn lower_atom(&self, atom: &Atom) -> dreamvm_term::AtomIndex {
+            self.0.intern(atom.as_str()).expect("atom table cap")
+        }
     }
 
     fn make_module_with_md5(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
@@ -1340,11 +1340,9 @@ mod tests {
 
     #[test]
     fn ensure_loaded_distinguishes_absence_source_failure_and_bad_beam() {
-        fn unreachable_lower(_: &ModuleRepr) -> Result<DreamModule, String> {
-            panic!("lowering must not run before a BEAM parses")
-        }
-
         let module = make_atom("typed_load");
+        let atoms = AtomTable::default();
+        let bifs = BifTable::new();
 
         let empty = tempfile::tempdir().unwrap();
         let mut server = CodeServer::new();
@@ -1352,7 +1350,8 @@ mod tests {
             server.ensure_loaded(
                 &module,
                 &CodePath::from_dirs([empty.path().to_path_buf()]),
-                unreachable_lower,
+                &TableLowerer(&atoms),
+                &bifs,
             ),
             Err(CodeServerError::NoFile("typed_load".to_string()))
         );
@@ -1363,7 +1362,8 @@ mod tests {
             .ensure_loaded(
                 &module,
                 &CodePath::from_dirs([malformed_ez.clone()]),
-                unreachable_lower,
+                &TableLowerer(&atoms),
+                &bifs,
             )
             .unwrap_err();
         assert!(matches!(
@@ -1386,7 +1386,8 @@ mod tests {
             server.ensure_loaded(
                 &module,
                 &CodePath::from_dirs([beam_dir]),
-                unreachable_lower,
+                &TableLowerer(&atoms),
+                &bifs,
             ),
             Err(CodeServerError::Parse { module, .. }) if module == "typed_load"
         ));

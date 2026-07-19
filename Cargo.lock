@@ -1690,6 +1690,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-boot-image",
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",

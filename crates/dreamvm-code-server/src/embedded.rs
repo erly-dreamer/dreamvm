@@ -21,9 +21,9 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -129,6 +129,10 @@ pub struct EmbeddedArchive {
     root: Arc<str>,
     /// The ZIP blob: entries keyed by path relative to `root`.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
+    /// SHA-256 of the exact compressed blob, computed at most once across all
+    /// clones. Boot-image admission consults this value for every selected
+    /// module, so recomputing a whole-runtime digest per lookup is not viable.
+    sha256: Arc<OnceLock<[u8; 32]>>,
     /// The ZIP central directory, parsed ONCE and shared across clones.
     ///
     /// The previous design re-ran `ZipArchive::new` -- a full parse of the
@@ -219,6 +223,7 @@ impl EmbeddedArchive {
         Self {
             root: root.into(),
             blob: Arc::new(bytes.into()),
+            sha256: Arc::new(OnceLock::new()),
             archive: Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
@@ -317,12 +322,19 @@ impl EmbeddedArchive {
     /// file tree. Generated build provenance and `dreamvm doctor` use the same
     /// digest so a copied executable can verify which archive it carries.
     pub fn sha256(&self) -> String {
-        let digest = Sha256::digest(self.blob.as_ref().as_ref());
+        let digest = self.sha256_bytes();
         let mut output = String::with_capacity(64);
         for byte in digest {
             output.push_str(&format!("{byte:02x}"));
         }
         output
+    }
+
+    /// SHA-256 of the exact compressed archive bytes in canonical byte form.
+    pub(crate) fn sha256_bytes(&self) -> [u8; 32] {
+        *self
+            .sha256
+            .get_or_init(|| Sha256::digest(self.blob.as_ref().as_ref()).into())
     }
 
     /// Read the `.beam` bytes for `module` under the virtual code-path entry
@@ -389,7 +401,7 @@ impl EmbeddedArchive {
     /// The virtual ZIP entry name for `<dir>/<module>.beam`, or `None` if `dir`
     /// is not under the embedded root. Shared by [`Self::read_module_bytes`] and
     /// [`Self::contains_module`].
-    fn module_entry_name(&self, dir: &Path, module: &str) -> Option<String> {
+    pub(crate) fn module_entry_name(&self, dir: &Path, module: &str) -> Option<String> {
         let rel = self.strip_root(dir)?;
         Some(if rel.is_empty() {
             format!("{module}.beam")

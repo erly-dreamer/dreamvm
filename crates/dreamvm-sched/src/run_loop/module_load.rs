@@ -54,37 +54,23 @@ fn prepare_autoload_module(
     let Some(resolved) = resolved else {
         return Err(AutoloadCompletion::NoFile);
     };
-    let bytes = resolved.bytes;
-    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|error| {
-        AutoloadCompletion::Failed(format!(
-            "BEAM parse error for module {}: {error}",
-            erl_atom.as_str()
-        ))
-    })?;
-    if repr.name != *erl_atom {
-        return Err(AutoloadCompletion::Failed(format!(
-            "code path resolved {} but the BEAM file defines {}",
-            erl_atom.as_str(),
-            repr.name.as_str()
-        )));
-    }
-    let info = repr.loaded_info();
-    let candidate = dreamvm_ir::lower(
-        &repr,
+    let source = Some(LoadedFilename::Path(resolved.filename.clone()));
+    let prepared = dreamvm_code_server::prepare_resolved_module(
+        erl_atom,
+        &resolved,
         &SchedAtomLowerer(&atom_table),
         bif_table.as_ref(),
     )
-    .map(Arc::new)
     .map_err(|error| {
         AutoloadCompletion::Failed(format!(
-            "IR lowering error for module {}: {error}",
+            "module preparation error for {}: {error}",
             erl_atom.as_str()
         ))
     })?;
     Ok(PreparedModule {
-        candidate,
-        info,
-        source: Some(LoadedFilename::Path(resolved.filename)),
+        candidate: Arc::new(prepared.module),
+        info: prepared.info,
+        source,
     })
 }
 
@@ -621,14 +607,15 @@ impl Scheduler {
         let erl_atom = module.atom().clone();
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table: &dreamvm_bif_erlang::BifTable = &self.env.bifs.bif_table;
-        let lower = |repr: &dreamvm_loader::ModuleRepr| {
-            dreamvm_ir::lower(repr, &SchedAtomLowerer(&atom_table), bif_table)
-        };
-
         let load_result = {
             let path_guard = self.env.code_path.read().unwrap();
             let mut server_guard = self.env.code_server.lock().unwrap();
-            server_guard.ensure_loaded(&erl_atom, &path_guard, lower)
+            server_guard.ensure_loaded(
+                &erl_atom,
+                &path_guard,
+                &SchedAtomLowerer(&atom_table),
+                bif_table,
+            )
         };
 
         match load_result {

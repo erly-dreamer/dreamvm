@@ -151,10 +151,14 @@ internal format slices are implemented: `dreamvm-ir` owns the exhaustive
 relocatable module codec and lowering-recorded atom plan, while
 `dreamvm-boot-image` owns the deterministic bounded multi-source envelope,
 exact metadata, integrity checks, and typed applicability results over opaque
-payloads. No code-server, runtime, build, or CLI consumer exists yet. The
-remaining stages are code-server admission and fallback, CLI generation and
-carrying, then fixed-boot-set differential coverage and measurement. It remains
-independent of AOT while sharing exact raw-source provenance.
+payloads. The code-server admission stage is now implemented: ordinary
+resolution records an eligible origin only for the exact embedded OTP/Elixir
+winner, then shared module preparation performs non-mutating validation, same-
+source raw fallback, and terminal live binding across ordinary loader paths.
+No build or CLI producer/carrying workflow exists yet. The remaining stages
+are CLI generation and carrying, then fixed-boot-set differential coverage and
+measurement. It remains independent of AOT while sharing exact raw-source
+provenance.
 
 The Rust LiveView foundation is landed — the `dreamvm-liveview`
 crate pair, the DREAM-shipped Elixir adapter, and an end-to-end `/counter`

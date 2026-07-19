@@ -82,6 +82,7 @@ pub mod application_bundle;
 pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
+pub mod boot_image_admission;
 pub mod code_path;
 pub mod embedded;
 pub mod ez_archive;
@@ -105,6 +106,10 @@ pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
     ApplyEntry, BootContext, BootInstruction, BootScript, BootScriptError, KernelProcessEntry,
     ResolveError, interpret_boot_script, parse_boot_script,
+};
+pub use boot_image_admission::{
+    BootImageAdmission, BootImageFallback, PrepareResolvedModuleError, PreparedResolvedModule,
+    prepare_resolved_module,
 };
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,

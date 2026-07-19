@@ -192,27 +192,39 @@ the runtime repeats the same validation when constructing the application
 handle. See `docs/design/release-handling-and-dist-applications.md` for the
 assembly and release lifecycle around these primitives.
 
-## Pre-lowered boot-image admission (planned)
+## Pre-lowered boot-image admission
 
-ADR 0039 assigns this crate the future admission boundary for a BootImage
+ADR 0039 assigns this crate the admission boundary for a BootImage
 paired with an exact embedded archive. Ordinary code-path resolution must
 select the archive entry first; the image is an accelerator for that exact
 source, not another path entry or a module-name-precedence table. Filesystem,
 `.ez`, escript, explicit byte-loading, and path mutation behavior therefore
 remain unchanged.
 
-Before atom admission, the code server will validate the envelope, exact
+Before atom admission, the code server validates the envelope, exact
 archive and raw BEAM identities, module metadata, symbolic payload, and
-required BIF bindings. A missing, stale, corrupt, or inapplicable image will
-produce an inspectable typed diagnostic and load the same selected raw entry;
+required BIF bindings. A missing, stale, corrupt, or inapplicable image
+produces an inspectable typed diagnostic and loads the same selected raw entry;
 it will not continue to a later path. Once atom replay starts, atom-cap
 exhaustion is the ordinary module-load failure rather than a reason to repeat
 those effects through raw lowering. A bound candidate still uses the existing
 stage, `on_load`, commit, abort, reload, delete, and purge transactions.
 
-No code-server dependency, admission path, or fallback implementation exists
-yet. The implemented `dreamvm-boot-image` crate owns the artifact envelope and
-`dreamvm-ir` owns its per-module relocatable codec.
+`CodePath::attach_boot_image` decodes one optional image transactionally and
+stores live schema/OTP requirements beside it. `resolve_module` records an
+image origin only when the ordinary winner is the exact embedded OTP or Elixir
+runtime archive; application archives, filesystem entries, `.ez`, and escript
+sources are raw-only. `prepare_resolved_module` owns the shared validation,
+binding, typed fallback, and no-retry boundary used by code-server ensure,
+scheduler autoload, explicit path-based code operations, and transient
+preloaded-module loading. Reflection continues to read and parse raw BEAM.
+The existing `dreamvm_code_server::load` TRACE target retains raw parse/lower
+timings and now also reports unified preparation time plus `accepted`,
+`raw_fallback`, or `not_considered`, so later boot measurements can distinguish
+saved lowering work from fallback cost.
+
+This is internal runtime plumbing. There is no CLI producer, generated-project
+carrying path, automatic attachment, or supported user workflow yet.
 
 ## Boot and release artifacts
 
@@ -283,7 +295,7 @@ transactional store, not an executor or worker pool.
 - Parsing BEAM bytecode belongs to `dreamvm-loader`; lowering and executable
   IR belong to `dreamvm-ir` and `dreamvm-interp`.
 - The BootImage envelope belongs to `dreamvm-boot-image`; this crate
-  will own only exact selected-source admission, raw fallback, and generation
+  owns only exact selected-source admission, raw fallback, and generation
   transactions.
 - Scheduler dispatch tables, live-frame scans, hook execution, and boot side
   effects belong to `dreamvm-sched` and `dreamvm-interp`.

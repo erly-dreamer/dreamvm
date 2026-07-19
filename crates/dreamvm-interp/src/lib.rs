@@ -5605,10 +5605,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
-            let lower = |repr: &dreamvm_loader::ModuleRepr| {
-                dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
-            };
-            match server.ensure_loaded(&m, path, lower) {
+            match server.ensure_loaded(&m, path, &AtomTableLowerer(atom_table), bif_resolver) {
                 Ok(_) => {
                     // Mirror the freshly-loaded module into ctx.module_table and
                     // ctx.loaded_modules so same-slot dispatch resolves without
@@ -5668,19 +5665,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(resolved) = resolved else {
                 return Some(Ok(tuple(vec![atom("error"), atom("nofile")])));
             };
-            let bytes = resolved.bytes;
-            let repr = match dreamvm_loader::parse_beam(&bytes) {
-                Ok(r) => r,
-                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
-            };
             let atom_table = ctx.atom_table;
-            let lower = |r: &dreamvm_loader::ModuleRepr| {
-                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
-            };
-            let dream_module = match lower(&repr) {
-                Ok(dm) => dm,
+            let prepared = match dreamvm_code_server::prepare_resolved_module(
+                &m,
+                &resolved,
+                &AtomTableLowerer(atom_table),
+                bif_resolver,
+            ) {
+                Ok(prepared) => prepared,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
+            let dream_module = prepared.module;
             let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
                 Ok(missing) => missing,
                 Err(error) => return Some(Ok(native_import_load_error(&error))),
@@ -5695,7 +5690,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if !server.can_load(&m) {
                 server.remove_old(&m);
             }
-            if server.load_module(std::sync::Arc::new(dream_module), repr.loaded_info())
+            if server.load_module(std::sync::Arc::new(dream_module), prepared.info)
                 == dreamvm_code_server::LoadResult::NotPurged
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
@@ -5767,16 +5762,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         continue;
                     }
                 }
-                // `ensure_loaded` takes FnOnce, so create a fresh closure per
-                // iteration rather than trying to reuse one.
-                let lower = |repr: &dreamvm_loader::ModuleRepr| {
-                    dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
-                };
                 let server_arc = ctx.code_server.clone();
                 let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
                 let path = path_guard.as_deref().unwrap();
-                match server.ensure_loaded(m, path, lower) {
+                match server.ensure_loaded(m, path, &AtomTableLowerer(atom_table), bif_resolver) {
                     Ok(_) => {
                         let loaded = server.lookup_current(m);
                         drop(server_guard);
@@ -7545,7 +7535,7 @@ fn read_module_for_code_api(
     if let Some(filename) = recorded_path
         && let Ok(bytes) = std::fs::read(&filename)
     {
-        return Some(dreamvm_code_server::ResolvedModule { filename, bytes });
+        return Some(dreamvm_code_server::ResolvedModule::raw(filename, bytes));
     }
     path.resolve_module(name).ok().flatten()
 }
@@ -8157,10 +8147,7 @@ fn inline_load_module(
     module: &erly_symbols::Atom,
 ) -> Result<Option<Arc<DreamModule>>, ()> {
     dispatch_trace::trace_autoload_entry(module.as_str());
-    let lower = |repr: &dreamvm_loader::ModuleRepr| {
-        dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
-    };
-    match server.ensure_loaded(module, path, lower) {
+    match server.ensure_loaded(module, path, &AtomTableLowerer(atom_table), bif_resolver) {
         Ok(_) => {
             dispatch_trace::trace_autoload_exit(module.as_str(), "ok (inline)");
             Ok(server.lookup_current(module))

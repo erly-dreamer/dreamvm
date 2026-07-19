@@ -146,9 +146,10 @@ definition so external construction can enforce `-export_record`.
 
 This crate owns the exhaustive, versioned wire representation of one lowered
 module. `encode_relocatable_module`, `prepare_relocatable_module`, and
-`decode_relocatable_module` are an internal artifact seam; no code-server or
-CLI path consumes the payload yet. They are intentionally not a public
-boot-image promise or multi-module envelope.
+`decode_relocatable_module` are an internal artifact seam consumed by exact-
+source code-server admission; no CLI path produces or carries the payload yet.
+They are intentionally not a public boot-image promise or multi-module
+envelope.
 
 Schema version 1 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
@@ -194,9 +195,10 @@ tables are rebuilt from decoded content.
 The layer-7 `dreamvm-boot-image` crate carries these bytes as an
 opaque per-module payload. Directory/envelope versioning, archive pairing,
 code-path policy, fallback behavior, and runtime installation remain outside
-this crate. Because the codec is presently internal and has no user-visible
-consumer, this slice does not add an application guide; the scope contract and
-rustdoc are the appropriate documentation until an artifact workflow ships.
+this crate. The code server now consumes the prepared boundary for exact-source
+image admission, but no executable generation/carrying workflow exists. This
+slice therefore does not add an application guide; the scope contract and
+rustdoc remain appropriate until that workflow ships.
 
 ## Compiler-proven type facts
 
