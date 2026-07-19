@@ -15,54 +15,96 @@ ADR 0039 owns the artifact and admission contract. The
 [cold-start experiment](../perf/experiments/cold-start.md) own their respective
 details.
 
-## Current boundary
+## Workflow
 
-The cold-start rig, parsed-once runtime archives, hybrid stored boot entries,
-relocatable IR codec, bounded deterministic envelope, exact-source code-server
-admission, and same-source raw fallback exist. The CLI build script now derives
-the exact no-dot `primLoad` set from the finalized embedded OTP ZIP and emits a
-canonical sibling image. Every selected module must parse, lower with the
-production BIF table, and encode; the image records exact compressed-archive
-and raw-module identities plus loader metadata, type-fact versions, atom plans,
-and relocatable symbolic IR. There is no generated-project carrying path or
-runnable image-enabled workflow yet.
-Persisted function-head `nif_start` markers are canonical and rebind against
-the destination VM's native registry; producer-side coverage no longer freezes
-whether the live module uses an intercept.
+Checked items are prerequisites already on main. The deterministic CLI producer
+now exists, but BootImage is not a user-visible accelerator: generated projects
+and runtime bundles do not carry or consult its output, and there is no runnable
+image-enabled workflow.
 
-## Next slice
+### B0 — trustworthy startup evidence
 
-1. Carry the optional image through `RuntimeBundle::register_archives` and the
-   generated runtime assembly beside `otp.zip`. OTP and Elixir profiles carry
-   the same OTP image; the minimal profile carries none. A configured build
-   rejects a mismatched archive/image pair, while runtime rejection remains a
-   typed diagnostic followed by ordinary raw loading.
-2. Preserve ordinary code-path precedence and code-load behavior. Disk, `-pa`,
-   `.ez`, escript, replacement files, and `load_binary` do not consult the
-   image. Exact embedded winners may use it; stale or pre-mutation invalid
-   modules use the same raw bytes; a live atom/BIF binding failure after
-   mutation begins is a terminal load error rather than a retry.
-3. Add a same-executable image-disabled cold-start row. Measure boot-to-ready,
-   halt wall time, artifact and executable size, accepted/raw/not-considered
-   counts, fallback reasons, raw parse/lower/prepare time, instructions,
-   cycles, task-clock, minor/major faults, peak RSS, and exact artifact/archive
-   provenance.
+- [x] Establish a pinned cold-start script with explicit runtime profile,
+  workload, readiness point, warm-up policy, and environment provenance.
+- [x] Record baseline boot-to-ready, halt, bundle-build, and process-start rows,
+  including the OTP-only production Criterion path.
+- [x] Correct the public mental model: archive registration is eager, while
+  ordinary module parsing and loading remain demand-driven.
+- [ ] Rebaseline on a quiet host after the active boot slices land, with
+  repeatable raw observations rather than a shipping-performance claim.
+- [ ] Add per-stage/per-directive timing and loaded-module counts where they can
+  explain a decision without materially perturbing the path being measured.
+
+### B1 — cheaper authoritative archive access
+
+- [x] Parse embedded runtime archives once and retain validated indexes instead
+  of rediscovering their structure on each lookup.
+- [x] Implement the bounded selectable hybrid candidate that stores only the
+  fixed boot-critical entries while leaving the remaining archive compact.
+- [x] Preserve deterministic assembly and exact code-path/archive precedence.
+- [ ] Differentially exercise stored and deflated entries, archive classes,
+  extracted bytes, and corruption/fallback diagnostics across runtime profiles.
+- [ ] Measure artifact size, page faults, peak RSS, and boot impact before
+  widening the stored-entry set.
+
+### B2 — relocatable BootImage substrate
+
+- [x] Fix ownership and admission in ADR 0039 and the BootImage, code-server,
+  loader, IR, and assembly scopes.
+- [x] Encode relocatable symbolic IR rather than persisting VM-local terms,
+  handles, atom indexes, executable addresses, or a full disassembly tree.
+- [x] Record a deterministic atom plan, exhaustive schema-versioned codec,
+  exact raw-source digests, bounded lengths/counts, and canonical envelope.
+- [x] Admit an entry only for the exact selected embedded source; reject stale,
+  corrupt, mismatched, unlowerable, or over-cap inputs through typed raw-BEAM
+  fallback before destination mutation.
+- [x] Preserve canonical function-head `nif_start` markers and rebind them
+  against the destination VM's live native registry, allowing both interception
+  upgrades and downgrades relative to the producer.
+- [x] Bound the post-mutation failure rule: live atom or BIF binding failure is
+  terminal rather than retrying partially mutated state.
+
+### B3 — first generated OTP image
+
+- [x] Derive the exact fixed module set from the finalized embedded ZIP's
+  authoritative `releases/*/no_dot_erlang.script` `primLoad` entries, sort it
+  canonically, and fail rather than silently omit a selected module.
+- [x] Generate one canonical sibling image from the exact finalized ZIP bytes
+  with archive, raw-module, loader, type-fact, atom-plan, and relocatable-IR
+  provenance; repeated generation from the same source produces identical
+  bytes.
+- [x] Prove the real build-script artifact matches independent regeneration and
+  fail loudly for missing, malformed, unlowerable, or unencodable selected
+  modules.
+- [ ] Carry the optional image through `RuntimeBundle::register_archives` and
+  generated runtime assembly beside `otp.zip`; OTP and Elixir profiles share
+  it and the minimal profile carries none.
+- [ ] Reject a configured archive/image mismatch during assembly, while runtime
+  admission failure reports a typed reason and follows the same raw source.
+- [ ] Prove disk, `-pa`, `.ez`, escript, replacement-file, and `load_binary`
+  winners preserve ordinary code-load behavior after runtime wiring.
+- [ ] Add same-executable image-enabled and image-disabled rows with accepted,
+  raw, and not-considered counts; fallback reasons; parse/lower/prepare time;
+  instructions, cycles, task-clock, faults, RSS, sizes, and exact provenance.
 
 ## Completion gates
 
-- The fixed set is derived from the finalized pinned archive and generation is
-  canonical under repeated and permuted inputs.
-- Live NIF interception upgrades and downgrades at decode against the current
+- [x] The fixed set is derived from the finalized pinned archive; producer and
+  envelope tests pin canonical ordering, repeated generation, and exact source
+  identity.
+- [x] Live NIF interception upgrades and downgrades at decode against the current
   VM table.
-- Generated/ejected projects reproduce the exact paired archive and image;
+- [ ] Generated/ejected projects reproduce the exact paired archive and image;
   profile changes remove stale image content.
-- Differential coverage preserves boot transcript and observable module
+- [ ] Differential coverage preserves boot transcript and observable module
   metadata, raw fallback, path shadowing, atom caps, `on_load`, reload,
   delete/purge, closures, stacktraces, and NIF behavior.
-- Quiet-host evidence compares enabled and disabled modes in the same binary
+- [ ] Quiet-host evidence compares enabled and disabled modes in the same binary
   before any shipping-default or public performance claim.
-- User-facing assembly documentation explains the accelerator as optional and
-  transparent, with raw BEAM as the correctness path.
+- [x] Current user-facing assembly documentation explains the producer-only
+  boundary, lack of an enablement switch, and continued raw-BEAM runtime path.
+- [ ] User-facing assembly documentation explains the final optional accelerator
+  and its transparent fallback once a supported carrying workflow exists.
 
 ## Deferred extensions
 

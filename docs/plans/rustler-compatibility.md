@@ -14,28 +14,101 @@ The authoritative item-by-item ledger and dependency notes live in the
 and ADR 0025 owns the Rust-native boundary. This plan only fixes the program
 order and completion bar.
 
-## Work sequence
+## Workflow
 
-1. Complete leaf codecs, traits, module paths, derives, feature spellings, and
-   safe call-scoped helpers through the existing `Term<'call>` arena. Every
-   claim extends the same-source ported-NIF oracle.
-2. Add generation-aware module-keyed `load_nif` transactions before resources.
-   Initial load, repeated load, replacement, rollback, purge, and callback
-   ordering must be explicit; unsupported options may never be ignored.
-3. Add a per-VM transactional resource-type registry attached to pending,
-   current, and old module generations. Registration inventory is filtered to
-   the linked consumer's owner and module.
-4. Implement `ResourceArc` on an immutable shared resource allocation with
-   exact VM and generation leases. Do not adapt DREAM's close/tombstone
-   `Resource<T>` into Rustler identity semantics merely because it has a
-   similar name.
-5. Layer ordinary resource codecs and the common `#[resource_impl]` profile on
-   that substrate. Add callbacks and compatibility sugar only after
-   registration rollback and exactly-once destruction are proven.
-6. Add independent resource monitors; add resource-backed binary aliasing last,
-   after its storage lifetime is proven.
-7. Finish realistic ports and expand the three-leg ETF oracle and assembly
-   report until the ledger has no partial or design-gated row.
+A checked item means the slice has landed on main. It does not imply that the
+larger work package or a partially supported upstream type is complete. The
+roadmap ledger remains authoritative for the exact support classification and
+evidence attached to every Rustler row.
+
+### R0 — macro and differential foundation
+
+- [x] Fix the shim's public contract, supported version, permanent boundaries,
+  and same-source stock-Rustler/DREAM differential method.
+- [x] Make `#[nif]` parse and validate the supported Rustler 0.37 options,
+  normal and dirty scheduling classes, final-option precedence, export-name
+  ASCII, first-position `Env`, and BEAM arity.
+- [x] Route normal arguments and semantic returns through one live call arena,
+  including panic conversion and `NifReturnable` outcomes.
+- [x] Accept the current strict `init!` subset and loudly reject load callbacks,
+  unknown assignments, malformed tails, and non-string modules rather than
+  silently ignoring unsupported syntax.
+- [x] Differentially cover the initial ported-NIF corpus, option diagnostics,
+  macro expansion contracts, scheduling selection, and ordinary failure paths.
+- [ ] Implement the remaining `init!` grammar and optional load-callback
+  contract after the generation-aware transaction substrate in R2 exists.
+
+### R1 — safe high-level call surface
+
+- [x] Establish the invariant `Term<'call>`/`Env<'call>` arena, stable raw-term
+  handles, borrowed argument decoding, and application `Encoder`/`Decoder`
+  implementations for normal calls.
+- [x] Fill the ordinary scalar, tuple, list, map, binary, iodata, atom, pid,
+  reference, error/return, term-inspection, and helper paths recorded as
+  supported in the ledger.
+- [x] Ship all eight Rustler 0.37 codec derives with generics, directional
+  selection, exact shapes, and stable compile diagnostics.
+- [x] Ship normal-call `NewBinary`, including mutation, consuming conversions,
+  and zero-length behavior; retain the documented freeze-time copy caveat.
+- [x] Ship normal-call double-ended `MapIterator`; preserve within-instance
+  cursor laws while treating pair order as upstream-unspecified.
+- [x] Ship `schedule::consume_timeslice` with checked normal-call accounting and
+  dirty-call no-op semantics matching the upstream boundary.
+- [ ] Complete the remaining `Env` verbs and their capability model, including
+  reference creation, liveness, name lookup, send, and ETF conversion.
+- [ ] Support dirty NIF arguments and results that require call-scoped terms,
+  custom codecs, or term-producing `Env` operations without making scheduler
+  threads or VM state unsound.
+- [ ] Finish the representation-partial `Atom`, `Binary`, `LocalPid`, and
+  `Reference` contracts, including any exact trait promises that remain
+  compatible with DREAM's canonical identity model.
+- [ ] Finish feature-gated high-level modules, including Rustler's `serde`
+  surface and `SerdeTerm`, with feature-unified consumer coverage.
+- [ ] Close the remaining public module-path, alias, and scheduler-flag rows;
+  keep raw C-facing paths in the permanent-boundary section below.
+
+### R2 — load and module generations
+
+- [x] Intercept linked function-bearing `load_nif` modules by BEAM module when
+  a curated basename interception does not apply.
+- [ ] Define pending, current, and old native module generations and their
+  ownership across initial load, repeat load, replacement, delete, and purge.
+- [ ] Stage linked functions, loaded state, and candidate resource types in one
+  transaction; commit on a successful callback and roll back on `false`, panic,
+  or error without publishing a partial generation.
+- [ ] Classify the actual calling `DreamModule`, filter collected inventory to
+  its linked owner/module, and support resource-only modules plus
+  `register = false` without widening interception globally.
+- [ ] Invoke the optional Rustler load callback in an initialization `Env` with
+  exact registration-before-callback ordering and generation leases.
+
+### R3 — resource compatibility
+
+- [ ] Specify and implement a per-VM resource-type registry keyed by module
+  generation and registered name, with immutable published inventory.
+- [ ] Implement erased immutable Rustler resource allocations and `ResourceArc`
+  identity with exact VM, module-generation, and type leases.
+- [ ] Prove rollback, duplicate registration, stale and cross-VM rejection,
+  old-generation survival, and exactly-once destruction before adding sugar.
+- [ ] Add ordinary resource argument/return codecs, type naming, registration
+  order, and the common `#[resource_impl]` callback profile.
+- [ ] Keep Rustler last-term destruction distinct from DREAM's force-close and
+  tombstone lifecycle; neither contract may be approximated by the other.
+- [ ] Add independent process monitoring and demonitoring for resources with
+  exact callback context and panic handling.
+- [ ] Add resource-backed binary aliasing only after the backing allocation is
+  proven to outlive every returned binary view.
+
+### R4 — certification and ports
+
+- [ ] Expand the same-source corpus across feature-gated codecs, dirty paths,
+  generation transitions, resource callbacks, monitors, and binaries.
+- [ ] Port nontrivial unchanged dependencies, including derive-heavy, dirty,
+  and stateful resource-style crates, through the supported assembly workflow.
+- [ ] Publish an assembly compatibility report whose remaining rows are either
+  supported with evidence or named permanent declines.
+- [ ] Remove every remaining `partial / design-gated` ledger row by supporting
+  it or moving it to a source-verified permanent boundary.
 
 ## Permanent boundaries
 
@@ -61,15 +134,16 @@ behavior is supported.
 
 ## Completion gates
 
-- The roadmap ledger contains only supported rows, documented representation
+- [ ] The roadmap ledger contains only supported rows, documented representation
   caveats where upstream leaves behavior unspecified, and permanent declines.
-- Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
+- [ ] Every supported semantic row has a stock-Rustler/DREAM same-source oracle or
   another explicitly justified differential proof.
-- Load and resource tests cover two independent VMs, generation transitions,
+- [ ] Load and resource tests cover two independent VMs, generation transitions,
   callback order and rollback, duplicate and `register = false` behavior,
   resource-only modules, stale and cross-VM handles, and exactly-once drop.
-- Assembly proves a nontrivial unchanged Rustler dependency graph, not only a
+- [ ] Assembly proves a nontrivial unchanged Rustler dependency graph, not only a
   hand-written shim smoke test.
-- The public native-extension and assembly guides describe the supported path,
+- [ ] The public native-extension and assembly guides describe the supported path,
   caveats, and migration diagnostics for both Rust-first and BEAM-first users.
-- The workspace gate and the dedicated ported-NIF check pass.
+- [ ] The workspace gate and the dedicated ported-NIF check pass for the final
+  integrated program.

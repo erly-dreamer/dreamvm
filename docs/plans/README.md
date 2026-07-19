@@ -5,6 +5,12 @@ They name outcomes, ordering, dependencies, and completion gates without
 duplicating the crate scopes, ADRs, compatibility ledgers, or measurement
 records that remain authoritative for their individual contracts.
 
+Plan checkboxes are durable package state: checked means the named slice has
+landed on main, while unchecked means work remains. A pause marker leaves its
+unchecked packages open without presenting them as scheduled, complete, or
+permanently declined. Transient execution bookkeeping and commit identifiers
+do not belong in these plans.
+
 The current portfolio is:
 
 - [Rustler compatibility](rustler-compatibility.md): finish the supported
@@ -12,8 +18,8 @@ The current portfolio is:
 - [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
   authoring and advisory-measurement surface coherent; further cost automation
   is paused at the empty-overlay boundary.
-- [Boot performance](boot-performance.md): produce, carry, and measure the
-  first exact-source OTP BootImage while preserving raw BEAM fallback.
+- [Boot performance](boot-performance.md): carry and measure the produced
+  exact-source OTP BootImage while preserving raw BEAM fallback.
 - [Build-time AOT](aot.md): paused after the completed symbol-graph seam and
   before object emission and executable integration.
 

@@ -14,38 +14,95 @@ owns scheduler semantics, and the
 measurement. Rustler compatibility work is tracked separately in the
 [Rustler plan](rustler-compatibility.md).
 
-## Landed boundary
+## Workflow
 
-- `#[bif]` derives ordinary name, arity, and default cost while retaining
+Checked items describe the landed authoring and advisory-measurement boundary.
+Unchecked cost-automation items are explicitly paused: they are neither current
+commitments nor completed work.
+
+### N0 — coherent authoring and inventory
+
+- [x] Make `#[bif]` derive ordinary name, arity, and default cost while retaining
   explicit overrides; `bif_module!` names a module once without hiding which
   functions cross into BEAM.
-- Registrations carry cold cost provenance, charge ownership, and schedule
-  metadata alongside the executable `BifCostModel`.
-- All registration poles resolve against one immutable construction-time
+- [x] Carry cold cost provenance, charge ownership, schedule metadata, and the
+  executable cost model through inventory rows, registration views, and all
+  runtime registration poles.
+- [x] Retain facade and hand-built registrations in the same auditable census,
+  with deterministic duplicate precedence and an adversarial multi-pole test.
+- [x] Remove obsolete wrapper-only authoring paths while preserving the
+  canonical `#[bif]` surface.
+- [ ] Improve argument and return conversion diagnostics so errors identify the
+  MFA, argument position or return phase, and expected source shape without
+  exposing internal registration machinery.
+- [ ] Modernize the smallest public examples when concrete authoring friction
+  appears; preserve one substrate with a DREAM-native and Rustler-compatible
+  entrance rather than adding another registration surface.
+
+### N1 — structured costs and safe overlay
+
+- [x] Represent descriptor costs as structured `BifCostModel` values and retain
+  the resolved model plus its origin in completed runtime table slots.
+- [x] Distinguish source-explicit, source-default, embedded-overlay, legacy,
+  Rustler, and other ineligible provenance without inferring eligibility from
+  the numerical cost alone.
+- [x] Resolve all registration poles against one immutable construction-time
   overlay. Explicit source policy wins; only an exact eligible embedded row can
   replace a default. The production overlay is intentionally empty.
-- The advisory calibrator binds exact executable census identity and canonical
-  ETF samples, subtracts an equal-arity control, and classifies physical work
-  as flat, growing, or indeterminate. It never recommends or installs a
-  reduction cost.
-- Eligible normal, descriptor-owned DREAM defaults can resolve across the
-  stateless, process-aware, and environment-aware registration poles. Explicit
-  costs, Rustler and legacy/manual registrations, dirty work, and body-,
-  continuation-, or intercept-owned charges are not eligible for replacement.
+- [x] Keep dirty work and body-, continuation-, or intercept-owned charges
+  reportable but ineligible for descriptor-overlay replacement.
+- [ ] Define a reviewed affine length model only for BIF families whose
+  scheduler semantics and observable input-size measure have been proven.
+- [ ] Represent trap and continuation bounds from their authoritative owner
+  without double-charging descriptor work.
+- [ ] Add digest and entry-level provenance for any future nonempty overlay so
+  operators can identify the exact reviewed input that affected construction.
+- [ ] Audit list, map, ETS, continuation, and other variable-work families
+  before nominating the first replacement row.
 
-## Pause boundary
+### N2 — advisory calibrator
 
-Do not populate the production overlay or start the following phases merely to
-make the mechanism look complete:
+- [x] Bind every run to exact executable census identity and canonical ETF
+  samples, subtract an equal-arity control, and classify physical work as flat,
+  growing, or indeterminate.
+- [x] Keep the calibrator advisory: it does not translate instructions into
+  reductions, recommend a policy value, or install an overlay.
+- [x] Publish the reproducible maintainer runbook and preserve measurement
+  evidence separately from scheduler policy.
 
-- type/sample descriptors or automatically generated sample sidecars;
-- a mapping from instruction evidence to BEAM reduction policy;
-- a generator that writes reviewed embedded rows; or
-- executable-specific cost artifacts, distribution, provenance UI, or runtime
-  loading policy.
+### N3 — paused sample and row generation
 
-These are deferred, not complete and not permanently declined. Reopen the cost
-program only when all of the following exist:
+> **Paused.** Do not begin these unchecked packages merely to populate the
+> overlay. Reopening requires the policy and ownership conditions below.
+
+- [ ] Add macro-level type/sample descriptors with an exact, reviewable mapping
+  from public argument shapes to canonical evidence inputs.
+- [ ] Generate baseline samples and explicit sidecar cases for shapes that
+  cannot be derived safely.
+- [ ] Add a deterministic calibration command that performs controlled size
+  sweeps and emits canonical evidence without assigning BEAM reductions.
+- [ ] Define the semantic review that turns evidence into constant or affine
+  policy rows; dirty and indeterminate results remain report-only.
+- [ ] Generate reviewed embedded rows as checked-in build inputs with stable
+  ordering, schema validation, and fail-closed eligibility.
+
+### N4 — paused artifact and operational policy
+
+> **Paused.** This package follows N3 and does not authorize host-local runtime
+> recalibration or executable-specific policy drift.
+
+- [ ] Define artifact identity, schema, checksums, per-entry provenance, and
+  exact executable and semantic-inventory matching.
+- [ ] Decide review, distribution, override, stale-row, and failure policy
+  before any nonempty artifact can influence a runtime table.
+- [ ] Add status and reporting surfaces that show evidence separately from the
+  resolved scheduler policy and charge owner.
+- [ ] Migrate one reviewed family at a time with fairness, preemption, trap,
+  continuation, and differential tests; never bulk-enable inferred rows.
+
+## Reopen conditions
+
+Reopen N3 and N4 only when all of the following exist:
 
 - an explicit scheduler-semantics and BEAM-compatibility policy for the class
   being changed;
@@ -54,19 +111,23 @@ program only when all of the following exist:
 - an owner for the generated artifact, review, distribution, and stale-row
   failure policy.
 
-Independent authoring improvements may proceed when a real user-facing pain is
-demonstrated. Prefer conversion diagnostics, smaller examples, and clearer
-compile errors that preserve the one-substrate/two-doors model; do not create a
-second native registration surface.
+The landed registration boundary remains:
+
+- Registrations carry cold cost provenance, charge ownership, and schedule
+  metadata alongside the executable `BifCostModel`.
+- Eligible normal, descriptor-owned DREAM defaults can resolve across the
+  stateless, process-aware, and environment-aware registration poles. Explicit
+  costs, Rustler and legacy/manual registrations, dirty work, and body-,
+  continuation-, or intercept-owned charges are not eligible for replacement.
 
 ## Completion gates after reopening
 
-- Generated rows are exact, deterministic, reviewable build inputs; stale or
+- [ ] Generated rows are exact, deterministic, reviewable build inputs; stale or
   ineligible rows fail closed and explicit source policy always wins.
-- Calibration evidence and reduction policy remain separate artifacts with
+- [ ] Calibration evidence and reduction policy remain separate artifacts with
   complete executable and semantic-inventory provenance.
-- Fairness, preemption, reduction growth, traps, and continuation behavior are
+- [ ] Fairness, preemption, reduction growth, traps, and continuation behavior are
   differentially tested against the pinned OTP release.
-- Public guides explain the common default first, then explicit costs and
+- [ ] Public guides explain the common default first, then explicit costs and
   measurement, without asking application authors to understand the internal
   overlay.

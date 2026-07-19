@@ -15,6 +15,84 @@ decision. The [native-code scope](../crates/dreamvm-native-code.md) and
 contracts. AOT is internal and unavailable to users until object production,
 assembly, binding, and an executable workflow exist.
 
+## Workflow
+
+Checked items are prerequisites already on main. AOT remains paused and
+unavailable: no checked prerequisite implies that DREAM can emit, link, bind,
+or execute an AOT object.
+
+### A0 — identity and backend-neutral definition seam
+
+- [x] Fix the AOT contract in ADR 0038: exact raw-BEAM identity, baseline native
+  target, static linking, bytecode fallback, and no cross-OTP portability claim.
+- [x] Define a persistent artifact key and deterministic artifact-local symbols
+  that exclude paths, pointers, process state, and JIT namespaces.
+- [x] Separate backend-neutral Cranelift declaration, definition, and completed
+  CLIF lowering from JIT finalization and executable-memory ownership.
+- [x] Add deterministic focused coverage for completed definitions and the
+  shared definition seam.
+
+### A1 — native ABI and runtime bindings
+
+- [x] Define and version the two-pointer native entry/context ABI, private
+  runtime/code context headers, typed materialization stores, and indirect
+  validated helper catalog.
+- [x] Bind dispatch slots, material addresses, helpers, and generation lifetime
+  through owned context rather than embedding transient VM/JIT addresses in an
+  artifact.
+- [x] Keep panic containment, epoch/reclamation ownership, and bytecode fallback
+  at the existing native dispatch boundary.
+- [ ] Define the minimum object-consumer projection and binding arena only when
+  an emitter can validate all imports; do not publish JIT-private layout as the
+  general AOT contract.
+
+### A2 — canonical artifact planning
+
+- [x] Place persistent keys, target descriptions, deterministic symbols, and
+  inert descriptors in `dreamvm-native-code`, independent of Cranelift object
+  emission.
+- [x] Build the canonical value-only per-module plan that closes local-native,
+  recursion-SCC, entry-label, fused, tail, and ordinary graph edges without
+  confusing catalog visibility with internal-body retention.
+- [x] Validate complete persistent source identity and use a fixed artifact
+  policy rather than JIT benchmark controls.
+- [ ] Define canonical value-only emission recipes for every admitted SCC,
+  fused, tail-body, wrapper, and ordinary definition shape. The object adapter
+  may consume these recipes but may not rediscover the graph from roles.
+
+### A3 — paused object and assembly path
+
+> **Paused.** These packages remain open after the completed symbol-graph seam.
+> The offline introspection note below does not reopen them.
+
+- [ ] Add a `cranelift-object` emitter for baseline x86_64 Linux ELF/PIC and the
+  accepted ISA profile, beginning with an explicitly narrow ordinary-leaf
+  recipe if necessary.
+- [ ] Emit one deterministic object and complete manifest per exact module
+  artifact; reject unresolved, private, or incompatible imports.
+- [ ] Make generated `dreamvm build` projects compile or copy exact objects,
+  link them statically, retain descriptors under dead stripping, and expose
+  artifact provenance without runtime-loaded sidecars.
+- [ ] Register the retained catalog without publishing stale artifacts and bind
+  only the exact committed current module generation through existing dispatch
+  slots.
+- [ ] Preserve reload, delete, purge, old-code execution, tracing/deopt, and
+  typed non-native fallback.
+
+### A4 — paused certification and product decision
+
+- [ ] Differentially prove interpreter/JIT/AOT equivalence across supported
+  instructions, errors, reductions, closures, tracing/deopt, reload, old code,
+  and concurrent publication.
+- [ ] Prove reproducible object, manifest, archive-retention, duplicate-symbol,
+  dead-stripping, and exact descriptor-discovery behavior in a generated
+  executable.
+- [ ] Measure build time, object and executable size, boot-to-ready, faults,
+  RSS, instruction counts, and representative workloads before widening
+  targets or combining AOT with BootImage/application packaging.
+- [ ] Decide whether the evidence justifies a supported public AOT workflow;
+  until then keep all user-facing capability claims absent.
+
 ## Landed pause boundary
 
 The codebase has an exact raw-source identity, deterministic persistent key and
@@ -48,38 +126,16 @@ defines a bounded maintainer use for deterministic artifacts as an offline
 introspection surface. That note does not reopen this program or make AOT
 available.
 
-## Work after reopening
-
-1. Define canonical emission recipes for every admitted definition family,
-   then add a `cranelift-object` emitter for baseline x86_64 Linux ELF/PIC and
-   the accepted ISA profile. A first slice may intentionally admit only an
-   ordinary leaf. Produce one deterministic object and complete manifest per
-   exact module artifact; reject unresolved or private imports.
-2. Make generated `dreamvm build` projects compile or copy those exact objects,
-   link them statically, retain their descriptors under dead stripping, and
-   expose enough provenance for diagnosis. Artifacts are build inputs, not
-   runtime-loaded sidecars.
-3. Register the retained catalog without letting a stale artifact publish.
-   Bind only an exact committed current module generation through the existing
-   dispatch slots; reload, delete, purge, and old-code execution preserve their
-   current generation rules and fall back safely.
-4. Differentially prove interpreter/JIT/AOT equivalence across supported
-   instructions, errors, reductions, tracing/deopt, closures, reload, old code,
-   and concurrent publication. Unsupported code remains bytecode-executable.
-5. Measure build time, object/executable size, boot-to-ready, page faults, RSS,
-   instruction counts, and representative workloads before widening targets or
-   combining artifacts with BootImage/application assembly.
-
 ## Completion gates
 
-- Object bytes and manifests depend only on the exact persistent key, accepted
+- [ ] Object bytes and manifests depend only on the exact persistent key, accepted
   target, source, IR, and declared imports—not paths, traversal order,
   timestamps, pointers, JIT namespaces, or process state.
-- The static-link path proves archive retention, duplicate handling, dead
+- [ ] The static-link path proves archive retention, duplicate handling, dead
   stripping, and exact descriptor discovery in a generated executable.
-- Runtime publication is current-generation-only and stale or incompatible
+- [ ] Runtime publication is current-generation-only and stale or incompatible
   artifacts take a typed non-native fallback without corrupting code state.
-- Differential tests preserve BEAM behavior and scheduler accounting; AOT never
+- [ ] Differential tests preserve BEAM behavior and scheduler accounting; AOT never
   becomes the only representation required to run a module.
-- Public AOT documentation appears only when a supported build-and-run workflow
+- [ ] Public AOT documentation appears only when a supported build-and-run workflow
   exists. Until then, maintainer docs describe it explicitly as internal.
