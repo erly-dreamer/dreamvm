@@ -56,7 +56,7 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   timer:sleep(30),\n\
     \x20   io:format(\"  messages=~p~n\", [process_info(MsgT, messages)]),\n\
     \x20   io:format(\"  message_queue_len=~p~n\", [process_info(MsgT, message_queue_len)]),\n\
-    \x20   io:format(\"  dictionary=~p~n\", [process_info(MsgT, dictionary)]),\n\
+    \x20   io:format(\"  dictionary=~p~n\", [normalize_dictionary(process_info(MsgT, dictionary))]),\n\
     \x20   io:format(\"  dict_key_k1=~p~n\", [process_info(MsgT, [{dictionary, k1}])]),\n\
     \x20   Tracer = spawn(fun() -> tloop([], Main) end),\n\
     \x20   Sink = spawn(fun() -> receive {ping, P} -> P ! {pong, 7} end end),\n\
@@ -79,6 +79,9 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   Events = receive {events, Es} -> Es end,\n\
     \x20   io:format(\"  trace_tags=~p~n\", [lists:sort([tag(E) || E <- Events])]),\n\
     \x20   ok.\n\
+    \n\
+    normalize_dictionary({dictionary, Entries}) ->\n\
+    \x20   {dictionary, lists:sort(Entries)}.\n\
     \n\
     tag({trace, _, call, {M,F,A}}) -> {call,M,F,length(A)};\n\
     tag({trace, _, Tag, _}) -> Tag;\n\
