@@ -209,6 +209,16 @@ pub trait BifProcess {
         false
     }
 
+    /// Mint a fresh reference in the current VM's reference space.
+    ///
+    /// The interpreter obtains the canonical VM node from the live process
+    /// table and draws from the node-wide counter shared by every DREAM
+    /// reference source. The default is deliberately not benign: a stub has no
+    /// reference allocator and must not fabricate an identity.
+    fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
+        unimplemented!("BifProcess::make_ref has no VM reference allocator on a stub process")
+    }
+
     /// BEAM `!`: deliver `msg` to `to`. A structurally invalid target is
     /// `error:badarg`; sending to a dead pid succeeds silently (BEAM has no
     /// liveness error on send). Default no-op-ok for stubs.

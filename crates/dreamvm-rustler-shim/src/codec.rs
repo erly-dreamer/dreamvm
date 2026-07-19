@@ -582,22 +582,17 @@ impl<'a> Decoder<'a> for LocalPid {
     }
 }
 
-impl Encoder for Reference {
+impl Encoder for Reference<'_> {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        root(
-            env,
-            RawTerm::reference(dreamvm_term::Ref::new(self.0.clone())),
-        )
+        self.0.encode(env)
     }
 }
 
-impl<'a> Decoder<'a> for Reference {
+impl<'a> Decoder<'a> for Reference<'a> {
+    #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        match term.raw().view() {
-            ReprView::Ref(reference) => Ok(Reference(reference.inner().clone())),
-            _ => Err(Error::BadArg),
-        }
+        term.try_into()
     }
 }
 
@@ -660,6 +655,14 @@ mod tests {
     impl crate::ProcessCapability for TestProcess {
         fn pid(&self) -> erly_symbols::Pid {
             panic!("the codec test process does not expose a caller pid")
+        }
+
+        fn make_ref(&self) -> erly_symbols::Ref {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[lo, hi, 0])
+                .expect("test reference")
         }
 
         fn intern_atom_latin1(&self, _bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
@@ -892,11 +895,21 @@ mod tests {
             let pid = LocalPid(erly_symbols::Pid::new(node.clone(), 7, 8, 9));
             assert_eq!(pid.encode(env).decode::<LocalPid>().expect_ok(), pid);
 
-            let reference = Reference(erly_symbols::Ref::new(node, 9, &[1, 2, 3]).unwrap());
-            assert_eq!(
-                reference.encode(env).decode::<Reference>().expect_ok(),
-                reference
+            let reference_term = root(
+                env,
+                RawTerm::reference(dreamvm_term::Ref::new(
+                    erly_symbols::Ref::new(node, 9, &[1, 2, 3]).unwrap(),
+                )),
             );
+            let reference = Reference::try_from(reference_term).expect_ok();
+            assert!(reference.encode(env).decode::<Reference<'_>>().expect_ok() == reference);
+
+            let made = env.make_ref();
+            let copied = made;
+            let in_env = copied.in_env(env);
+            assert_eq!(Term::from(in_env), *made);
+            assert!(made.is_ref());
+            assert_ne!(Term::from(made), Term::from(env.make_ref()));
         });
     }
 

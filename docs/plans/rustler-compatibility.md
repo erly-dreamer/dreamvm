@@ -56,17 +56,20 @@ evidence attached to every Rustler row.
   dirty-call no-op semantics matching the upstream boundary.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
-  atom text conversion, and `error_tuple` are shipped; reference creation,
-  name lookup, send, and ETF conversion remain.
+  atom text conversion, fresh reference creation, and `error_tuple` are
+  shipped; name lookup, send, ETF conversion, and other itemized verbs remain.
 - [ ] Support dirty NIF arguments and results that require call-scoped terms,
   custom codecs, or term-producing `Env` operations without making scheduler
   threads or VM state unsound.
-- [ ] Finish the representation-partial `Atom`, `Binary`, `LocalPid`, and
-  `Reference` contracts. The safe normal-Env Atom/LocalPid slice is shipped;
+- [ ] Finish the representation-partial `Atom`, `Binary`, and `LocalPid`
+  contracts. The safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation
   boundaries. `LocalPid` still needs a VM-domain token before cross-VM retained
   values can be re-encoded safely; other exact traits and helpers remain
   itemized in the ledger.
+- [x] Ship exact ordinary-call `Reference<'a>` and `Env::make_ref`: the
+  call-scoped `Copy` term wrapper, conversions, codecs, same-call `in_env`, and
+  VM-owned creation all have compile and three-leg differential evidence.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
   surface and `SerdeTerm`. The 0.37.4 `serde` spelling/dependency and the whole
   safe feature graph now have feature-unified external-consumer coverage; the

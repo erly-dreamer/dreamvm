@@ -8,10 +8,11 @@ Shared traits for process-aware BIFs, generated environment shims, and
 higher-order callbacks. They decouple lower-layer native code from
 `dreamvm-interp` (layer 7), avoiding layer inversions and dependency cycles.
 
-Tiny crate by design: three traits, no concrete runtime
-implementations (the only executable code is `BifProcess`'s
-`setup_closure_entry` default body -- an `Ok(None)` stub fallback).
-Concrete impls live in the runtime crates that consume them
+Tiny crate by design: shared traits plus the generic `Env` forwarder, with no
+concrete runtime implementation. Most `BifProcess` defaults are benign stub
+fallbacks; `make_ref` is the deliberate exception and panics because a mock
+without a VM reference allocator must not fabricate an identity. Concrete
+impls live in the runtime crates that consume them
 (`dreamvm-interp` implements `BifProcess` and `SchedulingPolicy` for
 `ProcessImpl<P>`; `dreamvm-bif-erlang::ExportRegistry` implements
 `ExportLookup`).
@@ -59,6 +60,11 @@ pub trait BifProcess {
         args: &[Term],
         ctx: Option<&mut Self::Ctx<'_>>,
     ) -> Result<Term, Exception>;
+    /// VM reference allocation. Unlike the benign effect defaults, a stub
+    /// cannot fabricate a reference and this default panics.
+    fn make_ref(&mut self, ctx: &mut Self::Ctx<'_>) -> Ref {
+        unimplemented!()
+    }
     /// Async trap+resume closure entry. Default `Ok(None)` -- stub
     /// impls fall back to the synchronous `apply_fun` path.
     fn setup_closure_entry(
@@ -141,7 +147,7 @@ of the NIF-1 boundary (ADR 0025). It is a plain forwarder over
 context parts used by the native dispatch path -- and exposes:
 reduction charging (`charge`), exception recording (`set_exception`),
 self-identity (`self_pid`, read from the stored `caller`), the yield check
-(`should_yield`), `apply` (re-enter dispatch for a user fun, the
+(`should_yield`), fresh VM reference allocation (`make_ref`), `apply` (re-enter dispatch for a user fun, the
 `self.proc.apply_fun(.., Some(&mut *self.ctx))` disjoint split borrow), and the
 cross-process verbs `send` / `link` / `unlink` / `monitor` / `demonitor` /
 `send_exit`. The VM-state verbs used by the Rustler normal-process Env also
@@ -149,13 +155,23 @@ include Latin-1 atom intern/existing lookup, canonical-local-pid validation,
 and observed process liveness. They remain capability methods here because the
 shim cannot reach upward into the interpreter's atom or process tables.
 
-The verbs are DEFAULTED methods ON `BifProcess`, not methods on `Env`, because
+The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
+`Env` and the object-safe `EnvOps` facade, because
 at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
 `ProcessTable` or call `.deliver_send`. Only `dreamvm-interp` (which sets
 `Ctx = ProcessBifCtx`) can drive a verb; it overrides each one to route through
-`ctx.table` using the process's own `self.pid` as caller. Every verb has a
-default (`Ok(())` / `false` / `None` / no-op) so non-interpreter test mocks keep
-compiling untouched. This is the same layering trick as the F.3 GAT: layer 5 names the
+`ctx.table`, using the process's own `self.pid` only for effects whose BEAM
+semantics need a caller. Most verbs have a benign default (`Ok(())` / `false`
+/ `None` / no-op) so non-interpreter test mocks keep compiling untouched.
+`make_ref` is intentionally different: uniqueness is a VM-level contract, so
+its default panics rather than inventing a node or a private counter. The
+interpreter override uses `ctx.table.local_node()` and
+`dreamvm_term::next_ref_counter()`, the same counter space used by monitors and
+timers. Rustler's `enif_make_ref` requires an Env, not a caller pid; routing it
+through the ordinary `BifProcess`/`EnvOps` capability is DREAM's current staged
+integration point. Future dirty/load support should provide a narrower
+VM-reference allocator plus the appropriate term arena instead of fabricating
+process identity. This is the same layering trick as the F.3 GAT: layer 5 names the
 layer-7 effect surface through the trait without a layer inversion. The shape
 was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
 two-lifetime `apply` split) before it shipped here.
@@ -166,8 +182,9 @@ Term construction is ambient (no
 `heap()` method). The whole surface is DORMANT until NIF-2+ consumers build an
 `Env`; the interp routing is covered by the wiring test
 `env_verbs_route_through_process_impl_into_the_table` in `dreamvm-interp`.
-That test covers the atom and local-pid capability routes as well as the
-original relationship effects.
+That test covers the atom and local-pid capability routes, reference node/
+creation/three-word shape, uniqueness across `make_ref` calls and monitor refs,
+and the original relationship effects.
 
 `spawn` is deliberately NOT a verb: native-process spawn semantics (MFA vs
 native closure, run-queue fairness) belong to the NativeProcess process-tier
@@ -304,12 +321,18 @@ crates (`dreamvm-interp` for `BifProcess`; monomorphized away for
 
 ## Tests
 
-Trait crates with no implementations have minimal test surface. The
-real coverage is via consumers (`dreamvm-interp` impl + `dreamvm-bif-erlang`
+Trait crates with no concrete runtime implementations have minimal direct test
+surface. The real coverage is via consumers (`dreamvm-interp` impl + `dreamvm-bif-erlang`
 applications) and the macro's compile-pass test in
 `dreamvm-bif-macro/tests/compile_pass/wants_process.rs` (run by
 `dreamvm-bif-macro/tests/macro_tests.rs`), which exercises the generated
 process-aware shim against the concrete process-table signature.
+The interpreter wiring test
+`env_verbs_route_through_process_impl_into_the_table` proves the live
+`make_ref` route and its shared collision-free reference space. The Rustler
+shim additionally pins that its current dirty and initialization environments
+reject `make_ref` loudly. Initialization already has a private term arena and
+needs a narrow non-process allocator; dirty calls need both.
 
 ## Runtime stance
 

@@ -34,7 +34,7 @@
 //! [`SchedulerFlags`] values; Rustler's safe root and `types` aliases/module
 //! paths for those shipped items; and the first bounded call-scoped [`Env`]
 //! operations: [`schedule::consume_timeslice`], process identity and liveness,
-//! Latin-1 atom creation/lookup, and [`Env::error_tuple`]. [`MapIterator`]
+//! fresh references, Latin-1 atom creation/lookup, and [`Env::error_tuple`]. [`MapIterator`]
 //! provides call-scoped,
 //! double-ended map traversal; pair order is not portable between runtimes,
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
@@ -53,10 +53,13 @@
 //! callback; false, panic, or registration failure vetoes the load. This is
 //! registration only: `ResourceArc`, resource codecs, destructor/down
 //! execution, monitoring, and resource-backed binaries are unfinished.
-//! General `Env` message/reference operations are still unfinished. The
+//! General `Env` message operations and reference operations beyond
+//! [`Env::make_ref`] are still unfinished. The
 //! process and atom operations above are available only in an ordinary NIF
-//! call; initialization and dirty environments fail loudly rather than
-//! fabricating process state. The normal-call arena supports the documented
+//! call. Reference creation currently shares that ordinary-call capability.
+//! Initialization already has a private term arena but fails loudly until it
+//! gains a narrow VM reference-mint capability; dirty environments still need
+//! both that capability and a term arena. The normal-call arena supports the documented
 //! safe term helpers, but does not imply dirty-term support or other `Env`
 //! verbs.
 //!
@@ -256,9 +259,10 @@ impl<'call> Term<'call> {
 /// it carries the live call arena used by the documented term helpers and the
 /// scheduling capability needed by [`schedule::consume_timeslice`]. The
 /// `#[nif]` macro constructs it for one call; application code cannot construct
-/// or retain one. Messaging, references, process lookup, arbitrary term
-/// construction, and the other Rustler `Env` verbs remain unsupported until
-/// their own call-arena designs land.
+/// or retain one. Fresh reference creation is supported in ordinary process
+/// calls; messaging, process lookup, arbitrary term construction, and the
+/// other Rustler `Env` verbs remain unsupported until their own call-arena
+/// designs land.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -296,6 +300,12 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
+    fn reference_capability(self) -> &'call dyn ProcessCapability {
+        self.process
+            .expect("DREAM currently supports Rustler Env::make_ref only in an ordinary NIF call")
+    }
+
+    #[inline]
     fn canonical_local_pid(self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
         self.process_capability().canonical_local_pid(pid)
     }
@@ -313,6 +323,23 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn pid(self) -> LocalPid {
         LocalPid(self.process_capability().pid())
+    }
+
+    /// Create a fresh BEAM reference in this environment.
+    ///
+    /// The live VM supplies the canonical local node identity and the counter
+    /// shared by all of its reference sources. DREAM currently wires this
+    /// capability only into ordinary calls. Initialization already has a
+    /// private term arena and still needs a narrow VM reference-mint
+    /// capability; dirty calls need both. This is not an upstream Rustler
+    /// restriction.
+    #[inline]
+    pub fn make_ref(self) -> Reference<'call> {
+        let reference = self.reference_capability().make_ref();
+        Reference(Term::from_raw(
+            self,
+            RawTerm::reference(dreamvm_term::Ref::new(reference)),
+        ))
     }
 
     /// Build Rustler's conventional `{error, reason}` return tuple.
@@ -362,6 +389,7 @@ trait TimesliceCapability {
 
 trait ProcessCapability {
     fn pid(&self) -> erly_symbols::Pid;
+    fn make_ref(&self) -> erly_symbols::Ref;
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
     fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid>;
@@ -389,6 +417,11 @@ impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
     fn pid(&self) -> erly_symbols::Pid {
         self.ops.borrow().self_pid()
+    }
+
+    #[inline]
+    fn make_ref(&self) -> erly_symbols::Ref {
+        self.ops.borrow_mut().make_ref()
     }
 
     #[inline]
@@ -685,25 +718,51 @@ macro_rules! resource {
     }};
 }
 
-/// A BEAM reference -- Rustler's `Reference`.
+/// A call-scoped BEAM reference term -- Rustler's `Reference<'a>`.
 ///
-/// Wraps the canonical `erly_symbols::Ref` (which `dreamvm-nif` gives
-/// `Encode`/`Decode`). `Env::make_ref` is an env verb and arrives with the
-/// `Env` work.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Reference(erly_symbols::Ref);
+/// This is the exact safe Rustler 0.37.4 wrapper shape: a copyable [`Term`]
+/// handle tied to one ordinary NIF call. Use [`Env::make_ref`] to create one,
+/// or decode an existing reference argument. It cannot escape the call arena.
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub struct Reference<'a>(Term<'a>);
 
-impl dreamvm_nif::Encode for Reference {
+impl Reference<'_> {
+    /// Return this reference represented in `env`.
+    ///
+    /// DREAM currently supports only the same ordinary-call environment, so a
+    /// different call remains rejected by [`Term::in_env`].
     #[inline]
-    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
-        self.0.encode(builder);
+    pub fn in_env<'b>(&self, env: Env<'b>) -> Reference<'b> {
+        Reference(self.0.in_call_env(env))
     }
 }
 
-impl dreamvm_nif::Decode for Reference {
+impl<'a> Deref for Reference<'a> {
+    type Target = Term<'a>;
+
     #[inline]
-    fn decode(term: dreamvm_nif::TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
-        erly_symbols::Ref::decode(term).map(Reference)
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> From<Reference<'a>> for Term<'a> {
+    #[inline]
+    fn from(reference: Reference<'a>) -> Self {
+        reference.0
+    }
+}
+
+impl<'a> TryFrom<Term<'a>> for Reference<'a> {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(term: Term<'a>) -> Result<Self, Self::Error> {
+        if term.is_ref() {
+            Ok(Reference(term))
+        } else {
+            Err(Error::BadArg)
+        }
     }
 }
 
@@ -1997,6 +2056,28 @@ mod tests {
             &mut timeslice,
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
+        ));
+    }
+
+    #[test]
+    fn make_ref_is_loudly_gated_in_current_dirty_and_init_environments() {
+        let dirty = std::panic::catch_unwind(|| {
+            __private::with_dirty_env(|env| {
+                let _ = env.make_ref();
+            });
+        });
+        assert!(dirty.is_err());
+
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        assert!(!__private::run_init_callback(
+            &mut transaction,
+            &mut timeslice,
+            RawTerm::nil(),
+            |env, _load_info| {
+                let _ = env.make_ref();
+                true
+            },
         ));
     }
 }

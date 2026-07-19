@@ -43,6 +43,7 @@ defmodule PortedNif.Native do
   def env_atom_helpers(_pid), do: :erlang.nif_error(:nif_not_loaded)
   def local_pid_order(_left, _right), do: :erlang.nif_error(:nif_not_loaded)
   def echo_ref(_ref), do: :erlang.nif_error(:nif_not_loaded)
+  def make_reference(), do: :erlang.nif_error(:nif_not_loaded)
   def echo_term(_term), do: :erlang.nif_error(:nif_not_loaded)
   def custom_codec(_value), do: :erlang.nif_error(:nif_not_loaded)
   def derived_map_echo(_value), do: :erlang.nif_error(:nif_not_loaded)

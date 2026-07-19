@@ -16,10 +16,20 @@ fn type_aliases<'a>(
     atom: Atom,
     binary: Binary<'a>,
     pid: LocalPid,
-    reference: Reference,
+    reference: Reference<'a>,
     owned: OwnedBinary,
-) -> (Atom, Binary<'a>, LocalPid, Reference, OwnedBinary) {
+) -> (Atom, Binary<'a>, LocalPid, Reference<'a>, OwnedBinary) {
     (atom, binary, pid, reference, owned)
+}
+
+fn reference_contract<'a>(
+    env: Env<'a>,
+    reference: Reference<'a>,
+) -> Result<(Reference<'a>, rustler::Term<'a>), Error> {
+    let copied = reference;
+    let term: rustler::Term<'a> = copied.in_env(env).into();
+    let decoded = Reference::try_from(term)?;
+    Ok((decoded, *reference))
 }
 
 fn binary_into_term<'a>(binary: Binary<'a>) -> rustler::Term<'a> {
@@ -45,7 +55,7 @@ fn module_paths_compile() {
 
     let _ = std::any::TypeId::of::<atom::Atom>();
     let _ = std::any::TypeId::of::<local_pid::LocalPid>();
-    let _ = std::any::TypeId::of::<reference::Reference>();
+    let _ = std::any::TypeId::of::<reference::Reference<'static>>();
     let _ = std::any::TypeId::of::<erlang_option::ErlOption<()>>();
     let _ = std::any::TypeId::of::<truthy::Truthy>();
     let _ = (
@@ -61,11 +71,15 @@ fn module_paths_compile() {
 }
 
 fn main() {
+    fn assert_copy<T: Copy>() {}
+
     let _ = root_aliases;
     let _ = type_aliases;
+    let _ = reference_contract;
     let _ = binary_into_term;
     let _ = generic_aliases::<i64>;
     module_paths_compile();
+    assert_copy::<Reference<'static>>();
 
     assert_eq!(SchedulerFlags::Normal as isize, 0);
     assert_eq!(rustler::schedule::SchedulerFlags::DirtyCpu as isize, 1);

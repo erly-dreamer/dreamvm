@@ -11,7 +11,8 @@ semantic return and error variants, aliases, bad arguments, decode/body/encode
 panics, a nested direct-Term round trip, and normal/dirty timeslice
 observations). It also checks normal-process Env caller/liveness, remote-pid
 rejection, Latin-1 atom creation and existing-only lookup, atom text conversion,
-`error_tuple`, and OTP's serial-before-number local-pid ordering:
+`error_tuple`, fresh call-scoped references, and OTP's serial-before-number
+local-pid ordering:
 
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -77,7 +78,7 @@ The shim path and the hand-written port are different migration choices:
 | `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
 | `NewBinary` | Fill a normal-call mutable buffer, then consume it into `Binary` or `Term` | Return DREAM `Bytes`; the checked twin produces the same final binaries |
 | `Option`, tagged `Result`, `HashMap`, `RangeInclusive`, paths, `Truthy`, and `ErlOption` | Keep Rustler's ordinary value signatures and exact BEAM shapes | Use the corresponding DREAM codec types or spell the wire shape explicitly |
-| `Atom`, `atoms!`, `LocalPid`, and `Reference` | Use the supported shim types | Use DREAM-native codec and canonical identity types |
+| `Atom`, `atoms!`, `LocalPid`, and `Reference<'call>` | Use the supported shim types; ordinary `Env::make_ref` creates a call-scoped reference wrapper | Use DREAM-native codec and ask `EnvOps` to mint from the live VM identity |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
 | `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, `NifException` | Keep Rustler's product derives, direction attributes, tags, and modules | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
 | `NifUnitEnum`, `NifTaggedEnum`, `NifUntaggedEnum` | Keep Rustler's atom, tagged, and first-matching newtype enum codecs | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
@@ -107,11 +108,14 @@ is not available.
 
 The fixture exercises the call-scoped `Env` capability for
 `rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
-the same call on dirty work returns `false`. General `Env` term, message, and
-reference verbs are still unsupported. Normal calls additionally expose the
+the same call on dirty work returns `false`. General `Env` term and message
+verbs, and reference verbs beyond `make_ref`, are still unsupported. Normal calls additionally expose the
 caller pid, local-pid liveness, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`; those process operations are not available in dirty or load
-environments. DREAM's `Atom` and `LocalPid` are `Clone`, not upstream `Copy`,
+environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
+currently stages it on the ordinary-call VM capability and term arena, so
+dirty/load use remains loudly unavailable until those environments gain a
+narrow reference allocator and suitable arena. DREAM's `Atom` and `LocalPid` are `Clone`, not upstream `Copy`,
 because they own canonical identities. `NewBinary` is supported for normal
 calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes

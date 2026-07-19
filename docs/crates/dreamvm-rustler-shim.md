@@ -141,7 +141,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `bool`, `f32`/`f64`, UTF-8 strings, vectors/slices, unit and tuples through
   arity seven, `Option` (`nil`), tagged `Result`, `HashMap`, inclusive ranges,
   `Path`/`PathBuf`, `Truthy`, `ErlOption` (`undefined`), `Atom`, `Binary`,
-  `LocalPid`, and `Reference`, plus `BigInt` when `big_integer` is enabled. It intentionally preserves
+  `LocalPid`, and call-scoped `Reference<'call>`, plus `BigInt` when
+  `big_integer` is enabled. It intentionally preserves
   Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
   integer terms representable as `i64`, `f32` rejects non-finite narrowing,
@@ -166,7 +167,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   one variant could accept the term. Direction selection and generic/lifetime
   bounds follow Rustler 0.37.4, and invalid declarations receive stable
   diagnostics rather than macro panics.
-- Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
+- Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`;
+  `Reference<'call>` with the exact `Copy` term-wrapper, deref, conversion,
+  codec, `in_env`, and ordinary-call `Env::make_ref` surface;
   the safe binary/owned-binary/NewBinary surface; `TermType` and term
   predicates; list iteration/construction/length/cell/reverse/prepend; tuple
   get/make; exact map construction/get/size/put/remove/update; double-ended
@@ -182,7 +185,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `dynamic`, and `types` paths exist for the shipped high-level items. The
   ordinary `types` aliases include `Atom`, `Binary`, `Decoder`, `Encoder`,
   `ErlOption`, `ListIterator`, `LocalPid`, `MapIterator`, `NewBinary`,
-  `OwnedBinary`, and `Reference`; feature-enabled builds also expose
+  `OwnedBinary`, and `Reference<'call>`; feature-enabled builds also expose
   `types::BigInt`. Codec implementation paths such as `types::i128`,
   `types::primitive`, and `types::string` are present without inventing raw-C
   behavior. The safe Cargo graph matches Rustler 0.37.4: defaults chain through
@@ -215,7 +218,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   invariant-lifetime arena identity and capability over the live `EnvOps`.
   `Env::pid`, `LocalPid::is_alive`, local-only pid decoding,
   `Env::error_tuple`, and the atom operations above use that process
-  capability. `LocalPid` has exact equality and ordering, but is `Clone`
+  capability. `Env::make_ref` currently rides the same `EnvOps` route for a
+  narrower VM-level service: it takes the canonical node from the live process
+  table and draws from DREAM's node-wide counter shared with monitors and
+  timers; the shim does not synthesize either. Rustler requires an `Env` for
+  reference creation, not a caller pid. Ordinary-only support is DREAM's
+  current staging boundary. Initialization already has a private term arena
+  and needs a narrow reference-mint capability; dirty calls need both that
+  capability and a term arena.
+  `LocalPid` has exact equality and ordering, but is `Clone`
   rather than upstream's `Copy` because DREAM owns its canonical node atom.
   Its comparator follows OTP `enif_compare_pids`/`pid_common`: serial, process
   number, node atom, then creation; it does not reuse the canonical pid type's
@@ -227,8 +238,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
   is stored in TLS or retained after the body returns. The documented term
   helpers consume this same arena. Process/atom operations invoked in a dirty
-  or initialization environment fail loudly; general message, reference, ETF,
-  and name-lookup verbs remain unavailable.
+  or initialization environment fail loudly. `make_ref` also fails loudly
+  there under the current staged implementation, rather than implying that
+  upstream needs process identity. General message, ETF, name-lookup, and
+  remaining reference verbs remain unavailable.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
@@ -245,8 +258,8 @@ proof, not a forced mapping):
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
-  and `error_tuple`; `send`, `whereis_pid`, `binary_to_term`, and `make_ref`
-  still require their named designs.
+  fresh reference creation, and `error_tuple`; `send`, `whereis_pid`, and
+  `binary_to_term` still require their named designs.
 - Cross-VM retained `LocalPid` identity. Decode, `Env::pid`, liveness,
   ordering, and re-encode are exact within one ordinary call. A linked Rust
   module may be shared by multiple DREAM VMs in one host process, however, and

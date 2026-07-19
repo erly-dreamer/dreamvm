@@ -9063,6 +9063,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         P::YieldStrategy::should_yield(self.fcalls)
     }
 
+    fn make_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> erly_symbols::Ref {
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        erly_symbols::Ref::new(ctx.table.local_node().clone(), 0, &[lo, hi, 0])
+            .expect("fresh process ref: valid node + counter words")
+    }
+
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
         // An UNREGISTERED name is `badarg` on BEAM (`RegName ! Msg` and
         // `erlang:send(RegName, Msg)` both raise; only DEAD PIDS drop
@@ -33122,12 +33129,25 @@ mod tests {
         // Env borrows `process` + `ctx` (which borrows the table); collect the
         // verb results inside the borrow scope, then assert on the table after.
         let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@invalid"), 1, 0, 0);
-        let (self_pid, linked, mref, latin1, existing, canonical, remote_local, alive) = {
+        let (
+            self_pid,
+            first_ref,
+            second_ref,
+            linked,
+            mref,
+            latin1,
+            existing,
+            canonical,
+            remote_local,
+            alive,
+        ) = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let mut env =
                 dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
             let self_pid = env.self_pid();
+            let first_ref = env.make_ref();
+            let second_ref = env.make_ref();
             let linked = env.link(&target_erl);
             let mref = env.monitor(&target_erl);
             let latin1 = env
@@ -33139,6 +33159,8 @@ mod tests {
             let alive = env.is_process_alive(&target_erl);
             (
                 self_pid,
+                first_ref,
+                second_ref,
                 linked,
                 mref,
                 latin1,
@@ -33150,6 +33172,17 @@ mod tests {
         };
 
         assert_eq!(self_pid, caller_erl, "self_pid must report the caller pid");
+        assert_eq!(
+            first_ref.node(),
+            process_table.local_node(),
+            "env.make_ref must use the calling VM's canonical local identity"
+        );
+        assert_ne!(
+            first_ref, second_ref,
+            "env.make_ref must draw unique values from the VM reference space"
+        );
+        assert_eq!(first_ref.creation(), 0);
+        assert_eq!(first_ref.ids().len(), 3, "ordinary refs use three id words");
         assert_eq!(latin1.as_str(), "é");
         assert_eq!(existing.as_ref(), Some(&latin1));
         assert_eq!(canonical.as_ref(), Some(&caller_erl));
@@ -33157,6 +33190,10 @@ mod tests {
         assert!(alive, "the live target must be observed as alive");
         assert!(linked, "env.link must establish the link");
         let mref = mref.expect("env.monitor must mint and return a ref");
+        assert_ne!(
+            first_ref, mref,
+            "env.make_ref and env.monitor must share one collision-free reference space"
+        );
         assert!(
             process_table
                 .get(&caller_erl)

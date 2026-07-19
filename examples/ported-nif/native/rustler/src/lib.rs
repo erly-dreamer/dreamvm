@@ -252,6 +252,18 @@ fn echo_ref(r: Reference) -> Reference {
     r
 }
 
+// `Reference<'a>` is Rustler's copyable term wrapper, not an owned reference
+// identity. Create it through the ordinary process Env, exercise the exact
+// Deref/From/TryFrom/in_env path, and let the Elixir corpus normalize the fresh
+// runtime-specific value into portable observations.
+#[rustler::nif]
+fn make_reference<'a>(env: rustler::Env<'a>) -> rustler::NifResult<Reference<'a>> {
+    let created = env.make_ref();
+    let copied = created;
+    let term: rustler::Term<'a> = copied.in_env(env).into();
+    Reference::try_from(term)
+}
+
 // The same copyable call-scoped Term source runs against stock Rustler and
 // DREAM's safe arena-backed handle. The assertion proves that the argument and
 // explicit Env belong to one call; `in_env` exercises the same-call fast path.

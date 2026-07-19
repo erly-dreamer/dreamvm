@@ -530,6 +530,36 @@ module load callback have no ordinary caller capability; invoking `pid`, atom
 table operations, pid decoding/liveness, or similar process helpers there
 fails loudly.
 
+### Create a reference for a reply tag
+
+A BEAM reference is a convenient unique tag for matching a later reply. In an
+ordinary Rustler NIF, ask the call environment to create it:
+
+```rust
+#[rustler::nif]
+fn fresh_tag<'a>(env: rustler::Env<'a>) -> rustler::Reference<'a> {
+    env.make_ref()
+}
+```
+
+Elixir and Erlang receive an ordinary reference value, so callers can use
+`is_reference/1`, compare it for exact equality, place it in a message, or use
+it as a map key. DREAM asks the live VM to mint the identity from the calling
+VM's canonical local node and the same unique counter space used by monitors and
+timers. The shim does not keep a separate counter or guess a node name.
+
+`Reference<'a>` is a small `Copy` wrapper around `Term<'a>`, matching Rustler
+0.37.4. It can be decoded from a reference argument, dereferenced to inspect
+the underlying term, converted to and from `Term<'a>`, and returned normally.
+The lifetime says that the Rust handle belongs to this NIF call; the BEAM value
+returned to the caller remains an ordinary reference after the Rust handle is
+gone. Rustler's operation requires an `Env`, not a caller pid. DREAM currently
+wires reference minting and the needed term arena only for ordinary calls.
+Load callbacks and dirty NIFs therefore reject `make_ref` loudly today. Load
+callbacks already have a private term arena and need a narrow VM
+reference-mint capability; dirty calls need both that capability and a term
+arena. Neither path should invent process identity.
+
 ### Know the current Rustler limits
 
 `Env` must be the first Rust parameter and does not count toward BEAM arity. In
@@ -543,8 +573,8 @@ the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
 This is a bounded call-scoped arena, scheduling, atom, and process capability,
-not general `Env` support. `NewBinary` and `MapIterator` work in normal calls
-through this arena. `ResourceArc` and the other `Env` message/reference/ETF
+not general `Env` support. `NewBinary`, `MapIterator`, and `make_ref` work in
+normal calls through this arena. `ResourceArc` and the other `Env` message/ETF
 verbs are not supported by the shim today. They are unfinished compatibility
 work. A crate that uses them currently needs a DREAM-native port. Hand-written `Encoder` and `Decoder`
 implementations and all eight derives above are supported for normal NIF

@@ -34,6 +34,7 @@ register_nif_interception! {
         ENV_ATOM_HELPERS_BIF,
         LOCAL_PID_ORDER_BIF,
         ECHO_REF_BIF,
+        MAKE_REFERENCE_BIF,
         ECHO_TERM_BIF,
         CUSTOM_CODEC_BIF,
         DERIVED_MAP_ECHO_BIF,
@@ -278,6 +279,11 @@ fn local_pid_order(env: &mut dyn EnvOps, left: Pid, right: Pid) -> Result<i64, E
 #[bif]
 fn echo_ref(r: Ref) -> Ref {
     r
+}
+
+#[bif(wants_env = true)]
+fn make_reference(env: &mut dyn EnvOps) -> Ref {
+    env.make_ref()
 }
 
 #[bif]

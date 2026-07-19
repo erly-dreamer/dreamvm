@@ -157,6 +157,16 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.should_yield()
     }
 
+    /// Mint a fresh reference in the current VM's reference space.
+    ///
+    /// The runtime owns both the canonical local node and the counter shared
+    /// by all reference sources. Native callers receive the resulting
+    /// reference without observing or duplicating that allocation policy.
+    #[inline]
+    pub fn make_ref(&mut self) -> Ref {
+        self.proc.make_ref(&mut *self.ctx)
+    }
+
     /// The executing process's group leader, with the BEAM self fallback for
     /// a process that has not been assigned one explicitly.
     #[inline]

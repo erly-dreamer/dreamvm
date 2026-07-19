@@ -43,6 +43,7 @@ defmodule PortedNif do
     env_atom_helpers: {{true, true}, {true, "é", true, true, true}, {:error, "reason"}},
     local_pid_serial_order: -1,
     ref_roundtrip: true,
+    reference_helpers: {true, true, true},
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
     custom_badarg: {:error, :badarg},
@@ -127,6 +128,7 @@ defmodule PortedNif do
 
   def corpus do
     ref = make_ref()
+    native_ref = Native.make_reference()
     derived_map = Native.derived_map_echo(%{count: 2, label: "map", extra: :dropped})
 
     derived_struct =
@@ -179,6 +181,8 @@ defmodule PortedNif do
           :erlang.list_to_pid(~c"<0.1.1>")
         ),
       ref_roundtrip: Native.echo_ref(ref) == ref,
+      reference_helpers:
+        {is_reference(native_ref), native_ref != ref, Native.echo_ref(native_ref) == native_ref},
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
       custom_codec: Native.custom_codec(41),
       custom_badarg: capture_error(fn -> Native.custom_codec(:not_an_integer) end),
