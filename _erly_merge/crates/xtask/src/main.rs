@@ -580,6 +580,22 @@
 //!                              `supervisor_oracle.toml` under
 //!                              `crates/erly-supervisor/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`.
+//!   gen-sys-oracle             Regenerate the erly-sys BIF-decoder oracle by driving
+//!                              `oracles/sys/probe.erl`: starts one real OTP peer node,
+//!                              compiles and loads an inline gen_server callback module
+//!                              (`oracle_sys_cb`) plus a `sys_holder` keeper, starts a
+//!                              fresh gen_server per scenario, applies setup ops (suspend,
+//!                              log_on), invokes the sys BIF via rpc:call, and captures
+//!                              the raw reply as `term_to_binary` hex. 9 scenarios
+//!                              covering the query BIFs and the idempotent-mutation BIFs
+//!                              (get_status named/pid/suspended, get_state, suspend,
+//!                              resume after suspend, no_debug after log_on, terminate
+//!                              normal, change_code on suspended target). log/2 and
+//!                              statistics/2 write+read cycles are deferred (framework
+//!                              limitation; see docs/crates/erly-sys.md). Runs under the
+//!                              mise-pinned OTP. Writes `sys_oracle.toml` under
+//!                              `crates/erly-sys/tests/fixtures/`. Requires `mise` and a
+//!                              reachable `epmd`.
 //!   gen-pg-oracle              Regenerate the erly-pg BIF-decoder oracle by driving
 //!                              `oracles/pg/probe.erl`: starts one real OTP peer node, starts
 //!                              a named pg scope, spawns two long-lived member pids, joins them
@@ -768,6 +784,7 @@ fn main() {
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
+        Some("gen-sys-oracle") => exit_on_err(oracle::gen_sys_oracle()),
         Some("gen-cluster-mutate-oracle") => exit_on_err(oracle::gen_cluster_mutate_oracle()),
         Some("gen-global-oracle") => exit_on_err(oracle::gen_global_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
@@ -837,6 +854,7 @@ fn usage() {
          gen-pg-host-oracle, \
          gen-cluster-mutate-oracle, \
          gen-supervisor-oracle, \
+         gen-sys-oracle, \
          gen-global-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-io-lib-oracle, \

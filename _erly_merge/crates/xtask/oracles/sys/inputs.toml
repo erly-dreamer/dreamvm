@@ -1,0 +1,106 @@
+# inputs.toml -- curated oracle scenarios for erly-sys.
+#
+# Each [[input]] covers one sys BIF decoder branch. The probe compiles
+# a fresh gen_server callback module (oracle_sys_cb), starts a new
+# gen_server instance per scenario under a unique registered name, and
+# invokes the declared BIF via rpc:call so the captured reply carries
+# the rpc exception-wrapping that erly-sys decoders will see.
+#
+# log/2 and statistics/2 are deferred (setup-then-read fixture
+# orchestration is not yet in the framework). See docs/crates/erly-sys.md
+# Deferred section for the engineering reason.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   setup_ops    -- ';'-separated ops applied before the call:
+#                     suspend  -- sys:suspend(Name)
+#                     log_on   -- sys:log(Name, true) (enable debug log)
+#                   Empty string means no setup.
+#   bif          -- one of: get_status | get_status_pid | get_state |
+#                              suspend | resume | no_debug | terminate |
+#                              change_code
+#   call_args    -- bif-specific:
+#                     "-" for get_status / get_status_pid / get_state /
+#                       suspend / resume / no_debug
+#                     Reason atom string for terminate (e.g. "normal")
+#                     "Module|OldVsn|Extra" for change_code (split on '|')
+
+# ---------------------------------------------------------------------------
+# get_status scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_status named local gen_server"
+setup_ops   = ""
+bif         = "get_status"
+call_args   = "-"
+
+[[input]]
+description = "get_status pid-targeted gen_server"
+setup_ops   = ""
+bif         = "get_status_pid"
+call_args   = "-"
+
+[[input]]
+description = "get_status suspended gen_server"
+setup_ops   = "suspend"
+bif         = "get_status"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# get_state scenario
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_state returns callback state atom"
+setup_ops   = ""
+bif         = "get_state"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# suspend / resume scenarios (the suspend setup_op drives sys:suspend
+# first; the resume scenario's get_status predecessor in erly-sys-blocking's
+# realotp test does the before/after state verification)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "suspend returns ok"
+setup_ops   = ""
+bif         = "suspend"
+call_args   = "-"
+
+[[input]]
+description = "resume returns ok after suspend"
+setup_ops   = "suspend"
+bif         = "resume"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# no_debug scenario (paired with log_on setup to populate debug state first)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "no_debug returns ok after log_on"
+setup_ops   = "log_on"
+bif         = "no_debug"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# terminate scenario (benign reason)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "terminate with normal reason returns ok"
+setup_ops   = ""
+bif         = "terminate"
+call_args   = "normal"
+
+# ---------------------------------------------------------------------------
+# change_code scenario (gen_server must be suspended first)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "change_code on suspended gen_server returns ok"
+setup_ops   = "suspend"
+bif         = "change_code"
+call_args   = "oracle_sys_cb|undefined|extra"

@@ -317,14 +317,20 @@ removed entirely; git log carries the history.
   `KernelProcess` was a non-issue (enum-variant fields are already
   public). See git log.
 
-- **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
-  have committed oracles; erly-sys is the remainder. Engineering
-  reason: setup-then-read fixture orchestration for write/mutating sys
-  BIFs (log, statistics) is not yet supported by the xtask oracle
-  framework. **Trigger:** xtask gains write-BIF fixture setup, or a
-  consumer surfaces a wire-shape divergence. Chunk shape:
-  `cargo xtask gen-sys-oracle` + escript probe + committed
-  `tests/fixtures/sys_oracle.toml` + `tests/oracle.rs`.
+- **erly-sys oracle -- partial closure (log/statistics sub-deferral
+  remains).** The committed ADR-0008 oracle now covers the query BIFs
+  (`get_status/1`, `get_state/1`) and the idempotent-mutation BIFs
+  (`suspend/1`, `resume/1`, `no_debug/1`, `terminate/2`, `change_code/4`)
+  via `cargo xtask gen-sys-oracle` + escript probe + committed
+  `crates/erly-sys/tests/fixtures/sys_oracle.toml` + `tests/oracle.rs`.
+  Two write+read BIFs remain deferred: `log/2` enable+get and
+  `statistics/2` enable+get cycles need multi-step session fixture
+  orchestration (mutate the peer's debug/statistics state, then issue
+  the read BIF against the same process) that the xtask oracle framework
+  does not yet support. The framework today captures one rpc:call reply
+  per scenario against a fresh peer process.
+  **Trigger:** xtask gains write-BIF fixture setup; or a consumer
+  surfaces a wire-shape divergence on the log/statistics reply shapes.
 
 - **Small follow-ups (live items).** Sweep together when a forcing
   function appears.

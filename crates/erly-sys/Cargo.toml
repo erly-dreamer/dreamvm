@@ -21,3 +21,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
