@@ -16,7 +16,7 @@ peer ownership on one coordinator while routing worker operations, lifecycle
 events, and migration-aware completions across the scheduler set.
 
 Normal Rustler-compatible NIFs now convert arguments and returns through
-Rustler 0.37's `Decoder`, `Encoder`, and semantic return contracts in one live
+Rustler 0.37.4's `Decoder`, `Encoder`, and semantic return contracts in one live
 call arena. Application codecs, return-type aliases, `NifResult<Term>`, every
 `Error` variant, `Return`, and owned-binary returns work through the shim;
 decode, body, and encode panics raise `nif_panicked` as on stock BEAM.
@@ -24,7 +24,11 @@ The ordinary compatibility surface now also covers options, tagged results,
 maps, ranges, paths, truthiness, Erlang-style options, safe binary ownership
 and iodata conversion, term inspection, and list/tuple/map helpers. The
 three-leg stock-BEAM/shim/native oracle pins exact map duplicate behavior and
-Rustler's original-iolist re-encoding rule.
+Rustler 0.37.4's flattened-binary iodata re-encoding rule. The shim and stock
+oracle are now exact-pinned to 0.37.4; safe default/NIF-version/serde feature
+spellings unify through the upstream chain, `BigInt` is gated exactly by
+`big_integer`, and the raw-ERTS `allocator` feature remains a loud permanent
+boundary.
 Rustler's `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and `NifException`
 derives now keep their upstream product shapes, directional selection, generic
 and borrowed bounds, field errors, and exception-marker asymmetry. Invalid

@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "rustler"
-version = "0.37.0"
+version = "0.37.4"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -3799,6 +3799,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "num-traits",
  "tokio",
 ]

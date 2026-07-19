@@ -656,6 +656,7 @@ fn binary_helpers<'a>(
     let released = binary.to_owned().unwrap().release(env);
     let collected: OwnedBinary = [120_u8, 121, 122].into_iter().collect();
     let collected = collected.release(env);
+    let from_binary: rustler::Term<'a> = binary.into();
     Ok((
         flattened,
         decoded,
@@ -663,7 +664,7 @@ fn binary_helpers<'a>(
         into_binary,
         from_owned,
         released,
-        collected,
+        (collected, from_binary),
     )
         .encode(env))
 }

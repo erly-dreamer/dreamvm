@@ -2,7 +2,7 @@
 
 ## Outcome
 
-An existing high-level Rustler 0.37 NIF crate can use DREAM's `rustler`-named
+An existing high-level Rustler 0.37.4 NIF crate can use DREAM's `rustler`-named
 source shim through the documented assembly workflow, with the same Rust source
 tested against stock Rustler and DREAM. Every upstream surface is ultimately
 classified as supported with evidence or permanently declined with a clear
@@ -25,7 +25,7 @@ evidence attached to every Rustler row.
 
 - [x] Fix the shim's public contract, supported version, permanent boundaries,
   and same-source stock-Rustler/DREAM differential method.
-- [x] Make `#[nif]` parse and validate the supported Rustler 0.37 options,
+- [x] Make `#[nif]` parse and validate the supported Rustler 0.37.4 options,
   normal and dirty scheduling classes, final-option precedence, export-name
   ASCII, first-position `Env`, and BEAM arity.
 - [x] Route normal arguments and semantic returns through one live call arena,
@@ -46,7 +46,7 @@ evidence attached to every Rustler row.
 - [x] Fill the ordinary scalar, tuple, list, map, binary, iodata, atom, pid,
   reference, error/return, term-inspection, and helper paths recorded as
   supported in the ledger.
-- [x] Ship all eight Rustler 0.37 codec derives with generics, directional
+- [x] Ship all eight Rustler 0.37.4 codec derives with generics, directional
   selection, exact shapes, and stable compile diagnostics.
 - [x] Ship normal-call `NewBinary`, including mutation, consuming conversions,
   and zero-length behavior; retain the documented freeze-time copy caveat.
@@ -68,14 +68,17 @@ evidence attached to every Rustler row.
   values can be re-encoded safely; other exact traits and helpers remain
   itemized in the ledger.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
-  surface and `SerdeTerm`, with feature-unified consumer coverage.
+  surface and `SerdeTerm`. The 0.37.4 `serde` spelling/dependency and the whole
+  safe feature graph now have feature-unified external-consumer coverage; the
+  module behavior remains open.
 - [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
   paths for the implemented surface, the empty `derive` feature spelling,
   external-facade compile coverage, and a same-source scheduler-flags oracle.
 - [ ] Close capability-bearing, feature, and resource topology that cannot be
   represented by an empty path alone, including `elixir_struct`, `serde`, the
-  scheduler-thread query, resources, and NIF-version policy; keep raw C-facing
-  paths in the permanent-boundary section below.
+  scheduler-thread query, and resources. NIF-version spellings now resolve in
+  the exact upstream chain as compatibility/minimum markers rather than C-ABI
+  selectors; keep raw C-facing paths in the permanent-boundary section below.
 
 ### R2 — load and module generations
 

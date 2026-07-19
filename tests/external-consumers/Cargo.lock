@@ -1898,6 +1898,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-rustler-macros"
+version = "0.8.0-dev"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
@@ -3843,6 +3853,40 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustler"
+version = "0.37.4"
+dependencies = [
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-code-server",
+ "dreamvm-error",
+ "dreamvm-nif",
+ "dreamvm-resources",
+ "dreamvm-rustler-macros",
+ "dreamvm-term",
+ "erly-symbols",
+ "inventory",
+ "num-bigint",
+ "num-traits",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "rustler-feature-default"
+version = "0.0.0"
+dependencies = [
+ "rustler",
+]
+
+[[package]]
+name = "rustler-feature-requester"
+version = "0.0.0"
+dependencies = [
+ "rustler",
 ]
 
 [[package]]

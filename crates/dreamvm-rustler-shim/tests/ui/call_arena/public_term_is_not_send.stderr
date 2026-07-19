@@ -98,6 +98,32 @@ note: required by a bound in `assert_send`
 1 | fn assert_send<T: Send>() {}
   |                   ^^^^ required by this bound in `assert_send`
 
+error[E0277]: `(dyn rustler::ProcessCapability + 'static)` cannot be shared between threads safely
+ --> tests/ui/call_arena/public_term_is_not_send.rs:5:19
+  |
+5 |     assert_send::<rustler::Term<'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::ProcessCapability + 'static)` cannot be shared between threads safely
+  |
+  = help: the trait `Sync` is not implemented for `(dyn rustler::ProcessCapability + 'static)`
+  = note: required for `&'static (dyn rustler::ProcessCapability + 'static)` to implement `std::marker::Send`
+note: required because it appears within the type `Option<&'static (dyn rustler::ProcessCapability + 'static)>`
+ --> $RUST/core/src/option.rs
+note: required because it appears within the type `rustler::Env<'static>`
+ --> src/lib.rs
+  |
+  | pub struct Env<'call> {
+  |            ^^^
+note: required because it appears within the type `rustler::Term<'static>`
+ --> src/lib.rs
+  |
+  | pub struct Term<'call> {
+  |            ^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/call_arena/public_term_is_not_send.rs:1:19
+  |
+1 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
 error[E0277]: `Rc<()>` cannot be shared between threads safely
  --> tests/ui/call_arena/public_term_is_not_send.rs:5:19
   |
@@ -249,6 +275,32 @@ error[E0277]: `(dyn rustler::RegistrationCapability + 'static)` cannot be shared
   = help: within `rustler::Term<'static>`, the trait `Sync` is not implemented for `(dyn rustler::RegistrationCapability + 'static)`
   = note: required because it appears within the type `&'static (dyn rustler::RegistrationCapability + 'static)`
 note: required because it appears within the type `Option<&'static (dyn rustler::RegistrationCapability + 'static)>`
+ --> $RUST/core/src/option.rs
+note: required because it appears within the type `rustler::Env<'static>`
+ --> src/lib.rs
+  |
+  | pub struct Env<'call> {
+  |            ^^^
+note: required because it appears within the type `rustler::Term<'static>`
+ --> src/lib.rs
+  |
+  | pub struct Term<'call> {
+  |            ^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/call_arena/public_term_is_not_send.rs:2:19
+  |
+2 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `(dyn rustler::ProcessCapability + 'static)` cannot be shared between threads safely
+ --> tests/ui/call_arena/public_term_is_not_send.rs:6:19
+  |
+6 |     assert_sync::<rustler::Term<'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::ProcessCapability + 'static)` cannot be shared between threads safely
+  |
+  = help: within `rustler::Term<'static>`, the trait `Sync` is not implemented for `(dyn rustler::ProcessCapability + 'static)`
+  = note: required because it appears within the type `&'static (dyn rustler::ProcessCapability + 'static)`
+note: required because it appears within the type `Option<&'static (dyn rustler::ProcessCapability + 'static)>`
  --> $RUST/core/src/option.rs
 note: required because it appears within the type `rustler::Env<'static>`
  --> src/lib.rs

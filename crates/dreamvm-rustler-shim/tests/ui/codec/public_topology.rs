@@ -22,6 +22,10 @@ fn type_aliases<'a>(
     (atom, binary, pid, reference, owned)
 }
 
+fn binary_into_term<'a>(binary: Binary<'a>) -> rustler::Term<'a> {
+    binary.into()
+}
+
 fn generic_aliases<'a, T: Decoder<'a> + Encoder>(
     value: T,
     option: ErlOption<T>,
@@ -59,6 +63,7 @@ fn module_paths_compile() {
 fn main() {
     let _ = root_aliases;
     let _ = type_aliases;
+    let _ = binary_into_term;
     let _ = generic_aliases::<i64>;
     module_paths_compile();
 

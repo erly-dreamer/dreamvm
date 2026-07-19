@@ -3,7 +3,7 @@
 ## Purpose
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level
-Rustler 0.37 NIF crate compiles and runs on DREAM, up to the permanent semantic
+Rustler 0.37.4 NIF crate compiles and runs on DREAM, up to the permanent semantic
 boundaries below. A DREAM build injects a Cargo
 `[patch.crates-io] rustler = { path = <this crate> }`, redirecting a crate that
 depends on `rustler` to the shim. The same native source then runs on stock
@@ -40,7 +40,7 @@ Two crates, one substrate:
   the module-keyed interception; a rustler crate reaches that registry only
   through this shim.
 
-`init!` accepts Rustler 0.37's module string and its optional function-list
+`init!` accepts Rustler 0.37.4's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.
 It accepts the first `load = callback` option and rejects unknown assignments,
 malformed tails, and non-string modules with compile-time diagnostics. Before
@@ -73,7 +73,7 @@ the pending/current/old generation through commit, abort, delete, rollback, and
 purge. Resource registration and the callback execute outside the code-server
 lock, then an exact attempt token finalizes the generation; stale finalization
 is rejected. A repeated call reports OTP's `reload`; replacement reports `upgrade`
-because Rustler 0.37 supplies no upgrade callback; old code reports `old_code`;
+because Rustler 0.37.4 supplies no upgrade callback; old code reports `old_code`;
 and `apply/3` reports `bad_lib`. Resource-only and callback-only declarations
 are valid; a bare empty `init!` still fails the load. The basename-keyed
 path and its verified version ranges are untouched.
@@ -84,8 +84,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
 
 - `Binary<'a>` -- a call-scoped byte view plus its rooted source term. Direct
   binary decoding borrows the term backing. Iodata decoding roots flattened
-  bytes for inspection but retains the original iolist for `to_term` and
-  encoding, matching Rustler. It dereferences to `[u8]` and supports the safe
+  bytes as a new binary term for `to_term`, `From<Binary> for Term`, and
+  encoding, matching Rustler 0.37.4. It dereferences to `[u8]` and supports the safe
   conversion, ownership, equality, hash, and borrow helpers. Checked subbinary
   content/bounds are supported, but backing retention is representation-partial:
   DREAM copies the slice, so `binary:referenced_byte_size/1` reports the slice
@@ -141,7 +141,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `bool`, `f32`/`f64`, UTF-8 strings, vectors/slices, unit and tuples through
   arity seven, `Option` (`nil`), tagged `Result`, `HashMap`, inclusive ranges,
   `Path`/`PathBuf`, `Truthy`, `ErlOption` (`undefined`), `Atom`, `Binary`,
-  `LocalPid`, `Reference`, and `BigInt`. It intentionally preserves
+  `LocalPid`, and `Reference`, plus `BigInt` when `big_integer` is enabled. It intentionally preserves
   Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
   integer terms representable as `i64`, `f32` rejects non-finite narrowing,
@@ -153,7 +153,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Named/unit maps use atom keys; tuple and record derives also support tuple
   structs; Elixir struct/exception derives require named fields or a unit
   struct. `#[rustler(encode)]` and `#[rustler(decode)]` select one direction,
-  and generic/lifetime bounds follow Rustler 0.37's templates. Exceptions add
+  and generic/lifetime bounds follow Rustler 0.37.4's templates. Exceptions add
   `__exception__: true` when encoded but, like upstream, decoding checks the
   `__struct__` module and data fields rather than requiring that marker.
   Unknown or malformed derive options are deliberately rejected instead of
@@ -164,7 +164,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   its inner newtype value. Untagged decoding tries variants in declaration
   order and keeps the first decoder that succeeds, including when more than
   one variant could accept the term. Direction selection and generic/lifetime
-  bounds follow Rustler 0.37, and invalid declarations receive stable
+  bounds follow Rustler 0.37.4, and invalid declarations receive stable
   diagnostics rather than macro panics.
 - Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
   the safe binary/owned-binary/NewBinary surface; `TermType` and term
@@ -185,8 +185,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `OwnedBinary`, and `Reference`; feature-enabled builds also expose
   `types::BigInt`. Codec implementation paths such as `types::i128`,
   `types::primitive`, and `types::string` are present without inventing raw-C
-  behavior. The empty historical `derive` Cargo feature spelling is accepted;
-  derives remain available without it, as in Rustler 0.37.
+  behavior. The safe Cargo graph matches Rustler 0.37.4: defaults chain through
+  `nif_version_2_15` to `nif_version_2_14`; `2_17` chains through `2_16` and
+  `2_15`; `big_integer` and `serde` enable their optional dependencies; and
+  the empty historical `derive` spelling is accepted. The version spellings
+  are compatibility/minimum markers, not selectors for an ERTS C ABI. The
+  `serde` module itself remains unfinished. The raw-ERTS `allocator` feature is
+  intentionally absent, so Cargo rejects it rather than silently accepting an
+  empty approximation.
 - Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
   the dirty classes to DREAM's `dirty_cpu`/`dirty_io` and leaves `Normal` on
   the scheduler. An unmodified Rustler dirty body has no token
@@ -198,14 +204,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   fallible `NifResult<T>` returns, and repeated `name` / `schedule` options use
   Rustler's last-value-wins behavior. After resolving overrides, the actual
   exported NIF name (or the Rust function identifier by default) must contain
-  only non-control ASCII, matching Rustler 0.37. Retrofitting cancellation into
+  only non-control ASCII, matching Rustler 0.37.4. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
   `SchedulerFlags` is available both at the crate root and under `schedule`,
   with exact upstream values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 - `Env<'call>` for bounded scheduling and normal-process capabilities.
   `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a
-  compile error, matching Rustler 0.37 codegen. A normal call carries a fresh,
+  compile error, matching Rustler 0.37.4 codegen. A normal call carries a fresh,
   invariant-lifetime arena identity and capability over the live `EnvOps`.
   `Env::pid`, `LocalPid::is_alive`, local-only pid decoding,
   `Env::error_tuple`, and the atom operations above use that process
@@ -248,8 +254,9 @@ proof, not a forced mapping):
   that token before claiming that a pid retained in static Rust state can be
   safely encoded by a later call from another VM; the later send/whereis slice
   is the natural forcing consumer.
-- Remaining feature codec surfaces: feature-gated modules need exact
-  implementations and differential cases.
+- Remaining feature codec surfaces: the safe 0.37.4 feature spellings and
+  dependency graph resolve exactly, but high-level modules such as
+  `rustler::serde` still need exact implementations and differential cases.
   The generated normal-NIF seam consumes ordinary codec implementations
   directly; DREAM's native codec remains unchanged.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
@@ -283,7 +290,7 @@ proof, not a forced mapping):
   the future allocation, callback-vtable, or codec design.
 
 A design gate is an interim state, not a completion classification. At
-completion every public Rustler 0.37 item is either supported under the
+completion every public Rustler 0.37.4 item is either supported under the
 same-source differential oracle, supported with a source-verified caveat for
 behavior Rustler leaves unspecified, or permanently declined with a
 compile-time rejection and migration recipe. No option or callback may be
@@ -298,6 +305,12 @@ dynamic-resource calls are permanently declined by ADR 0025 point 2. Point 3's
 curated, allowlisted C shim remains only a future exception behind an
 un-re-authorable concrete consumer and its own ADR; this source shim does not
 authorize it.
+
+Rustler's `allocator` feature is part of that same raw boundary: upstream
+installs a global allocator backed by `enif_alloc` and `enif_free`. DREAM does
+not declare the feature, so a crate requesting it receives a Cargo feature
+resolution error. Keep Rust's allocator or port allocator-sensitive work to an
+explicit DREAM-owned design.
 
 The exact handleless `OwnedEnv::new()` model, process-independent environments,
 arbitrary-thread `enif_send`, and Rustler worker APIs coupled to those semantics

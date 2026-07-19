@@ -1,0 +1,8 @@
+[package]
+name = "rustler-feature-requester"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustler = { path = "../../../crates/dreamvm-rustler-shim", default-features = false, features = ["big_integer", "derive", "nif_version_2_17", "serde"] }

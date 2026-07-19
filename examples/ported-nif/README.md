@@ -13,7 +13,7 @@ observations). It also checks normal-process Env caller/liveness, remote-pid
 rejection, Latin-1 atom creation and existing-only lookup, atom text conversion,
 `error_tuple`, and OTP's serial-before-number local-pid ordering:
 
-1. **Stock BEAM** loads a small Rustler `.so` -- the reference oracle.
+1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
 3. **The unchanged Rustler crate, built on DREAM** -- the same
@@ -25,6 +25,10 @@ here, not compatibility with every Rustler API. A separate stock-Rustler versus
 DREAM-shim lifecycle probe repeats `load_nif/2` directly and through `apply/3`,
 checking the `reload` and `bad_lib` reason/string shapes without imposing the
 module-keyed shim lifecycle on the hand-written basename interception.
+
+The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
+upstream dependency requirement for the `.so` leg, not a change to DREAM's
+workspace or source-shim MSRV.
 
 The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
 uses this fixture as the Rustler door and explains when to keep the shim path
@@ -129,8 +133,9 @@ surface. DREAM roots a clone of the incoming owning term; production arena
 builds share compound backing, while the safe fallback may rebuild it. The
 observable value remains the same on both paths.
 
-The corpus also pins representation-sensitive edges. `Binary::from_iolist`
-exposes flattened bytes but encodes back to the original iolist shape. Map
+The corpus also pins representation-sensitive edges. Rustler 0.37.4's
+`Binary::from_iolist` exposes flattened bytes and encodes back to that flattened
+binary rather than the original iolist shape. Map
 constructors reject duplicate exact BEAM keys; decoding a map into a custom
 Rust key type may be lossy if distinct BEAM keys decode equal, and visitation
 order is not portable. The checked `MapIterator` cases cover empty, singleton,

@@ -1,0 +1,69 @@
+error[E0432]: unresolved import `rustler::BigInt`
+ --> tests/ui/codec/bigint_feature_paths.rs:1:5
+  |
+1 | use rustler::BigInt as RootBigInt;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `BigInt` in the root
+  |
+note: found an item that was configured out
+ --> src/lib.rs
+  |
+  | #[cfg(feature = "big_integer")]
+  |       ----------------------- the item is gated behind the `big_integer` feature
+  | pub use num_bigint::BigInt;
+  |                     ^^^^^^
+help: consider importing one of these items instead
+  |
+1 - use rustler::BigInt as RootBigInt;
+1 + use dreamvm_nif::BigInt as RootBigInt;
+  |
+1 - use rustler::BigInt as RootBigInt;
+1 + use dreamvm_term::ReprOwned::BigInt as RootBigInt;
+  |
+1 - use rustler::BigInt as RootBigInt;
+1 + use dreamvm_term::ReprView::BigInt as RootBigInt;
+  |
+1 - use rustler::BigInt as RootBigInt;
+1 + use dreamvm_term::ReprViewMut::BigInt as RootBigInt;
+  |
+
+error[E0432]: unresolved import `rustler::types::BigInt`
+ --> tests/ui/codec/bigint_feature_paths.rs:2:5
+  |
+2 | use rustler::types::BigInt as TypesBigInt;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `BigInt` in `types`
+  |
+note: found an item that was configured out
+ --> src/types.rs
+  |
+  | #[cfg(feature = "big_integer")]
+  |       ----------------------- the item is gated behind the `big_integer` feature
+  | pub use crate::BigInt;
+  |                ^^^^^^
+help: consider importing one of these items instead
+  |
+2 - use rustler::types::BigInt as TypesBigInt;
+2 + use dreamvm_nif::BigInt as TypesBigInt;
+  |
+2 - use rustler::types::BigInt as TypesBigInt;
+2 + use dreamvm_term::ReprOwned::BigInt as TypesBigInt;
+  |
+2 - use rustler::types::BigInt as TypesBigInt;
+2 + use dreamvm_term::ReprView::BigInt as TypesBigInt;
+  |
+2 - use rustler::types::BigInt as TypesBigInt;
+2 + use dreamvm_term::ReprViewMut::BigInt as TypesBigInt;
+  |
+
+error[E0432]: unresolved import `rustler::types::big_int`
+ --> tests/ui/codec/bigint_feature_paths.rs:4:5
+  |
+4 | use rustler::types::big_int as _;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `big_int` in `types`
+  |
+note: found an item that was configured out
+ --> src/types.rs
+  |
+  | #[cfg(feature = "big_integer")]
+  |       ----------------------- the item is gated behind the `big_integer` feature
+  | pub mod big_int {}
+  |         ^^^^^^^

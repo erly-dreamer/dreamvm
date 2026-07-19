@@ -116,7 +116,7 @@ defmodule PortedNif do
     list_iterator_sum: 6,
     improper_list_iterator: {:error, :nif_panicked},
     tuple_helpers: {:one, [2, 3]},
-    binary_helpers: {["ab", 99 | "de"], ["ab", 99 | "de"], "raw", "raw", "raw", "raw", "xyz"},
+    binary_helpers: {"abcde", "abcde", "raw", "raw", "raw", "raw", {"xyz", "raw"}},
     inspect_atom:
       {"Atom", "Atom", {true, false, false, false, false, false},
        {false, false, false, false, false, false, false}},

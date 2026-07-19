@@ -853,15 +853,21 @@ fn tuple_helpers(tuple: Term) -> Result<Term, Exception> {
 
 #[bif]
 fn binary_helpers(iolist: Term, binary: Bytes) -> Term {
+    let flattened = match <IoData as dreamvm_native::codec::Decode>::decode(
+        dreamvm_native::codec::TermRef::new(&iolist),
+    ) {
+        Ok(iodata) => Term::binary(iodata.into_vec()),
+        Err(_) => iolist,
+    };
     let binary = Term::binary(binary.into_vec());
     Term::tuple(vec![
-        iolist.clone(),
-        iolist,
+        flattened.clone(),
+        flattened,
         binary.clone(),
         binary.clone(),
         binary.clone(),
-        binary,
-        Term::binary(b"xyz".to_vec()),
+        binary.clone(),
+        Term::tuple(vec![Term::binary(b"xyz".to_vec()), binary]),
     ])
 }
 

@@ -2,7 +2,7 @@
 
 This maintainer document maps the Rustler compatibility surface against what
 the `rustler`-named source shim actually delivers. It is the authoritative
-completion ledger and design sequence for the high-level Rustler 0.37 surface;
+completion ledger and design sequence for the high-level Rustler 0.37.4 surface;
 the [crate scope](../crates/dreamvm-rustler-shim.md) remains the authority on
 what exists today. Public guidance must summarize current supported behavior
 without importing this audit history or advertising a design-gated row.
@@ -26,14 +26,13 @@ The stock oracle's committed lock file
 (`examples/ported-nif/native/rustler/Cargo.lock`) selects these exact crates.io
 artifacts:
 
-- `rustler` 0.37.0, checksum
-  `fb867bb35b291ef105abbe0a0d04bd4d7af372e023d08845698687bc254f222b`;
+- `rustler` 0.37.4, checksum
+  `875c8fe88089b9bbc0977385e107d35bfae740c6b0734e60a1e9cc82d0017f49`;
 - `rustler_codegen` 0.37.4, checksum
   `afb5848e9c4cf3796f190d9b4516523af27f3444a3af1771f20465f6586d40b2`.
 
-The version mismatch is intentional Cargo resolution: `rustler` declares a
-compatible `rustler_codegen = "0.37.0"` requirement, and the oracle lock picks
-0.37.4. References such as `rustler/src/env.rs:29-350` and
+Both packages now come from the same 0.37.4 release. References such as
+`rustler/src/env.rs:29-350` and
 `rustler_codegen/src/nif.rs:11-156` below name files and line spans in those
 exact registry sources. They are the source anchors for upstream contracts.
 The workspace `Cargo.lock` instead selects DREAM's local package named
@@ -67,16 +66,16 @@ a similarly named root item exists.
 | --- | --- | --- |
 | `rustler::{init, nif}` | **partial / design-gated** | The macros are root re-exports. Normal `#[nif]` argument, semantic return, and panic conversion are implemented. `init!` supports registration and its optional load callback transaction; dirty term/custom-codec shapes remain bounded below. |
 | `rustler::atoms!` | **partial / design-gated** | This root macro exists in the shim with the common grammar and env-free caching, but its exact accessor traits and expression behavior remain bounded as itemized below. Upstream: `rustler/src/types/atom.rs:201-242`. |
-| `rustler::{NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum, NifUntaggedEnum}` | **supported** | All eight codec derives are root re-exports with Rustler 0.37 shapes, directional selection, generic/lifetime bounds, and compile diagnostics. Upstream: `rustler/src/lib.rs:75-78` and `rustler_codegen/src/lib.rs:56-458`. |
+| `rustler::{NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum, NifUntaggedEnum}` | **supported** | All eight codec derives are root re-exports with Rustler 0.37.4 shapes, directional selection, generic/lifetime bounds, and compile diagnostics. Upstream: `rustler/src/lib.rs:75-78` and `rustler_codegen/src/lib.rs:56-458`. |
 | `rustler::resource_impl` | **partial / design-gated** | Registration-only concrete implementations support `register`, `name`, callback-presence constants, and link inventory. Resource values and callback execution remain itemized below. Upstream: `rustler/src/lib.rs:75-78` and `rustler_codegen/src/resource_impl.rs:6-80`. |
 | `rustler::{Atom, Binary, OwnedBinary, BigInt, LocalPid, Reference}` | **partial / design-gated** | Specific constructors, codecs, or NIF argument/return paths are proven below; none of these names means the complete upstream type contract is supported. |
-| `rustler::TermType` | **supported** | The root re-export, `dynamic` module path, exact variants, `get_type`, and predicates are differential-checked. As in default Rustler 0.37, a partial bitstring has type `Binary` while `is_binary` is false. Upstream: `rustler/src/lib.rs:52-54` and `rustler/src/dynamic.rs:9-118`. |
+| `rustler::TermType` | **supported** | The root re-export, `dynamic` module path, exact variants, `get_type`, and predicates are differential-checked. As in default Rustler 0.37.4, a partial bitstring has type `Binary` while `is_binary` is false. Upstream: `rustler/src/lib.rs:52-54` and `rustler/src/dynamic.rs:9-118`. |
 | `rustler::Term` | **supported for safe ordinary-call inspection and helpers** | The invariant, `Copy`, arena-backed `Term<'call>` supports normal arguments/returns, `get_env`, same-call `in_env`, inspection, and list/map/tuple/binary/iodata helpers. Dirty/cross-environment/thread-transfer shapes, raw C handles, numeric hash services, and general Env construction remain absent. `Debug` and hash values are implementation diagnostics; DREAM exact-tiebreaks ordering where ERTS coercing comparison ties unlike exact equality. Upstream: `rustler/src/term.rs:15-167` plus extension impls in `rustler/src/types/*` and `rustler/src/dynamic.rs`. |
 | `rustler::Env` | **partial / design-gated** | A first-position normal `Env<'call>` carries the live timeslice, call-arena, and process capabilities. `schedule::consume_timeslice`, `pid`, `error_tuple`, Latin-1 atom intern/existing lookup, local-pid validation/liveness, cross-lifetime equality for the checked call identity, and `Term::get_env` are supported. Dirty Env remains timeslice-only; init Env adds registration; process-only operations fail loudly outside a normal process call. Message, reference, name, and ETF verbs remain gated. Upstream: `rustler/src/env.rs:29-185`, `rustler/src/types/local_pid.rs:66-89`, `rustler/src/types/reference.rs:59-63`, and `rustler/src/resource/{arc,registration}.rs`. |
 | `rustler::{Decoder, Encoder}` | **supported for implemented codec families and application impls** | The exact root traits run generated normal-NIF argument/return conversion over one call arena. Ordinary Rustler-local codecs and all eight generated derives are present; feature modules remain. Upstream: `rustler/src/types/mod.rs:47-185`. |
 | `rustler::{ErlOption, ListIterator}` | **supported** | Root aliases, codecs, standard conversions/traits, and exact list iteration behavior are present and differential-checked. Upstream: `rustler/src/types/{erlang_option,list}.rs`. |
 | `rustler::NewBinary` | **supported for normal calls** | The root alias and `types::binary::NewBinary` path provide the upstream mutable slice, deref, and consuming `Binary`/`Term` conversions. The three-leg oracle covers mutation and zero length. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; neither behavior is a portable Rustler promise. Upstream: `rustler/src/types/binary.rs:478-532`. |
-| `rustler::MapIterator` | **supported for normal calls** | The root alias and `types::map::MapIterator` path provide Rustler 0.37's constructor, decoder, forward iterator, and double-ended cursor laws. DREAM eagerly snapshots O(map size) pairs. OTP leaves pair order unspecified, so the oracle checks content and within-instance forward/reverse behavior without comparing raw stock/DREAM order. Upstream: `rustler/src/types/map.rs:281-345`. |
+| `rustler::MapIterator` | **supported for normal calls** | The root alias and `types::map::MapIterator` path provide Rustler 0.37.4's constructor, decoder, forward iterator, and double-ended cursor laws. DREAM eagerly snapshots O(map size) pairs. OTP leaves pair order unspecified, so the oracle checks content and within-instance forward/reverse behavior without comparing raw stock/DREAM order. Upstream: `rustler/src/types/map.rs:281-345`. |
 | `rustler::{Monitor, Resource, ResourceArc, ResourceInitError}` | **partial / design-gated** | Registration-only `Resource` and `ResourceInitError` are present; `Monitor` is an opaque, unconstructible, `Copy`-compatible callback-signature placeholder, not an operational monitor token. `ResourceArc`, values, codecs, monitoring, comparison, and callback execution remain. Resources are required completion work, not a permanent decline. Upstream: `rustler/src/lib.rs:49-50`, `rustler/src/resource/monitor.rs:3-30`, `rustler/src/resource/traits.rs:24-63`, `rustler/src/resource/arc.rs:16-260`, and `rustler/src/resource/error.rs:1-8`. |
 | `rustler::{SchedulerFlags, Error, Return, NifResult}` | **partial / design-gated** | `SchedulerFlags` is present at the root and through `schedule` with exact values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`. `Error`, `Return<'a>`, and `NifResult` have exact checked normal-NIF outcomes, including arbitrary encoder payloads and aliases. Dirty term/error payload ownership remains bounded by the dirty arena decision. Sources: `rustler/src/{schedule,error,return}.rs`. |
 | `rustler::{OwnedEnv, spawn, JobSpawner, ThreadSpawner}` | **permanently declined** | These names implement the handleless process-independent environment and arbitrary-thread send model. Migrate to explicit `Vm`/`Node`/`ProcessHandle` ownership and detached `OffHeapTerm` values. Upstream: `rustler/src/env.rs:204-350` and `rustler/src/thread.rs:7-70`. |
@@ -116,19 +115,22 @@ both when neither appears (`rustler_codegen/src/context.rs:25-38,164-205`).
 
 ## Cargo feature matrix
 
-Upstream features are declared in `rustler/Cargo.toml:51-60`. The shim declares
-`big_integer` and the empty historical `derive` spelling; an explicit request
-for another upstream feature currently fails Cargo resolution rather than
-selecting a silent approximation.
+Upstream features are declared in `rustler/Cargo.toml:51-60`. The shim mirrors
+the safe 0.37.4 resolution graph: `default`, `big_integer`, `derive`, `serde`,
+and the chained `nif_version_2_14` through `nif_version_2_17` spellings.
+External consumer metadata proves their exact unified set. These declarations
+are source-compatibility and minimum-capability markers on DREAM, not switches
+for a selectable C ABI. The raw-ERTS `allocator` feature remains deliberately
+undeclared so requesting it fails during Cargo resolution.
 
 | Feature | Upstream effect | Current state and completion rule |
 | --- | --- | --- |
-| `default = ["nif_version_2_15"]` | Selects the OTP-22/NIF-2.15 minimum and enables direct term-type inspection. The version chain and minimum ERTS mapping are in `rustler/Cargo.toml:54-59` and `rustler/src/codegen_runtime.rs:144-154`. | **partial / design-gated.** High-level `TermType` is supported independently of C feature selection. DREAM's package has no default C-ABI feature and makes no min-ERTS promise from one. |
-| `big_integer` | Enables optional `num-bigint` and exports `types::BigInt` plus the root alias. Source: `rustler/Cargo.toml:53,69-71`, `rustler/src/lib.rs:46-47`. | **supported** for feature-enabled `types::BigInt` argument/return arithmetic in the same-source ETF oracle. The shim currently exports root `BigInt` even without the feature; that additive convenience is not a stock-source compatibility promise. |
-| `serde` | Enables serde plus `rustler::serde` and root `SerdeTerm`. The module exports `atoms`, `from_term`, `to_term`, `Deserializer`, `Serializer`, and its own `Error`. Source: `rustler/Cargo.toml:60,76-78`, `rustler/src/lib.rs:80-84`, and `rustler/src/serde/mod.rs:79-113`. | **partial / design-gated** on section 5's remaining term helpers and generated conversion seam; reproduce the conversion table in `rustler/src/serde/mod.rs:47-76`, not merely the type names. |
+| `default = ["nif_version_2_15"]` | Selects the OTP-22/NIF-2.15 minimum and enables direct term-type inspection. The version chain and minimum ERTS mapping are in `rustler/Cargo.toml:54-59` and `rustler/src/codegen_runtime.rs:144-154`. | **supported as Cargo topology.** DREAM resolves the same default-to-2.15-to-2.14 chain. `TermType` is supported independently; the marker records a compatible minimum rather than selecting an ERTS C ABI. |
+| `big_integer` | Enables optional `num-bigint` and exports `types::BigInt` plus the root alias. Source: `rustler/Cargo.toml:53,69-71`, `rustler/src/lib.rs:46-47`. | **supported.** The optional dependency, root/type exports, direct codec, and same-source arithmetic oracle are all enabled only by this feature, exactly as upstream. |
+| `serde` | Enables serde plus `rustler::serde` and root `SerdeTerm`. The module exports `atoms`, `from_term`, `to_term`, `Deserializer`, `Serializer`, and its own `Error`. Source: `rustler/Cargo.toml:60,76-78`, `rustler/src/lib.rs:80-84`, and `rustler/src/serde/mod.rs:79-113`. | **partial / design-gated.** The spelling and optional dependency resolve and unify today, but `rustler::serde` and `SerdeTerm` remain absent until the high-level conversion table in `rustler/src/serde/mod.rs:47-76` is implemented and differentially checked. |
 | `derive` | Empty compatibility feature; proc-macros are re-exported regardless. Source: `rustler/Cargo.toml:55` and `rustler/src/lib.rs:75-78`. | **supported.** The empty spelling resolves, and all derives remain available without it as upstream intends. |
-| `nif_version_2_14`, `2_15`, `2_16`, `2_17` | C-ABI capability chain. 2.15 adds term type; 2.16 changes resource registration and adds dynamic resource call; 2.17 raises min ERTS. Sources: `rustler/Cargo.toml:56-59`, `rustler/src/codegen_runtime.rs:144-154`, and `rustler/src/resource/{traits,registration,arc}.rs` feature blocks. | **partial / design-gated** as Cargo compatibility spellings. High-level behavior such as `TermType` and ordinary resources remains required, but raw ABI selection and dynamic resource calls are **permanently declined**. Explicit features must eventually resolve with documented high-level meaning or a deliberate migration diagnostic, never be accepted and ignored. |
-| `allocator` | Installs `EnifAllocator` globally, forwarding allocations to `enif_alloc`/`enif_free`. Source: `rustler/Cargo.toml:52` and `rustler/src/alloc.rs:1-52`. | **permanently declined.** Use Rust's allocator; DREAM has no ERTS allocator ABI to forward to. |
+| `nif_version_2_14`, `2_15`, `2_16`, `2_17` | C-ABI capability chain. 2.15 adds term type; 2.16 changes resource registration and adds dynamic resource call; 2.17 raises min ERTS. Sources: `rustler/Cargo.toml:56-59`, `rustler/src/codegen_runtime.rs:144-154`, and `rustler/src/resource/{traits,registration,arc}.rs` feature blocks. | **supported as chained Cargo minimum markers.** DREAM resolves `2_17 -> 2_16 -> 2_15 -> 2_14` exactly. They do not select a C ABI: shipped high-level behavior is available according to this ledger, while raw resource layout selection and dynamic resource calls remain **permanently declined**. |
+| `allocator` | Installs `EnifAllocator` globally, forwarding allocations to `enif_alloc`/`enif_free`. Source: `rustler/Cargo.toml:52` and `rustler/src/alloc.rs:1-52`. | **permanently declined and deliberately undeclared.** A request fails Cargo resolution. Use Rust's allocator; DREAM has no ERTS allocator ABI to forward to. |
 
 ## Traits, codecs, and ordinary values
 
@@ -147,11 +149,11 @@ part of compatibility, not incidental conveniences.
 | `String`, `&str` | `rustler/src/types/string.rs:1-45` | Owned and borrowed codecs and generated normal-NIF conversion are **implemented and focused-tested** with UTF-8 binary semantics. |
 | `Vec<T>`, slices, `ListIterator`, list term helpers | `rustler/src/types/list.rs:41-215` | **supported.** Value codecs, iterator, empty/prepend/length/cell/reverse helpers, and exact improper-tail behavior are differential-checked. |
 | Tuples of arity 0 through 7 and tuple helpers | `rustler/src/types/tuple.rs:9-85` | **supported.** Value codecs plus free get/make helpers are differential-checked. |
-| `RangeInclusive<T>` | `rustler/src/types/map.rs:348-370` | **supported.** An absent `step` is accepted, a present one must equal `1`, and descending endpoints are rejected exactly as Rustler 0.37. |
+| `RangeInclusive<T>` | `rustler/src/types/map.rs:348-370` | **supported.** An absent `step` is accepted, a present one must equal `1`, and descending endpoints are rejected exactly as Rustler 0.37.4. |
 | `Path`, `PathBuf`, `&Path` | `rustler/src/types/path.rs:1-29` | **supported.** Borrowed `&Path` decode accepts UTF-8 binary/iodata; owned `PathBuf` decode accepts Rustler's narrower UTF-8 binary/string shape. Encoding is UTF-8-only and returns `nil` for a non-UTF-8 path, matching upstream's asymmetries. |
 | `Truthy` | `rustler/src/types/truthy.rs:1-24` | **supported.** Only `false` and `nil` decode false. |
 | `ErlOption<T>` | `rustler/src/types/erlang_option.rs:49-175` | **supported.** Standard conversions/traits and `undefined` encoding are present; decoding tries `T` first. |
-| `BigInt` | `rustler/src/types/big_int.rs` plus feature export | The root generated argument/return path is **supported** and the Rustler-local direct value codec is implemented; module topology remains partial. |
+| `BigInt` | `rustler/src/types/big_int.rs` plus feature export | **Supported** behind `big_integer`: root and `types` aliases, `types::big_int`, the optional dependency, direct value codec, and generated argument/return path are checked. |
 | `Error`, `NifResult`, `Return`, `NifReturnable` | `rustler/src/error.rs:9-57`, `rustler/src/return.rs:5-16`, `rustler/src/codegen_runtime.rs:24-142` | **supported for normal NIFs.** Exact `Debug`, aliases, every `Error` variant with `Box<dyn Encoder>`, `Return::{Term,Error}`, owned-binary specialization, Latin-1 atom bounds, and the decode/body/encode panic boundary are focused-tested and in the three-leg ETF oracle. Dirty term/payload outcomes remain bounded by dirty ownership. |
 
 ## Handle types and helpers
@@ -163,12 +165,12 @@ part of compatibility, not incidental conveniences.
 | `Reference<'a>` methods/traits and `Env::make_ref` | `rustler/src/types/reference.rs:9-63` | **partial / design-gated.** Root generated codec echo and the direct Rustler-local codec are checked, but the shim type has no lifetime and is not `Copy`/`Deref<Term>`; `in_env`, conversions, and reference creation still need integration as arena consumers. |
 | `Term<'a>` core, inspection, list/map/tuple/binary extensions | `rustler/src/term.rs:15-167`, `rustler/src/dynamic.rs:47-118`, and `rustler/src/types/{atom,binary,list,map,tuple}.rs` | **supported for safe ordinary calls.** The call arena, `Term::decode`, inspection, list/map/tuple/binary/iodata helpers, and safe standard traits are covered. Raw `new`/`as_c_arg`, raw `get_erl_type`, numeric hash services, `Send + Sync`, dirty terms, and cross-environment movement are absent or declined at their named boundaries. `Debug`/hash output is implementation-specific; DREAM uses an exact ordering tie-breaker to preserve Rust's `Eq`/`Ord` law. |
 | `TermType` / `dynamic::get_type` / `Term::is_*` | `rustler/src/dynamic.rs:9-118` | **supported.** All upstream variants and predicates are checked, including the default-feature partial-bitstring distinction. |
-| `Binary<'a>` | `rustler/src/types/binary.rs:269-475` | **supported except representation-partial checked subbinary.** Direct input aliases rooted bytes; iodata inspection roots flattened bytes but re-encoding preserves the original iolist term. Conversions, `to_term`, equality/hash/borrow traits, and term helpers are covered. Checked subbinary matches content/bounds but copies, so `binary:referenced_byte_size/1` differs from ERTS retained-parent reporting. Unsafe unchecked subbinary remains absent under ADR 0009. |
+| `Binary<'a>` | `rustler/src/types/binary.rs:269-482` | **supported except representation-partial checked subbinary.** Direct input aliases rooted bytes; Rustler 0.37.4 changed iodata inspection to root and re-encode the flattened binary and added `From<Binary> for Term`, both of which the oracle now checks. Conversions, `to_term`, equality/hash/borrow traits, and term helpers are covered. Checked subbinary matches content/bounds but copies, so `binary:referenced_byte_size/1` differs from ERTS retained-parent reporting. Unsafe unchecked subbinary remains absent under ADR 0009. |
 | `OwnedBinary` | `rustler/src/types/binary.rs:107-267` | **supported for the safe surface.** Allocation/mutation/resize, conversion, release, borrow/deref, equality/hash, and collection are implemented. Upstream leaves new bytes unspecified while DREAM zero-fills, so callers must write before relying on content. Raw `from_raw` is declined. |
 | `NewBinary<'a>` | `rustler/src/types/binary.rs:478-532` | **supported for normal calls.** A call-branded owned buffer exposes immutable/mutable slices and deref, then consuming conversion freezes and roots `Binary` or `Term`. It is not a codec, resizable, dirty-call capable, or independently owned. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; callers must initialize bytes and cannot rely on storage placement. |
 | Map construction/mutation and `MapIterator` | `rustler/src/types/map.rs:9-370`, `rustler/src/types/mod.rs:136-185` | **supported for the checked normal-call surface.** Empty/from-array/from-pair construction, exact duplicate-key rejection, get/size/put/remove/update, `HashMap`, Range decode, and double-ended map iteration are checked. Iterator results are normalized because OTP does not define a portable pair order. |
 | Tuple and Elixir-struct free helpers | `rustler/src/types/tuple.rs:9-24`, `rustler/src/types/elixir_struct.rs:14-25` | Tuple get/make is **supported**. Elixir-struct helpers remain design-gated with their generated codec family. |
-| Iodata (`Term::decode_as_binary`, `Binary::from_iolist`) | `rustler/src/term.rs:82-101`, `rustler/src/types/binary.rs:348-370` | **supported.** DREAM uses its OTP-pinned iodata substrate and preserves Rustler's subtle original-term re-encoding behavior. |
+| Iodata (`Term::decode_as_binary`, `Binary::from_iolist`) | `rustler/src/term.rs:82-101`, `rustler/src/types/binary.rs:348-370` | **supported.** DREAM uses its OTP-pinned iodata substrate. On iodata, both Rustler 0.37.4 paths root and re-encode the flattened binary; direct binary input naturally remains that binary. The oracle checks the two flattened `abcde` results independently. |
 
 ## Environment, scheduling, resources, and declined raw APIs
 
@@ -189,7 +191,7 @@ part of compatibility, not incidental conveniences.
 An unmodified Rustler NIF crate **within the matrix's supported subset** --
 `use rustler::...`, `#[rustler::nif]`, `rustler::init!` -- compiles through the
 shim and runs on DREAM. A DREAM build injects `[patch.crates-io] rustler = {
-path = ... }`; the shim carries package name `rustler` and version 0.37.0 so a
+path = ... }`; the shim carries package name `rustler` and version 0.37.4 so a
 consumer's compatible dependency binds. `#[nif]` lowers to DREAM's `#[bif]`
 (ADR 0003: `#[bif]` stays the canonical surface), and `init!` registers a
 module-keyed `load_nif` interception so the wrapper module's `-on_load` commits
@@ -204,7 +206,7 @@ must extend: a surface slice is "done" when the dual-run oracle covers it.
 
 | Piece | State | Where |
 | --- | --- | --- |
-| Package/[patch] identity, package `rustler` 0.37.0 | **supported** | `crates/dreamvm-rustler-shim/`; exact-pin compatibility is proven by the checked ported-NIF assembly. |
+| Package/[patch] identity, package `rustler` 0.37.4 | **supported** | `crates/dreamvm-rustler-shim/`; exact-pin compatibility is proven by the checked ported-NIF assembly. |
 | Bounded `#[nif]` / `init!` lowering to `#[bif]` | **partial / design-gated** | Normal semantic argument/return/panic conversion and registration-before-load-callback behavior are checked; dirty term ownership and broader types remain. |
 | Module-keyed `load_nif` interception without `.so` | **supported** for owned linked functions, resources, or callbacks | Loaded state is per VM and exact pending/current/old generation; direct initial load, registration and callback rollback, stale finalization, reload, unsupported upgrade, old-code rejection, apply rejection, abort, delete, rollback, and purge are covered. Bare empty declarations remain unsupported. |
 | Rustler-local ordinary codec paths | **supported** | Checked examples cover application codecs plus primitives, containers, options/results, maps, ranges, paths, truthiness, Erlang options, binaries, and identities. Derives and feature modules remain itemized above. |
@@ -221,7 +223,8 @@ from similarly shaped DREAM types:
 
 | Evidence | What it proves | What it does not prove |
 | --- | --- | --- |
-| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with exact stock crates and the shim; its three ETF value legs cover application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws across both map representations, list/tuple/binary/iodata helpers, `NewBinary` mutation/conversion/zero length, inspection, panics, scheduling, and direct terms. A stock-Rustler/DREAM-shim lifecycle leg additionally compares direct repeated load (`reload` with string text) and applied load (`bad_lib` with string text). Named-map and iterator output normalize only unspecified map visitation order; tagged shape and untagged declaration-order selection remain exact. | General Env constructors, cross-environment/dirty terms, resources, callbacks, raw APIs, or Cargo feature parity. |
+| `examples/ported-nif/native/rustler/src/lib.rs` plus `lib/ported_nif.ex` under `cargo xtask check-ported-nif` | One byte-identical Rust source is built with exact stock crates and the shim; its three ETF value legs cover application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws across both map representations, list/tuple/binary/iodata helpers, `NewBinary` mutation/conversion/zero length, inspection, panics, scheduling, and direct terms. A stock-Rustler/DREAM-shim lifecycle leg additionally compares direct repeated load (`reload` with string text) and applied load (`bad_lib` with string text). Named-map and iterator output normalize only unspecified map visitation order; tagged shape and untagged declaration-order selection remain exact. | Remaining Env constructors, cross-environment/dirty terms, resource values/callbacks, raw APIs, or the unimplemented high-level serde module. |
+| `tests/external-consumers/rustler-feature-*` under `cargo xtask check-sdk-consumer` plus the conditional BigInt UI contract | Default and explicit consumers unify the exact safe 0.37.4 feature set and NIF-version chain; root and `types` BigInt paths are absent by default and present with `big_integer`; the resolved shim version is exact. | Serde conversion behavior, a selectable C ABI, or the permanently declined allocator feature. |
 | `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui}.rs` | External-facade compile behavior for macro grammar, semantic normal conversion including ordinary nested codecs/helpers, lifetime/thread/cross-call exclusion, dirty terms, malformed options, and loud init rejection. | Runtime load lifecycle, resources, and unshipped generated/feature families. |
 | `crates/dreamvm-rustler-shim/tests/smoke.rs` and shim unit tests | Generated module/name/arity/cost metadata, one Env-pole selection and root promotion, exact normal semantic outcomes and Latin-1 limits, dirty no-op/fallible composition, and helper units. | Stock compatibility unless the same case also appears in the ETF oracle. |
 | `crates/dreamvm-interp/src/lib.rs` test `rustler_consume_timeslice_charges_the_live_process_budget` | Production Env-registration dispatch; descriptor-plus-body ownership; 100%, 90+10, four 25%, 1%, low/high clamp, and fallible normal paths against one live process budget. | A stock differential for every sequence; the current stock corpus directly checks only normal and dirty 100%. |
@@ -344,15 +347,15 @@ State: **partial / design-gated** as whole type families. The table names the
 method-level proofs and the remaining bridge/design-gated tails; the census
 above is authoritative when a shorthand here could sound broader.
 
-| Rustler API (0.37.0 source) | DREAM substrate | Read |
+| Rustler API (0.37.4 source) | DREAM substrate | Read |
 | --- | --- | --- |
-| `LocalPid` (`rustler/src/types/local_pid.rs:8-89`) | `erly_symbols::Pid` has `Encode`/`Decode` in `dreamvm-nif` | Checked codec echo works; `Copy`, ordering, `is_alive(env)`, caller PID, and `Env::whereis_pid` remain with section 5. Raw C conversions are declined. |
+| `LocalPid` (`rustler/src/types/local_pid.rs:8-89`) | `erly_symbols::Pid` has `Encode`/`Decode` in `dreamvm-nif` | **Supported call-locally** for codec echo, local-only decode, caller PID, liveness, equality/hash, and OTP's serial-before-number ordering. Upstream `Copy` is a permanent representation boundary; the shim is `Clone`. Cross-VM retained-value re-encode needs a VM-domain token, and `Env::whereis_pid` remains section 5 work. Raw C conversions are declined. |
 | `Reference<'a>` (`rustler/src/types/reference.rs:9-63`, a `Term` wrapper; `Env::make_ref`) | `erly_symbols::Ref` has `Encode`/`Decode` in `dreamvm-nif` | Checked codec echo works; the lifetime/`Copy`/`Deref<Term>` handle, conversions, and `make_ref` remain with section 5. |
 | `MapIterator` (`rustler/src/types/map.rs:281-345`; double-ended, paired forward/reverse cursors) | Shim-local eager pair snapshot over sorted-map and HAMT views | **Supported for normal calls.** The iterator preserves stable forward/reverse cursor laws within each instance and yields each pair once under mixed traversal. Construction is O(map size). Upstream does not promise a portable map pair order, so cross-runtime source and the differential corpus keep results independent of visitation order. |
 | `Binary::make_subbinary` (`rustler/src/types/binary.rs:391-419`) | rooted call-arena bytes; no offset-sharing ordinary binary yet | **Partial.** Content, checked bounds, and `badarg` match; DREAM copies the selected bytes. The large-parent three-leg probe observes stock `{128,1048576,128}` versus DREAM `{128,128,128}` for byte size, referenced size, and copied referenced size. B-2 owns shared-window completion. The unchecked unsafe variant is absent under ADR 0009. |
 | `OwnedBinary` mutation (`rustler/src/types/binary.rs:107-267`) | shim-owned growable buffer | The safe method and standard-trait surface is supported as itemized above. |
 | `NewBinary<'a>` (`rustler/src/types/binary.rs:478-532`; write-in-place then freeze) | call-branded owned bytes plus the normal term arena | **Supported for normal calls.** Root/module paths, slices/deref, consuming `Binary`/`Term` conversion, mutation, zero length, lifetime, and non-codec traits are checked. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; those representation details are not portable promises. |
-| `Term::decode_as_binary` / `Binary::from_iolist` (`rustler/src/term.rs:82-101`, `rustler/src/types/binary.rs:348-370`) | DREAM's iodata decoder plus call arena | **Supported**, including flattened byte inspection with original-iolist re-encoding. |
+| `Term::decode_as_binary` / `Binary::from_iolist` (`rustler/src/term.rs:82-101`, `rustler/src/types/binary.rs:348-371`) | DREAM's iodata decoder plus call arena | **Supported**, including Rustler 0.37.4's flattened-binary term/encoding behavior. |
 | `BigInt` (`rustler/src/types/big_int.rs`, `big_integer` feature) | `Term::bigint`; `num_bigint` is already in-tree (`dreamvm-nif` uses it for u64/i128 encoding) | **Supported** for the checked feature-enabled `types::BigInt` argument/return path and root alias; module topology is present. |
 | `path`, `truthy`, `ErlOption` (`rustler/src/types/{path,truthy,erlang_option}.rs`) | Rustler-local codec helpers | **Supported** with exact wire semantics and differential cases. |
 | `serde` integration (`rustler/src/serde/`, `serde` feature) | -- | Partial/design-gated as an `Encoder`/`Decoder` consumer after section 5. |
@@ -645,7 +648,7 @@ certification and migration item, not an implementation step.
 
 1. **Immediate correctness and census (landed):** dirty scheduling composes
    with the fallible-return fold, the public macro grammar rejects unsupported
-   options instead of swallowing them, and the Rustler 0.37 matrix and
+   options instead of swallowing them, and the Rustler 0.37.4 matrix and
    same-source oracle cover the resulting behavior.
 2. **The safe call arena and semantic codec layer (landed)** (section 5): the bounded
    public `Term<'call>` handle, `Env` lowering, lifetime-independent promotion,

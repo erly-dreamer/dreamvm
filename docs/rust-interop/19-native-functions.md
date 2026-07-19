@@ -6,7 +6,7 @@ Elixir, or Gleam. Choose one of two authoring doors:
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
 | DREAM-native | You control the Rust source and want DREAM's typed codec, resources, call context, and scheduling choices | `dreamvm-native` |
-| Rustler compatibility | You already have a high-level Rustler 0.37 crate and its source stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
+| Rustler compatibility | You already have a high-level Rustler 0.37.4 crate and its source stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
 
 Both doors compile the Rust crate into the application executable. DREAM does
 not dynamically load its `.so`.
@@ -127,7 +127,7 @@ It does not make blocking or waiting safe inside a normal BIF. See
 
 ## Door B: keep supported Rustler source
 
-Rustler calls a native function a NIF. For a high-level Rustler 0.37 crate, set
+Rustler calls a native function a NIF. For a high-level Rustler 0.37.4 crate, set
 `rustler_shim = true` on its native crate entry:
 
 ```toml
@@ -199,7 +199,7 @@ one VM it follows BEAM code versions:
 - the first direct call from a pending or current version returns `ok`;
 - a second call from the same version returns `{error, {reload, Text}}`;
 - a replacement of an already-loaded version returns
-  `{error, {upgrade, Text}}`, because the supported Rustler 0.37 entry has no
+  `{error, {upgrade, Text}}`, because the supported Rustler 0.37.4 entry has no
   upgrade callback;
 - a call from old code returns `{error, {old_code, Text}}`; and
 - calling through `apply/3` returns `{error, {bad_lib, Text}}`, because OTP
@@ -302,7 +302,7 @@ fn sum_map_values(iterator: MapIterator<'_>) -> rustler::NifResult<i64> {
 `Term<'call>`. The iterator implements `DoubleEndedIterator`, so `next()` and
 `next_back()` can be mixed; they meet in the middle without returning a pair
 twice. The root path above and `rustler::types::map::MapIterator` both match
-Rustler 0.37.
+Rustler 0.37.4.
 
 Neither OTP nor Rustler defines map iteration order. One map instance keeps a
 stable order for its call environment, and reverse traversal mirrors that
@@ -406,7 +406,7 @@ Choose the derive by the value BEAM code already uses:
 module attribute omits the `Elixir.` prefix; Rustler adds it. Use
 `#[rustler(encode)]` or `#[rustler(decode)]` when the Rust type needs only one
 direction. Generic values and term-bounded borrows receive the same generated
-bounds as Rustler 0.37.
+bounds as Rustler 0.37.4.
 
 An exception derive describes a value; returning it encodes an exception
 struct and does not raise by itself. Its decoder follows Rustler's asymmetric
@@ -466,7 +466,8 @@ The current subset includes:
 - safe Rustler root and `types` aliases/module paths for the shipped surface,
   including `env::Env`, `error::Error`, `return::Return`, and feature-enabled
   `types::BigInt`; the historical empty `derive` Cargo feature is accepted;
-  and
+  the 0.37.4 default/NIF-version chain and `serde` spelling resolve exactly as
+  compatibility/minimum markers rather than C-ABI selectors; and
 - a bounded `Env<'call>` surface for `rustler::schedule::consume_timeslice`,
   caller pid/liveness, Latin-1 atom creation and existing-only lookup, atom
   text conversion, and `error_tuple`, plus `SchedulerFlags` at the crate root
@@ -573,15 +574,26 @@ treat this as value-preserving call scoping rather than an unconditional
 zero-copy promise.
 
 Three compatibility details matter when code observes representation rather
-than value. A `Binary` made from iodata exposes flattened bytes to Rust, but
-encoding that `Binary` reproduces the original iolist term, just as Rustler
-does. Map helpers use exact BEAM keys and reject duplicate keys at construction;
+than value. Rustler 0.37.4 changed a `Binary` made from iodata so converting or
+encoding it produces the flattened binary term, not the original iolist;
+DREAM follows that release-specific contract. Map helpers use exact BEAM keys
+and reject duplicate keys at construction;
 decoding into a custom `HashMap<K, V>` can still collapse distinct BEAM keys
 that decode to the same `K`, with a non-portable last-visited winner. Finally,
 `Term`'s `Debug` and Rust hash values are diagnostics rather than cross-runtime
 formats. DREAM exact-tiebreaks its ordering where ERTS comparison considers,
 for example, integer `1` and float `1.0` tied, preserving Rust's `Eq`/`Ord`
 contract.
+
+The shim's Cargo package and stock oracle are pinned to Rustler 0.37.4.
+`big_integer` gates both the optional dependency and `BigInt` exports;
+`default` and `nif_version_2_14` through `nif_version_2_17` preserve upstream's
+feature chain; and `serde` enables its optional dependency while the
+high-level `rustler::serde` module remains unfinished. These NIF-version names
+record source compatibility and a minimum capability level on DREAM; they do
+not select a C ABI. Rustler's `allocator` feature is intentionally unavailable
+because it installs an ERTS-backed global allocator. Keep Rust's allocator or
+use a DREAM-native ownership design instead.
 
 One checked binary helper remains representation-partial.
 `Binary::make_subbinary` returns the right bytes and `badarg` bounds behavior,

@@ -790,6 +790,16 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         .iter()
         .find(|package| package.name.as_str() == "test-facade-consumer")
         .ok_or_else(|| "external consumers must include test-facade-consumer".to_owned())?;
+    let rustler_default = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "rustler-feature-default")
+        .ok_or_else(|| "external consumers must include rustler-feature-default".to_owned())?;
+    let rustler_requester = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "rustler-feature-requester")
+        .ok_or_else(|| "external consumers must include rustler-feature-requester".to_owned())?;
 
     let dependencies = |package: &cargo_metadata::Package| {
         package
@@ -891,6 +901,159 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     if test_facade_dependencies != expected_test_facade {
         return Err(format!(
             "test facade consumer must depend only on dreamvm-test; found {test_facade_dependencies:?}"
+        ));
+    }
+
+    let rustler_only = HashSet::from([("rustler".to_owned(), DependencyKind::Normal)]);
+    for (label, package) in [
+        ("Rustler default-feature fixture", rustler_default),
+        ("Rustler explicit-feature fixture", rustler_requester),
+    ] {
+        let found = dependencies(package);
+        if found != rustler_only {
+            return Err(format!(
+                "{label} must depend only on rustler; found {found:?}"
+            ));
+        }
+    }
+
+    let rustler_default_dependency = rustler_default
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "rustler")
+        .ok_or_else(|| "Rustler default-feature fixture must depend on rustler".to_owned())?;
+    if !rustler_default_dependency.uses_default_features
+        || !rustler_default_dependency.features.is_empty()
+    {
+        return Err(format!(
+            "Rustler default-feature fixture must request only defaults; default_features={}, features={:?}",
+            rustler_default_dependency.uses_default_features, rustler_default_dependency.features
+        ));
+    }
+
+    let rustler_explicit_dependency = rustler_requester
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "rustler")
+        .ok_or_else(|| "Rustler explicit-feature fixture must depend on rustler".to_owned())?;
+    let requested_rustler_features = rustler_explicit_dependency
+        .features
+        .iter()
+        .map(ToString::to_string)
+        .collect::<HashSet<_>>();
+    let expected_rustler_request = HashSet::from([
+        "big_integer".to_owned(),
+        "derive".to_owned(),
+        "nif_version_2_17".to_owned(),
+        "serde".to_owned(),
+    ]);
+    if rustler_explicit_dependency.uses_default_features
+        || requested_rustler_features != expected_rustler_request
+    {
+        return Err(format!(
+            "Rustler explicit-feature fixture must disable defaults and request the safe 0.37.4 feature set; default_features={}, features={:?}",
+            rustler_explicit_dependency.uses_default_features, rustler_explicit_dependency.features
+        ));
+    }
+
+    let feature_graph = MetadataCommand::new()
+        .manifest_path(&manifest)
+        .exec()
+        .map_err(|error| format!("could not resolve external consumer feature graph: {error}"))?;
+    let rustler_package = feature_graph
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "rustler")
+        .ok_or_else(|| "external consumer graph must include the Rustler shim".to_owned())?;
+    if rustler_package.version.to_string() != "0.37.4" {
+        return Err(format!(
+            "external consumer graph must resolve the Rustler 0.37.4 shim; found {}",
+            rustler_package.version
+        ));
+    }
+    let declared_rustler_features = rustler_package
+        .features
+        .iter()
+        .map(|(feature, edges)| {
+            (
+                feature.to_string(),
+                edges
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<HashSet<_>>(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let expected_declared_rustler_features = HashMap::from([
+        (
+            "big_integer".to_owned(),
+            HashSet::from(["dep:num-bigint".to_owned()]),
+        ),
+        (
+            "default".to_owned(),
+            HashSet::from(["nif_version_2_15".to_owned()]),
+        ),
+        ("derive".to_owned(), HashSet::new()),
+        ("nif_version_2_14".to_owned(), HashSet::new()),
+        (
+            "nif_version_2_15".to_owned(),
+            HashSet::from(["nif_version_2_14".to_owned()]),
+        ),
+        (
+            "nif_version_2_16".to_owned(),
+            HashSet::from(["nif_version_2_15".to_owned()]),
+        ),
+        (
+            "nif_version_2_17".to_owned(),
+            HashSet::from(["nif_version_2_16".to_owned()]),
+        ),
+        ("serde".to_owned(), HashSet::from(["dep:serde".to_owned()])),
+    ]);
+    if declared_rustler_features != expected_declared_rustler_features {
+        return Err(format!(
+            "Rustler 0.37.4 must declare exactly the safe feature graph: found {declared_rustler_features:?}, expected {expected_declared_rustler_features:?}"
+        ));
+    }
+    let optional_rustler_dependencies = rustler_package
+        .dependencies
+        .iter()
+        .filter(|dependency| dependency.kind == DependencyKind::Normal && dependency.optional)
+        .map(|dependency| (dependency.name.to_string(), dependency.req.to_string()))
+        .collect::<HashSet<_>>();
+    let expected_optional_rustler_dependencies = HashSet::from([
+        ("num-bigint".to_owned(), "^0.4".to_owned()),
+        ("serde".to_owned(), "^1".to_owned()),
+    ]);
+    if optional_rustler_dependencies != expected_optional_rustler_dependencies {
+        return Err(format!(
+            "Rustler 0.37.4 must declare exactly its two safe optional dependencies: found {optional_rustler_dependencies:?}, expected {expected_optional_rustler_dependencies:?}"
+        ));
+    }
+    let rustler_node = feature_graph
+        .resolve
+        .as_ref()
+        .into_iter()
+        .flat_map(|resolve| &resolve.nodes)
+        .find(|node| node.id == rustler_package.id)
+        .ok_or_else(|| "external consumer graph must resolve a Rustler feature node".to_owned())?;
+    let unified_rustler_features = rustler_node
+        .features
+        .iter()
+        .map(ToString::to_string)
+        .collect::<HashSet<_>>();
+    let expected_unified_rustler_features = HashSet::from([
+        "big_integer".to_owned(),
+        "default".to_owned(),
+        "derive".to_owned(),
+        "nif_version_2_14".to_owned(),
+        "nif_version_2_15".to_owned(),
+        "nif_version_2_16".to_owned(),
+        "nif_version_2_17".to_owned(),
+        "serde".to_owned(),
+    ]);
+    if unified_rustler_features != expected_unified_rustler_features {
+        return Err(format!(
+            "Rustler 0.37.4 features did not unify through the exact safe chain: found {unified_rustler_features:?}, expected {expected_unified_rustler_features:?}"
         ));
     }
 

@@ -233,7 +233,7 @@ normal module-loading behavior, but arbitrary Rust or BEAM process stacks are
 not transparently migrated between nodes.
 
 DREAM does not load the general C NIF ABI or dynamic NIF shared libraries. A
-high-level Rustler 0.37 crate that stays within DREAM's supported compatibility
+high-level Rustler 0.37.4 crate that stays within DREAM's supported compatibility
 subset can instead be linked into the application executable through the
 Rustler shim, often without changing its Rust source. Unsupported Rustler
 surfaces currently need a DREAM-native port. Raw C NIFs and designs built

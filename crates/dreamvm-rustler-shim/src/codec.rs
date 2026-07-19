@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 
 use num_traits::ToPrimitive;
 
+#[cfg(feature = "big_integer")]
+use crate::BigInt;
 use crate::types::Truthy;
-use crate::{Atom, BigInt, Binary, Env, ErlOption, Error, LocalPid, NifResult, Reference, Term};
+use crate::{Atom, Binary, Env, ErlOption, Error, LocalPid, NifResult, Reference, Term};
+use dreamvm_nif::BigInt as TermBigInt;
 use dreamvm_term::{ReprView, Term as RawTerm};
 
 /// Encode a Rust value into a term owned by `env`.
@@ -284,7 +287,7 @@ macro_rules! impl_base_integer {
         impl Encoder for $ty {
             #[inline]
             fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-                root(env, RawTerm::bigint(BigInt::from(*self)))
+                root(env, RawTerm::bigint(TermBigInt::from(*self)))
             }
         }
 
@@ -598,6 +601,7 @@ impl<'a> Decoder<'a> for Reference {
     }
 }
 
+#[cfg(feature = "big_integer")]
 impl Encoder for BigInt {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
@@ -605,6 +609,7 @@ impl Encoder for BigInt {
     }
 }
 
+#[cfg(feature = "big_integer")]
 impl<'a> Decoder<'a> for BigInt {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         match term.raw().view() {
@@ -640,6 +645,48 @@ mod tests {
                     timeslice: capability,
                     registration: None,
                     process: None,
+                    scope: Some(scope),
+                    call_id: PhantomData,
+                })
+            },
+        )
+        .body
+    }
+
+    struct TestProcess;
+
+    static TEST_PROCESS: TestProcess = TestProcess;
+
+    impl crate::ProcessCapability for TestProcess {
+        fn pid(&self) -> erly_symbols::Pid {
+            panic!("the codec test process does not expose a caller pid")
+        }
+
+        fn intern_atom_latin1(&self, _bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+            panic!("the codec test process does not expose atom interning")
+        }
+
+        fn existing_atom_latin1(&self, _bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            panic!("the codec test process does not expose atom lookup")
+        }
+
+        fn canonical_local_pid(&self, pid: &erly_symbols::Pid) -> Option<erly_symbols::Pid> {
+            Some(pid.clone())
+        }
+
+        fn is_process_alive(&self, _pid: &erly_symbols::Pid) -> bool {
+            panic!("the codec test process does not expose liveness")
+        }
+    }
+
+    fn with_process_env<R>(body: impl for<'a> FnOnce(Env<'a>) -> R) -> R {
+        crate::call_arena::with_call_scope_and::<_, RawTerm, _>(
+            &TestTimeslice,
+            |capability, scope, _| {
+                body(Env {
+                    timeslice: capability,
+                    registration: None,
+                    process: Some(&TEST_PROCESS),
                     scope: Some(scope),
                     call_id: PhantomData,
                 })
@@ -727,7 +774,7 @@ mod tests {
             assert_eq!(root(env, RawTerm::int(256)).decode::<i8>().expect_ok(), 0);
             assert_eq!(root(env, RawTerm::int(256)).decode::<u8>().expect_ok(), 0);
             assert!(matches!(
-                root(env, RawTerm::bigint(BigInt::from(i64::MAX) + 1)).decode::<i32>(),
+                root(env, RawTerm::bigint(TermBigInt::from(i64::MAX) + 1)).decode::<i32>(),
                 Err(Error::BadArg)
             ));
             assert_eq!(
@@ -749,7 +796,7 @@ mod tests {
                 42.0
             );
             assert!(matches!(
-                root(env, RawTerm::bigint(BigInt::from(i64::MAX) + 1)).decode::<f64>(),
+                root(env, RawTerm::bigint(TermBigInt::from(i64::MAX) + 1)).decode::<f64>(),
                 Err(Error::BadArg)
             ));
             assert!(matches!(
@@ -825,8 +872,8 @@ mod tests {
     }
 
     #[test]
-    fn rustler_wrapper_and_bigint_codecs_round_trip() {
-        with_env(|env| {
+    fn rustler_wrapper_codecs_round_trip() {
+        with_process_env(|env| {
             let atom = Atom::from_name("ready").unwrap();
             assert_eq!(atom.encode(env).decode::<Atom>().expect_ok(), atom);
 
@@ -850,7 +897,13 @@ mod tests {
                 reference.encode(env).decode::<Reference>().expect_ok(),
                 reference
             );
+        });
+    }
 
+    #[cfg(feature = "big_integer")]
+    #[test]
+    fn feature_gated_bigint_codec_round_trips() {
+        with_env(|env| {
             let big = BigInt::from(u128::MAX);
             assert_eq!(big.encode(env).decode::<BigInt>().expect_ok(), big);
         });
@@ -1208,11 +1261,13 @@ mod tests {
             );
             let flattened = Binary::from_iolist(iolist).expect_ok();
             assert_eq!(flattened.as_slice(), b"abcde");
-            assert_eq!(flattened.to_term(env).raw(), iolist.raw());
+            let flattened_term = RawTerm::binary(b"abcde".to_vec());
+            assert_eq!(flattened.to_term(env).raw(), &flattened_term);
+            assert_eq!(Term::from(flattened).raw(), &flattened_term);
             assert_eq!(iolist.decode_as_binary().expect_ok().as_slice(), b"abcde");
             assert_eq!(
                 iolist.decode_as_binary().expect_ok().to_term(env).raw(),
-                iolist.raw()
+                &flattened_term
             );
             assert!(matches!(iolist.into_binary(), Err(Error::BadArg)));
             let owned = flattened.to_owned().unwrap();

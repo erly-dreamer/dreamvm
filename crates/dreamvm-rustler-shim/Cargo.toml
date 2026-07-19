@@ -4,8 +4,8 @@ name = "rustler"
 # version. A Cargo `[patch.crates-io] rustler = { path = <shim> }` only binds
 # when the shim satisfies the consuming crate's `rustler = "..."` requirement,
 # so a drop-in shim must claim a Rustler-compatible version. Bump this together
-# with the Rustler release the type surface tracks (currently 0.37.x).
-version = "0.37.0"
+# with the exact Rustler release the type surface tracks.
+version = "0.37.4"
 edition.workspace = true
 publish = false
 license.workspace = true
@@ -30,6 +30,8 @@ tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-traits = { workspace = true }
+num-bigint = { version = "0.4", optional = true }
+serde = { version = "1", optional = true }
 
 # The smoke test uses this crate's own `#[nif]`/`init!`. Because it is this
 # crate's own integration test, `#[bif]`'s facade rewrite resolves the crate as
@@ -47,15 +49,26 @@ tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
-# Rustler gates `BigInt` behind `big_integer`. The shim always provides it
-# (the codec is unconditional in `dreamvm-nif`); the feature is declared so a
-# consumer's `rustler = { features = ["big_integer"] }` resolves through the
-# `[patch]`.
+# These safe source-compatibility spellings and their chaining exactly match
+# Rustler 0.37.4. The NIF-version features are minimum/capability markers for
+# source resolution on DREAM; they do not select a C ABI. `serde` admits the
+# upstream spelling and dependency now, while its high-level module remains a
+# separately tracked implementation slice.
 [features]
-big_integer = []
+big_integer = ["dep:num-bigint"]
+default = ["nif_version_2_15"]
 # Upstream Rustler accepts this historical feature spelling. Its derives are
 # available unconditionally in both Rustler 0.37 and the DREAM shim.
 derive = []
+nif_version_2_14 = []
+nif_version_2_15 = ["nif_version_2_14"]
+nif_version_2_16 = ["nif_version_2_15"]
+nif_version_2_17 = ["nif_version_2_16"]
+serde = ["dep:serde"]
+
+# Do not declare upstream's `allocator` feature: it installs an ERTS-backed
+# global allocator, which DREAM permanently declines rather than accepting as
+# an empty compatibility marker.
 
 [lints]
 workspace = true

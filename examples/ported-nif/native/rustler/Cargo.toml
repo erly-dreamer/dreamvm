@@ -4,7 +4,7 @@
 name = "ported-nif-rustler"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 publish = false
 
 # `cdylib` is the stock-BEAM NIF `.so`; `rlib` lets DREAM link the SAME crate
@@ -16,4 +16,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # `big_integer` enables Rustler's `BigInt`; the DREAM shim declares the same
 # feature so this resolves through the build's `[patch] rustler = <shim>`.
-rustler = { version = "=0.37.0", features = ["big_integer"] }
+rustler = { version = "=0.37.4", features = ["big_integer"] }

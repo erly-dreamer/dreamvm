@@ -563,10 +563,13 @@ pub mod schedule {
     }
 }
 
-/// An arbitrary-precision integer -- Rustler's `BigInt` (the `big_integer`
-/// feature). Re-exported from `dreamvm-nif`, which already gives `num_bigint`
-/// `Encode`/`Decode`, so a `BigInt` NIF argument or return works unchanged.
-pub use dreamvm_nif::BigInt;
+/// An arbitrary-precision integer -- Rustler's feature-gated `BigInt`.
+///
+/// As in Rustler 0.37.4, both this root alias and [`types::BigInt`] exist only
+/// when the `big_integer` Cargo feature enables the optional `num-bigint`
+/// dependency.
+#[cfg(feature = "big_integer")]
+pub use num_bigint::BigInt;
 
 /// A local process identifier -- Rustler's `LocalPid`.
 ///
@@ -802,11 +805,11 @@ impl DerefMut for NewBinary<'_> {
 /// A borrowed BEAM binary -- Rustler's `Binary<'a>`.
 ///
 /// A directly decoded binary aliases its call-scoped term backing. An iolist
-/// is flattened into separately rooted call-scoped bytes for inspection while
-/// retaining the original iolist term, matching Rustler: [`to_term`](Self::to_term)
-/// and normal encoding reproduce that original shape. This type dereferences
-/// to `[u8]`, so `binary.iter()`, `binary.len()`, indexing, and slice methods
-/// work unchanged.
+/// is flattened into a separately rooted binary term, matching Rustler 0.37.4:
+/// [`to_term`](Self::to_term), [`From<Binary> for Term`](Term), and normal
+/// encoding all produce that flattened binary. This type dereferences to
+/// `[u8]`, so `binary.iter()`, `binary.len()`, indexing, and slice methods work
+/// unchanged.
 #[derive(Clone, Copy)]
 pub struct Binary<'a> {
     bytes: &'a [u8],
@@ -845,14 +848,11 @@ impl<'a> Binary<'a> {
             dreamvm_nif::TermRef::new(term.raw()),
         )
         .map_err(|_| Error::BadArg)?;
-        let flattened = Term::from_raw(term.get_env(), RawTerm::binary(iodata.into_vec()));
-        let bytes = flattened
+        let term = Term::from_raw(term.get_env(), RawTerm::binary(iodata.into_vec()));
+        let bytes = term
             .raw()
             .as_binary()
             .expect("a freshly rooted flattened iolist is a binary");
-        // Rustler's Binary keeps `term` as the original iolist even though its
-        // inspected byte pointer addresses the flattened temporary binary.
-        // `Encoder`/`to_term` therefore reproduce the original iolist shape.
         Ok(Binary { bytes, term })
     }
 
@@ -888,6 +888,13 @@ impl<'a> Binary<'a> {
             .ok_or(Error::BadArg)?;
         let term = Term::from_raw(self.term.get_env(), RawTerm::binary(bytes.to_vec()));
         Binary::from_term(term)
+    }
+}
+
+impl<'a> From<Binary<'a>> for Term<'a> {
+    #[inline]
+    fn from(binary: Binary<'a>) -> Self {
+        binary.term
     }
 }
 
@@ -1922,6 +1929,7 @@ mod tests {
         assert!(dirty.is_err());
     }
 
+    #[cfg(feature = "big_integer")]
     #[test]
     fn bigint_round_trips_through_the_codec() {
         let value = BigInt::from(12_345_678_901_234_567_890_u128) * BigInt::from(1_000_000_u64);

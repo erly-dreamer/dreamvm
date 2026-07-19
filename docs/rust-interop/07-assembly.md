@@ -472,7 +472,7 @@ crates = [
 be empty or repeated. The manifest hash reported by `dreamvm:build_info/0`
 distinguishes artifacts assembled with different feature selections.
 
-To link a high-level Rustler 0.37 crate that stays within DREAM's supported
+To link a high-level Rustler 0.37.4 crate that stays within DREAM's supported
 compatibility subset, set `rustler_shim = true` on that crate entry:
 
 ```toml
