@@ -1,8 +1,11 @@
 //! Rustler-compatible authoring macros that lower to DREAM's `#[bif]`.
 //!
 //! These are the macro half of the `rustler` compatibility shim: `#[nif]`
-//! rewrites a Rustler NIF into a `#[bif]`, and `init!` binds the BEAM module
-//! once at the crate root. Both emit ordinary DREAM constructs -- ADR 0003
+//! rewrites a Rustler NIF into a `#[bif]`, `init!` binds the BEAM module once
+//! at the crate root, and Rustler's product derives generate ordinary
+//! [`Encoder`](https://docs.rs/rustler/0.37/rustler/trait.Encoder.html) and
+//! [`Decoder`](https://docs.rs/rustler/0.37/rustler/trait.Decoder.html)
+//! implementations. They emit ordinary DREAM constructs -- ADR 0003
 //! keeps `#[bif]` as the canonical BIF surface; this is a pre-processor wearing
 //! Rustler's names so an unmodified Rustler source file compiles on DREAM.
 //!
@@ -12,6 +15,13 @@
 //! const-path `module = crate::__DREAM_RUSTLER_MODULE` form.
 
 extern crate proc_macro;
+
+mod context;
+mod encode_decode_templates;
+mod ex_struct;
+mod map;
+mod record;
+mod tuple;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -29,6 +39,14 @@ use syn::{
 /// The crate-root const `init!` defines and `#[nif]` reads. A single value per
 /// crate (one Rustler module per crate), so the module binds once.
 const MODULE_CONST: &str = "__DREAM_RUSTLER_MODULE";
+
+#[derive(Debug)]
+enum RustlerAttr {
+    Encode,
+    Decode,
+    Module(String),
+    Tag(String),
+}
 
 /// `#[rustler::nif]` -- lower a Rustler NIF to a DREAM `#[bif]`.
 ///
@@ -49,6 +67,51 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// Derive Rustler's atom-keyed map codec for a named or unit struct.
+#[proc_macro_derive(NifMap, attributes(rustler))]
+pub fn nif_map(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    map::transcoder_decorator(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's fixed-arity tuple codec for a struct.
+#[proc_macro_derive(NifTuple, attributes(rustler))]
+pub fn nif_tuple(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    tuple::transcoder_decorator(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's tagged record codec for a struct.
+#[proc_macro_derive(NifRecord, attributes(tag, rustler))]
+pub fn nif_record(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    record::transcoder_decorator(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's Elixir struct codec for a named or unit struct.
+#[proc_macro_derive(NifStruct, attributes(module, rustler))]
+pub fn nif_struct(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    ex_struct::transcoder_decorator(&ast, false)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive Rustler's Elixir exception-struct codec for a named or unit struct.
+#[proc_macro_derive(NifException, attributes(module, rustler))]
+pub fn nif_exception(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    ex_struct::transcoder_decorator(&ast, true)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream2> {

@@ -1,0 +1,7 @@
+error: NifException requires `#[module = "Module.Name"]`
+ --> tests/ui/derive/missing_exception_module.rs:2:1
+  |
+2 | / struct MissingModule {
+3 | |     message: String,
+4 | | }
+  | |_^

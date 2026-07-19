@@ -1,0 +1,5 @@
+error: `#[module]` requires a string literal
+ --> tests/ui/derive/malformed_module.rs:2:12
+  |
+2 | #[module = 42]
+  |            ^^

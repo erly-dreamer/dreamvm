@@ -1,0 +1,5 @@
+error: NifMap requires named fields or a unit struct
+ --> tests/ui/derive/invalid_map_fields.rs:2:15
+  |
+2 | struct Invalid(i64);
+  |               ^^^^^

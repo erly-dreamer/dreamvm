@@ -1,0 +1,5 @@
+error: unsupported Rustler derive option; expected `encode` or `decode`
+ --> tests/ui/derive/unknown_option.rs:2:11
+  |
+2 | #[rustler(rename_all = "snake_case")]
+  |           ^^^^^^^^^^

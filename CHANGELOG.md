@@ -25,6 +25,11 @@ maps, ranges, paths, truthiness, Erlang-style options, safe binary ownership
 and iodata conversion, term inspection, and list/tuple/map helpers. The
 three-leg stock-BEAM/shim/native oracle pins exact map duplicate behavior and
 Rustler's original-iolist re-encoding rule.
+Rustler's `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and `NifException`
+derives now keep their upstream product shapes, directional selection, generic
+and borrowed bounds, field errors, and exception-marker asymmetry. Invalid
+derive declarations receive stable diagnostics, and unknown options are never
+silently swallowed.
 
 ## [0.7.0] -- 2026-07-11
 

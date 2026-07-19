@@ -1,0 +1,5 @@
+error: `#[tag]` requires a string literal
+ --> tests/ui/derive/malformed_tag.rs:2:9
+  |
+2 | #[tag = 42]
+  |         ^^

@@ -1,0 +1,7 @@
+error: NifMap can only be derived for a struct
+ --> tests/ui/derive/invalid_map_target.rs:2:1
+  |
+2 | / enum Invalid {
+3 | |     Value,
+4 | | }
+  | |_^

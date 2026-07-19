@@ -1,0 +1,7 @@
+error: NifRecord requires `#[tag = "record_name"]`
+ --> tests/ui/derive/missing_record_tag.rs:2:1
+  |
+2 | / struct MissingTag {
+3 | |     value: i64,
+4 | | }
+  | |_^

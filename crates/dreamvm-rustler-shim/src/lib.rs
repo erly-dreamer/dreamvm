@@ -27,6 +27,8 @@
 //! local-pid, reference, [`types::Truthy`], and [`ErlOption`] values; safe
 //! list, tuple, map, binary, iodata, and term-inspection helpers; [`Term`],
 //! [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal returns;
+//! product-shape derives [`NifMap`], [`NifTuple`], [`NifRecord`],
+//! [`NifStruct`], and [`NifException`];
 //! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
 //! call-scoped [`Env`] operation,
 //! [`schedule::consume_timeslice`]. Each shim type documents its own
@@ -39,8 +41,8 @@
 //! dirty BIF can instead accept and cooperatively check a `CancelToken`.
 //!
 //! Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`, general
-//! `Env` term/message/reference operations, and Rustler's derive macros are
-//! not supported yet. They are unfinished compatibility work, not permanently
+//! `Env` term/message/reference operations, and Rustler's enum derives are not
+//! supported yet. They are unfinished compatibility work, not permanently
 //! declined surfaces. The normal-call arena supports the documented safe term
 //! helpers, but does not imply dirty-term support or other `Env` verbs.
 //!
@@ -66,7 +68,7 @@ use call_arena::{CallScope, RootHandle};
 use dreamvm_term::Term as RawTerm;
 
 pub use codec::{Decoder, Encoder};
-pub use dreamvm_rustler_macros::{init, nif};
+pub use dreamvm_rustler_macros::{NifException, NifMap, NifRecord, NifStruct, NifTuple, init, nif};
 pub use dynamic::TermType;
 pub use types::{ErlOption, ListIterator};
 
@@ -706,7 +708,7 @@ impl dreamvm_nif::Encode for OwnedBinary {
 /// Source that moves an atom into two positions needs a `.clone()`. The common
 /// case -- calling an `atoms!` accessor at each use site -- is unaffected, since
 /// each call returns a fresh value.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Atom(erly_symbols::Atom);
 
 impl Atom {
@@ -726,6 +728,20 @@ impl Atom {
     #[inline]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// Inspect `term` as an atom.
+    #[inline]
+    pub fn from_term(term: Term<'_>) -> NifResult<Self> {
+        Decoder::decode(term)
+    }
+}
+
+impl fmt::Debug for Atom {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rendered = String::new();
+        erly_symbols::push_atom_name(&mut rendered, self.as_str());
+        formatter.write_str(&rendered)
     }
 }
 

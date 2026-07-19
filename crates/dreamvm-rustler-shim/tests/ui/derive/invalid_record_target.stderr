@@ -1,0 +1,8 @@
+error: NifRecord can only be derived for a struct
+ --> tests/ui/derive/invalid_record_target.rs:2:1
+  |
+2 | / #[tag = "invalid"]
+3 | | enum Invalid {
+4 | |     Value,
+5 | | }
+  | |_^

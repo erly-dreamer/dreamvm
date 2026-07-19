@@ -154,6 +154,66 @@ fn custom_codec(value: UserId) -> UserId {
     UserId(value.0 + 1)
 }
 
+// Product-shape derives use the same source and BEAM representation on stock
+// Rustler and DREAM's shim. The borrowed map also exercises the derive
+// template's lifetime equality; the exception decoder deliberately accepts a
+// matching struct map without requiring the `__exception__` marker that its
+// encoder adds.
+#[derive(rustler::NifMap)]
+struct ProductMap<'a> {
+    count: i64,
+    label: &'a str,
+}
+
+#[derive(rustler::NifTuple)]
+struct ProductTuple(i64, String);
+
+#[derive(rustler::NifRecord)]
+#[tag = "product_record"]
+struct ProductRecord {
+    count: i64,
+    label: String,
+}
+
+#[derive(rustler::NifStruct)]
+#[module = "PortedNif.DerivedStruct"]
+struct ProductStruct {
+    count: i64,
+    label: String,
+}
+
+#[derive(rustler::NifException)]
+#[module = "PortedNif.DerivedException"]
+struct ProductException {
+    message: String,
+    code: i64,
+}
+
+#[rustler::nif]
+fn derived_map_echo(value: ProductMap<'_>) -> ProductMap<'_> {
+    value
+}
+
+#[rustler::nif]
+fn derived_tuple_echo(value: ProductTuple) -> ProductTuple {
+    value
+}
+
+#[rustler::nif]
+fn derived_record_echo(value: ProductRecord) -> ProductRecord {
+    value
+}
+
+#[rustler::nif]
+fn derived_struct_echo(value: ProductStruct) -> ProductStruct {
+    value
+}
+
+#[rustler::nif]
+fn derived_exception_echo(value: ProductException) -> ProductException {
+    value
+}
+
 type TermResult<'call> = rustler::NifResult<rustler::Term<'call>>;
 
 #[rustler::nif]

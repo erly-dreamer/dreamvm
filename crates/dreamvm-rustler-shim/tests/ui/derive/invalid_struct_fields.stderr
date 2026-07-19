@@ -1,0 +1,5 @@
+error: NifStruct requires named fields or a unit struct
+ --> tests/ui/derive/invalid_struct_fields.rs:3:15
+  |
+3 | struct Invalid(i64);
+  |               ^^^^^

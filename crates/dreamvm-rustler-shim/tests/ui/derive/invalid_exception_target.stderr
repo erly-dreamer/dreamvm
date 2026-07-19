@@ -1,0 +1,8 @@
+error: NifException can only be derived for a struct
+ --> tests/ui/derive/invalid_exception_target.rs:2:1
+  |
+2 | / #[module = "Invalid"]
+3 | | enum Invalid {
+4 | |     Value,
+5 | | }
+  | |_^

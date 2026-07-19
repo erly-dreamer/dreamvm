@@ -32,6 +32,11 @@ register_nif_interception! {
         ECHO_REF_BIF,
         ECHO_TERM_BIF,
         CUSTOM_CODEC_BIF,
+        DERIVED_MAP_ECHO_BIF,
+        DERIVED_TUPLE_ECHO_BIF,
+        DERIVED_RECORD_ECHO_BIF,
+        DERIVED_STRUCT_ECHO_BIF,
+        DERIVED_EXCEPTION_ECHO_BIF,
         ALIAS_TERM_BIF,
         ERROR_BADARG_BIF,
         ERROR_ATOM_BIF,
@@ -207,6 +212,140 @@ fn echo_term(term: Term) -> Term {
 #[bif]
 fn custom_codec(value: i64) -> i64 {
     value + 1
+}
+
+fn derived_field_error(message: &str) -> Exception {
+    Exception::error(Term::binary(message.as_bytes().to_vec()))
+}
+
+fn derived_map_value(value: &Term, name: &str) -> Result<Term, Exception> {
+    map_text_field(value, name)
+        .cloned()
+        .ok_or_else(Exception::badarg)
+}
+
+fn derived_atom_map(fields: &[(&str, Term)]) -> Term {
+    Term::map_from_pairs(
+        fields
+            .iter()
+            .map(|(name, value)| (Term::atom(Atom::known(name)), value.clone()))
+            .collect(),
+    )
+}
+
+#[bif]
+fn derived_map_echo(value: Term) -> Result<Term, Exception> {
+    let count = derived_map_value(&value, "count")?;
+    if !matches!(count.view(), ReprView::Int(_)) {
+        return Err(derived_field_error("Could not decode field :count on %{}"));
+    }
+    let label = derived_map_value(&value, "label")?;
+    if !matches!(label.view(), ReprView::Binary(_)) {
+        return Err(derived_field_error("Could not decode field :label on %{}"));
+    }
+    Ok(derived_atom_map(&[("count", count), ("label", label)]))
+}
+
+#[bif]
+fn derived_tuple_echo(value: Term) -> Result<Term, Exception> {
+    let ReprView::Tuple(fields) = value.view() else {
+        return Err(Exception::badarg());
+    };
+    let [count, label] = fields else {
+        return Err(Exception::badarg());
+    };
+    if !matches!(count.view(), ReprView::Int(_)) {
+        return Err(derived_field_error(
+            "Could not decode field 0 on ProductTuple",
+        ));
+    }
+    if !matches!(label.view(), ReprView::Binary(_)) {
+        return Err(derived_field_error(
+            "Could not decode field 1 on ProductTuple",
+        ));
+    }
+    Ok(value)
+}
+
+#[bif]
+fn derived_record_echo(value: Term) -> Result<Term, Exception> {
+    let ReprView::Tuple(fields) = value.view() else {
+        return Err(derived_field_error(
+            "Invalid Record structure for ProductRecord",
+        ));
+    };
+    let [tag, count, label] = fields else {
+        return Err(Exception::error(Term::atom(atom("invalid_record"))));
+    };
+    if !matches!(tag.view(), ReprView::Atom(tag) if tag.atom().as_str() == "product_record") {
+        return Err(Exception::error(Term::atom(atom("invalid_record"))));
+    }
+    if !matches!(count.view(), ReprView::Int(_)) {
+        return Err(derived_field_error(
+            "Could not decode field count on Record ProductRecord",
+        ));
+    }
+    if !matches!(label.view(), ReprView::Binary(_)) {
+        return Err(derived_field_error(
+            "Could not decode field label on Record ProductRecord",
+        ));
+    }
+    Ok(value)
+}
+
+fn derived_struct_echo_impl(
+    value: Term,
+    module_name: &str,
+    type_name: &str,
+    fields: &[(&str, bool)],
+    exception: bool,
+) -> Result<Term, Exception> {
+    let module = derived_map_value(&value, "__struct__")?;
+    if !matches!(module.view(), ReprView::Atom(module) if module.atom().as_str() == module_name) {
+        return Err(Exception::error(Term::atom(atom("invalid_struct"))));
+    }
+
+    let mut output = vec![("__struct__", module)];
+    if exception {
+        output.push(("__exception__", Term::atom(atom("true"))));
+    }
+    for &(field, integer) in fields {
+        let field_value = derived_map_value(&value, field)?;
+        let valid = if integer {
+            matches!(field_value.view(), ReprView::Int(_))
+        } else {
+            matches!(field_value.view(), ReprView::Binary(_))
+        };
+        if !valid {
+            return Err(derived_field_error(&format!(
+                "Could not decode field :{field} on %{type_name}{{}}"
+            )));
+        }
+        output.push((field, field_value));
+    }
+    Ok(derived_atom_map(&output))
+}
+
+#[bif]
+fn derived_struct_echo(value: Term) -> Result<Term, Exception> {
+    derived_struct_echo_impl(
+        value,
+        "Elixir.PortedNif.DerivedStruct",
+        "ProductStruct",
+        &[("count", true), ("label", false)],
+        false,
+    )
+}
+
+#[bif]
+fn derived_exception_echo(value: Term) -> Result<Term, Exception> {
+    derived_struct_echo_impl(
+        value,
+        "Elixir.PortedNif.DerivedException",
+        "ProductException",
+        &[("message", false), ("code", true)],
+        true,
+    )
 }
 
 #[bif]

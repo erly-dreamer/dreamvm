@@ -28,8 +28,10 @@ Two crates, one substrate:
   `init!` binds the BEAM module once via a crate-root `__DREAM_RUSTLER_MODULE`
   const *and* registers a module-keyed `ModuleNifInterception` (below) so the
   wrapper's `-on_load` commits. This works because a Rustler crate is one module
-  per crate. ADR 0003 keeps `#[bif]` as *the* BIF surface -- these macros are a
-  pre-processor emitting ordinary `#[bif]`, wearing Rustler's names.
+  per crate. It also derives Rustler's five product codecs: maps, tuples,
+  records, Elixir structs, and Elixir exceptions. ADR 0003 keeps `#[bif]` as
+  *the* BIF surface -- these macros are a pre-processor emitting ordinary
+  `#[bif]` and codec impls, wearing Rustler's names.
 - `rustler` (this facade): re-exports the macros, the codec types, and a hidden
   `__private` module of runtime re-exports that `#[bif]`'s facade rewrite routes
   generated paths through (a Rustler crate depends only on `rustler`, never on
@@ -130,6 +132,16 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   and an improper list panics at Rustler's NIF panic boundary. Generated normal
   `#[nif]` argument and return conversion consumes these traits directly, so a
   bespoke application codec works without return-type spelling heuristics.
+- Product-shape derives: `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and
+  `NifException`, re-exported from the `rustler` root as upstream does.
+  Named/unit maps use atom keys; tuple and record derives also support tuple
+  structs; Elixir struct/exception derives require named fields or a unit
+  struct. `#[rustler(encode)]` and `#[rustler(decode)]` select one direction,
+  and generic/lifetime bounds follow Rustler 0.37's templates. Exceptions add
+  `__exception__: true` when encoded but, like upstream, decoding checks the
+  `__struct__` module and data fields rather than requiring that marker.
+  Unknown or malformed derive options are deliberately rejected instead of
+  reproducing upstream's swallowed-parser-error bug.
 - Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`/`Reference`;
   the safe binary/owned-binary surface; `TermType` and term predicates; list
   iteration/construction/length/cell/reverse/prepend; tuple get/make; exact
@@ -181,8 +193,9 @@ proof, not a forced mapping):
   needed by direct Term pass-through; term construction, `send`,
   `whereis_pid`, `binary_to_term`, `make_ref`, and the env-taking Atom
   constructors (`from_str`/`from_bytes`) still require their named designs.
-- Remaining generated/feature codec surfaces: derive-generated structs/enums
-  and feature-gated modules need exact implementations and differential cases.
+- Remaining generated/feature codec surfaces: the unit, tagged, and untagged
+  enum derives and feature-gated modules need exact implementations and
+  differential cases.
   The generated normal-NIF seam consumes ordinary codec implementations
   directly; DREAM's native codec remains unchanged.
 - Leaf types gated on an ownership design (roadmap 4 tail): `NewBinary`

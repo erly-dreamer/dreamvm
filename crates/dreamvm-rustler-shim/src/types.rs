@@ -5,7 +5,8 @@ use std::ops::{Deref, DerefMut};
 
 use dreamvm_term::{ReprView, Term as RawTerm};
 
-use crate::{Binary, Decoder, Encoder, Env, Error, NifResult, Term};
+pub use crate::{Atom, Decoder, Encoder};
+use crate::{Binary, Env, Error, NifResult, Term};
 
 /// Rustler's Erlang-style option, encoding absence as `undefined`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -396,6 +397,11 @@ impl<'a> Term<'a> {
 /// List-specific compatibility paths.
 pub mod list {
     pub use super::ListIterator;
+}
+
+/// Atom codec compatibility paths.
+pub mod atom {
+    pub use crate::Atom;
 }
 
 /// Map construction compatibility paths.

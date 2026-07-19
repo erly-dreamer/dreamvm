@@ -1,3 +1,13 @@
+defmodule PortedNif.DerivedStruct do
+  @moduledoc false
+  defstruct [:count, :label]
+end
+
+defmodule PortedNif.DerivedException do
+  @moduledoc false
+  defexception [:message, :code]
+end
+
 defmodule PortedNif do
   @moduledoc """
   A small corpus shared by the Rustler and DREAM-native implementations.
@@ -31,6 +41,15 @@ defmodule PortedNif do
     term_roundtrip: {%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail},
     custom_codec: 42,
     custom_badarg: {:error, :badarg},
+    derived_map: {2, "map", [:count, :label]},
+    derived_map_field_error: {:error, "Could not decode field :count on %{}"},
+    derived_tuple: {3, "tuple"},
+    derived_tuple_field_error: {:error, "Could not decode field 0 on ProductTuple"},
+    derived_record: {:product_record, 4, "record"},
+    derived_record_tag_error: {:error, :invalid_record},
+    derived_struct: {PortedNif.DerivedStruct, 5, "struct"},
+    derived_struct_module_error: {:error, :invalid_struct},
+    derived_exception: {PortedNif.DerivedException, true, "boom", 6},
     alias_term: {:aliased, [1, 2, 3]},
     error_badarg: {:error, :badarg},
     error_atom: :semantic_atom,
@@ -80,6 +99,17 @@ defmodule PortedNif do
 
   def corpus do
     ref = make_ref()
+    derived_map = Native.derived_map_echo(%{count: 2, label: "map", extra: :dropped})
+
+    derived_struct =
+      Native.derived_struct_echo(%PortedNif.DerivedStruct{count: 5, label: "struct"})
+
+    derived_exception =
+      Native.derived_exception_echo(%{
+        __struct__: PortedNif.DerivedException,
+        message: "boom",
+        code: 6
+      })
 
     [
       checksum_empty: Native.checksum(<<>>),
@@ -107,6 +137,24 @@ defmodule PortedNif do
       term_roundtrip: Native.echo_term({%{1 => [<<1, 2, 3>>, {:ok, 4}], 2 => []}, :tail}),
       custom_codec: Native.custom_codec(41),
       custom_badarg: capture_error(fn -> Native.custom_codec(:not_an_integer) end),
+      derived_map:
+        {derived_map.count, derived_map.label, derived_map |> Map.keys() |> Enum.sort()},
+      derived_map_field_error:
+        capture_error(fn -> Native.derived_map_echo(%{count: "two", label: "map"}) end),
+      derived_tuple: Native.derived_tuple_echo({3, "tuple"}),
+      derived_tuple_field_error:
+        capture_error(fn -> Native.derived_tuple_echo({"three", "tuple"}) end),
+      derived_record: Native.derived_record_echo({:product_record, 4, "record"}),
+      derived_record_tag_error:
+        capture_error(fn -> Native.derived_record_echo({:wrong_record, 4, "record"}) end),
+      derived_struct: {derived_struct.__struct__, derived_struct.count, derived_struct.label},
+      derived_struct_module_error:
+        capture_error(fn ->
+          Native.derived_struct_echo(%{__struct__: Date.Range, count: 5, label: "struct"})
+        end),
+      derived_exception:
+        {derived_exception.__struct__, derived_exception.__exception__, derived_exception.message,
+         derived_exception.code},
       alias_term: Native.alias_term({:aliased, [1, 2, 3]}),
       error_badarg: capture_error(fn -> Native.error_badarg() end),
       error_atom: Native.error_atom(),

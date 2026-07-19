@@ -220,6 +220,56 @@ The existing Elixir wrapper calls the function in the usual way:
   PortedNif.Native.echo_term({%{1 => [<<1, 2, 3>>]}, :tail})
 ```
 
+### Derive the BEAM shape of application data
+
+Rustler's product derives work unchanged when a Rust type should have a
+familiar BEAM-side shape. Start with `NifMap` when a plain atom-keyed map is
+enough:
+
+```rust
+#[derive(rustler::NifMap)]
+struct SearchOptions<'a> {
+    query: &'a str,
+    limit: i64,
+}
+
+#[rustler::nif]
+fn normalize(options: SearchOptions<'_>) -> SearchOptions<'_> {
+    options
+}
+```
+
+BEAM passes `%{query: "beam", limit: 10}`. The same derive-generated decoder
+and encoder run on stock Rustler and DREAM. Extra map keys are accepted during
+decode and are absent after the Rust value is encoded again.
+
+Choose the derive by the value BEAM code already uses:
+
+| Rust derive | BEAM value |
+| --- | --- |
+| `NifMap` | `%{field: value}` |
+| `NifTuple` | `{field1, field2}` |
+| `NifRecord` with `#[tag = "name"]` | `{:name, field1, field2}` |
+| `NifStruct` with `#[module = "MyApp.Value"]` | `%MyApp.Value{...}` |
+| `NifException` with `#[module = "MyApp.Error"]` | `%MyApp.Error{...}` with `__exception__: true` when encoded |
+
+`NifTuple` and `NifRecord` accept named, tuple, newtype, and unit structs.
+`NifMap`, `NifStruct`, and `NifException` accept named or unit structs. The
+module attribute omits the `Elixir.` prefix; Rustler adds it. Use
+`#[rustler(encode)]` or `#[rustler(decode)]` when the Rust type needs only one
+direction. Generic values and term-bounded borrows receive the same generated
+bounds as Rustler 0.37.
+
+An exception derive describes a value; returning it encodes an exception
+struct and does not raise by itself. Its decoder follows Rustler's asymmetric
+contract: it checks `__struct__` and the declared fields but does not require
+the input map to carry `__exception__: true`. Return `NifResult` or another
+Rustler error form when the NIF should raise.
+
+DREAM rejects unknown or malformed `#[rustler(...)]` derive options. Rustler
+0.37 can accidentally swallow such parser errors, but silently ignoring an
+author's requested behavior is not a safe compatibility contract.
+
 The current subset includes:
 
 - `#[rustler::nif]`, `rustler::init!`, name overrides, and `Normal`,
@@ -229,6 +279,8 @@ The current subset includes:
   atom, local-pid, and reference arguments and returns;
 - normal-call conversion through Rustler's `Decoder` and `Encoder`, including
   application-defined codecs like `UserId` above;
+- `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and `NifException` product
+  derives with directional selection and generic/lifetime bounds;
 - a copyable, call-scoped `Term<'call>` for normal-NIF arguments and semantic
   returns, including `get_env`, same-call `in_env`, `TermType` inspection, and
   safe list, tuple, map, binary, and iodata helpers;
@@ -255,11 +307,11 @@ the call is cooperative and DREAM cannot preempt the Rust body in its middle.
 
 This is a bounded call-scoped arena and scheduling capability, not general
 `Env` support. Rustler resources and `ResourceArc`, `NewBinary`, `MapIterator`,
-the other `Env` term/message/reference verbs, and Rustler's derive macros are
-not supported by the shim today. They are unfinished compatibility work. A
-crate that uses them currently needs a DREAM-native port. Hand-written
-`Encoder` and `Decoder` implementations are supported for normal NIF
-signatures.
+the other `Env` term/message/reference verbs, and the unit/tagged/untagged enum
+derives are not supported by the shim today. They are unfinished compatibility
+work. A crate that uses them currently needs a DREAM-native port. Hand-written
+`Encoder` and `Decoder` implementations and the product derives above are
+supported for normal NIF signatures.
 
 `Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
 each incoming direct term for the normal call and moves the selected returned

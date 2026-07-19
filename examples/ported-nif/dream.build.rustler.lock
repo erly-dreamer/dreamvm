@@ -1868,6 +1868,7 @@ dependencies = [
 name = "dreamvm-rustler-macros"
 version = "0.8.0-dev"
 dependencies = [
+ "heck",
  "proc-macro2",
  "quote",
  "syn",
