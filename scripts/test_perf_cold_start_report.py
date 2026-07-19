@@ -14,13 +14,15 @@ from perf_cold_start_report import (  # noqa: E402
     ReportError,
     add_boot_diagnostics,
     add_full_evidence,
-    add_wall_rows,
+    add_wall_observations,
     build_report,
     decode_report,
     encode_report,
     parse_boot_diagnostics,
+    parse_criterion_estimates,
     parse_criterion_rows,
     parse_perf_stat,
+    parse_wall_observations_tsv,
 )
 
 
@@ -52,12 +54,32 @@ def provenance(policy: str = "deflated") -> str:
     )
 
 
-def subject(policy: str = "deflated") -> dict[str, str]:
+def subject(policy: str = "deflated") -> dict[str, object]:
     return {
         "git_revision": "deadbeef",
         "otp_root": "/opt/otp 29",
         "otp_zip_policy": policy,
+        "wall_repetitions": 3,
+        "wall_pair_schedule": "AB/BA alternating per repetition, enabled first",
     }
+
+
+def paired_observations(base: str = "gleam_run_warm") -> list[dict[str, object]]:
+    disabled = f"{base}_image_disabled"
+    rows = [base, disabled, disabled, base, base, disabled]
+    repetitions = [1, 1, 2, 2, 3, 3]
+    milliseconds = [1.0, 2.0, 4.0, 3.0, 100.0, 6.0]
+    return [
+        {
+            "sequence": sequence,
+            "row": row_name,
+            "repetition": repetition,
+            "milliseconds": elapsed,
+        }
+        for sequence, (row_name, repetition, elapsed) in enumerate(
+            zip(rows, repetitions, milliseconds), 1
+        )
+    ]
 
 
 class CriterionParserTests(unittest.TestCase):
@@ -80,6 +102,10 @@ class CriterionParserTests(unittest.TestCase):
         self.assertEqual(parsed[ROWS[3]], 1.0)
         self.assertEqual(parsed[ROWS[4]], 0.9)
         self.assertEqual(parsed[ROWS[5]], 1.2)
+        estimates = parse_criterion_estimates([output], ROWS)
+        self.assertEqual(
+            estimates[ROWS[3]], {"lower": 0.95, "point": 1.0, "upper": 1.05}
+        )
 
     def test_duplicate_row_is_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms") * 2
@@ -95,22 +121,30 @@ class CriterionParserTests(unittest.TestCase):
         with self.assertRaisesRegex(ReportError, "malformed time estimate"):
             parse_criterion_rows([output], [ROWS[0]])
 
+    def test_unordered_interval_is_rejected(self) -> None:
+        output = row(ROWS[0], "3", "2", "1", "ms")
+        with self.assertRaisesRegex(ReportError, "unordered confidence interval"):
+            parse_criterion_estimates([output], [ROWS[0]])
+
 
 class ReportTests(unittest.TestCase):
     def test_provenance_round_trip(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms") + provenance()
         report_subject = subject()
         report = build_report([output], [ROWS[0]], report_subject)
-        report = add_wall_rows(
-            report,
-            {"embedded_cli_erl_halt": 10.0, "disk_cli_erl_halt": 11.0},
+        report = add_wall_observations(
+            report, paired_observations(), ["gleam_run_warm"]
         )
         self.assertEqual(decode_report(encode_report(report)), report)
         self.assertEqual(report["provenance"]["subject"], report_subject)
         self.assertEqual(
             report["provenance"]["embedded_archive"]["archive_sha256"], "abc"
         )
-        self.assertEqual(report["wall_rows_ms"]["embedded_cli_erl_halt"], 10.0)
+        self.assertEqual(report["wall_rows_ms"]["gleam_run_warm"], 3.0)
+        self.assertEqual(
+            report["criterion_estimates_ms"][ROWS[0]],
+            {"lower": 1.0, "point": 2.0, "upper": 3.0},
+        )
 
     def test_duplicate_or_missing_provenance_is_rejected(self) -> None:
         timed = row(ROWS[0], "1", "2", "3", "ms")
@@ -126,14 +160,28 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ReportError, "malformed benchmark provenance"):
             build_report([output], [ROWS[0]], {})
 
-    def test_invalid_wall_values_are_rejected(self) -> None:
+    def test_invalid_criterion_payload_is_rejected_on_decode(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms")
         output += provenance()
         report = build_report([output], [ROWS[0]], subject())
-        for value in [float("nan"), float("inf"), -0.1]:
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(ReportError, "numeric mapping"):
-                    add_wall_rows(report, {"bad": value})
+        report["criterion_estimates_ms"][ROWS[0]]["point"] = 4.0
+        with self.assertRaisesRegex(ReportError, "unordered interval"):
+            decode_report(encode_report(report))
+
+        report = build_report([output], [ROWS[0]], subject())
+        report["rows_ms"][ROWS[0]] = 2.5
+        with self.assertRaisesRegex(ReportError, "does not match rows_ms"):
+            decode_report(encode_report(report))
+
+        report = build_report([output], [ROWS[0]], subject())
+        report["criterion_estimates_ms"][ROWS[0]]["extra"] = 4.0
+        with self.assertRaisesRegex(ReportError, "invalid interval shape"):
+            decode_report(encode_report(report))
+
+        report = build_report([output], [ROWS[0]], subject())
+        report["criterion_estimates_ms"][ROWS[0]]["lower"] = float("nan")
+        with self.assertRaisesRegex(ReportError, "finite non-negative"):
+            decode_report(encode_report(report))
 
     def test_policy_mismatch_is_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms") + provenance(
@@ -354,15 +402,108 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ReportError, "different populations"):
             add_boot_diagnostics(self.report(), enabled, disabled)
 
-    def test_wall_rows_can_require_enabled_disabled_pairs(self) -> None:
+    def test_wall_observations_require_enabled_disabled_pairs(self) -> None:
         with self.assertRaisesRegex(ReportError, "enabled/disabled pairs"):
-            add_wall_rows(self.report(), {"gleam_run_warm": 1.0}, ["gleam_run_warm"])
-        paired = add_wall_rows(
-            self.report(),
-            {"gleam_run_warm": 1.0, "gleam_run_warm_image_disabled": 1.1},
-            ["gleam_run_warm"],
+            add_wall_observations(
+                self.report(),
+                [
+                    {
+                        "sequence": repetition,
+                        "row": "gleam_run_warm",
+                        "repetition": repetition,
+                        "milliseconds": 1.0,
+                    }
+                    for repetition in range(1, 4)
+                ],
+                ["gleam_run_warm"],
+            )
+        paired = add_wall_observations(
+            self.report(), paired_observations(), ["gleam_run_warm"]
         )
-        self.assertEqual(paired["wall_rows_ms"]["gleam_run_warm"], 1.0)
+        self.assertEqual(paired["wall_rows_ms"]["gleam_run_warm"], 3.0)
+
+    def test_wall_observations_retain_order_population_and_robust_spread(self) -> None:
+        observations = parse_wall_observations_tsv(
+            "1\tgleam_run_warm\t1\t1.0\n"
+            "2\tgleam_run_warm_image_disabled\t1\t2.0\n"
+            "3\tgleam_run_warm_image_disabled\t2\t4.0\n"
+            "4\tgleam_run_warm\t2\t3.0\n"
+            "5\tgleam_run_warm\t3\t100.0\n"
+            "6\tgleam_run_warm_image_disabled\t3\t6.0\n"
+        )
+        report = add_wall_observations(
+            self.report(), observations, ["gleam_run_warm"]
+        )
+        self.assertEqual(report["wall_observations"], observations)
+        self.assertEqual(
+            report["wall_evidence"]["gleam_run_warm"]["samples_ms"],
+            [1.0, 3.0, 100.0],
+        )
+        self.assertEqual(report["wall_rows_ms"]["gleam_run_warm"], 3.0)
+        self.assertEqual(
+            report["wall_evidence"]["gleam_run_warm"][
+                "median_absolute_deviation_ms"
+            ],
+            2.0,
+        )
+
+    def test_wall_observations_reject_all_a_then_b_order(self) -> None:
+        base = "gleam_run_warm"
+        disabled = f"{base}_image_disabled"
+        observations = [
+            {
+                "sequence": sequence,
+                "row": row_name,
+                "repetition": repetition,
+                "milliseconds": 1.0,
+            }
+            for sequence, (row_name, repetition) in enumerate(
+                [
+                    (base, 1),
+                    (base, 2),
+                    (base, 3),
+                    (disabled, 1),
+                    (disabled, 2),
+                    (disabled, 3),
+                ],
+                1,
+            )
+        ]
+        with self.assertRaisesRegex(ReportError, "does not follow AB/BA order"):
+            add_wall_observations(self.report(), observations, [base])
+
+    def test_wall_observations_reject_wrong_repetition_population(self) -> None:
+        observations = paired_observations()[:-2]
+        with self.assertRaisesRegex(ReportError, "wall_repetitions"):
+            add_wall_observations(
+                self.report(), observations, ["gleam_run_warm"]
+            )
+
+    def test_decode_rejects_inconsistent_wall_summary_and_schedule(self) -> None:
+        report = add_wall_observations(
+            self.report(), paired_observations(), ["gleam_run_warm"]
+        )
+        report["wall_evidence"]["gleam_run_warm"]["median_ms"] = 9.0
+        with self.assertRaisesRegex(ReportError, "inconsistent median_ms"):
+            decode_report(encode_report(report))
+
+        report = add_wall_observations(
+            self.report(), paired_observations(), ["gleam_run_warm"]
+        )
+        report["wall_observations"][0]["row"] = "gleam_run_warm_image_disabled"
+        with self.assertRaisesRegex(ReportError, "wall_repetitions|AB/BA"):
+            decode_report(encode_report(report))
+
+        report = add_wall_observations(
+            self.report(), paired_observations(), ["gleam_run_warm"]
+        )
+        report["provenance"]["subject"]["wall_pair_schedule"] = "all A then B"
+        with self.assertRaisesRegex(ReportError, "subject provenance"):
+            decode_report(encode_report(report))
+
+    def test_wall_sample_tsv_is_strict(self) -> None:
+        with self.assertRaisesRegex(ReportError, "SEQUENCE<TAB>NAME"):
+            parse_wall_observations_tsv("not-tab-separated\n")
 
     def test_perf_parser_sums_hybrid_rows(self) -> None:
         parsed = parse_perf_stat(
@@ -377,6 +518,45 @@ class EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(
             parsed, {"instructions": 150.0, "cycles": 200.0, "task-clock": 10.0}
+        )
+
+    def test_perf_parser_retains_trailing_repeat_noise(self) -> None:
+        parsed = parse_perf_stat(
+            "\n".join(
+                [
+                    "100,,cpu_atom/instructions/u,1000,100.00,1.25%,",
+                    "200,,cpu_atom/cycles/u,1000,100.00,2.50%,",
+                    "10,msec,task-clock:u,1000,100.00,3.75%,",
+                ]
+            )
+        )
+        self.assertEqual(parsed["instructions"], 100.0)
+        self.assertEqual(
+            parsed["repeat_observations"]["instructions"],
+            [
+                {
+                    "event": "cpu_atom/instructions/u",
+                    "relative_standard_deviation_percent": 1.25,
+                    "running_percent": 100.0,
+                }
+            ],
+        )
+
+    def test_perf_parser_accepts_perf_7_1_leading_repeat_noise(self) -> None:
+        parsed = parse_perf_stat(
+            "\n".join(
+                [
+                    "100,,cpu_atom/instructions/u,0.00%,7259056,100.00,,",
+                    "200,,cpu_atom/cycles/u,0.98%,7259056,100.00,,",
+                    "10,msec,task-clock:u,4.88%,7259056,100.00,,",
+                ]
+            )
+        )
+        self.assertEqual(
+            parsed["repeat_observations"]["cycles"][0][
+                "relative_standard_deviation_percent"
+            ],
+            0.98,
         )
 
     def test_perf_parser_rejects_multiplexed_events(self) -> None:

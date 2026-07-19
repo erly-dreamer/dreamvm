@@ -116,12 +116,18 @@ startup duration.
 The rig prints a canonical JSON report and optionally writes it through
 `REPORT_OUT`. The report records:
 
-- exact Criterion and process row names in milliseconds;
+- exact Criterion row names with lower, point, and upper estimates normalized
+  to milliseconds (the compatibility `rows_ms` view remains the point
+  estimate);
+- ordered raw process wall observations with row, repetition, and global
+  sequence, plus median, median absolute deviation, minimum, and maximum for
+  each row;
 - Git revision and dirty state;
 - canonical OTP root, configured pin, reported release, and full version;
 - Cargo and Rust compiler versions, benchmark profile and feature selection;
-- host kernel, CPU count, and repetition count;
-- the exact commands and DREAM binary path, SHA-256, and size; and
+- host kernel, CPU count, inherited CPU-affinity set, CPU model, observed
+  scaling-governor counts, repetition count, and optional perf version;
+- normalized command descriptions and DREAM binary path, SHA-256, and size; and
 - the requested OTP ZIP selector and whether the measured bytes came from the
   root packer or a configured prepacked archive;
 - embedded OTP archive SHA-256, archive size, virtual ebin count, plus Stored
@@ -149,7 +155,22 @@ modes, summing numeric hybrid-PMU rows and rejecting an event below 99% running
 time. It also runs each exact DREAM child through a fresh `RUSAGE_CHILDREN`
 observer and records median wall time, median minor/major page-fault deltas, and
 peak RSS. These optional fields are observations for the quiet-host decision
-record, not a performance claim.
+record, not a performance claim. When `perf stat` emits repeat relative
+standard deviation, the report retains it with the exact hybrid-PMU component
+label and running percentage. Perf still reports aggregated counters rather
+than raw per-repeat counter populations. The canonical noise evidence therefore
+comes from the ordered raw wall observations, their robust spread, and
+Criterion's retained interval; counters support attribution rather than
+replacing that evidence.
+
+For every enabled/disabled primary process wall pair, the script alternates
+invocation order on each repetition: AB, then BA, then AB again. The report
+builder rejects a missing repetition, a population that differs from
+`wall_repetitions`, or observations recorded all-A-then-all-B. This limits
+ordering drift without pretending that paired samples make a busy host suitable
+for closeout. Optional perf/resource collections remain enabled-then-disabled
+aggregate corroboration. The disk and C-BEAM reference rows are unpaired
+populations and still retain their raw samples.
 
 The repeated process rows observe a warm host page cache. Minor and major
 faults, peak RSS, archive size, and executable size are useful policy evidence,
@@ -176,6 +197,11 @@ The report schema aggregates the paired Criterion/process rows and admission
 traces on every run. Hardware counters, faults, and RSS are present only when
 the caller opts into `FULL_EVIDENCE=1`. A report created under concurrent build
 load remains a harness smoke rather than closeout evidence.
+
+Ordinary exploratory runs may use a dirty worktree, which is recorded in
+provenance. Set `REQUIRE_CLEAN=1` for closeout: the rig then rejects a dirty
+worktree before it builds or measures anything. This guard does not quiesce the
+host; follow the quiet-host procedure separately.
 
 ## Hypothesis
 
@@ -251,11 +277,15 @@ TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 mkdir -p "$TARGET_DIR/perf/cold-start"
 OTP_ZIP_POLICY=deflated \
+  REPS=10 \
   FULL_EVIDENCE=1 \
+  REQUIRE_CLEAN=1 \
   REPORT_OUT="$TARGET_DIR/perf/cold-start/deflated.json" \
   scripts/perf-cold-start.sh
 OTP_ZIP_POLICY=boot-beams-stored \
+  REPS=10 \
   FULL_EVIDENCE=1 \
+  REQUIRE_CLEAN=1 \
   REPORT_OUT="$TARGET_DIR/perf/cold-start/boot-beams-stored.json" \
   scripts/perf-cold-start.sh
 ```

@@ -69,7 +69,8 @@ different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
 An OTP or Elixir runtime also carries a deterministic BootImage beside its
-finalized OTP archive. Think of it as optional precomputed module preparation
+finalized OTP archive. It is a transparent internal startup accelerator: think
+of it as optional precomputed module preparation
 for the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM
 does not maintain a separate module list. Generated and ejected projects copy
 the exact archive and image together, so rebuilding them does not repeat this

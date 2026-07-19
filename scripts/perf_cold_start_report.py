@@ -9,19 +9,20 @@ import hashlib
 import json
 import math
 import re
+import statistics
 from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 PROVENANCE_PREFIX = "DREAM_COLD_START_PROVENANCE "
 IMAGE_DISABLED_SUFFIX = "_image_disabled"
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 UNIT = r"(?:ns|us|µs|μs|ms|s)"
 TIME_ESTIMATE = re.compile(
-    rf"time:\s*\[\s*{NUMBER}\s+{UNIT}\s+({NUMBER})\s+({UNIT})\s+"
-    rf"{NUMBER}\s+{UNIT}\s*\]"
+    rf"time:\s*\[\s*({NUMBER})\s+({UNIT})\s+({NUMBER})\s+({UNIT})\s+"
+    rf"({NUMBER})\s+({UNIT})\s*\]"
 )
 MIN_RUNNING_PERCENT = 99.0
 
@@ -48,14 +49,16 @@ def _milliseconds(value: str, unit: str) -> float:
     raise ReportError(f"unsupported Criterion time unit {unit!r}")
 
 
-def parse_criterion_rows(texts: Iterable[str], rows: Iterable[str]) -> dict[str, float]:
-    """Return exact Criterion row point estimates normalized to milliseconds."""
+def parse_criterion_estimates(
+    texts: Iterable[str], rows: Iterable[str]
+) -> dict[str, dict[str, float]]:
+    """Return Criterion lower, point, and upper estimates in milliseconds."""
 
     expected = tuple(rows)
     if not expected or len(set(expected)) != len(expected):
         raise ReportError("expected Criterion row names must be unique and non-empty")
 
-    found: dict[str, list[float]] = {row: [] for row in expected}
+    found: dict[str, list[dict[str, float]]] = {row: [] for row in expected}
     for text in texts:
         lines = _clean_lines(text)
         for position, line in enumerate(lines):
@@ -70,7 +73,18 @@ def parse_criterion_rows(texts: Iterable[str], rows: Iterable[str]) -> dict[str,
                 match = TIME_ESTIMATE.search(following)
                 if match is None:
                     raise ReportError(f"Criterion row {row!r} has a malformed time estimate")
-                found[row].append(_milliseconds(match.group(1), match.group(2)))
+                estimate = {
+                    "lower": _milliseconds(match.group(1), match.group(2)),
+                    "point": _milliseconds(match.group(3), match.group(4)),
+                    "upper": _milliseconds(match.group(5), match.group(6)),
+                }
+                if not (
+                    estimate["lower"] <= estimate["point"] <= estimate["upper"]
+                ):
+                    raise ReportError(
+                        f"Criterion row {row!r} has an unordered confidence interval"
+                    )
+                found[row].append(estimate)
                 break
             else:
                 raise ReportError(f"Criterion row {row!r} has no time estimate")
@@ -82,6 +96,15 @@ def parse_criterion_rows(texts: Iterable[str], rows: Iterable[str]) -> dict[str,
     if duplicates:
         raise ReportError(f"duplicate Criterion rows: {', '.join(duplicates)}")
     return {row: values[0] for row, values in found.items()}
+
+
+def parse_criterion_rows(texts: Iterable[str], rows: Iterable[str]) -> dict[str, float]:
+    """Return Criterion point estimates normalized to milliseconds."""
+
+    return {
+        row: estimate["point"]
+        for row, estimate in parse_criterion_estimates(texts, rows).items()
+    }
 
 
 def parse_benchmark_provenance(texts: Iterable[str]) -> dict[str, Any]:
@@ -150,9 +173,11 @@ def build_report(
         raise ReportError(
             "subject otp_zip_policy does not match the measured embedded archive"
         )
+    estimates = parse_criterion_estimates(outputs, rows)
     return {
         "schema_version": SCHEMA_VERSION,
-        "rows_ms": parse_criterion_rows(outputs, rows),
+        "rows_ms": {row: estimate["point"] for row, estimate in estimates.items()},
+        "criterion_estimates_ms": estimates,
         "provenance": {
             "subject": subject,
             "embedded_archive": archive,
@@ -166,8 +191,195 @@ def encode_report(report: dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _validated_number(value: Any, field: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ReportError(f"{field} must be a finite non-negative number")
+    return float(value)
+
+
+def _validate_criterion_payload(report: dict[str, Any]) -> None:
+    rows = report.get("rows_ms")
+    estimates = report.get("criterion_estimates_ms")
+    if not isinstance(rows, dict):
+        raise ReportError("cold-start report is missing rows_ms")
+    if not isinstance(estimates, dict):
+        raise ReportError("cold-start report is missing criterion_estimates_ms")
+    if not rows or set(rows) != set(estimates):
+        raise ReportError("Criterion point and interval row names must match")
+    for row, estimate in estimates.items():
+        if not isinstance(row, str) or not row:
+            raise ReportError("Criterion row names must be non-empty strings")
+        if not isinstance(estimate, dict) or set(estimate) != {
+            "lower",
+            "point",
+            "upper",
+        }:
+            raise ReportError(f"Criterion row {row!r} has an invalid interval shape")
+        lower = _validated_number(estimate["lower"], f"Criterion {row!r} lower")
+        point = _validated_number(estimate["point"], f"Criterion {row!r} point")
+        upper = _validated_number(estimate["upper"], f"Criterion {row!r} upper")
+        if not lower <= point <= upper:
+            raise ReportError(f"Criterion row {row!r} has an unordered interval")
+        if _validated_number(rows[row], f"Criterion {row!r} rows_ms") != point:
+            raise ReportError(f"Criterion row {row!r} point does not match rows_ms")
+
+
+def _validate_wall_payload(report: dict[str, Any]) -> None:
+    fields = ("wall_rows_ms", "wall_evidence", "wall_observations", "wall_schedule")
+    present = [field in report for field in fields]
+    if not any(present):
+        return
+    if not all(present):
+        raise ReportError("cold-start report has an incomplete wall evidence payload")
+    subject = report["provenance"].get("subject")
+    repetitions = subject.get("wall_repetitions") if isinstance(subject, dict) else None
+    if (
+        isinstance(repetitions, bool)
+        or not isinstance(repetitions, int)
+        or repetitions <= 0
+    ):
+        raise ReportError("subject wall_repetitions must be a positive integer")
+
+    observations = report["wall_observations"]
+    if not isinstance(observations, list) or not observations:
+        raise ReportError("wall_observations must be a non-empty list")
+    samples: dict[str, list[float]] = defaultdict(list)
+    row_repetitions: dict[str, list[int]] = defaultdict(list)
+    checked_order: list[tuple[str, int]] = []
+    for expected_sequence, observation in enumerate(observations, 1):
+        if not isinstance(observation, dict) or set(observation) != {
+            "sequence",
+            "row",
+            "repetition",
+            "milliseconds",
+        }:
+            raise ReportError("wall observations have an invalid shape")
+        sequence = observation["sequence"]
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence != expected_sequence
+        ):
+            raise ReportError("wall observation sequence must be contiguous from 1")
+        row = observation["row"]
+        repetition = observation["repetition"]
+        if not isinstance(row, str) or not row:
+            raise ReportError("wall observation row must be non-empty")
+        if (
+            isinstance(repetition, bool)
+            or not isinstance(repetition, int)
+            or repetition < 1
+            or repetition > repetitions
+        ):
+            raise ReportError("wall observation repetition is out of range")
+        samples[row].append(
+            _validated_number(
+                observation["milliseconds"],
+                f"wall observation {expected_sequence}",
+            )
+        )
+        row_repetitions[row].append(repetition)
+        checked_order.append((row, repetition))
+    invalid_counts = [
+        row
+        for row, values in row_repetitions.items()
+        if sorted(values) != list(range(1, repetitions + 1))
+    ]
+    if invalid_counts:
+        raise ReportError(
+            "wall rows do not match subject wall_repetitions: "
+            + ", ".join(sorted(invalid_counts))
+        )
+
+    evidence = report["wall_evidence"]
+    medians = report["wall_rows_ms"]
+    if (
+        not isinstance(evidence, dict)
+        or not isinstance(medians, dict)
+        or set(evidence) != set(samples)
+        or set(medians) != set(samples)
+    ):
+        raise ReportError("wall evidence row names must match observations")
+    for row, values in samples.items():
+        summary = evidence[row]
+        if not isinstance(summary, dict) or set(summary) != {
+            "samples_ms",
+            "median_ms",
+            "median_absolute_deviation_ms",
+            "minimum_ms",
+            "maximum_ms",
+        }:
+            raise ReportError(f"wall row {row!r} has an invalid summary shape")
+        summary_samples = summary["samples_ms"]
+        if not isinstance(summary_samples, list) or [
+            _validated_number(value, f"wall row {row!r} sample")
+            for value in summary_samples
+        ] != values:
+            raise ReportError(f"wall row {row!r} samples do not match observations")
+        middle = statistics.median(values)
+        expected_summary = {
+            "median_ms": middle,
+            "median_absolute_deviation_ms": statistics.median(
+                abs(value - middle) for value in values
+            ),
+            "minimum_ms": min(values),
+            "maximum_ms": max(values),
+        }
+        for field, expected in expected_summary.items():
+            actual = _validated_number(summary[field], f"wall row {row!r} {field}")
+            if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
+                raise ReportError(f"wall row {row!r} has an inconsistent {field}")
+        if not math.isclose(
+            _validated_number(medians[row], f"wall row {row!r} median"),
+            middle,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise ReportError(f"wall row {row!r} median does not match wall_rows_ms")
+
+    schedule = report["wall_schedule"]
+    if not isinstance(schedule, dict) or set(schedule) != {
+        "paired_order",
+        "required_pairs",
+    }:
+        raise ReportError("wall_schedule has an invalid shape")
+    if schedule["paired_order"] != "AB/BA alternating per repetition, enabled first":
+        raise ReportError("wall_schedule has an unknown paired order")
+    if subject.get("wall_pair_schedule") != schedule["paired_order"]:
+        raise ReportError("wall schedule does not match subject provenance")
+    pairs = schedule["required_pairs"]
+    if (
+        not isinstance(pairs, list)
+        or any(not isinstance(base, str) or not base for base in pairs)
+        or len(set(pairs)) != len(pairs)
+    ):
+        raise ReportError("wall_schedule required_pairs must be unique names")
+    for base in pairs:
+        disabled = f"{base}{IMAGE_DISABLED_SUFFIX}"
+        if base not in samples or disabled not in samples:
+            raise ReportError(f"wall schedule is missing pair {base!r}")
+        actual = [
+            observation
+            for observation in checked_order
+            if observation[0] in {base, disabled}
+        ]
+        expected: list[tuple[str, int]] = []
+        for repetition in range(1, repetitions + 1):
+            if repetition % 2 == 1:
+                expected.extend(((base, repetition), (disabled, repetition)))
+            else:
+                expected.extend(((disabled, repetition), (base, repetition)))
+        if actual != expected:
+            raise ReportError(f"wall pair {base!r} does not follow AB/BA order")
+
+
 def decode_report(payload: str) -> dict[str, Any]:
-    """Decode and minimally validate a previously assembled report."""
+    """Decode and validate a canonical cold-start report."""
 
     try:
         report = json.loads(payload)
@@ -175,42 +387,174 @@ def decode_report(payload: str) -> dict[str, Any]:
         raise ReportError(f"malformed cold-start report: {error}") from error
     if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
         raise ReportError(f"cold-start report must use schema version {SCHEMA_VERSION}")
-    if not isinstance(report.get("rows_ms"), dict):
-        raise ReportError("cold-start report is missing rows_ms")
     provenance = report.get("provenance")
     if not isinstance(provenance, dict):
         raise ReportError("cold-start report is missing provenance")
+    _validate_criterion_payload(report)
+    _validate_wall_payload(report)
     return report
 
 
-def add_wall_rows(
+def parse_wall_observations_tsv(text: str) -> list[dict[str, Any]]:
+    """Parse ordered wall observations with explicit repetitions."""
+
+    observations: list[dict[str, Any]] = []
+    for line_number, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip():
+            continue
+        fields = raw.split("\t")
+        if len(fields) != 4 or not fields[1]:
+            raise ReportError(
+                "wall sample line "
+                f"{line_number} must be SEQUENCE<TAB>NAME<TAB>REPETITION<TAB>MILLISECONDS"
+            )
+        try:
+            sequence = int(fields[0])
+            repetition = int(fields[2])
+            value = float(fields[3])
+        except ValueError as error:
+            raise ReportError(
+                f"wall sample line {line_number} has a non-numeric field"
+            ) from error
+        observations.append(
+            {
+                "sequence": sequence,
+                "row": fields[1],
+                "repetition": repetition,
+                "milliseconds": value,
+            }
+        )
+    if not observations:
+        raise ReportError("wall sample file contains no observations")
+    return observations
+
+
+def add_wall_observations(
     report: dict[str, Any],
-    rows: dict[str, float],
+    observations: list[dict[str, Any]],
     required_pairs: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Return a report extended with explicitly named wall-clock rows."""
+    """Add ordered raw wall observations and robust summaries to a report."""
 
     decoded = decode_report(encode_report(report))
-    if not rows or any(
-        not name
-        or isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-        for name, value in rows.items()
+    repetitions = decoded["provenance"]["subject"].get("wall_repetitions")
+    if (
+        isinstance(repetitions, bool)
+        or not isinstance(repetitions, int)
+        or repetitions <= 0
     ):
-        raise ReportError("wall-clock rows must be a non-empty numeric mapping")
+        raise ReportError("subject wall_repetitions must be a positive integer")
+    if not isinstance(observations, list) or not observations:
+        raise ReportError("wall observations must be a non-empty list")
+    samples: dict[str, list[float]] = defaultdict(list)
+    repetitions_by_row: dict[str, list[int]] = defaultdict(list)
+    checked_observations: list[dict[str, Any]] = []
+    for expected_sequence, observation in enumerate(observations, 1):
+        if not isinstance(observation, dict) or set(observation) != {
+            "sequence",
+            "row",
+            "repetition",
+            "milliseconds",
+        }:
+            raise ReportError("wall observations have an invalid shape")
+        sequence = observation["sequence"]
+        row = observation["row"]
+        repetition = observation["repetition"]
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence != expected_sequence
+        ):
+            raise ReportError("wall observation sequence must be contiguous from 1")
+        if not isinstance(row, str) or not row:
+            raise ReportError("wall observation row must be non-empty")
+        if (
+            isinstance(repetition, bool)
+            or not isinstance(repetition, int)
+            or repetition < 1
+            or repetition > repetitions
+        ):
+            raise ReportError("wall observation repetition is out of range")
+        milliseconds = _non_negative_number(
+            observation["milliseconds"], f"wall observation {sequence}"
+        )
+        checked = {
+            "sequence": sequence,
+            "row": row,
+            "repetition": repetition,
+            "milliseconds": milliseconds,
+        }
+        checked_observations.append(checked)
+        samples[row].append(milliseconds)
+        repetitions_by_row[row].append(repetition)
+    invalid_populations = [
+        row
+        for row, values in repetitions_by_row.items()
+        if sorted(values) != list(range(1, repetitions + 1))
+    ]
+    if invalid_populations:
+        raise ReportError(
+            "wall rows do not match subject wall_repetitions: "
+            + ", ".join(sorted(invalid_populations))
+        )
+    pairs = tuple(required_pairs)
+    if (
+        any(not isinstance(base, str) or not base for base in pairs)
+        or len(set(pairs)) != len(pairs)
+    ):
+        raise ReportError("required wall pairs must be unique and non-empty")
+    evidence: dict[str, dict[str, Any]] = {}
+    for name, values in samples.items():
+        if not name or not isinstance(values, list) or not values:
+            raise ReportError("wall samples must use non-empty names and populations")
+        checked = [
+            _non_negative_number(value, f"wall sample {name!r}") for value in values
+        ]
+        middle = statistics.median(checked)
+        evidence[name] = {
+            "samples_ms": checked,
+            "median_ms": middle,
+            "median_absolute_deviation_ms": statistics.median(
+                abs(value - middle) for value in checked
+            ),
+            "minimum_ms": min(checked),
+            "maximum_ms": max(checked),
+        }
     missing_pairs = [
         base
-        for base in required_pairs
-        if base not in rows or f"{base}{IMAGE_DISABLED_SUFFIX}" not in rows
+        for base in pairs
+        if base not in evidence or f"{base}{IMAGE_DISABLED_SUFFIX}" not in evidence
     ]
     if missing_pairs:
         raise ReportError(
-            "wall-clock rows are missing enabled/disabled pairs: "
+            "wall samples are missing enabled/disabled pairs: "
             + ", ".join(missing_pairs)
         )
-    decoded["wall_rows_ms"] = dict(rows)
+    for base in pairs:
+        disabled = f"{base}{IMAGE_DISABLED_SUFFIX}"
+        actual = [
+            (observation["row"], observation["repetition"])
+            for observation in checked_observations
+            if observation["row"] in {base, disabled}
+        ]
+        expected: list[tuple[str, int]] = []
+        for repetition in range(1, repetitions + 1):
+            if repetition % 2 == 1:
+                expected.extend(((base, repetition), (disabled, repetition)))
+            else:
+                expected.extend(((disabled, repetition), (base, repetition)))
+        if actual != expected:
+            raise ReportError(f"wall pair {base!r} does not follow AB/BA order")
+    decoded["wall_rows_ms"] = {
+        name: summary["median_ms"] for name, summary in evidence.items()
+    }
+    decoded["wall_evidence"] = evidence
+    decoded["wall_observations"] = checked_observations
+    decoded["wall_schedule"] = {
+        "paired_order": "AB/BA alternating per repetition, enabled first",
+        "required_pairs": list(pairs),
+    }
+    decode_report(encode_report(decoded))
     return decoded
 
 
@@ -496,13 +840,14 @@ def _logical_perf_event(raw: str) -> str | None:
     return None
 
 
-def parse_perf_stat(text: str) -> dict[str, float]:
+def parse_perf_stat(text: str) -> dict[str, Any]:
     """Parse ``perf stat -x,`` output, summing numeric hybrid-PMU rows."""
 
     expected = ("instructions", "cycles", "task-clock")
     totals: dict[str, float] = defaultdict(float)
     rows: dict[str, int] = defaultdict(int)
     unavailable: dict[str, int] = defaultdict(int)
+    repeat_observations: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for line in text.splitlines():
         fields = [field.strip() for field in line.strip().split(",")]
         if len(fields) < 5:
@@ -517,8 +862,25 @@ def parse_perf_stat(text: str) -> dict[str, float]:
             unavailable[event] += 1
             continue
         value = _non_negative_number(fields[0].replace(" ", ""), f"perf {event}")
-        percentage_text = fields[4].removesuffix("%").strip()
-        percentage = _non_negative_number(percentage_text, f"perf {event} running percentage")
+        repeat_noise = None
+        if len(fields) >= 6 and fields[5].endswith("%"):
+            percentage_text = fields[4].removesuffix("%").strip()
+            repeat_noise = _non_negative_number(
+                fields[5].removesuffix("%").strip(),
+                f"perf {event} repeat relative standard deviation",
+            )
+        elif len(fields) >= 6 and fields[3].endswith("%"):
+            # perf 7.1 places repeat variance before runtime/running instead.
+            percentage_text = fields[5].removesuffix("%").strip()
+            repeat_noise = _non_negative_number(
+                fields[3].removesuffix("%").strip(),
+                f"perf {event} repeat relative standard deviation",
+            )
+        else:
+            percentage_text = fields[4].removesuffix("%").strip()
+        percentage = _non_negative_number(
+            percentage_text, f"perf {event} running percentage"
+        )
         if percentage > 100:
             raise ReportError(f"perf {event} running percentage exceeds 100")
         if percentage < MIN_RUNNING_PERCENT:
@@ -527,7 +889,17 @@ def parse_perf_stat(text: str) -> dict[str, float]:
             )
         totals[event] += value
         rows[event] += 1
-    not_counted = [event for event in expected if rows[event] == 0 and unavailable[event]]
+        if repeat_noise is not None:
+            repeat_observations[event].append(
+                {
+                    "event": fields[2],
+                    "relative_standard_deviation_percent": repeat_noise,
+                    "running_percent": percentage,
+                }
+            )
+    not_counted = [
+        event for event in expected if rows[event] == 0 and unavailable[event]
+    ]
     if not_counted:
         raise ReportError(f"perf did not count events: {', '.join(not_counted)}")
     missing = [event for event in expected if rows[event] == 0]
@@ -535,7 +907,14 @@ def parse_perf_stat(text: str) -> dict[str, float]:
         raise ReportError(f"perf output is missing events: {', '.join(missing)}")
     if any(totals[event] <= 0 for event in expected):
         raise ReportError("perf counters must all be positive")
-    return {event: totals[event] for event in expected}
+    result: dict[str, Any] = {event: totals[event] for event in expected}
+    if repeat_observations:
+        result["repeat_observations"] = {
+            event: repeat_observations[event]
+            for event in expected
+            if repeat_observations[event]
+        }
+    return result
 
 
 def parse_resource_summary(payload: str) -> dict[str, Any]:
@@ -600,7 +979,12 @@ def _parse_args() -> argparse.Namespace:
 
     wall = subcommands.add_parser("add-wall", help="add named wall-clock rows")
     wall.add_argument("--report", required=True, type=Path)
-    wall.add_argument("--row", action="append", required=True, metavar="NAME=MS")
+    wall.add_argument(
+        "--samples-file",
+        required=True,
+        type=Path,
+        help="read ordered sequence/name/repetition/milliseconds TSV observations",
+    )
     wall.add_argument(
         "--require-pair",
         action="append",
@@ -639,16 +1023,14 @@ def main() -> int:
 
         report = decode_report(args.report.read_text(encoding="utf-8"))
         if args.command == "add-wall":
-            rows: dict[str, float] = {}
-            for raw in args.row:
-                name, separator, value = raw.partition("=")
-                if not separator or name in rows:
-                    raise ReportError(f"invalid or duplicate wall-clock row {raw!r}")
-                try:
-                    rows[name] = float(value)
-                except ValueError as error:
-                    raise ReportError(f"wall-clock row {raw!r} is not numeric") from error
-            print(encode_report(add_wall_rows(report, rows, args.require_pair)))
+            observations = parse_wall_observations_tsv(
+                args.samples_file.read_text(encoding="utf-8")
+            )
+            print(
+                encode_report(
+                    add_wall_observations(report, observations, args.require_pair)
+                )
+            )
             return 0
 
         if args.command == "add-diagnostics":
@@ -677,7 +1059,10 @@ def main() -> int:
             return 0
 
         try:
-            value = float(report["rows_ms"][args.row])
+            raw_value = report["rows_ms"].get(args.row)
+            if raw_value is None:
+                raw_value = report.get("wall_rows_ms", {})[args.row]
+            value = float(raw_value)
         except (KeyError, TypeError, ValueError) as error:
             raise ReportError(f"report has no numeric row {args.row!r}") from error
         print(f"{value:.{args.precision}f}")
