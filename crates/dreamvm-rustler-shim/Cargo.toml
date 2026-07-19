@@ -53,6 +53,9 @@ inventory = { workspace = true }
 # `[patch]`.
 [features]
 big_integer = []
+# Upstream Rustler accepts this historical feature spelling. Its derives are
+# available unconditionally in both Rustler 0.37 and the DREAM shim.
+derive = []
 
 [lints]
 workspace = true

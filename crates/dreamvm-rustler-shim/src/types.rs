@@ -5,8 +5,10 @@ use std::ops::{Deref, DerefMut};
 
 use dreamvm_term::{ReprView, Term as RawTerm};
 
-pub use crate::{Atom, Decoder, Encoder};
-use crate::{Binary, Env, Error, NifResult, Term};
+#[cfg(feature = "big_integer")]
+pub use crate::BigInt;
+pub use crate::{Atom, Binary, Decoder, Encoder, LocalPid, NewBinary, OwnedBinary, Reference};
+use crate::{Env, Error, NifResult, Term};
 
 /// Rustler's Erlang-style option, encoding absence as `undefined`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -460,6 +462,16 @@ pub mod atom {
     pub use crate::Atom;
 }
 
+/// Local-pid codec compatibility path.
+pub mod local_pid {
+    pub use crate::LocalPid;
+}
+
+/// Reference codec compatibility path.
+pub mod reference {
+    pub use crate::Reference;
+}
+
 /// Map construction compatibility paths.
 pub mod map {
     pub use super::MapIterator;
@@ -498,6 +510,21 @@ pub mod tuple {
 
 /// Path codec compatibility path.
 pub mod path {}
+
+/// Signed 128-bit integer codec compatibility path.
+pub mod i128 {}
+
+/// Primitive codec compatibility path.
+#[doc(hidden)]
+pub mod primitive {}
+
+/// String codec compatibility path.
+#[doc(hidden)]
+pub mod string {}
+
+/// Big-integer codec compatibility path.
+#[cfg(feature = "big_integer")]
+pub mod big_int {}
 
 /// Truthiness codec compatibility path.
 pub mod truthy {

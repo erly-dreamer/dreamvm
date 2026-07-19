@@ -418,9 +418,15 @@ The current subset includes:
   safe list, tuple, map, binary, and iodata helpers;
 - `NifResult<T>`, all five `Error` variants, `Return<'call>`, and the
   owned-binary special return; decode, body, and encode panics raise
-  `nif_panicked`; and
+  `nif_panicked`;
+- safe Rustler root and `types` aliases/module paths for the shipped surface,
+  including `env::Env`, `error::Error`, `return::Return`, and feature-enabled
+  `types::BigInt`; the historical empty `derive` Cargo feature is accepted;
+  and
 - a first bounded `Env<'call>` surface for
-  `rustler::schedule::consume_timeslice`.
+  `rustler::schedule::consume_timeslice`, plus `SchedulerFlags` at the crate
+  root and under `schedule` with values `Normal = 0`, `DirtyCpu = 1`, and
+  `DirtyIo = 2`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
 stock-BEAM test as the reference and run the same calls through DREAM. The
@@ -436,6 +442,9 @@ percentage as release OTP does, charges the calling process, and reports
 whether that process should yield after the charge. In a dirty NIF it is an OTP
 compatible no-op returning `false`. Return promptly when it reports `true`;
 the call is cooperative and DREAM cannot preempt the Rust body in its middle.
+`SchedulerFlags` mirrors those three scheduler classes for code that imports
+the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
+attribute spelling.
 
 This is a bounded call-scoped arena and scheduling capability, not general
 `Env` support. `NewBinary` and `MapIterator` work in normal calls through this

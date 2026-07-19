@@ -24,6 +24,7 @@ register_nif_interception! {
         DIRTY_FALLIBLE_BIF,
         CONSUME_FULL_TIMESLICE_BIF,
         DIRTY_CONSUME_FULL_TIMESLICE_BIF,
+        SCHEDULER_FLAGS_BIF,
         BIG_DOUBLE_BIF,
         SUBRANGE_SUM_BIF,
         MAKE_SUBBINARY_BIF,
@@ -171,6 +172,11 @@ fn consume_full_timeslice(env: &mut dyn EnvOps) -> bool {
 #[bif(schedule = "dirty_cpu")]
 fn dirty_consume_full_timeslice(_token: CancelToken) -> bool {
     false
+}
+
+#[bif]
+fn scheduler_flags() -> (i64, i64, i64) {
+    (0, 1, 2)
 }
 
 // DREAM-native twins of the leaf-type NIFs (roadmap 4). Same observable values

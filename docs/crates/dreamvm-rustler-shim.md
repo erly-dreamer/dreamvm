@@ -174,6 +174,15 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   but neither OTP nor DREAM promises the same order across runtimes. DREAM
   eagerly snapshots its pairs, making construction O(map size) in time and
   storage.
+- Safe public topology: the root `env`, `error`, `return`, `schedule`,
+  `dynamic`, and `types` paths exist for the shipped high-level items. The
+  ordinary `types` aliases include `Atom`, `Binary`, `Decoder`, `Encoder`,
+  `ErlOption`, `ListIterator`, `LocalPid`, `MapIterator`, `NewBinary`,
+  `OwnedBinary`, and `Reference`; feature-enabled builds also expose
+  `types::BigInt`. Codec implementation paths such as `types::i128`,
+  `types::primitive`, and `types::string` are present without inventing raw-C
+  behavior. The empty historical `derive` Cargo feature spelling is accepted;
+  derives remain available without it, as in Rustler 0.37.
 - Scheduling: `#[nif(schedule = "Normal" | "DirtyCpu" | "DirtyIo")]` maps
   the dirty classes to DREAM's `dirty_cpu`/`dirty_io` and leaves `Normal` on
   the scheduler. An unmodified Rustler dirty body has no token
@@ -187,6 +196,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   exported NIF name (or the Rust function identifier by default) must contain
   only non-control ASCII, matching Rustler 0.37. Retrofitting cancellation into
   an unmodified body stays a non-goal (below).
+  `SchedulerFlags` is available both at the crate root and under `schedule`,
+  with exact upstream values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 - `Env<'call>` for the bounded first verb
   `rustler::schedule::consume_timeslice(env, percent)`. `Env` must be the first
   Rust parameter and is excluded from BEAM arity; a later or second `Env` is a

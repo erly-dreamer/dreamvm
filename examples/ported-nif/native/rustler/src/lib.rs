@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use rustler::{
-    Atom, BigInt, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator,
-    NewBinary, OwnedBinary, Reference,
+    Atom, Binary, Decoder, Encoder, ErlOption, ListIterator, LocalPid, MapIterator, NewBinary,
+    OwnedBinary, Reference,
 };
 
 rustler::atoms! {
@@ -83,10 +83,22 @@ fn dirty_consume_full_timeslice(env: rustler::Env<'_>) -> bool {
     rustler::schedule::consume_timeslice(env, 100)
 }
 
+// Rustler exposes scheduler flags both at the crate root and through
+// `schedule`; their integer values are part of the upstream compatibility
+// surface even though `#[nif]` declarations spell the class as a string.
+#[rustler::nif]
+fn scheduler_flags() -> (isize, isize, isize) {
+    (
+        rustler::SchedulerFlags::Normal as isize,
+        rustler::schedule::SchedulerFlags::DirtyCpu as isize,
+        rustler::schedule::SchedulerFlags::DirtyIo as isize,
+    )
+}
+
 // An arbitrary-precision integer (past the i64/u64 range). Doubling via
 // addition is portable across `num_bigint` versions.
 #[rustler::nif]
-fn big_double(n: BigInt) -> BigInt {
+fn big_double(n: rustler::types::BigInt) -> rustler::types::BigInt {
     &n + &n
 }
 

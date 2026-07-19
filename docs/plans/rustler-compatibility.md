@@ -64,8 +64,13 @@ evidence attached to every Rustler row.
   compatible with DREAM's canonical identity model.
 - [ ] Finish feature-gated high-level modules, including Rustler's `serde`
   surface and `SerdeTerm`, with feature-unified consumer coverage.
-- [ ] Close the remaining public module-path, alias, and scheduler-flag rows;
-  keep raw C-facing paths in the permanent-boundary section below.
+- [x] Ship exact `SchedulerFlags` values, safe root/type aliases and module
+  paths for the implemented surface, the empty `derive` feature spelling,
+  external-facade compile coverage, and a same-source scheduler-flags oracle.
+- [ ] Close capability-bearing, feature, and resource topology that cannot be
+  represented by an empty path alone, including `elixir_struct`, `serde`, the
+  scheduler-thread query, resources, and NIF-version policy; keep raw C-facing
+  paths in the permanent-boundary section below.
 
 ### R2 — load and module generations
 

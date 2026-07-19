@@ -32,6 +32,7 @@ defmodule PortedNif.Native do
   def dirty_fallible(_n), do: :erlang.nif_error(:nif_not_loaded)
   def consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
   def dirty_consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
+  def scheduler_flags(), do: :erlang.nif_error(:nif_not_loaded)
   def big_double(_n), do: :erlang.nif_error(:nif_not_loaded)
   def subrange_sum(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)
   def make_subbinary(_binary, _offset, _length), do: :erlang.nif_error(:nif_not_loaded)

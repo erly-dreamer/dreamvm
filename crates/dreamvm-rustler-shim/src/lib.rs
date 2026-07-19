@@ -30,8 +30,10 @@
 //! product-shape derives [`NifMap`], [`NifTuple`], [`NifRecord`],
 //! [`NifStruct`], and [`NifException`]; enum derives [`NifUnitEnum`],
 //! [`NifTaggedEnum`], and [`NifUntaggedEnum`];
-//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling; and the first bounded
-//! call-scoped [`Env`] operation,
+//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling plus the matching
+//! [`SchedulerFlags`] values; Rustler's safe root and `types` aliases/module
+//! paths for those shipped items; and the first bounded call-scoped [`Env`]
+//! operation,
 //! [`schedule::consume_timeslice`]. [`MapIterator`] provides call-scoped,
 //! double-ended map traversal; pair order is not portable between runtimes,
 //! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
@@ -65,6 +67,18 @@ mod call_arena;
 mod codec;
 #[doc(hidden)]
 pub mod dynamic;
+/// Call-scoped environment compatibility path.
+pub mod env {
+    pub use crate::Env;
+}
+/// NIF error compatibility path.
+pub mod error {
+    pub use crate::Error;
+}
+/// NIF return-value compatibility path.
+pub mod r#return {
+    pub use crate::Return;
+}
 pub mod types;
 
 use call_arena::{CallScope, RootHandle};
@@ -76,6 +90,7 @@ pub use dreamvm_rustler_macros::{
     NifUntaggedEnum, init, nif,
 };
 pub use dynamic::TermType;
+pub use schedule::SchedulerFlags;
 pub use types::{ErlOption, ListIterator, MapIterator};
 
 /// A copyable handle to one BEAM term for the duration of a normal NIF call.
@@ -364,6 +379,18 @@ fn with_nif_call(
 /// Rustler scheduling helpers supported by DREAM's call-scoped [`Env`].
 pub mod schedule {
     use super::Env;
+
+    /// The scheduler class selected for a Rustler NIF.
+    ///
+    /// The numeric values match Rustler 0.37 and OTP's NIF scheduler flags.
+    pub enum SchedulerFlags {
+        /// Run on a normal scheduler thread.
+        Normal = 0,
+        /// Run on a dirty CPU scheduler thread.
+        DirtyCpu = 1,
+        /// Run on a dirty I/O scheduler thread.
+        DirtyIo = 2,
+    }
 
     /// Charge a percentage of the calling process's scheduling timeslice.
     ///
