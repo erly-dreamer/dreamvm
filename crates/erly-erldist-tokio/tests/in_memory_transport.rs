@@ -11,12 +11,14 @@
 
 use std::time::Duration;
 
-use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
-use erly_erldist_tokio::{
-    AcceptOptions, AcceptDecision, ConnectOptions, accept_with_stream, connect_with_stream,
+use erly_erldist::{
+    AsyncAdapter, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
 };
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_erldist_tokio::{
+    AcceptDecision, AcceptOptions, ConnectOptions, accept_with_stream, connect_with_stream,
+};
 use erly_etf::Term;
+use erly_symbols::{Atom, NodeName, Pid};
 use tokio::io::duplex;
 
 const COOKIE: &str = "testcookie";
@@ -84,9 +86,10 @@ async fn in_memory_duplex_drives_handshake_and_round_trip_message() {
     });
 
     // Initiator side: drives the dist handshake over the client_stream end.
-    let mut client_conn = connect_with_stream(client_stream, &init_id, &peer_name, COOKIE, &connect_opts)
-        .await
-        .expect("connect_with_stream handshake");
+    let mut client_conn =
+        connect_with_stream(client_stream, &init_id, &peer_name, COOKIE, &connect_opts)
+            .await
+            .expect("connect_with_stream handshake");
 
     let mut server_conn = accept_handle.await.expect("accept task panicked");
 
@@ -143,7 +146,10 @@ async fn in_memory_duplex_drives_handshake_and_round_trip_message() {
         message: Term::Atom(Atom::from_latin1(b"reply").expect("valid atom")),
         trace_token: None,
     };
-    server_conn.send(reply).await.expect("send reply over duplex");
+    server_conn
+        .send(reply)
+        .await
+        .expect("send reply over duplex");
 
     let reply_events = client_conn.poll().await.expect("poll for reply");
     assert!(
@@ -197,9 +203,10 @@ async fn in_memory_duplex_surfaces_closed_when_peer_drops() {
         .expect("accept_with_stream handshake")
     });
 
-    let mut client_conn = connect_with_stream(client_stream, &init_id, &peer_name, COOKIE, &connect_opts)
-        .await
-        .expect("connect_with_stream handshake");
+    let mut client_conn =
+        connect_with_stream(client_stream, &init_id, &peer_name, COOKIE, &connect_opts)
+            .await
+            .expect("connect_with_stream handshake");
 
     let server_conn = accept_handle.await.expect("accept task panicked");
 
@@ -224,9 +231,6 @@ async fn in_memory_duplex_surfaces_closed_when_peer_drops() {
 
 // Small wrapper so the second test reads cleanly. tokio::io::duplex returns
 // the same type for both ends; the alias keeps the call sites legible.
-fn duplex_pipe() -> (
-    tokio::io::DuplexStream,
-    tokio::io::DuplexStream,
-) {
+fn duplex_pipe() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
     duplex(1024 * 1024)
 }
