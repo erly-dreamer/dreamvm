@@ -550,8 +550,8 @@ when the crate actually lands. Scope docs at
 | `erly-epmd-tokio`             | 5    | 2     | ready (v0.1) |
 | `erly-epmd-host-core`         | 4    | 4     | ready (v0.1) |
 | `erly-epmd-host-tokio`        | 5    | 2     | ready (v0.1) |
-| `erly-erldist-tokio`          | 5    | 2     | ready (v0.1) |
-| `erly-erldist-tls-tokio`      | 5    | 2     | ready (v0.1) |
+| `erly-erldist-tokio`          | 5    | 2     | ready (v0.2) |
+| `erly-erldist-tls-tokio`      | 5    | 2     | ready (v0.2) |
 | `erly-rpc-tokio`              | 5    | 2     | ready (v0.2) |
 | `erly-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `erly-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
@@ -906,11 +906,13 @@ definitions.
 Four new crates + harness surface:
 
 - **`erly-epmd-tokio`** -- tokio EPMD client.
-- **`erly-erldist-tokio`** -- tokio `AsyncAdapter` over
-  `tokio::net::TcpStream`. Inherits the differential oracle
+- **`erly-erldist-tokio`** -- tokio `AsyncAdapter` generic over
+  `S: AsyncRead + AsyncWrite + Unpin + Send` (default
+  `tokio::net::TcpStream`). Inherits the differential oracle
   of `erly-erldist` per ADR 0016.
 - **`erly-erldist-tls-tokio`** -- TLS variant using
-  `tokio-rustls`.
+  `tokio-rustls`, generic over the underlying stream `S`
+  (default `TcpStream`).
 - **`erly-rpc-tokio`** -- async RPC driver; per-peer background
   task driving `Rpc::on_event`.
 - **`erly-otp-harness`** async surface -- `MockAsyncAdapter`
