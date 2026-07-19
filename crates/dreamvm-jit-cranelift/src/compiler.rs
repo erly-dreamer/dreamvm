@@ -49,7 +49,7 @@
 // existing unsafe-jit Send/Sync contract governs whole CompiledFunction moves.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(feature = "unsafe-jit")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -1186,13 +1186,14 @@ impl JitCompiler {
         ext_view: &ExtView,
         code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         ext_caller: bool,
-    ) -> Result<(NativeMap, Vec<CompiledFunction>), JitError> {
-        let mut native_map: NativeMap = HashMap::new();
+    ) -> Result<(JitNativeCalleePlan, Vec<CompiledFunction>), JitError> {
+        let mut native_plan = JitNativeCalleePlan::default();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
+        let lowering_policy = NativeLoweringPolicy::jit();
 
         let fully_inlinable = {
             let mut stack = vec![(func_ir.name.clone(), func_ir.arity)];
-            let mut budget = s3_inline_budget();
+            let mut budget = lowering_policy.inline_budget;
             let empty = HashSet::new();
             region_inlinable(
                 module,
@@ -1213,6 +1214,7 @@ impl JitCompiler {
                 label_map,
                 instrs,
                 (&func_ir.name, func_ir.arity),
+                lowering_policy,
                 self.bif_table.as_ref(),
             )
             .map_err(|name| JitError::UnsupportedOpcode { name })?;
@@ -1227,6 +1229,7 @@ impl JitCompiler {
                 instrs,
                 (&func_ir.name, func_ir.arity),
                 func_ir.entry.0,
+                lowering_policy,
                 self.bif_table.as_ref(),
             );
 
@@ -1234,25 +1237,7 @@ impl JitCompiler {
             // body is compiled once). Compile each target into the shared module
             // and own it so its exact binding outlives the code that calls in.
             let all_targets: HashSet<u32> = native_targets.union(&tail_targets).copied().collect();
-            let mut ordered_targets = Vec::with_capacity(all_targets.len());
-            for instr in instrs {
-                let label = match instr {
-                    Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } => {
-                        label.0
-                    }
-                    _ => continue,
-                };
-                if all_targets.contains(&label) && !ordered_targets.contains(&label) {
-                    ordered_targets.push(label);
-                }
-            }
-            let mut missing: Vec<u32> = all_targets
-                .iter()
-                .copied()
-                .filter(|label| !ordered_targets.contains(label))
-                .collect();
-            missing.sort_unstable();
-            ordered_targets.extend(missing);
+            let ordered_targets = ordered_local_targets(instrs, &all_targets);
             for label_n in ordered_targets {
                 let callee = *label_map.get(&label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
@@ -1270,18 +1255,24 @@ impl JitCompiler {
                     &mut local_scratch_dispatch,
                 )?;
                 let context_ordinal = owned_callees.len();
-                native_map.insert(
+                native_plan.edges.insert(
                     label_n,
-                    NativeCallee {
+                    NativeCalleeEdge {
+                        identity: NativeFunctionIdentity::new(
+                            callee.entry.0,
+                            NativeFunctionRole::Entry,
+                        ),
                         func_id: compiled.func_id,
                         context_ordinal,
-                        binding: Arc::clone(&compiled.code_binding),
                     },
                 );
+                native_plan
+                    .bindings
+                    .push(Arc::clone(&compiled.code_binding));
                 owned_callees.push(compiled);
             }
         }
-        Ok((native_map, owned_callees))
+        Ok((native_plan, owned_callees))
     }
 
     /// Plan the NON-member native call-outs of a recursion SCC (a `Call` from a
@@ -1322,7 +1313,7 @@ impl JitCompiler {
             }
         }
 
-        let mut native_map: NativeMap = HashMap::new();
+        let mut native_plan = JitNativeCalleePlan::default();
         let mut owned: Vec<CompiledFunction> = Vec::new();
         for label_n in targets {
             let Some(callee) = label_map.get(&label_n).copied() else {
@@ -1385,35 +1376,72 @@ impl JitCompiler {
                 return Ok(None);
             }
             let context_ordinal = owned.len();
-            native_map.insert(
+            native_plan.edges.insert(
                 label_n,
-                NativeCallee {
+                NativeCalleeEdge {
+                    identity: NativeFunctionIdentity::new(
+                        callee.entry.0,
+                        NativeFunctionRole::Entry,
+                    ),
                     func_id: compiled.func_id,
                     context_ordinal,
-                    binding: Arc::clone(&compiled.code_binding),
                 },
             );
+            native_plan
+                .bindings
+                .push(Arc::clone(&compiled.code_binding));
             owned.push(compiled);
         }
-        Ok(Some((native_map, owned)))
+        Ok(Some((native_plan, owned)))
     }
 }
 
 /// The resolved non-member native call-out targets of a recursion SCC
 /// (`entry-label -> FuncId + exact context ordinal`) plus the owned compiled
 /// callees whose bindings and code must outlive the calling body.
-#[derive(Clone)]
-struct NativeCallee {
+#[derive(Debug, Clone, Copy)]
+struct NativeCalleeEdge {
+    identity: NativeFunctionIdentity,
     func_id: FuncId,
     context_ordinal: usize,
-    binding: Arc<CodeBinding>,
 }
 
-type NativeMap = HashMap<u32, NativeCallee>;
-type RecursionCallOutPlan = (NativeMap, Vec<CompiledFunction>);
+type NativeMap = HashMap<u32, NativeCalleeEdge>;
 
-fn native_context_bindings(native_map: &NativeMap) -> Vec<LocalContextBinding> {
-    let mut ordered: Vec<&NativeCallee> = native_map.values().collect();
+/// JIT-only ownership paired with the backend-neutral local-call edges used by
+/// lowering. Persistent planning can consume identities and ordinals without
+/// acquiring a live binding or compiled-function owner.
+#[derive(Default)]
+struct JitNativeCalleePlan {
+    edges: NativeMap,
+    bindings: Vec<Arc<CodeBinding>>,
+}
+
+type RecursionCallOutPlan = (JitNativeCalleePlan, Vec<CompiledFunction>);
+
+fn ordered_local_targets(instrs: &[Instruction], targets: &HashSet<u32>) -> Vec<u32> {
+    let mut ordered = Vec::with_capacity(targets.len());
+    for instruction in instrs {
+        let label = match instruction {
+            Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } => label.0,
+            _ => continue,
+        };
+        if targets.contains(&label) && !ordered.contains(&label) {
+            ordered.push(label);
+        }
+    }
+    let mut missing: Vec<u32> = targets
+        .iter()
+        .copied()
+        .filter(|label| !ordered.contains(label))
+        .collect();
+    missing.sort_unstable();
+    ordered.extend(missing);
+    ordered
+}
+
+fn native_context_bindings(native_plan: &JitNativeCalleePlan) -> Vec<LocalContextBinding> {
+    let mut ordered: Vec<&NativeCalleeEdge> = native_plan.edges.values().collect();
     ordered.sort_by_key(|callee| callee.context_ordinal);
     for (ordinal, callee) in ordered.iter().enumerate() {
         assert_eq!(
@@ -1421,14 +1449,29 @@ fn native_context_bindings(native_map: &NativeMap) -> Vec<LocalContextBinding> {
             "native context ordinals must be dense and deterministic"
         );
     }
-    ordered
-        .into_iter()
-        .map(|callee| LocalContextBinding::External(Arc::clone(&callee.binding)))
+    let identities: BTreeSet<_> = ordered.iter().map(|callee| callee.identity).collect();
+    assert_eq!(
+        identities.len(),
+        ordered.len(),
+        "one native callee identity must occupy one context ordinal"
+    );
+    assert_eq!(
+        ordered.len(),
+        native_plan.bindings.len(),
+        "every native callee edge must have one JIT binding owner"
+    );
+    native_plan
+        .bindings
+        .iter()
+        .map(|binding| LocalContextBinding::External(Arc::clone(binding)))
         .collect()
 }
 
-fn scc_context_bindings(native_map: &NativeMap, member_count: usize) -> Vec<LocalContextBinding> {
-    let mut bindings = native_context_bindings(native_map);
+fn scc_context_bindings(
+    native_plan: &JitNativeCalleePlan,
+    member_count: usize,
+) -> Vec<LocalContextBinding> {
+    let mut bindings = native_context_bindings(native_plan);
     bindings.extend((0..member_count).map(LocalContextBinding::Group));
     bindings
 }
@@ -1633,6 +1676,22 @@ fn encode_get_list_dst(dst: Register) -> u32 {
 /// rejected whole and the head stays interpreter-only. See
 /// `docs/perf/experiments/jit-s3-inter-function-inlining.md` (Q1).
 const S3_INLINE_BUDGET: usize = 256;
+
+/// Compile-time choices that can change the native definition graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeLoweringPolicy {
+    inline_budget: usize,
+    force_inline_only: bool,
+}
+
+impl NativeLoweringPolicy {
+    fn jit() -> Self {
+        Self {
+            inline_budget: s3_inline_budget(),
+            force_inline_only: force_inline_only(),
+        }
+    }
+}
 
 /// The effective inline budget, overridable via `DREAM_JIT_BUDGET` for the S3d
 /// budget-bump A/B (comparing "raise the budget so S3a inlines the repeated head"
@@ -2884,8 +2943,7 @@ fn emit_body(
     assert_material_addresses_are_not_embedded(&ctx.func, &state.materials);
     #[cfg(test)]
     assert_helper_addresses_are_not_embedded(&ctx.func);
-    jit_module.define_function(func_id, &mut ctx)?;
-    jit_module.clear_context(&mut ctx);
+    define_shared_clif(jit_module, func_id, &mut ctx)?;
 
     Ok(state)
 }
@@ -3175,10 +3233,11 @@ impl JitSymbolNamespace {
 fn declare_native_function(
     module_backend: &mut impl Module,
     symbol_name: &str,
+    linkage: Linkage,
     call_conv: Option<CallConv>,
 ) -> Result<FuncId, JitError> {
     let signature = main_sig(module_backend, call_conv);
-    Ok(module_backend.declare_function(symbol_name, Linkage::Local, &signature)?)
+    Ok(module_backend.declare_function(symbol_name, linkage, &signature)?)
 }
 
 fn declare_jit_function(
@@ -3199,7 +3258,7 @@ fn declare_jit_function_identity(
     call_conv: Option<CallConv>,
 ) -> Result<FuncId, JitError> {
     let symbol_name = namespace.function_name(function);
-    declare_native_function(module_backend, &symbol_name, call_conv)
+    declare_native_function(module_backend, &symbol_name, Linkage::Local, call_conv)
 }
 
 fn emit_main_wrapper(
@@ -3232,8 +3291,7 @@ fn emit_main_wrapper(
     #[cfg(test)]
     assert_helper_addresses_are_not_embedded(&ctx.func);
 
-    jit_module.define_function(wrapper_id, &mut ctx)?;
-    jit_module.clear_context(&mut ctx);
+    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
     Ok(())
 }
 
@@ -3272,9 +3330,59 @@ fn emit_entry_label_wrapper(
     builder.ins().return_(&[status]);
     builder.finalize();
 
-    jit_module.define_function(wrapper_id, &mut ctx)?;
-    jit_module.clear_context(&mut ctx);
+    define_shared_clif(jit_module, wrapper_id, &mut ctx)?;
     Ok(())
+}
+
+/// Submit one fully constructed CLIF definition through the shared module seam.
+///
+/// Every current JIT body and wrapper crosses this seam. A future object adapter
+/// can consume the same completed CLIF, but object configuration, relocations,
+/// and output parity remain work for that adapter and its tests.
+fn define_shared_clif(
+    module_backend: &mut impl Module,
+    func_id: FuncId,
+    context: &mut Context,
+) -> Result<(), JitError> {
+    #[cfg(test)]
+    capture_shared_clif(&context.func);
+    module_backend.define_function(func_id, context)?;
+    module_backend.clear_context(context);
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHARED_CLIF_CAPTURE: std::cell::RefCell<Option<Vec<String>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn capture_shared_clif(function: &Function) {
+    SHARED_CLIF_CAPTURE.with(|capture| {
+        if let Some(definitions) = capture.borrow_mut().as_mut() {
+            definitions.push(function.display().to_string());
+        }
+    });
+}
+
+#[cfg(test)]
+fn with_shared_clif_capture<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    SHARED_CLIF_CAPTURE.with(|capture| {
+        assert!(
+            capture.borrow_mut().replace(Vec::new()).is_none(),
+            "CLIF capture cannot be nested"
+        );
+    });
+    let result = run();
+    let definitions = SHARED_CLIF_CAPTURE.with(|capture| {
+        capture
+            .borrow_mut()
+            .take()
+            .expect("CLIF capture must remain active")
+    });
+    (result, definitions)
 }
 
 /// Run `JITModule::finalize_definitions`, converting any backend panic into a
@@ -3770,8 +3878,7 @@ fn emit_list_filter_rem_ne_zero(
     builder.ins().return_(&[status]);
     builder.finalize();
 
-    jit_module.define_function(func_id, &mut ctx)?;
-    jit_module.clear_context(&mut ctx);
+    define_shared_clif(jit_module, func_id, &mut ctx)?;
     Ok(())
 }
 
@@ -3793,12 +3900,19 @@ fn compile_one(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
-    native_map: &NativeMap,
+    native_plan: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
     let ext = ExtCallCtx::default();
     compile_one_ext(
-        jit_module, module, func_ir, instrs, native_map, &ext, false, bif_table,
+        jit_module,
+        module,
+        func_ir,
+        instrs,
+        native_plan,
+        &ext,
+        false,
+        bif_table,
     )
 }
 
@@ -3813,7 +3927,7 @@ fn compile_process_one(
     let y_depth = process_region_admit(func_ir, instrs, bif_table)
         .map_err(|name| JitError::UnsupportedOpcode { name })?;
     let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
-    let empty_native: NativeMap = HashMap::new();
+    let empty_native = JitNativeCalleePlan::default();
     let empty_ext = ExtCallCtx::default();
     let func_id = declare_jit_function(
         jit_module,
@@ -3827,7 +3941,7 @@ fn compile_process_one(
         module,
         func_ir,
         instrs,
-        &empty_native,
+        &empty_native.edges,
         &empty_ext,
         None,
         &y_depth,
@@ -3884,7 +3998,7 @@ fn compile_one_ext(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
-    native_map: &NativeMap,
+    native_plan: &JitNativeCalleePlan,
     ext: &ExtCallCtx,
     ext_caller: bool,
     bif_table: &BifTable,
@@ -3894,7 +4008,7 @@ fn compile_one_ext(
     // The S3d native-call set for THIS function (labels the caller already
     // validated + compiled as separate functions; their `FuncId`s are in
     // `native_map`). The pre-scan and the emitter treat these as native calls.
-    let native: HashSet<u32> = native_map.keys().copied().collect();
+    let native: HashSet<u32> = native_plan.edges.keys().copied().collect();
 
     // Region pre-scan BEFORE allocating Cranelift resources: `region_inlinable`
     // rejects any op the leaf / S3a path cannot lower (keeping the head
@@ -3932,7 +4046,7 @@ fn compile_one_ext(
         module,
         func_ir,
         instrs,
-        native_map,
+        &native_plan.edges,
         ext,
         None,
         &y_depth,
@@ -3947,7 +4061,7 @@ fn compile_one_ext(
     maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
     let code_binding = CodeBinding::batch(vec![
-        ext.code_binding_spec(state.materials, native_context_bindings(native_map)),
+        ext.code_binding_spec(state.materials, native_context_bindings(native_plan)),
     ])
     .pop()
     .expect("single emitted body has one code binding");
@@ -3985,7 +4099,7 @@ fn compile_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &NativeMap,
+    extern_natives: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
@@ -4038,7 +4152,7 @@ fn compile_scc(
             (
                 body_fid,
                 m.func_ir.arity,
-                extern_natives.len() + member_index,
+                extern_natives.edges.len() + member_index,
             ),
         );
     }
@@ -4071,7 +4185,7 @@ fn compile_scc(
             module,
             &m.func_ir,
             instrs,
-            extern_natives,
+            &extern_natives.edges,
             &empty_ext,
             Some(rec),
             &m.y_depth,
@@ -4341,7 +4455,7 @@ fn compile_fused_non_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &NativeMap,
+    extern_natives: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     if members.len() == 1 {
@@ -4361,7 +4475,7 @@ fn compile_fused_non_tail_direct_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &NativeMap,
+    extern_natives: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
@@ -4407,7 +4521,7 @@ fn compile_fused_non_tail_direct_scc(
             module,
             &m.func_ir,
             &instrs,
-            extern_natives,
+            &extern_natives.edges,
             &empty_ext,
             Some(rec),
             &y_depth,
@@ -4466,7 +4580,7 @@ fn compile_fused_non_tail_shared_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &NativeMap,
+    extern_natives: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let namespace = JitSymbolNamespace::fresh();
@@ -4514,7 +4628,7 @@ fn compile_fused_non_tail_shared_scc(
         module,
         &members[0].func_ir,
         &instrs,
-        extern_natives,
+        &extern_natives.edges,
         &empty_ext,
         Some(rec),
         &y_depth,
@@ -4662,7 +4776,7 @@ fn compile_fused_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
-    extern_natives: &NativeMap,
+    extern_natives: &JitNativeCalleePlan,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
@@ -4706,7 +4820,7 @@ fn compile_fused_tail_scc(
             module,
             &m.func_ir,
             &instrs,
-            extern_natives,
+            &extern_natives.edges,
             &empty_ext,
             Some(rec),
             &y_depth,
@@ -9027,11 +9141,12 @@ fn plan_native_targets(
     label_map: &HashMap<u32, &FunctionIr>,
     slice: &[Instruction],
     self_mfa: (&AtomIndex, u32),
+    policy: NativeLoweringPolicy,
     bif_table: &BifTable,
 ) -> Result<HashSet<u32>, &'static str> {
     // Budget-bump A/B baseline: force every callee onto the S3a inline path so
     // the lab can measure inline-N-copies vs the native call on the same module.
-    if force_inline_only() {
+    if policy.force_inline_only {
         return Ok(HashSet::new());
     }
     let mut counts: HashMap<u32, usize> = HashMap::new();
@@ -9088,13 +9203,14 @@ fn plan_tail_targets(
     slice: &[Instruction],
     self_mfa: (&AtomIndex, u32),
     self_entry: u32,
+    policy: NativeLoweringPolicy,
     bif_table: &BifTable,
 ) -> HashSet<u32> {
     // Budget-bump A/B baseline parity: when the lab forces max-inline, a general
     // tail call has no continuation to inline into, so there is nothing to force
     // -- but honour the knob by planning no native tail calls (the function then
     // deopts, matching the pre-tail-call baseline).
-    if force_inline_only() {
+    if policy.force_inline_only {
         return HashSet::new();
     }
     let mut tails: HashSet<u32> = HashSet::new();
@@ -14623,6 +14739,148 @@ mod tests {
     fn atom_index(name: &str) -> AtomIndex {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
         AtomIndex::pack(atom, 1, 0)
+    }
+
+    fn synthetic_module(
+        module_name: &str,
+        functions: Vec<(&str, u32, u32, Vec<Instruction>)>,
+    ) -> DreamModule {
+        let module = atom_index(module_name);
+        let mut lowered = Vec::new();
+        let mut function_irs = Vec::new();
+        let mut offsets = dreamvm_ir::LabelOffsets::new();
+        let mut info_label = 1u32;
+        for (name, arity, entry, body) in functions {
+            let function = atom_index(name);
+            offsets.insert(Label(info_label), lowered.len());
+            lowered.push(Instruction::Label { n: info_label });
+            lowered.push(Instruction::FuncInfo {
+                module: module.clone(),
+                function: function.clone(),
+                arity,
+            });
+            offsets.insert(Label(entry), lowered.len());
+            lowered.push(Instruction::Label { n: entry });
+            for instruction in body {
+                if let Instruction::Label { n } = &instruction {
+                    offsets.insert(Label(*n), lowered.len());
+                }
+                lowered.push(instruction);
+            }
+            function_irs.push(FunctionIr {
+                name: function,
+                arity,
+                entry: Label(entry),
+            });
+            info_label = info_label.max(entry).saturating_add(1);
+        }
+        DreamModule::with_defaults(module, function_irs, lowered, offsets)
+    }
+
+    fn s3d_graph_module() -> DreamModule {
+        let mut large_callee = (0..140)
+            .map(|_| Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::X(0),
+            })
+            .collect::<Vec<_>>();
+        large_callee.push(Instruction::Return);
+        synthetic_module(
+            "artifact_s3d",
+            vec![
+                (
+                    "head",
+                    1,
+                    2,
+                    vec![
+                        Instruction::Call {
+                            arity: 1,
+                            label: Label(4),
+                        },
+                        Instruction::Call {
+                            arity: 1,
+                            label: Label(4),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+                ("callee", 1, 4, large_callee),
+            ],
+        )
+    }
+
+    fn recursion_callout_module() -> DreamModule {
+        synthetic_module(
+            "artifact_recursion_callout",
+            vec![
+                (
+                    "loop",
+                    0,
+                    2,
+                    vec![
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(4),
+                        },
+                        Instruction::Call {
+                            arity: 0,
+                            label: Label(2),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+                (
+                    "callout",
+                    0,
+                    4,
+                    vec![
+                        Instruction::Move {
+                            src: Operand::Literal(lit(Term::int(7))),
+                            dst: Register::X(0),
+                        },
+                        Instruction::Return,
+                    ],
+                ),
+            ],
+        )
+    }
+
+    fn capture_compile(module: &DreamModule, entry_label: u32) -> Vec<String> {
+        let function = module
+            .functions
+            .iter()
+            .find(|function| function.entry.0 == entry_label)
+            .expect("test entry must exist");
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("test compiler");
+        let (compiled, mut definitions) = with_shared_clif_capture(|| {
+            compiler.compile_function(module, function.name.clone(), function.arity)
+        });
+        compiled.expect("test shape must compile");
+        definitions.sort();
+        definitions
+    }
+
+    #[test]
+    fn shared_clif_capture_is_deterministic_for_initial_artifact_shapes() {
+        let shapes = [
+            ("S3d closed graph", s3d_graph_module(), 2, 2usize),
+            (
+                "SCC nonmember callout",
+                recursion_callout_module(),
+                2,
+                2usize,
+            ),
+        ];
+        for (name, module, entry, expected_definitions) in shapes {
+            let first = capture_compile(&module, entry);
+            let second = capture_compile(&module, entry);
+            assert_eq!(
+                first, second,
+                "{name} CLIF changed across identical lowering"
+            );
+            assert_eq!(first.len(), expected_definitions, "{name} definition graph");
+            assert!(first.iter().all(|definition| !definition.is_empty()));
+        }
     }
 
     #[cfg(feature = "unsafe-jit")]
