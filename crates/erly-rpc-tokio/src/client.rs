@@ -190,7 +190,7 @@ where
     /// [`DriveError::Timeout`].
     ///
     /// Returns the raw worker-exit-reason [`Term`] the state machine stored
-    /// in [`Status::Ready`]; decode it via [`ErpcReply::parse`] to
+    /// in [`Status::Ready`]; decode it via [`ErpcReply::parse`](erly_rpc::ErpcReply::parse) to
     /// distinguish `Return` / `Throw` / `Exit` / `Error` / `Down`.
     pub async fn erpc_call(
         &self,

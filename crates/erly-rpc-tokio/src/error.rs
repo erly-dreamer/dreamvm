@@ -79,7 +79,7 @@ pub enum DriveError<E: std::error::Error + 'static> {
     /// An erpc entry point was invoked against an [`Rpc`](erly_rpc::Rpc)
     /// constructed with `spawn_negotiated = false`. erpc requires
     /// `DFLAG_SPAWN` to have been negotiated at the underlying distribution
-    /// handshake; construct the [`Rpc`] via `Rpc::new(local, true)` only when
+    /// handshake; construct the [`Rpc`](erly_rpc::Rpc) via `Rpc::new(local, true)` only when
     /// the adapter's `negotiated_flags().contains(DFlag::Spawn)`.
     ///
     /// Surfaces from [`AsyncClient::erpc_call`](crate::AsyncClient::erpc_call)

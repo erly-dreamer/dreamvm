@@ -20,7 +20,7 @@ erly-eprof = { path = "../erly-eprof", version = "0.1.0" }
 erly-eprof-blocking = { path = "../erly-eprof-blocking", version = "0.1.0" }
 erly-file = { path = "../erly-file", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.2.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.2.0" }
 thiserror = { workspace = true }

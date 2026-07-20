@@ -10,7 +10,7 @@ use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, SpawnReplyFlags
 use erly_etf::Term;
 use erly_otp_harness::mock::atom;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
-use erly_rpc::{ErpcOptions, ErpcReply, Rpc, Status};
+use erly_rpc::{ErpcOptions, ErpcReply, Rpc};
 use erly_rpc_tokio::{AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop};
 use erly_symbols::{Atom, MonitorTarget, Pid};
 use tokio::sync::{mpsc, oneshot};
@@ -402,7 +402,19 @@ async fn erpc_cast_on_failing_adapter_surfaces_nodedown() {
     );
 }
 
-#[allow(dead_code)]
-fn _suppress_unused() {
-    let _ = Status::Pending;
+#[tokio::test]
+async fn erpc_call_on_failing_adapter_surfaces_nodedown() {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    let rpc = rpc_with_spawn();
+    let client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
+
+    let result = client.erpc_call(atom("m"), atom("f"), vec![]).await;
+    client.shutdown().await;
+
+    let err = result.expect_err("expected Err on failing adapter");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("NodeDown") || msg.contains("node went down"),
+        "wrapper error should carry NodeDown on send failure: {msg}"
+    );
 }
