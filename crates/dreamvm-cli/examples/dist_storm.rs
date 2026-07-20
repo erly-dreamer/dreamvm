@@ -179,6 +179,10 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for Storm
             DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
+            // Unreachable while the erpc mode drives the rex path. When it
+            // adopts AsyncClient::erpc_call, promote this to a typed variant
+            // (a peer without DFLAG_SPAWN is a real, reportable condition).
+            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
         }
     }
 }

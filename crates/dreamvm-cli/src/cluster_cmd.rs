@@ -328,6 +328,9 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for Statu
             DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
+            // Unreachable: the status probe only issues run_rpc, never erpc.
+            // Same mapping erly-code-tokio (the mirrored pattern) uses.
+            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
         }
     }
 }

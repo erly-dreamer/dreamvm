@@ -240,6 +240,9 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for RpcEr
             DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
+            // Unreachable: this client only issues run_rpc, never erpc.
+            // Same mapping erly's own wrapper clients use for the variant.
+            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
         }
     }
 }
