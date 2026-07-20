@@ -57,9 +57,7 @@ fn identities() -> (HandshakeIdentity, HandshakeIdentity) {
 async fn in_memory_duplex_drives_handshake_and_round_trip_message() {
     let (init_id, acc_id) = identities();
 
-    // 1 MiB buffer: more than enough for the handshake frames + a small
-    // application message without any write blocking.
-    let (client_stream, server_stream) = duplex(1024 * 1024);
+    let (client_stream, server_stream) = duplex_pipe();
 
     let connect_opts = ConnectOptions {
         handshake_timeout: Duration::from_secs(5),
@@ -232,8 +230,9 @@ async fn in_memory_duplex_surfaces_closed_when_peer_drops() {
     );
 }
 
-// Small wrapper so the second test reads cleanly. tokio::io::duplex returns
-// the same type for both ends; the alias keeps the call sites legible.
+// Shared pipe constructor for both tests. 1 MiB buffer: more than enough
+// for the handshake frames + a small application message without any
+// write blocking.
 fn duplex_pipe() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
     duplex(1024 * 1024)
 }

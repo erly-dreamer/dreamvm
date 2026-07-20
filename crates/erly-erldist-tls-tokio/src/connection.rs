@@ -371,7 +371,7 @@ impl From<&TlsDistConnectionStats> for DistConnectionStats {
 /// `tokio::sync::Mutex` for multi-task sharing.
 ///
 /// Cancellation safety: `poll().await` is NOT cancellation-safe in the
-/// strong sense (partial readings may be lost if the future is dropped
+/// strong sense (partial reads may be lost if the future is dropped
 /// mid-read). Drive from a dedicated task.
 pub struct TlsDistConnection<S = TcpStream>
 where

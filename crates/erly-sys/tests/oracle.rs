@@ -40,7 +40,6 @@ struct Oracle {
 #[derive(serde::Deserialize)]
 struct Entry {
     description: String,
-    #[allow(dead_code)]
     setup_ops: String,
     bif: String,
     #[allow(dead_code)]
