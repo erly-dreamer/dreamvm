@@ -34,8 +34,7 @@ Items surfaced from the dreamvm workspace docs (`docs/decisions/0035-pluggable-d
 then consumed dreamvm-side; see the per-crate scope-doc Deferred
 entries for implementation detail.
 
-- **ADR 0035 (pluggable transport trait).** Shipped in
-  `erly-erldist-tokio` v0.2 and `erly-erldist-tls-tokio` v0.2.
+- **ADR 0035 (pluggable transport trait).** Shipped.
   `DistConnection<S = TcpStream>` and `TlsDistConnection<S =
   TcpStream>` parameterise over `S: AsyncRead + AsyncWrite + Unpin +
   Send`. Plain TCP remains the default instantiation; an in-memory
@@ -47,22 +46,25 @@ entries for implementation detail.
   erly-side next: flips its ADR 0035 from Proposed to Accepted and
   collapses its `DistTransport` enum to one generic parameter.
 
-- **`erly-rpc-tokio::AsyncClient` lacks an `erpc` method.**
-  `erly-rpc` (sans-io codec) already implements `Rpc::erpc_call` /
-  `Rpc::erpc_cast` via the modern `spawn_request` path; the async
-  driver tier surfaces only the legacy rex `run_rpc`. dreamvm's
-  `dist_storm` rig wanted to drive an `erpc` method against a DREAM
-  daemon responder but couldn't, forcing it to use a C-BEAM `erl`
-  baseline instead. Add `AsyncClient::erpc_call(_with_options)` /
-  `erpc_cast` (and matching `DriverCmd::IssueErpcCall` /
-  `IssueErpcCast` arms) that delegate to the codec's existing
-  erpc paths. Detail: `docs/crates/erly-rpc-tokio.md` Deferred.
+- **`erly-rpc-tokio::AsyncClient` erpc surface.** Shipped.
+  `AsyncClient::erpc_call(_with_options)` / `erpc_cast` (and
+  matching `DriverCmd::IssueErpcCall` / `IssueErpcCast` arms)
+  delegate to the codec's existing `Rpc::erpc_call` /
+  `Rpc::erpc_cast`. A new `DriveError::SpawnNotNegotiated { label }`
+  variant surfaces when the caller's `Rpc` was built with
+  `spawn_negotiated = false`; downstream wrapper clients that do
+  not surface an erpc-typed method map the variant to their existing
+  `DriverGone` shape (none of them route through erpc today, so the
+  mapping is unreachable from their public surface). The
+  dreamvm-side consumer (the `dist_storm` rig) now has the erpc
+  entry point and can drive a DREAM daemon responder directly
+  rather than falling back to a C-BEAM `erl` baseline. Detail:
+  `docs/crates/erly-rpc-tokio.md`.
 
-- **`net_kernel:dflag_unicode_io/1`.** dreamvm backlog routes this
-  to `erly-net-kernel-tokio` when a distribution consumer needs
-  it. Shipped: `encode_dflag_unicode_io_call` / `parse_dflag_unicode_io_reply`
-  in `erly-net-kernel` plus thin wrappers on the `-blocking` and `-tokio`
-  siblings. Detail: `docs/crates/erly-net-kernel.md`.
+- **`net_kernel:dflag_unicode_io/1`.** Shipped.
+  `encode_dflag_unicode_io_call` / `parse_dflag_unicode_io_reply`
+  in `erly-net-kernel` plus thin wrappers on the `-blocking` and
+  `-tokio` siblings. Detail: `docs/crates/erly-net-kernel.md`.
 
 - **io_uring socket backend for `erly-erldist-tokio`.** dreamvm
   perf experiments attribute the residual small-message RTT
@@ -75,9 +77,13 @@ entries for implementation detail.
   round-trip oracle + live-node test gate it). ADR 0009 governs
   the unsafe surface: per-crate feature gate, default-off, and a
   >=20% improvement criterion on the RTT workload. Builds on the
-  v0.2 generic-over-stream shape (the io_uring backend composes
-  as a different concrete `S`). Detail: `docs/crates/erly-erldist-tokio.md`
-  Deferred.
+  ADR 0035 generic-over-stream shape (the io_uring backend composes
+  as a different concrete `S`). The non-blocking write path in
+  `transport::try_flush_write_buf` (Poll::Pending interpreted as
+  WouldBlock under a noop waker) is the integration point: io_uring
+  submission should compose with that accumulating-producer
+  contract rather than replacing it. Detail:
+  `docs/crates/erly-erldist-tokio.md` Deferred.
 
 ### Other cross-cutting
 
@@ -378,7 +384,7 @@ entries for implementation detail.
   (`suspend/1`, `resume/1`, `no_debug/1`, `terminate/2`, `change_code/4`)
   via `cargo xtask gen-sys-oracle` + escript probe + committed
   `crates/erly-sys/tests/fixtures/sys_oracle.toml` + `tests/oracle.rs`.
-  Two write+read BIFs remain deferred: `log/2` enable+get and
+  Write+read BIFs remain deferred: `log/2` enable+get and
   `statistics/2` enable+get cycles need multi-step session fixture
   orchestration (mutate the peer's debug/statistics state, then issue
   the read BIF against the same process) that the xtask oracle framework

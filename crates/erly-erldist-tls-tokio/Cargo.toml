@@ -1,6 +1,6 @@
 [package]
 name = "erly-erldist-tls-tokio"
-version = "0.2.0"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -19,7 +19,7 @@ description = "TLS adapter for the erly-erldist distribution state machine (toki
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.2.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-epmd-tokio = { path = "../erly-epmd-tokio", version = "0.1.0" }
 # Pure-Rust TLS. `ring` feature chosen over the default `aws-lc-rs` to avoid
 # the C compile step; simpler and sufficient for the distribution use case.

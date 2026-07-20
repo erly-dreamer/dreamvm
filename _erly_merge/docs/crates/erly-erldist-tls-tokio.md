@@ -1,7 +1,7 @@
 # erly-erldist-tls-tokio
 
 Status: ready
-Release: v0.2
+Release: v0.1
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range
 
@@ -287,7 +287,7 @@ pub enum TlsDistTokioError {
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
 
-### What's in v0.2 (ADR 0035 pluggable transport)
+### What's in v0.1 (additions, unreleased): ADR 0035 pluggable transport
 
 `TlsDistConnection` becomes generic over the underlying stream
 type `S` (default `tokio::net::TcpStream`); the TLS stream is
@@ -321,7 +321,8 @@ directly.
   future refinement could expose TLS-over-arbitrary-`S` variants
   gated on a caller need.
 
-The v0.1 -> v0.2 bump is pre-1.0 semver minor.
+The crate version stays at 0.1.0 (unreleased); the generic surface
+ships as part of the first v0.1 cut alongside the plaintext sibling.
 
 ### Cancellation safety
 

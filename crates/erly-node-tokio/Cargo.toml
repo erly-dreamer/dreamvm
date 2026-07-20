@@ -18,7 +18,7 @@ description = "Async tokio BEAM node: peer registry, async mailboxes, dist conne
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.2.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
 thiserror = { workspace = true }

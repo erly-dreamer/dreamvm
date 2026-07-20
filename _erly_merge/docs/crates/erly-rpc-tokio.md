@@ -1,7 +1,7 @@
 # erly-rpc-tokio
 
 Status: ready
-Release: v0.2
+Release: v0.1
 Layer: 5
 Peer-OTP: not directly applicable (driver tier)
 
@@ -379,7 +379,7 @@ pub enum ProactiveCancel {
   the waker on the same read; no separate `take_status` helper
   is needed (the blocking driver uses the same `poll(id)`).
 
-### What's in v0.2
+### What's in v0.1 (additions, unreleased)
 
 - `erpc_call` / `erpc_call_with_timeout` /
   `erpc_call_with_options` / `erpc_call_with_options_and_timeout`

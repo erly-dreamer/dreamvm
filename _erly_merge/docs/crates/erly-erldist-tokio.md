@@ -1,7 +1,7 @@
 # erly-erldist-tokio
 
 Status: ready
-Release: v0.2
+Release: v0.1
 Layer: 5
 Peer-OTP: 26.0+ (the default supported peer range)
 
@@ -300,7 +300,7 @@ pub enum DistTokioError {
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
 
-### What's in v0.2 (ADR 0035 pluggable transport)
+### What's in v0.1 (additions, unreleased): ADR 0035 pluggable transport
 
 `DistConnection` becomes generic over `S: AsyncRead + AsyncWrite +
 Unpin + Send` with a default of `TcpStream`. Plain TCP remains the
@@ -346,11 +346,11 @@ in this crate (transport.rs's `flush_write_buf` and
   (ADR 0035 Option B's load-bearing claim) is realisable on top
   of the generic driver.
 
-The v0.1 -> v0.2 bump is pre-1.0 semver minor: the default type
-parameter makes the change source-compatible at the call site, but
-cargo's pre-1.0 version selection still requires downstream
-`version = "0.2"` bumps in every consumer's `Cargo.toml`. The
-workspace sweep is included in the v0.2 commit set.
+  The default type parameter makes the change source-compatible at
+  the call site: existing `use erly_erldist_tokio::DistConnection`
+  references continue to resolve to `DistConnection<TcpStream>`. The
+  crate version stays at 0.1.0 (unreleased); the generic surface
+  ships as part of the first v0.1 cut.
 
 ### Out of scope
 
@@ -374,7 +374,7 @@ workspace sweep is included in the v0.2 commit set.
   the unsafe surface: per-crate feature gate, default-off, and a
   >=20% improvement criterion on the RTT workload measured
   against the tokio baseline on a quiesced host. Builds on the
-  v0.2 generic-over-stream shape (the io_uring backend composes
+  ADR 0035 generic-over-stream shape (the io_uring backend composes
   as a different concrete `S`). Wire bytes must be byte-identical
   (the ETF round-trip oracle + live-node test gate it).
 

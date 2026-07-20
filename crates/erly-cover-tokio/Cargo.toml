@@ -23,8 +23,8 @@ erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-cover-blocking = { path = "../erly-cover-blocking", version = "0.1.0" }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
-erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.2.0" }
-erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.2.0" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
