@@ -877,7 +877,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
  "digest 0.10.7",
- "fiat-crypto",
+ "fiat-crypto 0.2.9",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -1107,6 +1107,7 @@ dependencies = [
  "sm4",
  "tiny-keccak",
  "x25519-dalek",
+ "x448",
  "x509-parser",
 ]
 
@@ -1189,6 +1190,7 @@ dependencies = [
  "inventory",
  "libc",
  "nix",
+ "rustix",
  "socket2 0.5.10",
  "tokio",
  "tracing",
@@ -1337,6 +1339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-boot-image"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "erly-symbols",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-build"
 version = "0.8.0-dev"
 dependencies = [
@@ -1355,10 +1368,13 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-bif-traits",
+ "dreamvm-boot-image",
  "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",
+ "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-interp",
@@ -1404,6 +1420,8 @@ dependencies = [
 name = "dreamvm-code-server"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-boot-image",
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
@@ -1621,6 +1639,7 @@ dependencies = [
 name = "dreamvm-ir"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-etf",
  "dreamvm-loader",
  "dreamvm-term",
  "erly-beam-disasm",
@@ -1644,6 +1663,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
+ "dreamvm-native-code",
  "dreamvm-resources",
  "dreamvm-term",
  "smallvec",
@@ -1659,6 +1679,7 @@ dependencies = [
  "erly-beam-format",
  "erly-etf",
  "erly-symbols",
+ "sha2",
  "thiserror",
 ]
 
@@ -1727,6 +1748,14 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "tokio",
+]
+
+[[package]]
+name = "dreamvm-native-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-loader",
+ "sha2",
 ]
 
 [[package]]
@@ -1984,6 +2013,17 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "ed448-goldilocks"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87b5fa9e9e3dd5fe1369f380acd3dcdfa766dbd0a1cd5b048fb40e38a6a78e79"
+dependencies = [
+ "fiat-crypto 0.1.20",
+ "hex",
+ "subtle",
 ]
 
 [[package]]
@@ -2461,6 +2501,12 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e825f6987101665dea6ec934c09ec6d721de7bc1bf92248e1d5810c8cd636b77"
+
+[[package]]
+name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
@@ -2694,6 +2740,12 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+
+[[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hkdf"
@@ -3553,6 +3605,12 @@ dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90bde5296fc891b0cef12a6d03ddccc162ce7b2aff54160af9338f8d40df6d19"
 
 [[package]]
 name = "rand_core"
@@ -5016,6 +5074,17 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "zeroize",
+]
+
+[[package]]
+name = "x448"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4cd07d4fae29e07089dbcacf7077cd52dce7760125ca9a4dd5a35ca603ffebb"
+dependencies = [
+ "ed448-goldilocks",
+ "hex",
+ "rand_core 0.5.1",
 ]
 
 [[package]]
