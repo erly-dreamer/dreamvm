@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-tls-tokio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "erly-epmd-tokio",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "erly-erldist-tokio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "erly-epmd-tokio",
@@ -2485,7 +2485,9 @@ dependencies = [
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

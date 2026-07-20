@@ -6,15 +6,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use erly_erldist::{
-    AsyncAdapter, DFlags, DistEvent, DistMessage, SpawnReplyFlags, SpawnResult,
-};
+use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage, SpawnReplyFlags, SpawnResult};
 use erly_etf::Term;
 use erly_otp_harness::mock::atom;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_local_caller};
 use erly_rpc::{ErpcOptions, ErpcReply, Rpc, Status};
-use erly_symbols::{Atom, MonitorTarget, Pid};
 use erly_rpc_tokio::{AsyncClient, AsyncRpcDriver, CallOutcome, DriveError, DriverCmd, drive_loop};
+use erly_symbols::{Atom, MonitorTarget, Pid};
 use tokio::sync::{mpsc, oneshot};
 
 fn rpc_with_spawn() -> Rpc {
@@ -89,7 +87,8 @@ impl AsyncAdapter for ErpcRoundTripAdapter {
                 ref_: request_id.clone(),
                 reason,
             }));
-            self.queued_events.push_back(vec![spawn_reply, monitor_exit]);
+            self.queued_events
+                .push_back(vec![spawn_reply, monitor_exit]);
         }
         self.sent.lock().unwrap().push(msg);
         Ok(())
@@ -112,9 +111,7 @@ async fn erpc_call_returns_reply_term() {
     let rpc = rpc_with_spawn();
     let client: AsyncClient<ErpcRoundTripAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
 
-    let result = client
-        .erpc_call(atom("erlang"), atom("node"), vec![])
-        .await;
+    let result = client.erpc_call(atom("erlang"), atom("node"), vec![]).await;
     client.shutdown().await;
 
     let term = result.expect("expected Ok(reply), got Err");
@@ -146,11 +143,14 @@ async fn erpc_call_with_options_passes_options_through() {
         .await;
 
     let sent_msgs = sent.lock().unwrap().clone();
-    assert_eq!(sent_msgs.len(), 1, "exactly one SpawnRequest should be sent");
+    assert_eq!(
+        sent_msgs.len(),
+        1,
+        "exactly one SpawnRequest should be sent"
+    );
 
     let DistMessage::SpawnRequest {
-        options: wire_opts,
-        ..
+        options: wire_opts, ..
     } = &sent_msgs[0]
     else {
         panic!("expected SpawnRequest, got {:?}", sent_msgs[0]);
@@ -161,9 +161,7 @@ async fn erpc_call_with_options_passes_options_through() {
         "Link option missing: {wire_opts:?}"
     );
     assert!(
-        wire_opts
-            .iter()
-            .any(|o| matches!(o, SpawnOption::Monitor)),
+        wire_opts.iter().any(|o| matches!(o, SpawnOption::Monitor)),
         "Monitor option missing: {wire_opts:?}"
     );
     assert!(
@@ -211,10 +209,17 @@ async fn erpc_cast_does_not_wait_for_reply() {
     client.set_rpc_timeout(Duration::from_secs(2));
 
     let result = client.erpc_cast(atom("m"), atom("f"), vec![]).await;
-    assert!(result.is_ok(), "cast should return Ok after send: {result:?}");
+    assert!(
+        result.is_ok(),
+        "cast should return Ok after send: {result:?}"
+    );
 
     let sent_msgs = sent.lock().unwrap().clone();
-    assert_eq!(sent_msgs.len(), 1, "cast should send exactly one SpawnRequest");
+    assert_eq!(
+        sent_msgs.len(),
+        1,
+        "cast should send exactly one SpawnRequest"
+    );
     assert!(
         matches!(sent_msgs[0], DistMessage::SpawnRequest { .. }),
         "expected SpawnRequest, got {:?}",
@@ -349,7 +354,11 @@ async fn erpc_call_sent_message_matches_codec_direct() {
     let _ = client.erpc_call(atom("erlang"), atom("node"), vec![]).await;
 
     let sent_msgs = sent.lock().unwrap().clone();
-    assert_eq!(sent_msgs.len(), 1, "exactly one SpawnRequest should be sent");
+    assert_eq!(
+        sent_msgs.len(),
+        1,
+        "exactly one SpawnRequest should be sent"
+    );
 
     let DistMessage::SpawnRequest {
         module: sent_module,

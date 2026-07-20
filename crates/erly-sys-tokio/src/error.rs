@@ -139,6 +139,7 @@ where
             },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
+            DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
         }
     }
 }

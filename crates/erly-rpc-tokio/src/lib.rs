@@ -123,12 +123,14 @@ pub mod error;
 
 pub use client::{AsyncClient, DEFAULT_RPC_TIMEOUT, ShutdownResult};
 pub use driver::{
-    AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, DriverConfig, DriverEvent, ProactiveCancel,
-    StepResult, drive_loop,
+    AsyncRpcDriver, CallOutcome, CastFailure, DriverCmd, DriverConfig, DriverEvent,
+    ProactiveCancel, StepResult, drive_loop,
 };
 pub use error::{ClosedReason, DriveError};
 
 // Re-export the core types callers need so they don't also have to depend on
 // erly-rpc / erly-erldist directly for the driver tier.
 pub use erly_erldist::AsyncAdapter;
-pub use erly_rpc::{ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status};
+pub use erly_rpc::{
+    ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status,
+};

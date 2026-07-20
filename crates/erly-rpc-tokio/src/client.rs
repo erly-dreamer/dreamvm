@@ -318,12 +318,7 @@ where
     /// when the underlying [`Rpc`] was constructed with
     /// `spawn_negotiated = false`, or with [`DriveError::NodeDown`] when the
     /// adapter rejected the send (the driver loop is then torn down).
-    pub async fn erpc_cast(
-        &self,
-        module: Atom,
-        function: Atom,
-        args: Vec<Term>,
-    ) -> Result<(), E> {
+    pub async fn erpc_cast(&self, module: Atom, function: Atom, args: Vec<Term>) -> Result<(), E> {
         let label = Self::ERPC_CAST_LABEL;
         let (outcome_tx, outcome_rx) = oneshot::channel();
 
