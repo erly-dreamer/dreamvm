@@ -316,8 +316,9 @@ where
     /// wire. The cast's worker process exit is ignored by the state machine;
     /// no reply is awaited. Fails with [`DriveError::SpawnNotNegotiated`]
     /// when the underlying [`Rpc`] was constructed with
-    /// `spawn_negotiated = false`, or with [`DriveError::NodeDown`] when the
-    /// adapter rejected the send (the driver loop is then torn down).
+    /// `spawn_negotiated = false`, or with [`DriveError::NodeDown`] carrying
+    /// the resolved nodedown reason when the adapter rejected the send (the
+    /// driver loop is then torn down).
     pub async fn erpc_cast(&self, module: Atom, function: Atom, args: Vec<Term>) -> Result<(), E> {
         let label = Self::ERPC_CAST_LABEL;
         let (outcome_tx, outcome_rx) = oneshot::channel();
@@ -337,10 +338,9 @@ where
             Ok(Err(CastFailure::SpawnNotNegotiated)) => {
                 Err(E::from(DriveError::SpawnNotNegotiated { label }))
             }
-            Ok(Err(CastFailure::NotSent)) => Err(E::from(DriveError::NodeDown {
-                label,
-                reason: ClosedReason::ConnectionClosed,
-            })),
+            Ok(Err(CastFailure::NotSent(reason))) => {
+                Err(E::from(DriveError::NodeDown { label, reason }))
+            }
             Err(_) => Err(E::from(DriveError::DriverGone { label })),
         }
     }

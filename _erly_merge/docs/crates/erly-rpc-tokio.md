@@ -178,10 +178,13 @@ pub enum DriverCmd {
 /// Why an `erpc:cast` command could not put its message on the
 /// wire. `SpawnNotNegotiated` is recoverable (the driver loop
 /// keeps running); `NotSent` tears the loop down with a
-/// node-down drain (mirrors `IssueCall`'s send-failure path).
+/// node-down drain (mirrors `IssueCall`'s send-failure path)
+/// and carries the resolved nodedown reason -- the same value
+/// the driver emits on the events channel -- so the caller's
+/// `NodeDown` error names the real close cause.
 pub enum CastFailure {
     SpawnNotNegotiated,
-    NotSent,
+    NotSent(ClosedReason),
 }
 
 pub enum DriverEvent {
@@ -294,8 +297,8 @@ where E: std::error::Error + Send + Sync + 'static
     /// once the cast `SpawnRequest` is on the wire. Fails with
     /// `DriveError::SpawnNotNegotiated` when the underlying
     /// `Rpc` rejects the cast, or with `DriveError::NodeDown`
-    /// when the adapter rejects the send (the driver loop is
-    /// then torn down).
+    /// carrying the resolved nodedown reason when the adapter
+    /// rejects the send (the driver loop is then torn down).
     pub async fn erpc_cast(
         &self,
         module: Atom,

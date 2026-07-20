@@ -179,9 +179,13 @@ pub enum CastFailure {
     /// The [`Rpc`] was constructed with `spawn_negotiated = false`. erpc
     /// requires `DFLAG_SPAWN` at the underlying handshake.
     SpawnNotNegotiated,
-    /// The adapter rejected the send. The driver loop is being torn down;
-    /// subsequent commands will surface as `DriverGone`.
-    NotSent,
+    /// The adapter rejected the send. Carries the resolved nodedown
+    /// reason (the same value the driver emits on the events channel),
+    /// so the caller's `NodeDown` error names the real close cause
+    /// instead of a hardcoded `ConnectionClosed`. The driver loop is
+    /// being torn down; subsequent commands will surface as
+    /// `DriverGone`.
+    NotSent(ClosedReason),
 }
 
 /// Events emitted by the driver task to its host.
@@ -604,11 +608,11 @@ pub async fn drive_loop<A: AsyncAdapter>(
                                 let _ = outcome_tx.send(Ok(()));
                             }
                             Ok(Err(_send_failed)) => {
-                                let _ = outcome_tx.send(Err(CastFailure::NotSent));
                                 driver.close_and_drain_wakers();
                                 let reason = driver.rpc.close_reason()
                                     .map(|r| ClosedReason::from(r.clone()))
                                     .unwrap_or(ClosedReason::ConnectionClosed);
+                                let _ = outcome_tx.send(Err(CastFailure::NotSent(reason)));
                                 emit_closed(&events_tx, reason);
                                 return;
                             }
