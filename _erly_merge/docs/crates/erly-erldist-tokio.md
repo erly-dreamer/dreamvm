@@ -300,7 +300,11 @@ pub enum DistTokioError {
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
 
-### What's in v0.1 (additions, unreleased): ADR 0035 pluggable transport
+### What's in v0.1 (additions, unreleased): pluggable transport (dreamvm ADR 0035)
+
+(The "ADR 0035" here is the *dreamvm* workspace's
+`0035-pluggable-distribution-transport.md`, not this repo's ADR
+0035, which covers the inbound spawn-request seam.)
 
 `DistConnection` becomes generic over `S: AsyncRead + AsyncWrite +
 Unpin + Send` with a default of `TcpStream`. Plain TCP remains the
@@ -343,8 +347,8 @@ in this crate (transport.rs's `flush_write_buf` and
   exchange a real `RegSend` message in both directions. A second
   case verifies the `Closed`-exactly-once contract on peer drop.
   This is the proof that dreamvm's in-memory transport use case
-  (ADR 0035 Option B's load-bearing claim) is realisable on top
-  of the generic driver.
+  (dreamvm ADR 0035 Option B's load-bearing claim) is realisable
+  on top of the generic driver.
 
   The default type parameter makes the change source-compatible at
   the call site: existing `use erly_erldist_tokio::DistConnection`
@@ -374,8 +378,9 @@ in this crate (transport.rs's `flush_write_buf` and
   the unsafe surface: per-crate feature gate, default-off, and a
   >=20% improvement criterion on the RTT workload measured
   against the tokio baseline on a quiesced host. Builds on the
-  ADR 0035 generic-over-stream shape (the io_uring backend composes
-  as a different concrete `S`). Wire bytes must be byte-identical
+  pluggable-transport generic-over-stream shape (dreamvm ADR 0035;
+  the io_uring backend composes as a different concrete `S`).
+  Wire bytes must be byte-identical
   (the ETF round-trip oracle + live-node test gate it).
 
 ## Definition of done for v0.1
@@ -408,6 +413,7 @@ in this crate (transport.rs's `flush_write_buf` and
   acceptor error propagation tests
   `acceptor_rejects_dynamic_name_without_assigner` and
   `acceptor_eof_after_send_name_returns_closed_during_handshake`
+  in `tests/unit.rs`.
 
 ## Trust model
 

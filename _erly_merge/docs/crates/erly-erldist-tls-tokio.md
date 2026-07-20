@@ -287,7 +287,11 @@ pub enum TlsDistTokioError {
 - Pipelined bytes after the final handshake frame are preserved
   and surfaced as the first inbound events (no data loss).
 
-### What's in v0.1 (additions, unreleased): ADR 0035 pluggable transport
+### What's in v0.1 (additions, unreleased): pluggable transport (dreamvm ADR 0035)
+
+(The "ADR 0035" here is the *dreamvm* workspace's
+`0035-pluggable-distribution-transport.md`, not this repo's ADR
+0035, which covers the inbound spawn-request seam.)
 
 `TlsDistConnection` becomes generic over the underlying stream
 type `S` (default `tokio::net::TcpStream`); the TLS stream is

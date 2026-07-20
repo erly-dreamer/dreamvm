@@ -1,4 +1,7 @@
-//! In-memory transport proof-of-concept for ADR 0035 Option B.
+//! In-memory transport proof-of-concept for dreamvm ADR 0035 Option B
+//! (the dreamvm workspace's `0035-pluggable-distribution-transport.md`;
+//! not this repo's ADR 0035, which covers the inbound spawn-request
+//! seam).
 //!
 //! Drives a `DistConnection<tokio::io::DuplexStream>` pair end-to-end
 //! through an in-process byte pipe -- no real TCP socket, no EPMD lookup,

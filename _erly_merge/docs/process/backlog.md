@@ -32,9 +32,11 @@ Items surfaced from the dreamvm workspace docs (`docs/decisions/0035-pluggable-d
 `docs/process/backlog.md` "Erly consumption", `docs/perf/experiments/dist-io-uring.md`,
 `docs/design/remaining-perf-rigs.md`). Each is implemented erly-first
 then consumed dreamvm-side; see the per-crate scope-doc Deferred
-entries for implementation detail.
+entries for implementation detail. ("ADR 0035" below refers to
+dreamvm's ADR numbering, which collides with this repo's ADR 0035
+(inbound spawn-request seam); the two are unrelated decisions.)
 
-- **ADR 0035 (pluggable transport trait).** Shipped.
+- **dreamvm ADR 0035 (pluggable transport trait).** Shipped.
   `DistConnection<S = TcpStream>` and `TlsDistConnection<S =
   TcpStream>` parameterise over `S: AsyncRead + AsyncWrite + Unpin +
   Send`. Plain TCP remains the default instantiation; an in-memory
@@ -77,8 +79,8 @@ entries for implementation detail.
   round-trip oracle + live-node test gate it). ADR 0009 governs
   the unsafe surface: per-crate feature gate, default-off, and a
   >=20% improvement criterion on the RTT workload. Builds on the
-  ADR 0035 generic-over-stream shape (the io_uring backend composes
-  as a different concrete `S`). The non-blocking write path in
+  pluggable-transport generic-over-stream shape (dreamvm ADR 0035;
+  the io_uring backend composes as a different concrete `S`). The non-blocking write path in
   `transport::try_flush_write_buf` (Poll::Pending interpreted as
   WouldBlock under a noop waker) is the integration point: io_uring
   submission should compose with that accumulating-producer
