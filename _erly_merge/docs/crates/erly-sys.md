@@ -511,7 +511,7 @@ path cannot fail.
   BIFs (`get_status/1`, `get_state/1`) and the idempotent-mutation BIFs
   (`suspend/1`, `resume/1`, `no_debug/1`, `terminate/2`, `change_code/4`)
   under `crates/erly-sys/tests/fixtures/sys_oracle.toml`, regenerated
-  via `cargo xtask gen-sys-oracle`. The two remaining write-then-read
+  via `cargo xtask gen-sys-oracle`. The remaining write-then-read
   BIFs are deferred: `log/2` enable+get and `statistics/2` enable+get
   require setup-then-read fixture orchestration (mutate the peer's
   debug/statistics state, then issue the read BIF, then capture the
