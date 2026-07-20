@@ -208,11 +208,11 @@ pub async fn bind_without_epmd(
 ) -> Result<DistListenerNoEpmd, DistTokioError>;
 
 impl DistListener {
-    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
+    pub async fn accept(&mut self) -> Result<DistConnection<TcpStream>, DistTokioError>;
     pub async fn accept_handshake(&mut self)
         -> Result<AcceptedDistHandshake, DistTokioError>;
     pub async fn accept_with_timeout(&mut self, timeout: Duration)
-        -> Result<Option<DistConnection>, DistTokioError>;
+        -> Result<Option<DistConnection<TcpStream>>, DistTokioError>;
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
     pub fn creation(&self) -> u32; // EPMD-assigned creation adopted by `bind`
@@ -229,13 +229,13 @@ impl DistListenerNoEpmd {
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
     );
-    pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError>;
+    pub async fn accept(&mut self) -> Result<DistConnection<TcpStream>, DistTokioError>;
     pub async fn accept_with_timeout(&mut self, timeout: Duration)
-        -> Result<Option<DistConnection>, DistTokioError>;
+        -> Result<Option<DistConnection<TcpStream>>, DistTokioError>;
 }
 
 impl AcceptedDistHandshake {
-    pub async fn complete(self) -> Result<DistConnection, DistTokioError>;
+    pub async fn complete(self) -> Result<DistConnection<TcpStream>, DistTokioError>;
 }
 
 pub enum DistTokioError {

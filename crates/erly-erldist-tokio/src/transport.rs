@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use erly_erldist::{
     AtomCacheStats, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage, NodeDownReason,
@@ -414,7 +414,7 @@ pub(crate) fn try_flush_write_buf<S>(
     state: &mut AsyncDistState,
 ) -> Result<usize, DistTokioError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
 {
     if state.write_buf.is_empty() {
         return Ok(0);
