@@ -163,8 +163,10 @@ apply_one_op(Peer, Name, "suspend") ->
     peer:call(Peer, sys, suspend, [Name]);
 apply_one_op(Peer, Name, "log_on") ->
     peer:call(Peer, sys, log, [Name, true]);
-apply_one_op(_Peer, _Name, _Unknown) ->
-    ok.
+apply_one_op(_Peer, _Name, Unknown) ->
+    %% Fail loud: a typo'd setup op would otherwise capture a fixture
+    %% without its setup and misattribute the reply shape.
+    error({unknown_setup_op, Unknown}).
 
 %% Invoke the BIF on the peer NODE via rpc:call so the reply has the
 %% rpc exception-wrapping that erly-sys decoders will see. For
