@@ -494,6 +494,27 @@ defmodule PortedNif do
   end
 
   @doc false
+  def rustler_resource_generation_probe do
+    retained = Native.resource_new(41)
+    true = :code.delete(Native)
+    # `code:purge/1` reports whether it killed a lingering process. There is no
+    # such process here, so a successful purge returns false.
+    false = :code.purge(Native)
+    {:module, Native} = :code.load_file(Native)
+    fresh = Native.resource_new(42)
+
+    report =
+      {
+        Native.resource_shape(retained),
+        capture_error(fn -> Native.resource_read_owned(retained) end),
+        Native.resource_read_owned(fresh)
+      }
+
+    {{true, true, false}, {:error, :badarg}, 42} = report
+    report
+  end
+
+  @doc false
   def rustler_init_report_probe, do: Native.init_report()
 
   @doc false

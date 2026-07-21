@@ -31847,7 +31847,12 @@ const DREAM_RUSTLER_CROSS_RESOURCE_MODULE: &str = "dreamvm_rustler_resource_cros
 const DREAM_RUSTLER_MISMATCHED_OWNER_MODULE: &str = "dreamvm_rustler_owner_mismatch_test";
 
 #[cfg(test)]
-struct RustlerRouteResource;
+struct RustlerRouteResource {
+    value: i64,
+}
+
+#[cfg(test)]
+impl rustler::Resource for RustlerRouteResource {}
 
 #[cfg(test)]
 struct RustlerCrossRouteResource;
@@ -33079,6 +33084,9 @@ mod tests {
         static LOADED_RESOURCE_LOCK_PROBE:
             std::cell::RefCell<Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>> =
                 const { std::cell::RefCell::new(None) };
+        static RETAINED_RUSTLER_ROUTE_RESOURCES:
+            std::cell::RefCell<Vec<rustler::ResourceArc<RustlerRouteResource>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
     }
 
     fn observe_loaded_resource_route() {
@@ -33111,6 +33119,12 @@ mod tests {
     ) {
         LOADED_RESOURCE_LOCK_PROBE.with(|probe| {
             probe.replace(code_server);
+        });
+    }
+
+    fn clear_retained_rustler_route_resources() {
+        RETAINED_RUSTLER_ROUTE_RESOURCES.with(|resources| {
+            resources.borrow_mut().clear();
         });
     }
 
@@ -33162,6 +33176,29 @@ mod tests {
         } else {
             Ok(rustler::schedule::consume_timeslice(env, percent))
         }
+    }
+
+    #[rustler::nif]
+    fn rustler_route_resource_new(value: i64) -> rustler::ResourceArc<RustlerRouteResource> {
+        let resource = rustler::ResourceArc::new(RustlerRouteResource { value });
+        RETAINED_RUSTLER_ROUTE_RESOURCES.with(|retained| {
+            retained.borrow_mut().push(resource.clone());
+        });
+        resource
+    }
+
+    #[rustler::nif]
+    fn rustler_route_resource_read(resource: rustler::ResourceArc<RustlerRouteResource>) -> i64 {
+        resource.value
+    }
+
+    #[rustler::nif]
+    fn rustler_route_resource_return_retained(
+        index: usize,
+    ) -> rustler::NifResult<rustler::ResourceArc<RustlerRouteResource>> {
+        RETAINED_RUSTLER_ROUTE_RESOURCES
+            .with(|retained| retained.borrow().get(index).cloned())
+            .ok_or(rustler::Error::BadArg)
     }
 
     #[dreamvm_bif_macro::bif(
@@ -33265,6 +33302,41 @@ mod tests {
             on_load: None,
         };
         (module, info)
+    }
+
+    fn resource_route_external_fun(
+        atom_table: &AtomTable,
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> Term {
+        Term::fun(FunClosure {
+            module: atom_table.intern(module).expect("external-fun module"),
+            function: atom_table.intern(function).expect("external-fun function"),
+            arity,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            kind: dreamvm_term::FunKind::External,
+            creator: None,
+            new_uniq: None,
+        })
+    }
+
+    fn dispatch_test_loaded_resource_process_bif(
+        process_bif_table: &ProcessBifTable,
+        idx: usize,
+        module: &str,
+        executing: &DreamModule,
+        process: &mut Process,
+        ctx: &mut ProcessBifCtx<'_>,
+        args: &[Term],
+    ) -> NativeOutcome {
+        let route = mfa_loaded_resource_call_route(process_bif_table, idx, module, executing, ctx);
+        with_loaded_resource_call_route(route, || {
+            dispatch_process_bif_with_args(idx, process, ctx, args)
+        })
     }
 
     fn returned_bool(outcome: NativeOutcome) -> bool {
@@ -33820,21 +33892,6 @@ mod tests {
     fn loaded_resource_routes_current_old_and_cross_module_generations() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        fn external_fun(atom_table: &AtomTable, module: &str, function: &str, arity: u32) -> Term {
-            Term::fun(FunClosure {
-                module: atom_table.intern(module).expect("external-fun module"),
-                function: atom_table.intern(function).expect("external-fun function"),
-                arity,
-                fun_label: u32::MAX,
-                env: Vec::new(),
-                index: 0,
-                old_uniq: 0,
-                kind: dreamvm_term::FunKind::External,
-                creator: None,
-                new_uniq: None,
-            })
-        }
-
         let atom_table = Arc::new(make_atom_table());
         let mut bif_table = BifTable::new();
         bif_table.extend_process_bif_resolver();
@@ -34027,7 +34084,7 @@ mod tests {
                 assert!(take_loaded_resource_route_observation().is_none());
             }
 
-            let static_fun = external_fun(
+            let static_fun = resource_route_external_fun(
                 &atom_table,
                 "dreamvm_loaded_resource_static_test",
                 "static_scope_probe",
@@ -34052,7 +34109,7 @@ mod tests {
         // The synchronous external-fun path has no DreamModule argument. Its
         // same-target call therefore consumes the exact old top frame even
         // though the code server now has a different current generation.
-        let same_target_fun = external_fun(
+        let same_target_fun = resource_route_external_fun(
             &atom_table,
             __DREAM_RUSTLER_MODULE,
             "rustler_consume_timeslice",
@@ -34075,7 +34132,7 @@ mod tests {
             &current_resources,
         ));
 
-        let cross_target_fun = external_fun(
+        let cross_target_fun = resource_route_external_fun(
             &atom_table,
             DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
             "resource_scope_probe",
@@ -34097,6 +34154,394 @@ mod tests {
                 .resources(),
             &cross_resources,
         ));
+    }
+
+    /// Certify the value-level `ResourceArc` contract through the same exact
+    /// code-server and process-BIF routes used by a running VM. A retained old
+    /// allocation may be encoded again by a later generation in the same VM,
+    /// but exact decoding remains generation-scoped and another VM is never a
+    /// valid encoding destination.
+    #[test]
+    fn rustler_resource_arc_generation_vm_lifecycle_uses_exact_process_bif_authority() {
+        use dreamvm_code_server::{DeleteResult, ModuleNifLoadResult};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        fn returned_term(outcome: NativeOutcome, context: &str) -> Term {
+            match outcome {
+                NativeOutcome::Return(term) => term,
+                NativeOutcome::Except(error) => {
+                    panic!("{context} raised unexpectedly: {:?}", error.value)
+                }
+                NativeOutcome::Trap(_) => panic!("{context} trapped unexpectedly"),
+                NativeOutcome::Yielding(_)
+                | NativeOutcome::ApplyFunCall { .. }
+                | NativeOutcome::AwaitMailbox(_) => {
+                    panic!("{context} returned an interpreter control outcome")
+                }
+            }
+        }
+
+        fn assert_exception_atom(outcome: NativeOutcome, expected: &str, context: &str) {
+            let NativeOutcome::Except(error) = outcome else {
+                panic!("{context} must raise {expected}");
+            };
+            assert!(
+                matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+                "{context} must raise {expected}, got {:?}",
+                error.value
+            );
+        }
+
+        fn assert_int(term: &Term, expected: i64, context: &str) {
+            assert!(
+                matches!(term.view(), ReprView::Int(value) if value == expected),
+                "{context} must return {expected}, got {term:?}"
+            );
+        }
+
+        clear_retained_rustler_route_resources();
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut bif_table = BifTable::new();
+        bif_table.extend_process_bif_resolver();
+        let bif_table = Arc::new(bif_table);
+        let process_bif_table = ProcessBifTable::new();
+        macro_rules! dispatch_resource {
+            ($idx:expr, $executing:expr, $process:expr, $ctx:expr, $args:expr) => {
+                dispatch_test_loaded_resource_process_bif(
+                    &process_bif_table,
+                    $idx,
+                    __DREAM_RUSTLER_MODULE,
+                    $executing,
+                    $process,
+                    $ctx,
+                    $args,
+                )
+            };
+        }
+        let new_idx = process_bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_route_resource_new", 1)
+            .expect("resource constructor process BIF");
+        let read_idx = process_bif_table
+            .lookup(__DREAM_RUSTLER_MODULE, "rustler_route_resource_read", 1)
+            .expect("resource reader process BIF");
+        let retained_idx = process_bif_table
+            .lookup(
+                __DREAM_RUSTLER_MODULE,
+                "rustler_route_resource_return_retained",
+                1,
+            )
+            .expect("retained-resource process BIF");
+        let (first, first_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [11; 16]);
+        let (replacement, replacement_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [12; 16]);
+        let (fresh, fresh_info) =
+            resource_route_module(&atom_table, __DREAM_RUSTLER_MODULE, [13; 16]);
+
+        let mut first_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            first_server.load_module(Arc::clone(&first), first_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let first_resources = attach_test_native_resources(&mut first_server, &first);
+        let first_lease = first_resources
+            .lease_for::<RustlerRouteResource>()
+            .expect("first generation resource lease");
+        assert!(matches!(
+            first_server.begin_module_nif_load(&first),
+            ModuleNifLoadResult::Reload
+        ));
+
+        // A second CodeServer is a second VM resource domain even when it
+        // loads the same linked Rust module and resource declaration.
+        let second_atom_table = Arc::new(make_atom_table());
+        let (second, second_info) =
+            resource_route_module(&second_atom_table, __DREAM_RUSTLER_MODULE, [21; 16]);
+        let mut second_server = dreamvm_code_server::CodeServer::new();
+        assert_eq!(
+            second_server.load_module(Arc::clone(&second), second_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        attach_test_native_resources(&mut second_server, &second);
+
+        let first_server = Arc::new(Mutex::new(first_server));
+        let second_server = Arc::new(Mutex::new(second_server));
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let local_node = process_table.local_node().clone();
+        let mut process = Process::new(Pid::new(caller));
+        process.bif_table = Some(Arc::clone(&bif_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&first_server));
+
+        let old_term = returned_term(
+            dispatch_resource!(new_idx, &first, &mut process, &mut ctx, &[Term::int(41)]),
+            "first-generation allocation",
+        );
+
+        let first_read = returned_term(
+            dispatch_resource!(
+                read_idx,
+                &first,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&old_term)
+            ),
+            "first-generation exact decode",
+        );
+        assert_int(&first_read, 41, "first-generation exact decode");
+
+        // Replacement preserves the exact first generation as old. Rustler
+        // 0.37 has no upgrade callback, so both generations cannot own live
+        // CREATE-only resource types at once: the replacement remains an
+        // unbound BEAM generation until the old generation is purged.
+        assert_eq!(
+            first_server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&replacement), replacement_info),
+            dreamvm_code_server::LoadResult::Upgraded,
+        );
+        assert!(matches!(
+            first_server.lock().unwrap().begin_module_nif_load(&first),
+            ModuleNifLoadResult::OldCode
+        ));
+        assert!(matches!(
+            first_server
+                .lock()
+                .unwrap()
+                .begin_module_nif_load(&replacement),
+            ModuleNifLoadResult::Upgrade
+        ));
+
+        let retained_old_read = returned_term(
+            dispatch_resource!(
+                read_idx,
+                &first,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&old_term)
+            ),
+            "retained-old exact process-BIF decode",
+        );
+        assert_int(
+            &retained_old_read,
+            41,
+            "retained-old exact process-BIF decode",
+        );
+
+        let read_fun = resource_route_external_fun(
+            &atom_table,
+            __DREAM_RUSTLER_MODULE,
+            "rustler_route_resource_read",
+            1,
+        );
+        let external_old_read = dreamvm_resources::with_loaded_resource_call(
+            Some(dreamvm_resources::LoadedResourceCallCapability::new(
+                __DREAM_RUSTLER_MODULE,
+                Arc::clone(&first_resources),
+                local_node.clone(),
+            )),
+            || process.apply_fun_inner(&read_fun, std::slice::from_ref(&old_term), Some(&mut ctx)),
+        )
+        .expect("same-target old external-fun decode");
+        assert_int(
+            &external_old_read,
+            41,
+            "same-target old external-fun decode",
+        );
+
+        // Purging makes the old type unsearchable, but the BEAM term and the
+        // retained Rust handle continue owning their immutable allocation.
+        first_server.lock().unwrap().remove_old(first.name.atom());
+        assert!(
+            first_server
+                .lock()
+                .unwrap()
+                .module_nif_resources(&first)
+                .is_none()
+        );
+        assert_eq!(
+            first_server
+                .lock()
+                .unwrap()
+                .delete_current(replacement.name.atom()),
+            DeleteResult::Deleted,
+        );
+        first_server
+            .lock()
+            .unwrap()
+            .remove_old(replacement.name.atom());
+
+        assert_eq!(
+            first_server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&fresh), fresh_info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let fresh_resources = {
+            let mut server = first_server.lock().unwrap();
+            attach_test_native_resources(&mut server, &fresh)
+        };
+        let fresh_lease = fresh_resources
+            .lease_for::<RustlerRouteResource>()
+            .expect("fresh generation resource lease");
+        assert!(first_lease.same_domain(&fresh_lease));
+        assert!(!first_lease.same_type(&fresh_lease));
+
+        let reencoded = returned_term(
+            dispatch_resource!(
+                retained_idx,
+                &fresh,
+                &mut process,
+                &mut ctx,
+                &[Term::int(0)]
+            ),
+            "fresh-generation re-encode of retained-old allocation",
+        );
+        assert_eq!(
+            reencoded, old_term,
+            "same-VM re-encoding must preserve the stable resource reference"
+        );
+
+        assert_exception_atom(
+            dispatch_resource!(
+                read_idx,
+                &fresh,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&reencoded)
+            ),
+            "badarg",
+            "fresh-generation decode of retained-old allocation",
+        );
+
+        // Prove the second VM's own resource path works before asking it to
+        // reject a foreign term and retained Rust handle. The encoding panic
+        // is contained by the generated Rustler NIF boundary.
+        let mut second_process_table = ProcessTable::new(Arc::clone(&second_atom_table));
+        let second_caller = second_process_table.spawn(SpawnOpts::default());
+        let mut second_process = Process::new(Pid::new(second_caller));
+        second_process.bif_table = Some(Arc::clone(&bif_table));
+        let mut second_ctx = ProcessBifCtx::for_test(
+            &mut second_process_table,
+            &process_bif_table,
+            &second_atom_table,
+        );
+        second_ctx.code_server = Some(Arc::clone(&second_server));
+        let second_term = returned_term(
+            dispatch_resource!(
+                new_idx,
+                &second,
+                &mut second_process,
+                &mut second_ctx,
+                &[Term::int(84)]
+            ),
+            "second-VM allocation",
+        );
+        let second_read = returned_term(
+            dispatch_resource!(
+                read_idx,
+                &second,
+                &mut second_process,
+                &mut second_ctx,
+                std::slice::from_ref(&second_term)
+            ),
+            "second-VM exact decode",
+        );
+        assert_int(&second_read, 84, "second-VM exact decode");
+
+        assert_exception_atom(
+            dispatch_resource!(
+                read_idx,
+                &second,
+                &mut second_process,
+                &mut second_ctx,
+                std::slice::from_ref(&old_term)
+            ),
+            "badarg",
+            "cross-VM exact decode",
+        );
+        assert_exception_atom(
+            dispatch_resource!(
+                retained_idx,
+                &second,
+                &mut second_process,
+                &mut second_ctx,
+                &[Term::int(0)]
+            ),
+            "nif_panicked",
+            "cross-VM retained-resource encoding",
+        );
+
+        // Allocate under the first post-purge generation, then delete it.
+        // Delete moves the exact resource-bearing generation to old, where a
+        // live old frame must continue to decode and re-encode its values.
+        let fresh_term = returned_term(
+            dispatch_resource!(new_idx, &fresh, &mut process, &mut ctx, &[Term::int(42)]),
+            "fresh-generation allocation",
+        );
+        let fresh_read = returned_term(
+            dispatch_resource!(
+                read_idx,
+                &fresh,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&fresh_term)
+            ),
+            "fresh-generation exact decode",
+        );
+        assert_int(&fresh_read, 42, "fresh-generation exact decode");
+        assert_eq!(
+            first_server
+                .lock()
+                .unwrap()
+                .delete_current(fresh.name.atom()),
+            DeleteResult::Deleted,
+        );
+        let deleted_old_read = returned_term(
+            dispatch_resource!(
+                read_idx,
+                &fresh,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&fresh_term)
+            ),
+            "deleted-old exact decode",
+        );
+        assert_int(&deleted_old_read, 42, "deleted-old exact decode");
+
+        let deleted_old_reencoded = returned_term(
+            dispatch_resource!(
+                retained_idx,
+                &fresh,
+                &mut process,
+                &mut ctx,
+                &[Term::int(2)]
+            ),
+            "deleted-old exact re-encode",
+        );
+        assert_eq!(
+            deleted_old_reencoded, fresh_term,
+            "deleted-old encoding must preserve resource identity"
+        );
+
+        // Purging the deleted generation removes its decoder authority while
+        // both BEAM terms and retained Rust handles still own their values.
+        first_server.lock().unwrap().remove_old(fresh.name.atom());
+        assert_eq!(
+            first_server
+                .lock()
+                .unwrap()
+                .module_nif_resource_count(&fresh),
+            None,
+            "purged code must not recover decoder authority",
+        );
+
+        clear_retained_rustler_route_resources();
     }
 
     // These test-only registrations land in this test binary's inventories, so

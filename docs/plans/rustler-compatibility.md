@@ -170,7 +170,13 @@ evidence attached to every Rustler row.
   identity with exact VM, module-generation, and type leases.
 - [x] Prove rollback, duplicate registration, stale and cross-VM rejection,
   old-generation survival, and exactly-once destruction for the normal-call
-  value/codec slice.
+  value/codec slice. Drive `ResourceArc` through the real `CodeServer` and
+  process-BIF path across current, retained-old, delete/purge, fresh-load,
+  two-VM, reload, and synchronous external-fun cases; the adjacent exact-route
+  test supplies the two-module transition. Keep same-domain re-encoding
+  distinct from exact-generation decoding. Keep a stock/shim
+  oracle for a BEAM resource term retained across delete/purge/fresh load,
+  without exercising Rustler's unsupported CREATE-only hot-upgrade boundary.
 - [x] Add ordinary resource argument/return codecs, borrowed `&T` decode,
   `Term::try_get_resource`, type naming, and registration-order selection.
 - [x] Keep Rustler last-term destruction distinct from DREAM's force-close and

@@ -26,6 +26,9 @@ generated NIFs and pin Rustler/OTP's exact asymmetry: `SerdeTerm<f32>` raises
 `nif_panicked`. A generated precedence row discards the pending `f32` badarg
 and then raises `after_nonfinite`, proving that an explicit later exception
 wins on both runtimes.
+The lifecycle comparison also retains a resource term across module deletion,
+purge, and a fresh load: the term remains an opaque reference, the new exact
+resource type rejects it with `badarg`, and a newly allocated resource works.
 
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
@@ -154,7 +157,8 @@ the buffer and currently copies completed nonempty bytes when freezing;
 portable source must initialize every byte and cannot assume zero-copy or ERTS
 small-binary placement. Rustler resource declaration, module-load registration,
 and normal-call `ResourceArc` values/codecs work. Allocation during the load
-callback, callbacks after load, monitoring, and resource-backed binaries remain
+callback is a source-verified invalid ERTS boundary and DREAM rejects it;
+callbacks after load, monitoring, and resource-backed binaries remain
 unfinished. Dirty environments also cannot construct
 `NewBinary` because DREAM has no call-scoped term arena there; the shim fails
 loudly instead, and dirty `ResourceArc` signatures receive a focused compile

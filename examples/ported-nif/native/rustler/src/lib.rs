@@ -99,7 +99,12 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         rustler::schedule::consume_timeslice(env, 100),
         Ordering::Relaxed,
     );
-    let load_etf_ok = etf_decode_checks(env, None, b"ported_nif_etf_init_novel_7f43b691")
+    // This fixed-name initialization probe must remain valid when code reloads
+    // in the same VM: atoms and committed export entries outlive the module
+    // generation. The ordinary NIF probe below keeps the strict first-admission
+    // check; init mode instead requires trusted decoding to preserve whatever
+    // safe EXPORT_EXT visibility existed on entry.
+    let load_etf_ok = etf_decode_checks(env, None, b"ported_nif_etf_init_novel_7f43b691", false)
         .1
         .into_iter()
         .all(|passed| passed);
@@ -399,6 +404,7 @@ fn etf_decode_checks(
     env: rustler::Env<'_>,
     compressed: Option<&[u8]>,
     novel_name: &[u8],
+    require_first_admission: bool,
 ) -> (usize, Vec<bool>) {
     let trailing = [131, 97, 42, 0];
     let known = small_atom_etf(b"ok");
@@ -416,7 +422,7 @@ fn etf_decode_checks(
     let trailing_result = env.binary_to_term(&trailing);
     let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
     let trailing_ok = trailing_result.and_then(|(term, _)| i64::decode(term).ok()) == Some(42);
-    let safe_novel_before = env.binary_to_term(&novel).is_none();
+    let safe_novel_visible_before = env.binary_to_term(&novel).is_some();
     let trusted_novel = unsafe { env.binary_to_term_trusted(&novel) }.is_some();
     let safe_novel_after = env.binary_to_term(&novel).is_some();
     // Admit both identities without creating an export stub. Safe EXPORT_EXT
@@ -430,23 +436,28 @@ fn etf_decode_checks(
                 .is_some()
     };
 
-    let safe_export_before = env.binary_to_term(&novel_export).is_none();
+    let safe_export_visible_before = env.binary_to_term(&novel_export).is_some();
     let trusted_export = unsafe { env.binary_to_term_trusted(&novel_export) }.is_some();
-    let safe_export_after = env.binary_to_term(&novel_export).is_none();
+    let safe_export_visible_after = env.binary_to_term(&novel_export).is_some();
+    let safe_export_visibility_ok = if require_first_admission {
+        !safe_export_visible_before && !safe_export_visible_after
+    } else {
+        safe_export_visible_before == safe_export_visible_after
+    };
 
     let mut checks = vec![
         trailing_ok,
         env.binary_to_term(&known).is_some(),
-        safe_novel_before,
+        !require_first_admission || !safe_novel_visible_before,
         trusted_novel,
         safe_novel_after,
         env.binary_to_term(&malformed).is_none(),
         unsafe { env.binary_to_term_trusted(&malformed) }.is_none(),
         env.binary_to_term(&active).is_some(),
         trusted_export_atoms,
-        safe_export_before,
+        safe_export_visibility_ok,
         trusted_export,
-        safe_export_after,
+        safe_export_visibility_ok,
     ];
     if let Some(compressed) = compressed {
         checks.push(env.binary_to_term(compressed).is_none());
@@ -461,6 +472,7 @@ fn rustler_etf_probe(env: rustler::Env<'_>, compressed: Binary<'_>) -> (usize, V
         env,
         Some(compressed.as_slice()),
         b"ported_nif_etf_novel_7f43b691",
+        true,
     )
 }
 
