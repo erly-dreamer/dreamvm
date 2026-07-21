@@ -184,15 +184,27 @@ alone.
   `binary_to_term`, and other term-building BIFs. `OwnedTerm` and detached,
   `Send` ownership remain constraints.
 - **Core local ETF.** Implement OTP `LOCAL_EXT` and
-  `term_to_binary(Term, [local])` as a VM-identity-aware format, including the
-  VM hash and nested local wrappers. Keep portable ETF unchanged. Resource
-  magic-reference payload recovery is a dependent row owned with Rustler
-  resource identity, not a shortcut for the core format.
+  `term_to_binary(Term, [local])` as a VM-identity-aware format: validate its
+  block hash and reconstruct the compressed node/creation representation for
+  nested local identities. Keep ordinary ETF unchanged. Resource
+  magic-reference payload recovery is independent of this format.
+- **Resource recovery through ordinary ETF.** Match OTP's ordinary
+  `NEWER_REFERENCE_EXT` magic-reference path with a per-VM weak association
+  owned by the Rustler resource domain and ETF runtime integration. Encoding
+  records the association without adding a strong owner. Same-VM decoding
+  recovers a still-live payload; an expired association decodes as an ordinary
+  reference; another VM must never recover it. Cover all three outcomes and
+  prove that retaining only the encoded binary does not retain the resource.
 - **Export-table entry parity for safe ETF.** Extend the per-VM export model
-  beyond loaded exports to the active-code-index entries created by BEAM
-  imports and staging. Pin promotion, veto/abort, delete/purge persistence, and
-  VM isolation against OTP. Trusted NIF decode alone must not make its staging
-  stub immediately visible to safe decode.
+  beyond loaded functions to inactive/error-handler entries in the active
+  code index. Preserve OTP's ordering: safe decode consults active entries;
+  ordinary/trusted decode may create a staging stub; only a later successful
+  code-index commit makes that stub active and safe-visible, without making
+  `function_exported/3` true. A successful `on_load` promotes its
+  callback-created stub. After a failed `on_load`, that stub remains staged
+  until the next unrelated successful commit; missing imports are already
+  active from the earlier validated staging commit. Delete/purge retains
+  entries. Differentially pin this ordering and VM isolation.
 
 #### Measured lanes
 

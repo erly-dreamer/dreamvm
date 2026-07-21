@@ -52,7 +52,9 @@ should normally use an option-aware decoder instead.
 The codec supports the DREAM representations of integers, floats, atoms,
 pids, ports, references, tuples, proper and improper lists, binaries,
 bitstrings, maps, big integers, external funs, local closures, and native
-records. Resources and internal sentinels are not serializable.
+records. DREAM-native resource records and internal sentinels are not
+serializable. A Rustler resource projects as a magic reference: ordinary ETF
+currently preserves its reference identity but not the opaque payload.
 
 Local closures require their creator pid and 16-byte `uniq`. Missing identity
 data is an error; the encoder never invents it. Counts and byte lengths that do
@@ -71,13 +73,22 @@ prefix before safe scanning, trusted atom admission, or full decoding.
 
 Safe decoding rejects any atom that is absent from the supplied node atom
 table. The BIF layer additionally checks `EXPORT_EXT` against its current
-loaded-export view because that requires code-server state unavailable here;
-OTP's broader active-code-index entry lifecycle remains a core parity row.
+loaded-export view because that requires code-server state unavailable here.
+OTP checks the active export-entry table before ordinary decoding may create a
+stub in the staging table. That staged entry becomes safe-visible only after a
+successful code-index commit and remains an inactive/error-handler entry rather
+than making `function_exported/3` true. In OTP, callback-created stubs survive a
+failed `on_load` in staging for the next successful commit, while missing
+imports were already promoted by the earlier validated staging commit. Matching
+this broader lifecycle remains a core parity row.
 
-`LOCAL_EXT` remains unsupported by the DREAM term codec. OTP uses this
-same-VM-only format for identities such as local resource magic references;
-support requires VM-local identity and hash semantics, not a portable-tag
-fallback. The core parity register tracks that work separately.
+`LOCAL_EXT` remains unsupported by the DREAM term codec. OTP tag 121 carries a
+hash over the local block and compresses nested local node identities. Support
+therefore requires VM-local validation and reconstruction rather than a
+portable-tag fallback. Magic-resource recovery is a separate runtime concern:
+OTP saves and looks up the weak payload association while encoding and decoding
+ordinary `NEWER_REFERENCE_EXT`, whether or not `LOCAL_EXT` is used. The parity
+register tracks the two slices separately.
 
 ## Map encoding
 

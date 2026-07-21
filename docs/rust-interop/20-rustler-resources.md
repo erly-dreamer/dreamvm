@@ -126,7 +126,8 @@ contracts as interchangeable.
 
 Resources are VM-local handles. They may move between processes in one DREAM
 VM, but encoding one into another DREAM VM is rejected. They also do not have a
-portable ETF representation.
+portable payload representation. Ordinary ETF can carry their reference
+identity, but the in-memory Rust value remains local to the VM that owns it.
 
 ## Current limits
 
@@ -150,12 +151,27 @@ The following remain separate work:
 - environment-taking `destructor` and process-monitor `down` callbacks;
 - `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
 - resource-backed binaries; and
-- recovering a live resource payload after local ETF encoding and decoding.
+- recovering a live resource payload after ordinary ETF encoding and decoding.
 
 For the last item, DREAM currently decodes the reference identity but not its
-opaque in-memory payload, so a later resource decode returns `badarg`. Do not
-use ETF as a local resource cache or transport. Pass the original term between
-local processes instead.
+opaque in-memory payload, so a later resource decode returns `badarg`. This is
+separate from ETF's `[local]` option and `LOCAL_EXT` tag. Stock BEAM uses the
+ordinary `NEWER_REFERENCE_EXT` representation and keeps a weak, VM-local
+association from that identity to the magic resource payload.
+
+That weak association creates three useful cases:
+
+- decoding in the same VM while another owner keeps the resource alive
+  recovers the original payload;
+- decoding after the final owner disappears produces an ordinary reference,
+  which is no longer accepted as that resource type; and
+- decoding the bytes in another VM never grants access to the originating
+  VM's Rust value.
+
+The encoded binary is not an owner and must not keep the resource alive.
+Until DREAM implements and differentially checks those semantics, do not use
+ETF as a local resource cache. Pass the original term between local processes
+instead.
 
 Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
 the shim by design. If a crate needs those APIs or one of the limits above,

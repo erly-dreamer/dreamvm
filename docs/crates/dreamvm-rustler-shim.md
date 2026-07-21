@@ -301,13 +301,22 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   at any nesting depth, and keep DREAM's bounded size/depth checks. The safe
   form admits no new atoms. DREAM currently accepts only builtins and loaded
   exports for `EXPORT_EXT`, which is conservative relative to OTP's broader
-  active-code-index export entries; loaded-import/staging parity remains open. The
+  active export-entry table. OTP safe decode checks that active table first;
+  ordinary/trusted decode may then create a staging stub, which is not
+  safe-visible until a successful code-index commit. A successful `on_load`
+  promotes its callback-created stub; after a failed `on_load`, the stub
+  remains staged for the next successful commit, while imports were already
+  registered by the earlier validated staging commit. These inactive entries
+  survive delete/purge without making `function_exported/3` true. Matching
+  that lifecycle remains open. The
   trusted form may permanently admit atoms after the complete prefix
   validates. Atom admission survives a load veto or panic, while resource
   registration remains transactional. Dirty calls fail loudly because they
-  have no term arena or VM decoder capability. VM-local `LOCAL_EXT` terms,
-  including resource magic-reference recovery, remain a named core ETF gap
-  rather than being approximated as portable ETF.
+  have no term arena or VM decoder capability. VM-local `LOCAL_EXT` remains a
+  named core ETF gap for its block hash and compressed local-node encoding.
+  Resource payload recovery is separate: OTP's ordinary `NEWER_REFERENCE_EXT`
+  path saves and looks up a weak magic-reference association. DREAM does not
+  yet recover that payload after ETF decoding.
 
 Every shim-lowered Rustler registration has an explicit descriptor baseline of
 `1` and `DispatchDescriptorAndBody` ownership, including functions that do not
