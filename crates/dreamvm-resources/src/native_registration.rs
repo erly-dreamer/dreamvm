@@ -35,6 +35,7 @@ pub struct NativeResourceRegistration {
     get_type_name: fn() -> &'static str,
     registered_name: Option<&'static str>,
     custom_destructor: bool,
+    down_callback: bool,
 }
 
 impl std::fmt::Debug for NativeResourceRegistration {
@@ -44,6 +45,7 @@ impl std::fmt::Debug for NativeResourceRegistration {
             .field("type_name", &self.type_name())
             .field("registered_name", &self.name())
             .field("custom_destructor", &self.has_custom_destructor())
+            .field("down_callback", &self.has_down_callback())
             .finish()
     }
 }
@@ -56,6 +58,7 @@ impl NativeResourceRegistration {
             get_type_name: std::any::type_name::<T>,
             registered_name: None,
             custom_destructor: false,
+            down_callback: false,
         }
     }
 
@@ -82,6 +85,20 @@ impl NativeResourceRegistration {
         }
     }
 
+    /// Record whether the compatibility facade supplies a process-down callback.
+    ///
+    /// Registration rejects this callback until DREAM has VM-owned resource
+    /// monitor identity and a scheduler-owned callback environment. A facade
+    /// should set this from its resource trait's explicit callback-presence
+    /// constant rather than infer it from ordinary Rust methods.
+    #[doc(hidden)]
+    pub const fn with_down_callback(self, down_callback: bool) -> Self {
+        Self {
+            down_callback,
+            ..self
+        }
+    }
+
     /// Rust identity of the declared type.
     pub fn type_id(self) -> TypeId {
         (self.get_type_id)()
@@ -100,6 +117,11 @@ impl NativeResourceRegistration {
     /// Whether this type requested an env-taking destructor callback.
     pub const fn has_custom_destructor(self) -> bool {
         self.custom_destructor
+    }
+
+    /// Whether this type requested a process-down callback.
+    pub const fn has_down_callback(self) -> bool {
+        self.down_callback
     }
 }
 
@@ -137,6 +159,11 @@ pub enum NativeResourceRegistrationError {
         /// Resource registration name whose callback cannot be installed.
         name: &'static str,
     },
+    /// The facade requested a process-down callback DREAM cannot yet dispatch.
+    UnsupportedDownCallback {
+        /// Resource registration name whose callback cannot be installed.
+        name: &'static str,
+    },
 }
 
 impl std::fmt::Display for NativeResourceRegistrationError {
@@ -153,6 +180,10 @@ impl std::fmt::Display for NativeResourceRegistrationError {
             Self::UnsupportedCustomDestructor { name } => write!(
                 formatter,
                 "native resource type {name:?} requests an env-taking destructor, which is not supported"
+            ),
+            Self::UnsupportedDownCallback { name } => write!(
+                formatter,
+                "native resource type {name:?} requests a process-down callback, which is not supported"
             ),
         }
     }
@@ -538,6 +569,9 @@ impl NativeResourceTransaction {
         if registration.has_custom_destructor() {
             return Err(NativeResourceRegistrationError::UnsupportedCustomDestructor { name });
         }
+        if registration.has_down_callback() {
+            return Err(NativeResourceRegistrationError::UnsupportedDownCallback { name });
+        }
         if let Some(existing) = self.staged.by_name.get(name).copied() {
             return if existing.type_id() == registration.type_id() {
                 // Repeating an earlier name after registering the same Rust
@@ -683,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_destructor_is_a_typed_registration_veto() {
+    fn callback_registration_vetoes_are_typed_and_do_not_poison_retry() {
         let mut transaction = NativeResourceTransaction::new("module", "crate");
         assert_eq!(
             transaction.register(
@@ -697,7 +731,32 @@ mod tests {
                 }
             )
         );
-        assert!(transaction.finish().is_empty());
+        transaction
+            .register(NativeResourceRegistration::new::<Second>().with_name("callback-resource"))
+            .expect("a rejected destructor declaration must not reserve its name");
+        assert_eq!(
+            transaction.finish().type_id_for_name("callback-resource"),
+            Some(TypeId::of::<Second>())
+        );
+
+        let mut transaction = NativeResourceTransaction::new("module", "crate");
+        assert_eq!(
+            transaction.register(
+                NativeResourceRegistration::new::<First>()
+                    .with_name("down-resource")
+                    .with_down_callback(true)
+            ),
+            Err(NativeResourceRegistrationError::UnsupportedDownCallback {
+                name: "down-resource"
+            })
+        );
+        transaction
+            .register(NativeResourceRegistration::new::<Second>().with_name("down-resource"))
+            .expect("a rejected down declaration must not reserve its name");
+        assert_eq!(
+            transaction.finish().type_id_for_name("down-resource"),
+            Some(TypeId::of::<Second>())
+        );
     }
 
     #[test]

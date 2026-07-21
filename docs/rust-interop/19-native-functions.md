@@ -278,11 +278,25 @@ rustler::init!("Elixir.MyApp.Native", load = load);
 The BEAM wrapper chooses `load_info`; it is the exact second argument passed to
 `erlang:load_nif/2`. DREAM stages automatic `#[resource_impl]` declarations
 first, then runs the optional callback outside the code-server lock. The module
-generation commits only when registration succeeds and the callback returns
-`true`. `false`, panic, a registration conflict, or the per-generation limit of
-1,024 resource names rolls back the staged native state and makes `load_nif/2`
-return a load error. Exact repeated registration of the same Rust type and name
-is idempotent; a different Rust type claiming that name is an error.
+generation commits only when automatic inventory succeeds and the callback
+returns `true`. Callback `false` or panic, an automatic registration conflict,
+or an automatic inventory that reaches the per-generation limit of 1,024
+resource names rolls back the staged native state and makes `load_nif/2` return
+a load error. Exact repeated registration of the same Rust type and name is
+idempotent; a different Rust type claiming that name is an error. As described
+below, a manual registration error is catchable, so callback code may still
+choose to commit other successfully staged types.
+
+A declaration whose `IMPLEMENTS_DESTRUCTOR` or `IMPLEMENTS_DOWN` constant is
+true is also rejected at registration today. An automatic declaration aborts
+before the optional load callback. Manual `Env::register` instead returns
+`ResourceInitError`; callback code may handle that error, continue with
+callback-free registrations, and decide its eventual return value. The
+rejected type is never staged. This is deliberate fail-closed behavior: DREAM
+cannot yet supply the scheduler-owned finalizer environment or resource-monitor
+lifecycle those callbacks require. Plain Rust `Drop` remains supported, and
+explicit `false` constants override callback methods exactly as they do in
+Rustler's generated implementation.
 
 Normal NIFs may now construct and return `ResourceArc<T>`, accept owned
 `ResourceArc<T>` or borrowed `&T` arguments, and inspect a checked borrow with
@@ -298,7 +312,9 @@ use the exact `load_info`, `Env::register`, and `schedule::consume_timeslice`;
 do not rely on other `Env` verbs. As on stock BEAM, side effects performed by
 callback code outside the registration transaction cannot be rolled back.
 Destructor/down execution, resource monitors, dirty resource values, and
-resource-backed binary aliasing remain unavailable.
+resource-backed binary aliasing remain unavailable. Callback execution will
+require a scheduler-owned queue and, for `down`, independent monitor identity;
+registration does not guess an execution context in the meantime.
 
 Ordinary Rust values keep Rustler's BEAM shapes. `Option<T>` uses `nil`, while
 an ordinary `Result<T, E>` uses `{:ok, value}` or `{:error, reason}`. This is

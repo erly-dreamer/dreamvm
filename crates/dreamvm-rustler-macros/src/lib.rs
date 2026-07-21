@@ -130,10 +130,10 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let registration = name.map_or_else(
-        || quote!(::rustler::__private::resources::NativeResourceRegistration::new::<#type_path>()),
+        || quote!(::rustler::__private::resource_registration::<#type_path>()),
         |name| {
             quote!(
-                ::rustler::__private::resources::NativeResourceRegistration::new::<#type_path>()
+                ::rustler::__private::resource_registration::<#type_path>()
                     .with_name(#name)
             )
         },

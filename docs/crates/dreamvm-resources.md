@@ -123,13 +123,15 @@ erased handle and releases it normally, while existing `ResourceRef` terms keep
 their explicit-close contract.
 
 A `NativeResourceRegistration` marked as requesting an env-taking destructor
-is rejected with `UnsupportedCustomDestructor` and aborts the local
-registration transaction. Compatibility facades must propagate that marker
-when their resource trait declares the callback. Ordinary Rust `Drop` is not a
-custom callback and remains valid metadata for the allocation slice.
-Supporting `destructor(self, env)` requires a scheduler-owned finalizer
-environment and shutdown policy; silently treating ordinary call context as a
-destructor environment is not allowed.
+or process-down callback is rejected with `UnsupportedCustomDestructor` or
+`UnsupportedDownCallback`. The veto happens before transaction mutation, so a
+later callback-free registration may reuse the same name. Compatibility
+facades must propagate both markers from their resource trait. Ordinary Rust
+`Drop` is not a custom callback and remains valid allocation metadata.
+Supporting `destructor(self, env)` requires a scheduler-owned finalizer queue,
+callback environment, shutdown policy, and panic boundary. Supporting `down`
+also requires VM-owned resource-monitor identity and target-exit race handling;
+silently borrowing ordinary call context for either callback is not allowed.
 
 This layer registers types and owns the immutable erased allocation substrate.
 The Rustler shim now exposes `ResourceArc` and normal-call resource codecs over
@@ -137,10 +139,10 @@ that substrate: a magic-reference term owns an erased allocation clone and
 reuses the allocation's stable reference identity. Owned decode reconstructs a
 typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
-re-encode an old allocation. Env-taking destructor/down callbacks, resource
-monitors, dirty resources, and resource-backed binary ownership remain separate
-work and must reuse this identity rather than adding close semantics. Resource
-allocation during NIF initialization is not future work: ERTS has an internal
+re-encode an old allocation. Executing env-taking destructor/down callbacks,
+resource monitors, dirty resources, and resource-backed binary ownership remain
+separate work and must reuse this identity rather than adding close semantics.
+Resource allocation during NIF initialization is not future work: ERTS has an internal
 checked-build assertion that it is not allowed in load/upgrade contexts and
 defines no supported result. DREAM's Rustler load callback records a sticky
 initialization violation and rejects the attempt without publishing the

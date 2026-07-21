@@ -117,6 +117,18 @@ inside that callback. Allocation in an ordinary NIF succeeds only when its
 current module generation registered `T`; an unregistered allocation panics,
 matching Rustler's high-level behavior.
 
+Today a resource declaration that requests Rustler's environment-taking
+`destructor` or process-monitor `down` callback fails loudly. An automatic
+declaration aborts the load attempt before its optional callback runs. Manual
+`Env::register` returns `ResourceInitError` without staging that type; the load
+callback may handle the error, register callback-free types, and choose its
+eventual `true`/`false` result. DREAM never registers a callbackful type and
+then ignores its callback. Plain Rust `Drop` is different: it needs no callback
+environment, registers normally, and runs once when the final Rust/BEAM owner
+releases the resource. Rustler's generated callback-presence constants are the
+authority, so an explicit `IMPLEMENTS_DESTRUCTOR = false` or
+`IMPLEMENTS_DOWN = false` overrides a method exactly as it does upstream.
+
 Code replacement gives the new module generation a distinct resource-type
 identity. An old allocation may remain alive and may still be encoded inside
 the same DREAM VM, but new code cannot decode it as its newly registered type.
@@ -148,7 +160,8 @@ stock-runtime oracle here.
 
 The following remain separate work:
 
-- environment-taking `destructor` and process-monitor `down` callbacks;
+- executing environment-taking `destructor` and process-monitor `down`
+  callbacks (declarations requesting either are rejected today);
 - `ResourceArc::monitor`, demonitoring, and operational `Monitor` values;
 - resource-backed binaries; and
 - recovering a live resource payload after ordinary ETF encoding and decoding.
@@ -172,6 +185,13 @@ The encoded binary is not an owner and must not keep the resource alive.
 Until DREAM implements and differentially checks those semantics, do not use
 ETF as a local resource cache. Pass the original term between local processes
 instead.
+
+Callback execution needs more than a function pointer. Destructors need a
+scheduler-owned finalizer queue, callback environment, shutdown policy, and
+panic containment. `down` additionally needs VM-owned monitor identity and
+race handling because a target exit invokes the callback without destroying
+the resource. Those pieces will be designed together; current registration
+does not promise an execution thread or borrow an ordinary NIF call's `Env`.
 
 Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
 the shim by design. If a crate needs those APIs or one of the limits above,

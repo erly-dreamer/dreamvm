@@ -69,9 +69,13 @@
 //! [`Resource`], use [`resource_impl`], register manually through
 //! [`Env::register`], and run an optional `init!(..., load = callback)` in the
 //! exact module-generation transaction. Automatic declarations run before the
-//! callback; false, panic, or registration failure vetoes the load. Normal
-//! calls support [`ResourceArc`] construction, owned and borrowed decoding,
-//! stable reference-term encoding, and `Term::try_get_resource`. OTP's ERTS
+//! callback; an automatic registration failure vetoes the attempt before that
+//! callback runs. Manual registration returns [`ResourceInitError`], so code
+//! that handles the error may continue registering callback-free types and its
+//! eventual boolean or panic controls the load. A callbackful type is never
+//! staged. Normal calls support [`ResourceArc`] construction, owned and
+//! borrowed decoding, stable reference-term encoding, and
+//! `Term::try_get_resource`. OTP's ERTS
 //! source has an internal checked-build assertion that allocation is not
 //! allowed in its load/upgrade contexts; it defines no supported result there.
 //! DREAM masks any ambient normal-call authority and records an attempted
@@ -657,14 +661,20 @@ impl<'call> Env<'call> {
     ///
     /// Like Rustler, registration is valid only in the initialization
     /// environment. Calling it from an ordinary or dirty NIF returns
-    /// [`ResourceInitError`]. This callback registers type metadata only.
+    /// [`ResourceInitError`]. A type that requests a custom `destructor` or
+    /// `down` callback also returns `ResourceInitError` until DREAM can execute
+    /// that callback with the required scheduler-owned environment. Ordinary
+    /// Rust [`Drop`] implementations do not request a callback and register
+    /// normally.
+    ///
+    /// This callback registers type metadata only.
     /// ERTS defines no supported resource-allocation behavior in load/upgrade
     /// contexts, so [`ResourceArc::new`] is valid only in a later normal NIF
     /// call.
     pub fn register<T: Resource>(&self) -> Result<(), ResourceInitError> {
         let capability = self.registration.ok_or(ResourceInitError)?;
         capability
-            .register(dreamvm_resources::NativeResourceRegistration::new::<T>())
+            .register(__private::resource_registration::<T>())
             .map_err(|_| ResourceInitError)
     }
 }
@@ -1039,8 +1049,10 @@ pub struct ResourceInitError;
 /// A Rust type that may be registered as a Rustler resource.
 ///
 /// DREAM supports normal-call allocation and term codecs through
-/// [`ResourceArc`]. Monitor callbacks remain follow-on work, so the callback
-/// methods are recorded for source compatibility but cannot yet run.
+/// [`ResourceArc`]. A declaration whose callback-presence constants are true
+/// fails registration until the callback execution substrate lands; DREAM
+/// never silently accepts and ignores those callbacks. An ordinary Rust
+/// [`Drop`] implementation is independent of these constants and works today.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;
@@ -1797,6 +1809,20 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
+
+    /// Build the one registration descriptor used by automatic and manual
+    /// Rustler resource registration.
+    ///
+    /// Reading the trait constants after `#[resource_impl]` expands preserves
+    /// upstream's explicit-constant override: a callback method accompanied by
+    /// `IMPLEMENTS_* = false` is not installed.
+    #[doc(hidden)]
+    pub const fn resource_registration<T: super::Resource>()
+    -> dreamvm_resources::NativeResourceRegistration {
+        dreamvm_resources::NativeResourceRegistration::new::<T>()
+            .with_custom_destructor(T::IMPLEMENTS_DESTRUCTOR)
+            .with_down_callback(T::IMPLEMENTS_DOWN)
+    }
 
     /// Run a Rustler `init!` load callback against one private resource
     /// transaction and a fresh term arena.

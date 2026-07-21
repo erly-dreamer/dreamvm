@@ -46,8 +46,17 @@ It accepts the first `load = callback` option and rejects unknown assignments,
 malformed tails, and non-string modules with compile-time diagnostics. Before
 the optional callback runs, the shim registers the module's collected
 `#[resource_impl]` declarations in the same per-VM, per-module-generation load
-transaction. The transaction commits on `true` and rolls back on `false`,
-panic, or registration failure.
+transaction. The transaction commits when automatic registration succeeds and
+the callback returns `true`; automatic-registration failure, callback `false`,
+or callback panic rolls it back.
+
+Automatic `#[resource_impl]` declarations and manual `Env::register::<T>()`
+share one descriptor constructor. It propagates the final
+`IMPLEMENTS_DESTRUCTOR` and `IMPLEMENTS_DOWN` constants, including an explicit
+`false` override of a method. A requested automatic callback aborts before the
+optional load callback; manual registration returns `ResourceInitError` without
+staging the type, leaving callback code to choose its eventual load result. No
+callback is accepted and ignored. Ordinary Rust `Drop` remains supported.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 
@@ -353,9 +362,11 @@ proof, not a forced mapping):
   masks normal-call authority and records a sticky initialization violation so
   an attempted `ResourceArc::new` safely vetoes the load even if callback code
   catches its panic. `Monitor` remains an opaque callback-signature
-  placeholder; env-taking destructor/down callbacks, independent
+  placeholder; callbackful declarations fail registration until env-taking
+  destructor/down execution, independent
   monitor/demonitor, and resource-backed binaries require scheduler-owned
-  designs. Target death must invoke `down` without closing the resource, so
+  designs. Destructors need a finalizer queue and defined shutdown policy;
+  target death must invoke `down` without closing the resource, so
   DREAM's single-owner force-close facility remains deliberately separate.
 
 A design gate is an interim state, not a completion classification. At
