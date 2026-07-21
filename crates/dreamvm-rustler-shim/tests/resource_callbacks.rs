@@ -165,16 +165,31 @@ impl rustler::__private::bif_traits::NifExternalTermDecoder for TestExternalTerm
     }
 }
 
+struct TestReferenceMint;
+
+impl rustler::__private::bif_traits::NifReferenceMint for TestReferenceMint {
+    fn make_ref(&mut self) -> rustler::__private::symbols::Ref {
+        rustler::__private::symbols::Ref::new(
+            rustler::__private::symbols::Atom::known("resource-callbacks@localhost"),
+            0,
+            &[1, 0, 0],
+        )
+        .expect("test initialization reference")
+    }
+}
+
 #[test]
 fn manual_registration_rejects_callbacks_without_poisoning_a_plain_retry() {
     assert!(std::mem::needs_drop::<ManualPlain>());
     let callback_errors_seen = Cell::new(0);
     let mut transaction = NativeResourceTransaction::new("module", "owner");
     let mut timeslice = TestTimeslice;
+    let mut references = TestReferenceMint;
     let mut external_term = TestExternalTermDecoder;
     let loaded = rustler::__private::run_init_callback(
         &mut transaction,
         &mut timeslice,
+        &mut references,
         &mut external_term,
         rustler::__private::term::Term::nil(),
         |env, _load_info| {

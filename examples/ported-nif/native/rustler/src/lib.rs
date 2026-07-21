@@ -27,6 +27,7 @@ static MANUAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 static LOAD_TIMESLICE_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static LOAD_ETF_OK: AtomicBool = AtomicBool::new(false);
 static LOAD_SERDE_OK: AtomicBool = AtomicBool::new(false);
+static LOAD_REFERENCE_OK: AtomicBool = AtomicBool::new(false);
 // 0 = callback not called, 1 = scheduler context, 2 = unmanaged context.
 // A boolean could not distinguish an omitted callback from a false result.
 static LOAD_THREAD_CONTEXT: AtomicUsize = AtomicUsize::new(0);
@@ -85,6 +86,13 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         .and_then(rustler::serde::from_term::<String>)
         .is_ok_and(|decoded| decoded == "init-serde");
     LOAD_SERDE_OK.store(serde_init_ok, Ordering::Relaxed);
+    let first_reference = env.make_ref();
+    let second_reference = env.make_ref();
+    let reference_init_ok = first_reference.is_ref()
+        && first_reference != second_reference
+        && Reference::try_from(rustler::Term::from(first_reference))
+            .is_ok_and(|decoded| decoded == first_reference);
+    LOAD_REFERENCE_OK.store(reference_init_ok, Ordering::Relaxed);
 
     // Rustler registers inventory resources before calling this function. OTP
     // treats an exact repeated CREATE as idempotent, while the register=false
@@ -109,11 +117,14 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
         .into_iter()
         .all(|passed| passed);
     LOAD_ETF_OK.store(load_etf_ok, Ordering::Relaxed);
-    manual_registered && is_scheduler_thread && load_etf_ok && serde_init_ok
+    let registration_and_thread_ok = manual_registered && is_scheduler_thread;
+    registration_and_thread_ok && load_etf_ok && serde_init_ok && reference_init_ok
 }
 
 #[rustler::nif]
 fn init_report() -> (i64, bool, bool, bool, i64, bool, bool) {
+    let load_conversions_ok =
+        LOAD_SERDE_OK.load(Ordering::Relaxed) && LOAD_REFERENCE_OK.load(Ordering::Relaxed);
     (
         LOAD_INFO.load(Ordering::Relaxed),
         AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
@@ -121,7 +132,7 @@ fn init_report() -> (i64, bool, bool, bool, i64, bool, bool) {
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
         LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
         LOAD_ETF_OK.load(Ordering::Relaxed),
-        LOAD_SERDE_OK.load(Ordering::Relaxed),
+        load_conversions_ok,
     )
 }
 

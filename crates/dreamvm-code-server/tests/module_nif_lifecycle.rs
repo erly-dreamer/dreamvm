@@ -31,6 +31,7 @@ struct RegisteredOnly;
 fn callback_only(
     _transaction: &mut dreamvm_resources::NativeResourceTransaction,
     _timeslice: &mut dyn NativeLoadTimeslice,
+    _references: &mut dyn dreamvm_bif_traits::NifReferenceMint,
     _external_term: &mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
     _load_info: Term,
 ) -> bool {

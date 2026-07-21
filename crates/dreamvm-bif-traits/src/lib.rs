@@ -191,6 +191,17 @@ pub trait NifExternalTermDecoder {
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)>;
 }
 
+/// Narrow VM-owned reference allocator for Rustler callback environments.
+///
+/// Reference identity belongs to the VM, not to a calling process. Keeping
+/// this capability separate from [`EnvOps`] lets a module-load callback mint a
+/// term without fabricating process authority or gaining atom-table access.
+#[doc(hidden)]
+pub trait NifReferenceMint {
+    /// Mint one reference in the VM's canonical reference space.
+    fn make_ref(&mut self) -> Ref;
+}
+
 /// Hooks process-aware and higher-order native code invokes on per-process
 /// state.
 pub trait BifProcess {

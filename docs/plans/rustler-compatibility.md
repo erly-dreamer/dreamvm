@@ -56,7 +56,8 @@ evidence attached to every Rustler row.
   dirty-call no-op semantics matching the upstream boundary.
 - [ ] Complete the remaining `Env` verbs and their capability model. Caller
   pid, local-pid validation/liveness, Latin-1 atom creation/existing lookup,
-  atom text conversion, fresh reference creation, process-name lookup, and
+  atom text conversion, fresh reference creation in ordinary and initialization
+  environments, process-name lookup, and
   `error_tuple` plus normal-call local-pid `send` are shipped. Portable ETF
   conversion is shipped for ordinary and initialization Envs; dirty
   term-producing operations, `LOCAL_EXT`, and other itemized verbs remain.
@@ -79,9 +80,12 @@ evidence attached to every Rustler row.
   `atoms!` evaluation, Latin-1 bounds, retry behavior, and per-VM admission;
   Elixir struct helpers and errors; ETF encoding; VM-local/Rust/portable hash
   contracts; and the permanent raw `get_erl_type` migration.
-- [x] Ship exact ordinary-call `Reference<'a>` and `Env::make_ref`: the
-  call-scoped `Copy` term wrapper, conversions, codecs, same-call `in_env`, and
-  VM-owned creation all have compile and three-leg differential evidence.
+- [x] Ship exact `Reference<'a>` and `Env::make_ref` for ordinary calls and
+  initialization: the call-scoped `Copy` term wrapper, conversions, codecs,
+  same-environment `in_env`, and VM-owned creation have focused coverage. The
+  same-source oracle checks both ordinary and load-callback creation while the
+  initialization path receives only a narrow reference mint, never fabricated
+  process or atom authority.
 - [x] Ship exact ordinary-call `Env::whereis_pid`: direct local pids bypass
   liveness, atoms resolve only live registered processes, missing/dead names,
   registered ports, and other shapes return `None`, and Rustler's remote-pid

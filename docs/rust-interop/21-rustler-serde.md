@@ -65,6 +65,14 @@ fallible `to_term` when application code wants to choose its own error policy.
 The complete source-compatible table, including newtype and tuple variants,
 is in [`rustler::serde` rustdoc](../../crates/dreamvm-rustler-shim/src/serde/mod.rs).
 
+The fallible conversion functions also work inside a module load callback for
+shapes that do not need atom creation or lookup, such as strings and numeric
+containers. That environment has a private term arena and reference mint, but
+deliberately no fabricated process or atom authority. Encoding `None`, unit,
+or named struct/enum shapes therefore remains unavailable there; use an
+ordinary NIF call when conversion needs to admit atom names. Dirty NIFs remain
+outside this surface because they have no term arena.
+
 ## Name structs the way Elixir names them
 
 Serde knows a Rust type's Rust name, while an Elixir struct carries its full

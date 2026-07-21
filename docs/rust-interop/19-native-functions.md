@@ -748,8 +748,8 @@ from an ordinary NIF Env; load and dirty environments remain unfinished.
 
 ### Create a reference for a reply tag
 
-A BEAM reference is a convenient unique tag for matching a later reply. In an
-ordinary Rustler NIF, ask the call environment to create it:
+A BEAM reference is a convenient unique tag for matching a later reply. Ask an
+ordinary Rustler NIF's call environment to create it:
 
 ```rust
 #[rustler::nif]
@@ -767,14 +767,16 @@ timers. The shim does not keep a separate counter or guess a node name.
 `Reference<'a>` is a small `Copy` wrapper around `Term<'a>`, matching Rustler
 0.37.4. It can be decoded from a reference argument, dereferenced to inspect
 the underlying term, converted to and from `Term<'a>`, and returned normally.
-The lifetime says that the Rust handle belongs to this NIF call; the BEAM value
+The lifetime says that the Rust handle belongs to this environment; the BEAM value
 returned to the caller remains an ordinary reference after the Rust handle is
 gone. Rustler's operation requires an `Env`, not a caller pid. DREAM currently
-wires reference minting and the needed term arena only for ordinary calls.
-Load callbacks and dirty NIFs therefore reject `make_ref` loudly today. Load
-callbacks already have a private term arena and need a narrow VM
-reference-mint capability; dirty calls need both that capability and a term
-arena. Neither path should invent process identity.
+wires reference minting and the needed term arena for ordinary calls and module
+load callbacks. The load callback receives a narrow VM reference mint rather
+than a fabricated process or atom capability. The reference and its Rust term
+handle remain inside the callback's private arena; the callback returns only a
+boolean, and the lifetime prevents the handle from escaping. Dirty NIFs still
+reject `make_ref` loudly because they need both that narrow capability and a
+term arena.
 
 ### Know the current Rustler limits
 
@@ -790,10 +792,10 @@ attribute spelling.
 
 This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
 normal-resource capability, not general `Env` support. `NewBinary`,
-`MapIterator`, `make_ref`, `whereis_pid`, and normal-call `ResourceArc` codecs
-work through this arena. Portable `binary_to_term` works in normal and
-initialization calls. Resource callbacks, monitors, binaries, dirty resource
-values, and the remaining `Env` verbs are unfinished compatibility work; a
+`MapIterator`, `whereis_pid`, and normal-call `ResourceArc` codecs work through
+the ordinary arena. `make_ref` and portable `binary_to_term` also work in the
+private initialization arena. Resource callbacks, monitors, binaries, dirty
+resource values, and the remaining `Env` verbs are unfinished compatibility work; a
 crate that uses those paths currently needs a DREAM-native port. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating

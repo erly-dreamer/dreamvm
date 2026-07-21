@@ -650,6 +650,7 @@ mod tests {
                 body(Env {
                     timeslice: capability,
                     registration: None,
+                    reference: None,
                     process: None,
                     scope: Some(scope),
                     call_id: PhantomData,
@@ -668,17 +669,19 @@ mod tests {
             domain: dreamvm_bif_traits::LocalPidDomain::new(),
         });
 
-    impl crate::ProcessCapability for TestProcess {
-        fn pid(&self) -> erly_symbols::Pid {
-            panic!("the codec test process does not expose a caller pid")
-        }
-
+    impl crate::ReferenceCapability for TestProcess {
         fn make_ref(&self) -> erly_symbols::Ref {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (lo, hi) = dreamvm_term::ref_counter_words(counter);
             erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[lo, hi, 0])
                 .expect("test reference")
+        }
+    }
+
+    impl crate::ProcessCapability for TestProcess {
+        fn pid(&self) -> erly_symbols::Pid {
+            panic!("the codec test process does not expose a caller pid")
         }
 
         fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
@@ -733,6 +736,7 @@ mod tests {
                 body(Env {
                     timeslice: capability,
                     registration: None,
+                    reference: None,
                     process: Some(&*TEST_PROCESS),
                     scope: Some(scope),
                     call_id: PhantomData,

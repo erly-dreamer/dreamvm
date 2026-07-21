@@ -44,8 +44,9 @@
 //! documents its own representation and compatibility details. There is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
 //! With the `serde` feature, `SerdeTerm` and the `serde` module provide Rustler
-//! 0.37.4's high-level normal-call conversion table; see the module rustdoc for
-//! shapes, errors, borrowing, and the current dirty/initialization boundary.
+//! 0.37.4's high-level normal-call conversion table plus atom-independent
+//! initialization shapes; see the module rustdoc for shapes, errors,
+//! borrowing, and the current dirty/initialization boundary.
 //!
 //! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
 //! generated wrapper ignores DREAM's synthesized cancellation token, so the
@@ -86,12 +87,12 @@
 //! Normal-call [`Env::send`] supports same-VM [`LocalPid`] delivery with exact
 //! dead/exiting failure; general send targets and reference operations beyond
 //! [`Env::make_ref`] are still unfinished. The process and atom operations
-//! above are available only in an ordinary NIF call. Reference creation
-//! currently shares that ordinary-call capability.
-//! Initialization has a private term arena and the portable ETF decoder, but
-//! still fails loudly on process-only operations and reference creation until
-//! it gains a narrow VM reference-mint capability. Dirty environments still
-//! need both VM capabilities and a term arena. The normal-call arena supports the documented
+//! above are available only in an ordinary NIF call. Initialization has a
+//! private term arena, the portable ETF decoder, and a narrow VM-owned
+//! reference mint, so load callbacks may also call [`Env::make_ref`] without a
+//! fabricated process or atom capability. Process-only operations still fail
+//! loudly there. Dirty environments still need both VM capabilities and a term
+//! arena. The normal-call arena supports the documented
 //! safe term helpers, but does not imply dirty-term support or other `Env`
 //! verbs.
 //!
@@ -441,13 +442,16 @@ impl<'call> Term<'call> {
 /// scheduling capability needed by [`schedule::consume_timeslice`]. The
 /// `#[nif]` macro constructs it for one call; application code cannot construct
 /// or retain one. Fresh reference creation is supported in ordinary process
-/// calls. Registered-process lookup is also supported for ordinary calls;
-/// messaging, arbitrary term construction, and the other Rustler `Env` verbs
-/// remain unsupported until their own call-arena designs land.
+/// calls and module-load callbacks. Registered-process lookup is supported
+/// only for ordinary calls, as is same-VM [`LocalPid`] delivery through
+/// [`Env::send`]. General send targets, arbitrary term construction, and the
+/// other Rustler `Env` verbs remain unsupported until their own capability and
+/// call-arena designs land.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
     registration: Option<&'call dyn RegistrationCapability>,
+    reference: Option<&'call dyn ReferenceCapability>,
     process: Option<&'call dyn ProcessCapability>,
     scope: Option<CallScope<'call, RawTerm>>,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
@@ -504,9 +508,16 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
-    fn reference_capability(self) -> &'call dyn ProcessCapability {
-        self.process
-            .expect("DREAM currently supports Rustler Env::make_ref only in an ordinary NIF call")
+    fn mint_reference(self) -> erly_symbols::Ref {
+        if let Some(reference) = self.reference {
+            reference.make_ref()
+        } else {
+            self.process
+                .expect(
+                    "DREAM supports Rustler Env::make_ref only in ordinary and initialization calls",
+                )
+                .make_ref()
+        }
     }
 
     #[inline]
@@ -547,14 +558,12 @@ impl<'call> Env<'call> {
     /// Create a fresh BEAM reference in this environment.
     ///
     /// The live VM supplies the canonical local node identity and the counter
-    /// shared by all of its reference sources. DREAM currently wires this
-    /// capability only into ordinary calls. Initialization already has a
-    /// private term arena and still needs a narrow VM reference-mint
-    /// capability; dirty calls need both. This is not an upstream Rustler
-    /// restriction.
+    /// shared by all of its reference sources. Ordinary calls and module-load
+    /// callbacks carry this narrow capability; no caller pid is required.
+    /// Dirty calls still lack both the capability and a term arena.
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
-        let reference = self.reference_capability().make_ref();
+        let reference = self.mint_reference();
         Reference(Term::from_raw(
             self,
             RawTerm::reference(dreamvm_term::Ref::new(reference)),
@@ -709,9 +718,12 @@ trait TimesliceCapability {
     }
 }
 
-trait ProcessCapability {
-    fn pid(&self) -> erly_symbols::Pid;
+trait ReferenceCapability {
     fn make_ref(&self) -> erly_symbols::Ref;
+}
+
+trait ProcessCapability: ReferenceCapability {
+    fn pid(&self) -> erly_symbols::Pid;
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
     fn nif_send(&self, target: &erly_symbols::Pid, msg: RawTerm) -> bool;
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<erly_symbols::Pid>;
@@ -744,15 +756,17 @@ impl TimesliceCapability for ProcessTimeslice<'_> {
     }
 }
 
+impl ReferenceCapability for ProcessTimeslice<'_> {
+    #[inline]
+    fn make_ref(&self) -> erly_symbols::Ref {
+        self.ops.borrow_mut().make_ref()
+    }
+}
+
 impl ProcessCapability for ProcessTimeslice<'_> {
     #[inline]
     fn pid(&self) -> erly_symbols::Pid {
         self.ops.borrow().self_pid()
-    }
-
-    #[inline]
-    fn make_ref(&self) -> erly_symbols::Ref {
-        self.ops.borrow_mut().make_ref()
     }
 
     #[inline]
@@ -811,6 +825,7 @@ impl TimesliceCapability for DirtyTimeslice {
 
 struct InitTimeslice<'capability> {
     capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
+    references: RefCell<&'capability mut dyn dreamvm_bif_traits::NifReferenceMint>,
     external_term: RefCell<&'capability mut dyn dreamvm_bif_traits::NifExternalTermDecoder>,
 }
 
@@ -825,6 +840,13 @@ impl TimesliceCapability for InitTimeslice<'_> {
         self.external_term
             .borrow_mut()
             .decode_nif_external_term(data, safe)
+    }
+}
+
+impl ReferenceCapability for InitTimeslice<'_> {
+    #[inline]
+    fn make_ref(&self) -> erly_symbols::Ref {
+        self.references.borrow_mut().make_ref()
     }
 }
 
@@ -847,6 +869,7 @@ fn with_term_call_capabilities(
             let env = Env {
                 timeslice: capabilities.0,
                 registration: None,
+                reference: None,
                 process: capabilities.1,
                 scope: Some(scope),
                 call_id: PhantomData,
@@ -888,6 +911,7 @@ fn with_nif_call_capabilities(
                 let env = Env {
                     timeslice: capabilities.0,
                     registration: None,
+                    reference: None,
                     process: capabilities.1,
                     scope: Some(scope),
                     call_id: PhantomData,
@@ -1081,19 +1105,20 @@ macro_rules! resource {
     }};
 }
 
-/// A call-scoped BEAM reference term -- Rustler's `Reference<'a>`.
+/// An environment-scoped BEAM reference term -- Rustler's `Reference<'a>`.
 ///
 /// This is the exact safe Rustler 0.37.4 wrapper shape: a copyable [`Term`]
-/// handle tied to one ordinary NIF call. Use [`Env::make_ref`] to create one,
-/// or decode an existing reference argument. It cannot escape the call arena.
+/// handle tied to one ordinary NIF call or initialization callback. Use
+/// [`Env::make_ref`] to create one, or decode an existing reference argument.
+/// It cannot escape the environment's arena.
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub struct Reference<'a>(Term<'a>);
 
 impl Reference<'_> {
     /// Return this reference represented in `env`.
     ///
-    /// DREAM currently supports only the same ordinary-call environment, so a
-    /// different call remains rejected by [`Term::in_env`].
+    /// DREAM currently supports only the same arena, so a different call or
+    /// callback remains rejected by [`Term::in_env`].
     #[inline]
     pub fn in_env<'b>(&self, env: Env<'b>) -> Reference<'b> {
         Reference(self.0.in_call_env(env))
@@ -1835,12 +1860,14 @@ pub mod __private {
     pub fn run_init_callback(
         transaction: &mut dreamvm_resources::NativeResourceTransaction,
         timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        references: &mut dyn dreamvm_bif_traits::NifReferenceMint,
         external_term: &mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
         load_info: super::RawTerm,
         callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
     ) -> bool {
         let timeslice = super::InitTimeslice {
             capability: std::cell::RefCell::new(timeslice),
+            references: std::cell::RefCell::new(references),
             external_term: std::cell::RefCell::new(external_term),
         };
         let registration = super::InitRegistration {
@@ -1849,7 +1876,8 @@ pub mod __private {
         let capabilities: (
             &dyn super::TimesliceCapability,
             &dyn super::RegistrationCapability,
-        ) = (&timeslice, &registration);
+            &dyn super::ReferenceCapability,
+        ) = (&timeslice, &registration, &timeslice);
 
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // ERTS `enif_alloc_resource` has an internal checked-build
@@ -1868,6 +1896,7 @@ pub mod __private {
                                     let env = super::Env {
                                         timeslice: capabilities.0,
                                         registration: Some(capabilities.1),
+                                        reference: Some(capabilities.2),
                                         process: None,
                                         scope: Some(scope),
                                         call_id: std::marker::PhantomData,
@@ -2006,6 +2035,7 @@ pub mod __private {
                 body(super::Env {
                     timeslice: capability,
                     registration: None,
+                    reference: None,
                     process: Some(capability),
                     scope: Some(scope),
                     call_id: std::marker::PhantomData,
@@ -2068,6 +2098,7 @@ pub mod __private {
         body(super::Env {
             timeslice: &capability,
             registration: None,
+            reference: None,
             process: None,
             scope: None,
             call_id: std::marker::PhantomData,
@@ -2421,13 +2452,15 @@ mod tests {
         }
     }
 
+    impl ReferenceCapability for AdmissionProcess {
+        fn make_ref(&self) -> erly_symbols::Ref {
+            panic!("atom-admission test does not mint references")
+        }
+    }
+
     impl ProcessCapability for AdmissionProcess {
         fn pid(&self) -> erly_symbols::Pid {
             panic!("atom-admission test has no caller pid")
-        }
-
-        fn make_ref(&self) -> erly_symbols::Ref {
-            panic!("atom-admission test does not mint references")
         }
 
         fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
@@ -2955,6 +2988,29 @@ mod tests {
         }
     }
 
+    struct TestReferenceMint {
+        next: u32,
+    }
+
+    impl Default for TestReferenceMint {
+        fn default() -> Self {
+            Self { next: 1 }
+        }
+    }
+
+    impl dreamvm_bif_traits::NifReferenceMint for TestReferenceMint {
+        fn make_ref(&mut self) -> erly_symbols::Ref {
+            let id = self.next;
+            self.next += 1;
+            erly_symbols::Ref::new(
+                erly_symbols::Atom::known("init-ref-test@localhost"),
+                0,
+                &[id, 0, 0],
+            )
+            .expect("test initialization reference")
+        }
+    }
+
     #[derive(Default)]
     struct TestExternalTermDecoder {
         safe_flags: Vec<bool>,
@@ -3017,13 +3073,15 @@ mod tests {
 
     #[allow(unsafe_code)]
     #[test]
-    fn init_callback_receives_exact_load_info_registration_and_timeslice() {
+    fn init_callback_receives_load_info_registration_timeslice_and_references() {
         let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
         let mut timeslice = TestInitTimeslice::default();
+        let mut references = TestReferenceMint::default();
         let mut external_term = TestExternalTermDecoder::default();
         let loaded = __private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut references,
             &mut external_term,
             RawTerm::int(42),
             |env, load_info| {
@@ -3038,12 +3096,18 @@ mod tests {
                 assert_eq!(trusted_used, 3);
                 env.register::<InitResource>().unwrap();
                 assert!(schedule::consume_timeslice(env, 17));
+                let first = env.make_ref();
+                let second = env.make_ref();
+                assert!(first.is_ref());
+                assert!(first != second);
+                assert!(Reference::try_from(Term::from(first)).unwrap() == first);
                 true
             },
         );
         assert!(loaded);
         assert!(!thread::is_scheduler_thread());
         assert_eq!(timeslice.consumed, vec![17]);
+        assert_eq!(references.next, 3);
         assert_eq!(external_term.safe_flags, vec![true, false]);
         assert!(
             transaction
@@ -3101,6 +3165,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |_env, _load_info| panic!("load callback panic"),
@@ -3116,6 +3181,7 @@ mod tests {
         assert!(__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3164,6 +3230,7 @@ mod tests {
             let loaded = __private::run_init_callback(
                 &mut rejected,
                 &mut timeslice,
+                &mut TestReferenceMint::default(),
                 &mut external_term,
                 RawTerm::nil(),
                 |env, _load_info| {
@@ -3216,6 +3283,7 @@ mod tests {
         assert!(__private::run_init_callback(
             &mut subsequent,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3261,6 +3329,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3304,6 +3373,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3327,27 +3397,13 @@ mod tests {
     }
 
     #[test]
-    fn make_ref_is_loudly_gated_in_current_dirty_and_init_environments() {
+    fn make_ref_is_loudly_gated_in_dirty_environments() {
         let dirty = std::panic::catch_unwind(|| {
             __private::with_dirty_env(|env| {
                 let _ = env.make_ref();
             });
         });
         assert!(dirty.is_err());
-
-        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
-        let mut timeslice = TestInitTimeslice::default();
-        let mut external_term = TestExternalTermDecoder::default();
-        assert!(!__private::run_init_callback(
-            &mut transaction,
-            &mut timeslice,
-            &mut external_term,
-            RawTerm::nil(),
-            |env, _load_info| {
-                let _ = env.make_ref();
-                true
-            },
-        ));
     }
 
     #[test]
@@ -3365,6 +3421,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3379,6 +3436,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {
@@ -3407,6 +3465,7 @@ mod tests {
         assert!(!__private::run_init_callback(
             &mut transaction,
             &mut timeslice,
+            &mut TestReferenceMint::default(),
             &mut external_term,
             RawTerm::nil(),
             |env, _load_info| {

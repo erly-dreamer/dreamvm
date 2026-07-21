@@ -100,7 +100,7 @@ The shim path and the hand-written port are different migration choices:
 | `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
 | `NewBinary` | Fill a normal-call mutable buffer, then consume it into `Binary` or `Term` | Return DREAM `Bytes`; the checked twin produces the same final binaries |
 | `Option`, tagged `Result`, `HashMap`, `RangeInclusive`, paths, `Truthy`, and `ErlOption` | Keep Rustler's ordinary value signatures and exact BEAM shapes | Use the corresponding DREAM codec types or spell the wire shape explicitly |
-| `Atom`, `atoms!`, `LocalPid`, and `Reference<'call>` | Use the supported shim types; ordinary `Env::make_ref` creates a call-scoped reference wrapper | Use DREAM-native codec and ask `EnvOps` to mint from the live VM identity |
+| `Atom`, `atoms!`, `LocalPid`, and `Reference<'call>` | Use the supported shim types; ordinary and load-callback `Env::make_ref` create an environment-scoped reference wrapper | Use DREAM-native codec and ask `EnvOps` to mint from the live VM identity |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
 | `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, `NifException` | Keep Rustler's product derives, direction attributes, tags, and modules | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
 | `NifUnitEnum`, `NifTaggedEnum`, `NifUntaggedEnum` | Keep Rustler's atom, tagged, and first-matching newtype enum codecs | Accept the equivalent DREAM codec type or spell the BEAM shape explicitly |
@@ -113,7 +113,7 @@ The shim path and the hand-written port are different migration choices:
 | `Env::whereis_pid` | Pass a local pid or registered process-name atom; missing/dead names, a direct port term, an atom registered to a live local port, and other terms return `None`. The corpus also preserves Rustler's remote-pid `nif_panicked` edge | Compose the process-only `EnvOps` name lookup, local-pid validation, and liveness without a second registry |
 | `Env::send` + `env::SendError` | Send to a `LocalPid`; live/self delivery succeeds and a dead pid returns `Err`. Retained pids are bound to their originating DREAM VM | Use the NIF-specific `EnvOps::nif_send`, not general BEAM-send success-on-dead semantics |
 | `Env::binary_to_term` / `binary_to_term_trusted` | Decode one portable ETF prefix in a normal NIF or load callback. The corpus checks exact consumed bytes, trailing input, safe atom lookup, trusted atom admission, active external-function checks, malformed input, and compressed rejection | Call the narrow `EnvOps::decode_nif_external_term` capability; do not substitute `erlang:binary_to_term` because its compression contract differs |
-| Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, and live init timeslice accounting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
+| Registration-only resources + `load` callback | Keep `Resource`, `#[resource_impl]`, `Env::register`, and `init!(..., load = load)`; the oracle checks exact `load_info`, exact repeated registration, manual registration, live init timeslice accounting, and fresh reference minting | Not used by the hand-written comparison port; DREAM-native resources have a different lifecycle API |
 | Normal-call `ResourceArc<T>` values | Keep `new`/`From`, owned and borrowed arguments, clone/echo returns, and `Term::try_get_resource`; the corpus checks stable reference identity, mutation, wrong/unregistered types, and a handle sent to another local process | The comparison port uses an example-local magic reference with the same opaque shared-state behavior; new DREAM-native code normally uses `dreamvm_native::resources` |
 | Normal call arena and panic boundary | Copy `Term<'call>`, use `get_env` / same-call `in_env`, and return it directly or semantically; decode, body, and encode panics raise `nif_panicked` | Accept and return DREAM's owning `Term`; raise `nif_panicked` explicitly in the comparison twin |
 | Term inspection and safe list/tuple/map/binary/iodata helpers | Keep Rustler's `TermType`, predicates, iterators, and helper calls | Inspect and construct DREAM terms through its native term/codec APIs |
@@ -144,9 +144,9 @@ calls additionally expose the caller pid, local-pid liveness,
 registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`; those process operations are not available in dirty or load
 environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
-currently stages it on the ordinary-call VM capability and term arena, so
-dirty/load use remains loudly unavailable until those environments gain a
-narrow reference allocator and suitable arena. DREAM's `Atom` and `LocalPid`
+supplies it through ordinary-call VM capability or a narrow load-callback mint.
+Dirty use remains loudly unavailable until that environment gains the same
+narrow reference allocator and a suitable arena. DREAM's `Atom` and `LocalPid`
 are `Clone`, not upstream `Copy`, because they own canonical identities.
 Retained `LocalPid` values also carry a lightweight originating-VM identity, so
 cross-VM encoding, liveness, and send are rejected rather than colliding.

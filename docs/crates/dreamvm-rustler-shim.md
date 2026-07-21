@@ -111,8 +111,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   representation, so portable source must initialize bytes and must not rely
   on zero-copy or ERTS small-binary placement. Dirty terms remain outside the
   call arena.
-- `Term<'call>` -- a public `Copy`, invariant handle into the safe normal-call
-  arena, not a re-export of DREAM's owning term. `get_env`, same-call
+- `Term<'call>` -- a public `Copy`, invariant handle into one safe normal-call
+  or initialization-callback arena, not a re-export of DREAM's owning term. `get_env`, same-call
   `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
   binary, and iodata helpers are supported. Every generated normal NIF routes
   raw arguments through one live Env pole even when source omits `Env`; the
@@ -169,7 +169,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `bool`, `f32`/`f64`, UTF-8 strings, vectors/slices, unit and tuples through
   arity seven, `Option` (`nil`), tagged `Result`, `HashMap`, inclusive ranges,
   `Path`/`PathBuf`, `Truthy`, `ErlOption` (`undefined`), `Atom`, `Binary`,
-  `LocalPid`, and call-scoped `Reference<'call>`, plus `BigInt` when
+  `LocalPid`, and environment-scoped `Reference<'call>`, plus `BigInt` when
   `big_integer` is enabled. It intentionally preserves
   Rustler-specific edges: narrow integers decode
   through the upstream wider width before casting, `f64` accepts only
@@ -197,7 +197,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   diagnostics rather than macro panics.
 - Leaf types and helpers (roadmap 4): `BigInt`; `LocalPid`;
   `Reference<'call>` with the exact `Copy` term-wrapper, deref, conversion,
-  codec, `in_env`, and ordinary-call `Env::make_ref` surface;
+  codec, `in_env`, and ordinary/load-callback `Env::make_ref` surface;
   the safe binary/owned-binary/NewBinary surface; `TermType` and term
   predicates; list iteration/construction/length/cell/reverse/prepend; tuple
   get/make; exact map construction/get/size/put/remove/update; double-ended
@@ -266,14 +266,13 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   invariant-lifetime arena identity and capability over the live `EnvOps`.
   `Env::pid`, `Env::is_process_alive`, `LocalPid::is_alive`, local-only pid decoding,
   `Env::error_tuple`, and the atom operations above use that process
-  capability. `Env::make_ref` currently rides the same `EnvOps` route for a
-  narrower VM-level service: it takes the canonical node from the live process
-  table and draws from DREAM's node-wide counter shared with monitors and
-  timers; the shim does not synthesize either. Rustler requires an `Env` for
-  reference creation, not a caller pid. Ordinary-only support is DREAM's
-  current staging boundary. Initialization already has a private term arena
-  and needs a narrow reference-mint capability; dirty calls need both that
-  capability and a term arena. Ordinary `Env::whereis_pid` also reuses the
+  capability. Ordinary `Env::make_ref` rides the `EnvOps` route for a narrower
+  VM-level service; initialization uses a separate object-safe reference mint.
+  Both take the canonical node from the live process table and draw from
+  DREAM's node-wide counter shared with monitors and timers; the shim
+  synthesizes neither. Rustler requires an `Env` for reference creation, not a
+  caller pid. Dirty calls still need both that narrow capability and a term
+  arena. Ordinary `Env::whereis_pid` also reuses the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
   check; atoms resolve only live processes; missing/dead names, direct port
@@ -302,10 +301,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
   is stored in TLS or retained after the body returns. The documented term
   helpers consume this same arena. Process/atom operations invoked in a dirty
-  or initialization environment fail loudly. `make_ref` also fails loudly
-  there under the current staged implementation, rather than implying that
-  upstream needs process identity. `whereis_pid` and `send` are likewise
-  ordinary-only in the current shim. Option-free ETF encoding is available
+  or initialization environment fail loudly. Initialization nevertheless has
+  a narrow canonical reference mint and private arena, so `make_ref` works
+  there without process identity. Dirty `make_ref`, `whereis_pid`, and `send`
+  remain loudly gated; the latter two are ordinary-only in the current shim.
+  Option-free ETF encoding is available
   directly on `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
   `Env::binary_to_term_trusted` are available in ordinary calls and the
   optional module-load callback. Both decode one portable ETF prefix, return
@@ -345,9 +345,10 @@ proof, not a forced mapping):
 - The remaining `Env<'a>` verbs and term-producing arena consumers. The
   shipped handle carries scheduling, caller pid/liveness, Latin-1 atom
   operations, the identity/root capability needed by direct Term pass-through,
-  fresh reference creation, process-name lookup, local-pid NIF delivery, and
-  `error_tuple`, plus portable ETF decoding in ordinary and initialization
-  environments. Dirty term-producing operations and VM-local ETF identities
+  fresh reference creation in ordinary and initialization environments,
+  process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
+  ETF decoding in ordinary and initialization environments. Dirty
+  term-producing operations and VM-local ETF identities
   and exact export-entry lifecycle remain itemized separately.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
   bounds, and error behavior, but copies today. The ported-NIF representation

@@ -17,6 +17,25 @@ use crate::{AtomTableLowerer, ProcessBifCtx};
 
 use super::runtime_module_info::{extract_prepared_code_bytes, module_info_answer};
 
+struct RuntimeNifReferenceMint {
+    local_node: erly_symbols::Atom,
+}
+
+impl RuntimeNifReferenceMint {
+    fn new(local_node: erly_symbols::Atom) -> Self {
+        Self { local_node }
+    }
+}
+
+impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifReferenceMint {
+    fn make_ref(&mut self) -> erly_symbols::Ref {
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        erly_symbols::Ref::new(self.local_node.clone(), 0, &[lo, hi, 0])
+            .expect("fresh initialization ref: valid node + counter words")
+    }
+}
+
 /// Dispatch the code-loading and module-introspection arms of `erlang:*`.
 ///
 /// Handles: `check_process_code`, `module_loaded`, `get_module_info`,
@@ -552,12 +571,18 @@ pub(crate) fn dispatch_code_loading_bif(
                                 }
                                 match attempt.load_callback() {
                                     Some(callback) => match load_timeslice.as_deref_mut() {
-                                        Some(timeslice) => callback(
-                                            &mut transaction,
-                                            timeslice,
-                                            ctx,
-                                            args[1].clone(),
-                                        ),
+                                        Some(timeslice) => {
+                                            let mut references = RuntimeNifReferenceMint::new(
+                                                ctx.table.local_node().clone(),
+                                            );
+                                            callback(
+                                                &mut transaction,
+                                                timeslice,
+                                                &mut references,
+                                                ctx,
+                                                args[1].clone(),
+                                            )
+                                        }
                                         None => false,
                                     },
                                     None => true,
@@ -869,7 +894,10 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{charlist_to_string, load_nif_error, module_nif_load_response, nif_basename};
+    use super::{
+        RuntimeNifReferenceMint, charlist_to_string, load_nif_error, module_nif_load_response,
+        nif_basename,
+    };
     use dreamvm_code_server::ModuleNifLoadResult;
     use dreamvm_code_server::nif_interception::{FakeLoad, by_basename};
     use dreamvm_term::{ReprView, Term};
@@ -997,5 +1025,18 @@ mod tests {
         assert_eq!(charlist_to_string(&improper), None);
         assert_eq!(charlist_to_string(&non_character), None);
         assert_eq!(charlist_to_string(&invalid_scalar), None);
+    }
+
+    #[test]
+    fn initialization_reference_mint_uses_the_canonical_vm_shape() {
+        let node = erly_symbols::Atom::known("init-ref-test@localhost");
+        let mut mint = RuntimeNifReferenceMint::new(node.clone());
+        let first = dreamvm_bif_traits::NifReferenceMint::make_ref(&mut mint);
+        let second = dreamvm_bif_traits::NifReferenceMint::make_ref(&mut mint);
+
+        assert_eq!(first.node(), &node);
+        assert_eq!(first.creation(), 0);
+        assert_eq!(first.ids().len(), 3);
+        assert_ne!(first, second);
     }
 }

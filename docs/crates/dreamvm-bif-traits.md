@@ -187,6 +187,14 @@ ordinary process Env and an initialization Env without fabricating a caller.
 The ordinary `Env`/`EnvOps` path forwards to the same capability. Stub
 processes return `None`, and dirty Rustler calls receive no decoder capability.
 
+Rustler initialization reference creation uses the separate object-safe
+`NifReferenceMint` capability. It exposes only canonical VM-owned reference
+allocation, so a load callback can implement `Env::make_ref` without a caller
+pid, process-table access, or atom-table authority. The interpreter supplies
+the VM's canonical local node and the same global counter/three-word shape as
+ordinary `EnvOps::make_ref`; dirty calls receive neither this capability nor a
+term arena.
+
 The runtime hooks are DEFAULTED methods ON `BifProcess`, then forwarded by
 `Env` and the object-safe `EnvOps` facade, because
 at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
@@ -199,17 +207,18 @@ semantics need a caller. Most verbs have a benign default (`Ok(())` / `false`
 its default panics rather than inventing a node or a private counter. The
 interpreter override uses `ctx.table.local_node()` and
 `dreamvm_term::next_ref_counter()`, the same counter space used by monitors and
-timers. Rustler's `enif_make_ref` requires an Env, not a caller pid; routing it
-through the ordinary `BifProcess`/`EnvOps` capability is DREAM's current staged
-integration point. Future dirty/load support should provide a narrower
-VM-reference allocator plus the appropriate term arena instead of fabricating
-process identity. This is the same layering trick as the F.3 GAT: layer 5 names the
+timers. Rustler's `enif_make_ref` requires an Env, not a caller pid. Ordinary
+calls route it through `BifProcess`/`EnvOps`; initialization uses
+`NifReferenceMint`. Future dirty support needs that narrow allocator plus an
+appropriate term arena instead of fabricated process identity. This is the
+same layering trick as the F.3 GAT: layer 5 names the
 layer-7 effect surface through the trait without a layer inversion. The shape
 was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
 two-lifetime `apply` split) before it shipped here.
 
-Zero-added-cost: `Env` is two references + a `Pid`; `new` is a field move the
-optimizer erases; every method is `#[inline]`. Pure BIFs construct no `Env`.
+Zero-added-cost: `Env` is a small borrowed capability bundle; construction is
+field moves the optimizer can erase, and every method is `#[inline]`. Pure
+BIFs construct no `Env`.
 Term construction is ambient (no
 `heap()` method). The whole surface is DORMANT until NIF-2+ consumers build an
 `Env`; the interp routing is covered by the wiring test
@@ -360,11 +369,11 @@ applications) and the macro's compile-pass test in
 `dreamvm-bif-macro/tests/macro_tests.rs`), which exercises the generated
 process-aware shim against the concrete process-table signature.
 The interpreter wiring test
-`env_verbs_route_through_process_impl_into_the_table` proves the live
-`make_ref` route and its shared collision-free reference space. The Rustler
-shim additionally pins that its current dirty and initialization environments
-reject `make_ref` loudly. Initialization already has a private term arena and
-needs a narrow non-process allocator; dirty calls need both.
+`env_verbs_route_through_process_impl_into_the_table` proves the live ordinary
+`make_ref` route and its shared collision-free reference space. The runtime
+loading test and Rustler callback tests prove initialization uses the same
+canonical shape through `NifReferenceMint`, while dirty environments still
+reject `make_ref` loudly because they lack both mint and term arena.
 
 ## Runtime stance
 

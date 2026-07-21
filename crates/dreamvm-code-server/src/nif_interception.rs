@@ -354,6 +354,7 @@ pub struct ModuleNifInterception {
 pub type ModuleNifLoadCallback = fn(
     &mut dreamvm_resources::NativeResourceTransaction,
     &mut dyn dreamvm_resources::NativeLoadTimeslice,
+    &mut dyn dreamvm_bif_traits::NifReferenceMint,
     &mut dyn dreamvm_bif_traits::NifExternalTermDecoder,
     dreamvm_term::Term,
 ) -> bool;
