@@ -28,7 +28,8 @@ pub enum TermType {
 /// Rustler enables NIF 2.15 by default, whose C API reports both binaries and
 /// partial-bit bitstrings as `ERL_NIF_TERM_TYPE_BITSTRING`; both therefore map
 /// to [`TermType::Binary`]. `Term::is_binary` remains the narrower byte-aligned
-/// predicate.
+/// predicate. OTP classifies NIF resources as references, so both native
+/// resource representations map to [`TermType::Ref`].
 #[inline]
 pub fn get_type(term: Term<'_>) -> TermType {
     match term.raw().view() {
@@ -41,7 +42,7 @@ pub fn get_type(term: Term<'_>) -> TermType {
         ReprView::Float(_) => TermType::Float,
         ReprView::Pid(_) => TermType::Pid,
         ReprView::Port(_) => TermType::Port,
-        ReprView::Ref(_) => TermType::Ref,
+        ReprView::Ref(_) | ReprView::Resource(_) => TermType::Ref,
         ReprView::Tuple(_) => TermType::Tuple,
         _ => TermType::Unknown,
     }

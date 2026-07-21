@@ -101,7 +101,9 @@ later synthetic `-user` entry would silently override it.
 offset and reduction counter local, while opcode helpers own the less common
 state transitions. Source is grouped by behavior:
 
-- `dispatch/guards.rs` handles type tests and comparisons;
+- `dispatch/guards.rs` handles type tests and comparisons, delegating shared
+  predicates such as reference classification to `dreamvm-term` so opcode and
+  direct-BIF paths cannot drift;
 - `dispatch/data.rs` handles tuples, lists, and other term operations;
 - `dispatch/maps.rs` handles map instructions;
 - `dispatch/binary.rs` handles bit syntax, match contexts, and binary builders;

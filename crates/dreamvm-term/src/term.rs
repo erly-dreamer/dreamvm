@@ -938,14 +938,16 @@ impl Term {
 
     /// Returns `true` if this term is a reference.
     ///
-    /// Matches BEAM's `is_reference/1` BIF semantics. Resource terms are not
-    /// references for this predicate; they are
-    /// an additive DREAM extension and are opaque to the BIF.
+    /// Matches BEAM's `is_reference/1` BIF semantics. This includes DREAM's
+    /// legacy [`ResourceRef`] representation: OTP exposes NIF resources as
+    /// magic references, so they are reference-shaped even though DREAM keeps
+    /// the native-resource close lifecycle in a separate term variant.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1`.
+    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1` and
+    /// `erts/emulator/beam/erl_term.h` `is_ref_thing_header`.
     #[inline]
     pub fn is_reference(&self) -> bool {
-        matches!(self.view(), ReprView::Ref(_))
+        matches!(self.view(), ReprView::Ref(_) | ReprView::Resource(_))
     }
 
     /// Returns `true` if this term is a port.
@@ -5728,7 +5730,25 @@ mod tests {
     fn resource_is_resource() {
         let r = make_resource_term();
         assert!(r.is_resource(), "Term::resource() should be is_resource()");
+        assert!(
+            r.is_reference(),
+            "a resource term should be reference-shaped to BEAM"
+        );
         assert!(!r.is_non_value(), "resource term is not NON_VALUE");
+    }
+
+    #[test]
+    fn closed_resource_remains_reference_shaped() {
+        let resource = make_resource_ref();
+        let term = Term::resource(resource.clone());
+        resource.close();
+
+        assert!(resource.is_closed());
+        assert!(term.is_resource());
+        assert!(
+            term.is_reference(),
+            "closing a resource changes its payload lifecycle, not its BEAM type"
+        );
     }
 
     #[test]

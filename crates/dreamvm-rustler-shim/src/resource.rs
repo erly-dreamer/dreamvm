@@ -437,7 +437,7 @@ mod tests {
             "legacy",
         ));
 
-        for raw in [ordinary, unrelated, legacy] {
+        for raw in [ordinary, unrelated] {
             inspect(&call, raw, |term| {
                 assert!(term.try_get_resource::<Counter>().is_none());
                 assert!(matches!(
@@ -446,6 +446,16 @@ mod tests {
                 ));
             });
         }
+
+        inspect(&call, legacy, |term| {
+            assert!(term.is_ref());
+            assert_eq!(term.get_type(), TermType::Ref);
+            assert!(term.try_get_resource::<Counter>().is_none());
+            assert!(matches!(
+                ResourceArc::<Counter>::decode(term),
+                Err(Error::BadArg)
+            ));
+        });
     }
 
     #[test]

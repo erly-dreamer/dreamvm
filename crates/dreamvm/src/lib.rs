@@ -2013,6 +2013,32 @@ mod tests {
     }
 
     #[test]
+    fn nif_resources_are_references_on_every_predicate_path() {
+        // atomics:new/2 yields an OTP NIF resource and a DREAM legacy
+        // ResourceRef. The fixture checks the same observable contract through
+        // a guard and dynamic apply(erlang, is_reference, [Resource]), keeping
+        // the compiler from folding both checks to one opcode.
+        //
+        // Differential oracle: OTP 29.0.1 returns `pass` for the same source.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "resource_reference_test",
+        ))
+        .expect("resource_reference_test.beam must load and lower to IR");
+
+        let result = vm
+            .run_scheduled("resource_reference_test", "run", &[])
+            .expect("resource_reference_test:run/0 must complete without error");
+
+        assert_eq!(
+            result,
+            atom_term(&vm, "pass"),
+            "resource_reference_test:run/0 must return `pass`, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
     fn compiled_magic_references_match_otp() {
         // The compiled objects from re:compile/1 and
         // binary:compile_pattern/1 carry magic references -- `is_reference/1`

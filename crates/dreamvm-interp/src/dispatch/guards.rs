@@ -276,10 +276,7 @@ pub(crate) fn is_reference<P: SchedulingPolicy>(
     fail: Label,
     src: &Operand,
 ) -> Result<(), InterpError> {
-    let passed = matches!(
-        peek_operand(src, process)?.view(),
-        ReprView::Ref(_) | ReprView::Resource(_)
-    );
+    let passed = peek_operand(src, process)?.is_reference();
     branch_on(process, module, fail, passed)
 }
 

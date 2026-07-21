@@ -128,7 +128,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   implementation hashes and must not be persisted or compared across DREAM
   and ERTS. `Debug` is likewise a DREAM representation diagnostic. DREAM ordering exact-tiebreaks values such
   as integer `1` and float `1.0`, where Rustler's coercing comparison reports a
-  tie, so `Eq` and `Ord` remain a sound Rust pair.
+  tie, so `Eq` and `Ord` remain a sound Rust pair. Both Rustler magic-payload
+  resources and DREAM-native legacy resources report `is_ref() == true` and
+  `TermType::Ref`, matching ERTS term classification; that broad category does
+  not grant `ResourceArc<T>` decoding across the two lifecycle systems.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
   `erly_symbols::Atom`; the shim's call-scoped `Encoder`/`Decoder` admits an
   encoded canonical name through the current VM's atom table before rooting

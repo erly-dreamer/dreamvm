@@ -1,9 +1,10 @@
-//! Tests for `erlang:is_integer/1`, `erlang:is_integer/3` (OTP 29), and
-//! `erlang:is_atom/1`.
+//! Tests for `erlang:is_integer/1`, `erlang:is_integer/3` (OTP 29),
+//! `erlang:is_reference/1`, and `erlang:is_atom/1`.
 //!
 //! Coverage:
 //! - Happy path: correct term type returns `true`.
 //! - Negative path: wrong term type returns `false`.
+//! - Resource handles remain reference-shaped, matching OTP NIF resources.
 //! - Neither BIF raises.
 //! - `is_integer/3` range-check: in-range, out-of-range, non-integer term,
 //!   non-integer bounds (raises `badarg`).
@@ -11,9 +12,12 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_term::Term;
+use dreamvm_term::{ErasedResource, ResourceRef, Term};
 use erly_symbols::Atom;
 use mock_interner::{false_term, true_term};
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -127,6 +131,39 @@ fn is_integer_never_raises() {
 #[test]
 fn is_integer_cost_is_1() {
     assert_eq!(find_bif("is_integer", 1).cost_model.constant(), Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// erlang:is_reference/1
+// ---------------------------------------------------------------------------
+
+struct LegacyResource(AtomicBool);
+
+impl ErasedResource for LegacyResource {
+    fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn force_close(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[test]
+fn is_reference_accepts_legacy_resource_term() {
+    let resource = ResourceRef::from_erased(
+        Arc::new(LegacyResource(AtomicBool::new(false))),
+        "tests::LegacyResource",
+    );
+
+    assert_eq!(
+        call("is_reference", &[Term::resource(resource)]),
+        true_term()
+    );
 }
 
 // ---------------------------------------------------------------------------

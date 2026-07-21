@@ -80,6 +80,13 @@ Atoms are immediate words backed by the process-wide immutable atom registry.
 Pids, ports, and references are boxed because their canonical node and creation
 data must remain available without consulting a VM-specific lookup table.
 
+Both ordinary and magic references project through the reference variant.
+Legacy `ResourceRef` values keep a separate representation because they have
+DREAM-native explicit-close and tombstone semantics, but their BEAM-visible
+type still mirrors OTP NIF resources: `Term::is_reference()` remains true
+before and after close. `is_resource()` identifies the representation and
+lifecycle; it does not define a competing BEAM term category.
+
 `BifRef` is similarly process-local but is not a portable identity. A registry
 assigns its numeric dispatch slot at VM construction. `BifSymbolizer` maps a
 live handle back to its canonical module/function/arity for internal

@@ -418,6 +418,15 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static ETS_MAGIC_REF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_magic_ref_test.beam");
 
 // ---------------------------------------------------------------------------
+// Resource-reference conformance
+// Exercises both the is_reference guard opcode and dynamically dispatched
+// erlang:is_reference/1 on the resource returned by atomics:new/2.
+// ---------------------------------------------------------------------------
+
+static RESOURCE_REFERENCE_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/resource_reference_test.beam");
+
+// ---------------------------------------------------------------------------
 // Receive parking inside ets:foldl.
 // The closure does `receive after 0` on every element, exercising the
 // trap-and-resume substrate (PendingApplyFun and WaitingForTimeout).
@@ -1956,6 +1965,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // Magic-reference conformance (ADR 0013, section 3).
         "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
+        "resource_reference_test" => RESOURCE_REFERENCE_TEST_BEAM,
         // Receive parking inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // ets:foldl deep-callback record-accumulator threading.
@@ -2639,6 +2649,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ref_reply_match",
         "release_restart_intercept_test",
         "remote_call_probe_helper",
+        "resource_reference_test",
         "ring",
         "run_queue_probe",
         "select_arity_test",

@@ -76,7 +76,11 @@ API supports explicit close and owner cleanup.
 BEAM observes the resource as a reference. Repeated encodings of one
 `ResourceArc` retain one stable reference identity, so exact equality, map-key
 identity, ordering, and hashing continue to describe the same allocation.
-The payload itself stays opaque.
+The payload itself stays opaque. `is_reference/1`, Rustler's `Term::is_ref`,
+and `Term::get_type() == TermType::Ref` all recognize the handle. The same
+classification applies to DREAM-native resource handles even though their
+explicit-close lifecycle is different; closing one does not change its BEAM
+term type.
 
 ## Choose owned or borrowed decoding
 
@@ -107,6 +111,8 @@ function starts from a `rustler::Term<'call>`.
 Both decoders require the exact registered Rust type in the exact loaded
 module generation. A wrong type, an ordinary reference, or an unrelated
 opaque reference raises `badarg` through an ordinary NIF argument decoder.
+In particular, a DREAM-native resource can be reference-shaped without being
+a `ResourceArc<T>` of the requested Rustler type.
 
 ## Understand registration and code versions
 

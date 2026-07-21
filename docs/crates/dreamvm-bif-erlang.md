@@ -71,7 +71,9 @@ OTP's file layout exactly:
 
 - `arith`, `numeric`, `bitwise`, `cmp`, and `type_tests` implement numeric and
   guard operations. `int_fast` classifies the small-integer direct path used by
-  the interpreter.
+  the interpreter. Type-test BIFs delegate to the corresponding `Term`
+  predicates; resource handles therefore follow OTP's reference classification
+  on both direct-BIF and interpreter-guard paths.
 - `stdlib`, `binary_mod`, `unicode`, `term_to_binary`, `checksum`, `phash2`,
   `math_mod`, and `time_calendar` implement term and standard runtime helpers.
 - `process` owns process-table operations such as spawn, send, links, monitors,
