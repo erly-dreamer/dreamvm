@@ -22,44 +22,55 @@ help: consider importing this struct instead
 2 + use dreamvm_code_server::CodeServer;
   |
 
-error[E0432]: unresolved import `rustler::__private::nif::TermBuilder`
- --> tests/ui/surface/private_runtime_crates.rs:3:5
+error[E0432]: unresolved imports `rustler::__private::nif::DecodeRef`, `rustler::__private::nif::TermBuilder`
+ --> tests/ui/surface/private_runtime_crates.rs:3:31
   |
-3 | use rustler::__private::nif::TermBuilder;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `TermBuilder` in `__private::nif`
+3 | use rustler::__private::nif::{DecodeRef, TermBuilder};
+  |                               ^^^^^^^^^  ^^^^^^^^^^^ no `TermBuilder` in `__private::nif`
+  |                               |
+  |                               no `DecodeRef` in `__private::nif`
+  |                               help: a similar name exists in the module: `Decode`
   |
-help: consider importing this struct instead
-  |
-3 - use rustler::__private::nif::TermBuilder;
-3 + use dreamvm_nif::TermBuilder;
-  |
+  = help: consider importing this trait instead:
+          dreamvm_nif::DecodeRef
+  = help: consider importing this struct instead:
+          dreamvm_nif::TermBuilder
 
-error[E0432]: unresolved import `rustler::__private::resources::NativeResourceArc`
- --> tests/ui/surface/private_runtime_crates.rs:4:5
-  |
-4 | use rustler::__private::resources::NativeResourceArc;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `NativeResourceArc` in `__private::resources`
-  |
-help: consider importing this struct instead
-  |
-4 - use rustler::__private::resources::NativeResourceArc;
-4 + use dreamvm_resources::NativeResourceArc;
-  |
-
-error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
+error[E0432]: unresolved imports `rustler::__private::resources::NativeResourceArc`, `rustler::__private::resources::NativeResourceRegistration`, `rustler::__private::resources::with_loaded_resource_call`
  --> tests/ui/surface/private_runtime_crates.rs:5:5
   |
-5 | use rustler::__private::term::ResourceRef;
+5 |     NativeResourceArc, NativeResourceRegistration, with_loaded_resource_call,
+  |     ^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^ no `with_loaded_resource_call` in `__private::resources`
+  |     |                  |
+  |     |                  no `NativeResourceRegistration` in `__private::resources`
+  |     |                  help: a similar name exists in the module: `NativeResourceDeclaration`
+  |     no `NativeResourceArc` in `__private::resources`
+  |
+  = help: consider importing this struct instead:
+          dreamvm_resources::NativeResourceArc
+  = help: consider importing this struct instead:
+          dreamvm_resources::NativeResourceRegistration
+
+error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
+ --> tests/ui/surface/private_runtime_crates.rs:7:5
+  |
+7 | use rustler::__private::term::ResourceRef;
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `ResourceRef` in `__private::term`
   |
 help: consider importing one of these structs instead
   |
-5 - use rustler::__private::term::ResourceRef;
-5 + use dreamvm_nif::ResourceRef;
+7 - use rustler::__private::term::ResourceRef;
+7 + use dreamvm_nif::ResourceRef;
   |
-5 - use rustler::__private::term::ResourceRef;
-5 + use dreamvm_resources::ResourceRef;
+7 - use rustler::__private::term::ResourceRef;
+7 + use dreamvm_resources::ResourceRef;
   |
-5 - use rustler::__private::term::ResourceRef;
-5 + use dreamvm_term::ResourceRef;
+7 - use rustler::__private::term::ResourceRef;
+7 + use dreamvm_term::ResourceRef;
   |
+
+error[E0432]: unresolved import `rustler::__private::with_process_env`
+ --> tests/ui/surface/private_runtime_crates.rs:8:5
+  |
+8 | use rustler::__private::with_process_env;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `with_process_env` in `__private`

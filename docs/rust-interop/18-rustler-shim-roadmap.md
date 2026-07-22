@@ -63,7 +63,16 @@ currently exposes a deliberately small flat root plus `schedule` and hidden
 a similarly named root item exists. `__private` is generated-code glue, not an
 application API: it exposes only the exact registration, dispatch, dirty-call,
 and load types emitted by the macros rather than whole DREAM implementation
-crates.
+crates. Its raw `Term` type and full `EnvOps` trait are nevertheless technically
+reachable because generated external inventory callbacks must use DREAM's exact
+function-pointer signatures. Those doc-hidden names are unsupported for
+application code. Methods travel with types and trait operations travel with
+traits, so every public `Term` constructor and every `EnvOps` operation is
+technically nameable through this ABI; only a DREAM-created dispatch call
+supplies real runtime authority. Other implementation types, code-server
+handles, and environment capability types are not re-exported. Removing even
+the raw `Term` and `EnvOps` names requires a registration-ABI redesign around
+an opaque trampoline, not another facade-only re-export pass.
 
 | Upstream path or root alias | Current state | Exact current read |
 | --- | --- | --- |

@@ -38,10 +38,16 @@ Two crates, one substrate:
   whole DREAM crates: the registration rows, raw dispatch signatures,
   dirty-worker helpers, and load descriptors emitted by the compatibility
   macros. A Rustler crate depends only on `rustler`, never on
-  `dreamvm-native`. The necessary raw `Term` and `EnvOps` types remain in that
-  doc-hidden ABI because external inventory callbacks must have DREAM's exact
-  function-pointer signatures; unrelated term/resource constructors, code
-  server handles, and environment capability types are not re-exported.
+  `dreamvm-native`. The necessary raw `Term` type and full `EnvOps` trait remain
+  technically reachable through that doc-hidden ABI because external inventory
+  callbacks must have DREAM's exact function-pointer signatures. They are not
+  supported application APIs. Methods travel with types and trait operations
+  travel with traits, so every public `Term` constructor and every `EnvOps`
+  operation is technically nameable through this ABI; only a DREAM-created
+  dispatch call supplies real runtime authority. Other implementation types,
+  code-server handles, and environment capability types are not re-exported.
+  Hiding `Term` and `EnvOps` themselves requires redesigning the registration
+  ABI around an opaque trampoline rather than further facade pruning.
 
 `init!` accepts Rustler 0.37.4's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.

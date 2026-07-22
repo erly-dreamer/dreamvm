@@ -1,8 +1,11 @@
 use rustler::__private::bif_traits::LocalPidDomain;
 use rustler::__private::code_server::CodeServer;
-use rustler::__private::nif::TermBuilder;
-use rustler::__private::resources::NativeResourceArc;
+use rustler::__private::nif::{DecodeRef, TermBuilder};
+use rustler::__private::resources::{
+    NativeResourceArc, NativeResourceRegistration, with_loaded_resource_call,
+};
 use rustler::__private::term::ResourceRef;
+use rustler::__private::with_process_env;
 
 fn main() {
     let _ = (

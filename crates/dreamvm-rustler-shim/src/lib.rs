@@ -1866,7 +1866,7 @@ pub mod __private {
     /// Exact typed-codec operations emitted for dirty Rustler arguments/results.
     #[doc(hidden)]
     pub mod nif {
-        pub use dreamvm_nif::{Decode, DecodeRef, TermRef, encode_owned_to_term};
+        pub use dreamvm_nif::{Decode, TermRef, encode_owned_to_term};
     }
 
     /// Exact resource-registration and dirty-dispatch vocabulary emitted by
@@ -1874,8 +1874,7 @@ pub mod __private {
     #[doc(hidden)]
     pub mod resources {
         pub use dreamvm_resources::{
-            NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistration,
-            NativeResourceTransaction, with_loaded_resource_call,
+            NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceTransaction,
         };
 
         /// Rustler-authored dirty-call attribution check.
@@ -2112,33 +2111,6 @@ pub mod __private {
             ops: std::cell::RefCell::new(ops),
         };
         super::with_nif_call_capabilities(&capability, Some(&capability), body)
-    }
-
-    /// Run one normal Rustler NIF body with a fresh, non-escaping call-scoped
-    /// environment over the interpreter's live `EnvOps` handle.
-    #[doc(hidden)]
-    #[inline]
-    pub fn with_process_env<R>(
-        ops: &mut dyn dreamvm_bif_traits::EnvOps,
-        body: impl for<'call> FnOnce(super::Env<'call>) -> R,
-    ) -> R {
-        let capability = super::ProcessTimeslice {
-            ops: std::cell::RefCell::new(ops),
-        };
-        super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
-            &capability,
-            |capability, scope, _| {
-                body(super::Env {
-                    timeslice: capability,
-                    registration: None,
-                    reference: None,
-                    process: Some(capability),
-                    scope: Some(scope),
-                    call_id: std::marker::PhantomData,
-                })
-            },
-        )
-        .body
     }
 
     /// Root one incoming raw DREAM term in `env`'s normal-call arena.

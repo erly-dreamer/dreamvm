@@ -313,19 +313,16 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
         validate_dirty_resource_shape(&user_fn)?;
 
         if let Some((env_pattern, env_type)) = &env_param {
-            lower_call_scoped_env(&mut user_fn, env_pattern, env_type, true);
+            lower_dirty_call_scoped_env(&mut user_fn, env_pattern, env_type);
         }
-    } else {
-        lower_normal_semantic_call(&mut user_fn, env_param.as_ref())?;
-    }
-
-    if schedule.is_dirty() {
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
         // body contract adds a trailing `token: CancelToken`. Synthesize and
         // ignore it: ignoring the token reproduces stock-BEAM run-to-completion
         // (a dirty NIF is not cancellable), so the dual run holds. Native
         // `#[bif]`s keep their own cancellation lever.
         append_ignored_cancel_token(&mut user_fn);
+    } else {
+        lower_normal_semantic_call(&mut user_fn, env_param.as_ref())?;
     }
 
     // Collapse repeated Rustler options only after parsing all of them:
@@ -723,33 +720,15 @@ impl VisitMut for CallLifetimeRebinder {
     }
 }
 
-/// Replace Rustler's context parameter with the execution shape `#[bif]`
-/// expects, while preserving the user's body behind a call-lifetime closure.
-/// A normal body receives live `EnvOps`; a dirty body constructs its no-op Env
-/// inside the worker rather than moving a process capability across threads.
-fn lower_call_scoped_env(user_fn: &mut ItemFn, env_pattern: &Pat, env_type: &Type, dirty: bool) {
+/// Remove Rustler's dirty context parameter from the worker signature and
+/// construct its no-op Env inside the worker rather than moving a process
+/// capability across threads.
+fn lower_dirty_call_scoped_env(user_fn: &mut ItemFn, env_pattern: &Pat, env_type: &Type) {
     let body = user_fn.block.clone();
-    if dirty {
-        user_fn.sig.inputs = user_fn.sig.inputs.iter().skip(1).cloned().collect();
-        *user_fn.block = parse_quote!({
-            ::rustler::__private::with_dirty_env(move |#env_pattern: #env_type| #body)
-        });
-    } else {
-        let first = user_fn
-            .sig
-            .inputs
-            .first_mut()
-            .expect("an Env parameter was found");
-        *first = parse_quote! {
-            __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
-        };
-        *user_fn.block = parse_quote!({
-            ::rustler::__private::with_process_env(
-                __rustler_env_ops,
-                move |#env_pattern: #env_type| #body,
-            )
-        });
-    }
+    user_fn.sig.inputs = user_fn.sig.inputs.iter().skip(1).cloned().collect();
+    *user_fn.block = parse_quote!({
+        ::rustler::__private::with_dirty_env(move |#env_pattern: #env_type| #body)
+    });
 }
 
 /// Enforce Rustler 0.37's registration-name boundary.
