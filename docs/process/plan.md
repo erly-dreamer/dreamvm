@@ -27,8 +27,11 @@ multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
 fixes that cross-crate identity contract before `LOCAL_EXT` or heuristic
 normalization removal. D1's worker-local dirty arena and realistic
 atom-independent corpus are complete. Active implementation is paused; the
-next bounded restart is D2's exact-VM atom/reference/ETF capability, followed
-only after review by separate process and resource capabilities. The general C
+next bounded restart is D2's exact-VM atom/reference/ETF capability. D2 is not
+integrated and must first satisfy the Rustler plan's opaque single-use handoff,
+run-to-completion, universal-dispatch, and two-VM review gates. Separate
+process-query, process-effect, and resource capabilities follow only after
+that review. The general C
 NIF ABI, handleless environments,
 arbitrary-thread send, and retrofitted cancellation into unmodified dirty
 bodies remain

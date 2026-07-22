@@ -26,6 +26,51 @@ realistic atom-independent same-source corpus. The bounded restart point is
 D2-VM below. D2-process and D2-resource do not reopen implicitly, and AOT plus
 generated NIF-cost work remain independently paused.
 
+### Safe pause and restart checkpoint
+
+- [x] D1 is integrated and is the last certified restart boundary. Its dirty
+  arena remains the supported atom-independent Rustler path.
+- [ ] D2-VM is not integrated. Treat any local implementation as disposable
+  research until all of the following review blockers are closed together:
+  - [ ] Authority crosses the scheduler/worker boundary as an opaque,
+    single-use handoff captured by the exact VM's marked Rustler dispatch.
+    Rustler source, DREAM-native source, and external consumers cannot
+    construct, clone, inspect, retain, or install the real authority. The
+    worker exposes only the typed atom/reference/portable-ETF operations
+    needed by the active D1 arena, never an ambient current-VM accessor.
+  - [ ] Once an unchanged Rustler dirty body is admitted, caller death can
+    discard only its completion. It cannot cancel a queued fallback body
+    before start or a running body. DREAM-native dirty cancellation retains
+    its existing behavior, and a side-effecting before-start regression test
+    distinguishes the two paths.
+  - [ ] The capability scope is installed at a dispatch boundary shared by
+    direct MFA calls, external-fun calls, and static or dynamic `apply`, so no
+    valid marked Rustler invocation bypasses it or treats a dirty trap as
+    unreachable. Same-source coverage exercises those call shapes.
+  - [ ] Two-VM, caller-death-before-start, caller-death-during-work, nested
+    dispatch, panic/unwind, and missing-capability tests prove isolation and
+    cleanup. Current local-node/reference behavior may be used only where it
+    matches today's VM model; it must be recorded as migration debt to ADR
+    0040 rather than claimed as final per-VM provenance.
+- [ ] Resume the remaining Rustler program in this order, with a review and
+  green integration boundary between capability families:
+  1. [ ] D2-VM.
+  2. [ ] D2-process query operations.
+  3. [ ] D2-process send/effect operations.
+  4. [ ] D2-resource generation handoff.
+  5. [ ] Resource destructor and down callbacks, monitoring/demonitoring, and
+     resource-backed binaries.
+  6. [ ] Validate and integrate dynamic distribution, then implement ADR
+     0040's identity-provenance program.
+  7. [ ] Complete `LOCAL_EXT` and the remaining default-unbounded ETF and
+     distribution stack-safety work.
+  8. [ ] Finish realistic ports and unchanged-dependency certification.
+  9. [ ] Close the terminal compatibility ledger plus public-surface,
+     performance-isolation, and security-surface audits.
+- [ ] Keep partial-bitstring parity and dormant BootImage producer/carriage
+  cleanup as separate checkpoints; neither is an implicit part of a D2
+  restart. Keep AOT and generated NIF-cost work paused.
+
 ### R0 — macro and differential foundation
 
 - [x] Fix the shim's public contract, supported version, permanent boundaries,
@@ -390,7 +435,7 @@ behavior is supported.
   hand-written shim smoke test.
 - [ ] The public native-extension and assembly guides describe the supported path,
   caveats, and migration diagnostics for both Rust-first and BEAM-first users.
-- [ ] Add `docs/guides/rustler-vs-native.md` with a one-minute choice and the
+- [x] Add `docs/guides/rustler-vs-native.md` with a one-minute choice and the
   same small function implemented both ways. Compare portability, codecs,
   resources, environments, scheduling, async work, reductions, hot-code
   behavior, multi-VM use, performance, and trust; distinguish shared substrate
