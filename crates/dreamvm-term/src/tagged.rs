@@ -722,13 +722,11 @@ pub(crate) unsafe fn cons_mut<'a>(w: u64) -> &'a mut ConsCell {
 ///   moves the payload out.
 /// - **`unsafe-arena` (C4 9.11):** the word is one `Arc<Boxed>` reference.
 ///   `Arc::from_raw` reclaims THIS reference. If it was the last
-///   (`Arc::into_inner` succeeds) the payload moves out and the allocation frees.
-///   If shared (refcount was > 1) we cannot move out -- `clone_boxed` the still-
-///   shared payload (deep clone; `Arc`/value semantics identical to the RAII
-///   path's `Box::from_raw` move, by `into_owned`'s value-projection contract)
-///   and let the recovered `Arc` drop, decrementing for the siblings. Either way
-///   the allocation frees only at strong-count zero (9.11.1), so a word-copy-
-///   shared sibling cell / register / surviving cons head cannot dangle.
+///   (`Arc::try_unwrap` succeeds) the payload moves out and the allocation frees.
+///   If shared (refcount was > 1), the returned `Arc` keeps the payload live while
+///   `clone_boxed` copies it, then decrements for the siblings. Either way the
+///   allocation frees only at strong-count zero (9.11.1), so a word-copy-shared
+///   sibling cell / register / surviving cons head cannot dangle.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
@@ -739,21 +737,15 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
     // sole-owner-move / shared-deep-clone shape.
     if boxed_is_atomic(w) {
         let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
-        match std::sync::Arc::into_inner(arc) {
-            Some(payload) => payload,
-            None => {
-                let payload = unsafe { boxed_ref(w) };
-                clone_boxed(payload)
-            }
+        match std::sync::Arc::try_unwrap(arc) {
+            Ok(payload) => payload,
+            Err(arc) => clone_boxed(&arc),
         }
     } else {
         let rc = unsafe { std::rc::Rc::from_raw(boxed_ptr(w) as *const Boxed) };
-        match std::rc::Rc::into_inner(rc) {
-            Some(payload) => payload,
-            None => {
-                let payload = unsafe { boxed_ref(w) };
-                clone_boxed(payload)
-            }
+        match std::rc::Rc::try_unwrap(rc) {
+            Ok(payload) => payload,
+            Err(rc) => clone_boxed(&rc),
         }
     }
 }
@@ -2281,6 +2273,43 @@ mod tests {
         assert!(source_hamt.ptr_eq(copied_hamt));
     }
 
+    #[test]
+    fn copy_into_preserves_multi_entry_flat_map_order_without_aliasing_children() {
+        let source = Term::map_from_pairs(vec![
+            (
+                Term::tuple(vec![Term::int(3)]),
+                Term::tuple(vec![Term::int(30)]),
+            ),
+            (
+                Term::tuple(vec![Term::int(1)]),
+                Term::tuple(vec![Term::int(10)]),
+            ),
+            (
+                Term::tuple(vec![Term::int(2)]),
+                Term::tuple(vec![Term::int(20)]),
+            ),
+        ]);
+        let copied = source.copy_into(&mut crate::Arena::off_heap());
+        let (ReprView::Map(source_map), ReprView::Map(copied_map)) = (source.view(), copied.view())
+        else {
+            panic!("three entries must retain the flat-map representation")
+        };
+        assert_eq!(source_map, copied_map);
+        assert_eq!(
+            copied_map
+                .iter()
+                .map(|(key, _)| key.as_tuple().unwrap()[0].as_int().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        for ((source_key, source_value), (copied_key, copied_value)) in
+            source_map.iter().zip(copied_map.iter())
+        {
+            assert_ne!(source_key.raw_word(), copied_key.raw_word());
+            assert_ne!(source_value.raw_word(), copied_value.raw_word());
+        }
+    }
+
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[test]
     fn destination_copy_duplicates_shared_ordinary_dag_occurrences() {
@@ -2317,6 +2346,68 @@ mod tests {
             cons_sibling.as_cons().unwrap().0.as_tuple().unwrap()[0].as_int(),
             Some(2)
         );
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn concurrent_consumption_keeps_atomic_box_and_cons_siblings_live() {
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 128;
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        for round in 0..ROUNDS {
+            let boxed_source = with_shared_boxes(|| {
+                Term::tuple(vec![counted_resource(&drops), Term::int(round as i64)])
+            });
+            let boxed = crate::OffHeapTerm::detach(&boxed_source);
+            drop(boxed_source);
+            assert!(boxed_is_atomic(boxed.raw_word()));
+            let boxed_sibling = boxed.clone();
+            let barrier = Arc::new(Barrier::new(3));
+            let threads = [boxed, boxed_sibling].map(|owner| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let crate::ReprOwned::Tuple(elements) = owner.into_term().into_repr_owned()
+                    else {
+                        panic!("atomic boxed owner changed shape")
+                    };
+                    assert!(elements[0].is_resource());
+                    assert_eq!(elements[1].as_int(), Some(round as i64));
+                })
+            });
+            barrier.wait();
+            for thread in threads {
+                thread.join().expect("atomic boxed consumer must survive");
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), round * 2 + 1);
+
+            let cons_source =
+                with_shared_boxes(|| Term::cons(counted_resource(&drops), Term::int(round as i64)));
+            let cons = crate::OffHeapTerm::detach(&cons_source);
+            drop(cons_source);
+            assert!(cons_is_shared(cons.raw_word()));
+            let cons_sibling = cons.clone();
+            let barrier = Arc::new(Barrier::new(3));
+            let threads = [cons, cons_sibling].map(|owner| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let crate::ReprOwned::Cons(head, tail) = owner.into_term().into_repr_owned()
+                    else {
+                        panic!("atomic cons owner changed shape")
+                    };
+                    assert!(head.is_resource());
+                    assert_eq!(tail.as_int(), Some(round as i64));
+                })
+            });
+            barrier.wait();
+            for thread in threads {
+                thread.join().expect("atomic cons consumer must survive");
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), (round + 1) * 2);
+        }
     }
 
     #[test]
