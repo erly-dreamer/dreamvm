@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use num_bigint::BigInt as NumBigInt;
+use smallvec::SmallVec;
 
 use crate::bit_binary::BitBinary;
 use crate::match_context::BinaryMatchContext;
@@ -348,9 +349,9 @@ impl Term {
         // a valid deeply nested term cannot overflow the Rust call stack. Do
         // not deduplicate addresses here: flat-size semantics count every
         // occurrence, including two references to the same immutable subterm.
-        // Seed only children, not the root itself, so `Vec::new` remains
-        // allocation-free for the common leaf case.
-        let mut pending = Vec::new();
+        // Seed only children, not the root itself. Eight inline slots cover
+        // the common small tuple/map/fun cases without a worklist allocation.
+        let mut pending = SmallVec::<[&Term; 8]>::new();
         let mut total = self.shallow_heap_word_size();
         push_heap_word_children(self, &mut pending);
 
@@ -365,17 +366,19 @@ impl Term {
 
 /// Add every structural child of `term` to the flat-size worklist.
 ///
-/// Order is immaterial because sizing only sums words. Repeated references are
-/// intentionally pushed repeatedly: [`Term::heap_word_size`] models OTP's
-/// structural `flat_size`, not the distinct-allocation accounting performed by
-/// the moving collector.
-fn push_heap_word_children<'a>(term: &'a Term, pending: &mut Vec<&'a Term>) {
+/// Visit order does not affect the sum, but head-first list traversal keeps the
+/// worklist frontier bounded. Repeated references are intentionally pushed
+/// repeatedly: [`Term::heap_word_size`] models OTP's structural `flat_size`,
+/// not the distinct-allocation accounting performed by the moving collector.
+fn push_heap_word_children<'a>(term: &'a Term, pending: &mut SmallVec<[&'a Term; 8]>) {
     match term.view() {
         ReprView::Fun(fun) => pending.extend(fun.env.iter()),
         ReprView::Tuple(elements) => pending.extend(elements.iter()),
         ReprView::Cons(head, tail) => {
-            pending.push(head);
+            // LIFO: visit the head before advancing down the spine. A proper
+            // list therefore retains only its next tail, not every prior head.
             pending.push(tail);
+            pending.push(head);
         }
         ReprView::Map(map) => {
             for (key, value) in map {
@@ -648,6 +651,15 @@ mod tests {
                 }
                 let list_head = ManuallyDrop::new(list_head);
                 assert_eq!(list_head.heap_word_size(), 2 * DEPTH as u64);
+
+                let mut proper_list = Term::nil();
+                for value in 0..DEPTH {
+                    proper_list = Term::cons(Term::int(value as i64), proper_list);
+                }
+                // Head-first LIFO traversal keeps only the next tail pending;
+                // this long spine guards against retaining all prior heads.
+                let proper_list = ManuallyDrop::new(proper_list);
+                assert_eq!(proper_list.heap_word_size(), 2 * DEPTH as u64);
             })
             .expect("spawn deep flat-size test thread")
             .join()
