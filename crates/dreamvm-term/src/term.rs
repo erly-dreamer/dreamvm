@@ -43,6 +43,7 @@ use std::sync::Arc;
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
+use smallvec::SmallVec;
 
 use crate::bit_binary::{self, BitBinary};
 use crate::match_context::BinaryMatchContext;
@@ -1688,42 +1689,14 @@ impl Term {
     ///
     /// `cmp_equiv_eq` differs from `Eq` (`=:=`) only on cross-type numeric
     /// pairs: `Int(1).cmp_equiv_eq(&Float(1.0))` returns `true` while
-    /// `Int(1) == Float(1.0)` returns `false`. The Int/Float, BigInt/Float,
-    /// and Int/BigInt arms below implement that numeric coercion; every
-    /// other pair falls through to `==` (strict `=:=`).
+    /// `Int(1) == Float(1.0)` returns `false`. As in OTP, this numeric
+    /// coercion is ambient: it also applies to numeric leaves nested inside
+    /// tuples, lists, map values, fun environments, and native records. Map
+    /// keys remain exact.
     ///
     #[inline]
     pub fn cmp_equiv_eq(&self, other: &Self) -> bool {
-        match (self.view(), other.view()) {
-            // Numeric cross-type: exact integer-vs-float comparison.
-            // OTP source: `erts/emulator/beam/utils.c` compare_terms,
-            // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG cases (~lines 2392-2445):
-            // OTP converts the float to a bignum (double_to_big) and uses big_comp
-            // to avoid precision loss. DREAM mirrors this via compare_i64_to_float
-            // / compare_bigint_to_float for exact integer-vs-float comparison.
-            (ReprView::Int(a), ReprView::Float(b)) => compare_i64_to_float(a, b) == Ordering::Equal,
-            (ReprView::Float(a), ReprView::Int(b)) => compare_i64_to_float(b, a) == Ordering::Equal,
-            (ReprView::BigInt(a), ReprView::Float(b)) => {
-                compare_bigint_to_float(a, b) == Ordering::Equal
-            }
-            (ReprView::Float(a), ReprView::Float(b)) => {
-                // Arithmetic `==` uses IEEE numeric equality, where `+0.0` and
-                // `-0.0` are EQUAL (oracle erl 29.0.1: `+0.0 == -0.0` is true).
-                // This differs from `=:=` / `Eq` (bit-exact, so the two zeros
-                // are distinct). Routing through `compare_floats` keeps `==`
-                // OTP-faithful without disturbing the bit-exact `Eq` used by
-                // map keys, `term_to_binary`, and the total term order.
-                compare_floats(a, b) == Ordering::Equal
-            }
-            (ReprView::Float(a), ReprView::BigInt(b)) => {
-                compare_bigint_to_float(b, a) == Ordering::Equal
-            }
-            // BigInt vs Int cross-type: numeric equality (same rank).
-            (ReprView::Int(a), ReprView::BigInt(b)) => NumBigInt::from(a) == *b,
-            (ReprView::BigInt(a), ReprView::Int(b)) => *a == NumBigInt::from(b),
-            // All other cases: strict equality (`=:=`), same as Rust `==`.
-            _ => self == other,
-        }
+        self.cmp_with_exact(other, false) == Ordering::Equal
     }
 
     /// Comparison for the `<`, `>`, `=<`, `>=` operators (BEAM `is_lt` /
@@ -1776,174 +1749,435 @@ impl Term {
     /// tie-break lives at `exact_fall_through` (line 2457, reached from the
     /// `if (exact)` guards at lines 2367/2394/2402/2432).
     fn cmp_with_exact(&self, other: &Self, exact: bool) -> Ordering {
-        let a = self.view();
-        let b = other.view();
-        let ra = term_rank(&a);
-        let rb = term_rank(&b);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
-        // Same rank -- compare within the type.
-        match (a, b) {
-            (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
-            (ReprView::BigInt(a), ReprView::BigInt(b)) => a.cmp(b),
-            (ReprView::Int(a), ReprView::BigInt(b)) => NumBigInt::from(a).cmp(b),
-            (ReprView::BigInt(a), ReprView::Int(b)) => a.cmp(&NumBigInt::from(b)),
-            // Float/Float: in exact mode a bit-pattern tie-break keeps `cmp`
-            // consistent with the bit-exact `Eq` (`+0.0` and `-0.0` distinct);
-            // in arithmetic mode IEEE order applies (`+0.0 == -0.0`).
-            (ReprView::Float(a), ReprView::Float(b)) => {
-                if exact {
-                    compare_float_terms(a, b)
-                } else {
-                    compare_floats(a, b)
+        compare_terms_iterative(self, other, exact)
+    }
+}
+
+/// One suspended step in the non-recursive compound-term comparator.
+enum CompareTask<'a> {
+    Terms(&'a Term, &'a Term, bool),
+    Elements {
+        left: &'a [Term],
+        right: &'a [Term],
+        index: usize,
+        exact: bool,
+    },
+    MapPairs {
+        left: Vec<(&'a Term, &'a Term)>,
+        right: Vec<(&'a Term, &'a Term)>,
+        index: usize,
+        values: bool,
+        exact: bool,
+    },
+    RecordFields {
+        left: &'a [(AtomIndex, Term)],
+        right: &'a [(AtomIndex, Term)],
+        index: usize,
+        exact: bool,
+    },
+}
+
+/// Resolve the canonical immediate and shared-identity fast paths without
+/// constructing a continuation stack.
+fn compare_fast_path(left: &Term, right: &Term) -> Option<Ordering> {
+    if left.0 == right.0 && !matches!(left.view(), ReprView::NonValue | ReprView::MatchContext(_)) {
+        return Some(Ordering::Equal);
+    }
+    if tagged::is_heap_word(left.0) || tagged::is_heap_word(right.0) {
+        return None;
+    }
+
+    let left = left.view();
+    let right = right.view();
+    let rank_cmp = term_rank(&left).cmp(&term_rank(&right));
+    if rank_cmp != Ordering::Equal {
+        return Some(rank_cmp);
+    }
+    Some(match (left, right) {
+        (ReprView::Int(left), ReprView::Int(right)) => left.cmp(&right),
+        (ReprView::Atom(left), ReprView::Atom(right)) => left.cmp(right),
+        (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
+        _ => unreachable!("same-rank canonical immediates must have the same representation"),
+    })
+}
+
+/// Compare two terms without using the Rust call stack for structural depth.
+fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
+    if let Some(ordering) = compare_fast_path(left, right) {
+        return ordering;
+    }
+
+    let mut pending = SmallVec::<[CompareTask<'_>; 8]>::new();
+    pending.push(CompareTask::Terms(left, right, exact));
+
+    while let Some(task) = pending.pop() {
+        let ordering = match task {
+            CompareTask::Terms(left, right, exact) => {
+                if let Some(ordering) = compare_fast_path(left, right) {
+                    if ordering != Ordering::Equal {
+                        return ordering;
+                    }
+                    continue;
                 }
-            }
-            // Mixed numbers (rank 0, different variant): compare numerically
-            // (exactly, no precision loss). In exact mode a numeric tie applies
-            // the `Int < Float` (`Float > Int`) tie-break; in arithmetic mode a
-            // numeric tie is `Equal`.
-            // OTP source: `utils.c` `exact_fall_through` (line 2457).
-            (ReprView::Int(a), ReprView::Float(b)) => {
-                let c = compare_i64_to_float(a, b);
-                if exact && c == Ordering::Equal {
-                    Ordering::Less
+                let a = left.view();
+                let b = right.view();
+                let rank_cmp = term_rank(&a).cmp(&term_rank(&b));
+                if rank_cmp != Ordering::Equal {
+                    rank_cmp
                 } else {
-                    c
-                }
-            }
-            (ReprView::Float(a), ReprView::Int(b)) => {
-                let c = compare_i64_to_float(b, a).reverse();
-                if exact && c == Ordering::Equal {
-                    Ordering::Greater
-                } else {
-                    c
-                }
-            }
-            (ReprView::BigInt(a), ReprView::Float(b)) => {
-                let c = compare_bigint_to_float(a, b);
-                if exact && c == Ordering::Equal {
-                    Ordering::Less
-                } else {
-                    c
-                }
-            }
-            (ReprView::Float(a), ReprView::BigInt(b)) => {
-                let c = compare_bigint_to_float(b, a).reverse();
-                if exact && c == Ordering::Equal {
-                    Ordering::Greater
-                } else {
-                    c
-                }
-            }
-            (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
-            (ReprView::Ref(a), ReprView::Ref(b)) => compare_refs(a, b),
-            (ReprView::Ref(_), ReprView::Resource(_)) => Ordering::Less,
-            (ReprView::Resource(_), ReprView::Ref(_)) => Ordering::Greater,
-            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
-                (FunKind::Local, FunKind::Local) => a
-                    .module
-                    .cmp(&b.module)
-                    .then_with(|| a.index.cmp(&b.index))
-                    .then_with(|| a.old_uniq.cmp(&b.old_uniq))
-                    .then_with(|| a.env.len().cmp(&b.env.len()))
-                    // Env elements inherit the ambient exact flag (values, not
-                    // keys). At this point the env lengths are equal, so this is
-                    // a pure element-wise comparison.
-                    .then_with(|| cmp_elems_exact(&a.env, &b.env, exact)),
-                (FunKind::External, FunKind::External) => a
-                    .module
-                    .cmp(&b.module)
-                    .then_with(|| a.function.cmp(&b.function))
-                    .then_with(|| a.arity.cmp(&b.arity)),
-                (FunKind::Local, FunKind::External) => Ordering::Less,
-                (FunKind::External, FunKind::Local) => Ordering::Greater,
-            },
-            (ReprView::Port(a), ReprView::Port(b)) => compare_ports(a, b),
-            (ReprView::Resource(a), ReprView::Resource(b)) => {
-                if a.ptr_eq(b) {
-                    Ordering::Equal
-                } else {
-                    (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
-                }
-            }
-            (ReprView::Pid(a), ReprView::Pid(b)) => compare_pids(a, b),
-            (ReprView::Tuple(a), ReprView::Tuple(b)) => compare_tuples(a, b, exact),
-            (ReprView::Map(a), ReprView::Map(b)) => {
-                compare_maps_sorted(a.as_slice(), b.as_slice(), exact)
-            }
-            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => compare_hamt_maps(a, b, exact),
-            (ReprView::Map(sm), ReprView::HamtMap(hamt)) => {
-                let b_pairs = sorted_hamt_pairs(hamt);
-                compare_maps_sorted(sm.as_slice(), &b_pairs, exact)
-            }
-            (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
-                let a_pairs = sorted_hamt_pairs(hamt);
-                compare_maps_sorted(&a_pairs, sm.as_slice(), exact)
-            }
-            (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
-            // Iterative cons comparison -- avoids recursive stack overflow on
-            // long lists. Heads and the terminal tail inherit the ambient exact
-            // flag (list elements are values, threaded recursively).
-            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
-                let mut la: &Term = self;
-                let mut lb: &Term = other;
-                loop {
-                    match (la.view(), lb.view()) {
-                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
-                            let head_ord = ha.cmp_with_exact(hb, exact);
-                            if head_ord != Ordering::Equal {
-                                return head_ord;
+                    match (a, b) {
+                        (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
+                        (ReprView::BigInt(a), ReprView::BigInt(b)) => a.cmp(b),
+                        (ReprView::Int(a), ReprView::BigInt(b)) => NumBigInt::from(a).cmp(b),
+                        (ReprView::BigInt(a), ReprView::Int(b)) => a.cmp(&NumBigInt::from(b)),
+                        (ReprView::Float(a), ReprView::Float(b)) => {
+                            if exact {
+                                compare_float_terms(a, b)
+                            } else {
+                                compare_floats(a, b)
                             }
-                            la = ta;
-                            lb = tb;
                         }
-                        _ => return la.cmp_with_exact(lb, exact),
+                        (ReprView::Int(a), ReprView::Float(b)) => {
+                            let value_cmp = compare_i64_to_float(a, b);
+                            if exact && value_cmp == Ordering::Equal {
+                                Ordering::Less
+                            } else {
+                                value_cmp
+                            }
+                        }
+                        (ReprView::Float(a), ReprView::Int(b)) => {
+                            let value_cmp = compare_i64_to_float(b, a).reverse();
+                            if exact && value_cmp == Ordering::Equal {
+                                Ordering::Greater
+                            } else {
+                                value_cmp
+                            }
+                        }
+                        (ReprView::BigInt(a), ReprView::Float(b)) => {
+                            let value_cmp = compare_bigint_to_float(a, b);
+                            if exact && value_cmp == Ordering::Equal {
+                                Ordering::Less
+                            } else {
+                                value_cmp
+                            }
+                        }
+                        (ReprView::Float(a), ReprView::BigInt(b)) => {
+                            let value_cmp = compare_bigint_to_float(b, a).reverse();
+                            if exact && value_cmp == Ordering::Equal {
+                                Ordering::Greater
+                            } else {
+                                value_cmp
+                            }
+                        }
+                        (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
+                        (ReprView::Ref(a), ReprView::Ref(b)) => compare_refs(a, b),
+                        (ReprView::Ref(_), ReprView::Resource(_)) => Ordering::Less,
+                        (ReprView::Resource(_), ReprView::Ref(_)) => Ordering::Greater,
+                        (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
+                            (FunKind::Local, FunKind::Local) => {
+                                let metadata_cmp = a
+                                    .module
+                                    .cmp(&b.module)
+                                    .then_with(|| a.index.cmp(&b.index))
+                                    .then_with(|| a.old_uniq.cmp(&b.old_uniq))
+                                    .then_with(|| a.env.len().cmp(&b.env.len()));
+                                if metadata_cmp == Ordering::Equal {
+                                    pending.push(CompareTask::Elements {
+                                        left: &a.env,
+                                        right: &b.env,
+                                        index: 0,
+                                        exact,
+                                    });
+                                }
+                                metadata_cmp
+                            }
+                            (FunKind::External, FunKind::External) => a
+                                .module
+                                .cmp(&b.module)
+                                .then_with(|| a.function.cmp(&b.function))
+                                .then_with(|| a.arity.cmp(&b.arity)),
+                            (FunKind::Local, FunKind::External) => Ordering::Less,
+                            (FunKind::External, FunKind::Local) => Ordering::Greater,
+                        },
+                        (ReprView::Port(a), ReprView::Port(b)) => compare_ports(a, b),
+                        (ReprView::Resource(a), ReprView::Resource(b)) => {
+                            if a.ptr_eq(b) {
+                                Ordering::Equal
+                            } else {
+                                (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
+                            }
+                        }
+                        (ReprView::Pid(a), ReprView::Pid(b)) => compare_pids(a, b),
+                        (ReprView::Tuple(a), ReprView::Tuple(b)) => {
+                            let arity_cmp = a.len().cmp(&b.len());
+                            if arity_cmp == Ordering::Equal {
+                                pending.push(CompareTask::Elements {
+                                    left: a,
+                                    right: b,
+                                    index: 0,
+                                    exact,
+                                });
+                            }
+                            arity_cmp
+                        }
+                        (ReprView::Map(a), ReprView::Map(b)) => {
+                            let size_cmp = a.len().cmp(&b.len());
+                            if size_cmp == Ordering::Equal {
+                                schedule_map_comparison(
+                                    sorted_map_pair_refs(a.as_slice()),
+                                    sorted_map_pair_refs(b.as_slice()),
+                                    exact,
+                                    &mut pending,
+                                );
+                            }
+                            size_cmp
+                        }
+                        (ReprView::HamtMap(a), ReprView::HamtMap(b)) => {
+                            let size_cmp = a.len().cmp(&b.len());
+                            if size_cmp == Ordering::Equal {
+                                schedule_map_comparison(
+                                    sorted_hamt_pair_refs(a),
+                                    sorted_hamt_pair_refs(b),
+                                    exact,
+                                    &mut pending,
+                                );
+                            }
+                            size_cmp
+                        }
+                        (ReprView::Map(a), ReprView::HamtMap(b)) => {
+                            let size_cmp = a.len().cmp(&b.len());
+                            if size_cmp == Ordering::Equal {
+                                schedule_map_comparison(
+                                    sorted_map_pair_refs(a.as_slice()),
+                                    sorted_hamt_pair_refs(b),
+                                    exact,
+                                    &mut pending,
+                                );
+                            }
+                            size_cmp
+                        }
+                        (ReprView::HamtMap(a), ReprView::Map(b)) => {
+                            let size_cmp = a.len().cmp(&b.len());
+                            if size_cmp == Ordering::Equal {
+                                schedule_map_comparison(
+                                    sorted_hamt_pair_refs(a),
+                                    sorted_map_pair_refs(b.as_slice()),
+                                    exact,
+                                    &mut pending,
+                                );
+                            }
+                            size_cmp
+                        }
+                        (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
+                        (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
+                            // Keep the common immediate-headed proper-list path
+                            // as a tight spine loop. A compound head suspends
+                            // the tail and returns to the general continuation
+                            // stack, which is what makes nested list heads safe.
+                            let mut left = left;
+                            let mut right = right;
+                            loop {
+                                match (left.view(), right.view()) {
+                                    (
+                                        ReprView::Cons(left_head, left_tail),
+                                        ReprView::Cons(right_head, right_tail),
+                                    ) => {
+                                        if let Some(head_cmp) =
+                                            compare_fast_path(left_head, right_head)
+                                        {
+                                            if head_cmp != Ordering::Equal {
+                                                return head_cmp;
+                                            }
+                                            left = left_tail;
+                                            right = right_tail;
+                                        } else {
+                                            pending.push(CompareTask::Terms(
+                                                left_tail, right_tail, exact,
+                                            ));
+                                            pending.push(CompareTask::Terms(
+                                                left_head, right_head, exact,
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        pending.push(CompareTask::Terms(left, right, exact));
+                                        break;
+                                    }
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
+                            let metadata_cmp = a
+                                .module
+                                .cmp(&b.module)
+                                .then_with(|| a.name.cmp(&b.name))
+                                .then_with(|| a.is_exported.cmp(&b.is_exported));
+                            if metadata_cmp == Ordering::Equal {
+                                pending.push(CompareTask::RecordFields {
+                                    left: &a.fields,
+                                    right: &b.fields,
+                                    index: 0,
+                                    exact,
+                                });
+                            }
+                            metadata_cmp
+                        }
+                        (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
+                        (ReprView::BitBinary(a), ReprView::BitBinary(b)) => {
+                            bit_binary::compare_bits(
+                                a.data(),
+                                a.bit_offset(),
+                                a.bit_len(),
+                                b.data(),
+                                b.bit_offset(),
+                                b.bit_len(),
+                            )
+                        }
+                        (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
+                            a,
+                            0,
+                            (a.len() as u64) * 8,
+                            b.data(),
+                            b.bit_offset(),
+                            b.bit_len(),
+                        ),
+                        (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::compare_bits(
+                            a.data(),
+                            a.bit_offset(),
+                            a.bit_len(),
+                            b,
+                            0,
+                            (b.len() as u64) * 8,
+                        ),
+                        _ => unreachable!("same rank but unhandled variant pair"),
                     }
                 }
             }
-            // Native record within-rank comparison: module, name, is_exported,
-            // then field (key, value) pairs. Field KEYS are atoms compared
-            // exactly; field VALUES inherit the ambient exact flag. With
-            // `exact == true` this reproduces `a.fields.cmp(&b.fields)`
-            // element-wise, preserving the total-order behaviour.
-            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => a
-                .module
-                .cmp(&b.module)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.is_exported.cmp(&b.is_exported))
-                .then_with(|| cmp_record_fields(&a.fields, &b.fields, exact)),
-            (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
-            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
-                a,
-                0,
-                (a.len() as u64) * 8,
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::compare_bits(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b,
-                0,
-                (b.len() as u64) * 8,
-            ),
-            // All same-rank pairs are handled above; unreachable given the rank
-            // assignments in `term_rank`. NonValue has no rank and is caught by
-            // `term_rank`'s panic above.
-            _ => unreachable!("same rank but unhandled variant pair"),
+            CompareTask::Elements {
+                left,
+                right,
+                index,
+                exact,
+            } => {
+                if index < left.len() {
+                    pending.push(CompareTask::Elements {
+                        left,
+                        right,
+                        index: index + 1,
+                        exact,
+                    });
+                    pending.push(CompareTask::Terms(&left[index], &right[index], exact));
+                }
+                Ordering::Equal
+            }
+            CompareTask::MapPairs {
+                left,
+                right,
+                index,
+                values,
+                exact,
+            } => {
+                if index == left.len() {
+                    if !values {
+                        pending.push(CompareTask::MapPairs {
+                            left,
+                            right,
+                            index: 0,
+                            values: true,
+                            exact,
+                        });
+                    }
+                    Ordering::Equal
+                } else {
+                    let (a_key, a_value) = left[index];
+                    let (b_key, b_value) = right[index];
+                    if values {
+                        pending.push(CompareTask::MapPairs {
+                            left,
+                            right,
+                            index: index + 1,
+                            values,
+                            exact,
+                        });
+                        pending.push(CompareTask::Terms(a_value, b_value, exact));
+                        Ordering::Equal
+                    } else if let (ReprView::Atom(a_atom), ReprView::Atom(b_atom)) =
+                        (a_key.view(), b_key.view())
+                    {
+                        let key_cmp = a_atom.index().cmp(&b_atom.index());
+                        if key_cmp == Ordering::Equal {
+                            pending.push(CompareTask::MapPairs {
+                                left,
+                                right,
+                                index: index + 1,
+                                values,
+                                exact,
+                            });
+                        }
+                        key_cmp
+                    } else {
+                        pending.push(CompareTask::MapPairs {
+                            left,
+                            right,
+                            index: index + 1,
+                            values,
+                            exact,
+                        });
+                        pending.push(CompareTask::Terms(a_key, b_key, true));
+                        Ordering::Equal
+                    }
+                }
+            }
+            CompareTask::RecordFields {
+                left,
+                right,
+                index,
+                exact,
+            } => {
+                if index == left.len().min(right.len()) {
+                    left.len().cmp(&right.len())
+                } else {
+                    let key_cmp = left[index].0.cmp(&right[index].0);
+                    if key_cmp == Ordering::Equal {
+                        pending.push(CompareTask::RecordFields {
+                            left,
+                            right,
+                            index: index + 1,
+                            exact,
+                        });
+                        pending.push(CompareTask::Terms(&left[index].1, &right[index].1, exact));
+                    }
+                    key_cmp
+                }
+            }
+        };
+
+        if ordering != Ordering::Equal {
+            return ordering;
         }
     }
+
+    Ordering::Equal
+}
+
+fn schedule_map_comparison<'a>(
+    mut left: Vec<(&'a Term, &'a Term)>,
+    mut right: Vec<(&'a Term, &'a Term)>,
+    exact: bool,
+    pending: &mut SmallVec<[CompareTask<'a>; 8]>,
+) {
+    debug_assert_eq!(left.len(), right.len());
+    reorder_atom_partition_by_index(&mut left);
+    reorder_atom_partition_by_index(&mut right);
+    pending.push(CompareTask::MapPairs {
+        left,
+        right,
+        index: 0,
+        values: false,
+        exact,
+    });
 }
 
 /// Manual `Drop` for [`Term`] that destroys arbitrarily deep term graphs with
@@ -3822,139 +4056,160 @@ impl PartialEq for Term {
     /// `Int(1).cmp(&Float(1.0)) == Less`, so `eq` must also return `false`
     /// for that pair -- which is exactly what `=:=` gives us.
     fn eq(&self, other: &Self) -> bool {
-        match (self.view(), other.view()) {
-            // Numeric variants: strict type-and-value equality.
-            // =:= never considers Int == BigInt even when numerically equal;
-            // they are different representations. OTP source: `erl_bif_op.c`
-            // `seqeq_2` uses `CMP_EQ` which compares the tag (small vs bignum).
-            (ReprView::Int(a), ReprView::Int(b)) => a == b,
-            (ReprView::BigInt(a), ReprView::BigInt(b)) => a == b,
-            (ReprView::Float(a), ReprView::Float(b)) => a.to_bits() == b.to_bits(),
-            // Cross-type numeric: always false under =:= .
-            (ReprView::Int(_), ReprView::Float(_))
-            | (ReprView::Float(_), ReprView::Int(_))
-            | (ReprView::Int(_), ReprView::BigInt(_))
-            | (ReprView::BigInt(_), ReprView::Int(_))
-            | (ReprView::BigInt(_), ReprView::Float(_))
-            | (ReprView::Float(_), ReprView::BigInt(_)) => false,
-            // Atom: delegates to AtomIndex's PartialEq (canonical AtomId).
-            (ReprView::Atom(a), ReprView::Atom(b)) => a == b,
-            // Identity types: use cmp() == Equal (normalised comparison
-            // matching BEAM =:= for refs/pids/ports).
-            (ReprView::Ref(_), ReprView::Ref(_)) => self.cmp(other) == Ordering::Equal,
-            // Fun: OTP `=:=` keys off the fun kind (`utils.c:1257-1278`):
-            //   - local funs compare the `entry.fun` pointer (module + index +
-            //     old_uniq) plus num_free and the env elements; the function
-            //     name and arity are derived from the entry, so they do not
-            //     participate.
-            //   - external funs compare the `entry.exp` pointer (module +
-            //     function + arity); they carry no env.
-            //   - a local fun is never `=:=` an external fun (different kinds).
-            // This keeps `=:=` consistent with `cmp` (Ord/Eq contract).
-            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
-                (FunKind::Local, FunKind::Local) => {
-                    a.module == b.module
-                        && a.index == b.index
-                        && a.old_uniq == b.old_uniq
-                        && a.env == b.env
+        // Canonical immediates and shared boxed/cons identities are exact-equal
+        // without structural traversal. Match contexts are the sole exception:
+        // they are internal cursor state and intentionally never compare equal.
+        if self.0 == other.0 && !matches!(self.view(), ReprView::MatchContext(_)) {
+            return true;
+        }
+        // Every non-heap representation is canonical in its tagged word. If
+        // either unequal word is immediate, no exact cross-type equality is
+        // possible (notably, integer vs float is false under `=:=`).
+        if !tagged::is_heap_word(self.0) || !tagged::is_heap_word(other.0) {
+            return false;
+        }
+
+        let left = self.view();
+        let right = other.view();
+        let has_internal_value = matches!(left, ReprView::NonValue | ReprView::MatchContext(_))
+            || matches!(right, ReprView::NonValue | ReprView::MatchContext(_));
+        if has_internal_value {
+            match (left, right) {
+                // Numeric variants: strict type-and-value equality.
+                // =:= never considers Int == BigInt even when numerically equal;
+                // they are different representations. OTP source: `erl_bif_op.c`
+                // `seqeq_2` uses `CMP_EQ` which compares the tag (small vs bignum).
+                (ReprView::Int(a), ReprView::Int(b)) => a == b,
+                (ReprView::BigInt(a), ReprView::BigInt(b)) => a == b,
+                (ReprView::Float(a), ReprView::Float(b)) => a.to_bits() == b.to_bits(),
+                // Cross-type numeric: always false under =:= .
+                (ReprView::Int(_), ReprView::Float(_))
+                | (ReprView::Float(_), ReprView::Int(_))
+                | (ReprView::Int(_), ReprView::BigInt(_))
+                | (ReprView::BigInt(_), ReprView::Int(_))
+                | (ReprView::BigInt(_), ReprView::Float(_))
+                | (ReprView::Float(_), ReprView::BigInt(_)) => false,
+                // Atom: delegates to AtomIndex's PartialEq (canonical AtomId).
+                (ReprView::Atom(a), ReprView::Atom(b)) => a == b,
+                // Identity types: use cmp() == Equal (normalised comparison
+                // matching BEAM =:= for refs/pids/ports).
+                (ReprView::Ref(_), ReprView::Ref(_)) => self.cmp(other) == Ordering::Equal,
+                // Fun: OTP `=:=` keys off the fun kind (`utils.c:1257-1278`):
+                //   - local funs compare the `entry.fun` pointer (module + index +
+                //     old_uniq) plus num_free and the env elements; the function
+                //     name and arity are derived from the entry, so they do not
+                //     participate.
+                //   - external funs compare the `entry.exp` pointer (module +
+                //     function + arity); they carry no env.
+                //   - a local fun is never `=:=` an external fun (different kinds).
+                // This keeps `=:=` consistent with `cmp` (Ord/Eq contract).
+                (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
+                    (FunKind::Local, FunKind::Local) => {
+                        a.module == b.module
+                            && a.index == b.index
+                            && a.old_uniq == b.old_uniq
+                            && a.env == b.env
+                    }
+                    (FunKind::External, FunKind::External) => {
+                        a.module == b.module && a.function == b.function && a.arity == b.arity
+                    }
+                    _ => false,
+                },
+                (ReprView::Port(_), ReprView::Port(_)) => self.cmp(other) == Ordering::Equal,
+                (ReprView::Pid(_), ReprView::Pid(_)) => self.cmp(other) == Ordering::Equal,
+                // Resource: identity equality (same Arc allocation).
+                // OTP source: `enif_is_identical` in erts/emulator/beam/erl_nif.c
+                // uses pointer comparison for resource terms.
+                (ReprView::Resource(a), ReprView::Resource(b)) => a.ptr_eq(b),
+                // Structural variants.
+                (ReprView::Tuple(a), ReprView::Tuple(b)) => a == b,
+                // Map equality: same key set and same values. Both representations
+                // compare logically; a SortedMap and a HamtMap with the same
+                // key-value pairs are equal.
+                (ReprView::Map(a), ReprView::Map(b)) => a.as_slice() == b.as_slice(),
+                (ReprView::HamtMap(a), ReprView::HamtMap(b)) => a == b,
+                (ReprView::Map(sm), ReprView::HamtMap(hamt))
+                | (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
+                    if sm.len() != hamt.len() {
+                        return false;
+                    }
+                    sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
                 }
-                (FunKind::External, FunKind::External) => {
-                    a.module == b.module && a.function == b.function && a.arity == b.arity
-                }
-                _ => false,
-            },
-            (ReprView::Port(_), ReprView::Port(_)) => self.cmp(other) == Ordering::Equal,
-            (ReprView::Pid(_), ReprView::Pid(_)) => self.cmp(other) == Ordering::Equal,
-            // Resource: identity equality (same Arc allocation).
-            // OTP source: `enif_is_identical` in erts/emulator/beam/erl_nif.c
-            // uses pointer comparison for resource terms.
-            (ReprView::Resource(a), ReprView::Resource(b)) => a.ptr_eq(b),
-            // Structural variants.
-            (ReprView::Tuple(a), ReprView::Tuple(b)) => a == b,
-            // Map equality: same key set and same values. Both representations
-            // compare logically; a SortedMap and a HamtMap with the same
-            // key-value pairs are equal.
-            (ReprView::Map(a), ReprView::Map(b)) => a.as_slice() == b.as_slice(),
-            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => a == b,
-            (ReprView::Map(sm), ReprView::HamtMap(hamt))
-            | (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
-                if sm.len() != hamt.len() {
-                    return false;
-                }
-                sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
-            }
-            (ReprView::Nil, ReprView::Nil) => true,
-            // Iterative cons equality -- avoids recursive stack overflow on
-            // long lists. The auto-derived Box<(Term,Term)> == would recurse
-            // on the tail up to N frames for an N-element list; the same
-            // class of blow-up the manual Drop impl already handles.
-            //
-            // Walk both spines in lock-step: compare heads, advance to next
-            // tail. A non-Cons tail terminates the list (Nil for proper,
-            // or an improper tail); compare it as a plain Term.
-            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
-                let mut la = self;
-                let mut lb = other;
-                loop {
-                    match (la.view(), lb.view()) {
-                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
-                            if ha != hb {
-                                return false;
+                (ReprView::Nil, ReprView::Nil) => true,
+                // Iterative cons equality -- avoids recursive stack overflow on
+                // long lists. The auto-derived Box<(Term,Term)> == would recurse
+                // on the tail up to N frames for an N-element list; the same
+                // class of blow-up the manual Drop impl already handles.
+                //
+                // Walk both spines in lock-step: compare heads, advance to next
+                // tail. A non-Cons tail terminates the list (Nil for proper,
+                // or an improper tail); compare it as a plain Term.
+                (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
+                    let mut la = self;
+                    let mut lb = other;
+                    loop {
+                        match (la.view(), lb.view()) {
+                            (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
+                                if ha != hb {
+                                    return false;
+                                }
+                                la = ta;
+                                lb = tb;
                             }
-                            la = ta;
-                            lb = tb;
+                            // Both tails are non-Cons (proper or improper terminus).
+                            _ => return la == lb,
                         }
-                        // Both tails are non-Cons (proper or improper terminus).
-                        _ => return la == lb,
                     }
                 }
+                (ReprView::Binary(a), ReprView::Binary(b)) => a == b,
+                // Bitstring `=:=`: compare significant bits then bit length. A
+                // binary and a partial-byte bitstring share the same term-order
+                // rank and compare bit-for-bit (`utils.c` `compare_terms`). The
+                // cross-variant arms are total even though canonical values differ
+                // in bit length.
+                (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
+                    a.data(),
+                    a.bit_offset(),
+                    a.bit_len(),
+                    b.data(),
+                    b.bit_offset(),
+                    b.bit_len(),
+                ),
+                (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
+                    a,
+                    0,
+                    (a.len() as u64) * 8,
+                    b.data(),
+                    b.bit_offset(),
+                    b.bit_len(),
+                ),
+                (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::bits_eq(
+                    a.data(),
+                    a.bit_offset(),
+                    a.bit_len(),
+                    b,
+                    0,
+                    (b.len() as u64) * 8,
+                ),
+                // NonValue == NonValue: true, so that `result == Term::NON_VALUE`
+                // works in the dispatch loop. NonValue != any valid BEAM term
+                // (cross-type wildcard below handles those cases).
+                (ReprView::NonValue, ReprView::NonValue) => true,
+                // Native record `=:=`: same module + name + field values (in the
+                // canonical key order both instances store). The field-name atoms
+                // are equal by construction when module+name match, but comparing
+                // the `(atom, value)` pairs directly is total and cheap.
+                (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
+                    a.module == b.module
+                        && a.name == b.name
+                        && a.is_exported == b.is_exported
+                        && a.fields == b.fields
+                }
+                // Cross-type (different discriminants): never equal.
+                _ => false,
             }
-            (ReprView::Binary(a), ReprView::Binary(b)) => a == b,
-            // Bitstring `=:=`: compare significant bits then bit length. A
-            // binary and a partial-byte bitstring share the same term-order
-            // rank and compare bit-for-bit (`utils.c` `compare_terms`). The
-            // cross-variant arms are total even though canonical values differ
-            // in bit length.
-            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
-                a,
-                0,
-                (a.len() as u64) * 8,
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::bits_eq(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b,
-                0,
-                (b.len() as u64) * 8,
-            ),
-            // NonValue == NonValue: true, so that `result == Term::NON_VALUE`
-            // works in the dispatch loop. NonValue != any valid BEAM term
-            // (cross-type wildcard below handles those cases).
-            (ReprView::NonValue, ReprView::NonValue) => true,
-            // Native record `=:=`: same module + name + field values (in the
-            // canonical key order both instances store). The field-name atoms
-            // are equal by construction when module+name match, but comparing
-            // the `(atom, value)` pairs directly is total and cheap.
-            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
-                a.module == b.module
-                    && a.name == b.name
-                    && a.is_exported == b.is_exported
-                    && a.fields == b.fields
-            }
-            // Cross-type (different discriminants): never equal.
-            _ => false,
+        } else {
+            compare_terms_iterative(self, other, true) == Ordering::Equal
         }
     }
 }
@@ -4099,7 +4354,10 @@ impl Hash for Term {
                         c.module.hash(state);
                         c.index.hash(state);
                         c.old_uniq.hash(state);
-                        c.env.hash(state);
+                        c.env.len().hash(state);
+                        for value in &c.env {
+                            hash_term_iterative(value, state);
+                        }
                     }
                     FunKind::External => {
                         1u8.hash(state);
@@ -4151,23 +4409,32 @@ impl Hash for Term {
             }
             ReprView::Tuple(elems) => {
                 6u8.hash(state);
-                elems.hash(state);
+                elems.len().hash(state);
+                for element in elems {
+                    hash_term_iterative(element, state);
+                }
             }
             ReprView::Map(sm) => {
                 7u8.hash(state);
-                // SortedMap is in sorted order; hash pairs directly.
-                sm.as_slice().hash(state);
+                sm.len().hash(state);
+                for (key, value) in sm {
+                    hash_term_iterative(key, state);
+                    hash_term_iterative(value, state);
+                }
             }
             ReprView::HamtMap(hamt) => {
                 7u8.hash(state);
                 // Normalise to sorted order so equal maps hash equal (Eq/Hash contract).
-                let mut pairs: Vec<_> = hamt.iter().collect();
-                pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                let pairs = sorted_hamt_pair_refs(hamt);
                 // Match SortedMap's slice hash exactly, including its length
                 // prefix before the per-pair tuple stream. A HAMT can persist
                 // after shrinking below the flat-map limit and compare equal
                 // to a freshly built SortedMap.
-                pairs.as_slice().hash(state);
+                pairs.len().hash(state);
+                for (key, value) in pairs {
+                    hash_term_iterative(key, state);
+                    hash_term_iterative(value, state);
+                }
             }
             ReprView::Nil => {
                 8u8.hash(state);
@@ -4186,18 +4453,18 @@ impl Hash for Term {
             ReprView::Cons(head, tail) => {
                 // Hash the first head, then walk the tail spine iteratively.
                 9u8.hash(state);
-                head.hash(state);
+                hash_term_iterative(head, state);
                 let mut cur: &Term = tail;
                 loop {
                     match cur.view() {
                         ReprView::Cons(h, t) => {
                             9u8.hash(state);
-                            h.hash(state);
+                            hash_term_iterative(h, state);
                             cur = t;
                         }
                         // Terminal (Nil or improper tail): hash it and stop.
                         _ => {
-                            cur.hash(state);
+                            hash_term_iterative(cur, state);
                             break;
                         }
                     }
@@ -4242,10 +4509,509 @@ impl Hash for Term {
                 rec.is_exported.hash(state);
                 for (k, v) in &rec.fields {
                     k.hash(state);
-                    v.hash(state);
+                    hash_term_iterative(v, state);
                 }
             }
         }
+    }
+}
+
+enum HashTask<'a> {
+    Term(&'a Term),
+    Elements(&'a [Term], usize),
+    FlatPairs(&'a [(Term, Term)], usize),
+    HamtPairs(Vec<(&'a Term, &'a Term)>, usize),
+    RecordFields(&'a [(AtomIndex, Term)], usize),
+}
+
+/// Feed the same writes as [`Term::hash`] without recursing through term depth.
+fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
+    let mut pending = SmallVec::<[HashTask<'_>; 8]>::new();
+    pending.push(HashTask::Term(term));
+
+    while let Some(task) = pending.pop() {
+        match task {
+            HashTask::Term(term) => match term.view() {
+                ReprView::Int(n) => {
+                    0u8.hash(state);
+                    n.hash(state);
+                }
+                ReprView::BigInt(n) => {
+                    12u8.hash(state);
+                    n.hash(state);
+                }
+                ReprView::Float(value) => {
+                    1u8.hash(state);
+                    value.to_bits().hash(state);
+                }
+                ReprView::Atom(atom) => {
+                    2u8.hash(state);
+                    atom.hash(state);
+                }
+                ReprView::Fun(fun) => {
+                    13u8.hash(state);
+                    match fun.kind {
+                        FunKind::Local => {
+                            0u8.hash(state);
+                            fun.module.hash(state);
+                            fun.index.hash(state);
+                            fun.old_uniq.hash(state);
+                            fun.env.len().hash(state);
+                            pending.push(HashTask::Elements(&fun.env, 0));
+                        }
+                        FunKind::External => {
+                            1u8.hash(state);
+                            fun.module.hash(state);
+                            fun.function.hash(state);
+                            fun.arity.hash(state);
+                        }
+                    }
+                }
+                ReprView::Ref(reference) => {
+                    3u8.hash(state);
+                    let reference = reference.inner();
+                    reference.node().hash(state);
+                    reference.creation().hash(state);
+                    let ids = reference.ids();
+                    let significant = ids.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
+                    ids[..significant].hash(state);
+                }
+                ReprView::Port(port) => {
+                    4u8.hash(state);
+                    let port = port.inner();
+                    port.node().hash(state);
+                    port.id().hash(state);
+                }
+                ReprView::Resource(resource) => {
+                    11u8.hash(state);
+                    (resource.as_ptr() as usize).hash(state);
+                }
+                ReprView::Pid(pid) => {
+                    5u8.hash(state);
+                    let pid = pid.inner();
+                    pid.serial().hash(state);
+                    pid.id().hash(state);
+                    pid.node().hash(state);
+                }
+                ReprView::Tuple(elements) => {
+                    6u8.hash(state);
+                    elements.len().hash(state);
+                    pending.push(HashTask::Elements(elements, 0));
+                }
+                ReprView::Map(map) => {
+                    7u8.hash(state);
+                    map.len().hash(state);
+                    pending.push(HashTask::FlatPairs(map.as_slice(), 0));
+                }
+                ReprView::HamtMap(map) => {
+                    7u8.hash(state);
+                    let pairs = sorted_hamt_pair_refs(map);
+                    pairs.len().hash(state);
+                    pending.push(HashTask::HamtPairs(pairs, 0));
+                }
+                ReprView::Nil => 8u8.hash(state),
+                ReprView::Cons(head, tail) => {
+                    9u8.hash(state);
+                    pending.push(HashTask::Term(tail));
+                    pending.push(HashTask::Term(head));
+                }
+                ReprView::Binary(bytes) => {
+                    10u8.hash(state);
+                    bytes.hash(state);
+                }
+                ReprView::BitBinary(binary) => {
+                    10u8.hash(state);
+                    binary.hash(state);
+                }
+                ReprView::NonValue => 255u8.hash(state),
+                ReprView::MatchContext(_) => 254u8.hash(state),
+                ReprView::NativeRecord(record) => {
+                    14u8.hash(state);
+                    record.module.hash(state);
+                    record.name.hash(state);
+                    record.is_exported.hash(state);
+                    pending.push(HashTask::RecordFields(&record.fields, 0));
+                }
+            },
+            HashTask::Elements(elements, index) => {
+                if index < elements.len() {
+                    pending.push(HashTask::Elements(elements, index + 1));
+                    pending.push(HashTask::Term(&elements[index]));
+                }
+            }
+            HashTask::FlatPairs(pairs, index) => {
+                if index < pairs.len() {
+                    pending.push(HashTask::FlatPairs(pairs, index + 1));
+                    pending.push(HashTask::Term(&pairs[index].1));
+                    pending.push(HashTask::Term(&pairs[index].0));
+                }
+            }
+            HashTask::HamtPairs(pairs, index) => {
+                if index < pairs.len() {
+                    let (key, value) = pairs[index];
+                    pending.push(HashTask::HamtPairs(pairs, index + 1));
+                    pending.push(HashTask::Term(value));
+                    pending.push(HashTask::Term(key));
+                }
+            }
+            HashTask::RecordFields(fields, index) => {
+                if index < fields.len() {
+                    fields[index].0.hash(state);
+                    pending.push(HashTask::RecordFields(fields, index + 1));
+                    pending.push(HashTask::Term(&fields[index].1));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod deep_comparison_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+
+    const DEEP: usize = 100_000;
+    const COMPOSITE_DEEP: usize = 10_000;
+
+    fn atom(name: &str) -> AtomIndex {
+        AtomIndex::pack(name.parse().expect("valid test atom"), 0, 0)
+    }
+
+    fn small_stack(name: &str, test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(128 * 1024)
+            .spawn(test)
+            .expect("spawn deep term traversal")
+            .join()
+            .expect("deep term traversal must not overflow or panic");
+    }
+
+    fn nested_tuple(mut leaf: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            leaf = Term::tuple(vec![leaf]);
+        }
+        leaf
+    }
+
+    fn deep_list_with_last_head(leaf: Term, depth: usize) -> Term {
+        assert!(depth > 0);
+        let mut list = Term::cons(leaf, Term::nil());
+        for _ in 1..depth {
+            list = Term::cons(Term::int(0), list);
+        }
+        list
+    }
+
+    fn hamt_with_deep_last_value(leaf: Term) -> Term {
+        let mut pairs: Vec<_> = (0..32)
+            .map(|key| (Term::int(key), Term::int(key)))
+            .collect();
+        pairs.push((
+            Term::int(100),
+            deep_list_with_last_head(leaf, COMPOSITE_DEEP),
+        ));
+        Term::map_from_pairs(pairs)
+    }
+
+    fn wrapping_fun(value: Term) -> Term {
+        Term::fun(FunClosure {
+            module: atom("deep_compare"),
+            function: atom("wrapper"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![value],
+            index: 7,
+            old_uniq: 11,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        })
+    }
+
+    fn wrapping_record(value: Term) -> Term {
+        Term::native_record(NativeRecord {
+            module: atom("deep_compare"),
+            name: atom("wrapper"),
+            is_exported: true,
+            fields: vec![(atom("value"), value)],
+        })
+    }
+
+    fn hash_of(term: &Term) -> u64 {
+        let mut state = DefaultHasher::new();
+        term.hash(&mut state);
+        state.finish()
+    }
+
+    #[derive(Default)]
+    struct TraceHasher(Vec<u8>);
+
+    impl Hasher for TraceHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    /// The direct, recursive stream emitted before compound hashing became
+    /// iterative. Keep this deliberately small and shallow: it is an oracle
+    /// for write order and length prefixes, not another deep traversal.
+    fn reference_compound_hash<H: Hasher>(term: &Term, state: &mut H) {
+        match term.view() {
+            ReprView::Fun(fun) => {
+                13u8.hash(state);
+                match fun.kind {
+                    FunKind::Local => {
+                        0u8.hash(state);
+                        fun.module.hash(state);
+                        fun.index.hash(state);
+                        fun.old_uniq.hash(state);
+                        fun.env.hash(state);
+                    }
+                    FunKind::External => {
+                        1u8.hash(state);
+                        fun.module.hash(state);
+                        fun.function.hash(state);
+                        fun.arity.hash(state);
+                    }
+                }
+            }
+            ReprView::Tuple(elements) => {
+                6u8.hash(state);
+                elements.hash(state);
+            }
+            ReprView::Map(map) => {
+                7u8.hash(state);
+                map.as_slice().hash(state);
+            }
+            ReprView::HamtMap(map) => {
+                7u8.hash(state);
+                let mut pairs: Vec<_> = map.iter().collect();
+                pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                pairs.hash(state);
+            }
+            ReprView::Cons(head, tail) => {
+                9u8.hash(state);
+                head.hash(state);
+                let mut current = tail;
+                loop {
+                    match current.view() {
+                        ReprView::Cons(next_head, next_tail) => {
+                            9u8.hash(state);
+                            next_head.hash(state);
+                            current = next_tail;
+                        }
+                        _ => {
+                            current.hash(state);
+                            break;
+                        }
+                    }
+                }
+            }
+            ReprView::NativeRecord(record) => {
+                14u8.hash(state);
+                record.module.hash(state);
+                record.name.hash(state);
+                record.is_exported.hash(state);
+                for (key, value) in &record.fields {
+                    key.hash(state);
+                    value.hash(state);
+                }
+            }
+            _ => panic!("hash-stream oracle expects a compound term"),
+        }
+    }
+
+    #[test]
+    fn iterative_hash_preserves_the_existing_write_stream() {
+        let tuple = Term::tuple(vec![Term::int(1), Term::atom(atom("tuple").atom().clone())]);
+        let map = Term::map_from_pairs(vec![
+            (Term::int(1), Term::atom(atom("one").atom().clone())),
+            (Term::int(2), Term::float(2.5)),
+        ]);
+        let hamt = Term::map_from_pairs(
+            (0..=32)
+                .map(|key| (Term::int(key), Term::int(key + 1)))
+                .collect(),
+        );
+        let fun = wrapping_fun(Term::int(3));
+        let list = Term::cons(
+            Term::int(1),
+            Term::cons(Term::atom(atom("tail").atom().clone()), Term::nil()),
+        );
+        let record = wrapping_record(Term::int(4));
+
+        for term in [&tuple, &map, &hamt, &fun, &list, &record] {
+            let mut actual = TraceHasher::default();
+            term.hash(&mut actual);
+            let mut reference = TraceHasher::default();
+            reference_compound_hash(term, &mut reference);
+            assert_eq!(actual.0, reference.0);
+        }
+    }
+
+    #[test]
+    fn exact_equality_order_and_hash_handle_deep_tuples_and_mismatch() {
+        small_stack("deep-tuple-compare", || {
+            let left = nested_tuple(Term::int(0), DEEP);
+            let equal = nested_tuple(Term::int(0), DEEP);
+            let mismatch = nested_tuple(Term::int(1), DEEP);
+
+            assert_eq!(left, equal);
+            assert_eq!(left.cmp(&equal), Ordering::Equal);
+            assert_eq!(hash_of(&left), hash_of(&equal));
+            assert_eq!(left.cmp(&mismatch), Ordering::Less);
+            assert_ne!(left, mismatch);
+        });
+    }
+
+    #[test]
+    fn exact_equality_order_and_hash_handle_nested_list_heads() {
+        small_stack("deep-list-head-compare", || {
+            let mut left = Term::int(0);
+            let mut right = Term::int(0);
+            for _ in 0..DEEP {
+                left = Term::cons(left, Term::nil());
+                right = Term::cons(right, Term::nil());
+            }
+            assert_eq!(left, right);
+            assert_eq!(left.cmp(&right), Ordering::Equal);
+            assert_eq!(hash_of(&left), hash_of(&right));
+        });
+    }
+
+    #[test]
+    fn loose_comparison_reaches_a_deep_numeric_leaf() {
+        small_stack("deep-loose-compare", || {
+            let integer = nested_tuple(Term::int(1), DEEP);
+            let float = nested_tuple(Term::float(1.0), DEEP);
+            assert!(integer.cmp_equiv_eq(&float));
+            assert_eq!(integer.cmp_arith(&float), Ordering::Equal);
+            assert_eq!(integer.cmp(&float), Ordering::Less);
+            assert_ne!(integer, float);
+        });
+    }
+
+    #[test]
+    fn map_keys_and_values_are_stack_safe_at_depth() {
+        small_stack("deep-map-compare", || {
+            let left_key = nested_tuple(Term::int(0), COMPOSITE_DEEP);
+            let right_key = nested_tuple(Term::int(0), COMPOSITE_DEEP);
+            let keyed_left = Term::map_from_pairs(vec![(left_key, Term::int(1))]);
+            let keyed_right = Term::map_from_pairs(vec![(right_key, Term::int(1))]);
+            assert_eq!(keyed_left, keyed_right);
+            assert_eq!(hash_of(&keyed_left), hash_of(&keyed_right));
+
+            let mut valued_left = Term::int(0);
+            let mut valued_right = Term::int(0);
+            for _ in 0..COMPOSITE_DEEP {
+                valued_left = Term::map_from_pairs(vec![(Term::int(0), valued_left)]);
+                valued_right = Term::map_from_pairs(vec![(Term::int(0), valued_right)]);
+            }
+            assert_eq!(valued_left, valued_right);
+            assert_eq!(valued_left.cmp(&valued_right), Ordering::Equal);
+            assert_eq!(hash_of(&valued_left), hash_of(&valued_right));
+        });
+    }
+
+    #[test]
+    fn hamt_values_are_stack_safe_through_equality_order_and_hash() {
+        small_stack("deep-hamt-value-compare", || {
+            let integer = hamt_with_deep_last_value(Term::int(1));
+            let equal = hamt_with_deep_last_value(Term::int(1));
+            let float = hamt_with_deep_last_value(Term::float(1.0));
+            let mismatch = hamt_with_deep_last_value(Term::int(2));
+
+            assert!(matches!(integer.view(), ReprView::HamtMap(_)));
+            assert_eq!(integer, equal);
+            assert_eq!(integer.cmp(&equal), Ordering::Equal);
+            assert_eq!(hash_of(&integer), hash_of(&equal));
+            assert_eq!(integer.cmp(&mismatch), Ordering::Less);
+            assert_ne!(integer, mismatch);
+            assert!(integer.cmp_equiv_eq(&float));
+            assert_eq!(integer.cmp_arith(&float), Ordering::Equal);
+            assert_eq!(integer.cmp(&float), Ordering::Less);
+        });
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn shared_deep_subterms_are_compared_and_hashed_per_occurrence() {
+        small_stack("shared-deep-subterm-compare", || {
+            let shared = nested_tuple(Term::int(7), COMPOSITE_DEEP);
+            let left = Term::tuple(vec![shared.clone(), shared.clone()]);
+            let right = Term::tuple(vec![
+                nested_tuple(Term::int(7), COMPOSITE_DEEP),
+                nested_tuple(Term::int(7), COMPOSITE_DEEP),
+            ]);
+
+            assert_eq!(left, right);
+            assert_eq!(left.cmp(&right), Ordering::Equal);
+            assert_eq!(hash_of(&left), hash_of(&right));
+        });
+    }
+
+    #[test]
+    fn fun_env_and_native_record_fields_are_stack_safe_at_depth() {
+        small_stack("deep-fun-record-compare", || {
+            let mut left_fun = Term::int(0);
+            let mut right_fun = Term::int(0);
+            let mut left_record = Term::int(0);
+            let mut right_record = Term::int(0);
+            for _ in 0..COMPOSITE_DEEP {
+                left_fun = wrapping_fun(left_fun);
+                right_fun = wrapping_fun(right_fun);
+                left_record = wrapping_record(left_record);
+                right_record = wrapping_record(right_record);
+            }
+            assert_eq!(left_fun, right_fun);
+            assert_eq!(left_fun.cmp(&right_fun), Ordering::Equal);
+            assert_eq!(hash_of(&left_fun), hash_of(&right_fun));
+            assert_eq!(left_record, right_record);
+            assert_eq!(left_record.cmp(&right_record), Ordering::Equal);
+            assert_eq!(hash_of(&left_record), hash_of(&right_record));
+        });
+    }
+
+    #[test]
+    fn hash_set_accepts_and_finds_a_deep_term() {
+        small_stack("deep-hash-set", || {
+            let stored = nested_tuple(Term::int(42), DEEP);
+            let query = nested_tuple(Term::int(42), DEEP);
+            let mut set = HashSet::new();
+            set.insert(stored);
+            assert!(set.contains(&query));
+        });
+    }
+
+    #[test]
+    fn flat_and_hamt_maps_have_equal_comparison_and_hash_streams() {
+        small_stack("deep-flat-hamt-parity", || {
+            let large_pairs: Vec<_> = (0..=32)
+                .map(|key| (Term::int(key), Term::int(key)))
+                .collect();
+            let large = Term::map_from_pairs(large_pairs);
+            let hamt = large
+                .hamt_map_without(&Term::int(32))
+                .expect("large map stays a HAMT after removal");
+
+            let flat_pairs: Vec<_> = (0..32)
+                .map(|key| (Term::int(key), Term::int(key)))
+                .collect();
+            let flat = Term::map_from_pairs(flat_pairs);
+
+            assert!(matches!(hamt.view(), ReprView::HamtMap(_)));
+            assert!(matches!(flat.view(), ReprView::Map(_)));
+            assert_eq!(hamt, flat);
+            assert_eq!(hamt.cmp(&flat), Ordering::Equal);
+            assert_eq!(hash_of(&hamt), hash_of(&flat));
+        });
     }
 }
 
@@ -4571,214 +5337,35 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
         .then_with(|| ia.node().cmp(ib.node()))
 }
 
-/// Tuple comparison: arity first, then element-wise.
-///
-/// Per BEAM: shorter tuple < longer tuple regardless of content.
-fn compare_tuples(a: &[Term], b: &[Term], exact: bool) -> Ordering {
-    // Arity first (OTP term order), then element-by-element under the ambient
-    // exact flag. Elements are values, so they inherit `exact`.
-    a.len()
-        .cmp(&b.len())
-        .then_with(|| cmp_elems_exact(a, b, exact))
+/// Borrow a flat map's already-exact-sorted key/value stream.
+fn sorted_map_pair_refs(pairs: &[(Term, Term)]) -> Vec<(&Term, &Term)> {
+    pairs.iter().map(|(key, value)| (key, value)).collect()
 }
 
-/// Element-wise comparison of two term slices under the ambient `exact` flag.
-///
-/// Compares positionally up to the shorter slice; returns `Equal` when every
-/// shared position is equal (callers that care about differing lengths compare
-/// lengths separately). With `exact == true` this matches `a.iter().cmp(b)`.
-fn cmp_elems_exact(a: &[Term], b: &[Term], exact: bool) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let c = x.cmp_with_exact(y, exact);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    Ordering::Equal
-}
-
-/// Native-record field comparison threading the ambient `exact` flag.
-///
-/// Field keys are `AtomIndex` (compared by the atom order); field values are
-/// terms that inherit `exact`. The walk is interleaved (key, value, key,
-/// value, ...) then by field count, so with `exact == true` it reproduces
-/// `a.fields.cmp(&b.fields)` (the derived `Vec<(AtomIndex, Term)>` ordering)
-/// exactly, preserving the total-order behaviour.
-fn cmp_record_fields(a: &[(AtomIndex, Term)], b: &[(AtomIndex, Term)], exact: bool) -> Ordering {
-    for (fa, fb) in a.iter().zip(b.iter()) {
-        let key_cmp = fa.0.cmp(&fb.0);
-        if key_cmp != Ordering::Equal {
-            return key_cmp;
-        }
-        let val_cmp = fa.1.cmp_with_exact(&fb.1, exact);
-        if val_cmp != Ordering::Equal {
-            return val_cmp;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-/// OTP-faithful map comparison for sorted-Vec maps.
-///
-/// Compares by size first (smaller map < larger map), then by key-value pairs.
-/// Non-atom keys are compared in BEAM term order; atom keys are compared by
-/// atom-table-index, matching OTP's `compare_flatmap_atom_keys`.
-///
-/// OTP source: `erts/emulator/beam/utils.c` `compare_terms`, flatmap case
-/// (~line 1971): `if (i != flatmap_get_size(bfm)) RETURN_NEQ(...)`.
-/// OTP source: `erts/emulator/beam/utils.c` `compare_flatmap_atom_keys`
-/// (~line 1536): atoms advance in index order; the smallest unique atom
-/// (by atom-table index) determines which map is less.
-/// OTP source: comment at line 1999: "All keys are sorted in term order
-/// except atoms which are sorted by atom index."
-///
-/// ## Implementation note
-///
-/// DREAM's `SortedMap` stores all keys in BEAM term order (atoms in
-/// lexicographic string order). For comparison, the atom partition is
-/// re-sorted into atom-table-index order before comparing positionally.
-/// Non-atom keys (numbers, refs, etc.) compare identically in both orderings.
-///
-/// ## Two-phase comparison (keys first, then values)
-///
-/// OTP compares the two maps in **two phases**: first ALL keys (across the
-/// number / atom / rest partitions), and only if every key pair compares
-/// equal does it compare ALL values in the same key order. This is NOT an
-/// interleaved key/value/key/value walk.
-///
-/// OTP source: `erts/emulator/beam/utils.c` `compare_terms`, flatmap case,
-/// comment at lines 2010-2011: "The tree partitions are compared separately
-/// in two phases, first only keys and then values." The WSTACK pushes at
-/// lines 2028-2064 enqueue every key-array partition above every value-array
-/// partition, so the LIFO stack pops all keys before any values.
-///
-/// The distinction is observable: for size-equal maps whose first differing
-/// VALUE is at an earlier key position than the first differing KEY, an
-/// interleaved walk returns the wrong direction. Example:
-///   A = #{1 => 0, 3 => 0}, B = #{1 => 9, 2 => 0}
-/// Keys phase: 1==1, then 3 vs 2 -> A > B. An interleaved walk would stop at
-/// the first value pair (0 vs 9) and wrongly return A < B.
-fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)], exact: bool) -> Ordering {
-    // Size first -- OTP: RETURN_NEQ((int)(i - flatmap_get_size(bfm)))
-    let size_cmp = a.len().cmp(&b.len());
-    if size_cmp != Ordering::Equal {
-        return size_cmp;
-    }
-    if a.is_empty() {
-        return Ordering::Equal;
-    }
-
-    // Re-order both into OTP map-comparison order.
-    let a_ord = otp_map_compare_order(a);
-    let b_ord = otp_map_compare_order(b);
-
-    // Phase 1: compare ALL keys in OTP comparison order. Keys are ALWAYS
-    // compared in exact mode -- OTP forces `exact = 1` for the key partitions
-    // (`utils.c` line 2046, `SWITCH_EXACT_OFF_OP` push), so an integer key and
-    // a numerically-equal float key stay distinct even under the arithmetic
-    // operators. `otp_map_key_cmp` routes non-atom keys through the exact
-    // total order.
-    for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
-        let key_cmp = otp_map_key_cmp(&ap.0, &bp.0);
-        if key_cmp != Ordering::Equal {
-            return key_cmp;
-        }
-    }
-
-    // Phase 2: keys all compared equal -- compare ALL values in key order under
-    // the AMBIENT exact flag. OTP restores the ambient flag for the value
-    // partitions (`utils.c` line 2505, `SWITCH_EXACT_OFF_OP` handler), so a
-    // numerically-equal integer and float VALUE compares `Equal` under `<`.
-    for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
-        let val_cmp = ap.1.cmp_with_exact(&bp.1, exact);
-        if val_cmp != Ordering::Equal {
-            return val_cmp;
-        }
-    }
-
-    Ordering::Equal
-}
-
-/// Reorder a map's key-value pairs into OTP flatmap comparison order.
-///
-/// OTP's `compare_terms` for flatmaps compares keys in three partitions:
-/// 1. Numbers (rank < atom rank): BEAM term order -- unchanged.
-/// 2. Atoms: atom-table-index order (NOT lexicographic string order).
-/// 3. Everything else (rank > atom rank): BEAM term order -- unchanged.
-///
-/// DREAM's `SortedMap` stores atoms in lexicographic string order. This
-/// function re-sorts the atom partition by `AtomIndex::index()` so that
-/// `compare_maps_sorted` produces OTP-faithful results.
-///
-/// OTP source: `erts/emulator/beam/utils.c` line 1999:
-/// "All keys are sorted in term order except atoms which are sorted by
-/// atom index."
-fn otp_map_compare_order(pairs: &[(Term, Term)]) -> Vec<&(Term, Term)> {
-    // Find the contiguous atom partition.
-    // In BEAM term order atoms follow numbers (rank 0) and precede refs/funs/etc.
-    let atom_start = pairs.partition_point(|(k, _)| !matches!(k.view(), ReprView::Atom(_)));
-    let atom_end = atom_start
-        + pairs[atom_start..].partition_point(|(k, _)| matches!(k.view(), ReprView::Atom(_)));
-
-    let mut result: Vec<&(Term, Term)> = Vec::with_capacity(pairs.len());
-
-    // Non-atom prefix: already in term order.
-    result.extend(&pairs[..atom_start]);
-
-    // Atom section: re-sort by atom-table-index.
-    let mut atoms: Vec<&(Term, Term)> = pairs[atom_start..atom_end].iter().collect();
-    atoms.sort_unstable_by(|(ka, _), (kb, _)| {
-        let ia = match ka.view() {
-            ReprView::Atom(a) => a.index(),
-            _ => unreachable!("atom partition contains non-atom"),
-        };
-        let ib = match kb.view() {
-            ReprView::Atom(b) => b.index(),
-            _ => unreachable!("atom partition contains non-atom"),
-        };
-        ia.cmp(&ib)
-    });
-    result.extend(atoms);
-
-    // Non-atom suffix: already in term order.
-    result.extend(&pairs[atom_end..]);
-
-    result
-}
-
-/// Compare two map keys using OTP map-comparison semantics.
-///
-/// - Atom vs atom: compare by atom-table-index (OTP's flatmap ordering).
-/// - All other cases: standard BEAM term order (`Term::cmp`).
-///
-/// OTP source: `erts/emulator/beam/erl_utils.h` `erts_cmp_atoms` (line 193):
-/// general atom comparison uses `ord0` (first 4 bytes) then byte-by-byte --
-/// this is lexicographic and is the BEAM term order for standalone atoms.
-/// Flatmap atom-KEY comparison is different: it uses the `Eterm` integer value
-/// directly (which encodes the atom-table index) per `compare_flatmap_atom_keys`.
-fn otp_map_key_cmp(a: &Term, b: &Term) -> Ordering {
-    match (a.view(), b.view()) {
-        (ReprView::Atom(ai), ReprView::Atom(bi)) => ai.index().cmp(&bi.index()),
-        _ => a.cmp(b),
-    }
-}
-
-/// Extract sorted key-value pairs from a HAMT map for comparison.
-fn sorted_hamt_pairs(hamt: &imbl::HashMap<Term, Term>) -> Vec<(Term, Term)> {
-    let mut pairs: Vec<(Term, Term)> = hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+/// Borrow and exact-sort a HAMT map without cloning its term graphs.
+fn sorted_hamt_pair_refs(hamt: &imbl::HashMap<Term, Term>) -> Vec<(&Term, &Term)> {
+    let mut pairs: Vec<_> = hamt.iter().collect();
+    pairs.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
     pairs
 }
 
-/// OTP-faithful map comparison for two HAMT maps under the ambient exact flag.
-fn compare_hamt_maps(
-    a: &imbl::HashMap<Term, Term>,
-    b: &imbl::HashMap<Term, Term>,
-    exact: bool,
-) -> Ordering {
-    let a_pairs = sorted_hamt_pairs(a);
-    let b_pairs = sorted_hamt_pairs(b);
-    compare_maps_sorted(&a_pairs, &b_pairs, exact)
+/// Put the contiguous atom-key partition into OTP's atom-index order.
+///
+/// All other keys remain in exact term order. Comparison then consumes every
+/// key before any value, matching `erts_cmp_compound`'s two-phase map walk.
+fn reorder_atom_partition_by_index(pairs: &mut [(&Term, &Term)]) {
+    let atom_start = pairs.partition_point(|(key, _)| !matches!(key.view(), ReprView::Atom(_)));
+    let atom_end = atom_start
+        + pairs[atom_start..].partition_point(|(key, _)| matches!(key.view(), ReprView::Atom(_)));
+    pairs[atom_start..atom_end].sort_unstable_by(|(a_key, _), (b_key, _)| {
+        let ReprView::Atom(a_atom) = a_key.view() else {
+            unreachable!("atom partition contains non-atom")
+        };
+        let ReprView::Atom(b_atom) = b_key.view() else {
+            unreachable!("atom partition contains non-atom")
+        };
+        a_atom.index().cmp(&b_atom.index())
+    });
 }
 
 /// Binary comparison (placeholder for v0.1).
