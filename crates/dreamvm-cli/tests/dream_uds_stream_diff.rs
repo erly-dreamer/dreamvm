@@ -18,8 +18,10 @@
 //! `sockname`/`peername` terms are byte-identical across the two VMs.
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle on the same
-//! kernel, so a byte difference is a real divergence, and a baseline drift fails
-//! loudly.
+//! kernel, so a tag/value byte difference is a real divergence, and a baseline
+//! drift fails loudly. The acceptor and connector are separate processes, so
+//! their output can interleave in either order; the harness canonicalizes that
+//! non-semantic ordering before comparison.
 
 mod support;
 
@@ -97,7 +99,12 @@ fn write_driver() -> TempFile {
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
-/// return the `tag|term` result lines, in driver order.
+/// return every `tag|term` result line in canonical byte order.
+///
+/// The acceptor and connector issue their `io:format/2` calls from separate
+/// processes. OTP does not define an order between those senders, so sorting
+/// preserves the duplicate-sensitive observation multiset without mistaking a
+/// scheduler interleaving for a socket-semantic difference.
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
@@ -106,7 +113,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn uds stream driver");
-    String::from_utf8_lossy(&out.stdout)
+    let mut lines = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
             l.split_once('|').is_some_and(|(tag, _)| {
@@ -117,15 +124,17 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
             })
         })
         .map(|l| l.to_string())
-        .collect()
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    lines
 }
 
-/// Classic `gen_tcp` over a `{local, Path}` Unix-domain socket produces
-/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.1
-/// (`escript`): the same `sockname`/`peername` shapes, the same raw echo, and
-/// the same `{packet, 2}`-framed reply. A divergence means DREAM either fails to
-/// bind/connect the Unix socket, reports a different local/peer address shape,
-/// or fails to frame over the Unix stream.
+/// Classic `gen_tcp` over a `{local, Path}` Unix-domain socket produces the same
+/// duplicate-sensitive tag/value observations on DREAM (`dreamvm escript`) and
+/// OTP 29.0.1 (`escript`): the same `sockname`/`peername` shapes, the same raw
+/// echo, and the same `{packet, 2}`-framed reply. A divergence means DREAM either
+/// fails to bind/connect the Unix socket, reports a different local/peer address
+/// shape, or fails to frame over the Unix stream.
 #[test]
 fn dream_uds_stream_matches_otp() {
     let Some(otp_root) = otp_root() else {
