@@ -100,8 +100,16 @@ evidence attached to every Rustler row.
       mutable domain lifecycle and collection behavior run the same fixture to
       completion. A permanent skip or a DREAM-only expected value is not an
       acceptable completion.
-    - [ ] Extend the evidence to registries and Mnesia before the collection
-      policy is selected; do not infer those behaviors from flat maps or ETS.
+    - [x] Extend the pinned-OTP evidence to the actual arbitrary-term registry
+      and Mnesia rather than inferring either from flat maps or ETS. `global`
+      is the relevant registry: it retains lookup and mutation behavior in its
+      unordered ETS `set`, so the fixture sorts only probe-owned semantic
+      labels. A disc-less RAM Mnesia `ordered_set` retains its original
+      `where_to_read` node; activation makes public reads/traversal return
+      `no_exists` and leaves writes/deletes in stale-node routing until the
+      operation bound, stop restores access, and restart loses it again. Keep
+      that public boundary; raw access to Mnesia's named ETS table is not
+      Mnesia evidence.
   - [ ] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing

@@ -2,9 +2,10 @@
 //!
 //! The committed escript runs as real compiled BEAM code under both the
 //! `mise.toml`-pinned OTP and DREAM. It constructs the same flat maps and ETS
-//! `ordered_set` tables before distribution activation, then observes them
-//! through activation, stop, and same-name restart. Raw runtime pids and node
-//! creations never enter the report.
+//! `ordered_set` tables, arbitrary-term `global` names, and isolated RAM
+//! Mnesia `ordered_set` tables before distribution activation, then observes
+//! them through activation, stop, and same-name restart. Raw runtime pids,
+//! registry owners, node names, and node creations never enter the report.
 //!
 //! The OTP characterization is active. DREAM replay currently stops before
 //! any identity-ordering observation because dynamic `net_kernel:start/1`
@@ -20,13 +21,14 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_test_toolchain::OtpInstallation;
-use support::{dream_bin, tempfile, tool_bin, toolchain_path};
+use support::{dream_bin, tempdir, tempfile, tool_bin, toolchain_path};
 
 const PROBE: &str = include_str!("fixtures/identity_order_lifecycle.escript");
 
 // Captured live from OTP 29.0.1 by the active characterization below. The
-// projection contains no pid text, host name, or raw creation, so any change is
-// a real supported-OTP behavior change rather than runtime noise.
+// projection contains no pid text, registry-owner pid, host name, or raw
+// creation, so any change is a real supported-OTP behavior change rather than
+// runtime noise.
 const EXPECTED_OTP_CAPTURE: &str = include_str!("fixtures/identity_order_lifecycle_otp29.report");
 
 fn expected_otp_report() -> &'static str {
@@ -248,7 +250,7 @@ fn run(mut command: Command) -> Run {
     }
 }
 
-fn run_otp(otp_root: &Path, port: u16, script: &Path) -> Run {
+fn run_otp(otp_root: &Path, port: u16, script: &Path, mnesia_dir: &Path) -> Run {
     let mut command = Command::new(tool_bin(otp_root, "escript"));
     command
         .arg(script)
@@ -257,12 +259,13 @@ fn run_otp(otp_root: &Path, port: u16, script: &Path) -> Run {
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
+        .env("DREAM_IDENTITY_MNESIA_DIR", mnesia_dir)
         .env("LANG", "C.UTF-8")
         .env("PATH", toolchain_path(otp_root));
     run(command)
 }
 
-fn run_dream(otp_root: &Path, port: u16, script: &Path) -> Run {
+fn run_dream(otp_root: &Path, port: u16, script: &Path, mnesia_dir: &Path) -> Run {
     let mut command = Command::new(dream_bin());
     command
         .arg("escript")
@@ -273,6 +276,7 @@ fn run_dream(otp_root: &Path, port: u16, script: &Path) -> Run {
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
+        .env("DREAM_IDENTITY_MNESIA_DIR", mnesia_dir)
         .env("LANG", "C.UTF-8")
         .env("PATH", toolchain_path(otp_root))
         .env("RUST_LOG", "off");
@@ -285,8 +289,9 @@ fn pinned_otp_29_mutable_identity_ordering_characterization() {
     let port = free_port();
     let _epmd = EpmdGuard::start(&otp_root, port);
     let script = tempfile("identity-order-lifecycle", ".escript", PROBE);
+    let mnesia_dir = tempdir("identity-order-mnesia-otp");
 
-    let otp = run_otp(&otp_root, port, &script);
+    let otp = run_otp(&otp_root, port, &script, &mnesia_dir);
     otp.assert_success("pinned OTP");
     assert_eq!(
         otp.report("pinned OTP"),
@@ -307,7 +312,8 @@ fn dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start() {
     let otp_port = free_port();
     let otp = {
         let _epmd = EpmdGuard::start(&otp_root, otp_port);
-        run_otp(&otp_root, otp_port, &script)
+        let mnesia_dir = tempdir("identity-order-mnesia-otp-replay");
+        run_otp(&otp_root, otp_port, &script, &mnesia_dir)
     };
     otp.assert_success("pinned OTP");
     assert_eq!(
@@ -318,13 +324,15 @@ fn dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start() {
     );
 
     // Today this run stops at the fixture's first dynamic net_kernel:start/1,
-    // before maps or ETS observe identity ordering. Keep the success and final
-    // equality assertions strict so implementing that prerequisite advances
-    // the same replay instead of making its current early failure acceptable.
+    // before any map, ETS, global-registry, or Mnesia identity observation.
+    // Keep the success and final equality assertions strict so implementing
+    // that prerequisite advances the same replay instead of making its current
+    // early failure acceptable.
     let dream_port = free_port();
     let dream = {
         let _epmd = EpmdGuard::start(&otp_root, dream_port);
-        run_dream(&otp_root, dream_port, &script)
+        let mnesia_dir = tempdir("identity-order-mnesia-dream-replay");
+        run_dream(&otp_root, dream_port, &script, &mnesia_dir)
     };
     dream.assert_success("DREAM");
 

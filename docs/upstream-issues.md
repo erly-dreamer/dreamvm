@@ -54,10 +54,21 @@ both rows in its old order, while lookup of `E` returns `[]`. The node names
 are chosen only to reverse atom order; the same issue is about any internal
 identity whose resolved node moves across an External key.
 
+The adjacent public consumers have different boundaries. `global` accepts
+arbitrary-term names but stores them in an ETS `set`; the retained names remain
+usable, and its unspecified enumeration is not ordered evidence. A disc-less
+Mnesia RAM `ordered_set` does use an ETS ordered table, but it retains
+`nonode@nohost` as the table's `where_to_read` location. Public Mnesia
+reads and traversal abort as `no_exists` while the node is active under another
+name, while writes and deletes remain in stale-node routing past the probe's
+operation bound. Access recovers after stop and becomes unavailable again
+after restart. Reaching into the named ETS table would not characterize
+Mnesia's public behavior.
+
 This needs upstream classification before proposing a fix: preserving tree
-invariants might itself change observable compatibility. DREAM will first pin
-the map, ETS, registry, and Mnesia results against the supported OTP, and will
-not silently normalize them under a parity claim.
+invariants might itself change observable compatibility. DREAM pins the map,
+ETS, registry, and Mnesia results against the supported OTP before selecting a
+collection policy, and will not silently normalize them under a parity claim.
 
 <a id="otp-zstd-boolean-parameter-readback"></a>
 

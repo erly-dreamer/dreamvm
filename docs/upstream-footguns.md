@@ -44,6 +44,26 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   removes it. Deleting External returns `true`, as `ets:delete/2` ordinarily
   does, but leaves its row in the table because the changed comparison cannot
   route to it. A full stop restores the preactivation behavior.
+- **Exact `global` observations:** `global` is the relevant OTP registry here,
+  because its public name type is an arbitrary Erlang term. Its `global_names`
+  table is an ETS `set`, not an ordered collection, and
+  `registered_names/0` uses an unordered select. The probe therefore sorts
+  only its own semantic name labels instead of pinning enumeration order. Its
+  retained Internal- and External-pid names remain enumerable and findable
+  through activation, stop, and restart; re-registration changes the expected
+  owner and unregistering either name removes it. Use a distinct owner pid for
+  every name because `global` normally rejects registering one pid under
+  multiple names.
+- **Exact Mnesia observation:** a disc-less Mnesia RAM `ordered_set` created at
+  `nonode@nohost` is an ETS `ordered_set` underneath, but public Mnesia access
+  records that node atom in `{Table, where_to_read}`. Activation changes
+  `node()` without rebinding the stored read location. Public lookup and
+  traversal therefore abort as `no_exists`, while dirty writes and deletes do
+  not return within the probe's one-second operation bound because commit
+  routing still targets the stale node. Stop restores the original
+  `nonode@nohost` location and access; restart loses access again. Do not
+  bypass this boundary with the named ETS table or `mnesia:ets/1` and describe
+  the result as Mnesia behavior.
 - **Restart observation:** every distributed creation in the pinned probe is
   at least `4`; stop returns creation to `0`; and a same-name restart while an
   encoded pid from the prior incarnation remains live chooses a different
@@ -62,17 +82,19 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   carriers as well as live distribution peer/node entries.
 - **Mitigation and proof:**
   `dream_identity_order_lifecycle_diff` runs one compiled escript against the
-  pinned runtime with a private EPMD and projects runtime identities to stable
-  labels. Its active OTP characterization pins the flat-map, ETS, stop, and
-  restart observations above. Its strict DREAM replay first proves live OTP
-  still equals that golden, but currently stops before any DREAM
-  identity-ordering observation: dynamic `net_kernel:start/1` returns
-  `{error,not_found}`. Treat that startup support as a prerequisite blocker,
-  not identity-order evidence. Once unblocked, keep the replay ignored until
-  ADR 0040's domain lifecycle matches the same fixture. Registry and Mnesia
-  effects, repeated creation collisions, and last-carrier release remain
-  required before selecting a DREAM data structure. Keep known-source cross-VM
-  values External even on an exact visible match.
+  pinned runtime with a private EPMD and projects runtime identities and
+  registry owners to stable labels. Its active OTP characterization pins the
+  flat-map, ETS, `global`, Mnesia, stop, and restart observations above. The
+  Mnesia schema is RAM-only, its configured directory is isolated in
+  harness-owned scratch, and every access has a hard bound so stale routing
+  cannot wedge the oracle. Its strict DREAM replay first proves live OTP still
+  equals that golden, but currently stops before any DREAM identity-ordering
+  observation: dynamic `net_kernel:start/1` returns `{error,not_found}`. Treat
+  that startup support as a prerequisite blocker, not identity-order evidence.
+  Once unblocked, keep the replay ignored until ADR 0040's domain lifecycle
+  matches the same fixture. Repeated creation collisions and last-carrier
+  release remain required before selecting a DREAM data structure. Keep
+  known-source cross-VM values External even on an exact visible match.
   Run the characterization and the pending direct comparison with:
 
   ```bash
@@ -83,11 +105,19 @@ implementer, and include the audit question, mechanism, mitigation, and test.
     -- --ignored --exact
   ```
 - **Upstream status:** [reduced for reporting](upstream-issues.md#otp-internal-identity-ordered-collections).
-- **Authority:** pinned OTP 29.0.1 probes; `erl_term.h` internal/external
-  identity representation; `utils.c::erts_cmp_compound`;
+- **Authority:** exact installed OTP 29.0.1 probes. Source reading used the
+  local OTP-29.0 checkout and cross-checked the identity-relevant paths against
+  official OTP-29.0.1 source. OTP-29.0.1 does change
+  `utils.c::erts_cmp_compound` for an unrelated `RECORD_VALUE_PAIR` stack-pop
+  fix; the identity comparison path used here is unchanged. The relevant
+  authority is `erl_term.h`'s internal/external identity representation;
+  `utils.c::erts_cmp_compound`'s pid comparison path;
   `erl_map.c::{erts_maps_get,erts_maps_update,erts_maps_take,erts_maps_put}`;
-  `erl_db_tree.c::{find_node,find_next,find_prev}`; `dist.c::setnode_2`; and
-  `erl_node_tables.c::erts_set_this_node`.
+  `erl_db_tree.c::{find_node,find_next,find_prev}`; `dist.c::setnode_2`;
+  `erl_node_tables.c::erts_set_this_node`; `global.erl`'s `global_names`
+  lifecycle and public name operations; `mnesia_loader.erl`'s RAM table
+  construction; and `mnesia.erl`'s `dirty_rpc/4` and `do_dirty_rpc/5`
+  read-location routing.
 
 ## Native APIs with status and output values
 
