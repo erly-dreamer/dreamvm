@@ -14,7 +14,8 @@ do not belong in these plans.
 The current portfolio is:
 
 - [Rustler compatibility](rustler-compatibility.md): finish the supported
-  high-level Rustler 0.37.4 surface up to DREAM's permanent semantic boundaries.
+  high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
+  foundation up to DREAM's permanent semantic boundaries.
 - [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
   authoring and advisory-measurement surface coherent; further cost automation
   is paused at the empty-overlay boundary.

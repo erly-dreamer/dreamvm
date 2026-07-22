@@ -17,6 +17,48 @@ that is not an upstream bug, belongs in
 
 ## Erlang/OTP
 
+<a id="otp-internal-identity-ordered-collections"></a>
+
+### Distribution start can leave pid-keyed flat maps and `ordered_set` tables inconsistent with current term order
+
+- **Project / module:** `erlang/otp`, ERTS term comparison, maps, and ETS
+- **Found while:** designing explicit internal/external identity provenance.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+Internal pids resolve their node through mutable `erts_this_node`. Their order
+relative to a retained external pid can therefore reverse across
+`net_kernel:start/1`. The following reduced probe first retains an external
+`mnode` pid, constructs collections while the internal pid is at
+`nonode@nohost`, and then starts as `anode`:
+
+```erlang
+P = spawn(fun () -> receive after infinity -> ok end end),
+{ok, _} = net_kernel:start([mnode, shortnames]),
+B = term_to_binary(P),
+ok = net_kernel:stop(),
+E = binary_to_term(B),
+M = #{P => internal, E => external},
+T = ets:new(t, [ordered_set]),
+true = ets:insert(T, [{P, internal}, {E, external}]),
+{ok, _} = net_kernel:start([anode, shortnames]),
+{P < E,
+ maps:find(P, M), maps:find(E, M),
+ M =:= maps:from_list(maps:to_list(M)),
+ ets:lookup(T, P), ets:lookup(T, E), ets:tab2list(T)}.
+```
+
+Pinned OTP reports that `P < E` is now `true`; both map lookups succeed, but
+rebuilding the same pairs yields a non-identical map. ETS still enumerates
+both rows in its old order, while lookup of `E` returns `[]`. The node names
+are chosen only to reverse atom order; the same issue is about any internal
+identity whose resolved node moves across an External key.
+
+This needs upstream classification before proposing a fix: preserving tree
+invariants might itself change observable compatibility. DREAM will first pin
+the map, ETS, registry, and Mnesia results against the supported OTP, and will
+not silently normalize them under a parity claim.
+
 <a id="otp-zstd-boolean-parameter-readback"></a>
 
 ### `zstd:get_parameter/2` always reports `false` for boolean compression parameters

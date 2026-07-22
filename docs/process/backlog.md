@@ -183,10 +183,30 @@ alone.
   ADR 0028. The intended users include ETF, jiffy, message copy,
   `binary_to_term`, and other term-building BIFs. `OwnedTerm` and detached,
   `Send` ownership remain constraints.
+- **Internal/external identity provenance.** Implement ADR 0040 before
+  `LOCAL_EXT` or removal of the current distribution/BIF identity rewrites.
+  Keep canonical pid, port, and reference values in `erly-symbols`; carry
+  Internal versus External representation in the DREAM wrappers through one
+  VM-lifetime `VmIdentityDomain`. Raw codecs decode External, VM-bound decode
+  internalizes only a source-erased exact current node-name/creation match,
+  local minting is explicitly Internal, and known-source cross-VM ingress
+  externalizes without reclassification even on an exact visible match. Route
+  local process, port, monitor, timer, alias, and scheduler work before
+  canonical projection. Evolve the existing `LocalPidDomain` rather than
+  adding a second token, and back `ReplyScope`, `LiveNodeIdentity`, and
+  `VmScopeId` with that same domain; add OTP-style live-creation collision
+  leases and explicit terminal-domain behavior. Preserve
+  representation-independent BEAM Eq/Ord/Hash, the one-word `Term`, the
+  boxed-payload size guard, and same-domain hot paths. Differential-probe
+  mutable identity keys in flat maps, ETS,
+  registries, and Mnesia before choosing policy; do not silently repair OTP.
+  Delete node-name heuristics only after every mint/decode/encode/ingress site
+  and the multi-VM differential matrix are migrated.
 - **Core local ETF.** Implement OTP `LOCAL_EXT` and
   `term_to_binary(Term, [local])` as a VM-identity-aware format: validate its
   block hash and reconstruct the compressed node/creation representation for
-  nested local identities. Keep ordinary ETF unchanged. Resource
+  nested local identities on ADR 0040's explicit provenance foundation. Keep
+  ordinary ETF unchanged. Resource
   magic-reference payload recovery is independent of this format.
 - **Resource recovery through ordinary ETF.** Match OTP's ordinary
   `NEWER_REFERENCE_EXT` magic-reference path with a per-VM weak association

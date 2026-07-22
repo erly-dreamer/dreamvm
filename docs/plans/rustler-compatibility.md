@@ -75,6 +75,49 @@ evidence attached to every Rustler row.
   now carries an opaque VM-domain token, rejecting cross-VM retained-value
   encoding, liveness, and send; other exact traits and helpers remain itemized
   in the ledger.
+- [ ] Replace value-based local-identity heuristics with ADR 0040's explicit
+  Internal/External provenance before completing `LOCAL_EXT` or deleting the
+  normalization walks.
+  - [ ] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
+    re-export the existing `LocalPidDomain` so Rustler and core identities share
+    one source-VM token rather than parallel domains. Rebase the existing
+    `ReplyScope`, `LiveNodeIdentity`, and `VmScopeId` same-VM checks onto that
+    token without erasing their purpose-specific wrappers.
+  - [ ] Give the DREAM pid, port, and reference wrappers private Internal and
+    External representations while keeping `erly-symbols` canonical and
+    excluding provenance from BEAM Eq/Ord/Hash. Make one coordinated API cut,
+    migrate all in-repository callers, and delete ambiguous constructors rather
+    than retaining deprecated aliases or requiring a version bump.
+  - [ ] Share one domain across every scheduler/process/port table and node
+    service in a VM. Keep source ownership stable while the atomically observed
+    current wire name/creation follows OTP's non-distributed -> distributed ->
+    stopped -> restarted -> terminal lifecycle; listener-only shutdown must not
+    rebind identities while peers remain. Avoid every live external
+    node/creation collision during activation and retain a terminal collision
+    lease while outliving values remain encodable.
+  - [ ] Convert every local pid, port, reference, monitor/timer/alias/request,
+    magic-resource reference, and local-fun creator mint to explicit Internal
+    construction.
+  - [ ] Keep raw ETF decode External; add explicit VM-context classification to
+    direct and generic decode so source-erased exact-current node-name/creation
+    values internalize and stale/foreign values remain External.
+  - [ ] Preserve the source domain through clone, detach, destination copy, and
+    retained Rustler terms; known-source cross-VM ingress externalizes and stays
+    External even on an exact visible match, never rebinding to the destination
+    VM.
+  - [ ] Route ProcessTable, port, monitor, timer, alias, scheduler, and
+    local-node operations with DREAM wrappers or domain-validated local keys
+    before projecting a canonical erly identity.
+  - [ ] Make ordinary ETF, `external_size`, iovec, Rust entry points, and
+    distribution encode project from provenance; remove both recursive
+    identity-rewrite walks only after all entry points use the same policy.
+  - [ ] Preserve the one-word `Term`, boxed-payload size guard, allocation
+    posture, and same-domain key fast paths; add two-VM, stale-creation,
+    oversized-exact-current, fun-creator, deep-container, net-kernel restart,
+    live-creation collision across identity and peer/node carriers,
+    terminal-domain, and performance regression evidence. Run pinned-OTP
+    flat-map/ETS/registry/Mnesia probes before choosing collection policy; do
+    not silently repair OTP behavior under a parity claim.
 - [x] Certify the completed ordinary Atom/Term leaf as one checked slice:
   built-in atoms and truthiness; one-way Atom/Term equality; exact expression
   `atoms!` evaluation, Latin-1 bounds, retry behavior, and per-VM admission;
@@ -111,7 +154,8 @@ evidence attached to every Rustler row.
   - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.
-  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary.
+  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary after the ADR
+    0040 identity-provenance foundation above is complete.
   - [ ] Complete the default-unbounded ETF stack-safety program before removing
     DREAM's current BIF/NIF depth defaults or direct-decoder ceiling. The
     structural scanner, direct decoder mechanics, deep `Term` destruction,

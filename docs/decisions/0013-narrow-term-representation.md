@@ -1,7 +1,20 @@
 # 0013: Narrow `Term` representation (tagged immediate word)
 
-Status: Accepted
+Status: Accepted (amended by ADR 0040)
 Date: 2026-06-12
+
+## ADR 0040 amendment
+
+The as-built one-word `Term` and boxed pid, port, and reference disposition
+remain in force. ADR 0040 supersedes this document's forward-looking dense
+node-index/immediate-pid proposal, the direct-transparent-wrapper assumption,
+and resolved question 6. The private boxed wrappers will instead distinguish
+Internal values carrying a `VmIdentityDomain` from External values carrying a
+complete canonical `erly-symbols` identity and live external-node lease.
+Canonical erly projection remains lossless, and provenance does not become a
+BEAM equality, ordering, hash, display, or wire field. The historical proposal
+and N3 implementation notes below remain as the record of why the tagged-word
+layout landed and why its unused pid/port tags were retired.
 
 ## Context
 

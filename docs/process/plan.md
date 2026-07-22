@@ -22,9 +22,12 @@ Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 Finish the high-level Rustler 0.37.4 source shim so unchanged native code can be
 tested on stock Rustler and DREAM. Work proceeds through the remaining safe
 codec/helper tail, transactional resource identity and callbacks, monitors,
-realistic ports, and a complete same-source differential ledger. The general C
-NIF ABI, handleless environments and arbitrary-thread
-send, and retrofitted cancellation into unmodified dirty bodies remain
+realistic ports, explicit internal/external VM identity provenance for ETF and
+multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
+fixes that cross-crate identity contract before `LOCAL_EXT` or heuristic
+normalization removal. The general C NIF ABI, handleless environments,
+arbitrary-thread send, and retrofitted cancellation into unmodified dirty
+bodies remain
 permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative
 [compatibility ledger](../rust-interop/18-rustler-shim-roadmap.md).

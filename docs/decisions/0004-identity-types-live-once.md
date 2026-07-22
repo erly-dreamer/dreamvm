@@ -1,6 +1,6 @@
 # 0004: Identity types live once
 
-Status: Accepted
+Status: Accepted (representation details amended by ADR 0040)
 Date: 2026-05-26
 
 ## Context
@@ -24,25 +24,37 @@ DREAM-specific; the identity remains canonical in erly.
 ## Decision
 
 Identity types are canonical in `erly-symbols`. DREAM **wraps**
-them in `dreamvm-term` for in-VM packing but **does not fork** them:
+them in `dreamvm-term` for in-VM packing but **does not fork** them. ADR 0040
+refines the representation rule for pid, port, and reference provenance: their
+private DREAM wrappers may distinguish Internal storage from a complete
+External canonical value, but they must always project the same canonical
+`erly-symbols` identity at a portable boundary.
+
+The wrappers therefore have these responsibilities:
 
 - `dreamvm_term::AtomIndex` wraps `erly_symbols::Atom`. The wrapper
   carries the process-wide registry index used by immediate atom terms;
   the wrapped value is the canonical identity. Per-VM atom tables enforce
   admission and limits without assigning a second index.
-- `dreamvm_term::Pid` wraps `erly_symbols::Pid` similarly.
-- `dreamvm_term::Ref`, `dreamvm_term::Port`, `dreamvm_term::NodeName`
-  follow the same shape.
+- `dreamvm_term::Pid`, `dreamvm_term::Ref`, and `dreamvm_term::Port` preserve
+  DREAM's private Internal/External storage provenance and project
+  `erly_symbols::Pid`, `Ref`, and `Port` as the canonical portable values.
+- `dreamvm_term::NodeName` wraps the canonical erly node-name value without
+  gaining identity provenance of its own.
 
-The wrapper types implement `From<erly_symbols::X>` and `Into<...>`
-for the lossless directions. A `dreamvm_term::AtomIndex` is always
-convertible to `erly_symbols::Atom`; creating the compact reverse
-direction requires interning the canonical atom in the process registry.
+The wrapper types provide explicit lossless canonical projection. A
+`dreamvm_term::AtomIndex` is always convertible to `erly_symbols::Atom`;
+creating the compact reverse direction requires interning the canonical atom
+in the process registry. A context-free canonical pid, port, or reference
+becomes External. Only an explicit VM-bound classifier may recognize an exact
+current canonical value as Internal, as ADR 0040 specifies.
 
-Identity comparisons are delegated to the canonical type. Two
+Identity comparisons have canonical-value semantics. Two
 `dreamvm_term::AtomIndex` values are equal if their wrapped
-`erly_symbols::Atom` values are equal. The in-VM packing is for
-storage / dispatch efficiency; it is not the identity.
+`erly_symbols::Atom` values are equal. Internal and External pid, port, and
+reference values compare as their resolved canonical identities; provenance is
+never an additional equality, ordering, or hash field. The in-VM packing and
+provenance are for storage and dispatch; neither is a second identity.
 
 Forking is rejected. A new identity type (a DREAM-specific
 "compact atom," a "scheduler-local pid") is **not** the right move
@@ -53,9 +65,9 @@ If DREAM needs a new identity primitive, it goes upstream to
 
 ## Consequences
 
-- Conversion between erly crates and DREAM crates is zero-cost on
-  the lossless direction; the wrapper is `#[repr(transparent)]`
-  where the layouts match.
+- Canonical projection is lossless. Wrappers may be `#[repr(transparent)]`
+  where layouts match, but pid, port, and reference provenance may require a
+  private non-transparent representation under ADR 0040.
 - Identity types are defined in one place; the dist protocol
   encoder, the loader, the interpreter, and the BIF surface all
   see the same `erly_symbols::Atom` underneath.

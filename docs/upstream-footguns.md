@@ -9,6 +9,41 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## Mutable local identity and ordered collections
+
+### Starting distribution can invalidate retained pid key order
+
+- **Audit:** does an internal pid's order relative to retained External pids
+  stay cached in a flat map, tree, registry, or range index while
+  `net_kernel:start` or `net_kernel:stop` changes the internal pid's resolved
+  node name?
+- **What bit us:** OTP internal pids follow mutable `erts_this_node`. A
+  pinned-OTP probe built a two-key flat map and ETS `ordered_set` while a local
+  `nonode@nohost` pid sorted after a retained external `mnode` pid, then started
+  distribution as `anode`, reversing the live comparison. The flat map kept
+  its old `maps:to_list/1` order and both lookups worked, but rebuilding those
+  same pairs produced a map unequal to the original. The `ordered_set` kept its
+  old traversal order; lookup of the internal key worked, while lookup of the
+  still-enumerated external key returned `[]`.
+- **DREAM behavior:** ADR 0040 requires differential probes before choosing an
+  implementation policy. Default behavior must match the pinned OTP result;
+  do not silently repair ordered collections and call it parity. Any deliberate
+  resilience divergence needs an explicit compatibility decision.
+- **Related activation rule:** OTP `setnode_2` raises creations below `4` and
+  increments past every referenced external `(node, creation)`. That prevents
+  activation from changing equality as well as order. DREAM must hold the same
+  live external-node lease across pid, port, reference, and fun-creator
+  carriers as well as live distribution peer/node entries.
+- **Mitigation and proof:** pin flat-map lookup/enumeration/rebuild equality,
+  ETS `ordered_set` lookup/traversal, registry and Mnesia effects, repeated
+  creation collisions, and last-carrier release before selecting a DREAM data
+  structure. Keep known-source cross-VM values External even on an exact
+  visible match.
+- **Upstream status:** [reduced for reporting](upstream-issues.md#otp-internal-identity-ordered-collections).
+- **Authority:** pinned OTP 29.0.1 probes; `erl_term.h` internal/external
+  identity representation; `utils.c::erts_cmp_compound`;
+  `dist.c::setnode_2`; and `erl_node_tables.c::erts_set_this_node`.
+
 ## Native APIs with status and output values
 
 ### `ResourceArc::new` has no supported initialization behavior

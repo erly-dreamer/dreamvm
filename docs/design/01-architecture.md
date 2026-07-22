@@ -82,6 +82,13 @@ generation-aware representation. Public messaging and process APIs convert at
 the ownership boundary rather than inventing application-specific identity
 types.
 
+[ADR 0040](../decisions/0040-internal-external-identity-provenance.md) records
+the planned cross-crate representation contract for pids, ports, and
+references: a VM-lifetime domain distinguishes internally minted values from
+external canonical values without adding a second identity or changing BEAM
+Eq/Ord/Hash. The migration is not implemented yet; the crate scopes continue
+to describe the shipped transparent wrappers and heuristic codec boundaries.
+
 `dreamvm-term` owns the VM's internal term representation. `dreamvm-nif`
 provides the Rust authoring codec: borrowed `TermRef` values for decoding,
 `OwnedTerm` for detached arbitrary terms, and typed `Encode` and `Decode`
