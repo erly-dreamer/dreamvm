@@ -1195,6 +1195,21 @@ enum CopyFrame {
 /// `copy_struct` and the pre-arena `Clone` contract. Immutable HAMT nodes and
 /// the Arc-backed interiors of leaf payloads retain their existing sharing.
 fn copy_tree_word(root: u64) -> u64 {
+    match root & TAG_MASK {
+        TAG_BOXED => {
+            // SAFETY: `root` is borrowed from a live term for this copy.
+            let payload = unsafe { boxed_ref(root) };
+            if !matches!(
+                payload,
+                Boxed::Tuple(_) | Boxed::Map(_) | Boxed::Fun(_) | Boxed::NativeRecord(_)
+            ) {
+                return boxed_alloc(clone_leaf(payload));
+            }
+        }
+        TAG_CONS => {}
+        _ => return root,
+    }
+
     let mut work = CopyWorklist::new();
     let mut results = CopyResults::new();
     work.push(CopyFrame::Visit(root));
