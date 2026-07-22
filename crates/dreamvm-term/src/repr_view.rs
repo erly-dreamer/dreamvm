@@ -344,34 +344,75 @@ impl Term {
     /// are sized as their local counterparts because this layer has no node
     /// context.
     pub fn heap_word_size(&self) -> u64 {
-        let children = match self.view() {
-            ReprView::Fun(f) => f.env.iter().map(Term::heap_word_size).sum(),
-            ReprView::Tuple(elems) => elems.iter().map(Term::heap_word_size).sum(),
-            ReprView::Cons(head, tail) => head.heap_word_size() + tail.heap_word_size(),
-            ReprView::Map(sm) => sm
-                .as_slice()
-                .iter()
-                .map(|(key, value)| key.heap_word_size() + value.heap_word_size())
-                .sum(),
-            ReprView::HamtMap(hm) => hm
-                .iter()
-                .map(|(key, value)| key.heap_word_size() + value.heap_word_size())
-                .sum(),
-            ReprView::NativeRecord(rec) => rec
-                .fields
-                .iter()
-                .map(|(_, value)| value.heap_word_size())
-                .sum(),
-            _ => 0,
-        };
-        self.shallow_heap_word_size() + children
+        // OTP's `size_object` uses an explicit stack. Mirror that discipline so
+        // a valid deeply nested term cannot overflow the Rust call stack. Do
+        // not deduplicate addresses here: flat-size semantics count every
+        // occurrence, including two references to the same immutable subterm.
+        // Seed only children, not the root itself, so `Vec::new` remains
+        // allocation-free for the common leaf case.
+        let mut pending = Vec::new();
+        let mut total = self.shallow_heap_word_size();
+        push_heap_word_children(self, &mut pending);
+
+        while let Some(term) = pending.pop() {
+            total += term.shallow_heap_word_size();
+            push_heap_word_children(term, &mut pending);
+        }
+
+        total
+    }
+}
+
+/// Add every structural child of `term` to the flat-size worklist.
+///
+/// Order is immaterial because sizing only sums words. Repeated references are
+/// intentionally pushed repeatedly: [`Term::heap_word_size`] models OTP's
+/// structural `flat_size`, not the distinct-allocation accounting performed by
+/// the moving collector.
+fn push_heap_word_children<'a>(term: &'a Term, pending: &mut Vec<&'a Term>) {
+    match term.view() {
+        ReprView::Fun(fun) => pending.extend(fun.env.iter()),
+        ReprView::Tuple(elements) => pending.extend(elements.iter()),
+        ReprView::Cons(head, tail) => {
+            pending.push(head);
+            pending.push(tail);
+        }
+        ReprView::Map(map) => {
+            for (key, value) in map {
+                pending.push(key);
+                pending.push(value);
+            }
+        }
+        ReprView::HamtMap(map) => {
+            for (key, value) in map {
+                pending.push(key);
+                pending.push(value);
+            }
+        }
+        ReprView::NativeRecord(record) => {
+            pending.extend(record.fields.iter().map(|(_, value)| value));
+        }
+        ReprView::Int(_)
+        | ReprView::BigInt(_)
+        | ReprView::Float(_)
+        | ReprView::Atom(_)
+        | ReprView::Ref(_)
+        | ReprView::Port(_)
+        | ReprView::Resource(_)
+        | ReprView::Pid(_)
+        | ReprView::Nil
+        | ReprView::Binary(_)
+        | ReprView::BitBinary(_)
+        | ReprView::NonValue
+        | ReprView::MatchContext(_) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AtomIndex;
+    use crate::{AtomIndex, FunClosure, FunKind, NativeRecord};
+    use std::mem::ManuallyDrop;
 
     fn atom(s: &str) -> Term {
         Term::from(AtomIndex::pack(s.parse().expect("valid atom"), 0, 0))
@@ -571,6 +612,119 @@ mod tests {
             2
         );
         assert_eq!(Term::binary(vec![1, 2, 3]).shallow_heap_word_size(), 3);
+    }
+
+    #[test]
+    fn heap_word_size_counts_repeated_subterm_occurrences() {
+        let child = Term::tuple(vec![Term::binary(vec![1, 2, 3])]);
+        let parent = Term::tuple(vec![child.clone(), child]);
+
+        // parent tuple: 3; each child tuple: 2; each child binary: 3.
+        // Flat size counts both child occurrences even when arena mode lets
+        // their boxed payloads share storage.
+        assert_eq!(parent.heap_word_size(), 3 + 2 * (2 + 3));
+    }
+
+    #[test]
+    fn heap_word_size_handles_deep_tuple_and_list_head_on_a_small_stack() {
+        const DEPTH: usize = 100_000;
+        std::thread::Builder::new()
+            .name("deep-flat-size".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let mut tuple = Term::int(0);
+                for _ in 0..DEPTH {
+                    tuple = Term::tuple(vec![tuple]);
+                }
+                // Destruction of deeply nested boxes is a separate hardening
+                // lane. Keep this fixture alive through thread exit so this
+                // test isolates the stack behavior of heap_word_size itself.
+                let tuple = ManuallyDrop::new(tuple);
+                assert_eq!(tuple.heap_word_size(), 2 * DEPTH as u64);
+
+                let mut list_head = Term::int(0);
+                for _ in 0..DEPTH {
+                    list_head = Term::cons(list_head, Term::nil());
+                }
+                let list_head = ManuallyDrop::new(list_head);
+                assert_eq!(list_head.heap_word_size(), 2 * DEPTH as u64);
+            })
+            .expect("spawn deep flat-size test thread")
+            .join()
+            .expect("deep flat-size test thread must not overflow its stack");
+    }
+
+    #[test]
+    fn heap_word_size_handles_deep_map_fun_and_record_values_on_a_small_stack() {
+        const DEPTH: usize = 10_000;
+        std::thread::Builder::new()
+            .name("deep-flat-size-composites".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let map_key = AtomIndex::pack("key".parse().expect("valid atom"), 0, 0);
+                let mut map = Term::int(0);
+                for _ in 0..DEPTH {
+                    map = Term::map_from_pairs(vec![(Term::from(map_key.clone()), map)]);
+                }
+                let map = ManuallyDrop::new(map);
+                assert_eq!(map.heap_word_size(), 6 * DEPTH as u64);
+
+                let module = AtomIndex::pack("module".parse().expect("valid atom"), 0, 0);
+                let function = AtomIndex::pack("function".parse().expect("valid atom"), 0, 0);
+                let mut fun = Term::int(0);
+                for _ in 0..DEPTH {
+                    fun = Term::fun(FunClosure {
+                        module: module.clone(),
+                        function: function.clone(),
+                        arity: 0,
+                        fun_label: 0,
+                        env: vec![fun],
+                        index: 0,
+                        old_uniq: 0,
+                        new_uniq: None,
+                        kind: FunKind::Local,
+                        creator: None,
+                    });
+                }
+                let fun = ManuallyDrop::new(fun);
+                assert_eq!(fun.heap_word_size(), 8 * DEPTH as u64);
+
+                let record_name = AtomIndex::pack("record".parse().expect("valid atom"), 0, 0);
+                let field_name = AtomIndex::pack("field".parse().expect("valid atom"), 0, 0);
+                let mut record = Term::int(0);
+                for _ in 0..DEPTH {
+                    record = Term::native_record(NativeRecord {
+                        module: module.clone(),
+                        name: record_name.clone(),
+                        is_exported: true,
+                        fields: vec![(field_name.clone(), record)],
+                    });
+                }
+                let record = ManuallyDrop::new(record);
+                assert_eq!(record.heap_word_size(), 3 * DEPTH as u64);
+            })
+            .expect("spawn composite flat-size test thread")
+            .join()
+            .expect("composite flat-size test thread must not overflow its stack");
+    }
+
+    #[test]
+    fn heap_word_size_counts_large_map_children() {
+        let pairs = (0..33)
+            .map(|key| {
+                let value = if key == 32 {
+                    Term::binary(vec![1, 2, 3])
+                } else {
+                    Term::int(key)
+                };
+                (Term::int(key), value)
+            })
+            .collect();
+        let map = Term::map_from_pairs(pairs);
+
+        assert!(matches!(map.view(), ReprView::HamtMap(_)));
+        // 33-entry flat-size map frame/key tuple: 70; one 3-byte heap binary: 3.
+        assert_eq!(map.heap_word_size(), 73);
     }
 
     #[test]
