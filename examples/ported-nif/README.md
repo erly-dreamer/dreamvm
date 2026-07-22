@@ -9,8 +9,11 @@ iteration, term inspection, a
 call-scoped mutable `NewBinary`, a custom codec, product and enum derives,
 semantic return and error variants, aliases, bad arguments, decode/body/encode
 panics, a nested direct-Term round trip, and normal/dirty timeslice
-observations). It also checks normal-process Env caller/liveness, remote-pid
-rejection, Latin-1 atom creation and existing-only lookup, atom text conversion,
+observations). The dirty path additionally covers call-scoped terms, binaries,
+references, a borrowed application decoder, atom-independent serde, fallible
+success/`BadArg` and raised term payloads, and panic containment. It also checks
+normal-process Env caller/liveness, remote-pid rejection, Latin-1 atom creation
+and existing-only lookup, atom text conversion,
 `error_tuple`, process lookup by direct pid or registered name, fresh call-scoped
 references, and OTP's serial-before-number local-pid ordering:
 
@@ -30,7 +33,8 @@ The lifecycle comparison also retains a resource term across module deletion,
 purge, and a fresh load: the term remains an opaque reference, the new exact
 resource type rejects it with `badarg`, and a newly allocated resource works.
 
-1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle.
+1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle,
+   meaning the trusted baseline whose observable result DREAM must match.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
 3. **The unchanged Rustler crate, built on DREAM** -- the same
@@ -98,7 +102,7 @@ The shim path and the hand-written port are different migration choices:
 | --- | --- | --- |
 | `#[rustler::nif]` and `rustler::init!` | Keep the Rustler declarations unchanged | Declare `#[bif]` functions and the wrapper's NIF interception |
 | `Binary`, `OwnedBinary`, primitives, `String`, `Vec`, tuples, and `BigInt` | Use the supported shim codecs | Use DREAM's `Decode`, `DecodeRef`, `Encode`, `Bytes`, and `BigInt` types |
-| `NewBinary` | Fill a normal-call mutable buffer, then consume it into `Binary` or `Term` | Return DREAM `Bytes`; the checked twin produces the same final binaries |
+| `NewBinary` | Fill a call-scoped mutable buffer, then consume it into `Binary` or `Term` | Return DREAM `Bytes`; the checked twin produces the same final binaries |
 | `Option`, tagged `Result`, `HashMap`, `RangeInclusive`, paths, `Truthy`, and `ErlOption` | Keep Rustler's ordinary value signatures and exact BEAM shapes | Use the corresponding DREAM codec types or spell the wire shape explicitly |
 | `Atom`, `atoms!`, `LocalPid`, and `Reference<'call>` | Use the supported shim types; ordinary and load-callback `Env::make_ref` create an environment-scoped reference wrapper | Use DREAM-native codec and ask `EnvOps` to mint from the live VM identity |
 | Custom `Encoder` / `Decoder` | Keep application codec implementations; normal NIF glue calls them through Rustler's traits | Use DREAM's codec traits or expose the equivalent native signature |
@@ -146,11 +150,16 @@ registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 environments. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
 supplies it through ordinary-call VM capability or a narrow load-callback mint.
 Dirty use remains loudly unavailable until that environment gains the same
-narrow reference allocator and a suitable arena. DREAM's `Atom` and `LocalPid`
+narrow reference allocator. Dirty calls already have a suitable worker-local
+arena. DREAM's `Atom` and `LocalPid`
 are `Clone`, not upstream `Copy`, because they own canonical identities.
 Retained `LocalPid` values also carry a lightweight originating-VM identity, so
 cross-VM encoding, liveness, and send are rejected rather than colliding.
-`NewBinary` is supported for normal
+Dirty signatures that visibly contain `LocalPid` are compile-gated until the
+worker owns the originating VM-domain capability. Aliases or custom codecs can
+hide that path from syntax validation; using it then fails loudly as
+`nif_panicked`.
+`NewBinary` is supported for normal and dirty
 calls: its mutable builder must be consumed into `Binary` or `Term`, and the
 corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
 the buffer and currently copies completed nonempty bytes when freezing;
@@ -232,12 +241,19 @@ An unchanged Rustler `DirtyCpu` or `DirtyIo` body ignores DREAM's synthesized
 token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`
 BIF may instead receive a `CancelToken` and check it at bounded intervals.
 Retrofitting cancellation into an unchanged Rustler body is not supported.
-The checked unchanged dirty bodies currently use infallible scalar/owned
-values. Every top-level dirty `Result`/`NifResult` is a loud D1 compile-time
-gate until the worker-local semantic codec arena exists. Recursive `Atom`
-arguments/results and direct Rustler `Error` returns are separately D2-gated
-until the dirty worker owns a live VM atom-admission capability. Scheduling
-such a NIF as `Normal` is the current migration. This is staged work, not a
-permanent compatibility decline.
+The unchanged dirty corpus also exercises a worker-local semantic codec arena:
+`Term`, `Binary`, `Reference`, a borrowed application decoder,
+atom-independent serde, fallible success/`BadArg`, raised atom-independent term
+payloads, and panic containment. DREAM detaches argv before worker handoff and
+detaches the selected completion before returning to the scheduler; no arena
+handle crosses a thread. Recursive `Atom` arguments/results and direct Rustler
+`Error` returns remain gated until the dirty worker owns a live VM
+atom-admission capability.
+An atom-naming error hidden inside `NifResult` currently fails loudly as
+`nif_panicked` rather than bypassing that gate. `Error::Term` has the same
+temporary boundary even for an atom-independent payload because its returned
+tuple itself needs the fixed `error` atom.
+Scheduling such a NIF as `Normal` is the current migration. This is staged
+work, not a permanent compatibility decline.
 Return an explicit `Exception` from a hand-written port for failures callers
 should handle; do not rely on panic text matching between runtimes.

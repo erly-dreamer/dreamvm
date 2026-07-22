@@ -1,5 +1,0 @@
-error: dirty Rustler Result/NifResult returns require DREAM's worker-local semantic codec arena; return an infallible scalar/owned value or use `schedule = "Normal"` for now
- --> tests/ui/nif/invalid_dirty_fallible.rs:4:31
-  |
-4 | fn dirty_fallible(value: i64) -> rustler::NifResult<i64> {
-  |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^

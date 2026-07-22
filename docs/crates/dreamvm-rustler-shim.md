@@ -46,6 +46,11 @@ Two crates, one substrate:
   operation is technically nameable through this ABI; only a DREAM-created
   dispatch call supplies real runtime authority. Other implementation types,
   code-server handles, and environment capability types are not re-exported.
+  Two generated-only seams are deliberately narrow: `OwnedTerm` transports
+  detached dirty argv, and `CaughtDispatch` marks a joined dirty-worker panic
+  as contained before the daemon hook runs. Neither is re-exported from
+  Rustler's author-visible root or `types` module, and neither is a stable
+  application API.
   Hiding `Term` and `EnvOps` themselves requires redesigning the registration
   ABI around an opaque trampoline rather than further facade pruning.
 
@@ -114,23 +119,26 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
   is absent under the safe-Rust policy.
-- `NewBinary<'call>` -- a mutable builder tied to one normal NIF call. Source
-  fills its slice and consumes it into `Binary<'call>` or `Term<'call>`; DREAM
+- `NewBinary<'call>` -- a mutable builder tied to one normal or dirty NIF
+  call. Source fills its slice and consumes it into `Binary<'call>` or
+  `Term<'call>`; DREAM
   freezes and roots immutable bytes only at that conversion boundary. A
   zero-length builder is valid. DREAM safely zero-initializes new storage and
   currently copies completed nonempty bytes into the immutable term
   representation, so portable source must initialize bytes and must not rely
-  on zero-copy or ERTS small-binary placement. Dirty terms remain outside the
-  call arena.
-- `Term<'call>` -- a public `Copy`, invariant handle into one safe normal-call
-  or initialization-callback arena, not a re-export of DREAM's owning term. `get_env`, same-call
+  on zero-copy or ERTS small-binary placement.
+- `Term<'call>` -- a public `Copy`, invariant handle into one safe normal-call,
+  dirty-worker, or initialization-callback arena, not a re-export of DREAM's
+  owning term. `get_env`, same-call
   `in_env`, `TermType` inspection, predicates, and safe list, tuple, map,
-  binary, and iodata helpers are supported. Every generated normal NIF routes
-  raw arguments through one live Env pole even when source omits `Env`; the
-  wrapper roots incoming terms, decodes through Rustler's traits, applies
-  semantic return conversion, and moves the selected root out after the brand
-  ends. Direct, `NifResult<Term>`, alias, and `Return::Term` paths are checked.
-  Dirty, cross-environment, and thread-transfer term shapes remain rejected.
+  binary, and iodata helpers are supported. Every generated NIF routes values
+  through one live Env pole even when source omits `Env`; normal wrappers root
+  raw arguments, while dirty wrappers move detached argv into the worker arena.
+  Both decode through Rustler's traits, apply semantic return conversion, and
+  move the selected root out after the brand ends. Direct,
+  `NifResult<Term>`, alias, and `Return::Term` paths are checked.
+  Cross-environment and application-created thread-transfer term shapes remain
+  rejected.
   `Term::to_binary` returns a fresh `OwnedBinary` containing the option-free,
   version-prefixed external term format. Decoding round-trips the same value;
   raw bytes are not cross-runtime canonical for large maps because OTP may
@@ -166,8 +174,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
   `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
   the env-free `Atom::from_name`.
-- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs match Rustler's
-  semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
+- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs and D1 dirty codecs
+  match Rustler's semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
   returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`
   raises the encoded payload; and `Term(Box<dyn Encoder>)` returns
   `{error, payload}`. `Return::{Term,Error}`, aliases, and the `OwnedBinary`
@@ -234,8 +242,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `rustler::serde` module and root `SerdeTerm` implement Rustler 0.37.4's
   complete high-level conversion table for normal calls, including borrowed
   strings/bytes, detailed errors, and exact wrapper panic behavior. Dirty
-  `SerdeTerm` remains loudly gated on D2 atom admission; direct initialization
-  conversion supports only shapes that do not require process atom authority.
+  `SerdeTerm` supports atom-independent shapes in the worker arena; shapes that
+  require atom creation/lookup remain loudly D2-gated. Direct initialization
+  conversion likewise supports only shapes that do not require process atom
+  authority.
   The version spellings are compatibility/minimum markers, not selectors for
   an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the
@@ -251,9 +261,14 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
   cancellable), so the dual run holds; native `#[bif]`s keep their own
   cancellation lever. Repeated `name` / `schedule` options use Rustler's
-  last-value-wins behavior. Infallible scalar/owned dirty results are supported;
-  every top-level dirty `Result`/`NifResult` remains loudly gated on the D1
-  worker-local semantic codec arena. Dirty `Atom` arguments/results and direct
+  last-value-wins behavior. The scheduler detaches argv, the worker rehydrates
+  one branded arena for Rustler `Decoder`/body/`NifReturnable`, and the result
+  or exception is detached before handoff back. This supports call-scoped
+  `Term`, `Binary`, `Reference`, borrowed/application codecs,
+  atom-independent serde, fallible success/`BadArg`, and atom-independent
+  raised term payloads. `NifResult` paths that name/encode atoms currently fail
+  loudly as `nif_panicked`; this includes `Error::Term`, whose return tuple
+  needs the fixed `error` atom. Dirty `Atom` arguments/results and direct
   Rustler `Error` returns are a separate D2 gate on an owned dirty VM
   atom-admission capability. This avoids bypassing the selected VM's atom quota
   with an environment-free canonical identity. After resolving overrides, the actual
@@ -282,8 +297,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Both take the canonical node from the live process table and draw from
   DREAM's node-wide counter shared with monitors and timers; the shim
   synthesizes neither. Rustler requires an `Env` for reference creation, not a
-  caller pid. Dirty calls still need both that narrow capability and a term
-  arena. Ordinary `Env::whereis_pid` also reuses the
+  caller pid. Dirty calls already have a worker-local arena but still need that
+  narrow minting capability. Ordinary `Env::whereis_pid` also reuses the
   existing node-global process registry, canonical-local-pid check, and live
   process observation. Direct local pids are returned without a liveness
   check; atoms resolve only live processes; missing/dead names, direct port
@@ -305,12 +320,16 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   follows OTP `enif_compare_pids`/`pid_common`: serial, process number, node
   atom, then creation. It is `Clone` rather than upstream's `Copy` because
   DREAM owns its canonical node atom and domain identity.
+  Dirty signatures that directly or recursively name `LocalPid` are
+  compile-gated until the worker owns that VM-domain capability. An alias or
+  application codec can hide the type from syntax validation; attempting its
+  codec path currently fails loudly as `nif_panicked`.
   For `schedule::consume_timeslice`, release OTP's
   `1..=100` clamp is applied, `40 * percent` reductions are charged, and the
-  post-charge yield state is returned. A dirty call constructs a no-op `Env`
-  inside the worker and returns `false`, matching
-  `erl_nif.c::enif_consume_timeslice`; dirty Env carries no term arena. Nothing
-  is stored in TLS or retained after the body returns. The documented term
+  post-charge yield state is returned. A dirty call constructs a no-op
+  timeslice capability inside its worker arena and returns `false`, matching
+  `erl_nif.c::enif_consume_timeslice`. Nothing is stored in TLS or retained
+  after the body returns. The documented term
   helpers consume this same arena. Process/atom operations invoked in a dirty
   or initialization environment fail loudly. Initialization nevertheless has
   a narrow canonical reference mint and private arena, so `make_ref` works
@@ -334,9 +353,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   trusted form may permanently admit atoms in decode order after the complete
   structural prefix validates. Admission stops at a semantic or atom-cap
   failure and otherwise survives a load veto or panic, while resource
-  registration remains transactional. Dirty calls fail loudly because they
-  have no term arena or VM decoder capability. VM-local `LOCAL_EXT` remains a
-  named core ETF gap for its block hash and compressed local-node encoding.
+  registration remains transactional. Dirty calls fail loudly because their
+  worker arena has no VM ETF decoder or atom-admission capability. VM-local
+  `LOCAL_EXT` remains a named core ETF gap for its block hash and compressed
+  local-node encoding.
   Resource payload recovery is separate: OTP's ordinary `NEWER_REFERENCE_EXT`
   path saves and looks up a weak magic-reference association. DREAM does not
   yet recover that payload after ETF decoding.

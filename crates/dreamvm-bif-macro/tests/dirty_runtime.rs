@@ -20,6 +20,7 @@ static NO_RUNTIME_ENTERED: AtomicBool = AtomicBool::new(false);
 static NO_RUNTIME_RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 static CANCEL_ENTERED: AtomicBool = AtomicBool::new(false);
 static CANCEL_OBSERVED: AtomicBool = AtomicBool::new(false);
+static PANIC_CONTAINMENT_OBSERVED: AtomicBool = AtomicBool::new(false);
 
 #[bif(
     module = "dirty_runtime_test",
@@ -99,6 +100,7 @@ fn cancellable_dirty(cancel: CancelToken) -> i64 {
     schedule = "dirty_io"
 )]
 fn panicking_dirty(_cancel: CancelToken) -> i64 {
+    PANIC_CONTAINMENT_OBSERVED.store(dreamvm_resources::in_caught_dispatch(), Ordering::SeqCst);
     panic!("injected dirty worker panic")
 }
 
@@ -333,6 +335,7 @@ fn no_runtime_fallback_saturation_becomes_system_limit() {
 
 #[test]
 fn no_runtime_worker_panic_becomes_rust_panic() {
+    PANIC_CONTAINMENT_OBSERVED.store(false, Ordering::SeqCst);
     dreamvm_resources::async_bif::set_current_pid(test_pid());
     let outcome = panicking_dirty_shim(&[]);
     dreamvm_resources::async_bif::clear_current_pid();
@@ -345,5 +348,9 @@ fn no_runtime_worker_panic_becomes_rust_panic() {
     assert_eq!(
         error.value.as_atom().map(|atom| atom.atom().as_str()),
         Some("rust_panic")
+    );
+    assert!(
+        PANIC_CONTAINMENT_OBSERVED.load(Ordering::SeqCst),
+        "the dirty worker must mark its joined panic as contained before the panic hook runs"
     );
 }

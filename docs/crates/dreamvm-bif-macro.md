@@ -246,8 +246,11 @@ reason.
 
 Registry shims do not themselves charge reductions. Their registry and
 dispatch layer owns accounting around the full call. A dirty worker reports a
-panic as `error:rust_panic`; a direct off-slot dirty call invokes the body
-synchronously like an ordinary Rust call.
+panic as `error:rust_panic`. The generated worker boundary marks that joined
+panic as contained before the daemon panic hook runs, so it does not write a
+fatal VM crash dump. An unmanaged-thread panic remains genuinely uncaught. A
+direct off-slot dirty call invokes the body synchronously like an ordinary Rust
+call.
 
 The cost expression language accepts `len(argN)`, `+`, `-`, `*`, `/`, and
 parentheses. Arguments are one-indexed. `len` counts list cells, binary bytes,

@@ -61,12 +61,18 @@ evidence attached to every Rustler row.
   `error_tuple` plus normal-call local-pid `send` are shipped. Portable ETF
   conversion is shipped for ordinary and initialization Envs; dirty
   term-producing operations, `LOCAL_EXT`, and other itemized verbs remain.
-- [ ] Support dirty NIF arguments and results that require call-scoped terms,
-  custom codecs, or term-producing `Env` operations without making scheduler
-  threads or VM state unsound. Every top-level dirty `Result`/`NifResult` is a
-  D1 worker-local semantic-codec-arena gate. Recursive dirty `Atom` values and
-  direct Rustler `Error` returns are a separate D2 owned VM atom-admission gate;
-  current certification covers infallible scalar/owned dirty bodies only.
+- [x] Ship D1 dirty semantic codecs: detach argv before scheduler handoff,
+  rehydrate one worker-local arena, and immediately detach the selected result
+  or exception. The unchanged-source differential covers `Term`, `Binary`,
+  `Reference`, a borrowed application codec, atom-independent serde,
+  fallible success/`BadArg`, raised atom-independent term payloads, and panic
+  containment.
+- [ ] Supply D2's owned dirty VM capabilities for atom admission and the
+  remaining term-producing `Env` operations. Recursive dirty `Atom` values,
+  direct Rustler `Error` returns, atom-dependent serde/codecs, resources, fresh
+  references, and process operations remain loudly gated. An atom-dependent
+  `NifResult`/erased payload path currently becomes `nif_panicked`; no
+  worker-local arena handle crosses a thread boundary.
 - [ ] Finish the representation-partial `Atom` and `LocalPid` contracts. The
   safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation

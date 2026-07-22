@@ -36,6 +36,11 @@ defmodule PortedNif do
     dirty_io_triple: 9,
     consume_full_timeslice: true,
     dirty_consume_full_timeslice: false,
+    dirty_semantic: {{:kept, [1, 2]}, "beam", 8, true},
+    dirty_semantic_badarg: {:error, :badarg},
+    dirty_semantic_raise: {:error, 77},
+    dirty_semantic_panic: {:error, :nif_panicked},
+    dirty_serde_text: "BEAM",
     scheduler_flags: {0, 1, 2},
     big_double: 24_691_357_802_469_135_780_246_913_578,
     subrange_sum: 90,
@@ -146,6 +151,10 @@ defmodule PortedNif do
     compressed = :erlang.term_to_binary(List.duplicate(:ok, 1_024), compressed: 9)
     <<131, 80, _::binary>> = compressed
     derived_map = Native.derived_map_echo(%{count: 2, label: "map", extra: :dropped})
+    dirty_ref = make_ref()
+
+    {dirty_term, dirty_binary, dirty_borrowed_len, dirty_returned_ref} =
+      Native.dirty_semantic({:kept, [1, 2]}, "beam", "borrowed", dirty_ref, 0)
 
     derived_struct =
       Native.derived_struct_echo(%PortedNif.DerivedStruct{count: 5, label: "struct"})
@@ -181,6 +190,21 @@ defmodule PortedNif do
       dirty_io_triple: Native.dirty_io_triple(3),
       consume_full_timeslice: Native.consume_full_timeslice(),
       dirty_consume_full_timeslice: Native.dirty_consume_full_timeslice(),
+      dirty_semantic:
+        {dirty_term, dirty_binary, dirty_borrowed_len, dirty_returned_ref == dirty_ref},
+      dirty_semantic_badarg:
+        capture_error(fn ->
+          Native.dirty_semantic(:ignored, <<>>, <<>>, dirty_ref, 1)
+        end),
+      dirty_semantic_raise:
+        capture_error(fn ->
+          Native.dirty_semantic(:ignored, <<>>, <<>>, dirty_ref, 2)
+        end),
+      dirty_semantic_panic:
+        capture_error(fn ->
+          Native.dirty_semantic(:ignored, <<>>, <<>>, dirty_ref, 3)
+        end),
+      dirty_serde_text: Native.dirty_serde_text("beam"),
       scheduler_flags: Native.scheduler_flags(),
       big_double: Native.big_double(12_345_678_901_234_567_890_123_456_789),
       subrange_sum: Native.subrange_sum(<<10, 20, 30, 40, 50>>, 1, 3),

@@ -52,6 +52,52 @@ fn heavy_sum(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
+struct DirtyBorrowed<'a>(&'a [u8]);
+
+impl<'a> rustler::Decoder<'a> for DirtyBorrowed<'a> {
+    fn decode(term: rustler::Term<'a>) -> rustler::NifResult<Self> {
+        let binary: rustler::Binary<'a> = term.decode()?;
+        Ok(Self(binary.as_slice()))
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_semantic_roundtrip<'a>(
+    env: rustler::Env<'a>,
+    term: rustler::Term<'a>,
+    binary: rustler::Binary<'a>,
+    borrowed: DirtyBorrowed<'a>,
+    reference: rustler::Reference<'a>,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    if binary.as_slice() != borrowed.0 {
+        return Err(rustler::Error::BadArg);
+    }
+    Ok(rustler::Encoder::encode(&(term, binary, reference), env))
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_semantic_raise(value: i64) -> rustler::NifResult<i64> {
+    Err(rustler::Error::RaiseTerm(Box::new(value)))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_semantic_panic(_value: i64) -> i64 {
+    panic!("dirty Rustler body panic")
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_semantic_atom_error() -> rustler::NifResult<i64> {
+    Err(rustler::Error::Atom("dirty_atom_needs_d2"))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_semantic_term_error() -> rustler::NifResult<i64> {
+    // Even an integer payload needs Rustler's fixed `error` tuple tag. That
+    // tag must be admitted by the selected VM on the scheduler; a canonical
+    // process-global identity is not a substitute for per-VM admission.
+    Err(rustler::Error::Term(Box::new(23_i64)))
+}
+
 // Rustler stores one final value for each repeated option. A final `Normal`
 // must remove the earlier dirty class (and therefore must not synthesize a
 // token), while semantic return conversion still applies.
@@ -148,6 +194,75 @@ fn dirty_nif_lowers_with_derived_metadata() {
     assert_eq!(HEAVY_SUM_NAME, "heavy_sum");
     // The synthesized token is NOT counted in the BEAM arity.
     assert_eq!(HEAVY_SUM_ARITY, 1);
+}
+
+#[test]
+fn dirty_semantic_codec_arena_rehydrates_borrowed_and_term_values_off_slot() {
+    use dreamvm_error::NativeOutcome;
+
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    let reference = dreamvm_term::Term::reference(dreamvm_term::Ref::new(
+        erly_symbols::Ref::new(node, 0, &[7, 8, 9]).expect("valid test reference"),
+    ));
+    let payload = dreamvm_term::Term::binary(vec![1, 2, 3, 4]);
+    let source = dreamvm_term::Term::int(42);
+    let NativeOutcome::Return(returned) = dirty_semantic_roundtrip_shim(&[
+        source.clone(),
+        payload.clone(),
+        payload.clone(),
+        reference.clone(),
+    ]) else {
+        panic!("dirty semantic call must return directly off-slot");
+    };
+    let fields = returned.as_tuple().expect("term/binary/reference tuple");
+    assert_eq!(fields, &[source, payload, reference]);
+
+    let NativeOutcome::Except(badarg) = dirty_semantic_roundtrip_shim(&[
+        dreamvm_term::Term::int(42),
+        dreamvm_term::Term::int(0),
+        dreamvm_term::Term::binary(vec![]),
+        dreamvm_term::Term::reference(dreamvm_term::Ref::new(
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[1])
+                .expect("valid test reference"),
+        )),
+    ]) else {
+        panic!("dirty decoder failure must become badarg");
+    };
+    assert_eq!(
+        badarg.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("badarg")
+    );
+
+    let NativeOutcome::Except(raised) = dirty_semantic_raise_shim(&[dreamvm_term::Term::int(19)])
+    else {
+        panic!("RaiseTerm must use Rustler's semantic exception path");
+    };
+    assert_eq!(raised.value.as_int(), Some(19));
+
+    let NativeOutcome::Except(panic) = dirty_semantic_panic_shim(&[dreamvm_term::Term::int(1)])
+    else {
+        panic!("dirty Rustler panics must be contained by the semantic boundary");
+    };
+    assert_eq!(
+        panic.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
+
+    let NativeOutcome::Except(atom_error) = dirty_semantic_atom_error_shim(&[]) else {
+        panic!("an atom-admitting dirty Error must fail loudly until D2");
+    };
+    assert_eq!(
+        atom_error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
+
+    let NativeOutcome::Except(term_error) = dirty_semantic_term_error_shim(&[]) else {
+        panic!("Error::Term must retain its fixed-tag D2 boundary");
+    };
+    assert_eq!(
+        term_error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("nif_panicked")
+    );
 }
 
 #[test]

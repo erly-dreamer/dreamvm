@@ -32,6 +32,11 @@ defmodule PortedNif.Native do
   def dirty_io_triple(_n), do: :erlang.nif_error(:nif_not_loaded)
   def consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
   def dirty_consume_full_timeslice(), do: :erlang.nif_error(:nif_not_loaded)
+
+  def dirty_semantic(_term, _binary, _borrowed, _reference, _mode),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def dirty_serde_text(_value), do: :erlang.nif_error(:nif_not_loaded)
   def scheduler_flags(), do: :erlang.nif_error(:nif_not_loaded)
   def init_report(), do: :erlang.nif_error(:nif_not_loaded)
   def scheduler_thread_normal(), do: :erlang.nif_error(:nif_not_loaded)

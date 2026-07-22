@@ -378,12 +378,13 @@ do not expose the visited sequence as a portable protocol.
 
 DREAM takes an eager snapshot of the pairs when constructing the iterator, so
 construction takes O(map size) time and storage. The iterator and every term it
-yields remain tied to the normal NIF call and cannot cross threads. Keep large
-walks bounded or cooperate with the scheduler through `consume_timeslice`.
+yields remain tied to that normal or dirty call's arena and cannot cross
+threads. Keep large normal-call walks bounded or cooperate with the scheduler
+through `consume_timeslice`; schedule genuinely blocking work as dirty.
 
 ### Build a binary during one call
 
-Use `NewBinary` when a normal NIF knows the final byte length and wants a
+Use `NewBinary` when a NIF knows the final byte length and wants a
 mutable buffer tied to that call. Fill it, then consume it into `Binary` or
 `Term` before returning:
 
@@ -412,9 +413,8 @@ The checked example returns two filled binaries and one valid empty binary:
 The borrow and builder cannot outlive the NIF call or cross to another thread.
 `NewBinary` is not an encoder, decoder, resizable buffer, or replacement for
 `OwnedBinary`; consuming conversion is what makes its bytes visible as a BEAM
-term. A zero-length builder is valid. DREAM does not yet support `NewBinary`
-inside a dirty NIF: dirty environments have no call-scoped term arena, so
-`NewBinary::new` fails loudly there instead of claiming compatibility.
+term. A zero-length builder is valid. The same builder works in a dirty NIF's
+worker-local arena; its handle still cannot escape that call.
 
 Initialize every byte before converting it. Rustler leaves new storage
 unspecified. DREAM zero-initializes it for safe access, but that is not a
@@ -517,19 +517,22 @@ The current subset includes:
 - primitive, string, vector/list, tuple, `Option`, tagged `Result`, `HashMap`,
   inclusive range, path, truthiness, Erlang-style option, big-integer, binary,
   atom, local-pid, and reference arguments and returns;
-- normal-call `NewBinary` builders consumed into `Binary` or `Term`;
-- normal-call, double-ended `MapIterator` traversal with unspecified pair
-  order;
-- normal-call conversion through Rustler's `Decoder` and `Encoder`, including
-  application-defined codecs like `UserId` above;
+- normal- and dirty-call `NewBinary` builders consumed into `Binary` or `Term`;
+- normal- and dirty-call, double-ended `MapIterator` traversal with
+  unspecified pair order;
+- normal- and dirty-call conversion through Rustler's `Decoder` and `Encoder`,
+  including application-defined codecs like `UserId` above, subject to the
+  dirty VM-capability boundary below;
 - all five product derives and `NifUnitEnum`, `NifTaggedEnum`, and
   `NifUntaggedEnum`, with directional selection and generic/lifetime bounds;
-- a copyable, call-scoped `Term<'call>` for normal-NIF arguments and semantic
-  returns, including `get_env`, same-call `in_env`, `TermType` inspection, and
-  safe list, tuple, map, binary, and iodata helpers;
+- a copyable, call-scoped `Term<'call>` for normal/dirty NIF arguments and
+  semantic returns, including `get_env`, same-call `in_env`, `TermType`
+  inspection, and safe list, tuple, map, binary, and iodata helpers;
 - `NifResult<T>`, all five `Error` variants, `Return<'call>`, and the
-  owned-binary special return; decode, body, and encode panics raise
-  `nif_panicked`;
+  owned-binary special return in normal calls; dirty calls support `BadArg` and
+  atom-independent raised term payloads, while `Error::Term` and other
+  atom-admitting paths remain gated;
+  decode, body, and encode panics raise `nif_panicked`;
 - safe Rustler root and `types` aliases/module paths for the shipped surface,
   including `env::Env`, `error::Error`, `return::Return`, and feature-enabled
   `types::BigInt`; the historical empty `derive` Cargo feature is accepted;
@@ -631,9 +634,10 @@ unsafe fn decode_trusted<'a>(
 
 Trusted atom admission is permanent, including when it occurs in a module
 load callback that later vetoes or panics. Both methods work in ordinary NIFs
-and Rustler's optional load callback; dirty NIFs have no term arena and reject
-them. The NIF API rejects compressed ETF even when the compressed tag is
-nested. DREAM currently supports portable ETF here, not OTP's same-VM
+and Rustler's optional load callback. Dirty NIFs have a term arena but no VM
+ETF decoder or atom-admission capability, so they reject these operations. The
+NIF API rejects compressed ETF even when the compressed tag is nested. DREAM
+currently supports portable ETF here, not OTP's same-VM
 `LOCAL_EXT` encoding or local resource magic-reference recovery.
 
 Choose the hash by purpose. `term.hash_phash2()` is the portable
@@ -688,6 +692,13 @@ VM's process table or registries. A later call in the same VM can encode, test,
 or send to it. A call in another in-process DREAM VM treats it as foreign:
 liveness is false, send returns `SendError`, and encoding fails loudly instead
 of letting colliding `nonode@nohost` pid bits address the wrong process.
+
+Dirty signatures that directly or recursively name `LocalPid` are currently
+compile-gated because a worker-local arena does not supply the selected VM's
+local-pid domain. A type alias or application codec can hide that type from the
+attribute's syntax check; if its codec asks for the missing domain at runtime,
+the call fails loudly as `error:nif_panicked`. Schedule that NIF as `Normal`
+until the dirty worker receives the owned domain capability.
 
 These process operations require an ordinary NIF call. A dirty NIF and a
 module load callback have no ordinary caller capability; invoking `pid`, atom
@@ -777,13 +788,13 @@ the underlying term, converted to and from `Term<'a>`, and returned normally.
 The lifetime says that the Rust handle belongs to this environment; the BEAM value
 returned to the caller remains an ordinary reference after the Rust handle is
 gone. Rustler's operation requires an `Env`, not a caller pid. DREAM currently
-wires reference minting and the needed term arena for ordinary calls and module
-load callbacks. The load callback receives a narrow VM reference mint rather
+wires reference minting for ordinary calls and module load callbacks. Dirty
+calls can decode and return an existing reference in their worker-local arena,
+but cannot mint a fresh one. The load callback receives a narrow VM reference mint rather
 than a fabricated process or atom capability. The reference and its Rust term
 handle remain inside the callback's private arena; the callback returns only a
 boolean, and the lifetime prevents the handle from escaping. Dirty NIFs still
-reject `make_ref` loudly because they need both that narrow capability and a
-term arena.
+reject `make_ref` loudly because they lack that narrow VM capability.
 
 ### Know the current Rustler limits
 
@@ -798,37 +809,52 @@ the enum directly; `#[nif(schedule = "...")]` still uses Rustler's string
 attribute spelling.
 
 This is a bounded call-scoped arena, scheduling, atom, ETF, process, and
-normal-resource capability, not general `Env` support. `NewBinary`,
-`MapIterator`, `whereis_pid`, and normal-call `ResourceArc` codecs work through
-the ordinary arena. `make_ref` and portable `binary_to_term` also work in the
-private initialization arena. Resource callbacks, monitors, binaries, dirty
-resource values, and the remaining `Env` verbs are unfinished compatibility work; a
+normal-resource capability, not general `Env` support. `NewBinary` and
+`MapIterator` work through normal and dirty call arenas; `whereis_pid` and
+`ResourceArc` remain normal-call capabilities. `make_ref` and portable
+`binary_to_term` also work in the private initialization arena. Resource
+callbacks, monitors, resource-backed binaries, dirty resource values, and the
+remaining `Env` verbs are unfinished compatibility work; a
 crate that uses those paths currently needs a DREAM-native port. Load-callback
 resource allocation is different: upstream defines no supported behavior for
 it, so DREAM deliberately vetoes its load callback instead of treating
 allocation there as a future compatibility feature.
 Hand-written `Encoder` and `Decoder` implementations and all eight derives
-above are supported for normal NIF signatures.
+above are supported in normal NIFs. Dirty calls support the same semantic codec
+path when the chosen codec does not require atom admission or resources.
 
-`Term<'call>` is a small copyable handle, not an owned Rust value. DREAM roots
-each incoming direct term for the normal call and moves the selected returned
-root out after the body finishes. The lifetime checker prevents the handle,
-its `Env`, or a borrow from escaping the call. DREAM also keeps these handles
-off other threads, so source that sends a Rustler `Term` through scoped threads
-needs a DREAM-native owned-value design instead.
+`Term<'call>` is a small copyable handle, not an owned Rust value. For a dirty
+call DREAM detaches argv on the scheduler, sends only owned storage to the
+worker, and rehydrates every argument in one fresh arena there. The selected
+result or exception is detached before the worker hands it back. The lifetime
+checker prevents the handle, its `Env`, or a borrow from escaping that arena;
+source that itself sends a Rustler `Term` through another thread still needs a
+DREAM-native owned-value design.
 
-Normal NIFs use one live call arena even when the source does not name an
-`Env`. Every argument decodes through Rustler's `Decoder`; the return is then
-handled by Rustler's semantic return contract. This means a type alias for
+Normal and dirty NIFs each use one live call arena even when the source does
+not name an `Env`. Every argument decodes through Rustler's `Decoder`; the
+return is then handled by Rustler's semantic return contract. This means a type alias for
 `NifResult<Term<'_>>` behaves like its resolved type, `Error::Term(payload)`
 returns `{:error, payload}`, `Error::RaiseTerm(payload)` raises that payload,
 and `Return::Term` selects an already-rooted term. Invalid Rustler atom names
 and panics during decode, the body, or encode all become `error:nif_panicked`
 at the same boundary as stock Rustler.
 
-Dirty term calls, cross-environment `in_env`, raw C-handle operations, and
-general constructors remain unavailable. Incoming rooting clones DREAM's
-owning term before moving it into the arena. The normal production arena
+There is one important dirty-call limit inside that otherwise shared return
+fold. `BadArg` and atom-independent `Error::RaiseTerm` payloads work in the
+worker arena. `Error::Atom`, `Error::RaiseAtom`, `Error::Term` (whose returned
+tuple needs the fixed `error` atom), or a dynamic term payload encoder that asks
+`Env` to create or look up an atom still needs the dirty VM atom-admission
+capability. Today that attempt fails loudly as `error:nif_panicked`; use a
+normal NIF when that path is possible. A direct
+`Error` return and an explicit `Atom` in a dirty signature are compile-gated,
+but `NifResult<T>` and trait-object payloads can hide the runtime choice from
+the attribute macro.
+
+Cross-environment `in_env`, raw C-handle operations, and `Env` constructors
+that need unavailable VM capabilities remain unavailable. Incoming normal-call
+rooting clones DREAM's owning term before moving it into the arena; dirty argv
+is already detached and moves into the worker arena. The production arena
 shares compound backing; the safe fallback may rebuild a compound value, so
 treat this as value-preserving call scoping rather than an unconditional
 zero-copy promise.
@@ -879,6 +905,13 @@ An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion
 as it does on stock BEAM. A hand-written DREAM dirty BIF may instead accept and
 cooperatively check `CancelToken`.
+
+The safe ownership handoff has a setup cost. Immediate values are cheap, but a
+large compound argv term must be detached before the scheduler releases it and
+then rooted in the worker arena before Rustler decodes it. This is the right
+trade for work that genuinely belongs on a dirty scheduler; it does not make a
+short codec or small calculation a good dirty NIF. Keep short work normal and
+measure large payloads when handoff cost could be material.
 
 DREAM permanently declines these compatibility shapes:
 

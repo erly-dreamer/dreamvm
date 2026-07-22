@@ -294,6 +294,42 @@ fn dirty_consume_full_timeslice(env: rustler::Env<'_>) -> bool {
     rustler::schedule::consume_timeslice(env, 100)
 }
 
+// Dirty Rustler calls detach argv before leaving the scheduler, then restore
+// one ordinary codec arena on the worker. Keep this source conventional: it is
+// compiled unchanged by stock Rustler and by DREAM's compatibility shim.
+struct DirtyBorrowed<'a>(&'a [u8]);
+
+impl<'a> Decoder<'a> for DirtyBorrowed<'a> {
+    fn decode(term: rustler::Term<'a>) -> rustler::NifResult<Self> {
+        let binary: Binary<'a> = term.decode()?;
+        Ok(Self(binary.as_slice()))
+    }
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn dirty_semantic<'a>(
+    env: rustler::Env<'a>,
+    term: rustler::Term<'a>,
+    binary: Binary<'a>,
+    borrowed: DirtyBorrowed<'a>,
+    reference: Reference<'a>,
+    mode: u8,
+) -> rustler::NifResult<rustler::Term<'a>> {
+    match mode {
+        0 => Ok((term, binary, borrowed.0.len(), reference).encode(env)),
+        1 => Err(rustler::Error::BadArg),
+        2 => Err(rustler::Error::RaiseTerm(Box::new(77_i64))),
+        _ => panic!("dirty semantic panic"),
+    }
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn dirty_serde_text(
+    rustler::SerdeTerm(value): rustler::SerdeTerm<String>,
+) -> rustler::SerdeTerm<String> {
+    rustler::SerdeTerm(value.to_uppercase())
+}
+
 // Rustler exposes scheduler flags both at the crate root and through
 // `schedule`; their integer values are part of the upstream compatibility
 // surface even though `#[nif]` declarations spell the class as a string.

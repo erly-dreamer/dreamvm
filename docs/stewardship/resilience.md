@@ -48,9 +48,11 @@ the BIF, Rust-process, supervised-task, and resource-destruction boundaries:
 - a resource poisoned during mutation is unavailable to later callers; and
 - resource destruction cannot unwind through the collector or close path.
 
-Caught dispatch panics do not run the daemon's fatal-crash reporting path. A
-genuine uncaught panic still does. An abort cannot be contained, so host startup
-must reject an incompatible panic strategy where containment is promised.
+Caught dispatch panics, including a dirty BIF panic joined from its generated
+worker boundary, do not run the daemon's fatal-crash reporting path. A genuine
+uncaught worker or unmanaged-thread panic still does. An abort cannot be
+contained, so host startup must reject an incompatible panic strategy where
+containment is promised.
 
 Containment is not recovery from arbitrary unsafe code. A native component that
 violates memory safety can compromise the whole process.

@@ -1885,6 +1885,12 @@ fn build_dirty_shim_fn(
                 // cancels the token.
                 let __guard = ::dreamvm_resources::cancel::CancelOnDrop::new(__token);
                 let __work = move || {
+                    // The worker result is joined and translated below, so a
+                    // panic here is contained even though it happens after
+                    // registry dispatch returned. Mark that containment before
+                    // the panic hook runs; genuine unmanaged-thread panics do
+                    // not enter this generated boundary.
+                    let _caught_dispatch = ::dreamvm_resources::CaughtDispatch::new();
                     #worker_call
                         .map(|__term| ::dreamvm_term::OffHeapTerm::detach(&__term))
                         .map_err(::dreamvm_error::OffHeapException::detach)

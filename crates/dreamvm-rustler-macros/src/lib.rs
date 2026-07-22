@@ -308,13 +308,10 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
 
     let env_param = rustler_env_param(&user_fn)?;
     if schedule.is_dirty() {
-        validate_dirty_term_shape(&user_fn)?;
         validate_dirty_atom_shape(&user_fn)?;
+        validate_dirty_local_pid_shape(&user_fn)?;
         validate_dirty_resource_shape(&user_fn)?;
-
-        if let Some((env_pattern, env_type)) = &env_param {
-            lower_dirty_call_scoped_env(&mut user_fn, env_pattern, env_type);
-        }
+        lower_dirty_semantic_call(&mut user_fn, env_param.as_ref())?;
         // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
         // body contract adds a trailing `token: CancelToken`. Synthesize and
         // ignore it: ignoring the token reproduces stock-BEAM run-to-completion
@@ -390,50 +387,6 @@ fn is_rustler_env_type(ty: &Type) -> bool {
     )
 }
 
-fn is_direct_term_backed_type(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Path(path)
-            if path.qself.is_none()
-                && path.path.segments.last().is_some_and(|segment| {
-                    segment.ident == "Term" || segment.ident == "MapIterator"
-                })
-    )
-}
-
-fn type_contains_term_backing(ty: &Type) -> bool {
-    if is_direct_term_backed_type(ty) {
-        return true;
-    }
-    match ty {
-        Type::Array(array) => type_contains_term_backing(&array.elem),
-        Type::BareFn(function) => {
-            function
-                .inputs
-                .iter()
-                .any(|input| type_contains_term_backing(&input.ty))
-                || matches!(&function.output, ReturnType::Type(_, ty) if type_contains_term_backing(ty))
-        }
-        Type::Group(group) => type_contains_term_backing(&group.elem),
-        Type::Paren(paren) => type_contains_term_backing(&paren.elem),
-        Type::Path(path) => path.path.segments.iter().any(|segment| {
-            let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-                return false;
-            };
-            arguments.args.iter().any(|argument| match argument {
-                syn::GenericArgument::Type(ty) => type_contains_term_backing(ty),
-                syn::GenericArgument::AssocType(binding) => type_contains_term_backing(&binding.ty),
-                _ => false,
-            })
-        }),
-        Type::Ptr(pointer) => type_contains_term_backing(&pointer.elem),
-        Type::Reference(reference) => type_contains_term_backing(&reference.elem),
-        Type::Slice(slice) => type_contains_term_backing(&slice.elem),
-        Type::Tuple(tuple) => tuple.elems.iter().any(type_contains_term_backing),
-        _ => false,
-    }
-}
-
 fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
     match ty {
         Type::Array(array) => type_contains_named_path(&array.elem, names),
@@ -476,48 +429,16 @@ fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
     }
 }
 
-/// Keep call-scoped terms off dirty workers until a detached ownership design
-/// exists. Normal NIFs no longer need syntax classification: semantic codec
-/// bounds decide whether their complete signature is supported.
-fn validate_dirty_term_shape(user_fn: &ItemFn) -> syn::Result<()> {
-    for input in &user_fn.sig.inputs {
-        let FnArg::Typed(param) = input else {
-            continue;
-        };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        if type_contains_term_backing(&param.ty) {
-            return Err(syn::Error::new_spanned(
-                &param.ty,
-                "the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIFs",
-            ));
-        }
-    }
-    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_term_backing(ty)) {
-        return Err(syn::Error::new_spanned(
-            &user_fn.sig.output,
-            "the DREAM Rustler shim does not support call-scoped `Term`-backed values in dirty NIF returns",
-        ));
-    }
-    Ok(())
-}
-
 /// Keep Atom values on the normal call path until dirty work owns a live VM
 /// atom-admission capability. Canonical host identity alone cannot charge a
 /// particular VM's atom quota.
 fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
-    const SERDE_DIAGNOSTIC: &str = "dirty Rustler SerdeTerm arguments and returns require DREAM's owned dirty VM atom-admission capability; use `schedule = \"Normal\"` for now";
-
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
             continue;
         };
         if is_rustler_env_type(&param.ty) {
             continue;
-        }
-        if type_contains_named_path(&param.ty, &["SerdeTerm"]) {
-            return Err(syn::Error::new_spanned(&param.ty, SERDE_DIAGNOSTIC));
         }
         if type_contains_named_path(&param.ty, &["Atom"]) {
             return Err(syn::Error::new_spanned(
@@ -527,25 +448,38 @@ fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
         }
     }
 
-    if let ReturnType::Type(_, ty) = &user_fn.sig.output {
-        if type_contains_named_path(ty, &["SerdeTerm"]) {
-            return Err(syn::Error::new_spanned(
-                &user_fn.sig.output,
-                SERDE_DIAGNOSTIC,
-            ));
+    if let ReturnType::Type(_, ty) = &user_fn.sig.output
+        && (type_contains_named_path(ty, &["Atom"]) || is_rustler_error_type(ty))
+    {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig.output,
+            "dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
+        ));
+    }
+    Ok(())
+}
+
+/// Keep LocalPid values on the normal call path until a dirty worker owns the
+/// selected VM's local-pid domain. Visible pid bits alone cannot prove that a
+/// retained pid belongs to this VM.
+fn validate_dirty_local_pid_shape(user_fn: &ItemFn) -> syn::Result<()> {
+    const DIAGNOSTIC: &str = "dirty Rustler LocalPid arguments and returns require DREAM's owned dirty VM local-pid-domain capability; use `schedule = \"Normal\"` for now";
+
+    for input in &user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
         }
-        if is_top_level_result(ty) {
-            return Err(syn::Error::new_spanned(
-                &user_fn.sig.output,
-                "dirty Rustler Result/NifResult returns require DREAM's worker-local semantic codec arena; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
-            ));
+        if type_contains_named_path(&param.ty, &["LocalPid"]) {
+            return Err(syn::Error::new_spanned(&param.ty, DIAGNOSTIC));
         }
-        if type_contains_named_path(ty, &["Atom"]) || is_rustler_error_type(ty) {
-            return Err(syn::Error::new_spanned(
-                &user_fn.sig.output,
-                "dirty Rustler Atom/Error returns require DREAM's owned dirty VM atom-admission capability; return an infallible scalar/owned value or use `schedule = \"Normal\"` for now",
-            ));
-        }
+    }
+
+    if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_contains_named_path(ty, &["LocalPid"]))
+    {
+        return Err(syn::Error::new_spanned(&user_fn.sig.output, DIAGNOSTIC));
     }
     Ok(())
 }
@@ -672,6 +606,89 @@ fn lower_normal_semantic_call(
     Ok(())
 }
 
+/// Move one dirty Rustler call through owned scheduler-to-worker transport,
+/// then restore Rustler's ordinary codec semantics inside a worker-local arena.
+///
+/// The general `#[bif]` dirty adapter decodes each raw argv term to
+/// `OwnedTerm` on the scheduler. This wrapper receives those detached values
+/// on the worker, roots all of them in one fresh branded arena, runs Rustler's
+/// `Decoder`, unchanged body, and `NifReturnable` fold, and returns the one
+/// promoted raw term or exception. The outer dirty adapter immediately
+/// detaches that completion for the scheduler handoff.
+fn lower_dirty_semantic_call(
+    user_fn: &mut ItemFn,
+    env_param: Option<&(Pat, Type)>,
+) -> syn::Result<()> {
+    rebind_call_lifetimes(user_fn);
+    let original_body = user_fn.block.clone();
+    let original_output: Type = match &user_fn.sig.output {
+        ReturnType::Default => parse_quote! { () },
+        ReturnType::Type(_, ty) => (**ty).clone(),
+    };
+    let mut decode_bindings = Vec::new();
+    let mut transport_inputs = Punctuated::new();
+    let mut transport_names = Vec::new();
+    let mut raw_index = 0_usize;
+
+    for input in &user_fn.sig.inputs {
+        let FnArg::Typed(param) = input else {
+            continue;
+        };
+        if is_rustler_env_type(&param.ty) {
+            continue;
+        }
+        let binding_pattern = (*param.pat).clone();
+        let binding_type = (*param.ty).clone();
+        let transport_ident = Ident::new(&format!("__rustler_owned_arg_{raw_index}"), param.span());
+        let argument_index = syn::Index::from(raw_index);
+        raw_index += 1;
+        decode_bindings.push(quote_spanned! {param.span()=>
+            let #binding_pattern: #binding_type = match ::rustler::Decoder::decode(
+                __rustler_args[#argument_index],
+            ) {
+                ::core::result::Result::Ok(__rustler_decoded) => __rustler_decoded,
+                ::core::result::Result::Err(__rustler_error) => {
+                    return ::rustler::__private::NifReturnable::into_returned(
+                        __rustler_error,
+                        __rustler_call_env,
+                    );
+                }
+            };
+        });
+        transport_inputs.push(parse_quote! {
+            #transport_ident: ::rustler::__private::nif::OwnedTerm
+        });
+        transport_names.push(transport_ident);
+    }
+
+    let env_binding = env_param.map(|(pattern, _)| {
+        quote! { let #pattern = __rustler_call_env; }
+    });
+    user_fn.sig.inputs = transport_inputs;
+    *user_fn.block = parse_quote!({
+        ::rustler::__private::with_dirty_nif_call(
+            [#(#transport_names),*],
+            move |__rustler_call_env, __rustler_args| {
+                #env_binding
+                #(#decode_bindings)*
+                let __rustler_returned: #original_output =
+                    (move || -> #original_output #original_body)();
+                ::rustler::__private::NifReturnable::into_returned(
+                    __rustler_returned,
+                    __rustler_call_env,
+                )
+            },
+        )
+    });
+    user_fn.sig.output = parse_quote! {
+        -> ::core::result::Result<
+            ::rustler::__private::term::Term,
+            ::rustler::__private::error::Exception,
+        >
+    };
+    Ok(())
+}
+
 /// Rebind source-declared call lifetimes to the higher-ranked Env lifetime.
 ///
 /// Rustler authors commonly spell a term-preserving NIF as
@@ -718,17 +735,6 @@ impl VisitMut for CallLifetimeRebinder {
             visit_mut::visit_lifetime_mut(self, lifetime);
         }
     }
-}
-
-/// Remove Rustler's dirty context parameter from the worker signature and
-/// construct its no-op Env inside the worker rather than moving a process
-/// capability across threads.
-fn lower_dirty_call_scoped_env(user_fn: &mut ItemFn, env_pattern: &Pat, env_type: &Type) {
-    let body = user_fn.block.clone();
-    user_fn.sig.inputs = user_fn.sig.inputs.iter().skip(1).cloned().collect();
-    *user_fn.block = parse_quote!({
-        ::rustler::__private::with_dirty_env(move |#env_pattern: #env_type| #body)
-    });
 }
 
 /// Enforce Rustler 0.37's registration-name boundary.
@@ -810,16 +816,6 @@ fn is_rustler_error_type(ty: &Type) -> bool {
             .segments
             .first()
             .is_some_and(|segment| segment.ident == "rustler")
-}
-
-fn is_top_level_result(ty: &Type) -> bool {
-    let Type::Path(path) = ty else {
-        return false;
-    };
-    let Some(segment) = path.path.segments.last() else {
-        return false;
-    };
-    segment.ident == "Result" || segment.ident == "NifResult"
 }
 
 /// The module string carried by `init!`.

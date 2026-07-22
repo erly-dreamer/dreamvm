@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use dreamvm_native::__private::term::{MagicPayload, Ref as TermRef};
 use dreamvm_native::bif::register_nif_interception;
 use dreamvm_native::bif::{CancelToken, Exception, ReprView, Term, bif, bif_module};
-use dreamvm_native::codec::{BigInt, Bytes, IoData};
+use dreamvm_native::codec::{BigInt, Bytes, IoData, OwnedTerm};
 use dreamvm_native::env::EnvOps;
 use dreamvm_native::process::{Atom, Pid, Ref, atom};
 
@@ -27,6 +27,8 @@ register_nif_interception! {
         DIRTY_IO_TRIPLE_BIF,
         CONSUME_FULL_TIMESLICE_BIF,
         DIRTY_CONSUME_FULL_TIMESLICE_BIF,
+        DIRTY_SEMANTIC_BIF,
+        DIRTY_SERDE_TEXT_BIF,
         SCHEDULER_FLAGS_BIF,
         BIG_DOUBLE_BIF,
         SUBRANGE_SUM_BIF,
@@ -186,6 +188,32 @@ fn consume_full_timeslice(env: &mut dyn EnvOps) -> bool {
 #[bif(schedule = "dirty_cpu")]
 fn dirty_consume_full_timeslice(_token: CancelToken) -> bool {
     false
+}
+
+// Native twin of the unchanged Rustler source's dirty semantic-codec probe.
+// `OwnedTerm` is DREAM's explicit arbitrary-term transport across threads.
+#[bif(schedule = "dirty_cpu")]
+fn dirty_semantic(
+    term: OwnedTerm,
+    binary: Bytes,
+    borrowed: Bytes,
+    reference: Ref,
+    mode: u8,
+    _token: CancelToken,
+) -> Result<(OwnedTerm, Bytes, usize, Ref), Exception> {
+    match mode {
+        0 => Ok((term, binary, borrowed.as_slice().len(), reference)),
+        1 => Err(Exception::badarg()),
+        2 => Err(Exception::error(Term::int(77))),
+        // The Rustler twin's panic is contained as `nif_panicked`; spell that
+        // observable result directly in the independent native comparison.
+        _ => Err(Exception::error(Term::atom(atom("nif_panicked")))),
+    }
+}
+
+#[bif(schedule = "dirty_io")]
+fn dirty_serde_text(value: String, _token: CancelToken) -> String {
+    value.to_uppercase()
 }
 
 #[bif]

@@ -70,8 +70,8 @@ shapes that do not need atom creation or lookup, such as strings and numeric
 containers. That environment has a private term arena and reference mint, but
 deliberately no fabricated process or atom authority. Encoding `None`, unit,
 or named struct/enum shapes therefore remains unavailable there; use an
-ordinary NIF call when conversion needs to admit atom names. Dirty NIFs remain
-outside this surface because they have no term arena.
+ordinary NIF call when conversion needs to admit atom names. Dirty NIFs use the
+same atom-independent conversion subset inside their worker-local arena.
 
 ## Name structs the way Elixir names them
 
@@ -143,13 +143,15 @@ discarded non-finite encode does not by itself veto a callback that returns
 
 ## Know the current execution boundary
 
-Serde conversion is supported in ordinary Rustler-compatible NIFs. A dirty
-NIF with `SerdeTerm` is rejected at compile time because arbitrary Serde
-shapes can require VM atom admission; use `schedule = "Normal"` until DREAM's
-dirty worker owns that capability. The ordinary diagnostic recognizes direct
-`SerdeTerm` spellings. A type alias can hide that syntax from a procedural
-macro, but it still fails at the generated dirty decoder boundary rather than
-running with a weakened capability.
+Serde conversion is supported in ordinary and dirty Rustler-compatible NIFs.
+Dirty calls detach argv and run conversion in a worker-local term arena, so
+atom-independent shapes such as strings, numbers, binaries, and containers of
+those values work normally. Shapes that create or look up atoms still require
+a normal call: the dirty environment has no atom-admission capability and the
+attempt fails loudly at the NIF boundary rather than bypassing the VM's atom
+quota. This is a semantic property of the selected serde shape, so a procedural
+macro cannot classify every custom `Serialize` or `Deserialize`
+implementation from its type spelling.
 
 The direct `from_term` and `to_term` functions can also use the initialization
 `Env` passed to a Rustler load callback when the selected conversion does not

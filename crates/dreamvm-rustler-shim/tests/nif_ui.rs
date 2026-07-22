@@ -12,20 +12,18 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.pass("tests/ui/nif/term_normal.rs");
     tests.pass("tests/ui/nif/semantic_returns.rs");
     tests.pass("tests/ui/nif/ordinary_helpers.rs");
+    tests.pass("tests/ui/nif/dirty_semantic.rs");
+    #[cfg(feature = "serde")]
+    tests.pass("tests/ui/nif/dirty_serde.rs");
     tests.compile_fail("tests/ui/nif/invalid_control_name.rs");
     tests.compile_fail("tests/ui/nif/invalid_default_name.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_term.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_map_iterator.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_atom.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_nested_atom.rs");
-    #[cfg(feature = "serde")]
-    tests.compile_fail("tests/ui/nif/invalid_dirty_serde_term.rs");
-    #[cfg(feature = "serde")]
-    tests.compile_fail("tests/ui/nif/invalid_dirty_serde_term_alias.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_local_pid_arg.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_local_pid_result.rs");
     #[cfg(not(feature = "serde"))]
     tests.compile_fail("tests/ui/nif/invalid_feature_absent_serde_term.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_fallible.rs");
-    tests.compile_fail("tests/ui/nif/invalid_dirty_result_value.rs");
+    tests.compile_fail("tests/ui/nif/invalid_dirty_result_atom.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_resource_arc.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_resource_return.rs");
     tests.compile_fail("tests/ui/nif/invalid_dirty_qualified_error.rs");
