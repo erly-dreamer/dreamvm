@@ -29,6 +29,8 @@ adds the concepts and options needed to adapt it.
 
 ## Write BEAM-callable Rust
 
+- [Choose Rustler or DREAM-native](rustler-vs-native.md) when deciding between
+  portable Rustler source and DREAM's broader native SDK.
 - [Choose a native-function authoring path](../rust-interop/19-native-functions.md)
   for DREAM-native Rust or an existing Rustler crate.
 - [Write a DREAM-native extension](../../examples/native-extension/) when you

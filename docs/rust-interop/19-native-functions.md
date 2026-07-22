@@ -11,6 +11,10 @@ Elixir, or Gleam. Choose one of two authoring doors:
 Both doors compile the Rust crate into the application executable. DREAM does
 not dynamically load its `.so`.
 
+If you are deciding between the doors rather than implementing one already,
+start with [Rustler or DREAM-native?](../guides/rustler-vs-native.md) for the
+one-minute recommendation, side-by-side contracts, and migration steps.
+
 ## Start with the checked examples
 
 The [native-extension example](../../examples/native-extension/) is the
