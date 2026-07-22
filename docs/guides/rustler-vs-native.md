@@ -5,6 +5,12 @@ Rustler only when the same Rust source must also run on standard Erlang/OTP.
 The compatibility shim preserves that source portability, but exposes a
 narrower set of DREAM runtime features.
 
+Read next: [What DREAM-native gives you](#what-dream-native-gives-you) explains
+why it is the default for new DREAM code, while
+[Understand the guarantees and security boundary](#understand-the-guarantees-and-security-boundary)
+explains what those APIs can enforce and where process isolation is still
+required.
+
 Erlang, Elixir, or Gleam callers see ordinary module functions either way. The
 important difference is on the Rust side: DREAM-native types can distinguish
 temporary borrows from owned data, carry the identity of the VM they operate
@@ -45,7 +51,7 @@ use dreamvm_native::bif::{bif, bif_module};
 
 bif_module!("Elixir.PortedNif.Native");
 
-#[bif(cost = "len(arg1) / 16 + 1")]
+#[bif]
 fn checksum(binary: &[u8]) -> u64 {
     binary.iter().fold(0_u64, |sum, byte| {
         sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
@@ -53,9 +59,20 @@ fn checksum(binary: &[u8]) -> u64 {
 }
 ```
 
-The borrowed byte slice is valid only for this synchronous call. The `cost`
-expression charges work in proportion to the input length; it does not
-preempt the Rust body.
+The borrowed byte slice is valid only for this synchronous call. `cost` is
+optional: omitting it defaults to one reduction, so you do not need to invent a
+formula to get started.
+
+When input size is a useful measure of the work, the same function can opt into
+proportional accounting:
+
+```rust
+#[bif(cost = "len(arg1) / 16 + 1")]
+```
+
+That expression charges in proportion to the input length; it remains
+accounting, not preemption of the Rust body. A justified fixed charge can use a
+constant such as `#[bif(cost = 4)]` instead.
 
 ### Rustler source
 
@@ -86,7 +103,7 @@ Run `just ported-nif` from the DREAM repository root to build the stock Rustler
 library, the unchanged shimmed source, and the hand-written DREAM-native port
 against one result corpus.
 
-## Why DREAM-native is the default
+## What DREAM-native gives you
 
 DREAM-native lets Rust code state which runtime powers it needs instead of
 receiving one general compatibility context.
