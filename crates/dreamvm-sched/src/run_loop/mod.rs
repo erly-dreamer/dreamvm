@@ -1671,7 +1671,7 @@ impl Scheduler {
                     loaded_modules.iter().map(|dm| dm.name.clone()).collect()
                 };
             for dm in loaded_modules.drain(..) {
-                self.register_module(dm);
+                self.register_module_mirror(dm);
             }
             for name in deleted_modules.drain(..) {
                 if !reloaded.contains(&name) {

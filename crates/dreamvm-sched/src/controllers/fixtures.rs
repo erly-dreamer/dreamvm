@@ -232,6 +232,20 @@ fn preload_embedded_modules(
                 .map(|f| (f.name.atom().as_str(), f.arity))
                 .collect();
             export_registry.register_module_functions_str(mod_name, &functions);
+            let mut etf_entries = Vec::with_capacity(
+                module.metadata.exports.len() + module.imports.len(),
+            );
+            etf_entries.extend(module.metadata.exports.iter().map(|(function, arity)| {
+                (
+                    module.name.atom().clone(),
+                    function.atom().clone(),
+                    *arity,
+                )
+            }));
+            etf_entries.extend(module.imports.iter().map(|(m, function, arity)| {
+                (m.atom().clone(), function.atom().clone(), *arity)
+            }));
+            export_registry.commit_etf_entries(&etf_entries);
         }
         map.insert(name_idx, Arc::new(module));
     }

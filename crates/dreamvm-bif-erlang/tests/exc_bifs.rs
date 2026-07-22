@@ -389,10 +389,14 @@ fn local_fun(env: Vec<Term>) -> Term {
 }
 
 fn external_fun() -> Term {
+    external_fun_of_arity(2)
+}
+
+fn external_fun_of_arity(arity: u32) -> Term {
     Term::fun(dreamvm_term::FunClosure {
         module: mfa_atom_idx("lists"),
         function: mfa_atom_idx("map"),
-        arity: 2,
+        arity,
         fun_label: u32::MAX,
         env: vec![],
         index: 0,
@@ -460,6 +464,23 @@ fn fun_info_external_index_and_uniq_are_undefined() {
     // arity and module are defined for external funs too.
     assert_eq!(fun_info(&f, "arity"), int(2));
     assert_eq!(fun_info(&f, "module"), atom_term("lists"));
+}
+
+#[test]
+fn external_etf_arity_256_introspection_uses_callable_low_byte() {
+    let f = external_fun_of_arity(256);
+    assert_eq!(fun_info(&f, "arity"), int(0));
+
+    let result = (find_bif("fun_info_mfa", 1).func)(&[f]);
+    let dreamvm_error::NativeOutcome::Return(mfa) = result else {
+        panic!("fun_info_mfa/1 must return directly")
+    };
+    let ReprView::Tuple(parts) = mfa.view() else {
+        panic!("fun_info_mfa/1 must return an MFA tuple")
+    };
+    assert_eq!(parts[0], atom_term("lists"));
+    assert_eq!(parts[1], atom_term("map"));
+    assert_eq!(parts[2], int(0));
 }
 
 #[test]

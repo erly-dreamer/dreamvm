@@ -102,9 +102,16 @@ evidence attached to every Rustler row.
   source-exact methods, same-source oracle, and focused tests now cover exact
   prefix use, trailing bytes, safe/trusted atom admission, active
   `EXPORT_EXT`, malformed and nested-compressed input, load veto/panic effects,
-  and dirty rejection. Completion remains open on VM-local `LOCAL_EXT` and
-  OTP's loaded-import/staging export-entry lifecycle; those are explicit core
-  parity rows rather than a claim that the whole ETF family is complete.
+  and dirty rejection. The VM-local active/staged export-entry lifecycle is
+  complete: declared imports survive lowering/artifacts, trusted decodes stage
+  in wire order, successful flips (including `on_load` and delete) promote,
+  purge never does, entries are per VM and monotonic, and visibility remains
+  distinct from callability. Completion remains open only on VM-local
+  `LOCAL_EXT` within this row.
+  - [x] Preserve complete `ImpT` through lowering and relocatable schema 3.
+  - [x] Match active/staged `EXPORT_EXT` ordering and every successful
+    code-index promotion seam without coupling visibility to callability.
+  - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,

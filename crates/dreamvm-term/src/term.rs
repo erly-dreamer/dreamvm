@@ -309,10 +309,11 @@ pub struct FunClosure {
     pub module: AtomIndex,
     /// Compiler-generated function name (e.g. `'-make_adder/1-fun-0-'`).
     pub function: AtomIndex,
-    /// The number of arguments the fun accepts (does NOT include free vars).
+    /// The retained MFA arity (does NOT include free vars).
     ///
-    /// OTP: `fun_arity(funp)` in `beam_common.c:1630` -- the arity stored
-    /// in the `ErlFunThing` header, which equals the user-visible arity.
+    /// This equals the callable arity for local and well-formed external funs.
+    /// A malformed-but-accepted wide `EXPORT_EXT` retains its truncated `u32`
+    /// MFA here while [`Self::callable_arity`] exposes the low header byte.
     pub arity: u32,
     /// Entry label in the owning `DreamModule::label_offsets` table.
     ///
@@ -391,6 +392,23 @@ pub struct FunClosure {
     /// `erlang:make_fun/3`. ETF NEW_FUN_EXT encoding requires this pid, so a
     /// `None` creator means the fun cannot be faithfully encoded.
     pub creator: Option<Pid>,
+}
+
+impl FunClosure {
+    /// Return the arity carried by the callable fun header.
+    ///
+    /// A well-formed external fun has an arity in `0..=255`, so this normally
+    /// equals [`Self::arity`]. OTP's `EXPORT_EXT` decoder nevertheless accepts
+    /// a larger non-negative integer, retains its truncated `u32` value for
+    /// the MFA, and stores only its low byte in the callable fun header.
+    /// Local funs already carry the header arity directly.
+    #[inline]
+    pub fn callable_arity(&self) -> u32 {
+        match self.kind {
+            FunKind::Local => self.arity,
+            FunKind::External => u32::from(self.arity as u8),
+        }
+    }
 }
 
 /// A native-record instance (OTP 29 typed records, opcodes 186-191).

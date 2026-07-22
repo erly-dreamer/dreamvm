@@ -5617,11 +5617,18 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
             match server.ensure_loaded(&m, path, &AtomTableLowerer(atom_table), bif_resolver) {
-                Ok(_) => {
+                Ok(load_result) => {
                     // Mirror the freshly-loaded module into ctx.module_table and
                     // ctx.loaded_modules so same-slot dispatch resolves without
                     // waiting for the auto-load hook on the next slot.
                     let loaded = server.lookup_current(&m);
+                    if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
+                        && let (Some(dm), Some(lookup)) =
+                            (loaded.as_ref(), ctx.table.export_lookup())
+                    {
+                        let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
+                        lookup.commit_etf_export_entries(&entries);
+                    }
                     drop(server_guard);
                     if let Some(dm) = loaded
                         && let Err(error) = splice_and_track_loaded(ctx, dm)
@@ -5710,6 +5717,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             server.set_source_path(&m, resolved.filename);
             // Mirror into the dispatch table.
             let loaded = server.lookup_current(&m);
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
+                lookup.commit_etf_export_entries(&entries);
+            }
             drop(server_guard);
             if let Some(dm) = loaded {
                 splice_and_track_prevalidated(ctx, dm, &import_missing);
@@ -5778,8 +5789,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 let server = server_guard.as_deref_mut().unwrap();
                 let path = path_guard.as_deref().unwrap();
                 match server.ensure_loaded(m, path, &AtomTableLowerer(atom_table), bif_resolver) {
-                    Ok(_) => {
+                    Ok(load_result) => {
                         let loaded = server.lookup_current(m);
+                        if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
+                            && let (Some(dm), Some(lookup)) =
+                                (loaded.as_ref(), ctx.table.export_lookup())
+                        {
+                            let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
+                            lookup.commit_etf_export_entries(&entries);
+                        }
                         drop(server_guard);
                         if let Some(dm) = loaded
                             && let Err(error) = splice_and_track_loaded(ctx, dm)
@@ -6189,6 +6207,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
             let loaded = server.lookup_current(&module_atom_val);
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
+                lookup.commit_etf_export_entries(&entries);
+            }
             drop(server_guard);
             if let Some(dm) = loaded {
                 splice_and_track_prevalidated(ctx, dm, &import_missing);
@@ -6339,6 +6361,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 server.delete_current(&m),
                 dreamvm_code_server::DeleteResult::Deleted
             );
+            if result && let Some(lookup) = ctx.table.export_lookup() {
+                lookup.commit_etf_export_entries(&[]);
+            }
             drop(server_guard);
             // The module's current code is gone: drop it from the dispatch table
             // too, so the next external call misses and the auto-load hook
@@ -6500,6 +6525,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             server.set_loaded_filename(&m, recorded_filename);
             // Mirror into module_table snapshot so same-slot dispatch works.
             let loaded = server.lookup_current(&m);
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+                let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
+                lookup.commit_etf_export_entries(&entries);
+            }
             drop(server_guard);
             if let Some(dm) = loaded {
                 splice_and_track_prevalidated(ctx, dm, &import_missing);
@@ -6706,21 +6735,34 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 }
             }
 
-            // Stage 4: finish-time not_purged check.
+            // Stage 4: finish-time sticky/not_purged check.
             {
                 let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref().unwrap();
-                let np_errors: Vec<Term> = prepared
+                let release_errors: Vec<Term> = prepared
                     .iter()
-                    .filter(|(m, _, _)| server.has_old_code(m))
-                    .map(|(m, _, _)| {
+                    .filter_map(|(m, _, _)| {
+                        let sticky = server.is_flagged_sticky(m)
+                            && (server.is_loaded(m)
+                                || ctx.module_table.as_ref().is_some_and(|table| {
+                                    ctx.atom_table
+                                        .by_name(m.as_str())
+                                        .is_some_and(|index| table.contains_key(&index))
+                                }));
+                        let reason = if sticky {
+                            Some("sticky_directory")
+                        } else if !server.can_load(m) {
+                            Some("not_purged")
+                        } else {
+                            None
+                        }?;
                         let mod_t = Term::atom(m.clone());
-                        Term::tuple(vec![mod_t, atom("not_purged")])
+                        Some(Term::tuple(vec![mod_t, atom(reason)]))
                     })
                     .collect();
-                if !np_errors.is_empty() {
+                if !release_errors.is_empty() {
                     let mut err_list = Term::nil();
-                    for e in np_errors.into_iter().rev() {
+                    for e in release_errors.into_iter().rev() {
                         err_list = Term::cons(e, err_list);
                     }
                     return Some(Ok(tuple(vec![atom("error"), err_list])));
@@ -6737,26 +6779,66 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 }
             }
 
-            // Stage 5: commit. The stage-4 precheck is exhaustive in the
-            // single-scheduler flow, so every load must succeed; a
-            // NotPurged here is an invariant violation, not an operational
-            // error.
-            for ((m, dm, info), missing) in prepared.into_iter().zip(import_diagnostics) {
-                let server_arc = ctx.code_server.clone();
-                let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
-                let server = server_guard.as_deref_mut().unwrap();
-                let result = server.load_module(std::sync::Arc::new(dm), info);
-                debug_assert!(
-                    result != dreamvm_code_server::LoadResult::NotPurged,
-                    "atomic_load commit hit NotPurged after the stage-4 precheck"
-                );
-                // Mirror into the module_table snapshot so same-slot dispatch
-                // works (the load_binary arm does the same).
-                let loaded = server.lookup_current(&m);
-                drop(server_guard);
-                if let Some(dm) = loaded {
-                    splice_and_track_prevalidated(ctx, dm, &missing);
+            // Stage 5: commit under one final code-server guard. Recheck the
+            // release condition after every fallible preflight, then publish
+            // every generation before releasing the guard. This keeps the
+            // legacy interpreter path atomic even when a concurrent loader is
+            // present.
+            let atomic_etf_entries = prepared
+                .iter()
+                .flat_map(|(_, dm, _)| dispatch::runtime_code_loading::declared_etf_entries(dm))
+                .collect::<Vec<_>>();
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
+            let final_release_errors: Vec<Term> = prepared
+                .iter()
+                .filter_map(|(module, _, _)| {
+                    let sticky = server.is_flagged_sticky(module)
+                        && (server.is_loaded(module)
+                            || ctx.module_table.as_ref().is_some_and(|table| {
+                                ctx.atom_table
+                                    .by_name(module.as_str())
+                                    .is_some_and(|index| table.contains_key(&index))
+                            }));
+                    let reason = if sticky {
+                        Some("sticky_directory")
+                    } else if !server.can_load(module) {
+                        Some("not_purged")
+                    } else {
+                        None
+                    }?;
+                    Some(Term::tuple(vec![Term::atom(module.clone()), atom(reason)]))
+                })
+                .collect();
+            if !final_release_errors.is_empty() {
+                let mut err_list = Term::nil();
+                for error in final_release_errors.into_iter().rev() {
+                    err_list = Term::cons(error, err_list);
                 }
+                return Some(Ok(tuple(vec![atom("error"), err_list])));
+            }
+
+            let mut loaded_modules = Vec::with_capacity(prepared.len());
+            for ((m, dm, info), missing) in prepared.into_iter().zip(import_diagnostics) {
+                let result = server.load_module(std::sync::Arc::new(dm), info);
+                assert!(
+                    result != dreamvm_code_server::LoadResult::NotPurged,
+                    "atomic_load release invariant changed while holding the code-server lock"
+                );
+                let loaded = server.lookup_current(&m);
+                if let Some(dm) = loaded {
+                    loaded_modules.push((dm, missing));
+                }
+            }
+            if let Some(lookup) = ctx.table.export_lookup() {
+                lookup.commit_etf_export_entries(&atomic_etf_entries);
+            }
+            drop(server_guard);
+            // Mirror into the module_table snapshot only after the complete
+            // code-server batch and its single ETF-table flip are visible.
+            for (module, missing) in loaded_modules {
+                splice_and_track_prevalidated(ctx, module, &missing);
             }
             Some(Ok(atom("ok")))
         }
@@ -8169,12 +8251,20 @@ fn inline_load_module(
     atom_table: &dreamvm_atom_table::AtomTable,
     bif_resolver: &impl dreamvm_ir::BifResolver,
     module: &erly_symbols::Atom,
+    export_lookup: Option<&dyn dreamvm_bif_traits::ExportLookup>,
 ) -> Result<Option<Arc<DreamModule>>, ()> {
     dispatch_trace::trace_autoload_entry(module.as_str());
     match server.ensure_loaded(module, path, &AtomTableLowerer(atom_table), bif_resolver) {
-        Ok(_) => {
+        Ok(load_result) => {
             dispatch_trace::trace_autoload_exit(module.as_str(), "ok (inline)");
-            Ok(server.lookup_current(module))
+            let loaded = server.lookup_current(module);
+            if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
+                && let (Some(module), Some(lookup)) = (loaded.as_ref(), export_lookup)
+            {
+                let entries = dispatch::runtime_code_loading::declared_etf_entries(module);
+                lookup.commit_etf_export_entries(&entries);
+            }
+            Ok(loaded)
         }
         Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
             dispatch_trace::trace_autoload_exit(module.as_str(), "nofile (inline)");
@@ -9657,6 +9747,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
+                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -9741,6 +9832,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
+                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10165,6 +10257,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bif_table.as_ref(),
                                         closure.module.atom(),
+                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10255,6 +10348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bif_table.as_ref(),
                                         missing.atom(),
+                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10344,6 +10438,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
+                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10494,6 +10589,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     c.atom_table,
                                     bif_table.as_ref(),
                                     missing.atom(),
+                                    c.table.export_lookup().map(|lookup| lookup.as_ref()),
                                 ),
                                 _ => Ok(None),
                             }
@@ -48058,13 +48154,15 @@ mod tests {
     // already-loaded modules are silently skipped rather than counted as
     // errors.
     #[test]
-    fn dispatch_code_bif_ensure_modules_loaded_returns_ok_for_known_modules() {
-        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+    fn dispatch_code_bif_ensure_modules_loaded_success_promotes_staged_etf_entry() {
+        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
         use dreamvm_code_server::{CodePath, CodeServer};
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let export_registry = Arc::new(ExportRegistry::new());
+        process_table.set_export_lookup(export_registry.clone());
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = Pid::new(caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
@@ -48090,6 +48188,9 @@ mod tests {
         );
 
         process.x_regs[0] = list;
+        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"success").unwrap();
+        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(std::sync::Arc::clone(&code_server));
@@ -48111,6 +48212,7 @@ mod tests {
             matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "ensure_modules_loaded with known modules must return ok, got {term:?}"
         );
+        assert!(export_registry.is_etf_entry_active(&staged_module, &staged_function, 0));
     }
 
     // Error case: list contains a module not on the code path -> {error, [{ghost_module, nofile}]}.
@@ -48119,13 +48221,15 @@ mod tests {
     // ghost (non-existent) produces a `nofile` entry in the error list; the
     // return value is `{error, [{ghost_module, nofile}]}`.
     #[test]
-    fn dispatch_code_bif_ensure_modules_loaded_returns_error_for_unknown_module() {
-        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+    fn dispatch_code_bif_ensure_modules_loaded_partial_success_promotes_before_later_error() {
+        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
         use dreamvm_code_server::{CodePath, CodeServer};
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let export_registry = Arc::new(ExportRegistry::new());
+        process_table.set_export_lookup(export_registry.clone());
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = Pid::new(caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
@@ -48150,6 +48254,9 @@ mod tests {
         );
 
         process.x_regs[0] = list;
+        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"partial_success").unwrap();
+        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(std::sync::Arc::clone(&code_server));
@@ -48198,6 +48305,53 @@ mod tests {
             matches!(cell_t.view(), ReprView::Nil),
             "error list must have exactly one entry"
         );
+        assert!(
+            export_registry.is_etf_entry_active(&staged_module, &staged_function, 0),
+            "factorial's successful producer flip precedes the later nofile"
+        );
+    }
+
+    #[test]
+    fn dispatch_code_bif_ensure_modules_loaded_missing_only_keeps_etf_stub_staged() {
+        use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let export_registry = Arc::new(ExportRegistry::new());
+        process_table.set_export_lookup(export_registry.clone());
+        let caller_pid = Pid::new(process_table.spawn(SpawnOpts::default()));
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+        let code_server = Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        let missing = erly_symbols::Atom::from_utf8(b"ensure_many_only_missing").unwrap();
+        process.x_regs[0] = Term::cons(Term::atom(missing), Term::nil());
+        let staged_module = erly_symbols::Atom::from_utf8(b"ensure_many_staged").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"missing_only").unwrap();
+        export_registry.stage_etf_entries(&[(staged_module.clone(), staged_function.clone(), 0)]);
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(code_server);
+        ctx.code_path = Some(code_path);
+        ctx.init_args = Some(Arc::new(InitArgs::new()));
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "ensure_modules_loaded",
+            1,
+            &bif_resolver,
+        );
+
+        let Some(Ok(term)) = result else {
+            panic!("ensure_modules_loaded/1 missing-only result was {result:?}");
+        };
+        assert!(matches!(term.view(), ReprView::Tuple(parts) if
+            matches!(parts[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "error")));
+        assert!(!export_registry.is_etf_entry_active(&staged_module, &staged_function, 0));
     }
 
     // -----------------------------------------------------------------------

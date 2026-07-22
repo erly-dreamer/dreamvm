@@ -30,6 +30,12 @@ crates behind one small DREAM-facing API.
 - the module digest used by `beam_lib:md5/1` and `code:module_md5/1`;
 - OTP 29 native-record definitions from the `Recs` chunk.
 
+Lowering carries the complete ordered import table into the top-level
+`DreamModule::imports` field, including declared imports that no instruction
+currently reaches. Relocatable artifacts preserve that field so runtime
+linkage and ETF export-entry visibility do not depend on reflection metadata or
+on scanning lowered call sites.
+
 Atom operands use one-based wire indices while the public atom vector is
 zero-based. `ModuleRepr::atom_at` is the safe bridge between those conventions:
 index zero and out-of-range indices return `None`.

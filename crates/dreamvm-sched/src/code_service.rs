@@ -1006,6 +1006,15 @@ impl Scheduler {
             prepared.info.clone(),
             Some(prepared.source),
         );
+        if staged.is_ok() && prepared.info.on_load.is_some() {
+            // The first staging flip publishes complete ImpT/ExpT before the
+            // callback can run. Keep it in the producer critical section.
+            self.env
+                .modules
+                .read()
+                .unwrap()
+                .commit_etf_entries_for(&prepared.candidate);
+        }
         drop(server);
         let token = match staged {
             Ok(token) => token,
@@ -1124,16 +1133,25 @@ impl Scheduler {
                 }
             }
         }
-        if errors.len() != finish_error_start && !staged.is_empty() {
+        if errors.len() != finish_error_start {
             for (token, _, _) in staged {
                 let _ = server.abort_staged_module(token);
             }
         } else if !staged.is_empty() {
-            let mut modules = self.env.modules.write().unwrap();
+            // A ghost-only ensure has no normal producer to publish. It must
+            // not inherit explicit `finish_loading([])`'s code-index flip.
+            let mut committed = Vec::with_capacity(staged.len());
             for (token, module, candidate) in staged {
                 server
                     .commit_staged_module(token)
                     .expect("a batch-owned staged candidate remains current");
+                committed.push((module, candidate));
+            }
+            let mut modules = self.env.modules.write().unwrap();
+            modules.commit_etf_entries_for_modules(
+                committed.iter().map(|(_, candidate)| candidate.as_ref()),
+            );
+            for (module, candidate) in committed {
                 modules.register(candidate);
                 self.env.native_imports.record_module_reload(
                     module.as_str(),
@@ -1170,11 +1188,20 @@ impl Scheduler {
                 ));
                 return;
             }
-            let staged = self.env.code_server.lock().unwrap().stage_module(
+            let mut server = self.env.code_server.lock().unwrap();
+            let staged = server.stage_module(
                 Arc::clone(&candidate.candidate),
                 candidate.info.clone(),
                 Some(candidate.source),
             );
+            if staged.is_ok() {
+                self.env
+                    .modules
+                    .read()
+                    .unwrap()
+                    .commit_etf_entries_for(&candidate.candidate);
+            }
+            drop(server);
             match staged {
                 Ok(token) => {
                     self.start_code_operation_hook(
@@ -1238,15 +1265,39 @@ impl Scheduler {
             }
         }
         let mut server = self.env.code_server.lock().unwrap();
-        let mut modules = self.env.modules.write().unwrap();
-        for candidate in candidates {
-            let module = candidate.module.clone();
+        let mut final_errors = Vec::new();
+        for candidate in &candidates {
+            if server.is_sticky(&candidate.module) {
+                final_errors.push((candidate.module.clone(), "sticky_directory"));
+            } else if !server.can_load(&candidate.module) {
+                final_errors.push((candidate.module.clone(), "not_purged"));
+            }
+        }
+        if !final_errors.is_empty() {
+            drop(server);
+            self.finish_code_operation(code_reply(Ok(error_list(final_errors)), reductions));
+            return;
+        }
+        for candidate in &candidates {
             let result = server.load_module(
                 Arc::clone(&candidate.candidate),
-                candidate.info,
+                candidate.info.clone(),
             );
-            debug_assert_ne!(result, dreamvm_code_server::LoadResult::NotPurged);
-            server.set_loaded_filename(&candidate.module, candidate.source);
+            assert_ne!(
+                result,
+                dreamvm_code_server::LoadResult::NotPurged,
+                "atomic load changed after final can_load preflight while holding code-server lock"
+            );
+            server.set_loaded_filename(&candidate.module, candidate.source.clone());
+        }
+        let mut modules = self.env.modules.write().unwrap();
+        modules.commit_etf_entries_for_modules(
+            candidates
+                .iter()
+                .map(|candidate| candidate.candidate.as_ref()),
+        );
+        for candidate in candidates {
+            let module = candidate.module.clone();
             modules.register(candidate.candidate);
             self.env.native_imports.record_module_reload(
                 module.as_str(),

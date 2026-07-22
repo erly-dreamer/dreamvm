@@ -151,7 +151,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 2 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 3 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -160,7 +160,15 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-`NifStart` at a function body head and the live `NifStartBifIntercept` form
+The payload preserves the complete BEAM import table in declaration order as a
+top-level `DreamModule::imports` field. Imports are runtime linkage input, not
+reflection metadata: keeping them outside `ModuleMetadata` lets artifact
+binding reconstruct OTP export-entry visibility even when an import is never
+reached by a lowered instruction. Schema 3 added this field and rejects older
+payloads before atom admission.
+
+The schema-2 `NifStart` rule remains in schema 3: `NifStart` at a function body
+head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
 against the destination registry and reconstructs the intercept, using the

@@ -62,6 +62,22 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc failed for {name}");
 }
 
+fn export_ext_binary_literal(module: &str, function: &str, arity: u8) -> String {
+    let mut bytes = vec![131, 113, 119, module.len() as u8];
+    bytes.extend_from_slice(module.as_bytes());
+    bytes.extend_from_slice(&[119, function.len() as u8]);
+    bytes.extend_from_slice(function.as_bytes());
+    bytes.extend_from_slice(&[97, arity]);
+    format!(
+        "<<{}>>",
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
@@ -589,7 +605,7 @@ fn code_load_binary_atom_filename_round_trips_verbatim() {
 ///
 /// This exercises the two-version model round-trip from Erlang.
 #[test]
-fn code_soft_purge_and_check_old_code_lifecycle() {
+fn code_delete_promotes_staged_etf_entry_soft_purge_does_not_and_empty_finish_flips() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 28.3 not installed");
         return;
@@ -640,10 +656,18 @@ fn code_soft_purge_and_check_old_code_lifecycle() {
             }
         })
         .collect();
+    let purge_stub = export_ext_binary_literal("purge_lifecycle_stub", "soft_purge", 0);
+    let delete_stub = export_ext_binary_literal("purge_lifecycle_stub", "delete", 0);
+    let finish_stub = export_ext_binary_literal("purge_lifecycle_stub", "finish_loading", 0);
 
     let caller_src = format!(
         "-module(purge_lifecycle_caller).\n\
          -export([run/0]).\n\
+         safe(Bin) ->\n\
+             try erlang:binary_to_term(Bin, [safe]) of\n\
+                 _ -> true\n\
+             catch error:badarg -> false\n\
+             end.\n\
          run() ->\n\
              V1 = <<{v1_list}>>,\n\
              V2 = <<{v2_list}>>,\n\
@@ -653,9 +677,25 @@ fn code_soft_purge_and_check_old_code_lifecycle() {
              %% Load v2: v1 -> old, v2 -> curr.\n\
              {{module, purge_target}} = code:load_binary(purge_target, \"purge_target.beam\", V2),\n\
              true  = erlang:check_old_code(purge_target),\n\
-             %% Soft purge the old (v1) generation.\n\
+             %% Trusted decode stages a stub. Soft purge performs no flip.\n\
+             PurgeStub = {purge_stub},\n\
+             _ = erlang:binary_to_term(PurgeStub),\n\
+             false = safe(PurgeStub),\n\
              true  = code:soft_purge(purge_target),\n\
+             false = safe(PurgeStub),\n\
              false = erlang:check_old_code(purge_target),\n\
+             %% Successful delete owns an empty code-index flip.\n\
+             DeleteStub = {delete_stub},\n\
+             _ = erlang:binary_to_term(DeleteStub),\n\
+             false = safe(DeleteStub),\n\
+             true = code:delete(purge_target),\n\
+             true = safe(DeleteStub),\n\
+             %% Even an empty finish_loading batch is a successful flip.\n\
+             FinishStub = {finish_stub},\n\
+             _ = erlang:binary_to_term(FinishStub),\n\
+             false = safe(FinishStub),\n\
+             ok = erlang:finish_loading([]),\n\
+             true = safe(FinishStub),\n\
              lifecycle_ok.\n"
     );
     compile(&erlc, &dir, "purge_lifecycle_caller", &caller_src);
@@ -678,7 +718,7 @@ fn code_soft_purge_and_check_old_code_lifecycle() {
 /// Loads two independent modules as a batch. Both should be visible via
 /// `code:is_loaded/1` after the call returns `ok`.
 #[test]
-fn code_atomic_load_commits_batch() {
+fn code_atomic_load_success_promotes_staged_etf_entry_in_one_batch_flip() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 28.3 not installed");
         return;
@@ -727,15 +767,25 @@ fn code_atomic_load_commits_batch() {
             }
         })
         .collect();
+    let atomic_stub = export_ext_binary_literal("atomic_lifecycle_stub", "success", 0);
 
     let caller_src = format!(
         "-module(al_caller).\n\
          -export([run/0]).\n\
+         safe(Bin) ->\n\
+             try erlang:binary_to_term(Bin, [safe]) of\n\
+                 _ -> true\n\
+             catch error:badarg -> false\n\
+             end.\n\
          run() ->\n\
              BA = <<{a_list}>>,\n\
              BB = <<{b_list}>>,\n\
+             Stub = {atomic_stub},\n\
+             _ = erlang:binary_to_term(Stub),\n\
+             false = safe(Stub),\n\
              ok = code:atomic_load([{{al_mod_a, \"al_mod_a.beam\", BA}},\n\
                                      {{al_mod_b, \"al_mod_b.beam\", BB}}]),\n\
+             true = safe(Stub),\n\
              {{file, _}} = code:is_loaded(al_mod_a),\n\
              {{file, _}} = code:is_loaded(al_mod_b),\n\
              a = al_mod_a:hello(),\n\
@@ -762,7 +812,7 @@ fn code_atomic_load_commits_batch() {
 /// returns `{error,[{bad,badfile}]}` (only the failing entry listed) and
 /// `code:is_loaded(good)` stays `false`.
 #[test]
-fn code_atomic_load_partial_failure_commits_nothing() {
+fn code_atomic_load_partial_failure_does_not_promote_staged_etf_entry() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -780,19 +830,26 @@ fn code_atomic_load_partial_failure_commits_nothing() {
 
     // The good module loads by atom from the code path (`dir` is on it);
     // the bad entry supplies a binary that is not a BEAM file.
-    compile(
-        &erlc,
-        &dir,
-        "al_pf_caller",
-        "-module(al_pf_caller).\n\
+    let atomic_failure_stub = export_ext_binary_literal("atomic_lifecycle_stub", "failed_batch", 0);
+    let caller_src = "-module(al_pf_caller).\n\
          -export([run/0]).\n\
+         safe(Bin) ->\n\
+             try erlang:binary_to_term(Bin, [safe]) of\n\
+                 _ -> true\n\
+             catch error:badarg -> false\n\
+             end.\n\
          run() ->\n\
+             Stub = __ATOMIC_FAILURE_STUB__,\n\
+             _ = erlang:binary_to_term(Stub),\n\
+             false = safe(Stub),\n\
              Garbage = <<\"this is not a beam file\">>,\n\
              {error, [{al_pf_bad, badfile}]} =\n\
                  code:atomic_load([al_pf_good, {al_pf_bad, \"x.beam\", Garbage}]),\n\
+             false = safe(Stub),\n\
              false = code:is_loaded(al_pf_good),\n\
-             partial_ok.\n",
-    );
+             partial_ok.\n"
+        .replace("__ATOMIC_FAILURE_STUB__", &atomic_failure_stub);
+    compile(&erlc, &dir, "al_pf_caller", &caller_src);
 
     let value = drive_caller(&dir, "al_pf_caller");
     match value.view() {
@@ -1660,6 +1717,46 @@ fn ensure_modules_loaded_runs_each_on_load_candidate_in_sequence() {
             && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "a")
             && matches!(result[2].view(), ReprView::Atom(a) if a.atom().as_str() == "b")),
         "ensure_modules_loaded did not finish every on_load candidate: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scheduler_code_service_ensure_many_ghost_only_does_not_flip_etf_entries() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("ensure-many-ghost-etf");
+    let stub = export_ext_binary_literal("ensure_many_ghost_etf_stub", "missing", 0);
+    compile(
+        &erlc,
+        &dir,
+        "ensure_many_ghost_etf_caller",
+        &format!(
+            "-module(ensure_many_ghost_etf_caller).\n\
+             -export([run/0]).\n\
+             safe(Bin) ->\n\
+                 try erlang:binary_to_term(Bin, [safe]) of\n\
+                     _ -> true\n\
+                 catch\n\
+                     error:badarg -> false\n\
+                 end.\n\
+             run() ->\n\
+                 Stub = {stub},\n\
+                 _ = erlang:binary_to_term(Stub),\n\
+                 false = safe(Stub),\n\
+                 {{error, [{{ensure_many_ghost_etf_missing, nofile}}]}} =\n\
+                     code:ensure_modules_loaded([ensure_many_ghost_etf_missing]),\n\
+                 false = safe(Stub),\n\
+                 ghost_only_stays_staged.\n"
+        ),
+    );
+    let value = drive_caller(&dir, "ensure_many_ghost_etf_caller");
+    assert!(
+        matches!(value.view(), ReprView::Atom(atom)
+            if atom.atom().as_str() == "ghost_only_stays_staged"),
+        "ghost-only ensure_modules_loaded promoted staged ETF entries: {value:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

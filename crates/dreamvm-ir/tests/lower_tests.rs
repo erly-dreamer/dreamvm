@@ -2042,6 +2042,21 @@ fn lower_populates_metadata_from_real_beam_fixture() {
         "exports must include module_info/0 + module_info/1: {names:?}"
     );
 
+    let lowered_imports: Vec<_> = dm
+        .imports
+        .iter()
+        .map(|(module, function, arity)| (module.atom().as_str(), function.atom().as_str(), *arity))
+        .collect();
+    let source_imports: Vec<_> = module
+        .imports
+        .iter()
+        .map(|import| (import.module.as_str(), import.name.as_str(), import.arity))
+        .collect();
+    assert_eq!(
+        lowered_imports, source_imports,
+        "lowering must preserve every ImpT entry in chunk order"
+    );
+
     // attributes: the OTP compiler always injects an empty `[]` here
     // for modules without user-declared `-vsn`/`-deprecated`/etc. So
     // for factorial.erl we expect Some(Nil). If the loader dropped the
@@ -2051,6 +2066,25 @@ fn lower_populates_metadata_from_real_beam_fixture() {
         dm.metadata.attributes.is_some(),
         "metadata.attributes must be Some (chunk present) for an OTP-compiled module",
     );
+}
+
+#[test]
+fn lower_preserves_an_unused_declared_import() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let mut module = one_function_module("unused_import", "run", 0, 1, Vec::new());
+    module.imports.push(erly_beam_format::Import {
+        module: Atom::from_utf8(b"external_module").unwrap(),
+        name: Atom::from_utf8(b"never_called").unwrap(),
+        arity: 2,
+    });
+
+    let lowered = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    assert_eq!(lowered.imports.len(), 1);
+    assert_eq!(lowered.imports[0].0.atom().as_str(), "external_module");
+    assert_eq!(lowered.imports[0].1.atom().as_str(), "never_called");
+    assert_eq!(lowered.imports[0].2, 2);
+    assert!(lowered.instructions.is_empty());
 }
 
 // ---------------------------------------------------------------------------

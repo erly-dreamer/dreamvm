@@ -311,18 +311,17 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   optional module-load callback. Both decode one portable ETF prefix, return
   its exact consumed byte count, ignore trailing bytes, reject compressed tags
   at any nesting depth, and keep DREAM's bounded size/depth checks. The safe
-  form admits no new atoms. DREAM currently accepts only builtins and loaded
-  exports for `EXPORT_EXT`, which is conservative relative to OTP's broader
-  active export-entry table. OTP safe decode checks that active table first;
-  ordinary/trusted decode may then create a staging stub, which is not
-  safe-visible until a successful code-index commit. A successful `on_load`
-  promotes its callback-created stub; after a failed `on_load`, the stub
-  remains staged for the next successful commit, while imports were already
-  registered by the earlier validated staging commit. These inactive entries
-  survive delete/purge without making `function_exported/3` true. Matching
-  that lifecycle remains open. The
-  trusted form may permanently admit atoms after the complete prefix
-  validates. Atom admission survives a load veto or panic, while resource
+  form admits no new atoms. For `EXPORT_EXT`, safe decoding reads the VM's
+  monotonic active export-entry table, not callable-export liveness.
+  Ordinary/trusted decoding stages valid MFAs in wire order; the next
+  successful code-index commit promotes them. Imports are active before
+  `on_load`, successful callbacks promote their own stubs, and failed
+  callbacks leave those stubs staged for the next unrelated commit. Active
+  entries survive delete and purge without making `function_exported/3` true.
+  The
+  trusted form may permanently admit atoms in decode order after the complete
+  structural prefix validates. Admission stops at a semantic or atom-cap
+  failure and otherwise survives a load veto or panic, while resource
   registration remains transactional. Dirty calls fail loudly because they
   have no term arena or VM decoder capability. VM-local `LOCAL_EXT` remains a
   named core ETF gap for its block hash and compressed local-node encoding.
@@ -348,8 +347,8 @@ proof, not a forced mapping):
   fresh reference creation in ordinary and initialization environments,
   process-name lookup, local-pid NIF delivery, and `error_tuple`, plus portable
   ETF decoding in ordinary and initialization environments. Dirty
-  term-producing operations and VM-local ETF identities
-  and exact export-entry lifecycle remain itemized separately.
+  term-producing operations and VM-local ETF identities remain itemized
+  separately.
 - Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
   bounds, and error behavior, but copies today. The ported-NIF representation
   probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for

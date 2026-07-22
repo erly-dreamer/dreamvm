@@ -47,6 +47,36 @@ pub struct ModuleRegistry {
 }
 
 impl ModuleRegistry {
+    fn append_declared_etf_entries(
+        module: &DreamModule,
+        entries: &mut Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    ) {
+        entries.reserve(module.metadata.exports.len() + module.imports.len());
+        entries.extend(module.metadata.exports.iter().map(|(function, arity)| {
+            (module.name.atom().clone(), function.atom().clone(), *arity)
+        }));
+        entries.extend(module.imports.iter().map(|(module, function, arity)| {
+            (module.atom().clone(), function.atom().clone(), *arity)
+        }));
+    }
+
+    /// Publish a successful code-index flip for one declared module image.
+    pub fn commit_etf_entries_for(&self, module: &DreamModule) {
+        self.commit_etf_entries_for_modules(std::iter::once(module));
+    }
+
+    /// Publish one atomic successful flip for a complete module batch.
+    pub fn commit_etf_entries_for_modules<'a>(
+        &self,
+        modules: impl IntoIterator<Item = &'a DreamModule>,
+    ) {
+        let mut entries = Vec::new();
+        for module in modules {
+            Self::append_declared_etf_entries(module, &mut entries);
+        }
+        self.export_registry.commit_etf_entries(&entries);
+    }
+
     /// Build a registry from a pre-populated dispatch table and export
     /// registry (the typical path is via `preload_embedded_modules`
     /// followed by `Scheduler::register_module` for caller modules).

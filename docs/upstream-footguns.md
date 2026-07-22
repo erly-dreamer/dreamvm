@@ -46,16 +46,42 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `function_exported(M,F,A)` is false. A trusted NIF decode can build a staging
   stub, but pinned OTP does not make that stub immediately visible to the next
   safe decode.
-- **DREAM behavior:** the current safe ETF path conservatively accepts builtins
-  and loaded exports. Track import/staging entry creation and lifecycle as a
-  core parity row; do not promote trusted decode into safe visibility merely
-  because the trusted call succeeded.
+- **DREAM behavior:** the safe ETF path reads a separate per-VM active
+  export-entry table. Trusted decode stages in wire order; successful
+  code-index flips promote, while callability stays in the ordinary export
+  registry. Imports, `on_load`, delete, purge, and late semantic failure follow
+  the probed OTP lifecycle.
 - **Mitigation and proof:** pre-admit unique module/function atoms separately,
   then pin safe-before `None`, trusted success, and immediate safe-after `None`
   in the stock-Rustler/DREAM oracle. Test loaded-import and staging entries
-  separately when the export registry grows that state.
+  separately; the same-source load-callback probe confirms post-commit
+  visibility.
 - **Authority:** pinned OTP `external.c:4985-5022`, `export.h:175-183`, and
   `export.c::erts_find_export_entry`.
+
+### `EXPORT_EXT` has two observable arities after a wide decode
+
+- **Audit:** does an ETF implementation assume `EXPORT_EXT` must carry an
+  integer in `0..=255`, or use one arity field for both MFA identity and the
+  callable fun header?
+- **What bit us:** pinned 64-bit OTP accepts any decoded non-negative small
+  integer, truncates it to `u32` in the stored MFA, and stores only that
+  value's low byte in the fun header. Decoding arity 256 therefore displays
+  and re-encodes `m:f/256`, while `fun_info(F, arity)`, `fun_info_mfa(F)`, and
+  `is_function(F, 0)` report or match arity zero.
+- **DREAM behavior:** keep the retained MFA arity as `u32` and derive the
+  callable low byte at introspection and arity-test boundaries. The direct ETF
+  encoder preserves the retained MFA. The generic `erly_etf::Export` bridge is
+  narrower (`u8`) and rejects this edge instead of silently changing it.
+- **Mitigation and proof:** the direct codec covers the small-integer boundary,
+  truncation, re-encoding, and low-byte introspection. The same-source ported
+  Rustler probe decodes arity 256 on stock OTP and DREAM.
+- **Precise limitation:** invoking such a malformed high-arity fun is not a
+  supported execution contract. The pinned checked OTP build itself emitted
+  an internal `size_object: bad tag` failure while calling one; DREAM should
+  fail gracefully, not build special execution machinery around that result.
+- **Authority:** pinned OTP `external.c` `EXPORT_EXT` decode/encode and
+  `erl_fun.h` fun-header arity accessors, verified with the checked OTP oracle.
 
 ### OTP zstd boolean parameter reads return the status, not the value
 

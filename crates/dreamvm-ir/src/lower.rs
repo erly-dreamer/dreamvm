@@ -250,6 +250,17 @@ pub fn lower(
         .map(|f| (f.name.clone(), f.arity))
         .filter(|key| exported.contains(key))
         .collect();
+    let imports = module
+        .imports
+        .iter()
+        .map(|import| {
+            Ok((
+                atom_table.try_lower_atom(&import.module)?,
+                atom_table.try_lower_atom(&import.name)?,
+                import.arity,
+            ))
+        })
+        .collect::<Result<Vec<_>, IrError>>()?;
 
     // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
     // once at load time so the runtime returns it verbatim. Chunk-level
@@ -309,6 +320,7 @@ pub fn lower(
 
     Ok(DreamModule {
         name,
+        imports,
         functions,
         instructions,
         select_val_index_slots,

@@ -2970,6 +2970,12 @@ impl Default for ModuleMetadata {
 pub struct DreamModule {
     /// Module name (interned at lowering time).
     pub name: AtomIndex,
+    /// Complete declared import table from the `.beam` `ImpT` chunk.
+    ///
+    /// This cold loader-lifecycle data is separate from reflection metadata.
+    /// It includes entries no lowered instruction references because OTP
+    /// creates an inactive export entry for every declared import.
+    pub imports: Vec<(AtomIndex, AtomIndex, u32)>,
     /// Per-function metadata in code order.
     pub functions: Vec<FunctionIr>,
     /// Flat instruction vector: all instructions from all functions,
@@ -3233,6 +3239,7 @@ impl DreamModule {
         let (select_val_index_slots, select_val_indices) = build_select_val_indices(&instructions);
         DreamModule {
             name,
+            imports: Vec::new(),
             functions,
             instructions,
             select_val_index_slots,

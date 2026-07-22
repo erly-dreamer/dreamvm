@@ -252,7 +252,7 @@ fn etf_to_dream_with(
                 fun_label: u32::MAX,
                 env: env?,
                 index: f.index,
-                old_uniq: u32::try_from(f.old_uniq).unwrap_or(0),
+                old_uniq: f.old_uniq as u32,
                 new_uniq: Some(Box::new(f.uniq)),
                 kind: FunKind::Local,
                 creator: Some(DreamPid::new(f.pid.clone())),
@@ -597,7 +597,9 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
 /// references, NEW_FUN_EXT for local closures.
 ///
 /// External funs need only module / function / arity, all of which the closure
-/// carries, so they always encode. Local closures need the 16-byte MD5 `uniq`
+/// carries. The generic `erly_etf::Export` representation narrows arity to
+/// `u8`, however, so an OTP-accepted wide external arity must use DREAM's
+/// direct codec instead. Local closures need the 16-byte MD5 `uniq`
 /// (`FunClosure.new_uniq`) and the creator pid (`FunClosure.creator`) for a
 /// faithful NEW_FUN_EXT; a closure missing either cannot be encoded without
 /// fabricating identity bytes, which would make the re-decoded fun fail to
@@ -607,8 +609,8 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
 /// OTP source: `erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT /
 /// EXPORT_EXT paths; `erl_fun.c` (the `uniq` MD5 is the fun-entry identity key).
 fn fun_to_etf(closure: &FunClosure) -> Result<EtfTerm, EtfError> {
-    // OTP caps function arity at 255 and encodes it in a single byte on both
-    // the EXPORT_EXT and NEW_FUN_EXT wire shapes.
+    // The generic erly_etf tree narrows both fun shapes to u8. DREAM's direct
+    // EXPORT_EXT codec separately preserves OTP's accepted wide-MFA edge.
     let arity = u8::try_from(closure.arity).map_err(|_| EtfError::UnsupportedTermShape {
         reason: "fun arity exceeds the 255 ETF wire limit",
     })?;
@@ -644,7 +646,7 @@ fn fun_to_etf(closure: &FunClosure) -> Result<EtfTerm, EtfError> {
                 // OTP emits OldIndex / OldUniq through encode_small; DREAM keeps
                 // `index` and `old_uniq` as the source of those legacy fields.
                 old_index: i32::try_from(closure.index).unwrap_or(0),
-                old_uniq: i32::try_from(closure.old_uniq).unwrap_or(0),
+                old_uniq: closure.old_uniq as i32,
                 pid: creator.inner().clone(),
                 free_vars: free_vars?,
             }))

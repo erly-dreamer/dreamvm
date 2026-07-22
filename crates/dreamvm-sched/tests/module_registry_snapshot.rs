@@ -111,3 +111,28 @@ fn dispatch_snapshot_consistent_between_consecutive_registers() {
         "final snapshot must contain module 2"
     );
 }
+
+#[test]
+fn public_registration_publishes_imports_and_promotes_existing_stubs() {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let module = lower_fixture("factorial", &sched);
+    let environment = sched.arc_environment();
+    let registry = environment
+        .modules
+        .read()
+        .expect("module registry lock")
+        .export_registry();
+    let staged = (
+        erly_symbols::Atom::from_utf8(b"assembly_stub").unwrap(),
+        erly_symbols::Atom::from_utf8(b"callback").unwrap(),
+        7,
+    );
+    registry.stage_etf_entries(std::slice::from_ref(&staged));
+
+    sched.register_module(Arc::clone(&module));
+
+    assert!(registry.is_etf_entry_active(&staged.0, &staged.1, staged.2));
+    for (import_module, function, arity) in &module.imports {
+        assert!(registry.is_etf_entry_active(import_module.atom(), function.atom(), *arity,));
+    }
+}

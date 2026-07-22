@@ -605,10 +605,11 @@ fn decode_one<'a>(env: Env<'a>, bytes: Binary<'a>) -> Option<(Term<'a>, usize)> 
 The returned `usize` is the exact number of bytes used by the first term;
 trailing bytes are allowed and ignored. DREAM bounds that first term to 32 MiB
 and 256 nested containers. Safe decoding accepts only atoms that already exist
-in this VM. For external functions, DREAM currently accepts the conservative
-subset of builtins and loaded exports; OTP can also recognize inactive
-active-code-index entries created by imports or code staging. That narrower
-case is tracked as core parity work. If a trusted internal protocol
+in this VM. For external functions, it consults the VM's active export-entry
+table. That includes imports and inactive stubs, so successful decoding does
+not promise that `function_exported/3` is true. Trusted decoding can stage a
+new entry; it becomes safe-visible only after a successful code-index commit.
+If a trusted internal protocol
 intentionally permits new atoms, Rustler exposes the matching unsafe operation:
 
 ```rust

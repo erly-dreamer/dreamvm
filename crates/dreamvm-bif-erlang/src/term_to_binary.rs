@@ -15,6 +15,7 @@ use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{FunKind, Pid, ReprView, Term};
+use erly_symbols::Atom;
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
@@ -567,14 +568,13 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 //     `ProcessTable::atom_table()`). This mirrors `erts_atom_get` vs
 //     `erts_atom_put`.
 //
-//   - Axis 2 lives HERE, in the BIF tier: dreamvm-etf has no code table. DREAM's
-//     current conservative subset recognizes builtins and loaded exports, but
-//     does not yet model every import/staging entry in OTP's active code index.
-//     After the term decodes (the
-//     atom-gate already ran, so no novel atoms were created), this module walks
-//     the decoded term for external-fun (`FunKind::External`) values and rejects
-//     with `badarg` if any MFA is outside that conservative view. The remaining
-//     active-code-index entry lifecycle is tracked as an explicit parity gap.
+//   - Axis 2 lives HERE, in the BIF tier: dreamvm-etf has no code table. DREAM
+//     recognizes builtins plus the VM's monotonic active export-entry table.
+//     Trusted decoding stages valid EXPORT_EXT MFAs in wire order; successful
+//     code-index seams promote the staged set. Safe decoding only reads the
+//     active view, then walks the decoded term for external funs and rejects an
+//     absent MFA with `badarg`. This table is deliberately distinct from
+//     callable exports, matching OTP's inactive error-handler stubs/imports.
 //
 // `max_term_depth` and `max_term_size` are DREAM-specific extensions: they cap
 // the raw payload size and the nesting depth before decode begins. OTP's
@@ -589,8 +589,8 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 ///
 /// Malformed or truncated bytes raise `badarg`, matching OTP.
 ///
-/// A non-safe decode interns every atom the payload carries into the node atom
-/// table (OTP's `dec_atom` -> `erts_atom_put`), so a novel atom decoded here is
+/// A non-safe decode interns every atom it reaches in wire order into the node
+/// atom table (OTP's `dec_atom` -> `erts_atom_put`), so a novel atom decoded here is
 /// thereafter resolvable -- and a later `binary_to_term(Bin, [safe])` of the
 /// same atom succeeds.  This requires the node atom table, so the BIF is
 /// `wants_process = true` and is wired into `PROCESS_BIF_REGISTRY` (in
@@ -616,18 +616,25 @@ pub fn bif_binary_to_term_1(
     // from the payload byte count we are about to traverse (no separate sizing
     // pass). OTP `BUMP_REDS(p, consumed / 128)`.
     charge_b2t_reductions(bytes.len());
-    // The scanner may reject malformed shapes that the full decoder will map
-    // to badarg. Atom capacity is different: it is a process-level resource
-    // failure and must remain system_limit.
-    if bytes.len() > 1
-        && matches!(
-            dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table()),
-            Err(dreamvm_etf::EtfError::AtomTableCapExceeded)
-        )
-    {
-        return Err(Exception::system_limit_no_interner());
-    }
-    dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
+    let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+    let mut admit = |atom: &Atom| table.atom_table().intern(atom.as_str()).is_ok();
+    let mut stage = |module: Atom, function: Atom, arity: u32| {
+        if let Some(lookup) = lookup {
+            lookup.stage_etf_export_entries(&[(module, function, arity)]);
+        }
+    };
+    dreamvm_etf::binary_to_term_used_trusted_with_hooks(
+        bytes,
+        table.atom_table(),
+        DecodeLimits::default(),
+        &mut admit,
+        &mut stage,
+    )
+    .map(|(term, _used)| term)
+    .map_err(|error| match error {
+        dreamvm_etf::EtfError::AtomTableCapExceeded => Exception::system_limit_no_interner(),
+        _ => Exception::badarg_no_interner(),
+    })
 }
 
 /// `erlang:binary_to_term/2` -- decode with options.
@@ -637,12 +644,12 @@ pub fn bif_binary_to_term_1(
 /// - `safe`: restrict decoding to (1) atoms already present in the node atom
 ///   table -- pre-scanned via `erts_atom_get`-equivalent lookup in dreamvm-etf,
 ///   no new atoms created -- and (2) external `fun M:F/A` references
-///   (EXPORT_EXT) whose MFA has a DREAM loaded-export entry. Modern OTP `[safe]`
+///   (EXPORT_EXT) whose MFA has an active ETF export-table entry. Modern OTP `[safe]`
 ///   does NOT blanket-reject funs. Its `erts_active_export_entry` name is
 ///   surprising: the lookup may return an inactive error-handler/import entry
-///   from the active code index, not only a currently loaded function. DREAM's
-///   current post-decode walk is therefore conservative until its export table
-///   models those entries; `dreamvm-etf` itself has no code state.
+///   from the active code index, not only a currently loaded function. DREAM
+///   mirrors that separation with a monotonic active/staged table; callable
+///   exports remain a distinct registry. `dreamvm-etf` itself has no code state.
 ///   OTP source: `external.c:5011-5014`, `export.h:175-183`, and
 ///   `export.c::erts_find_export_entry`.
 ///
@@ -722,24 +729,29 @@ pub fn bif_binary_to_term_2(
     // K3 Gap B: charge size-proportional reductions for the decode walk (see
     // `binary_to_term/1`). OTP `BUMP_REDS(p, consumed / 128)`.
     charge_b2t_reductions(bytes.len());
-    // Non-safe decode interns every decoded atom into the node table (OTP's
-    // `dec_atom` -> `erts_atom_put`); the safe path only looks atoms up
-    // (`erts_atom_get`, handled inside `binary_to_term_with_opts`'s prescan) and
-    // must not create new atoms. Strip the 131 version byte first.
-    if !safe
-        && bytes.len() > 1
-        && matches!(
-            dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table()),
-            Err(dreamvm_etf::EtfError::AtomTableCapExceeded)
-        )
-    {
-        return Err(Exception::system_limit_no_interner());
-    }
-
     // Both decoder forms share option validation in dreamvm-etf. Keeping the
     // gates there prevents `used` from drifting away from the ordinary path.
-    let (decoded, used_count) = if used {
-        dreamvm_etf::binary_to_term_used_with_opts(bytes, safe, table.atom_table(), limits)
+    let (decoded, used_count) = if !safe {
+        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+        let mut admit = |atom: &Atom| table.atom_table().intern(atom.as_str()).is_ok();
+        let mut stage = |module: Atom, function: Atom, arity: u32| {
+            if let Some(lookup) = lookup {
+                lookup.stage_etf_export_entries(&[(module, function, arity)]);
+            }
+        };
+        dreamvm_etf::binary_to_term_used_trusted_with_hooks(
+            bytes,
+            table.atom_table(),
+            limits,
+            &mut admit,
+            &mut stage,
+        )
+        .map_err(|error| match error {
+            dreamvm_etf::EtfError::AtomTableCapExceeded => Exception::system_limit_no_interner(),
+            _ => Exception::badarg_no_interner(),
+        })?
+    } else if used {
+        dreamvm_etf::binary_to_term_used_with_opts(bytes, true, table.atom_table(), limits)
             .map_err(|_| Exception::badarg_no_interner())?
     } else {
         let term = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
@@ -747,12 +759,8 @@ pub fn bif_binary_to_term_2(
         (term, 0)
     };
 
-    // Conservative EXPORT_EXT gate: builtins and DREAM's loaded-export view.
-    // OTP's active-code-index lookup can also see import/staging entries; that
-    // registry lifecycle is a named parity gap. dreamvm-etf has no code table,
-    // so the current check runs here as a post-decode walk.
     if safe
-        && !all_external_funs_loaded(
+        && !all_external_mfas_active(
             &decoded,
             table.export_lookup().map(|lookup| lookup.as_ref()),
         )
@@ -770,57 +778,59 @@ pub fn bif_binary_to_term_2(
 
 /// Walk `term` and return `false` if any external `fun M:F/A` value
 /// (`FunKind::External`, produced by an EXPORT_EXT tag) names an MFA that is not
-/// a currently-loaded export.
+/// present in the active ETF export-entry table.
 ///
-/// "Loaded export" is the same two-source test `erlang:function_exported/3`
-/// uses: a builtin (in `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY`, DREAM's
-/// `erts_is_builtin` equivalent) or an entry in the per-Scheduler
-/// `ExportRegistry` reached through `ProcessTable::export_lookup`. This is a
-/// conservative subset of OTP's active-code-index lookup, which can also see
-/// inactive import/staging entries DREAM does not yet model.
+/// Builtins use DREAM's `erts_is_builtin` equivalent. Other entries use the
+/// VM-wide active/staged table reached through `ProcessTable::export_lookup`.
+/// Like OTP's export table, this is monotonic and independent of callable
+/// export liveness: imports and inactive error-handler stubs remain visible.
 ///
 /// Local closures (`FunKind::External` false, i.e. NEW_FUN_EXT) carry no
 /// module-loaded requirement and are never liveness-checked, matching OTP
 /// (`external.c:5081-5155` has no `erts_active_export_entry` call). The walk
-/// still recurses into a local fun's captured environment so a loaded-export
+/// still recurses into a local fun's captured environment so an active-entry
 /// gate nested inside one is not missed.
-fn all_external_funs_loaded(term: &Term, export_lookup: Option<&dyn ExportLookup>) -> bool {
+fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup>) -> bool {
     match term.view() {
         ReprView::Fun(closure) => {
-            if closure.kind == FunKind::External {
-                let module = &closure.module;
-                let function = &closure.function;
-                let arity = closure.arity;
-                let is_loaded = crate::process::is_builtin_by_idx(module, function, arity)
-                    || export_lookup.is_some_and(|lookup| {
-                        lookup.is_exported(module.atom(), function.atom(), arity)
-                    });
-                if !is_loaded {
-                    return false;
-                }
-            }
-            closure
-                .env
-                .iter()
-                .all(|t| all_external_funs_loaded(t, export_lookup))
+            let current = closure.kind != FunKind::External
+                || crate::process::is_builtin_atoms(
+                    closure.module.atom(),
+                    closure.function.atom(),
+                    closure.arity,
+                )
+                || export_lookup.is_some_and(|lookup| {
+                    lookup.is_etf_export_entry_active(
+                        closure.module.atom(),
+                        closure.function.atom(),
+                        closure.arity,
+                    )
+                });
+            current
+                && closure
+                    .env
+                    .iter()
+                    .all(|term| all_external_mfas_active(term, export_lookup))
         }
         ReprView::Tuple(elems) => elems
             .iter()
-            .all(|t| all_external_funs_loaded(t, export_lookup)),
+            .all(|term| all_external_mfas_active(term, export_lookup)),
         ReprView::Cons(head, tail) => {
-            all_external_funs_loaded(head, export_lookup)
-                && all_external_funs_loaded(tail, export_lookup)
+            all_external_mfas_active(head, export_lookup)
+                && all_external_mfas_active(tail, export_lookup)
         }
-        ReprView::Map(map) => map.iter().all(|(k, v)| {
-            all_external_funs_loaded(k, export_lookup) && all_external_funs_loaded(v, export_lookup)
+        ReprView::Map(map) => map.iter().all(|(key, value)| {
+            all_external_mfas_active(key, export_lookup)
+                && all_external_mfas_active(value, export_lookup)
         }),
-        ReprView::HamtMap(map) => map.iter().all(|(k, v)| {
-            all_external_funs_loaded(k, export_lookup) && all_external_funs_loaded(v, export_lookup)
+        ReprView::HamtMap(map) => map.iter().all(|(key, value)| {
+            all_external_mfas_active(key, export_lookup)
+                && all_external_mfas_active(value, export_lookup)
         }),
         ReprView::NativeRecord(record) => record
             .fields
             .iter()
-            .all(|(_, value)| all_external_funs_loaded(value, export_lookup)),
+            .all(|(_, value)| all_external_mfas_active(value, export_lookup)),
         _ => true,
     }
 }
@@ -850,21 +860,26 @@ pub fn decode_nif_external_term(
     let prefix_len = dreamvm_etf::external_term_prefix_len_with_opts(data, limits).ok()?;
     let prefix = &data[..prefix_len];
 
-    // Decode and validate the complete first term before trusted atom
-    // admission. ERTS performs the same no-side-effect sizing pass before its
-    // decoder, so malformed input cannot leave atoms behind.
-    let (decoded, used) =
-        dreamvm_etf::binary_to_term_used_with_opts(prefix, safe, atom_table, limits).ok()?;
-
-    if safe {
-        if !all_external_funs_loaded(&decoded, export_lookup) {
-            return None;
-        }
+    // Structurally validate the complete first term before trusted atom
+    // admission. ERTS performs the same no-side-effect sizing pass, then its
+    // decoder admits atoms and export stubs together in wire order.
+    let (decoded, used) = if safe {
+        dreamvm_etf::binary_to_term_used_with_opts(prefix, true, atom_table, limits).ok()?
     } else {
-        // The walker starts after the version byte and stops at the first ETF
-        // term, so arbitrary trailing bytes neither intern atoms nor affect
-        // the exact `used` count.
-        dreamvm_etf::intern_atoms(&prefix[1..], atom_table).ok()?;
+        let mut admit = |atom: &Atom| atom_table.intern(atom.as_str()).is_ok();
+        let mut stage = |module: Atom, function: Atom, arity: u32| {
+            if let Some(lookup) = export_lookup {
+                lookup.stage_etf_export_entries(&[(module, function, arity)]);
+            }
+        };
+        dreamvm_etf::binary_to_term_used_structurally_validated_trusted_with_hooks(
+            prefix, &mut admit, &mut stage,
+        )
+        .ok()?
+    };
+
+    if safe && !all_external_mfas_active(&decoded, export_lookup) {
+        return None;
     }
 
     Some((decoded, used))
@@ -1135,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn nif_safe_requires_an_active_export_before_and_after_trusted_decode() {
+    fn nif_trusted_decode_stages_until_a_code_index_commit() {
         let table = proc_table_with_lists_exports();
         let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
         assert!(
@@ -1169,6 +1184,279 @@ mod tests {
             )
             .is_none()
         );
+        lookup
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn bif_and_nif_round_trip_export_ext_arity_256() {
+        let pid = dummy_pid();
+        let mut table = proc_table_with_lists_exports();
+        let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
+
+        let (nif_term, _) = decode_nif_external_term(
+            EXPORT_EXT_LISTS_MODULE_INFO_256,
+            false,
+            table.atom_table(),
+            Some(lookup.as_ref()),
+        )
+        .expect("trusted NIF decode accepts EXPORT_EXT arity 256");
+        assert_eq!(
+            dreamvm_etf::term_to_binary(&nif_term).unwrap(),
+            EXPORT_EXT_LISTS_MODULE_INFO_256,
+        );
+
+        let bif_term = super::bif_binary_to_term_1_inner(
+            &pid,
+            Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_256.to_vec()),
+            &mut table,
+        )
+        .expect("binary_to_term/1 accepts EXPORT_EXT arity 256");
+        let ReprView::Fun(closure) = bif_term.view() else {
+            panic!("expected external fun");
+        };
+        assert_eq!(closure.arity, 256);
+
+        lookup.commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_256,
+                true,
+                table.atom_table(),
+                Some(lookup.as_ref()),
+            )
+            .is_some()
+        );
+        assert!(!lookup.is_exported(
+            &Atom::from_utf8(b"lists").unwrap(),
+            &Atom::from_utf8(b"module_info").unwrap(),
+            256,
+        ));
+    }
+
+    #[test]
+    fn nif_failed_trusted_decode_keeps_an_earlier_export_stub_staged() {
+        let table = proc_table_with_lists_exports();
+        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+
+        let mut malformed = vec![131, 104, 2];
+        malformed.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+        // A structurally complete second EXPORT_EXT for the same MFA with an
+        // atom where the arity integer belongs. The first hook has already
+        // staged its entry when this later semantic failure occurs.
+        malformed.extend_from_slice(&[
+            113, 119, 5, b'l', b'i', b's', b't', b's', 119, 11, b'm', b'o', b'd', b'u', b'l', b'e',
+            b'_', b'i', b'n', b'f', b'o', 119, 2, b'o', b'k',
+        ]);
+
+        assert!(decode_nif_external_term(&malformed, false, table.atom_table(), lookup).is_none());
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_none()
+        );
+        lookup
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_some()
+        );
+        assert!(!lookup.expect("test registry installed").is_exported(
+            &Atom::from_utf8(b"lists").unwrap(),
+            &Atom::from_utf8(b"module_info").unwrap(),
+            3,
+        ));
+    }
+
+    #[test]
+    fn nif_invalid_outer_arity_keeps_nested_export_staged() {
+        let table = proc_table_with_lists_exports();
+        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+        let mut nested = vec![131, 113, 119, 9];
+        nested.extend_from_slice(b"outer_mod");
+        nested.extend_from_slice(&[119, 9]);
+        nested.extend_from_slice(b"outer_fun");
+        nested.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+
+        assert!(decode_nif_external_term(&nested, false, table.atom_table(), lookup).is_none());
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_none()
+        );
+        lookup
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn nif_structural_truncation_emits_no_export_staging_side_effect() {
+        let table = proc_table_with_lists_exports();
+        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+
+        let mut truncated = vec![131, 104, 2];
+        truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+        // The outer tuple promises a second child, but the bytes end after the
+        // valid first export. OTP's sizing pass rejects this before decoding.
+        assert!(decode_nif_external_term(&truncated, false, table.atom_table(), lookup).is_none());
+
+        lookup
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            decode_nif_external_term(
+                EXPORT_EXT_LISTS_MODULE_INFO_3,
+                true,
+                table.atom_table(),
+                lookup,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn trusted_bif_arity_one_and_empty_options_share_export_staging() {
+        for use_arity_two in [false, true] {
+            let pid = dummy_pid();
+            let mut table = proc_table_with_lists_exports();
+            let trusted = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
+            if use_arity_two {
+                bif_binary_to_term_2_inner(&pid, trusted, Term::nil(), &mut table)
+                    .expect("binary_to_term(Bin, []) accepts trusted EXPORT_EXT");
+            } else {
+                super::bif_binary_to_term_1_inner(&pid, trusted, &mut table)
+                    .expect("binary_to_term(Bin) accepts trusted EXPORT_EXT");
+            }
+
+            assert!(
+                bif_binary_to_term_2_inner(
+                    &pid,
+                    Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
+                    list(vec![atom("safe")]),
+                    &mut table,
+                )
+                .is_err(),
+                "trusted decoding stages but does not immediately activate"
+            );
+
+            let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
+            lookup.commit_etf_export_entries(&[(
+                Atom::from_utf8(b"unrelated").unwrap(),
+                Atom::from_utf8(b"flip").unwrap(),
+                0,
+            )]);
+            assert!(
+                bif_binary_to_term_2_inner(
+                    &pid,
+                    Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
+                    list(vec![atom("safe")]),
+                    &mut table,
+                )
+                .is_ok(),
+                "the next unrelated successful flip promotes the staged stub"
+            );
+            assert!(!lookup.is_exported(
+                &Atom::from_utf8(b"lists").unwrap(),
+                &Atom::from_utf8(b"module_info").unwrap(),
+                3,
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_bif_structural_truncation_does_not_stage_an_earlier_export() {
+        let pid = dummy_pid();
+        let mut table = proc_table_with_lists_exports();
+        let mut truncated = vec![131, 104, 2];
+        truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+
+        assert!(
+            super::bif_binary_to_term_1_inner(&pid, Term::binary(truncated), &mut table,).is_err()
+        );
+        table
+            .export_lookup()
+            .expect("test registry installed")
+            .commit_etf_export_entries(&[]);
+        assert!(
+            bif_binary_to_term_2_inner(
+                &pid,
+                Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
+                list(vec![atom("safe")]),
+                &mut table,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn trusted_bif_admits_atoms_only_until_a_semantic_failure() {
+        let pid = dummy_pid();
+        let mut table = make_proc_table();
+        let mut bytes = vec![131, 104, 3, 119, 22];
+        bytes.extend_from_slice(b"ordered_atom_first_xyz");
+        bytes.push(113);
+        for name in [
+            b"ordered_export_mod_xyz".as_slice(),
+            b"ordered_export_fun_xyz",
+        ] {
+            bytes.extend_from_slice(&[119, name.len() as u8]);
+            bytes.extend_from_slice(name);
+        }
+        let bad_arity = b"ordered_bad_arity_xyz";
+        bytes.extend_from_slice(&[119, bad_arity.len() as u8]);
+        bytes.extend_from_slice(bad_arity);
+        let unreached = b"ordered_unreached_xyz";
+        bytes.extend_from_slice(&[119, unreached.len() as u8]);
+        bytes.extend_from_slice(unreached);
+
+        assert!(super::bif_binary_to_term_1_inner(&pid, Term::binary(bytes), &mut table,).is_err());
+        for admitted in [
+            "ordered_atom_first_xyz",
+            "ordered_export_mod_xyz",
+            "ordered_export_fun_xyz",
+            "ordered_bad_arity_xyz",
+        ] {
+            assert!(table.atom_table().by_name(admitted).is_some());
+        }
+        assert!(
+            table
+                .atom_table()
+                .by_name("ordered_unreached_xyz")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1188,7 +1476,7 @@ mod tests {
             is_exported: true,
             fields: vec![(index("field"), external_fun)],
         });
-        assert!(!all_external_funs_loaded(
+        assert!(!all_external_mfas_active(
             &record,
             table.export_lookup().map(|lookup| lookup.as_ref()),
         ));
@@ -1740,12 +2028,10 @@ mod tests {
         );
     }
 
-    // --- binary_to_term/2 [safe] conservative EXPORT_EXT view ---
+    // --- binary_to_term/2 [safe] active export-entry view ---
     //
     // These hand-built EXPORT_EXT encodings exercise DREAM's current
-    // loaded-export registry after the existing-atom gate. They are focused
-    // implementation fixtures, not a claim that OTP's broader active-code-
-    // index export table contains only loaded functions:
+    // active code-index registry after the existing-atom gate:
     //
     //   `lists:reverse/1`     -- a loaded export.        `[safe]` -> decodes.
     //   `lists:module_info/3` -- atoms exist, absent from DREAM's registry.
@@ -1757,14 +2043,21 @@ mod tests {
     ];
 
     /// EXPORT_EXT for `fun lists:module_info/3` -- both atoms exist but the MFA
-    /// is not registered as a loaded export in the focused DREAM fixture.
+    /// has no active export entry in the focused DREAM fixture.
     const EXPORT_EXT_LISTS_MODULE_INFO_3: &[u8] = &[
         131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 11, 109, 111, 100, 117, 108, 101, 95, 105,
         110, 102, 111, 97, 3,
     ];
 
+    /// EXPORT_EXT for `fun lists:module_info/256`, whose arity uses
+    /// INTEGER_EXT rather than NEW_FUN_EXT's byte-sized arity field.
+    const EXPORT_EXT_LISTS_MODULE_INFO_256: &[u8] = &[
+        131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 11, 109, 111, 100, 117, 108, 101, 95, 105,
+        110, 102, 111, 98, 0, 0, 1, 0,
+    ];
+
     /// Build a process table whose atom set covers `lists`, `reverse`,
-    /// `module_info`, and whose export registry knows the genuinely-loaded
+    /// `module_info`, and whose active export-entry registry contains
     /// `lists:reverse/1`. The atoms exist for ALL three test MFAs, so the
     /// `[safe]` atom-gate passes and the EXPORT_EXT liveness gate is the only
     /// thing that can reject.
@@ -1775,11 +2068,16 @@ mod tests {
         }
         let registry = Arc::new(crate::export_registry::ExportRegistry::new());
         registry.register_module_exports("lists", &[("reverse", 1)]);
+        registry.commit_etf_entries(&[(
+            erly_symbols::Atom::from_utf8(b"lists").unwrap(),
+            erly_symbols::Atom::from_utf8(b"reverse").unwrap(),
+            1,
+        )]);
         pt.set_export_lookup(registry);
         pt
     }
 
-    /// `[safe]` decodes an EXPORT_EXT whose MFA IS a loaded export.
+    /// `[safe]` decodes an EXPORT_EXT whose MFA has an active export entry.
     #[test]
     fn b2t_2_safe_accepts_loaded_export_ext_fun() {
         let pid = dummy_pid();
@@ -1795,9 +2093,9 @@ mod tests {
     }
 
     /// `[safe]` rejects an EXPORT_EXT whose atoms all exist but whose MFA is NOT
-    /// a currently-loaded export. This is the crux divergence from a pure
+    /// an active export entry. This is the crux divergence from a pure
     /// atom-gate: `lists` and `module_info` are both interned, so the atom-gate
-    /// passes; only DREAM's conservative loaded-export check can reject.
+    /// passes; only the active-code-index check can reject.
     #[test]
     fn b2t_2_safe_rejects_unloaded_export_ext_fun() {
         let pid = dummy_pid();

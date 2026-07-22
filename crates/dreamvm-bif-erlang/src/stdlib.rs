@@ -2784,7 +2784,7 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
         ReprView::Fun(closure) => {
             let m = Term::atom_indexed(closure.module.clone());
             let f = Term::atom_indexed(closure.function.clone());
-            let a = Term::int(closure.arity as i64);
+            let a = Term::int(i64::from(closure.callable_arity()));
             Ok(Term::tuple(vec![m, f, a]))
         }
         _ => Err(Exception::badarg_no_interner()),
@@ -2878,7 +2878,7 @@ fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term>
         "type" => atom_term(if is_local { "local" } else { "external" }),
         "module" => Term::atom_indexed(closure.module.clone()),
         "name" => Term::atom_indexed(closure.function.clone()),
-        "arity" => Term::int(i64::from(closure.arity)),
+        "arity" => Term::int(i64::from(closure.callable_arity())),
         "env" => {
             // Build a proper list from the env vector (external funs have none).
             let mut list = Term::nil();

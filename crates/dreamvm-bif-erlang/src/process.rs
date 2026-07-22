@@ -6217,21 +6217,28 @@ fn bif_function_exported(
 /// Returns `true` if `(module_atom, function_atom, arity)` matches any entry
 /// in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
 ///
-/// Compares `AtomIndex` values by interning BIF entry strings into the same
-/// static `AtomTable` instance used by `is_atom_named`. Used by both
-/// `erlang:function_exported/3` and `erlang:is_builtin/3` (via the
-/// `time_calendar` module).
+/// Compares the canonical atom strings directly with the registry entry
+/// strings. Used by both `erlang:function_exported/3` and
+/// `erlang:is_builtin/3` (via the `time_calendar` module).
 pub(crate) fn is_builtin_by_idx(
     module_atom: &dreamvm_term::AtomIndex,
     function_atom: &dreamvm_term::AtomIndex,
+    arity: u32,
+) -> bool {
+    is_builtin_atoms(module_atom.atom(), function_atom.atom(), arity)
+}
+
+pub(crate) fn is_builtin_atoms(
+    module_atom: &erly_symbols::Atom,
+    function_atom: &erly_symbols::Atom,
     arity: u32,
 ) -> bool {
     use crate::dispatch::BIF_REGISTRY;
     // Check pure BIF registry.
     for entry in BIF_REGISTRY.iter() {
         if entry.arity == arity
-            && is_atom_named_idx(module_atom, entry.module)
-            && is_atom_named_idx(function_atom, entry.function)
+            && module_atom.as_str() == entry.module
+            && function_atom.as_str() == entry.function
         {
             // ADR 0036: a capability-gated BIF is a builtin only on a VM that
             // enabled its tag. On a VM without it the BIF was filtered out of the
@@ -6248,8 +6255,8 @@ pub(crate) fn is_builtin_by_idx(
     // Check process BIF registry.
     for entry in PROCESS_BIF_REGISTRY.iter() {
         if entry.arity == arity
-            && is_atom_named_idx(module_atom, entry.module)
-            && is_atom_named_idx(function_atom, entry.function)
+            && module_atom.as_str() == entry.module
+            && function_atom.as_str() == entry.function
         {
             return true;
         }

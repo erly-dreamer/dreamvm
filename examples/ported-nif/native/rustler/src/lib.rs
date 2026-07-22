@@ -122,9 +122,14 @@ fn load(env: rustler::Env<'_>, load_info: rustler::Term<'_>) -> bool {
 }
 
 #[rustler::nif]
-fn init_report() -> (i64, bool, bool, bool, i64, bool, bool) {
+fn init_report(env: rustler::Env<'_>) -> (i64, bool, bool, bool, i64, bool, bool) {
     let load_conversions_ok =
         LOAD_SERDE_OK.load(Ordering::Relaxed) && LOAD_REFERENCE_OK.load(Ordering::Relaxed);
+    let init_export = export_etf(
+        b"ported_nif_etf_init_novel_7f43b691_export_module",
+        b"ported_nif_etf_init_novel_7f43b691_export_function",
+        3,
+    );
     (
         LOAD_INFO.load(Ordering::Relaxed),
         AUTO_REREGISTRATION_REJECTED.load(Ordering::Relaxed),
@@ -132,7 +137,7 @@ fn init_report() -> (i64, bool, bool, bool, i64, bool, bool) {
         LOAD_TIMESLICE_EXHAUSTED.load(Ordering::Relaxed),
         LOAD_THREAD_CONTEXT.load(Ordering::Relaxed) as i64,
         LOAD_ETF_OK.load(Ordering::Relaxed),
-        load_conversions_ok,
+        load_conversions_ok && env.binary_to_term(&init_export).is_some(),
     )
 }
 
@@ -411,6 +416,14 @@ fn export_etf(module: &[u8], function: &[u8], arity: u8) -> Vec<u8> {
     data
 }
 
+fn export_etf_arity_256(module: &[u8], function: &[u8]) -> Vec<u8> {
+    let mut data = vec![131, 113];
+    data.extend_from_slice(&small_atom_etf(module)[1..]);
+    data.extend_from_slice(&small_atom_etf(function)[1..]);
+    data.extend_from_slice(&[98, 0, 0, 1, 0]);
+    data
+}
+
 fn etf_decode_checks(
     env: rustler::Env<'_>,
     compressed: Option<&[u8]>,
@@ -429,6 +442,7 @@ fn etf_decode_checks(
     let novel_export_module_atom = small_atom_etf(&novel_export_module);
     let novel_export_function_atom = small_atom_etf(&novel_export_function);
     let novel_export = export_etf(&novel_export_module, &novel_export_function, 3);
+    let wide_novel_export = export_etf_arity_256(&novel_export_module, &novel_export_function);
 
     let trailing_result = env.binary_to_term(&trailing);
     let trailing_used = trailing_result.as_ref().map_or(0, |(_, used)| *used);
@@ -449,6 +463,7 @@ fn etf_decode_checks(
 
     let safe_export_visible_before = env.binary_to_term(&novel_export).is_some();
     let trusted_export = unsafe { env.binary_to_term_trusted(&novel_export) }.is_some();
+    let trusted_wide_export = unsafe { env.binary_to_term_trusted(&wide_novel_export) }.is_some();
     let safe_export_visible_after = env.binary_to_term(&novel_export).is_some();
     let safe_export_visibility_ok = if require_first_admission {
         !safe_export_visible_before && !safe_export_visible_after
@@ -467,7 +482,7 @@ fn etf_decode_checks(
         env.binary_to_term(&active).is_some(),
         trusted_export_atoms,
         safe_export_visibility_ok,
-        trusted_export,
+        trusted_export && trusted_wide_export,
         safe_export_visibility_ok,
     ];
     if let Some(compressed) = compressed {

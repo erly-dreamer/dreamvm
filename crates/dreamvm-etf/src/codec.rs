@@ -23,6 +23,7 @@ use std::io::Read as _;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
 use erly_etf::MinorVersion;
+use erly_symbols::Atom;
 
 use crate::error::EtfError;
 
@@ -62,6 +63,10 @@ impl Default for DecodeLimits {
 // ---------------------------------------------------------------------------
 
 const TAG_ATOM_EXT: u8 = 100;
+// Temporary ceiling for the legacy recursive structural-width helper. The
+// prerequisite iterative ETF traversal program removes Rust-stack recursion
+// rather than treating this implementation bound as OTP semantics.
+const STRUCTURAL_WIDTH_DEPTH_CAP: u32 = 1024;
 const TAG_SMALL_ATOM_EXT: u8 = 115;
 const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
@@ -326,17 +331,13 @@ fn walk_atoms(
                 // and function atoms (OTP `dec_atom(... flags)`, external.c
                 // EXPORT_EXT arm ~4993-4997).
                 //
-                // KNOWN DIVERGENCE (export-liveness): OTP's safe flag does MORE
-                // than gate the atoms here. After decoding mod/name/arity it
+                // OTP's safe flag does more than gate the atoms here. After
+                // decoding mod/name/arity it
                 // runs `if (!erts_active_export_entry(mod, name, arity)) goto
-                // error;` (external.c ~5011), so under [safe] OTP rejects an
-                // `fun M:F/A` whose MFA is not a currently-loaded export -- even
-                // when all three atoms already exist. That liveness check needs
-                // the loaded-code table, which is NOT in scope at this format
-                // tier (the prescan only has an `AtomTable`). The codec admits
-                // an export whose atoms exist; the active-export gate belongs in
-                // the `binary_to_term/2` BIF (dreamvm-bif-erlang), which has the
-                // code server. Tracked as a BIF-tier follow-up.
+                // error;` (external.c ~5011). That active-entry check needs VM
+                // code-index state, which is intentionally outside this format
+                // walk. The BIF and NIF adapters apply it after decoding through
+                // their per-VM `ExportLookup`; this tier only checks atoms.
                 push_sequential(&mut stack, rest, 3, payload, limits)?;
             }
             TAG_FUN_EXT => {
@@ -485,11 +486,65 @@ fn term_byte_width_with_policy(
     limits: DecodeLimits,
     reject_compressed: bool,
 ) -> Result<usize, EtfError> {
+    term_byte_width_with_depth(
+        payload,
+        pos,
+        limits,
+        reject_compressed,
+        limits.max_depth.saturating_add(1),
+    )
+}
+
+/// Width one term with an explicit recursion budget.
+///
+/// The iterative depth validator calls this while skipping typed fields, so
+/// those otherwise-semantic children cannot hide an unbounded recursive width
+/// walk. `remaining_depth` includes the current term; container children spend
+/// one unit, matching the direct decoder's `read_term(depth - 1)` convention.
+fn term_byte_width_with_depth(
+    payload: &[u8],
+    pos: usize,
+    limits: DecodeLimits,
+    reject_compressed: bool,
+    remaining_depth: u32,
+) -> Result<usize, EtfError> {
+    term_byte_width_with_budgets(
+        payload,
+        pos,
+        limits,
+        reject_compressed,
+        remaining_depth,
+        STRUCTURAL_WIDTH_DEPTH_CAP,
+    )
+}
+
+fn term_byte_width_with_budgets(
+    payload: &[u8],
+    pos: usize,
+    limits: DecodeLimits,
+    reject_compressed: bool,
+    remaining_depth: u32,
+    structural_calls_left: u32,
+) -> Result<usize, EtfError> {
+    if structural_calls_left == 0 {
+        return Err(EtfError::DepthLimitExceeded {
+            depth: STRUCTURAL_WIDTH_DEPTH_CAP.saturating_add(1),
+            max: STRUCTURAL_WIDTH_DEPTH_CAP,
+        });
+    }
+    if remaining_depth == 0 {
+        return Err(EtfError::DepthLimitExceeded {
+            depth: limits.max_depth.saturating_add(1),
+            max: limits.max_depth,
+        });
+    }
     if pos >= payload.len() {
         return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
     }
     let tag = payload[pos];
     let rest = pos + 1;
+    let child_depth = remaining_depth - 1;
+    let child_structural_calls = structural_calls_left - 1;
     match tag {
         TAG_NIL_EXT => Ok(rest),
         TAG_ATOM_CACHE_REF => Ok(rest + 1),
@@ -537,7 +592,14 @@ fn term_byte_width_with_policy(
             let arity = read_u8(payload, rest)? as usize;
             let mut p = rest + 1;
             for _ in 0..arity {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
@@ -545,7 +607,14 @@ fn term_byte_width_with_policy(
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
@@ -553,7 +622,14 @@ fn term_byte_width_with_policy(
             let len = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..len + 1 {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
@@ -561,71 +637,172 @@ fn term_byte_width_with_policy(
             let arity = read_u32(payload, rest)? as usize;
             let mut p = rest + 4;
             for _ in 0..arity * 2 {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
         TAG_RECORD_EXT => {
             let field_count = read_u32(payload, rest)? as usize;
-            let child_count = field_count
-                .checked_mul(2)
-                .and_then(|count| count.checked_add(2))
+            let typed_count = field_count
+                .checked_add(2)
                 .ok_or(EtfError::Decode(erly_etf::DecodeError::Truncated))?;
             let mut p = rest + 5;
-            for _ in 0..child_count {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+            // Module, record name, and field names are atom-typed fields read
+            // at the record's semantic depth. Structural recursion still
+            // spends budget because sizing deliberately remains generic.
+            for _ in 0..typed_count {
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    remaining_depth,
+                    child_structural_calls,
+                )?;
+            }
+            for _ in 0..field_count {
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
         TAG_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 1-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 4 + 4 + 1)
         }
         TAG_NEW_PID_EXT => {
             // node atom + 4-byte id + 4-byte serial + 4-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 4 + 4 + 4)
         }
         TAG_PORT_EXT => {
             // node atom + 4-byte id + 1-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 4 + 1)
         }
         TAG_NEW_PORT_EXT => {
             // node atom + 4-byte id + 4-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 4 + 4)
         }
         TAG_V4_PORT_EXT => {
             // node atom + 8-byte id + 4-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 8 + 4)
         }
         TAG_REFERENCE_EXT => {
             // node atom + 2-byte id + 1-byte creation
-            let node_end = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 2 + 1)
         }
         TAG_NEW_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 1-byte creation + id_len*4 ids
-            let node_end =
-                term_byte_width_with_policy(payload, rest + 2, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest + 2,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 1 + id_len * 4)
         }
         TAG_NEWER_REFERENCE_EXT => {
             let id_len = read_u16(payload, rest)? as usize;
             // 2-byte len + node atom + 4-byte creation + id_len*4 ids
-            let node_end =
-                term_byte_width_with_policy(payload, rest + 2, limits, reject_compressed)?;
+            let node_end = term_byte_width_with_budgets(
+                payload,
+                rest + 2,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(node_end + 4 + id_len * 4)
         }
         TAG_EXPORT_EXT => {
             // module atom + function atom + arity (SMALL_INTEGER_EXT = 2 bytes)
-            let p1 = term_byte_width_with_policy(payload, rest, limits, reject_compressed)?;
-            let p2 = term_byte_width_with_policy(payload, p1, limits, reject_compressed)?;
-            let p3 = term_byte_width_with_policy(payload, p2, limits, reject_compressed)?;
+            let p1 = term_byte_width_with_budgets(
+                payload,
+                rest,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
+            let p2 = term_byte_width_with_budgets(
+                payload,
+                p1,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
+            let p3 = term_byte_width_with_budgets(
+                payload,
+                p2,
+                limits,
+                reject_compressed,
+                child_depth,
+                child_structural_calls,
+            )?;
             Ok(p3)
         }
         TAG_FUN_EXT => {
@@ -648,9 +825,26 @@ fn term_byte_width_with_policy(
                 });
             }
             let mut p = rest + 4 + 1 + 16 + 4 + 4;
-            // module, old_index, old_uniq, creator pid, free variables
-            for _ in 0..num_free + 4 {
-                p = term_byte_width_with_policy(payload, p, limits, reject_compressed)?;
+            // Module is an atom-typed field at the fun's semantic depth.
+            p = term_byte_width_with_budgets(
+                payload,
+                p,
+                limits,
+                reject_compressed,
+                remaining_depth,
+                child_structural_calls,
+            )?;
+            // old_index, old_uniq, creator pid, and free variables are decoded
+            // through the enclosing fun's child depth.
+            for _ in 0..num_free + 3 {
+                p = term_byte_width_with_budgets(
+                    payload,
+                    p,
+                    limits,
+                    reject_compressed,
+                    child_depth,
+                    child_structural_calls,
+                )?;
             }
             Ok(p)
         }
@@ -663,7 +857,18 @@ fn term_byte_width_with_policy(
                     reason: "COMPRESSED_EXT is not accepted by enif_binary_to_term",
                 });
             }
-            let (_inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
+            let (inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
+            // Sizing is a no-side-effect structural pass. Validate that the
+            // inflated bytes contain a complete first term before a caller can
+            // enter the stateful decoder (which may report EXPORT_EXT hooks).
+            term_byte_width_with_budgets(
+                &inflated,
+                0,
+                limits,
+                false,
+                remaining_depth,
+                child_structural_calls,
+            )?;
             Ok(end)
         }
         _other => Err(EtfError::Decode(erly_etf::DecodeError::Truncated)),
@@ -815,6 +1020,40 @@ pub fn binary_to_term_used_with_opts(
     decode_one_term_used_from_prefix(bytes)
 }
 
+/// Decode a trusted term while admitting atoms and reporting each valid
+/// `EXPORT_EXT` in wire order as the decoder reaches them.
+///
+/// The hook is intentionally incremental: OTP may create an export stub before
+/// a later sibling makes the complete term invalid, and that earlier staging
+/// side effect survives the failed decode. Returning `false` from `atom_hook`
+/// stops traversal before later atoms or exports and reports
+/// [`EtfError::AtomTableCapExceeded`]. Module and function atoms are admitted
+/// before their export hook. This entry point deliberately has no `safe`
+/// selector: mutating hooks are only valid for trusted decoding.
+#[doc(hidden)]
+pub fn binary_to_term_used_trusted_with_hooks(
+    bytes: &[u8],
+    atom_table: &AtomTable,
+    limits: DecodeLimits,
+    atom_hook: &mut dyn FnMut(&Atom) -> bool,
+    hook: &mut dyn FnMut(Atom, Atom, u32),
+) -> Result<(Term, usize), EtfError> {
+    validate_decode_options(bytes, false, atom_table, limits)?;
+    crate::decode::binary_to_term_used_trusted_with_hooks(bytes, atom_hook, hook)
+}
+
+/// Run the trusted ordered-hook decoder after the caller has already validated
+/// and sliced one complete structural prefix with
+/// [`external_term_prefix_len_with_opts`].
+#[doc(hidden)]
+pub fn binary_to_term_used_structurally_validated_trusted_with_hooks(
+    bytes: &[u8],
+    atom_hook: &mut dyn FnMut(&Atom) -> bool,
+    hook: &mut dyn FnMut(Atom, Atom, u32),
+) -> Result<(Term, usize), EtfError> {
+    crate::decode::binary_to_term_used_trusted_with_hooks(bytes, atom_hook, hook)
+}
+
 /// Return the exact byte length of the first version-prefixed ETF term while
 /// applying DREAM's defensive decode limits to that term alone.
 ///
@@ -867,10 +1106,8 @@ pub fn external_term_prefix_len_with_opts(
 ///   Only consulted when `safe = true`.
 /// - `limits`: depth and size caps. Enforced before the full decode; a payload
 ///   whose raw byte size exceeds `limits.max_size_bytes` is rejected without
-///   decode.  The depth cap is enforced by erly-etf's `DEPTH_CAP` constant
-///   (1024), which is tighter than `limits.max_depth` when below 1024 and the
-///   same or less restrictive above it; DREAM's additional depth check catches
-///   values below the codec's hard defensive cap.
+///   decode. The depth cap is enforced by the direct decoder's legacy
+///   1024-level ceiling together with DREAM's configured depth check.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`;
 /// `ERTS_DIST_EXT_BTT_SAFE` guard; `dest_len > 32*1024*1024` compressed-size
@@ -951,7 +1188,7 @@ fn check_depth_with_policy(
             continue;
         }
         if pos >= payload.len() {
-            break; // truncated; will surface in the real decode
+            return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
         }
 
         let tag = payload[pos];
@@ -960,7 +1197,7 @@ fn check_depth_with_policy(
 
         match tag {
             TAG_SMALL_TUPLE_EXT => {
-                let arity = read_u8(payload, rest).unwrap_or(0) as usize;
+                let arity = read_u8(payload, rest)? as usize;
                 pos = rest + 1;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
@@ -976,7 +1213,7 @@ fn check_depth_with_policy(
                 continue;
             }
             TAG_LARGE_TUPLE_EXT => {
-                let arity = read_u32(payload, rest).unwrap_or(0) as usize;
+                let arity = read_u32(payload, rest)? as usize;
                 pos = rest + 4;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
@@ -992,7 +1229,7 @@ fn check_depth_with_policy(
                 continue;
             }
             TAG_LIST_EXT => {
-                let len = read_u32(payload, rest).unwrap_or(0) as usize;
+                let len = read_u32(payload, rest)? as usize;
                 pos = rest + 4;
                 if len > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
@@ -1008,7 +1245,7 @@ fn check_depth_with_policy(
                 continue;
             }
             TAG_MAP_EXT => {
-                let arity = read_u32(payload, rest).unwrap_or(0) as usize;
+                let arity = read_u32(payload, rest)? as usize;
                 pos = rest + 4;
                 if arity > 0 {
                     let new_depth = depth_stack.len() as u32 + 1;
@@ -1024,13 +1261,21 @@ fn check_depth_with_policy(
                 continue;
             }
             TAG_RECORD_EXT => {
-                let field_count = read_u32(payload, rest).unwrap_or(0) as usize;
+                let field_count = read_u32(payload, rest)? as usize;
                 let mut values_at = rest + 5;
                 // Module, record name, and field names are atoms read outside
                 // the recursive value decoder.
                 for _ in 0..field_count.saturating_add(2) {
-                    values_at =
-                        term_byte_width_with_policy(payload, values_at, limits, reject_compressed)?;
+                    values_at = term_byte_width_with_depth(
+                        payload,
+                        values_at,
+                        limits,
+                        reject_compressed,
+                        limits
+                            .max_depth
+                            .saturating_sub(depth_stack.len() as u32)
+                            .saturating_add(1),
+                    )?;
                 }
                 pos = values_at;
                 if field_count > 0 {
@@ -1056,14 +1301,6 @@ fn check_depth_with_policy(
                     });
                 }
                 let mut nested_at = rest + 4 + 1 + 16 + 4 + 4;
-                // Skip module, old_index, and old_uniq. Creator pid and the
-                // environment are decoded one level below the fun.
-                for _ in 0..3 {
-                    nested_at =
-                        term_byte_width_with_policy(payload, nested_at, limits, reject_compressed)?;
-                }
-                pos = nested_at;
-                let child_count = num_free + 1;
                 let new_depth = depth_stack.len() as u32 + 1;
                 if new_depth > limits.max_depth {
                     return Err(EtfError::DepthLimitExceeded {
@@ -1071,6 +1308,30 @@ fn check_depth_with_policy(
                         max: limits.max_depth,
                     });
                 }
+                // Module is read directly at the fun's depth. OldIndex and
+                // OldUniq now use generic `dec_term`-equivalent decoding at
+                // the same child depth as creator pid and free variables.
+                nested_at = term_byte_width_with_depth(
+                    payload,
+                    nested_at,
+                    limits,
+                    reject_compressed,
+                    limits
+                        .max_depth
+                        .saturating_sub(depth_stack.len() as u32)
+                        .saturating_add(1),
+                )?;
+                for _ in 0..2 {
+                    nested_at = term_byte_width_with_depth(
+                        payload,
+                        nested_at,
+                        limits,
+                        reject_compressed,
+                        limits.max_depth.saturating_sub(new_depth).saturating_add(1),
+                    )?;
+                }
+                pos = nested_at;
+                let child_count = num_free + 1;
                 depth_stack.push(remaining);
                 remaining = child_count;
                 continue;
@@ -1082,7 +1343,16 @@ fn check_depth_with_policy(
                     });
                 }
                 let (inflated, end) = inflate_compressed_payload(payload, rest, limits)?;
-                check_depth_with_policy(&inflated, limits, false)?;
+                term_byte_width_with_depth(
+                    &inflated,
+                    0,
+                    limits,
+                    false,
+                    limits
+                        .max_depth
+                        .saturating_sub(depth_stack.len() as u32)
+                        .saturating_add(1),
+                )?;
                 pos = end;
                 continue;
             }
@@ -1090,10 +1360,19 @@ fn check_depth_with_policy(
         }
 
         // Leaf or complex term: advance position by byte width.
-        pos = match term_byte_width_with_policy(payload, pos, limits, reject_compressed) {
-            Ok(p) => p,
-            Err(_) => break, // truncated; let the real decoder catch it
-        };
+        pos = term_byte_width_with_depth(
+            payload,
+            pos,
+            limits,
+            reject_compressed,
+            limits
+                .max_depth
+                .saturating_sub(depth_stack.len() as u32)
+                .saturating_add(1),
+        )?;
+        if pos > payload.len() {
+            return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+        }
     }
     Ok(())
 }
@@ -1102,10 +1381,234 @@ fn check_depth_with_policy(
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::Term;
+    use dreamvm_term::{ReprView, Term};
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    fn small_atom_bytes(name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![TAG_SMALL_ATOM_UTF8_EXT, name.len() as u8];
+        bytes.extend_from_slice(name);
+        bytes
+    }
+
+    #[test]
+    fn trusted_hooks_stop_atom_admission_at_a_later_semantic_failure() {
+        let mut bytes = vec![131, TAG_SMALL_TUPLE_EXT, 3];
+        bytes.extend_from_slice(&small_atom_bytes(b"first"));
+        bytes.push(TAG_EXPORT_EXT);
+        bytes.extend_from_slice(&small_atom_bytes(b"module"));
+        bytes.extend_from_slice(&small_atom_bytes(b"function"));
+        // Structurally valid atom where EXPORT_EXT requires an integer arity.
+        bytes.extend_from_slice(&small_atom_bytes(b"bad_arity"));
+        bytes.extend_from_slice(&small_atom_bytes(b"unreached"));
+
+        let admitted = std::cell::RefCell::new(Vec::new());
+        let exports = std::cell::RefCell::new(Vec::new());
+        let mut admit = |atom: &Atom| {
+            admitted.borrow_mut().push(atom.as_str().to_owned());
+            true
+        };
+        let mut export = |module: Atom, function: Atom, arity: u32| {
+            exports.borrow_mut().push((
+                module.as_str().to_owned(),
+                function.as_str().to_owned(),
+                arity,
+            ));
+        };
+
+        assert!(
+            binary_to_term_used_trusted_with_hooks(
+                &bytes,
+                &AtomTable::default(),
+                DecodeLimits::default(),
+                &mut admit,
+                &mut export,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            admitted.into_inner(),
+            ["first", "module", "function", "bad_arity"],
+            "the arity child is fully decoded, but the later sibling is unreached"
+        );
+        assert!(exports.into_inner().is_empty());
+    }
+
+    #[test]
+    fn trusted_atom_capacity_short_circuits_before_export_staging() {
+        let mut bytes = vec![131, TAG_EXPORT_EXT];
+        bytes.extend_from_slice(&small_atom_bytes(b"module"));
+        bytes.extend_from_slice(&small_atom_bytes(b"function"));
+        bytes.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 0]);
+
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let mut admitted_count = 0;
+        let mut admit = |atom: &Atom| {
+            attempts.borrow_mut().push(atom.as_str().to_owned());
+            if admitted_count == 1 {
+                false
+            } else {
+                admitted_count += 1;
+                true
+            }
+        };
+        let mut export_count = 0;
+        let mut export = |_: Atom, _: Atom, _: u32| export_count += 1;
+
+        let error = binary_to_term_used_trusted_with_hooks(
+            &bytes,
+            &AtomTable::default(),
+            DecodeLimits::default(),
+            &mut admit,
+            &mut export,
+        )
+        .unwrap_err();
+        assert!(matches!(error, EtfError::AtomTableCapExceeded));
+        assert_eq!(attempts.into_inner(), ["module", "function"]);
+        assert_eq!(export_count, 0, "M/F admission precedes stub staging");
+    }
+
+    #[test]
+    fn trusted_depth_limit_rejects_nested_export_arity_before_hooks() {
+        let mut bytes = vec![131, TAG_EXPORT_EXT];
+        bytes.extend_from_slice(&small_atom_bytes(b"outer_module"));
+        bytes.extend_from_slice(&small_atom_bytes(b"outer_function"));
+        bytes.push(TAG_EXPORT_EXT);
+        bytes.extend_from_slice(&small_atom_bytes(b"inner_module"));
+        bytes.extend_from_slice(&small_atom_bytes(b"inner_function"));
+        bytes.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 0]);
+
+        let mut atom_count = 0;
+        let mut export_count = 0;
+        let error = binary_to_term_used_trusted_with_hooks(
+            &bytes,
+            &AtomTable::default(),
+            DecodeLimits {
+                max_depth: 1,
+                ..DecodeLimits::default()
+            },
+            &mut |_| {
+                atom_count += 1;
+                true
+            },
+            &mut |_, _, _| export_count += 1,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, EtfError::DepthLimitExceeded { .. }));
+        assert_eq!(
+            atom_count, 0,
+            "structural rejection precedes atom admission"
+        );
+        assert_eq!(
+            export_count, 0,
+            "structural rejection precedes stub staging"
+        );
+    }
+
+    #[test]
+    fn trusted_new_fun_integer_slot_fully_decodes_before_type_failure() {
+        let mut bytes = vec![131, TAG_NEW_FUN_EXT];
+        bytes.extend_from_slice(&0_u32.to_be_bytes()); // ignored size
+        bytes.push(0); // arity
+        bytes.extend_from_slice(&[0; 16]); // uniq
+        bytes.extend_from_slice(&0_u32.to_be_bytes()); // index
+        bytes.extend_from_slice(&0_u32.to_be_bytes()); // num_free
+        bytes.extend_from_slice(&small_atom_bytes(b"owner"));
+        bytes.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 0]); // old_index
+        // old_uniq is semantically invalid, but OTP decodes it completely first.
+        bytes.push(TAG_EXPORT_EXT);
+        bytes.extend_from_slice(&small_atom_bytes(b"nested_module"));
+        bytes.extend_from_slice(&small_atom_bytes(b"nested_function"));
+        bytes.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 3]);
+        // Complete creator pid keeps the structural pass side-effect free.
+        bytes.push(TAG_PID_EXT);
+        bytes.extend_from_slice(&small_atom_bytes(b"unreached_node"));
+        bytes.extend_from_slice(&[0; 9]);
+
+        let admitted = std::cell::RefCell::new(Vec::new());
+        let staged = std::cell::RefCell::new(Vec::new());
+        let error = binary_to_term_used_trusted_with_hooks(
+            &bytes,
+            &AtomTable::default(),
+            DecodeLimits::default(),
+            &mut |atom| {
+                admitted.borrow_mut().push(atom.as_str().to_owned());
+                true
+            },
+            &mut |module, function, arity| {
+                staged.borrow_mut().push((
+                    module.as_str().to_owned(),
+                    function.as_str().to_owned(),
+                    arity,
+                ));
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, EtfError::Decode(_)));
+        assert_eq!(
+            admitted.into_inner(),
+            ["owner", "nested_module", "nested_function"]
+        );
+        assert_eq!(
+            staged.into_inner(),
+            [("nested_module".to_owned(), "nested_function".to_owned(), 3)]
+        );
+    }
+
+    #[test]
+    fn export_ext_accepts_small_big_arity_values() {
+        let cases = [
+            (&[1_u8][..], 1_u32),
+            (&[0_u8, 1][..], 256_u32),
+            (&[0_u8, 1, 0][..], 256_u32),
+            (&[0xff_u8; 4][..], u32::MAX),
+            (&[0_u8, 0, 0, 0, 1][..], 0_u32),
+            (
+                &[0xff_u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07][..],
+                u32::MAX,
+            ),
+        ];
+        for (digits, expected) in cases {
+            let mut bytes = vec![131, TAG_EXPORT_EXT];
+            bytes.extend_from_slice(&small_atom_bytes(b"module"));
+            bytes.extend_from_slice(&small_atom_bytes(b"function"));
+            bytes.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits.len() as u8, 0]);
+            bytes.extend_from_slice(digits);
+
+            let term = binary_to_term(&bytes).expect("SMALL_BIG arity is a valid integer child");
+            let ReprView::Fun(closure) = term.view() else {
+                panic!("expected external fun");
+            };
+            assert_eq!(closure.arity, expected);
+        }
+
+        // LARGE_BIG normalizes through the same integer path.
+        let mut large = vec![131, TAG_EXPORT_EXT];
+        large.extend_from_slice(&small_atom_bytes(b"module"));
+        large.extend_from_slice(&small_atom_bytes(b"function"));
+        large.extend_from_slice(&[TAG_LARGE_BIG_EXT, 0, 0, 0, 8, 0]);
+        large.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07]);
+        let term = binary_to_term(&large).expect("LARGE_BIG arity normalizes to a small integer");
+        let ReprView::Fun(closure) = term.view() else {
+            panic!("expected external fun");
+        };
+        assert_eq!(closure.arity, u32::MAX);
+
+        for (digits, sign) in [
+            (&[0_u8, 0, 0, 0, 0, 0, 0, 0x08][..], 0_u8),
+            (&[1_u8][..], 1),
+        ] {
+            let mut rejected = vec![131, TAG_EXPORT_EXT];
+            rejected.extend_from_slice(&small_atom_bytes(b"module"));
+            rejected.extend_from_slice(&small_atom_bytes(b"function"));
+            rejected.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits.len() as u8, sign]);
+            rejected.extend_from_slice(digits);
+            assert!(binary_to_term(&rejected).is_err());
+        }
     }
 
     #[test]
@@ -1404,7 +1907,9 @@ mod tests {
             fun_label: u32::MAX,
             env: vec![Term::from(7i64)],
             index: 2,
-            old_uniq: 11,
+            // Low 32 bits of an OTP-accepted signed/wide small must survive
+            // NEW_FUN_EXT re-encoding rather than collapsing to zero.
+            old_uniq: u32::MAX,
             new_uniq: Some(Box::new([0x5Au8; 16])),
             kind: FunKind::Local,
             creator: Some(creator),
@@ -1741,8 +2246,8 @@ mod tests {
     /// export (`erts_active_export_entry`, external.c ~5011); for `erlang` (the
     /// prelude) that always holds. DREAM's codec tier has no loaded-code table,
     /// so it gates only the atoms -- the active-export liveness check belongs in
-    /// the `binary_to_term/2` BIF and is tracked as a follow-up (see the
-    /// EXPORT_EXT arm comment in `walk_atoms`).
+    /// the `binary_to_term/2` BIF and NIF adapter (see the EXPORT_EXT arm
+    /// comment in `walk_atoms`).
     #[test]
     fn diff_safe_export_gates_atoms() {
         let at = make_atom_table();

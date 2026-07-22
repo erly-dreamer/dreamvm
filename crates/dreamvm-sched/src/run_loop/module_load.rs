@@ -283,6 +283,15 @@ impl Scheduler {
         // authority conflict. `stage_module` rejects it and we fail loud rather
         // than guessing which hook transaction owns publication.
         let staged = code_server.stage_module(Arc::clone(&candidate), info, source);
+        if staged.is_ok() && on_load.is_some() {
+            // The initial staging flip publishes complete imports/exports in
+            // the same producer critical section, before the callback starts.
+            self.env
+                .modules
+                .read()
+                .unwrap()
+                .commit_etf_entries_for(&candidate);
+        }
         drop(code_server);
         let token = match staged {
             Ok(token) => token,
@@ -443,6 +452,7 @@ impl Scheduler {
         // the code-server guard, but acquire the dispatch lock only after that
         // work returns so interception never runs while both locks are held.
         let mut modules = self.env.modules.write().unwrap();
+        modules.commit_etf_entries_for(&candidate);
         modules.register(candidate);
         self.env
             .module_generation
@@ -636,12 +646,22 @@ impl Scheduler {
         let load_result = {
             let path_guard = self.env.code_path.read().unwrap();
             let mut server_guard = self.env.code_server.lock().unwrap();
-            server_guard.ensure_loaded(
+            let result = server_guard.ensure_loaded(
                 &erl_atom,
                 &path_guard,
                 &SchedAtomLowerer(&atom_table),
                 bif_table,
-            )
+            );
+            if matches!(result, Ok(dreamvm_code_server::EnsureLoaded::Loaded))
+                && let Some(candidate) = server_guard.lookup_current(&erl_atom)
+            {
+                self.env
+                    .modules
+                    .read()
+                    .unwrap()
+                    .commit_etf_entries_for(&candidate);
+            }
+            result
         };
 
         match load_result {
@@ -696,12 +716,20 @@ impl Scheduler {
                             // on_load returned `ok`: commit the load.
                             // The module is already in code_server.curr; now
                             // add it to the interpreter dispatch table.
-                            let ok_dm = self
-                                .env
-                                .code_server
-                                .lock()
-                                .unwrap()
-                                .lookup_current(&erl_atom);
+                            let ok_dm = {
+                                let code_server = self.env.code_server.lock().unwrap();
+                                let module = code_server.lookup_current(&erl_atom);
+                                if let Some(module) = module.as_ref() {
+                                    // The successful callback flip promotes
+                                    // stubs created during on_load.
+                                    self.env
+                                        .modules
+                                        .read()
+                                        .unwrap()
+                                        .commit_etf_entries_for(module);
+                                }
+                                module
+                            };
                             if let Some(dm) = ok_dm {
                                 self.register_import_validated_module(&erl_atom, dm)?;
                             }
@@ -764,7 +792,7 @@ impl Scheduler {
         module_name: &erly_symbols::Atom,
         module: Arc<dreamvm_ir::DreamModule>,
     ) -> Result<(), String> {
-        match self.try_register_module(module) {
+        match self.try_register_module_mirror(module) {
             Ok(()) => Ok(()),
             Err(error) => {
                 use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
@@ -1026,6 +1054,42 @@ mod tests {
         }
     }
 
+    fn bif_table_with_persistent_term() -> dreamvm_bif_erlang::BifTable {
+        let mut table = dreamvm_bif_erlang::BifTable::new();
+        table.extend_entries(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|entry| {
+            dreamvm_error::BifRegistration::manual(
+                entry.module,
+                entry.function,
+                entry.arity,
+                entry.cost,
+                entry.func,
+                entry.cost_metadata,
+                "dreamvm-persistent-term",
+                "dreamvm_persistent_term::dispatch::BIF_REGISTRY",
+            )
+        }));
+        table
+    }
+
+    fn drive_autoload_completion(
+        scheduler: &mut Scheduler,
+        waiter: &ErlPid,
+    ) -> AutoloadCompletion {
+        for _ in 0..100 {
+            let _ = scheduler.run_one();
+            if let Some((_, completion)) = scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(waiter)
+            {
+                return completion;
+            }
+        }
+        panic!("on_load hook did not complete within 100 slots")
+    }
+
     fn intercepted_wrapper_fixture(
         scheduler: &Scheduler,
         md5_byte: u8,
@@ -1144,6 +1208,160 @@ mod tests {
                 .take_completion(&waiter),
             Some((_, AutoloadCompletion::Loaded))
         ));
+    }
+
+    #[test]
+    fn slot_end_registry_mirror_does_not_publish_a_later_staged_stub() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let candidate = prepared_fixture(&scheduler, "factorial").candidate;
+        scheduler.register_module(Arc::clone(&candidate));
+
+        let registry = scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .export_registry();
+        let module = erly_symbols::Atom::from_utf8(b"mirror_staged_module").unwrap();
+        let function = erly_symbols::Atom::from_utf8(b"mirror_staged_function").unwrap();
+        registry.stage_etf_entries(&[(module.clone(), function.clone(), 7)]);
+
+        scheduler.register_module_mirror(candidate);
+        assert!(!registry.is_etf_entry_active(&module, &function, 7));
+
+        let unrelated = prepared_fixture(&scheduler, "on_load_fail").candidate;
+        scheduler.register_module(unrelated);
+        assert!(registry.is_etf_entry_active(&module, &function, 7));
+    }
+
+    #[test]
+    fn batch_and_atomic_publication_commit_one_aggregate_etf_flip() {
+        let scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let first = prepared_fixture(&scheduler, "factorial").candidate;
+        let second = prepared_fixture(&scheduler, "on_load_fail").candidate;
+        let modules = scheduler.env.modules.read().unwrap();
+        let registry = modules.export_registry();
+        let staged_module = erly_symbols::Atom::from_utf8(b"aggregate_staged_module").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"aggregate_staged_function").unwrap();
+        registry.stage_etf_entries(&[(
+            staged_module.clone(),
+            staged_function.clone(),
+            0,
+        )]);
+
+        modules.commit_etf_entries_for_modules([first.as_ref(), second.as_ref()]);
+
+        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        for module in [first, second] {
+            for (function, arity) in &module.metadata.exports {
+                assert!(registry.is_etf_entry_active(
+                    module.name.atom(),
+                    function.atom(),
+                    *arity,
+                ));
+            }
+            for (import_module, function, arity) in &module.imports {
+                assert!(registry.is_etf_entry_active(
+                    import_module.atom(),
+                    function.atom(),
+                    *arity,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_on_load_leaves_callback_stub_staged_until_the_next_flip() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let prepared = prepared_fixture(&scheduler, "on_load_fail");
+        let module_name = prepared.candidate.name.clone();
+        let waiter = caller(20);
+        let flight = match scheduler
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .begin(&module_name, &waiter)
+        {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        scheduler.install_prepared_autoload(module_name, flight, prepared);
+
+        let registry = scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .export_registry();
+        let staged_module = erly_symbols::Atom::from_utf8(b"failed_hook_module").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"failed_hook_function").unwrap();
+        registry.stage_etf_entries(&[(
+            staged_module.clone(),
+            staged_function.clone(),
+            0,
+        )]);
+
+        assert!(matches!(
+            drive_autoload_completion(&mut scheduler, &waiter),
+            AutoloadCompletion::Failed(_)
+        ));
+        assert!(!registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+
+        let unrelated = prepared_fixture(&scheduler, "factorial").candidate;
+        scheduler.register_module(unrelated);
+        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+    }
+
+    #[test]
+    fn successful_on_load_promotes_callback_stub_in_its_commit() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            bif_table_with_persistent_term(),
+        );
+        let prepared = prepared_fixture(&scheduler, "on_load_ok");
+        let module_name = prepared.candidate.name.clone();
+        let waiter = caller(21);
+        let flight = match scheduler
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .begin(&module_name, &waiter)
+        {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        scheduler.install_prepared_autoload(module_name, flight, prepared);
+
+        let registry = scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .export_registry();
+        let staged_module = erly_symbols::Atom::from_utf8(b"successful_hook_module").unwrap();
+        let staged_function = erly_symbols::Atom::from_utf8(b"successful_hook_function").unwrap();
+        registry.stage_etf_entries(&[(
+            staged_module.clone(),
+            staged_function.clone(),
+            0,
+        )]);
+
+        assert!(matches!(
+            drive_autoload_completion(&mut scheduler, &waiter),
+            AutoloadCompletion::Loaded
+        ));
+        assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
     }
 
     #[test]

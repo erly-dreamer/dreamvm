@@ -159,13 +159,14 @@ pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
     // OTP accepts any non-negative integer; a positive bignum is valid but
     // can never match a real fun arity (sentinel `want_arity = None`).
     let want_arity: Option<u32> = match arity.view() {
-        ReprView::Int(n) if n >= 0 => Some(n as u32),
+        ReprView::Int(n) if (0..=i64::from(u32::MAX)).contains(&n) => Some(n as u32),
+        ReprView::Int(n) if n >= 0 => None,
         ReprView::Int(_) => return Err(Exception::badarg_no_interner()),
         ReprView::BigInt(b) if !b.is_negative() => None,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let matched = match (term.view(), want_arity) {
-        (ReprView::Fun(c), Some(want)) => c.arity == want,
+        (ReprView::Fun(c), Some(want)) => c.callable_arity() == want,
         _ => false,
     };
     Ok(bool_term(matched))
@@ -418,7 +419,7 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{FunClosure, FunKind, ReprView, Term};
+    use dreamvm_term::{FunClosure, FunKind, ReprOwned, ReprView, Term};
     use num_bigint::BigInt;
 
     /// Build a local fun of the given user-visible arity (env-free).
@@ -471,6 +472,29 @@ mod tests {
         // valid non-negative arity argument; it just exceeds the fun-arity
         // ceiling so nothing matches.
         let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(256)).unwrap();
+        assert!(!is_true(&r));
+    }
+
+    #[test]
+    fn is_function_2_external_etf_arity_256_has_callable_arity_zero() {
+        let mut external = fun_of_arity(256);
+        let ReprOwned::Fun(mut closure) = external.into_repr_owned() else {
+            unreachable!("fixture is a fun")
+        };
+        closure.kind = FunKind::External;
+        external = Term::fun(closure);
+
+        assert!(is_true(
+            &bif_is_function_2_inner(external.clone(), Term::int(0)).unwrap()
+        ));
+        assert!(!is_true(
+            &bif_is_function_2_inner(external, Term::int(256)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_function_2_int_above_u32_is_valid_but_never_wraps_to_match() {
+        let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(1_i64 << 32)).unwrap();
         assert!(!is_true(&r));
     }
 

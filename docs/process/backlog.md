@@ -195,17 +195,6 @@ alone.
   recovers a still-live payload; an expired association decodes as an ordinary
   reference; another VM must never recover it. Cover all three outcomes and
   prove that retaining only the encoded binary does not retain the resource.
-- **Export-table entry parity for safe ETF.** Extend the per-VM export model
-  beyond loaded functions to inactive/error-handler entries in the active
-  code index. Preserve OTP's ordering: safe decode consults active entries;
-  ordinary/trusted decode may create a staging stub; only a later successful
-  code-index commit makes that stub active and safe-visible, without making
-  `function_exported/3` true. A successful `on_load` promotes its
-  callback-created stub. After a failed `on_load`, that stub remains staged
-  until the next unrelated successful commit; missing imports are already
-  active from the earlier validated staging commit. Delete/purge retains
-  entries. Differentially pin this ordering and VM isolation.
-
 #### Measured lanes
 
 - Reopen the bounded CRIU/Firecracker checkpoint experiment only under the

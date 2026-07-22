@@ -1778,6 +1778,29 @@ impl Scheduler {
         &mut self,
         module: Arc<DreamModule>,
     ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        self.try_register_module_inner(module, true)
+    }
+
+    /// Mirror a generation whose producer already committed its ETF table
+    /// flip. Slot-end registration must not promote stubs staged afterward.
+    pub(crate) fn register_module_mirror(&mut self, module: Arc<DreamModule>) {
+        if let Err(error) = self.try_register_module_inner(module, false) {
+            tracing::error!(error = %error, "module rejected by strict native import validation");
+        }
+    }
+
+    pub(crate) fn try_register_module_mirror(
+        &mut self,
+        module: Arc<DreamModule>,
+    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        self.try_register_module_inner(module, false)
+    }
+
+    fn try_register_module_inner(
+        &mut self,
+        module: Arc<DreamModule>,
+        publish_etf_entries: bool,
+    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
         let module_name = module.name.atom().as_str();
         let missing =
             self.env
@@ -1809,6 +1832,11 @@ impl Scheduler {
             );
         }
         let mut guard = self.env.modules.write().unwrap();
+        if publish_etf_entries {
+            // Public registration is initial assembly publication and has no
+            // CodeServer producer, so it owns this successful flip.
+            guard.commit_etf_entries_for(&module);
+        }
         guard.register(module);
         self.env
             .module_generation

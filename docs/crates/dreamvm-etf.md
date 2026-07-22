@@ -61,10 +61,25 @@ data is an error; the encoder never invents it. Counts and byte lengths that do
 not fit their ETF wire fields also return an error rather than truncating or
 panicking.
 
+OTP accepts a non-negative integer in an `EXPORT_EXT` arity field through the
+largest small integer. It retains the value truncated to `u32` for the MFA and
+direct re-encoding, while the callable fun header and `fun_info` expose only
+the low byte. DREAM's direct codec preserves that split. The generic
+`erly_etf::Export` bridge still carries `u8`, so `dream_to_etf` rejects an
+external fun whose retained MFA arity exceeds 255; callers that need this
+malformed-but-accepted OTP edge must use the direct codec.
+
+`NEW_FUN_EXT` similarly decodes its legacy OldIndex and OldUniq slots as full
+terms before requiring OTP-small integers, so trusted decoding preserves any
+ordered atom/export side effects inside a malformed slot. DREAM retains the
+low 32 bits of OldUniq. It does not retain OldIndex separately from the modern
+fun index, so re-encoding a deliberately mismatched or wide legacy OldIndex is
+a precise malformed-edge limitation rather than a normal compiler contract.
+
 `DecodeLimits::max_size_bytes` bounds the complete input slice, including the
 version byte and trailing bytes, and a compressed term's declared inflated
-size. `max_depth` is a DREAM extension. The direct decoder retains a hard
-1024-level safety cap even when a caller requests a larger value.
+size. `max_depth` is a DREAM extension. The direct decoder retains its legacy
+1024-level ceiling while iterative OTP-parity traversal remains a prerequisite.
 
 The NIF prefix-sizing seam deliberately differs: its size limit covers only
 the first complete term because `enif_binary_to_term` returns that term's
@@ -72,15 +87,24 @@ consumed width and ignores trailing input. The runtime slices to that validated
 prefix before safe scanning, trusted atom admission, or full decoding.
 
 Safe decoding rejects any atom that is absent from the supplied node atom
-table. The BIF layer additionally checks `EXPORT_EXT` against its current
-loaded-export view because that requires code-server state unavailable here.
-OTP checks the active export-entry table before ordinary decoding may create a
-stub in the staging table. That staged entry becomes safe-visible only after a
-successful code-index commit and remains an inactive/error-handler entry rather
-than making `function_exported/3` true. In OTP, callback-created stubs survive a
-failed `on_load` in staging for the next successful commit, while missing
-imports were already promoted by the earlier validated staging commit. Matching
-this broader lifecycle remains a core parity row.
+table. The BIF and NIF adapters additionally check `EXPORT_EXT` against the
+VM's active export-entry table because that state does not belong in this
+format crate. An active entry is not the same as a callable function: imports
+and inactive error-handler stubs can make safe decoding succeed while
+`function_exported/3` remains false.
+
+Trusted decoding admits atoms and reports each valid `EXPORT_EXT` together in
+wire order. The runtime stages those MFAs immediately, including an earlier
+valid sibling when a later semantic error makes the whole decode fail. Module
+and function atoms are admitted before their stub, and atom-cap failure stops
+both walks at that point. A complete structural sizing pass runs first, so
+truncated input has no side effect. The next successful
+code-index commit promotes the staged set. Module imports and exports are
+promoted by the first validated load flip before `on_load`; a successful
+callback promotes stubs it created, while a failed callback leaves them staged
+for the next unrelated successful flip. Delete performs a flip and purge does
+not, and neither removes an already-active entry. Each VM owns an independent
+table.
 
 `LOCAL_EXT` remains unsupported by the DREAM term codec. OTP tag 121 carries a
 hash over the local block and compresses nested local node identities. Support

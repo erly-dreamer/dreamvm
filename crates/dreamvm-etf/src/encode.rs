@@ -384,20 +384,18 @@ impl Encoder<'_> {
     /// local closure. Mirrors `conv::fun_to_etf` + `erly_etf::encode`'s fun
     /// emission, including the NEW_FUN_EXT size back-patch.
     fn write_fun(&mut self, closure: &FunClosure) -> Result<(), EtfError> {
-        let arity = u8::try_from(closure.arity).map_err(|_| EtfError::UnsupportedTermShape {
-            reason: "fun arity exceeds the 255 ETF wire limit",
-        })?;
-
         match closure.kind {
             FunKind::External => {
                 self.push_u8(TAG_EXPORT_EXT);
                 self.write_atom(closure.module.atom());
                 self.write_atom(closure.function.atom());
-                // Arity rides as a SMALL_INTEGER_EXT on the wire.
-                self.push_u8(TAG_SMALL_INTEGER_EXT);
-                self.push_u8(arity);
+                self.write_nonnegative_u32_field(closure.arity);
             }
             FunKind::Local => {
+                let arity =
+                    u8::try_from(closure.arity).map_err(|_| EtfError::UnsupportedTermShape {
+                        reason: "local fun arity exceeds the 255 NEW_FUN_EXT wire limit",
+                    })?;
                 let uniq = closure
                     .new_uniq
                     .as_ref()
@@ -411,7 +409,7 @@ impl Encoder<'_> {
                         reason: "local fun cannot be ETF-encoded without its creator pid",
                     })?;
                 let old_index = i32::try_from(closure.index).unwrap_or(0);
-                let old_uniq = i32::try_from(closure.old_uniq).unwrap_or(0);
+                let old_uniq = closure.old_uniq as i32;
                 let num_free = u32::try_from(closure.env.len()).map_err(|_| {
                     EtfError::UnsupportedTermShape {
                         reason: "fun free-variable count exceeds u32",
@@ -457,6 +455,28 @@ impl Encoder<'_> {
         } else {
             self.push_u8(TAG_INTEGER_EXT);
             self.push_bytes(&v.to_be_bytes());
+        }
+    }
+
+    /// Canonical nonnegative ETF integer used by EXPORT_EXT arity. Unlike
+    /// NEW_FUN_EXT's byte field, OTP accepts the complete Uint range here.
+    fn write_nonnegative_u32_field(&mut self, value: u32) {
+        if let Ok(byte) = u8::try_from(value) {
+            self.push_u8(TAG_SMALL_INTEGER_EXT);
+            self.push_u8(byte);
+        } else if let Ok(integer) = i32::try_from(value) {
+            self.push_u8(TAG_INTEGER_EXT);
+            self.push_bytes(&integer.to_be_bytes());
+        } else {
+            let bytes = value.to_le_bytes();
+            let len = bytes
+                .iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |index| index + 1);
+            self.push_u8(TAG_SMALL_BIG_EXT);
+            self.push_u8(len as u8);
+            self.push_u8(0);
+            self.push_bytes(&bytes[..len]);
         }
     }
 }

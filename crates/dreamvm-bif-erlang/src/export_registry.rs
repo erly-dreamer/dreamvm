@@ -61,12 +61,38 @@ pub struct ExportRegistry {
     /// trace scope; this set adds the locals the `[local]` / `[call_count]`
     /// scope counts. Populated alongside `entries` at module-load time.
     all_functions: RwLock<HashSet<(Atom, Atom, u32)>>,
+    /// Monotonic export-entry lifecycle used only by ETF `EXPORT_EXT`.
+    /// Callable exports above are removed on `code:delete/1`; these entries
+    /// remain forever once a successful code-index flip makes them active.
+    etf_entries: RwLock<EtfExportEntries>,
+}
+
+#[derive(Default)]
+struct EtfExportEntries {
+    active: HashSet<(Atom, Atom, u32)>,
+    staged: HashSet<(Atom, Atom, u32)>,
 }
 
 impl ExportRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Promote the current ETF staging table and the supplied declared
+    /// module entries at one successful code-index commit.
+    pub fn commit_etf_entries(&self, entries: &[(Atom, Atom, u32)]) {
+        <Self as ExportLookup>::commit_etf_export_entries(self, entries);
+    }
+
+    /// Whether the active code index contains this ETF export entry.
+    pub fn is_etf_entry_active(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        <Self as ExportLookup>::is_etf_export_entry_active(self, module, function, arity)
+    }
+
+    /// Add decoded external MFAs to the inactive staging table.
+    pub fn stage_etf_entries(&self, entries: &[(Atom, Atom, u32)]) {
+        <Self as ExportLookup>::stage_etf_export_entries(self, entries);
     }
 
     /// Register a set of exports for a loaded module.
@@ -105,6 +131,21 @@ impl ExportRegistry {
             .map(|export| (export.name.as_str(), export.arity))
             .collect();
         self.register_module_exports(module_name, &exports);
+
+        let mut etf_entries = Vec::with_capacity(module.exports.len() + module.imports.len());
+        etf_entries.extend(
+            module
+                .exports
+                .iter()
+                .map(|export| (module.name.clone(), export.name.clone(), export.arity)),
+        );
+        etf_entries.extend(
+            module
+                .imports
+                .iter()
+                .map(|import| (import.module.clone(), import.name.clone(), import.arity)),
+        );
+        self.commit_etf_entries(&etf_entries);
 
         let functions: Vec<(&str, u32)> = module
             .functions
@@ -165,6 +206,36 @@ impl ExportLookup for ExportRegistry {
             .read()
             .expect("export_registry RwLock poisoned");
         guard.contains(&(module.clone(), function.clone(), arity))
+    }
+
+    fn is_etf_export_entry_active(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        self.etf_entries
+            .read()
+            .expect("export_registry ETF RwLock poisoned")
+            .active
+            .contains(&(module.clone(), function.clone(), arity))
+    }
+
+    fn stage_etf_export_entries(&self, entries: &[(Atom, Atom, u32)]) {
+        let mut state = self
+            .etf_entries
+            .write()
+            .expect("export_registry ETF RwLock poisoned");
+        for entry in entries {
+            if !state.active.contains(entry) {
+                state.staged.insert(entry.clone());
+            }
+        }
+    }
+
+    fn commit_etf_export_entries(&self, entries: &[(Atom, Atom, u32)]) {
+        let mut state = self
+            .etf_entries
+            .write()
+            .expect("export_registry ETF RwLock poisoned");
+        let staged = std::mem::take(&mut state.staged);
+        state.active.extend(staged);
+        state.active.extend(entries.iter().cloned());
     }
 
     fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]) {
@@ -298,5 +369,85 @@ mod tests {
         assert!(!registry.is_exported(&atom("factorial"), &atom("fact"), 2));
         assert!(!registry.is_exported(&atom("factorial"), &atom("missing"), 0));
         assert!(!registry.is_exported(&atom("missing_module"), &atom("fact"), 1));
+    }
+
+    #[test]
+    fn etf_entries_are_staged_then_monotonically_committed() {
+        let registry = ExportRegistry::new();
+        let entry = (atom("missing_mod"), atom("missing_fun"), 2);
+
+        registry.stage_etf_export_entries(std::slice::from_ref(&entry));
+        assert!(!registry.is_etf_entry_active(&entry.0, &entry.1, entry.2));
+        assert!(!registry.is_exported(&entry.0, &entry.1, entry.2));
+
+        registry.commit_etf_entries(&[]);
+        assert!(registry.is_etf_entry_active(&entry.0, &entry.1, entry.2));
+        assert!(!registry.is_exported(&entry.0, &entry.1, entry.2));
+
+        registry.unregister_module("missing_mod");
+        assert!(registry.is_etf_entry_active(&entry.0, &entry.1, entry.2));
+    }
+
+    #[test]
+    fn etf_entry_lifecycle_is_isolated_per_vm_registry() {
+        let first_vm = ExportRegistry::new();
+        let second_vm = ExportRegistry::new();
+        let entry = (atom("vm_local_mod"), atom("callback"), 0);
+
+        first_vm.stage_etf_export_entries(std::slice::from_ref(&entry));
+        first_vm.commit_etf_entries(&[]);
+
+        assert!(first_vm.is_etf_entry_active(&entry.0, &entry.1, entry.2));
+        assert!(!second_vm.is_etf_entry_active(&entry.0, &entry.1, entry.2));
+    }
+
+    #[test]
+    fn on_load_failure_waits_for_an_unrelated_flip_but_imports_are_active() {
+        let registry = ExportRegistry::new();
+        let import = (atom("dependency"), atom("declared_only"), 1);
+        let callback_stub = (atom("callback"), atom("created_during_on_load"), 0);
+
+        // The validated staging flip happens before the callback begins.
+        registry.commit_etf_entries(std::slice::from_ref(&import));
+        registry.stage_etf_export_entries(std::slice::from_ref(&callback_stub));
+        assert!(registry.is_etf_entry_active(&import.0, &import.1, import.2));
+        assert!(
+            !registry.is_etf_entry_active(&callback_stub.0, &callback_stub.1, callback_stub.2,)
+        );
+
+        // A failed callback performs no flip. The next unrelated successful
+        // code-index commit promotes the surviving staged stub.
+        registry.commit_etf_entries(&[(atom("other"), atom("loaded"), 0)]);
+        assert!(registry.is_etf_entry_active(&callback_stub.0, &callback_stub.1, callback_stub.2,));
+
+        let successful = ExportRegistry::new();
+        successful.commit_etf_entries(std::slice::from_ref(&import));
+        successful.stage_etf_export_entries(std::slice::from_ref(&callback_stub));
+        // A successful callback owns its second (possibly empty) flip.
+        successful.commit_etf_entries(&[]);
+        assert!(successful.is_etf_entry_active(
+            &callback_stub.0,
+            &callback_stub.1,
+            callback_stub.2,
+        ));
+    }
+
+    #[test]
+    fn delete_promotes_staged_etf_entries_but_purge_does_not_flip() {
+        let delete_stub = (atom("delete_stub"), atom("f"), 0);
+        let delete_registry = ExportRegistry::new();
+        delete_registry.stage_etf_export_entries(std::slice::from_ref(&delete_stub));
+        // Successful delete is an empty code-index flip.
+        delete_registry.commit_etf_entries(&[]);
+        delete_registry.unregister_module("delete_stub");
+        assert!(
+            delete_registry.is_etf_entry_active(&delete_stub.0, &delete_stub.1, delete_stub.2,)
+        );
+
+        let purge_stub = (atom("purge_stub"), atom("f"), 0);
+        let purge_registry = ExportRegistry::new();
+        purge_registry.stage_etf_export_entries(std::slice::from_ref(&purge_stub));
+        // Purging old code does not touch either ETF table.
+        assert!(!purge_registry.is_etf_entry_active(&purge_stub.0, &purge_stub.1, purge_stub.2,));
     }
 }

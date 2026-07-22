@@ -105,6 +105,30 @@ pub trait ExportLookup: Send + Sync {
     /// `String` byte-by-byte.
     fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
 
+    /// Return whether the active code index contains an export entry for MFA.
+    ///
+    /// This is deliberately distinct from [`Self::is_exported`]. An ETF
+    /// `EXPORT_EXT` may name an inactive error-handler stub created by a loaded
+    /// module's import table or by an earlier trusted decode. Such an entry is
+    /// accepted by safe external-term decoding without making
+    /// `function_exported/3` true.
+    fn is_etf_export_entry_active(&self, _module: &Atom, _function: &Atom, _arity: u32) -> bool {
+        false
+    }
+
+    /// Add decoded external MFAs to the staging code index.
+    ///
+    /// Trusted external-term decoding creates error-handler stubs, but the
+    /// active index must not observe them until a successful code-index commit.
+    fn stage_etf_export_entries(&self, _entries: &[(Atom, Atom, u32)]) {}
+
+    /// Commit the current staging export-entry table, also adding the supplied
+    /// module imports/exports to the new active view.
+    ///
+    /// The table is monotonic: deletion and purge never remove these entries.
+    /// Callers invoke this only at successful code-index flip seams.
+    fn commit_etf_export_entries(&self, _entries: &[(Atom, Atom, u32)]) {}
+
     /// Register a newly-loaded module's exports so subsequent
     /// `function_exported?/3` calls in the SAME scheduler slot see them.
     ///

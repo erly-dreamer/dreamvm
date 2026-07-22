@@ -747,6 +747,7 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         labels,
     );
     let literal_atom = indexed("literal_atom", 7);
+    module.imports = vec![(indexed("import_mod", 10), indexed("import_fun", 11), 3)];
     module.metadata.exports = vec![(indexed("run", 1), 0)];
     module.metadata.attributes = Some(off(Term::atom_indexed(literal_atom.clone())));
     module.metadata.compile = Some(off(Term::from(29_i64)));
@@ -808,6 +809,8 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
         atom("literal_atom"),
         atom("record_name"),
         atom("field_name"),
+        atom("import_mod"),
+        atom("import_fun"),
     ])
     .unwrap();
 
@@ -833,6 +836,7 @@ fn every_schema_variant_roundtrips_with_metadata_and_facts() {
     assert_eq!(decoded.module.functions, module.functions);
     assert_eq!(decoded.module.line_map, module.line_map);
     assert_eq!(decoded.module.metadata.exports, module.metadata.exports);
+    assert_eq!(decoded.module.imports, module.imports);
     assert_eq!(
         decoded.module.metadata.attributes,
         module.metadata.attributes

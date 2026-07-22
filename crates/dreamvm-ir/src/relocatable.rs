@@ -21,7 +21,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 2;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 3;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -801,6 +801,12 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         self.count(module.metadata.exports.len())?;
         for (name, arity) in &module.metadata.exports {
             self.atom(name)?;
+            self.u32(*arity);
+        }
+        self.count(module.imports.len())?;
+        for (import_module, function, arity) in &module.imports {
+            self.atom(import_module)?;
+            self.atom(function)?;
             self.u32(*arity);
         }
         self.optional_term(module.metadata.attributes.as_ref())?;
@@ -2235,6 +2241,12 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
         for _ in 0..export_count {
             exports.push((self.atom()?, self.u32()?));
         }
+        let import_count =
+            self.bounded_count("import count", self.limits.max_collection_entries)?;
+        let mut imports = Vec::with_capacity(import_count);
+        for _ in 0..import_count {
+            imports.push((self.atom()?, self.atom()?, self.u32()?));
+        }
         let attributes = self.optional_term()?;
         let compile = self.optional_term()?;
         let mut md5 = [0; 16];
@@ -2394,6 +2406,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
 
         Ok(DreamModule {
             name,
+            imports,
             functions,
             instructions,
             label_offsets,
@@ -3338,6 +3351,7 @@ mod tests {
             crate::build_select_val_indices(&instructions);
         DreamModule {
             name: indexed("sample", 0),
+            imports: Vec::new(),
             functions: vec![FunctionIr {
                 name: indexed("run", 1),
                 arity: 0,
@@ -3437,6 +3451,74 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, RelocatableCodecError::TrailingBytes(1)));
+        assert_eq!(lowerer.attempts(), 0);
+    }
+
+    #[test]
+    fn schema_two_is_rejected_before_atom_admission() {
+        let (mut bytes, _) = encoded_simple();
+        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        let lowerer = CountingLowerer::default();
+
+        let error = decode_relocatable_module(
+            &bytes,
+            &lowerer,
+            &NoBifs,
+            BeamSourceIdentity::Synthetic,
+            true,
+            RelocatableDecodeLimits::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            RelocatableCodecError::UnsupportedVersion(2)
+        ));
+        assert_eq!(lowerer.attempts(), 0);
+    }
+
+    #[test]
+    fn import_count_limit_and_truncation_precede_atom_admission() {
+        let (bytes, _) = encoded_simple();
+        let import_count = module_offset(&bytes) + 4 + 8 + 12 + 8 + 12 + 8;
+
+        let mut over_limit = bytes.clone();
+        over_limit[import_count..import_count + 8].copy_from_slice(&2_u64.to_le_bytes());
+        let lowerer = CountingLowerer::default();
+        let error = decode_relocatable_module(
+            &over_limit,
+            &lowerer,
+            &NoBifs,
+            BeamSourceIdentity::Synthetic,
+            true,
+            RelocatableDecodeLimits {
+                max_collection_entries: 1,
+                ..RelocatableDecodeLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            RelocatableCodecError::Limit {
+                what: "import count",
+                ..
+            }
+        ));
+        assert_eq!(lowerer.attempts(), 0);
+
+        let truncated = &bytes[..import_count + 4];
+        let lowerer = CountingLowerer::default();
+        assert!(matches!(
+            decode_relocatable_module(
+                truncated,
+                &lowerer,
+                &NoBifs,
+                BeamSourceIdentity::Synthetic,
+                true,
+                RelocatableDecodeLimits::default(),
+            ),
+            Err(RelocatableCodecError::Truncated)
+        ));
         assert_eq!(lowerer.attempts(), 0);
     }
 

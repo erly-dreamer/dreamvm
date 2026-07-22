@@ -72,7 +72,7 @@ mod tag {
 /// Decode one 131-prefixed ETF term into a DREAM [`Term`], ignoring any
 /// trailing bytes (OTP `binary_to_term/1` semantics).
 pub(crate) fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
-    let (term, _used) = decode_prefixed(bytes)?;
+    let (term, _used) = decode_prefixed(bytes, None, None)?;
     Ok(term)
 }
 
@@ -81,10 +81,22 @@ pub(crate) fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
 /// `binary_to_term/2`'s `used` option; for a COMPRESSED payload the count is
 /// the compressed outer length, matching OTP.
 pub(crate) fn binary_to_term_used(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
-    decode_prefixed(bytes)
+    decode_prefixed(bytes, None, None)
 }
 
-fn decode_prefixed(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
+pub(crate) fn binary_to_term_used_trusted_with_hooks(
+    bytes: &[u8],
+    atom_hook: &mut dyn FnMut(&ErlAtom) -> bool,
+    hook: &mut dyn FnMut(ErlAtom, ErlAtom, u32),
+) -> Result<(Term, usize), EtfError> {
+    decode_prefixed(bytes, Some(atom_hook), Some(hook))
+}
+
+fn decode_prefixed(
+    bytes: &[u8],
+    atom_hook: Option<&mut dyn FnMut(&ErlAtom) -> bool>,
+    export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
+) -> Result<(Term, usize), EtfError> {
     if bytes.is_empty() {
         return Err(EtfError::Decode(DecodeError::Truncated));
     }
@@ -94,19 +106,29 @@ fn decode_prefixed(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
     let mut dec = Decoder {
         buf: &bytes[1..],
         pos: 0,
+        atom_hook,
+        atom_admission_failed: false,
+        export_hook,
     };
-    let term = dec.read_term(DEPTH_CAP)?;
+    let term = match dec.read_term(DEPTH_CAP) {
+        Ok(term) => term,
+        Err(_) if dec.atom_admission_failed => return Err(EtfError::AtomTableCapExceeded),
+        Err(error) => return Err(error),
+    };
     // Bytes consumed from the body, plus the 1-byte version prefix. Trailing
     // bytes are ignored (OTP semantics).
     Ok((term, 1 + dec.pos))
 }
 
-struct Decoder<'a> {
-    buf: &'a [u8],
+struct Decoder<'input, 'atom_hook, 'export_hook> {
+    buf: &'input [u8],
     pos: usize,
+    atom_hook: Option<&'atom_hook mut dyn FnMut(&ErlAtom) -> bool>,
+    atom_admission_failed: bool,
+    export_hook: Option<&'export_hook mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
 }
 
-impl<'a> Decoder<'a> {
+impl<'input> Decoder<'input, '_, '_> {
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
         if self.pos >= self.buf.len() {
             return Err(DecodeError::Truncated);
@@ -144,7 +166,7 @@ impl<'a> Decoder<'a> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+    fn read_bytes(&mut self, n: usize) -> Result<&'input [u8], DecodeError> {
         let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
         if end > self.buf.len() {
             return Err(DecodeError::Truncated);
@@ -166,7 +188,7 @@ impl<'a> Decoder<'a> {
         let map_err = |e: AtomError| match e {
             AtomError::TooLong | AtomError::InvalidUtf8 => DecodeError::InvalidAtom,
         };
-        match t {
+        let atom = match t {
             tag::ATOM_CACHE_REF => {
                 // binary_to_term never carries a per-message atom table, so an
                 // ATOM_CACHE_REF cannot be resolved. Skip the index byte and
@@ -195,7 +217,19 @@ impl<'a> Decoder<'a> {
                 ErlAtom::from_latin1(bytes).map_err(map_err)
             }
             _ => Err(DecodeError::UnknownTag(t)),
+        }?;
+        if self
+            .atom_hook
+            .as_deref_mut()
+            .is_some_and(|admit| !admit(&atom))
+        {
+            // The public trusted wrapper maps this private sentinel back to
+            // AtomTableCapExceeded. Decoder traversal stops here, so no later
+            // atom or export hook can run.
+            self.atom_admission_failed = true;
+            return Err(DecodeError::Truncated);
         }
+        Ok(atom)
     }
 
     /// Decode an atom tag straight to a DREAM atom term, building the index
@@ -293,7 +327,7 @@ impl<'a> Decoder<'a> {
             tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext().map_err(EtfError::Decode),
             tag::REFERENCE_EXT => self.decode_reference_ext().map_err(EtfError::Decode),
 
-            tag::EXPORT_EXT => self.decode_export().map_err(EtfError::Decode),
+            tag::EXPORT_EXT => self.decode_export(depth),
             tag::NEW_FUN_EXT => self.decode_new_fun(depth),
 
             other => Err(EtfError::Decode(DecodeError::UnknownTag(other))),
@@ -325,11 +359,26 @@ impl<'a> Decoder<'a> {
         if inflated.len() != uncompressed_size {
             return Err(EtfError::Decode(DecodeError::Truncated));
         }
-        let mut inner = Decoder {
-            buf: &inflated,
-            pos: 0,
+        let (result, atom_admission_failed, atom_hook, export_hook) = {
+            let mut inner = Decoder {
+                buf: &inflated,
+                pos: 0,
+                atom_hook: self.atom_hook.take(),
+                atom_admission_failed: false,
+                export_hook: self.export_hook.take(),
+            };
+            let result = inner.read_term(depth);
+            (
+                result,
+                inner.atom_admission_failed,
+                inner.atom_hook.take(),
+                inner.export_hook.take(),
+            )
         };
-        inner.read_term(depth)
+        self.atom_hook = atom_hook;
+        self.export_hook = export_hook;
+        self.atom_admission_failed |= atom_admission_failed;
+        result
     }
 
     fn decode_bigint(&mut self, n: usize) -> Result<Term, DecodeError> {
@@ -584,21 +633,34 @@ impl<'a> Decoder<'a> {
         Ok(value as u32)
     }
 
-    fn decode_export(&mut self) -> Result<Term, DecodeError> {
-        let module = AtomIndex::pack(self.read_atom()?, 0, 0);
-        let function = AtomIndex::pack(self.read_atom()?, 0, 0);
-        let arity_i32 = self
-            .read_integer_term()
-            .map_err(|_| DecodeError::InvalidExportArity)?;
-        if !(0..=255).contains(&arity_i32) {
-            return Err(DecodeError::InvalidExportArity);
+    fn decode_export(&mut self, depth: usize) -> Result<Term, EtfError> {
+        let module_atom = self.read_atom().map_err(EtfError::Decode)?;
+        let function_atom = self.read_atom().map_err(EtfError::Decode)?;
+        // OTP decodes the complete child term before checking that it is a
+        // nonnegative arity value. This preserves atom and nested EXPORT_EXT
+        // side effects even when the outer export ultimately fails.
+        let arity_term = self.read_term(depth.saturating_sub(1))?;
+        let ReprView::Int(arity) = arity_term.view() else {
+            return Err(EtfError::Decode(DecodeError::InvalidExportArity));
+        };
+        // Pinned 64-bit OTP accepts small nonnegative values through 2^59-1,
+        // then stores them in an unsigned int. Preserve that truncation while
+        // keeping DREAM's persistent closure arity u32.
+        if !(0..=(1_i64 << 59) - 1).contains(&arity) {
+            return Err(EtfError::Decode(DecodeError::InvalidExportArity));
         }
+        let arity = arity as u32;
+        if let Some(hook) = self.export_hook.as_deref_mut() {
+            hook(module_atom.clone(), function_atom.clone(), arity);
+        }
+        let module = AtomIndex::pack(module_atom, 0, 0);
+        let function = AtomIndex::pack(function_atom, 0, 0);
         // External `fun M:F/A`: no environment, resolved by MFA at call time
         // (fun_label = u32::MAX sentinel). Mirrors etf_to_dream's Export arm.
         Ok(Term::fun(FunClosure {
             module,
             function,
-            arity: arity_i32 as u32,
+            arity,
             fun_label: u32::MAX,
             env: Vec::new(),
             index: 0,
@@ -628,13 +690,29 @@ impl<'a> Decoder<'a> {
             });
         }
         let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
-        // OldIndex is decoded to advance the cursor but not retained (etf_to_dream
-        // keeps only old_uniq); OldUniq feeds FunClosure.old_uniq.
-        let _old_index = self.read_integer_term().map_err(EtfError::Decode)?;
-        let old_uniq = self.read_integer_term().map_err(EtfError::Decode)?;
         let next_depth = depth
             .checked_sub(1)
             .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
+        // OTP decodes both legacy integer slots as complete terms before its
+        // `is_small` checks. Keep the generic walk so ordered atom/export hooks
+        // inside a malformed slot run before the enclosing NEW_FUN_EXT fails.
+        // Pinned 64-bit smalls span -2^59..=2^59-1; the persistent fields are
+        // 32-bit words, so accepted values deliberately retain their low bits.
+        let old_index_term = self.read_term(next_depth)?;
+        let ReprView::Int(old_index) = old_index_term.view() else {
+            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
+        };
+        if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&old_index) {
+            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
+        }
+        let _old_index = old_index as u32;
+        let old_uniq_term = self.read_term(next_depth)?;
+        let ReprView::Int(old_uniq) = old_uniq_term.view() else {
+            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
+        };
+        if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&old_uniq) {
+            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
+        }
         // The creator Pid: decode a full term and require it to be a Pid, exactly
         // as erly_etf::decode does (it decodes the tag generically then checks).
         let pid_tag = self.read_u8().map_err(EtfError::Decode)?;
@@ -661,66 +739,11 @@ impl<'a> Decoder<'a> {
             fun_label: u32::MAX,
             env,
             index,
-            old_uniq: u32::try_from(old_uniq).unwrap_or(0),
+            old_uniq: old_uniq as u32,
             new_uniq: Some(Box::new(uniq)),
             kind: FunKind::Local,
             creator: Some(creator),
         }))
-    }
-
-    /// Read an integer term as i32 from any fixnum-producing tag
-    /// (SMALL_INTEGER_EXT, INTEGER_EXT, or a small SMALL/LARGE_BIG_EXT). Used for
-    /// EXPORT_EXT arity and NEW_FUN_EXT OldIndex/OldUniq. Mirrors OTP's decode
-    /// contract (external.c validates `is_small`). Ported from erly_etf.
-    fn read_integer_term(&mut self) -> Result<i32, DecodeError> {
-        let t = self.read_u8()?;
-        match t {
-            tag::SMALL_INTEGER_EXT => Ok(self.read_u8()? as i32),
-            tag::INTEGER_EXT => self.read_i32(),
-            tag::SMALL_BIG_EXT => {
-                let n = self.read_u8()? as usize;
-                self.read_bigint_as_i32(n)
-            }
-            tag::LARGE_BIG_EXT => {
-                let n = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
-                if n > LARGE_BIG_DIGIT_BYTE_CAP {
-                    return Err(DecodeError::BigIntTooLarge {
-                        declared: n,
-                        cap: LARGE_BIG_DIGIT_BYTE_CAP,
-                    });
-                }
-                self.read_bigint_as_i32(n)
-            }
-            _ => Err(DecodeError::UnknownTag(t)),
-        }
-    }
-
-    /// Read a SMALL/LARGE_BIG_EXT payload and convert to i32, tolerating
-    /// trailing zero digit bytes. Ported from erly_etf.
-    fn read_bigint_as_i32(&mut self, n: usize) -> Result<i32, DecodeError> {
-        let sign_byte = self.read_u8()?;
-        let negative = sign_byte != 0;
-        let digits = self.read_bytes(n)?;
-        let significant_len = digits
-            .iter()
-            .rposition(|&b| b != 0)
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        if significant_len > 4 {
-            return Err(DecodeError::IntegerOutOfRangeI32);
-        }
-        let mut magnitude: u64 = 0;
-        for (i, &b) in digits.iter().take(significant_len).enumerate() {
-            magnitude |= u64::from(b) << (i * 8);
-        }
-        if negative {
-            if magnitude > (i32::MAX as u64) + 1 {
-                return Err(DecodeError::IntegerOutOfRangeI32);
-            }
-            Ok(-(magnitude as i64) as i32)
-        } else {
-            i32::try_from(magnitude).map_err(|_| DecodeError::IntegerOutOfRangeI32)
-        }
     }
 }
 

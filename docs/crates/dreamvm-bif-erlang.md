@@ -102,16 +102,18 @@ Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
 ETF term, returns the exact consumed prefix, and ignores trailing bytes. Unlike
 `erlang:binary_to_term`, the NIF path rejects `COMPRESSED_EXT` wherever it is
 nested. Safe mode performs existing-atom checks and recursively requires every
-`EXPORT_EXT` to name a builtin or loaded export. This is currently stricter
-than OTP, whose active-code-index lookup can also find inactive entries created
-by loaded imports or code staging. Trusted mode admits
-atoms only after the whole first term validates; malformed input and trailing
-terms have no atom-table side effects.
+`EXPORT_EXT` to name a builtin or an entry in the VM's active export table.
+That monotonic table includes imports and inactive stubs independently of
+callable exports. Trusted mode first validates the complete structural prefix,
+then admits atoms and stages valid export MFAs together in wire order. Earlier
+side effects survive a later semantic decode failure; atom-cap failure stops
+before the corresponding export stub, while structurally truncated input has
+no side effect.
 
-The helper intentionally does not accept `LOCAL_EXT`. It also does not model
-the complete ERTS export-table lifecycle for inactive entries introduced by
-imports and staging. Those are core parity rows, not reasons to fabricate success
-inside the Rustler facade.
+The helper intentionally does not accept `LOCAL_EXT`. Export-entry promotion is
+owned by code-loading seams: imports are active before `on_load`, successful
+callbacks and delete flip the staging table, failed callbacks leave their stubs
+for the next unrelated flip, and purge does not flip or erase entries.
 
 ## VM-scoped state
 

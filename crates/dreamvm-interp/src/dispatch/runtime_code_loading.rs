@@ -36,6 +36,25 @@ impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifReferenceMint {
     }
 }
 
+pub(crate) fn declared_etf_entries(
+    module: &DreamModule,
+) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)> {
+    let mut entries = Vec::with_capacity(module.metadata.exports.len() + module.imports.len());
+    entries.extend(
+        module
+            .metadata
+            .exports
+            .iter()
+            .map(|(function, arity)| (module.name.atom().clone(), function.atom().clone(), *arity)),
+    );
+    entries.extend(
+        module.imports.iter().map(|(module, function, arity)| {
+            (module.atom().clone(), function.atom().clone(), *arity)
+        }),
+    );
+    entries
+}
+
 /// Dispatch the code-loading and module-introspection arms of `erlang:*`.
 ///
 /// Handles: `check_process_code`, `module_loaded`, `get_module_info`,
@@ -398,9 +417,19 @@ pub(crate) fn dispatch_code_loading_bif(
                 }
             }
 
+            let etf_entries = lowered
+                .iter()
+                .flat_map(|(module, _)| declared_etf_entries(module))
+                .collect::<Vec<_>>();
+
             // All modules can load -- commit to CodeServer atomically.
             for (dm, info) in lowered {
                 server.load_module(Arc::new(dm), info);
+            }
+            if let Some(lookup) = ctx.table.export_lookup() {
+                // Includes the empty-list flip, which promotes trusted-decode
+                // stubs already waiting in the staging table.
+                lookup.commit_etf_export_entries(&etf_entries);
             }
             if let Some(state) = ctx.native_imports.as_deref() {
                 for (module, missing) in import_diagnostics {
@@ -683,6 +712,11 @@ pub(crate) fn dispatch_code_loading_bif(
                 None => DeleteResult::NotLoaded,
                 Some(server) => server.delete_current(&m_atom),
             };
+            if matches!(outcome, DeleteResult::Deleted)
+                && let Some(lookup) = ctx.table.export_lookup()
+            {
+                lookup.commit_etf_export_entries(&[]);
+            }
             drop(server_guard);
 
             match outcome {

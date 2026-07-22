@@ -22,7 +22,9 @@ mod encode;
 mod error;
 
 pub use codec::{
-    DecodeLimits, binary_to_term, binary_to_term_used, binary_to_term_used_with_opts,
+    DecodeLimits, binary_to_term, binary_to_term_used,
+    binary_to_term_used_structurally_validated_trusted_with_hooks,
+    binary_to_term_used_trusted_with_hooks, binary_to_term_used_with_opts,
     binary_to_term_with_opts, external_term_prefix_len_with_opts, intern_atoms, prescan_atoms_safe,
     term_to_binary, term_to_binary_opts,
 };
