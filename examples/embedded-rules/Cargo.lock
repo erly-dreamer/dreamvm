@@ -1150,6 +1150,7 @@ dependencies = [
  "erly-symbols",
  "flate2",
  "num-bigint",
+ "smallvec",
  "thiserror",
 ]
 

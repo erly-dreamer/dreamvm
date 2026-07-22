@@ -8,6 +8,7 @@ use dreamvm_term::{FunClosure, FunKind, ReprView, Term};
 use erly_etf::MinorVersion;
 use erly_symbols::Atom as ErlAtom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
+use smallvec::SmallVec;
 
 use crate::error::EtfError;
 
@@ -64,6 +65,38 @@ struct Encoder<'a> {
     minor_version: MinorVersion,
 }
 
+/// Work left by the direct encoder. Cursor frames visit compound children in
+/// wire order without retaining every sibling, while the finish frame carries
+/// the one piece of postorder state needed for `NEW_FUN_EXT`.
+enum EncodeFrame<'term> {
+    Term(&'term Term),
+    Terms {
+        terms: &'term [Term],
+        index: usize,
+    },
+    Pairs {
+        pairs: &'term [(Term, Term)],
+        index: usize,
+    },
+    SortedHamtPairs {
+        pairs: Vec<(&'term Term, &'term Term)>,
+        index: usize,
+    },
+    ListElements {
+        head: &'term Term,
+        tail: &'term Term,
+    },
+    RecordValues {
+        fields: &'term [(dreamvm_term::AtomIndex, Term)],
+        index: usize,
+    },
+    FinishNewFun {
+        body_start: usize,
+    },
+}
+
+type EncodeWorklist<'term> = SmallVec<[EncodeFrame<'term>; 16]>;
+
 impl Encoder<'_> {
     #[inline]
     fn push_u8(&mut self, v: u8) {
@@ -90,9 +123,83 @@ impl Encoder<'_> {
         self.out.extend_from_slice(v);
     }
 
-    /// The central per-term dispatch. Combines `dream_to_etf_inner`'s
-    /// tag-selection with `erly_etf::encode`'s byte emission.
+    /// Encode one complete term without placing wire nesting on the native
+    /// stack. Compound cursors schedule their current child after their own
+    /// continuation because the worklist is LIFO; visitation therefore remains
+    /// preorder and left-to-right, exactly matching the recursive traversal.
     fn write_term(&mut self, term: &Term) -> Result<(), EtfError> {
+        let mut pending = EncodeWorklist::new();
+        pending.push(EncodeFrame::Term(term));
+        while let Some(frame) = pending.pop() {
+            match frame {
+                EncodeFrame::Term(term) => self.write_one(term, &mut pending)?,
+                EncodeFrame::Terms { terms, index } => {
+                    if let Some(term) = terms.get(index) {
+                        pending.push(EncodeFrame::Terms {
+                            terms,
+                            index: index + 1,
+                        });
+                        pending.push(EncodeFrame::Term(term));
+                    }
+                }
+                EncodeFrame::Pairs { pairs, index } => {
+                    if let Some((key, value)) = pairs.get(index) {
+                        pending.push(EncodeFrame::Pairs {
+                            pairs,
+                            index: index + 1,
+                        });
+                        pending.push(EncodeFrame::Term(value));
+                        pending.push(EncodeFrame::Term(key));
+                    }
+                }
+                EncodeFrame::SortedHamtPairs { pairs, index } => {
+                    if let Some(&(key, value)) = pairs.get(index) {
+                        pending.push(EncodeFrame::SortedHamtPairs {
+                            pairs,
+                            index: index + 1,
+                        });
+                        pending.push(EncodeFrame::Term(value));
+                        pending.push(EncodeFrame::Term(key));
+                    }
+                }
+                EncodeFrame::ListElements { head, tail } => {
+                    match tail.view() {
+                        ReprView::Cons(next_head, next_tail) => {
+                            pending.push(EncodeFrame::ListElements {
+                                head: next_head,
+                                tail: next_tail,
+                            });
+                        }
+                        _ => pending.push(EncodeFrame::Term(tail)),
+                    }
+                    pending.push(EncodeFrame::Term(head));
+                }
+                EncodeFrame::RecordValues { fields, index } => {
+                    if let Some((_, value)) = fields.get(index) {
+                        pending.push(EncodeFrame::RecordValues {
+                            fields,
+                            index: index + 1,
+                        });
+                        pending.push(EncodeFrame::Term(value));
+                    }
+                }
+                EncodeFrame::FinishNewFun { body_start } => {
+                    let total = wire_u32(self.out.len() - body_start, "NEW_FUN_EXT body length")?;
+                    self.out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The central per-term dispatch. Combines `dream_to_etf_inner`'s
+    /// tag-selection with `erly_etf::encode`'s byte emission while scheduling
+    /// rather than recursively encoding compound children.
+    fn write_one<'term>(
+        &mut self,
+        term: &'term Term,
+        pending: &mut EncodeWorklist<'term>,
+    ) -> Result<(), EtfError> {
         match term.view() {
             ReprView::Nil => self.push_u8(TAG_NIL_EXT),
 
@@ -172,12 +279,13 @@ impl Encoder<'_> {
                     self.push_u8(TAG_LARGE_TUPLE_EXT);
                     self.push_u32_be(wire_u32(arity, "tuple arity")?);
                 }
-                for elem in elems {
-                    self.write_term(elem)?;
-                }
+                pending.push(EncodeFrame::Terms {
+                    terms: elems,
+                    index: 0,
+                });
             }
 
-            ReprView::Cons(head, tail) => self.write_list(head, tail)?,
+            ReprView::Cons(head, tail) => self.write_list(head, tail, pending)?,
 
             ReprView::Binary(bytes) => {
                 self.push_u8(TAG_BINARY_EXT);
@@ -204,23 +312,20 @@ impl Encoder<'_> {
             ReprView::Map(sm) => {
                 self.push_u8(TAG_MAP_EXT);
                 self.push_u32_be(wire_u32(sm.iter().len(), "map arity")?);
-                for (k, v) in sm.iter() {
-                    self.write_term(k)?;
-                    self.write_term(v)?;
-                }
+                pending.push(EncodeFrame::Pairs {
+                    pairs: sm.as_slice(),
+                    index: 0,
+                });
             }
             ReprView::HamtMap(hamt) => {
                 let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
                 pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
                 self.push_u8(TAG_MAP_EXT);
                 self.push_u32_be(wire_u32(pairs.len(), "map arity")?);
-                for (k, v) in pairs {
-                    self.write_term(k)?;
-                    self.write_term(v)?;
-                }
+                pending.push(EncodeFrame::SortedHamtPairs { pairs, index: 0 });
             }
 
-            ReprView::Fun(closure) => self.write_fun(closure)?,
+            ReprView::Fun(closure) => self.write_fun(closure, pending)?,
 
             ReprView::NativeRecord(rec) => {
                 self.push_u8(TAG_RECORD_EXT);
@@ -235,9 +340,10 @@ impl Encoder<'_> {
                 for (name, _) in &rec.fields {
                     self.write_atom(name.atom());
                 }
-                for (_, value) in &rec.fields {
-                    self.write_term(value)?;
-                }
+                pending.push(EncodeFrame::RecordValues {
+                    fields: &rec.fields,
+                    index: 0,
+                });
             }
 
             // Internal / non-serialisable shapes: reject with the same reasons
@@ -272,7 +378,12 @@ impl Encoder<'_> {
     /// a second to emit -- no `Vec` of elements is materialised. The predicate
     /// pass short-circuits at the first non-byte element, so the common
     /// non-string list pays only until its first wide/compound element.
-    fn write_list(&mut self, head: &Term, tail: &Term) -> Result<(), EtfError> {
+    fn write_list<'term>(
+        &mut self,
+        head: &'term Term,
+        tail: &'term Term,
+        pending: &mut EncodeWorklist<'term>,
+    ) -> Result<(), EtfError> {
         let (count, all_bytes, final_tail) = list_stats(head, tail);
         let is_proper_nil = matches!(final_tail.view(), ReprView::Nil);
 
@@ -289,8 +400,7 @@ impl Encoder<'_> {
         } else {
             self.push_u8(TAG_LIST_EXT);
             self.push_u32_be(wire_u32(count, "list length")?);
-            self.for_each_element(head, tail, |enc, e| enc.write_term(e))?;
-            self.write_term(final_tail)?;
+            pending.push(EncodeFrame::ListElements { head, tail });
         }
         Ok(())
     }
@@ -383,7 +493,11 @@ impl Encoder<'_> {
     /// EXPORT_EXT (113) for an external `fun M:F/A`; NEW_FUN_EXT (112) for a
     /// local closure. Mirrors `conv::fun_to_etf` + `erly_etf::encode`'s fun
     /// emission, including the NEW_FUN_EXT size back-patch.
-    fn write_fun(&mut self, closure: &FunClosure) -> Result<(), EtfError> {
+    fn write_fun<'term>(
+        &mut self,
+        closure: &'term FunClosure,
+        pending: &mut EncodeWorklist<'term>,
+    ) -> Result<(), EtfError> {
         match closure.kind {
             FunKind::External => {
                 self.push_u8(TAG_EXPORT_EXT);
@@ -435,12 +549,11 @@ impl Encoder<'_> {
                 self.push_u32_be(pid.id());
                 self.push_u32_be(pid.serial());
                 self.push_u32_be(pid.creation());
-                for var in &closure.env {
-                    self.write_term(var)?;
-                }
-
-                let total = wire_u32(self.out.len() - body_start, "NEW_FUN_EXT body length")?;
-                self.out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
+                pending.push(EncodeFrame::FinishNewFun { body_start });
+                pending.push(EncodeFrame::Terms {
+                    terms: &closure.env,
+                    index: 0,
+                });
             }
         }
         Ok(())
@@ -524,6 +637,76 @@ fn format_c_double_e20(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use dreamvm_term::{
+        AtomIndex, BinaryMatchContext, ErasedResource, NativeRecord, Pid as DreamPid, ResourceRef,
+    };
+
+    const DEEP: usize = 50_000;
+
+    fn atom_index(name: &str) -> AtomIndex {
+        AtomIndex::pack(name.parse().expect("valid test atom"), 0, 0)
+    }
+
+    fn atom(name: &str) -> Term {
+        Term::from(atom_index(name))
+    }
+
+    fn creator() -> DreamPid {
+        DreamPid::new(erly_symbols::Pid::new(
+            "nonode@nohost".parse().expect("valid node atom"),
+            7,
+            0,
+            0,
+        ))
+    }
+
+    fn local_fun(env: Vec<Term>) -> Term {
+        Term::fun(FunClosure {
+            module: atom_index("encoder_test"),
+            function: atom_index("nested"),
+            arity: 0,
+            fun_label: 0,
+            env,
+            index: 3,
+            old_uniq: 4,
+            new_uniq: Some(Box::new([0x5a; 16])),
+            kind: FunKind::Local,
+            creator: Some(creator()),
+        })
+    }
+
+    fn nested_tuple(mut value: Term, depth: usize) -> Term {
+        for _ in 0..depth {
+            value = Term::tuple(vec![value]);
+        }
+        value
+    }
+
+    fn encode_on_small_stack(name: &str, build: impl FnOnce() -> Term + Send + 'static) {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let term = build();
+                let encoded = term_to_binary(&term, MinorVersion::V2)
+                    .expect("deep term must encode without using native-stack recursion");
+                assert_eq!(encoded[0], VERSION_BYTE);
+                assert!(encoded.len() > DEEP);
+            })
+            .expect("spawn deep encoder test")
+            .join()
+            .expect("deep encoder must not overflow its 128 KiB native stack");
+    }
+
+    fn unsupported_reason(term: &Term) -> &'static str {
+        match term_to_binary(term, MinorVersion::V2).expect_err("term must be rejected") {
+            EtfError::UnsupportedTermShape { reason } => reason,
+            other => panic!("expected UnsupportedTermShape, got {other:?}"),
+        }
+    }
 
     #[test]
     fn oversized_wire_count_is_an_error() {
@@ -535,5 +718,192 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn shallow_preorder_bytes_are_exact() {
+        let term = Term::tuple(vec![
+            Term::int(1),
+            Term::tuple(vec![Term::int(2), Term::int(3)]),
+            Term::cons(Term::int(300), atom("tail")),
+            Term::map_from_pairs(vec![
+                (Term::int(2), Term::int(20)),
+                (Term::int(1), Term::int(10)),
+            ]),
+        ]);
+
+        assert_eq!(
+            term_to_binary(&term, MinorVersion::V2).unwrap(),
+            [
+                131, 104, 4, // tuple/4
+                97, 1, // first sibling
+                104, 2, 97, 2, 97, 3, // nested tuple, left to right
+                108, 0, 0, 0, 1, 98, 0, 0, 1, 44, 119, 4, b't', b'a', b'i', b'l', 116, 0, 0, 0, 2,
+                97, 1, 97, 10, 97, 2, 97, 20,
+            ]
+        );
+    }
+
+    #[test]
+    fn hamt_pair_order_remains_deterministic() {
+        let pairs: Vec<_> = (0..40)
+            .map(|key| (Term::int(key), Term::int(key + 100)))
+            .collect();
+        let forward = Term::map_from_pairs(pairs.clone());
+        let reversed = Term::map_from_pairs(pairs.into_iter().rev().collect());
+
+        assert!(matches!(forward.view(), ReprView::HamtMap(_)));
+        assert_eq!(
+            term_to_binary(&forward, MinorVersion::V2).unwrap(),
+            term_to_binary(&reversed, MinorVersion::V2).unwrap()
+        );
+    }
+
+    #[test]
+    fn deep_compounds_encode_on_a_small_native_stack() {
+        encode_on_small_stack("etf-encode-deep-tuple", || nested_tuple(Term::int(0), DEEP));
+        encode_on_small_stack("etf-encode-deep-list-head", || {
+            let mut value = Term::int(256);
+            for _ in 0..DEEP {
+                value = Term::cons(value, Term::nil());
+            }
+            value
+        });
+        encode_on_small_stack("etf-encode-deep-improper-tail", || {
+            let mut value = Term::int(256);
+            for _ in 0..DEEP {
+                value = Term::cons(Term::int(256), Term::tuple(vec![value]));
+            }
+            value
+        });
+        encode_on_small_stack("etf-encode-deep-map-value", || {
+            let mut value = Term::int(0);
+            for _ in 0..DEEP {
+                value = Term::map_from_pairs(vec![(Term::int(0), value)]);
+            }
+            value
+        });
+        encode_on_small_stack("etf-encode-deep-fun-env", || {
+            let mut value = Term::int(0);
+            for _ in 0..DEEP {
+                value = local_fun(vec![value]);
+            }
+            value
+        });
+        encode_on_small_stack("etf-encode-deep-record", || {
+            let mut value = Term::int(0);
+            for _ in 0..DEEP {
+                value = Term::native_record(NativeRecord {
+                    module: atom_index("encoder_test"),
+                    name: atom_index("wrapper"),
+                    is_exported: true,
+                    fields: vec![(atom_index("value"), value)],
+                });
+            }
+            value
+        });
+    }
+
+    #[test]
+    fn new_fun_size_is_patched_after_its_environment() {
+        let term = local_fun(vec![
+            Term::tuple(vec![Term::int(1), Term::int(2)]),
+            local_fun(vec![Term::int(3)]),
+        ]);
+        let encoded = term_to_binary(&term, MinorVersion::V2).unwrap();
+        assert_eq!(&encoded[..2], &[VERSION_BYTE, TAG_NEW_FUN_EXT]);
+        let declared = u32::from_be_bytes(encoded[2..6].try_into().unwrap()) as usize;
+
+        // NEW_FUN_EXT's size counts its own four-byte size field through the
+        // end of every environment child.
+        assert_eq!(declared, encoded.len() - 2);
+    }
+
+    #[test]
+    fn deep_errors_and_later_siblings_keep_preorder_precedence() {
+        std::thread::Builder::new()
+            .name("etf-encode-deep-errors".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let invalid_first = Term::tuple(vec![
+                    nested_tuple(Term::NON_VALUE, DEEP),
+                    Term::match_context(BinaryMatchContext::from_bytes(Arc::from([0u8]))),
+                ]);
+                assert_eq!(
+                    unsupported_reason(&invalid_first),
+                    "NonValue sentinel must never be serialised"
+                );
+
+                let invalid_later = Term::tuple(vec![
+                    nested_tuple(Term::int(0), DEEP),
+                    Term::match_context(BinaryMatchContext::from_bytes(Arc::from([0u8]))),
+                    Term::NON_VALUE,
+                ]);
+                assert_eq!(
+                    unsupported_reason(&invalid_later),
+                    "binary match context must never be serialised"
+                );
+            })
+            .expect("spawn deep encoder error-order test")
+            .join()
+            .expect("deep error traversal must not overflow its native stack");
+    }
+
+    struct TestResource;
+
+    impl ErasedResource for TestResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn invalid_leaf_and_local_fun_errors_are_unchanged() {
+        let resource = Term::resource(ResourceRef::from_erased(
+            Arc::new(TestResource),
+            "TestResource",
+        ));
+        assert_eq!(
+            unsupported_reason(&resource),
+            "Resource terms are not ETF-serialisable (OTP: not distributable)"
+        );
+        assert_eq!(
+            unsupported_reason(&Term::NON_VALUE),
+            "NonValue sentinel must never be serialised"
+        );
+        assert_eq!(
+            unsupported_reason(&Term::match_context(BinaryMatchContext::from_bytes(
+                Arc::from([0u8]),
+            ))),
+            "binary match context must never be serialised"
+        );
+
+        let mut closure = match local_fun(Vec::new()).into_repr_owned() {
+            dreamvm_term::ReprOwned::Fun(closure) => closure,
+            _ => unreachable!("local_fun constructs a fun"),
+        };
+        closure.arity = 256;
+        assert_eq!(
+            unsupported_reason(&Term::fun(closure.clone())),
+            "local fun arity exceeds the 255 NEW_FUN_EXT wire limit"
+        );
+        closure.arity = 0;
+        closure.new_uniq = None;
+        assert_eq!(
+            unsupported_reason(&Term::fun(closure.clone())),
+            "local fun cannot be ETF-encoded without its 16-byte MD5 uniq"
+        );
+        closure.new_uniq = Some(Box::new([0x5a; 16]));
+        closure.creator = None;
+        assert_eq!(
+            unsupported_reason(&Term::fun(closure)),
+            "local fun cannot be ETF-encoded without its creator pid"
+        );
     }
 }

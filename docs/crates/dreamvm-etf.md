@@ -85,8 +85,13 @@ uses explicit build frames for tuples, lists, maps, native records, exports,
 and new funs, so decoding mechanics do not recurse on wire nesting. Its public
 entry points intentionally retain the legacy 1024-level construction policy;
 deep-term destruction, exact comparison/hashing, and flat sizing are also
-iterative. Removing that default mismatch still waits for iterative deep-term
-clone/copy, safe-export walking, and encoding.
+iterative. Direct encoding likewise schedules tuple siblings, list heads and
+tails, map pairs, fun environments, and native-record values on an explicit
+worklist; a finish frame patches each `NEW_FUN_EXT` size after its environment.
+Structural deep-term clone/copy is iterative as well. Removing the retained
+public depth mismatch still waits for iterative safe-export walking; VM-local
+identity validation and conversion remain the separate `LOCAL_EXT` design
+below.
 
 `COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
 matching OTP's root-only grammar. The inflated body runs through the same
@@ -173,6 +178,10 @@ recursively constructing the term.
   constructing source terms; they also pin the retained public depth policy,
   physical `used` width, improper tails, deep duplicate-key `Term` equality/
   hashing and timing, normal deep destruction, and new-fun creator tag errors.
+- Direct-encoder tests run 50,000-level tuple, list-head, improper-tail,
+  map-value, fun-environment, and native-record shapes on a 128 KiB native
+  stack. Exact shallow bytes, canonical HAMT order, invalid-term precedence,
+  and `NEW_FUN_EXT` size patching pin the former recursive wire contract.
 - Golden tests compare tag selection and deterministic bytes with the OTP
   version pinned in `mise.toml`.
 - Fuzz targets exercise the plain and option-aware decoders with arbitrary

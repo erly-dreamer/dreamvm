@@ -13,6 +13,7 @@ erly-etf           = { workspace = true }
 erly-symbols       = { workspace = true }
 flate2             = { workspace = true }
 num-bigint         = { workspace = true }
+smallvec           = { version = "1", features = ["union"] }
 thiserror          = { workspace = true }
 
 [dev-dependencies]
