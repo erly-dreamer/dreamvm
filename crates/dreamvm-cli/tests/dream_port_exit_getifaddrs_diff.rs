@@ -40,15 +40,26 @@
 //! (proven: mutating `lo`'s address set between the two captures diverges ONLY
 //! the `getifaddrs` line; every deterministic probe still matches).
 //!
-//! The fix keeps the comparison exact without a widened assertion or a retry:
-//! DREAM's `getifaddrs` capture must exactly equal the host state at SOME instant
-//! inside the DREAM window, and OTP brackets that window with a second, cheap
-//! `getifaddrs`-only capture taken right AFTER the DREAM leg. DREAM's line must
-//! equal the before-capture or the after-capture exactly. When the host was
-//! stable (before == after, the common case) this reduces to the original exact
-//! full-term equality; a genuine DREAM getifaddrs bug matches neither bracket and
-//! still fails. Every non-`getifaddrs` probe is compared line-exact and reports a
-//! truncated DREAM transcript distinctly (`assert_result_lines_match`).
+//! OTP still brackets the DREAM window with a second, cheap `getifaddrs`-only
+//! capture taken right AFTER the DREAM leg. An exact raw match against either
+//! endpoint is the fast path. A raw-identical OTP bracket requires raw DREAM
+//! equality too. When independently changing interface properties produce a
+//! legitimate cross-endpoint snapshot, the fallback compares a
+//! duplicate-preserving multiset of canonical interface-component facts: every DREAM count
+//! must lie between the two OTP endpoint counts. Stable facts therefore remain
+//! exact, while an IPv6 address and an unrelated Wi-Fi hardware address can
+//! change independently without requiring DREAM to equal either whole snapshot.
+//! Address, netmask, and optional broadcast/destination options are one fact so
+//! their documented association cannot be lost during canonicalization.
+//!
+//! Every snapshot also passes the same shape contract (result/interface/option
+//! types plus the documented address adjacency rules). Every non-`getifaddrs`
+//! probe remains line-exact and reports a truncated DREAM transcript distinctly
+//! (`assert_result_lines_match`). The raw terms stay in failure diagnostics.
+//! Two endpoint samples cannot prove that a fact did not appear and disappear
+//! entirely between them; exact volatile-history testing would require a
+//! controlled shared network namespace, which this ordinary test deliberately
+//! does not require.
 //!
 //! ## Cost
 //!
@@ -61,6 +72,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, fmt::Write as _};
 use support::{TempFile, assert_result_lines_match, tempfile};
 
 // ---------------------------------------------------------------------------
@@ -134,19 +146,95 @@ fn probe_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// The single `getifaddrs=...` result line (the only host-volatile probe), and
-/// the remaining deterministic probes, split out for separate treatment.
-fn split_getifaddrs(lines: &[String]) -> (Option<String>, Vec<String>) {
-    let mut getifaddrs = None;
+/// One snapshot's raw host term, validated atomic facts, and all unrelated
+/// deterministic probes.
+struct SplitProbeLines {
+    raw: Option<String>,
+    contract: Option<String>,
+    facts: Vec<String>,
+    rest: Vec<String>,
+}
+
+fn split_getifaddrs(lines: &[String]) -> SplitProbeLines {
+    let mut raw = None;
+    let mut contract = None;
+    let mut facts = Vec::new();
     let mut rest = Vec::new();
     for line in lines {
         if line.starts_with("getifaddrs=") {
-            getifaddrs = Some(line.clone());
+            raw = Some(line.clone());
+        } else if line.starts_with("getifaddrs_contract=") {
+            contract = Some(line.clone());
+        } else if line.starts_with("getifaddrs_fact=") {
+            facts.push(line.clone());
         } else {
             rest.push(line.clone());
         }
     }
-    (getifaddrs, rest)
+    SplitProbeLines {
+        raw,
+        contract,
+        facts,
+        rest,
+    }
+}
+
+fn fact_counts(facts: &[String]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for fact in facts {
+        *counts.entry(fact.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+/// Require every DREAM fact multiplicity to fall inside the componentwise OTP
+/// before/after envelope. This preserves duplicates and accepts independent
+/// changes without treating the whole interface table as one atomic value.
+fn fact_count_envelope_violations(before: &[String], dream: &[String], after: &[String]) -> String {
+    let before = fact_counts(before);
+    let dream = fact_counts(dream);
+    let after = fact_counts(after);
+    let mut all = BTreeMap::new();
+    for fact in before.keys().chain(dream.keys()).chain(after.keys()) {
+        all.insert(*fact, ());
+    }
+
+    let mut violations = String::new();
+    for fact in all.keys() {
+        let before_count = before.get(fact).copied().unwrap_or(0);
+        let dream_count = dream.get(fact).copied().unwrap_or(0);
+        let after_count = after.get(fact).copied().unwrap_or(0);
+        let minimum = before_count.min(after_count);
+        let maximum = before_count.max(after_count);
+        if !(minimum..=maximum).contains(&dream_count) {
+            let _ = writeln!(
+                violations,
+                "before={before_count} dream={dream_count} after={after_count}: {fact}"
+            );
+        }
+    }
+    violations
+}
+
+fn snapshot_envelope_violations(
+    before_raw: &str,
+    before_facts: &[String],
+    dream_raw: &str,
+    dream_facts: &[String],
+    after_raw: &str,
+    after_facts: &[String],
+) -> String {
+    if before_raw == after_raw {
+        return if dream_raw == before_raw {
+            String::new()
+        } else {
+            "OTP bracket was stable, but DREAM's raw snapshot differed\n".to_owned()
+        };
+    }
+    if dream_raw == before_raw || dream_raw == after_raw {
+        return String::new();
+    }
+    fact_count_envelope_violations(before_facts, dream_facts, after_facts)
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Run {
@@ -169,7 +257,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> Run {
 // ---------------------------------------------------------------------------
 
 /// `port_close/1` link-exit + `inet:getifaddrs/0` structural probe.
-const BATTERY: &str = r#"#!/usr/bin/env escript
+const BATTERY_MAIN: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 
 main(_) ->
@@ -195,13 +283,12 @@ main(_) ->
     Pr("pc_notrap_msg", R2),
     Pr("pc_notrap_alive", is_process_alive(self())),
 
-    %% --- inet:getifaddrs/0 full structural compare (same host) ---
-    %% Both DREAM and OTP enumerate the same host, so the whole term --
-    %% interface names, flags, and the actual addresses -- must be identical.
-    Pr("getifaddrs", inet:getifaddrs()),
+    %% --- inet:getifaddrs/0 structural + host-state probe ---
+    %% Emit the raw term for exact fast-path comparison and diagnostics, then
+    %% one fact per option occurrence for mutation-safe component comparison.
+    IfList = emit_getifaddrs(Pr),
     %% A targeted structural assertion that does not depend on host addresses:
     %% the loopback interface is always present with the loopback flag.
-    {ok, IfList} = inet:getifaddrs(),
     LoOpts = proplists:get_value("lo", IfList),
     LoFlags = proplists:get_value(flags, LoOpts),
     Pr("lo_present", is_list(LoOpts)),
@@ -210,28 +297,250 @@ main(_) ->
     halt(0).
 "#;
 
-/// `getifaddrs`-only probe, printed in the exact same `getifaddrs=~0tp` shape as
-/// the battery's line. Run on OTP right after the DREAM leg to bracket the host
-/// state that DREAM observed during its (load-stretched) window.
-const GIFA_PROBE: &str = r#"#!/usr/bin/env escript
+/// Shared snapshot emitter and validator. Facts deliberately retain each option
+/// occurrence: the Rust-side envelope compares multiplicities rather than sets.
+const GIFA_HELPERS: &str = r#"
+emit_getifaddrs(Pr) ->
+    Result = inet:getifaddrs(),
+    Pr("getifaddrs", Result),
+    case valid_getifaddrs(Result) of
+        true ->
+            Pr("getifaddrs_contract", ok),
+            {ok, IfList} = Result,
+            lists:foreach(
+              fun(Fact) -> Pr("getifaddrs_fact", Fact) end,
+              getifaddrs_facts(IfList)),
+            IfList;
+        false ->
+            Pr("getifaddrs_contract", invalid),
+            erlang:error({invalid_getifaddrs_shape, Result})
+    end.
+
+valid_getifaddrs({ok, IfList}) when is_list(IfList), IfList =/= [] ->
+    Names = [Name || {Name, _} <- IfList],
+    length(Names) =:= length(IfList) andalso
+        length(lists:usort(Names)) =:= length(Names) andalso
+        lists:all(fun valid_interface/1, IfList);
+valid_getifaddrs(_) ->
+    false.
+
+getifaddrs_facts(IfList) ->
+    lists:append([interface_facts(Name, Ifopts) || {Name, Ifopts} <- IfList]).
+
+interface_facts(Name, [{flags, Flags} | Rest]) ->
+    [{Name, {flags, Flags}} | ifopt_facts(Name, Rest)].
+
+ifopt_facts(_Name, []) ->
+    [];
+ifopt_facts(Name, [{flags, Flags} | Rest]) ->
+    [{Name, {flags, Flags}} | ifopt_facts(Name, Rest)];
+ifopt_facts(Name, [{addr, Addr}, {netmask, Netmask},
+                   {broadaddr, Broadaddr} | Rest]) ->
+    [{Name, {address, {addr, Addr}, {netmask, Netmask},
+                      {broadaddr, Broadaddr}}} | ifopt_facts(Name, Rest)];
+ifopt_facts(Name, [{addr, Addr}, {netmask, Netmask},
+                   {dstaddr, Dstaddr} | Rest]) ->
+    [{Name, {address, {addr, Addr}, {netmask, Netmask},
+                      {dstaddr, Dstaddr}}} | ifopt_facts(Name, Rest)];
+ifopt_facts(Name, [{addr, Addr}, {netmask, Netmask} | Rest]) ->
+    [{Name, {address, {addr, Addr}, {netmask, Netmask}}} |
+     ifopt_facts(Name, Rest)];
+ifopt_facts(Name, [{hwaddr, Hwaddr} | Rest]) ->
+    [{Name, {hwaddr, Hwaddr}} | ifopt_facts(Name, Rest)].
+
+valid_interface({Name, [{flags, Flags} | Rest]}) when is_list(Name), Name =/= [] ->
+    lists:all(fun(C) -> is_integer(C) andalso C >= 0 end, Name) andalso
+        valid_flags(Flags) andalso valid_ifopts(Rest, Flags);
+valid_interface(_) ->
+    false.
+
+valid_flags(Flags) when is_list(Flags) ->
+    Allowed = [up, broadcast, loopback, pointtopoint, running, multicast],
+    length(lists:usort(Flags)) =:= length(Flags) andalso
+        lists:all(fun(Flag) -> lists:member(Flag, Allowed) end, Flags);
+valid_flags(_) ->
+    false.
+
+valid_ifopts([], _Flags) ->
+    true;
+valid_ifopts([{flags, Flags} | Rest], _OldFlags) ->
+    valid_flags(Flags) andalso valid_ifopts(Rest, Flags);
+valid_ifopts([{addr, Addr}, {netmask, Netmask} | Rest], Flags) ->
+    valid_ip(Addr) andalso valid_ip(Netmask) andalso
+        tuple_size(Addr) =:= tuple_size(Netmask) andalso
+        valid_after_addr(Rest, Flags, tuple_size(Addr));
+valid_ifopts([{hwaddr, Hwaddr} | Rest], Flags) ->
+    valid_bytes(Hwaddr) andalso valid_ifopts(Rest, Flags);
+valid_ifopts(_, _) ->
+    false.
+
+valid_after_addr([{broadaddr, Addr} | Rest], Flags, Width) ->
+    lists:member(broadcast, Flags) andalso valid_ip(Addr) andalso
+        tuple_size(Addr) =:= Width andalso valid_ifopts(Rest, Flags);
+valid_after_addr([{dstaddr, Addr} | Rest], Flags, Width) ->
+    lists:member(pointtopoint, Flags) andalso valid_ip(Addr) andalso
+        tuple_size(Addr) =:= Width andalso valid_ifopts(Rest, Flags);
+valid_after_addr(Rest, Flags, _Width) ->
+    valid_ifopts(Rest, Flags).
+
+valid_ip(Addr) when is_tuple(Addr), tuple_size(Addr) =:= 4 ->
+    lists:all(fun(N) -> is_integer(N) andalso N >= 0 andalso N =< 255 end,
+              tuple_to_list(Addr));
+valid_ip(Addr) when is_tuple(Addr), tuple_size(Addr) =:= 8 ->
+    lists:all(fun(N) -> is_integer(N) andalso N >= 0 andalso N =< 65535 end,
+              tuple_to_list(Addr));
+valid_ip(_) ->
+    false.
+
+valid_bytes(Bytes) when is_list(Bytes) ->
+    lists:all(fun(N) -> is_integer(N) andalso N >= 0 andalso N =< 255 end, Bytes);
+valid_bytes(_) ->
+    false.
+"#;
+
+/// `getifaddrs`-only probe, emitted in the same raw/fact/contract shape as the
+/// battery. Run on OTP right after DREAM to close the componentwise bracket.
+const GIFA_PROBE_MAIN: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 
 main(_) ->
-    io:format("getifaddrs=~0tp~n", [inet:getifaddrs()]),
+    Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
+    _ = emit_getifaddrs(Pr),
     halt(0).
 "#;
 
-/// Extract the single `getifaddrs=...` line from a probe's stdout.
-fn getifaddrs_from(stdout: &str) -> Option<String> {
-    stdout
-        .lines()
-        .find(|line| line.starts_with("getifaddrs="))
-        .map(str::to_string)
+fn battery_script() -> String {
+    [BATTERY_MAIN, GIFA_HELPERS].concat()
+}
+
+fn gifa_probe_script() -> String {
+    [GIFA_PROBE_MAIN, GIFA_HELPERS].concat()
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn componentwise_fact_envelope_accepts_cross_snapshot_and_preserves_counts() {
+    let before = [
+        "getifaddrs_fact=stable",
+        "getifaddrs_fact=ipv6_old",
+        "getifaddrs_fact=hw_old",
+        "getifaddrs_fact=duplicate",
+        "getifaddrs_fact=duplicate",
+    ]
+    .map(str::to_owned);
+    let after = [
+        "getifaddrs_fact=stable",
+        "getifaddrs_fact=ipv6_new",
+        "getifaddrs_fact=hw_new",
+        "getifaddrs_fact=duplicate",
+    ]
+    .map(str::to_owned);
+    let cross_snapshot = [
+        "getifaddrs_fact=stable",
+        "getifaddrs_fact=ipv6_old",
+        "getifaddrs_fact=hw_new",
+        "getifaddrs_fact=duplicate",
+    ]
+    .map(str::to_owned);
+
+    assert!(
+        fact_count_envelope_violations(&before, &cross_snapshot, &after).is_empty(),
+        "independent old/new component choices must fit the endpoint envelope"
+    );
+
+    let mut too_many_duplicates = cross_snapshot.to_vec();
+    too_many_duplicates.push("getifaddrs_fact=duplicate".to_owned());
+    too_many_duplicates.push("getifaddrs_fact=duplicate".to_owned());
+    let violations = fact_count_envelope_violations(&before, &too_many_duplicates, &after);
+    assert!(
+        violations.contains("before=2 dream=3 after=1: getifaddrs_fact=duplicate"),
+        "multiplicity outside the endpoint range must fail: {violations}"
+    );
+}
+
+#[test]
+fn componentwise_fact_envelope_rejects_missing_stable_and_dream_only_facts() {
+    let before = ["getifaddrs_fact=stable".to_owned()];
+    let after = before.clone();
+    let dream = ["getifaddrs_fact=wrong".to_owned()];
+
+    let violations = fact_count_envelope_violations(&before, &dream, &after);
+    assert!(
+        violations.contains("before=1 dream=0 after=1: getifaddrs_fact=stable"),
+        "a missing stable fact must fail: {violations}"
+    );
+    assert!(
+        violations.contains("before=0 dream=1 after=0: getifaddrs_fact=wrong"),
+        "a DREAM-only fact must fail: {violations}"
+    );
+}
+
+#[test]
+fn stable_raw_bracket_rejects_reordered_dream_snapshot() {
+    let facts = [
+        "getifaddrs_fact=one".to_owned(),
+        "getifaddrs_fact=two".to_owned(),
+    ];
+    let reordered = [
+        "getifaddrs_fact=two".to_owned(),
+        "getifaddrs_fact=one".to_owned(),
+    ];
+
+    let violations = snapshot_envelope_violations(
+        "getifaddrs=[one,two]",
+        &facts,
+        "getifaddrs=[two,one]",
+        &reordered,
+        "getifaddrs=[one,two]",
+        &facts,
+    );
+    assert!(
+        violations.contains("OTP bracket was stable"),
+        "a stable bracket must retain raw exactness: {violations}"
+    );
+}
+
+#[test]
+fn grouped_address_facts_reject_swapped_netmasks() {
+    let before = [
+        "getifaddrs_fact={\"eth0\",{address,{addr,a},{netmask,mask_a}}}",
+        "getifaddrs_fact={\"eth0\",{address,{addr,b},{netmask,mask_b}}}",
+        "getifaddrs_fact={\"eth0\",{hwaddr,old}}",
+    ]
+    .map(str::to_owned);
+    let after = [
+        "getifaddrs_fact={\"eth0\",{address,{addr,a},{netmask,mask_a}}}",
+        "getifaddrs_fact={\"eth0\",{address,{addr,b},{netmask,mask_b}}}",
+        "getifaddrs_fact={\"eth0\",{hwaddr,new}}",
+    ]
+    .map(str::to_owned);
+    let swapped = [
+        "getifaddrs_fact={\"eth0\",{address,{addr,a},{netmask,mask_b}}}",
+        "getifaddrs_fact={\"eth0\",{address,{addr,b},{netmask,mask_a}}}",
+        "getifaddrs_fact={\"eth0\",{hwaddr,old}}",
+    ]
+    .map(str::to_owned);
+
+    let violations = snapshot_envelope_violations(
+        "getifaddrs=before",
+        &before,
+        "getifaddrs=swapped",
+        &swapped,
+        "getifaddrs=after",
+        &after,
+    );
+    assert!(
+        violations.contains("{addr,a},{netmask,mask_b}"),
+        "a swapped address/netmask association must fail: {violations}"
+    );
+    assert!(
+        violations.contains("{addr,b},{netmask,mask_a}"),
+        "every swapped address group must remain visible: {violations}"
+    );
+}
 
 /// Differential `port_close` link-exit + `getifaddrs` sweep: DREAM vs OTP.
 #[test]
@@ -244,7 +553,8 @@ fn port_exit_and_getifaddrs_match_otp() {
         return;
     };
 
-    let script = write_escript("battery", BATTERY);
+    let battery = battery_script();
+    let script = write_escript("battery", &battery);
 
     // OTP reference.
     let otp_run = run_otp(&otp_root, &script);
@@ -279,15 +589,12 @@ fn port_exit_and_getifaddrs_match_otp() {
     );
     let dream_lines = probe_lines(&dream_run.stdout);
 
-    // Bracket the DREAM window: capture the host's `getifaddrs` again on OTP,
-    // right after the DREAM leg. DREAM read the host at some instant between
-    // `otp_run` (before) and this capture (after), so DREAM's `getifaddrs` must
-    // equal one of the two bracket states exactly. When the host held still
-    // (before == after, the common case) this is the original exact full-term
-    // equality; when the host mutated during the load-stretched window, it
-    // accepts the equally-valid later snapshot -- without a retry or a widened
-    // per-row assertion.
-    let gifa_script = write_escript("gifa-after", GIFA_PROBE);
+    // Bracket the DREAM window with a second OTP capture. Whole-term equality
+    // against either endpoint is the fast path; otherwise the fact-count
+    // envelope below permits independent component transitions while keeping
+    // every stable component exact.
+    let gifa_probe = gifa_probe_script();
+    let gifa_script = write_escript("gifa-after", &gifa_probe);
     let gifa_after_run = run_otp(&otp_root, &gifa_script);
     assert!(
         !gifa_after_run.timed_out,
@@ -300,37 +607,61 @@ fn port_exit_and_getifaddrs_match_otp() {
         gifa_after_run.stderr, gifa_after_run.stdout
     );
 
-    let (otp_gifa_before, otp_rest) = split_getifaddrs(&otp_lines);
-    let (dream_gifa, dream_rest) = split_getifaddrs(&dream_lines);
-    let otp_gifa_after = getifaddrs_from(&gifa_after_run.stdout);
+    let otp_before = split_getifaddrs(&otp_lines);
+    let dream = split_getifaddrs(&dream_lines);
+    let otp_after = split_getifaddrs(&probe_lines(&gifa_after_run.stdout));
 
     // Every deterministic probe must match line-exact; a shorter DREAM side is
     // reported as a truncation (self-truncation signature under load) rather than
     // an unreadable bare list diff.
     assert_result_lines_match(
-        &dream_rest,
-        &otp_rest,
+        &dream.rest,
+        &otp_before.rest,
         &dream_run.stderr,
         "port_close / lo structural probes",
     );
 
-    // The host-volatile `getifaddrs` line must equal the host state at some
-    // instant inside the DREAM window, which OTP brackets.
-    let otp_gifa_before = otp_gifa_before.expect("OTP battery emitted no getifaddrs line");
-    let dream_gifa = dream_gifa.expect("DREAM battery emitted no getifaddrs line");
-    let otp_gifa_after = otp_gifa_after.expect("OTP bracket probe emitted no getifaddrs line");
+    for (label, contract) in [
+        ("OTP before", otp_before.contract.as_deref()),
+        ("DREAM", dream.contract.as_deref()),
+        ("OTP after", otp_after.contract.as_deref()),
+    ] {
+        assert_eq!(
+            contract,
+            Some("getifaddrs_contract=ok"),
+            "{label} getifaddrs snapshot failed or omitted its shape contract"
+        );
+    }
+
+    let otp_gifa_before = otp_before
+        .raw
+        .as_deref()
+        .expect("OTP battery emitted no getifaddrs line");
+    let dream_gifa = dream
+        .raw
+        .as_deref()
+        .expect("DREAM battery emitted no getifaddrs line");
+    let otp_gifa_after = otp_after
+        .raw
+        .as_deref()
+        .expect("OTP bracket probe emitted no getifaddrs line");
+
+    // A stable raw bracket remains fully exact. Only a changed bracket admits
+    // the componentwise fallback for an independently-changing cross snapshot.
+    let violations = snapshot_envelope_violations(
+        otp_gifa_before,
+        &otp_before.facts,
+        dream_gifa,
+        &dream.facts,
+        otp_gifa_after,
+        &otp_after.facts,
+    );
     assert!(
-        dream_gifa == otp_gifa_before || dream_gifa == otp_gifa_after,
-        "DREAM inet:getifaddrs/0 matched neither bracketing OTP host snapshot -- \
-         a genuine shim divergence (the host-rotation window is already accounted \
-         for by the before/after bracket; before {}= after).\n\
-         --- OTP before ---\n{otp_gifa_before}\n\
-         --- OTP after ---\n{otp_gifa_after}\n\
-         --- DREAM ---\n{dream_gifa}",
-        if otp_gifa_before == otp_gifa_after {
-            "="
-        } else {
-            "!"
-        }
+        violations.is_empty(),
+        "DREAM getifaddrs snapshot escaped the OTP before/after contract:\n\
+         {violations}\
+         --- OTP before raw ---\n{otp_gifa_before}\n\
+         --- OTP after raw ---\n{otp_gifa_after}\n\
+         --- DREAM raw ---\n{dream_gifa}"
     );
 }
