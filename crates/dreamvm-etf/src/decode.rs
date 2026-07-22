@@ -4,7 +4,10 @@
 //! intermediate `erly_etf::Term`. Distribution still uses [`crate::conv`]
 //! because it must resolve connection-local atom-cache references first.
 //! Validation follows OTP's `erts/emulator/beam/external.c` `dec_term` and
-//! `decoded_size` paths.
+//! `decoded_size` paths. Containers are assembled by an explicit frame/value
+//! machine, so wire nesting does not consume the Rust call stack. The public
+//! entry points still retain their legacy construction-depth policy while the
+//! remaining deep `Term` operations are made iterative.
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -97,6 +100,15 @@ fn decode_prefixed(
     atom_hook: Option<&mut dyn FnMut(&ErlAtom) -> bool>,
     export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
 ) -> Result<(Term, usize), EtfError> {
+    decode_prefixed_with_depth(bytes, DEPTH_CAP, atom_hook, export_hook)
+}
+
+fn decode_prefixed_with_depth(
+    bytes: &[u8],
+    depth: usize,
+    atom_hook: Option<&mut dyn FnMut(&ErlAtom) -> bool>,
+    export_hook: Option<&mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
+) -> Result<(Term, usize), EtfError> {
     if bytes.is_empty() {
         return Err(EtfError::Decode(DecodeError::Truncated));
     }
@@ -110,7 +122,15 @@ fn decode_prefixed(
         atom_admission_failed: false,
         export_hook,
     };
-    let term = match dec.read_term(DEPTH_CAP) {
+    // COMPRESSED_EXT is an outer envelope recognized only immediately after
+    // VERSION_MAGIC. OTP's nested term decoder has no tag-80 arm.
+    let decoded = if dec.buf.first() == Some(&tag::COMPRESSED) {
+        dec.pos = 1;
+        dec.decode_outer_compressed(depth)
+    } else {
+        dec.read_term(depth)
+    };
+    let term = match decoded {
         Ok(term) => term,
         Err(_) if dec.atom_admission_failed => return Err(EtfError::AtomTableCapExceeded),
         Err(error) => return Err(error),
@@ -126,6 +146,81 @@ struct Decoder<'input, 'atom_hook, 'export_hook> {
     atom_hook: Option<&'atom_hook mut dyn FnMut(&ErlAtom) -> bool>,
     atom_admission_failed: bool,
     export_hook: Option<&'export_hook mut dyn FnMut(ErlAtom, ErlAtom, u32)>,
+}
+
+struct DecodedValue {
+    term: Term,
+    root_tag: u8,
+}
+
+enum BuildFrame {
+    Tuple {
+        root_tag: u8,
+        elements: Vec<Term>,
+        remaining: usize,
+        child_depth: usize,
+    },
+    List {
+        root_tag: u8,
+        elements: Vec<Term>,
+        remaining_heads: usize,
+        awaiting_tail: bool,
+        child_depth: usize,
+    },
+    Map {
+        root_tag: u8,
+        pairs: Vec<(Term, Term)>,
+        seen_keys: HashSet<Term>,
+        remaining_pairs: usize,
+        pending_key: Option<Term>,
+        child_depth: usize,
+    },
+    Record {
+        root_tag: u8,
+        module: AtomIndex,
+        name: AtomIndex,
+        is_exported: bool,
+        field_names: Vec<AtomIndex>,
+        fields: Vec<(AtomIndex, Term)>,
+        next_field: usize,
+        child_depth: usize,
+    },
+    Export {
+        root_tag: u8,
+        module: ErlAtom,
+        function: ErlAtom,
+    },
+    NewFun {
+        root_tag: u8,
+        module: AtomIndex,
+        arity: u8,
+        uniq: [u8; 16],
+        index: u32,
+        num_free: usize,
+        old_uniq: Option<u32>,
+        creator: Option<DreamPid>,
+        env: Vec<Term>,
+        stage: NewFunStage,
+        child_depth: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum NewFunStage {
+    OldIndex,
+    OldUniq,
+    Creator,
+    Environment,
+}
+
+enum DecodeStep {
+    Value(Term),
+    Child { frame: BuildFrame, depth: usize },
+}
+
+enum FrameStep {
+    Value(DecodedValue),
+    Child { frame: BuildFrame, depth: usize },
 }
 
 impl<'input> Decoder<'input, '_, '_> {
@@ -240,32 +335,58 @@ impl<'input> Decoder<'input, '_, '_> {
         Ok(Term::atom_indexed(AtomIndex::pack(a, 0, 0)))
     }
 
-    /// Central dispatch. `depth` tracks the remaining nesting budget.
+    /// Decode one term with an explicit stack of partially-built containers.
+    /// `depth` retains the legacy public construction ceiling; it is a policy
+    /// counter, not a Rust call-stack guard.
     fn read_term(&mut self, depth: usize) -> Result<Term, EtfError> {
-        if depth == 0 {
-            return Err(EtfError::Decode(DecodeError::DepthExceeded));
+        let mut frames = Vec::new();
+        let mut next_depth = depth;
+
+        loop {
+            if next_depth == 0 {
+                return Err(EtfError::Decode(DecodeError::DepthExceeded));
+            }
+            let root_tag = self.read_u8().map_err(EtfError::Decode)?;
+            let mut value = match self.decode_tag_step(root_tag, next_depth)? {
+                DecodeStep::Value(term) => DecodedValue { term, root_tag },
+                DecodeStep::Child { frame, depth } => {
+                    frames.push(frame);
+                    next_depth = depth;
+                    continue;
+                }
+            };
+
+            loop {
+                let Some(frame) = frames.pop() else {
+                    return Ok(value.term);
+                };
+                match self.accept_frame_value(frame, value)? {
+                    FrameStep::Value(completed) => value = completed,
+                    FrameStep::Child { frame, depth } => {
+                        frames.push(frame);
+                        next_depth = depth;
+                        break;
+                    }
+                }
+            }
         }
-        let t = self.read_u8().map_err(EtfError::Decode)?;
-        self.decode_for_tag(t, depth)
     }
 
-    fn decode_for_tag(&mut self, t: u8, depth: usize) -> Result<Term, EtfError> {
-        // Leaf tags stay in the erly_etf DecodeError domain and are wrapped once
-        // here; container tags recurse and manage their own error type.
-        match t {
-            tag::ATOM_CACHE_REF => Err(EtfError::Decode(DecodeError::AtomCacheRef)),
-            tag::LOCAL_EXT => Err(EtfError::Decode(DecodeError::LocalExt)),
-            tag::FUN_EXT => Err(EtfError::Decode(DecodeError::RemovedFunExt)),
+    fn decode_tag_step(&mut self, t: u8, depth: usize) -> Result<DecodeStep, EtfError> {
+        let child_depth = depth - 1;
+        let value = match t {
+            tag::ATOM_CACHE_REF => return Err(EtfError::Decode(DecodeError::AtomCacheRef)),
+            tag::LOCAL_EXT => return Err(EtfError::Decode(DecodeError::LocalExt)),
+            tag::FUN_EXT => return Err(EtfError::Decode(DecodeError::RemovedFunExt)),
+            // COMPRESSED_EXT is an outer post-version envelope, not a term tag
+            // accepted by OTP's nested decoder.
+            tag::COMPRESSED => return Err(EtfError::Decode(DecodeError::UnknownTag(t))),
 
-            tag::COMPRESSED => self.decode_compressed(depth),
-
-            tag::SMALL_INTEGER_EXT => {
-                Ok(Term::int(self.read_u8().map_err(EtfError::Decode)? as i64))
-            }
-            tag::INTEGER_EXT => Ok(Term::int(self.read_i32().map_err(EtfError::Decode)? as i64)),
+            tag::SMALL_INTEGER_EXT => Term::int(self.read_u8().map_err(EtfError::Decode)? as i64),
+            tag::INTEGER_EXT => Term::int(self.read_i32().map_err(EtfError::Decode)? as i64),
             tag::SMALL_BIG_EXT => {
                 let n = self.read_u8().map_err(EtfError::Decode)? as usize;
-                self.decode_bigint(n).map_err(EtfError::Decode)
+                self.decode_bigint(n).map_err(EtfError::Decode)?
             }
             tag::LARGE_BIG_EXT => {
                 let n = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
@@ -276,7 +397,7 @@ impl<'input> Decoder<'input, '_, '_> {
                         cap: LARGE_BIG_DIGIT_BYTE_CAP,
                     }));
                 }
-                self.decode_bigint(n).map_err(EtfError::Decode)
+                self.decode_bigint(n).map_err(EtfError::Decode)?
             }
 
             tag::NEW_FLOAT_EXT => {
@@ -284,57 +405,112 @@ impl<'input> Decoder<'input, '_, '_> {
                 if !f.is_finite() {
                     return Err(EtfError::Decode(DecodeError::NonFiniteFloat));
                 }
-                Ok(Term::float(f))
+                Term::float(f)
             }
-            tag::FLOAT_EXT => self.decode_legacy_float().map_err(EtfError::Decode),
+            tag::FLOAT_EXT => self.decode_legacy_float().map_err(EtfError::Decode)?,
 
             tag::ATOM_UTF8_EXT | tag::SMALL_ATOM_UTF8_EXT | tag::ATOM_EXT | tag::SMALL_ATOM_EXT => {
-                self.atom_term(t).map_err(EtfError::Decode)
+                self.atom_term(t).map_err(EtfError::Decode)?
             }
 
             tag::SMALL_TUPLE_EXT => {
                 let arity = self.read_u8().map_err(EtfError::Decode)? as usize;
-                self.decode_tuple(arity, depth)
+                if arity == 0 {
+                    Term::tuple(Vec::new())
+                } else {
+                    return Ok(DecodeStep::Child {
+                        frame: BuildFrame::Tuple {
+                            root_tag: t,
+                            elements: Vec::with_capacity(arity.min(64)),
+                            remaining: arity,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    });
+                }
             }
             tag::LARGE_TUPLE_EXT => {
                 let arity = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
                     .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
-                self.decode_tuple(arity, depth)
+                if arity == 0 {
+                    Term::tuple(Vec::new())
+                } else {
+                    return Ok(DecodeStep::Child {
+                        frame: BuildFrame::Tuple {
+                            root_tag: t,
+                            elements: Vec::with_capacity(arity.min(64)),
+                            remaining: arity,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    });
+                }
             }
 
-            tag::NIL_EXT => Ok(Term::nil()),
-            tag::LIST_EXT => self.decode_list(depth),
-            tag::STRING_EXT => self.decode_string_ext().map_err(EtfError::Decode),
+            tag::NIL_EXT => Term::nil(),
+            tag::LIST_EXT => {
+                let len = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
+                    .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
+                return Ok(DecodeStep::Child {
+                    frame: BuildFrame::List {
+                        root_tag: t,
+                        elements: Vec::with_capacity(len.min(64)),
+                        remaining_heads: len,
+                        awaiting_tail: len == 0,
+                        child_depth,
+                    },
+                    depth: child_depth,
+                });
+            }
+            tag::STRING_EXT => self.decode_string_ext().map_err(EtfError::Decode)?,
 
             tag::BINARY_EXT => {
                 let len = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
                     .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
                 let bytes = self.read_bytes(len).map_err(EtfError::Decode)?;
-                // One copy into the DREAM binary (the old path copied twice).
-                Ok(Term::binary(bytes.to_vec()))
+                Term::binary(bytes.to_vec())
             }
-            tag::BIT_BINARY_EXT => self.decode_bit_binary().map_err(EtfError::Decode),
+            tag::BIT_BINARY_EXT => self.decode_bit_binary().map_err(EtfError::Decode)?,
 
-            tag::MAP_EXT => self.decode_map(depth),
-            tag::RECORD_EXT => self.decode_native_record(depth),
+            tag::MAP_EXT => {
+                let arity = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
+                    .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
+                if arity == 0 {
+                    Term::map_from_pairs(Vec::new())
+                } else {
+                    return Ok(DecodeStep::Child {
+                        frame: BuildFrame::Map {
+                            root_tag: t,
+                            pairs: Vec::with_capacity(arity.min(16)),
+                            seen_keys: HashSet::with_capacity(arity.min(16)),
+                            remaining_pairs: arity,
+                            pending_key: None,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    });
+                }
+            }
+            tag::RECORD_EXT => return self.decode_native_record_frame(t, child_depth),
 
-            tag::NEW_PID_EXT => self.decode_new_pid().map_err(EtfError::Decode),
-            tag::PID_EXT => self.decode_pid_ext().map_err(EtfError::Decode),
-            tag::V4_PORT_EXT => self.decode_v4_port().map_err(EtfError::Decode),
-            tag::NEW_PORT_EXT => self.decode_new_port_ext().map_err(EtfError::Decode),
-            tag::PORT_EXT => self.decode_port_ext().map_err(EtfError::Decode),
-            tag::NEWER_REFERENCE_EXT => self.decode_newer_reference().map_err(EtfError::Decode),
-            tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext().map_err(EtfError::Decode),
-            tag::REFERENCE_EXT => self.decode_reference_ext().map_err(EtfError::Decode),
+            tag::NEW_PID_EXT => self.decode_new_pid().map_err(EtfError::Decode)?,
+            tag::PID_EXT => self.decode_pid_ext().map_err(EtfError::Decode)?,
+            tag::V4_PORT_EXT => self.decode_v4_port().map_err(EtfError::Decode)?,
+            tag::NEW_PORT_EXT => self.decode_new_port_ext().map_err(EtfError::Decode)?,
+            tag::PORT_EXT => self.decode_port_ext().map_err(EtfError::Decode)?,
+            tag::NEWER_REFERENCE_EXT => self.decode_newer_reference().map_err(EtfError::Decode)?,
+            tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext().map_err(EtfError::Decode)?,
+            tag::REFERENCE_EXT => self.decode_reference_ext().map_err(EtfError::Decode)?,
 
-            tag::EXPORT_EXT => self.decode_export(depth),
-            tag::NEW_FUN_EXT => self.decode_new_fun(depth),
+            tag::EXPORT_EXT => return self.decode_export_frame(t, child_depth),
+            tag::NEW_FUN_EXT => return self.decode_new_fun_frame(t, child_depth),
 
-            other => Err(EtfError::Decode(DecodeError::UnknownTag(other))),
-        }
+            other => return Err(EtfError::Decode(DecodeError::UnknownTag(other))),
+        };
+        Ok(DecodeStep::Value(value))
     }
 
-    fn decode_compressed(&mut self, depth: usize) -> Result<Term, EtfError> {
+    fn decode_outer_compressed(&mut self, depth: usize) -> Result<Term, EtfError> {
         let declared_size = self.read_u32().map_err(EtfError::Decode)?;
         let uncompressed_size = usize::try_from(declared_size)
             .map_err(|_| EtfError::Decode(DecodeError::CompressedTooLarge))?;
@@ -381,6 +557,371 @@ impl<'input> Decoder<'input, '_, '_> {
         result
     }
 
+    fn accept_frame_value(
+        &mut self,
+        frame: BuildFrame,
+        value: DecodedValue,
+    ) -> Result<FrameStep, EtfError> {
+        match frame {
+            BuildFrame::Tuple {
+                root_tag,
+                mut elements,
+                remaining,
+                child_depth,
+            } => {
+                elements.push(value.term);
+                if remaining == 1 {
+                    Ok(FrameStep::Value(DecodedValue {
+                        term: Term::tuple(elements),
+                        root_tag,
+                    }))
+                } else {
+                    Ok(FrameStep::Child {
+                        frame: BuildFrame::Tuple {
+                            root_tag,
+                            elements,
+                            remaining: remaining - 1,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    })
+                }
+            }
+            BuildFrame::List {
+                root_tag,
+                mut elements,
+                remaining_heads,
+                awaiting_tail,
+                child_depth,
+            } => {
+                if awaiting_tail {
+                    let mut result = value.term;
+                    for head in elements.into_iter().rev() {
+                        result = Term::cons(head, result);
+                    }
+                    Ok(FrameStep::Value(DecodedValue {
+                        term: result,
+                        root_tag,
+                    }))
+                } else {
+                    elements.push(value.term);
+                    let remaining_heads = remaining_heads - 1;
+                    Ok(FrameStep::Child {
+                        frame: BuildFrame::List {
+                            root_tag,
+                            elements,
+                            remaining_heads,
+                            awaiting_tail: remaining_heads == 0,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    })
+                }
+            }
+            BuildFrame::Map {
+                root_tag,
+                mut pairs,
+                mut seen_keys,
+                remaining_pairs,
+                pending_key,
+                child_depth,
+            } => {
+                if let Some(key) = pending_key {
+                    pairs.push((key, value.term));
+                    if remaining_pairs == 1 {
+                        return Ok(FrameStep::Value(DecodedValue {
+                            term: Term::map_from_pairs(pairs),
+                            root_tag,
+                        }));
+                    }
+                    Ok(FrameStep::Child {
+                        frame: BuildFrame::Map {
+                            root_tag,
+                            pairs,
+                            seen_keys,
+                            remaining_pairs: remaining_pairs - 1,
+                            pending_key: None,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    })
+                } else {
+                    if !seen_keys.insert(value.term.clone()) {
+                        return Err(EtfError::Decode(DecodeError::DuplicateMapKey));
+                    }
+                    Ok(FrameStep::Child {
+                        frame: BuildFrame::Map {
+                            root_tag,
+                            pairs,
+                            seen_keys,
+                            remaining_pairs,
+                            pending_key: Some(value.term),
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    })
+                }
+            }
+            BuildFrame::Record {
+                root_tag,
+                module,
+                name,
+                is_exported,
+                field_names,
+                mut fields,
+                next_field,
+                child_depth,
+            } => {
+                fields.push((field_names[next_field].clone(), value.term));
+                let next_field = next_field + 1;
+                if next_field == field_names.len() {
+                    Ok(FrameStep::Value(DecodedValue {
+                        term: Term::native_record(dreamvm_term::NativeRecord {
+                            module,
+                            name,
+                            is_exported,
+                            fields,
+                        }),
+                        root_tag,
+                    }))
+                } else {
+                    Ok(FrameStep::Child {
+                        frame: BuildFrame::Record {
+                            root_tag,
+                            module,
+                            name,
+                            is_exported,
+                            field_names,
+                            fields,
+                            next_field,
+                            child_depth,
+                        },
+                        depth: child_depth,
+                    })
+                }
+            }
+            BuildFrame::Export {
+                root_tag,
+                module,
+                function,
+            } => {
+                let ReprView::Int(arity) = value.term.view() else {
+                    return Err(EtfError::Decode(DecodeError::InvalidExportArity));
+                };
+                if !(0..=(1_i64 << 59) - 1).contains(&arity) {
+                    return Err(EtfError::Decode(DecodeError::InvalidExportArity));
+                }
+                let arity = arity as u32;
+                if let Some(hook) = self.export_hook.as_deref_mut() {
+                    hook(module.clone(), function.clone(), arity);
+                }
+                Ok(FrameStep::Value(DecodedValue {
+                    term: Term::fun(FunClosure {
+                        module: AtomIndex::pack(module, 0, 0),
+                        function: AtomIndex::pack(function, 0, 0),
+                        arity,
+                        fun_label: u32::MAX,
+                        env: Vec::new(),
+                        index: 0,
+                        old_uniq: 0,
+                        new_uniq: None,
+                        kind: FunKind::External,
+                        creator: None,
+                    }),
+                    root_tag,
+                }))
+            }
+            BuildFrame::NewFun {
+                root_tag,
+                module,
+                arity,
+                uniq,
+                index,
+                num_free,
+                mut old_uniq,
+                mut creator,
+                mut env,
+                stage,
+                child_depth,
+            } => {
+                let next_stage = match stage {
+                    NewFunStage::OldIndex => {
+                        validate_new_fun_word(&value.term)?;
+                        NewFunStage::OldUniq
+                    }
+                    NewFunStage::OldUniq => {
+                        old_uniq = Some(validate_new_fun_word(&value.term)?);
+                        NewFunStage::Creator
+                    }
+                    NewFunStage::Creator => {
+                        creator = Some(match value.term.view() {
+                            ReprView::Pid(pid) => DreamPid::new(pid.inner().clone()),
+                            _ => {
+                                return Err(EtfError::Decode(DecodeError::NewFunPidExpected {
+                                    observed_tag: value.root_tag,
+                                }));
+                            }
+                        });
+                        if num_free == 0 {
+                            return Ok(FrameStep::Value(DecodedValue {
+                                term: build_new_fun(
+                                    module,
+                                    arity,
+                                    uniq,
+                                    index,
+                                    old_uniq.expect("OldUniq stage completed"),
+                                    creator.expect("creator stage completed"),
+                                    env,
+                                ),
+                                root_tag,
+                            }));
+                        }
+                        NewFunStage::Environment
+                    }
+                    NewFunStage::Environment => {
+                        env.push(value.term);
+                        if env.len() == num_free {
+                            return Ok(FrameStep::Value(DecodedValue {
+                                term: build_new_fun(
+                                    module,
+                                    arity,
+                                    uniq,
+                                    index,
+                                    old_uniq.expect("OldUniq stage completed"),
+                                    creator.expect("creator stage completed"),
+                                    env,
+                                ),
+                                root_tag,
+                            }));
+                        }
+                        NewFunStage::Environment
+                    }
+                };
+                Ok(FrameStep::Child {
+                    frame: BuildFrame::NewFun {
+                        root_tag,
+                        module,
+                        arity,
+                        uniq,
+                        index,
+                        num_free,
+                        old_uniq,
+                        creator,
+                        env,
+                        stage: next_stage,
+                        child_depth,
+                    },
+                    depth: child_depth,
+                })
+            }
+        }
+    }
+
+    fn decode_native_record_frame(
+        &mut self,
+        root_tag: u8,
+        child_depth: usize,
+    ) -> Result<DecodeStep, EtfError> {
+        let field_count = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
+            .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
+        let flags = self.read_u8().map_err(EtfError::Decode)?;
+        let is_exported = match flags {
+            0 => false,
+            1 => true,
+            other => return Err(EtfError::Decode(DecodeError::InvalidRecordFlags(other))),
+        };
+        let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
+        let name = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
+        let mut field_names = Vec::with_capacity(field_count.min(64));
+        for _ in 0..field_count {
+            field_names.push(AtomIndex::pack(
+                self.read_atom().map_err(EtfError::Decode)?,
+                0,
+                0,
+            ));
+        }
+        if field_count == 0 {
+            return Ok(DecodeStep::Value(Term::native_record(
+                dreamvm_term::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    fields: Vec::new(),
+                },
+            )));
+        }
+        Ok(DecodeStep::Child {
+            frame: BuildFrame::Record {
+                root_tag,
+                module,
+                name,
+                is_exported,
+                field_names,
+                fields: Vec::with_capacity(field_count.min(64)),
+                next_field: 0,
+                child_depth,
+            },
+            depth: child_depth,
+        })
+    }
+
+    fn decode_export_frame(
+        &mut self,
+        root_tag: u8,
+        child_depth: usize,
+    ) -> Result<DecodeStep, EtfError> {
+        let module = self.read_atom().map_err(EtfError::Decode)?;
+        let function = self.read_atom().map_err(EtfError::Decode)?;
+        Ok(DecodeStep::Child {
+            frame: BuildFrame::Export {
+                root_tag,
+                module,
+                function,
+            },
+            depth: child_depth,
+        })
+    }
+
+    fn decode_new_fun_frame(
+        &mut self,
+        root_tag: u8,
+        child_depth: usize,
+    ) -> Result<DecodeStep, EtfError> {
+        let _size = self.read_u32().map_err(EtfError::Decode)?;
+        let arity = self.read_u8().map_err(EtfError::Decode)?;
+        let uniq: [u8; 16] = self
+            .read_bytes(16)
+            .map_err(EtfError::Decode)?
+            .try_into()
+            .expect("read_bytes(16) returned exactly 16 bytes");
+        let index = self.read_u32().map_err(EtfError::Decode)?;
+        let num_free = self.read_u32().map_err(EtfError::Decode)?;
+        if num_free > 255 {
+            return Err(EtfError::WireLimitExceeded {
+                field: "NEW_FUN_EXT num_free",
+                value: u64::from(num_free),
+                max: 255,
+            });
+        }
+        let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
+        Ok(DecodeStep::Child {
+            frame: BuildFrame::NewFun {
+                root_tag,
+                module,
+                arity,
+                uniq,
+                index,
+                num_free: num_free as usize,
+                old_uniq: None,
+                creator: None,
+                env: Vec::with_capacity(num_free as usize),
+                stage: NewFunStage::OldIndex,
+                child_depth,
+            },
+            depth: child_depth,
+        })
+    }
+
     fn decode_bigint(&mut self, n: usize) -> Result<Term, DecodeError> {
         let sign_byte = self.read_u8()?;
         // OTP reads the sign as raw int8: any non-zero value is negative.
@@ -409,37 +950,6 @@ impl<'input> Decoder<'input, '_, '_> {
             return Err(DecodeError::NonFiniteFloat);
         }
         Ok(Term::float(f))
-    }
-
-    fn decode_tuple(&mut self, arity: usize, depth: usize) -> Result<Term, EtfError> {
-        let next_depth = depth
-            .checked_sub(1)
-            .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
-        let mut elements = Vec::with_capacity(arity.min(64));
-        for _ in 0..arity {
-            elements.push(self.read_term(next_depth)?);
-        }
-        Ok(Term::tuple(elements))
-    }
-
-    fn decode_list(&mut self, depth: usize) -> Result<Term, EtfError> {
-        let len = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
-            .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
-        let next_depth = depth
-            .checked_sub(1)
-            .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
-        let mut elements = Vec::with_capacity(len.min(64));
-        for _ in 0..len {
-            elements.push(self.read_term(next_depth)?);
-        }
-        let tail = self.read_term(next_depth)?;
-        // Build the cons chain right-to-left onto the (possibly improper) tail,
-        // matching etf_to_dream's List arm.
-        let mut result = tail;
-        for h in elements.into_iter().rev() {
-            result = Term::cons(h, result);
-        }
-        Ok(result)
     }
 
     fn decode_string_ext(&mut self) -> Result<Term, DecodeError> {
@@ -477,68 +987,6 @@ impl<'input> Decoder<'input, '_, '_> {
             (len as u64 - 1) * 8 + u64::from(bits)
         };
         Ok(Term::bitstring(Arc::from(bytes), 0, bit_len))
-    }
-
-    fn decode_map(&mut self, depth: usize) -> Result<Term, EtfError> {
-        let arity = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
-            .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
-        let next_depth = depth
-            .checked_sub(1)
-            .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
-        let mut pairs = Vec::with_capacity(arity.min(16));
-        let mut seen_keys: HashSet<Term> = HashSet::with_capacity(arity.min(16));
-        for _ in 0..arity {
-            let k = self.read_term(next_depth)?;
-            // OTP rejects duplicate keys at decode (external.c MAP_EXT ->
-            // erts_validate_and_sort_flatmap / hashmap insert). Term equality
-            // is BEAM exact term order, matching OTP's key comparison.
-            if !seen_keys.insert(k.clone()) {
-                return Err(EtfError::Decode(DecodeError::DuplicateMapKey));
-            }
-            let v = self.read_term(next_depth)?;
-            pairs.push((k, v));
-        }
-        // `map_from_pairs` canonicalises to sorted key order (the dreamvm-term
-        // map invariant), matching etf_to_dream's make_map.
-        Ok(Term::map_from_pairs(pairs))
-    }
-
-    fn decode_native_record(&mut self, depth: usize) -> Result<Term, EtfError> {
-        let field_count = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
-            .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
-        let flags = self.read_u8().map_err(EtfError::Decode)?;
-        let is_exported = match flags {
-            0 => false,
-            1 => true,
-            other => return Err(EtfError::Decode(DecodeError::InvalidRecordFlags(other))),
-        };
-        let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
-        let name = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
-
-        let mut field_names = Vec::with_capacity(field_count.min(64));
-        for _ in 0..field_count {
-            field_names.push(AtomIndex::pack(
-                self.read_atom().map_err(EtfError::Decode)?,
-                0,
-                0,
-            ));
-        }
-
-        let next_depth = depth
-            .checked_sub(1)
-            .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
-        let mut fields = Vec::with_capacity(field_count.min(64));
-        for field_name in field_names {
-            let value = self.read_term(next_depth)?;
-            fields.push((field_name, value));
-        }
-
-        Ok(Term::native_record(dreamvm_term::NativeRecord {
-            module,
-            name,
-            is_exported,
-            fields,
-        }))
     }
 
     fn decode_new_pid(&mut self) -> Result<Term, DecodeError> {
@@ -632,119 +1080,39 @@ impl<'input> Decoder<'input, '_, '_> {
         }
         Ok(value as u32)
     }
+}
 
-    fn decode_export(&mut self, depth: usize) -> Result<Term, EtfError> {
-        let module_atom = self.read_atom().map_err(EtfError::Decode)?;
-        let function_atom = self.read_atom().map_err(EtfError::Decode)?;
-        // OTP decodes the complete child term before checking that it is a
-        // nonnegative arity value. This preserves atom and nested EXPORT_EXT
-        // side effects even when the outer export ultimately fails.
-        let arity_term = self.read_term(depth.saturating_sub(1))?;
-        let ReprView::Int(arity) = arity_term.view() else {
-            return Err(EtfError::Decode(DecodeError::InvalidExportArity));
-        };
-        // Pinned 64-bit OTP accepts small nonnegative values through 2^59-1,
-        // then stores them in an unsigned int. Preserve that truncation while
-        // keeping DREAM's persistent closure arity u32.
-        if !(0..=(1_i64 << 59) - 1).contains(&arity) {
-            return Err(EtfError::Decode(DecodeError::InvalidExportArity));
-        }
-        let arity = arity as u32;
-        if let Some(hook) = self.export_hook.as_deref_mut() {
-            hook(module_atom.clone(), function_atom.clone(), arity);
-        }
-        let module = AtomIndex::pack(module_atom, 0, 0);
-        let function = AtomIndex::pack(function_atom, 0, 0);
-        // External `fun M:F/A`: no environment, resolved by MFA at call time
-        // (fun_label = u32::MAX sentinel). Mirrors etf_to_dream's Export arm.
-        Ok(Term::fun(FunClosure {
-            module,
-            function,
-            arity,
-            fun_label: u32::MAX,
-            env: Vec::new(),
-            index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: FunKind::External,
-            creator: None,
-        }))
+fn validate_new_fun_word(term: &Term) -> Result<u32, EtfError> {
+    let ReprView::Int(value) = term.view() else {
+        return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
+    };
+    if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&value) {
+        return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
     }
+    Ok(value as u32)
+}
 
-    fn decode_new_fun(&mut self, depth: usize) -> Result<Term, EtfError> {
-        // Size field is informational; the body layout is self-describing.
-        let _size = self.read_u32().map_err(EtfError::Decode)?;
-        let arity = self.read_u8().map_err(EtfError::Decode)?;
-        let uniq: [u8; 16] = self
-            .read_bytes(16)
-            .map_err(EtfError::Decode)?
-            .try_into()
-            .expect("read_bytes(16) returned exactly 16 bytes");
-        let index = self.read_u32().map_err(EtfError::Decode)?;
-        let num_free = self.read_u32().map_err(EtfError::Decode)?;
-        if num_free > 255 {
-            return Err(EtfError::WireLimitExceeded {
-                field: "NEW_FUN_EXT num_free",
-                value: u64::from(num_free),
-                max: 255,
-            });
-        }
-        let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
-        let next_depth = depth
-            .checked_sub(1)
-            .ok_or(EtfError::Decode(DecodeError::DepthExceeded))?;
-        // OTP decodes both legacy integer slots as complete terms before its
-        // `is_small` checks. Keep the generic walk so ordered atom/export hooks
-        // inside a malformed slot run before the enclosing NEW_FUN_EXT fails.
-        // Pinned 64-bit smalls span -2^59..=2^59-1; the persistent fields are
-        // 32-bit words, so accepted values deliberately retain their low bits.
-        let old_index_term = self.read_term(next_depth)?;
-        let ReprView::Int(old_index) = old_index_term.view() else {
-            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
-        };
-        if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&old_index) {
-            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
-        }
-        let _old_index = old_index as u32;
-        let old_uniq_term = self.read_term(next_depth)?;
-        let ReprView::Int(old_uniq) = old_uniq_term.view() else {
-            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
-        };
-        if !(-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&old_uniq) {
-            return Err(EtfError::Decode(DecodeError::IntegerOutOfRangeI32));
-        }
-        // The creator Pid: decode a full term and require it to be a Pid, exactly
-        // as erly_etf::decode does (it decodes the tag generically then checks).
-        let pid_tag = self.read_u8().map_err(EtfError::Decode)?;
-        let pid_term = self.decode_for_tag(pid_tag, next_depth)?;
-        let creator = match pid_term.view() {
-            ReprView::Pid(p) => DreamPid::new(p.inner().clone()),
-            _ => {
-                return Err(EtfError::Decode(DecodeError::NewFunPidExpected {
-                    observed_tag: pid_tag,
-                }));
-            }
-        };
-        let mut env = Vec::with_capacity(num_free as usize);
-        for _ in 0..num_free {
-            env.push(self.read_term(next_depth)?);
-        }
-        // NEW_FUN_EXT carries no function-name atom; `function` mirrors `module`
-        // as a placeholder until the fun entry is resolved (fun_label sentinel).
-        // Mirrors etf_to_dream's NewFun arm.
-        Ok(Term::fun(FunClosure {
-            module: module.clone(),
-            function: module,
-            arity: u32::from(arity),
-            fun_label: u32::MAX,
-            env,
-            index,
-            old_uniq: old_uniq as u32,
-            new_uniq: Some(Box::new(uniq)),
-            kind: FunKind::Local,
-            creator: Some(creator),
-        }))
-    }
+fn build_new_fun(
+    module: AtomIndex,
+    arity: u8,
+    uniq: [u8; 16],
+    index: u32,
+    old_uniq: u32,
+    creator: DreamPid,
+    env: Vec<Term>,
+) -> Term {
+    Term::fun(FunClosure {
+        module: module.clone(),
+        function: module,
+        arity: u32::from(arity),
+        fun_label: u32::MAX,
+        env,
+        index,
+        old_uniq,
+        new_uniq: Some(Box::new(uniq)),
+        kind: FunKind::Local,
+        creator: Some(creator),
+    })
 }
 
 /// Build a DREAM reference term from decoded id words, mapping the only
@@ -754,5 +1122,373 @@ fn make_ref(node: ErlAtom, creation: u32, ids: &[u32]) -> Result<Term, DecodeErr
     match Ref::new(node, creation, ids) {
         Ok(r) => Ok(Term::reference(dreamvm_term::Ref::new(r))),
         Err(ConstructionError::InvalidRefLen) => Err(DecodeError::RefTooManyIds),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use dreamvm_term::ReprView;
+
+    use super::*;
+
+    const DEEP: usize = 20_000;
+
+    fn prefixed(body: Vec<u8>) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(body.len() + 1);
+        bytes.push(VERSION_BYTE);
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    fn unary_tuple_body(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(depth * 2 + leaf.len());
+        for _ in 0..depth {
+            body.extend_from_slice(&[tag::SMALL_TUPLE_EXT, 1]);
+        }
+        body.extend_from_slice(leaf);
+        body
+    }
+
+    fn unary_list_body(depth: usize) -> Vec<u8> {
+        let mut body = Vec::with_capacity(depth * 7 + 1);
+        for _ in 0..depth {
+            body.push(tag::LIST_EXT);
+            body.extend_from_slice(&1_u32.to_be_bytes());
+            body.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 0]);
+        }
+        body.push(tag::NIL_EXT);
+        body
+    }
+
+    fn unary_map_value_body(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(depth * 7 + leaf.len());
+        for _ in 0..depth {
+            body.push(tag::MAP_EXT);
+            body.extend_from_slice(&1_u32.to_be_bytes());
+            body.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 0]);
+        }
+        body.extend_from_slice(leaf);
+        body
+    }
+
+    fn push_small_atom(body: &mut Vec<u8>, name: u8) {
+        body.extend_from_slice(&[tag::SMALL_ATOM_UTF8_EXT, 1, name]);
+    }
+
+    fn unary_record_field_body(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(depth * 15 + leaf.len());
+        for _ in 0..depth {
+            body.push(tag::RECORD_EXT);
+            body.extend_from_slice(&1_u32.to_be_bytes());
+            body.push(0);
+            push_small_atom(&mut body, b'm');
+            push_small_atom(&mut body, b'r');
+            push_small_atom(&mut body, b'f');
+        }
+        body.extend_from_slice(leaf);
+        body
+    }
+
+    #[test]
+    fn explicit_frames_decode_deep_tuples_without_changing_the_public_ceiling() {
+        let deep = prefixed(unary_tuple_body(DEEP, &[tag::SMALL_INTEGER_EXT, 7]));
+        let (term, used) = decode_prefixed_with_depth(&deep, DEEP + 1, None, None).unwrap();
+        assert_eq!(used, deep.len());
+
+        let mut cursor: &Term = &term;
+        for _ in 0..DEEP {
+            let ReprView::Tuple(elements) = cursor.view() else {
+                panic!("expected unary tuple");
+            };
+            assert_eq!(elements.len(), 1);
+            cursor = &elements[0];
+        }
+        assert!(matches!(cursor.view(), ReprView::Int(7)));
+
+        let at_limit = prefixed(unary_tuple_body(
+            DEPTH_CAP - 1,
+            &[tag::SMALL_INTEGER_EXT, 1],
+        ));
+        let (accepted, _) = binary_to_term_used(&at_limit).unwrap();
+        drop(accepted);
+        let over_limit = prefixed(unary_tuple_body(DEPTH_CAP, &[tag::SMALL_INTEGER_EXT, 1]));
+        assert!(matches!(
+            binary_to_term(&over_limit),
+            Err(EtfError::Decode(DecodeError::DepthExceeded))
+        ));
+    }
+
+    #[test]
+    fn explicit_frames_decode_deep_lists_and_preserve_improper_tails_and_used() {
+        let mut bytes = prefixed(unary_list_body(DEEP));
+        let expected_used = bytes.len();
+        bytes.extend_from_slice(&[0xaa, 0xbb]);
+        let (term, used) = decode_prefixed_with_depth(&bytes, DEEP + 1, None, None).unwrap();
+        assert_eq!(used, expected_used);
+
+        let mut cursor: &Term = &term;
+        for _ in 0..DEEP {
+            let ReprView::Cons(head, tail) = cursor.view() else {
+                panic!("expected cons cell");
+            };
+            assert!(matches!(head.view(), ReprView::Int(0)));
+            cursor = tail;
+        }
+        assert!(matches!(cursor.view(), ReprView::Nil));
+
+        let improper = prefixed(vec![
+            tag::LIST_EXT,
+            0,
+            0,
+            0,
+            1,
+            tag::SMALL_INTEGER_EXT,
+            1,
+            tag::SMALL_INTEGER_EXT,
+            2,
+        ]);
+        let decoded = binary_to_term(&improper).unwrap();
+        let ReprView::Cons(head, tail) = decoded.view() else {
+            panic!("expected improper cons");
+        };
+        assert!(matches!(head.view(), ReprView::Int(1)));
+        assert!(matches!(tail.view(), ReprView::Int(2)));
+    }
+
+    #[test]
+    fn explicit_frames_decode_deep_map_values_and_typed_record_fields() {
+        let map_bytes = prefixed(unary_map_value_body(DEEP, &[tag::SMALL_INTEGER_EXT, 9]));
+        let (map, _) = decode_prefixed_with_depth(&map_bytes, DEEP + 1, None, None).unwrap();
+        let mut cursor: &Term = &map;
+        for _ in 0..DEEP {
+            let ReprView::Map(entries) = cursor.view() else {
+                panic!("expected one-entry map");
+            };
+            let [(key, value)] = entries.as_slice() else {
+                panic!("expected one-entry map");
+            };
+            assert!(matches!(key.view(), ReprView::Int(0)));
+            cursor = value;
+        }
+        assert!(matches!(cursor.view(), ReprView::Int(9)));
+
+        let record_depth = 8_000;
+        let record_bytes = prefixed(unary_record_field_body(
+            record_depth,
+            &[tag::SMALL_INTEGER_EXT, 11],
+        ));
+        let (record, _) =
+            decode_prefixed_with_depth(&record_bytes, record_depth + 1, None, None).unwrap();
+        let mut cursor: &Term = &record;
+        for _ in 0..record_depth {
+            let ReprView::NativeRecord(native) = cursor.view() else {
+                panic!("expected native record");
+            };
+            let [(_, value)] = native.fields.as_slice() else {
+                panic!("expected one record field");
+            };
+            cursor = value;
+        }
+        assert!(matches!(cursor.view(), ReprView::Int(11)));
+    }
+
+    #[test]
+    fn compressed_is_outer_only_and_used_counts_physical_bytes() {
+        let inner = unary_tuple_body(DEEP, &[tag::SMALL_INTEGER_EXT, 3]);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&inner).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut bytes = vec![VERSION_BYTE, tag::COMPRESSED];
+        bytes.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&compressed);
+        let expected_used = bytes.len();
+        bytes.extend_from_slice(&[0xde, 0xad]);
+        let (term, used) = decode_prefixed_with_depth(&bytes, DEEP + 1, None, None).unwrap();
+        assert_eq!(used, expected_used);
+        drop(term);
+
+        let mut nested = vec![VERSION_BYTE, tag::SMALL_TUPLE_EXT, 1, tag::COMPRESSED];
+        nested.extend_from_slice(&(2_u32).to_be_bytes());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&[tag::SMALL_INTEGER_EXT, 1]).unwrap();
+        nested.extend_from_slice(&encoder.finish().unwrap());
+        assert!(matches!(
+            binary_to_term(&nested),
+            Err(EtfError::Decode(DecodeError::UnknownTag(tag::COMPRESSED)))
+        ));
+    }
+
+    #[test]
+    fn deep_truncation_unwinds_empty_frames_and_map_duplicates_stop_before_values() {
+        let truncated = prefixed(unary_tuple_body(DEEP, &[]));
+        assert!(matches!(
+            decode_prefixed_with_depth(&truncated, DEEP + 1, None, None),
+            Err(EtfError::Decode(DecodeError::Truncated))
+        ));
+        let mut truncated_list = prefixed(unary_list_body(DEEP));
+        truncated_list.pop();
+        assert!(matches!(
+            decode_prefixed_with_depth(&truncated_list, DEEP + 1, None, None),
+            Err(EtfError::Decode(DecodeError::Truncated))
+        ));
+        let truncated_map = prefixed(unary_map_value_body(DEEP, &[]));
+        assert!(matches!(
+            decode_prefixed_with_depth(&truncated_map, DEEP + 1, None, None),
+            Err(EtfError::Decode(DecodeError::Truncated))
+        ));
+        let truncated_record = prefixed(unary_record_field_body(8_000, &[]));
+        assert!(matches!(
+            decode_prefixed_with_depth(&truncated_record, 8_001, None, None),
+            Err(EtfError::Decode(DecodeError::Truncated))
+        ));
+
+        let mut duplicate = vec![VERSION_BYTE, tag::MAP_EXT];
+        duplicate.extend_from_slice(&2_u32.to_be_bytes());
+        duplicate.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 1]);
+        push_small_atom(&mut duplicate, b'a');
+        duplicate.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 1]);
+        push_small_atom(&mut duplicate, b'b');
+        let mut visited = Vec::new();
+        let mut admit = |atom: &ErlAtom| {
+            visited.push(atom.as_str().to_owned());
+            true
+        };
+        let (error, error_pos) = {
+            let mut decoder = Decoder {
+                buf: &duplicate[1..],
+                pos: 0,
+                atom_hook: Some(&mut admit),
+                atom_admission_failed: false,
+                export_hook: None,
+            };
+            let error = decoder.read_term(DEPTH_CAP).unwrap_err();
+            (error, decoder.pos)
+        };
+        assert!(matches!(
+            error,
+            EtfError::Decode(DecodeError::DuplicateMapKey)
+        ));
+        assert_eq!(
+            error_pos,
+            duplicate.len() - 1 - 3,
+            "duplicate detection stops after the second key and before its atom value"
+        );
+        assert_eq!(visited, ["a"], "duplicate key rejects before its value");
+    }
+
+    #[test]
+    fn deep_duplicate_map_keys_use_stack_safe_term_hash_and_equality() {
+        let key = unary_list_body(DEEP);
+        let mut duplicate = Vec::with_capacity(6 + key.len() * 2 + 6);
+        duplicate.push(VERSION_BYTE);
+        duplicate.push(tag::MAP_EXT);
+        duplicate.extend_from_slice(&2_u32.to_be_bytes());
+        duplicate.extend_from_slice(&key);
+        push_small_atom(&mut duplicate, b'a');
+        duplicate.extend_from_slice(&key);
+        push_small_atom(&mut duplicate, b'b');
+
+        let mut visited = Vec::new();
+        let mut admit = |atom: &ErlAtom| {
+            visited.push(atom.as_str().to_owned());
+            true
+        };
+        let mut decoder = Decoder {
+            buf: &duplicate[1..],
+            pos: 0,
+            atom_hook: Some(&mut admit),
+            atom_admission_failed: false,
+            export_hook: None,
+        };
+
+        // Map frames track decoded keys in HashSet<Term>. Inserting the second
+        // equal 20,000-cell list necessarily hashes both terms and compares
+        // them for equality, exercising Term's iterative Hash/Eq traversal.
+        assert!(matches!(
+            decoder.read_term(DEEP + 2),
+            Err(EtfError::Decode(DecodeError::DuplicateMapKey))
+        ));
+        assert_eq!(
+            visited,
+            ["a"],
+            "deep duplicate key rejects before decoding its value"
+        );
+    }
+
+    #[test]
+    fn callback_events_remain_in_wire_order_across_record_and_export_frames() {
+        let mut bytes = vec![VERSION_BYTE, tag::SMALL_TUPLE_EXT, 2];
+        bytes.push(tag::RECORD_EXT);
+        bytes.extend_from_slice(&1_u32.to_be_bytes());
+        bytes.push(0);
+        for atom in [b'm', b'r', b'f', b'v'] {
+            push_small_atom(&mut bytes, atom);
+        }
+        bytes.push(tag::EXPORT_EXT);
+        push_small_atom(&mut bytes, b'e');
+        push_small_atom(&mut bytes, b'g');
+        bytes.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 1]);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let (term, used) = decode_prefixed_with_depth(
+            &bytes,
+            DEPTH_CAP,
+            Some(&mut |atom: &ErlAtom| {
+                events.borrow_mut().push(format!("atom:{}", atom.as_str()));
+                true
+            }),
+            Some(&mut |module: ErlAtom, function: ErlAtom, arity| {
+                events.borrow_mut().push(format!(
+                    "export:{}:{}/{}",
+                    module.as_str(),
+                    function.as_str(),
+                    arity
+                ));
+            }),
+        )
+        .unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            events.into_inner(),
+            [
+                "atom:m",
+                "atom:r",
+                "atom:f",
+                "atom:v",
+                "atom:e",
+                "atom:g",
+                "export:e:g/1",
+            ]
+        );
+        let ReprView::Tuple(elements) = term.view() else {
+            panic!("expected tuple");
+        };
+        assert_eq!(elements.len(), 2);
+    }
+
+    #[test]
+    fn new_fun_creator_error_retains_the_generic_child_root_tag() {
+        let mut bytes = vec![VERSION_BYTE, tag::NEW_FUN_EXT];
+        bytes.extend_from_slice(&0_u32.to_be_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&0_u32.to_be_bytes());
+        bytes.extend_from_slice(&0_u32.to_be_bytes());
+        push_small_atom(&mut bytes, b'm');
+        bytes.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 0]);
+        bytes.extend_from_slice(&[tag::SMALL_INTEGER_EXT, 0]);
+        bytes.extend_from_slice(&[tag::SMALL_TUPLE_EXT, 1, tag::SMALL_INTEGER_EXT, 0]);
+
+        assert!(matches!(
+            binary_to_term(&bytes),
+            Err(EtfError::Decode(DecodeError::NewFunPidExpected {
+                observed_tag: tag::SMALL_TUPLE_EXT
+            }))
+        ));
     }
 }

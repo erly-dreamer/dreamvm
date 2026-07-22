@@ -114,10 +114,18 @@ evidence attached to every Rustler row.
   - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary.
   - [ ] Complete the default-unbounded ETF stack-safety program before removing
     DREAM's current BIF/NIF depth defaults or direct-decoder ceiling. The
-    structural scanner is iterative, but the separate direct decoder and deep
-    `Term` drop, clone, equality, ordering, and hashing paths still require
-    explicit traversal and adversarial coverage; do not treat the scanner
-    prerequisite as completion of this broader program.
+    structural scanner, direct decoder mechanics, deep `Term` destruction,
+    exact equality/ordering/hashing, and flat sizing are iterative. Deep clone/
+    copy, safe-export walking, and encoding still require explicit traversal and
+    adversarial coverage; do not treat the decoder prerequisite as completion
+    of this broader program.
+    - [x] Replace recursive direct ETF container construction with explicit
+      build frames while retaining the public legacy construction ceiling.
+    - [x] Make deep `Term` destruction, exact equality/ordering/hashing, and flat
+      sizing iterative, with adversarial fixture teardown.
+    - [ ] Make deep clone/copy, the safe-export walker, and ETF encoding
+      iterative; only then remove the public BIF/NIF depth defaults and decoder
+      ceiling together.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,

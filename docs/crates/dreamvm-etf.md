@@ -80,9 +80,22 @@ a precise malformed-edge limitation rather than a normal compiler contract.
 version byte and trailing bytes, and a compressed term's declared inflated
 size. `max_depth` is a DREAM extension. Structural validation carries depth in
 an explicit frame stack, so configured limits do not consume the Rust stack or
-impose a second hidden structural ceiling. The separate direct term decoder
-still retains its legacy 1024-level ceiling; removing that default mismatch is
-a broader decoder and term-operation program, not part of structural scanning.
+impose a second hidden structural ceiling. The direct term decoder now also
+uses explicit build frames for tuples, lists, maps, native records, exports,
+and new funs, so decoding mechanics do not recurse on wire nesting. Its public
+entry points intentionally retain the legacy 1024-level construction policy;
+deep-term destruction, exact comparison/hashing, and flat sizing are also
+iterative. Removing that default mismatch still waits for iterative deep-term
+clone/copy, safe-export walking, and encoding.
+
+`COMPRESSED_EXT` is handled only by the outer post-version decode wrapper,
+matching OTP's root-only grammar. The inflated body runs through the same
+explicit-frame term decoder, a nested tag 80 is rejected, and `used` reports
+the physical version-plus-compressed-stream prefix rather than the inflated
+width. Atom admission and export callbacks remain incremental and in wire
+order after structural validation; record identity atoms precede field values,
+generic export arity is validated before its outer export callback, and new-fun
+legacy slots, creator, and environment retain their wire order.
 
 The structural scanner advances one cursor through wire order and returns the
 exact width of the first term. It does not recursively size each later sibling,
@@ -154,7 +167,12 @@ recursively constructing the term.
 - Unit and integration tests cover supported shapes, malformed input, limits,
   safe atom handling, compression, trailing-byte behavior, 100,000-level
   structural scans, exact N/N+1 depth boundaries, deepest truncation, and a
-  deep/wide sibling shape that detects recursive re-sizing.
+  deep/wide sibling shape that detects recursive re-sizing. Direct-decoder
+  tests use generated 20,000-level tuple, list, map-value, compressed, and
+  malformed payloads plus 8,000 nested native-record fields without recursively
+  constructing source terms; they also pin the retained public depth policy,
+  physical `used` width, improper tails, deep duplicate-key `Term` equality/
+  hashing and timing, normal deep destruction, and new-fun creator tag errors.
 - Golden tests compare tag selection and deterministic bytes with the OTP
   version pinned in `mise.toml`.
 - Fuzz targets exercise the plain and option-aware decoders with arbitrary
