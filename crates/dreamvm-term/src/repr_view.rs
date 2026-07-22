@@ -415,7 +415,6 @@ fn push_heap_word_children<'a>(term: &'a Term, pending: &mut SmallVec<[&'a Term;
 mod tests {
     use super::*;
     use crate::{AtomIndex, FunClosure, FunKind, NativeRecord};
-    use std::mem::ManuallyDrop;
 
     fn atom(s: &str) -> Term {
         Term::from(AtomIndex::pack(s.parse().expect("valid atom"), 0, 0))
@@ -639,17 +638,12 @@ mod tests {
                 for _ in 0..DEPTH {
                     tuple = Term::tuple(vec![tuple]);
                 }
-                // Destruction of deeply nested boxes is a separate hardening
-                // lane. Keep this fixture alive through thread exit so this
-                // test isolates the stack behavior of heap_word_size itself.
-                let tuple = ManuallyDrop::new(tuple);
                 assert_eq!(tuple.heap_word_size(), 2 * DEPTH as u64);
 
                 let mut list_head = Term::int(0);
                 for _ in 0..DEPTH {
                     list_head = Term::cons(list_head, Term::nil());
                 }
-                let list_head = ManuallyDrop::new(list_head);
                 assert_eq!(list_head.heap_word_size(), 2 * DEPTH as u64);
 
                 let mut proper_list = Term::nil();
@@ -658,7 +652,6 @@ mod tests {
                 }
                 // Head-first LIFO traversal keeps only the next tail pending;
                 // this long spine guards against retaining all prior heads.
-                let proper_list = ManuallyDrop::new(proper_list);
                 assert_eq!(proper_list.heap_word_size(), 2 * DEPTH as u64);
             })
             .expect("spawn deep flat-size test thread")
@@ -678,7 +671,6 @@ mod tests {
                 for _ in 0..DEPTH {
                     map = Term::map_from_pairs(vec![(Term::from(map_key.clone()), map)]);
                 }
-                let map = ManuallyDrop::new(map);
                 assert_eq!(map.heap_word_size(), 6 * DEPTH as u64);
 
                 let module = AtomIndex::pack("module".parse().expect("valid atom"), 0, 0);
@@ -698,7 +690,6 @@ mod tests {
                         creator: None,
                     });
                 }
-                let fun = ManuallyDrop::new(fun);
                 assert_eq!(fun.heap_word_size(), 8 * DEPTH as u64);
 
                 let record_name = AtomIndex::pack("record".parse().expect("valid atom"), 0, 0);
@@ -712,7 +703,6 @@ mod tests {
                         fields: vec![(field_name.clone(), record)],
                     });
                 }
-                let record = ManuallyDrop::new(record);
                 assert_eq!(record.heap_word_size(), 3 * DEPTH as u64);
             })
             .expect("spawn composite flat-size test thread")
