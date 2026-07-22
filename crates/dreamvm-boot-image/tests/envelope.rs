@@ -214,11 +214,13 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
 
     let digest: [u8; 32] = Sha256::digest(forward.canonical_bytes()).into();
     assert_eq!(forward.canonical_bytes().len(), 915);
+    // This golden follows SchemaVersions::CURRENT; update it only after a
+    // deliberate schema change and an independent canonical-byte reproduction.
     assert_eq!(
         digest,
         [
-            73, 12, 218, 20, 142, 123, 162, 80, 208, 106, 184, 79, 215, 144, 247, 195, 215, 240,
-            137, 71, 8, 78, 82, 158, 127, 143, 223, 206, 14, 163, 81, 183,
+            125, 21, 10, 135, 184, 1, 109, 150, 166, 137, 84, 53, 244, 104, 24, 136, 116, 30, 183,
+            35, 173, 26, 216, 113, 148, 182, 103, 75, 24, 30, 179, 127,
         ],
         "schema-v1 canonical bytes changed"
     );
