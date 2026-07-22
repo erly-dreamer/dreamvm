@@ -5,11 +5,12 @@ Rustler only when the same Rust source must also run on standard Erlang/OTP.
 The compatibility shim preserves that source portability, but exposes a
 narrower set of DREAM runtime features.
 
-Read next: [What DREAM-native gives you](#what-dream-native-gives-you) explains
-why it is the default for new DREAM code, while
+Read next: [Why DREAM-native](#why-dream-native) explains what DREAM's direct
+Rust APIs make possible, while
 [Understand the guarantees and security boundary](#understand-the-guarantees-and-security-boundary)
-explains what those APIs can enforce and where process isolation is still
-required.
+explains which mistakes those APIs can prevent and which failures remain
+outside their control. Neither path makes in-process Rust a sandbox; use a
+separate OS process when native code must not be able to take down the VM.
 
 Erlang, Elixir, or Gleam callers see ordinary module functions either way. The
 important difference is on the Rust side: DREAM-native types can distinguish
@@ -63,8 +64,8 @@ The borrowed byte slice is valid only for this synchronous call. `cost` is
 optional: omitting it defaults to one reduction, so you do not need to invent a
 formula to get started.
 
-When input size is a useful measure of the work, the same function can opt into
-proportional accounting:
+When input size is a useful measure of the work, the same function's macro line
+can opt into proportional accounting:
 
 ```rust
 #[bif(cost = "len(arg1) / 16 + 1")]
@@ -103,7 +104,7 @@ Run `just ported-nif` from the DREAM repository root to build the stock Rustler
 library, the unchanged shimmed source, and the hand-written DREAM-native port
 against one result corpus.
 
-## What DREAM-native gives you
+## Why DREAM-native
 
 DREAM-native lets Rust code state which runtime powers it needs instead of
 receiving one general compatibility context.
