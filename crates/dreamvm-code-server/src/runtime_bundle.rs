@@ -262,7 +262,7 @@ impl RuntimeBundle {
         self.elixir.is_some()
     }
 
-    /// Whether this VM carries an optional accelerator for its OTP archive.
+    /// Whether this VM carries an optional pre-lowered image for its OTP archive.
     pub const fn has_otp_boot_image(&self) -> bool {
         self.otp_boot_image.is_some()
     }
@@ -270,7 +270,7 @@ impl RuntimeBundle {
     /// Pair an optional pre-lowered image with this bundle's OTP archive.
     ///
     /// The bytes are intentionally not decoded here. A malformed, stale, or
-    /// incompatible accelerator must remain a typed raw-fallback decision when
+    /// incompatible image must remain a typed raw-fallback decision when
     /// the code path selects the paired archive; it must not invalidate an
     /// otherwise usable runtime bundle.
     pub fn with_otp_boot_image(
@@ -290,7 +290,7 @@ impl RuntimeBundle {
         Ok(self)
     }
 
-    /// Remove the optional OTP boot accelerator while retaining its raw archive.
+    /// Remove the optional OTP boot image while retaining its raw archive.
     ///
     /// This consuming seam exists for same-executable diagnostics and
     /// counterfactual measurements. It does not change the runtime profile,

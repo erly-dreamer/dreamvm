@@ -19,9 +19,9 @@ The current portfolio is:
 - [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
   authoring and advisory-measurement surface coherent; further cost automation
   is paused at the empty-overlay boundary.
-- [Boot performance](boot-performance.md): adopt the measured Stored archive
-  candidate and resolve the losing automatic BootImage path while preserving
-  raw BEAM fallback.
+- [Boot performance](boot-performance.md): preserve the adopted measured Stored
+  archive default and production image-detached path while closing the
+  historical `<100 ms` bar and tracking dormant BootImage carriage cleanup.
 - [Build-time AOT](aot.md): paused after the completed symbol-graph seam and
   before object emission and executable integration.
 

@@ -80,6 +80,54 @@ fn run_clean(binary: &Path, arguments: &[&str]) -> Output {
         .unwrap()
 }
 
+fn assert_generated_runtime_uses_raw_archives(binary: &Path, arguments: &[&str]) {
+    let clean = tempfile::Builder::new()
+        .prefix("dream-runtime-profile-admission-")
+        .tempdir()
+        .expect("clean admission directory");
+    let copied = clean.path().join("dreamvm");
+    let log = clean.path().join("admission.jsonl");
+    std::fs::copy(binary, &copied).unwrap();
+    let output = Command::new(copied)
+        .args(arguments)
+        .current_dir(clean.path())
+        .env_clear()
+        .env("PATH", clean.path())
+        .env("HOME", clean.path())
+        .env("ERL_LIBS", "")
+        .env("DREAM_LOG", "dreamvm_code_server::load=trace")
+        .env("DREAM_LOG_FORMAT", "json")
+        .env("DREAM_LOG_FILE", &log)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "generated raw-archive admission probe failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let admissions: Vec<_> = std::fs::read_to_string(log)
+        .expect("read generated admission log")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| {
+            let fields = event.get("fields")?;
+            (event.get("target")?.as_str()? == "dreamvm_code_server::load"
+                && fields.get("message")?.as_str()? == "module prepared")
+                .then(|| fields.get("admission")?.as_str().map(str::to_owned))?
+        })
+        .collect();
+    assert!(
+        !admissions.is_empty(),
+        "generated runtime emitted no module-admission evidence"
+    );
+    assert!(
+        admissions
+            .iter()
+            .all(|admission| admission == "not_considered"),
+        "generated runtime unexpectedly considered a BootImage: {admissions:?}"
+    );
+}
+
 fn assert_doctor_reports(binary: &Path, expected: &[&str]) -> String {
     let output = run_clean(binary, &["doctor"]);
     assert!(
@@ -139,6 +187,7 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
             .contains("PROFILE=otp OTP_SHA=64 ELIXIR_SHA=undefined APP=pong")
     );
     assert_doctor_reports(&otp, &["OTP archive"]);
+    assert_generated_runtime_uses_raw_archives(&otp, &["erl", "-noshell", "-eval", "halt(0)."]);
     let otp_elixir = run_clean(&otp, &["elixir", "--eval", "IO.puts(Enum.sum([1,2]))"]);
     assert!(!otp_elixir.status.success());
     assert!(String::from_utf8_lossy(&otp_elixir.stderr).contains("no Elixir installation"));
@@ -160,6 +209,7 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
         String::from_utf8_lossy(&elixir_run.stdout).contains("ELIXIR=6 OTP_SHA=64 ELIXIR_SHA=64")
     );
     assert_doctor_reports(&elixir, &["OTP archive", "Elixir archive"]);
+    assert_generated_runtime_uses_raw_archives(&elixir, &["elixir", "--eval", "IO.write(:ok)"]);
 
     let minimal_size = std::fs::metadata(minimal).unwrap().len();
     let otp_size = std::fs::metadata(otp).unwrap().len();

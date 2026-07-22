@@ -149,6 +149,13 @@ def parse_benchmark_provenance(texts: Iterable[str]) -> dict[str, Any]:
         raise ReportError("benchmark provenance has an unknown or missing zip_policy")
     if record.get("archive_source") not in {"packed-root", "configured-prepacked"}:
         raise ReportError("benchmark provenance has an unknown or missing archive_source")
+    if record.get("production_boot_image_attached") is not False:
+        raise ReportError("benchmark provenance must identify the detached production image")
+    if (
+        record.get("enabled_row_activation")
+        != "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE"
+    ):
+        raise ReportError("benchmark provenance has an unknown enabled-row activation")
     image = record.get("boot_image")
     if not isinstance(image, dict):
         raise ReportError("benchmark provenance is missing boot_image")
@@ -190,6 +197,13 @@ def build_report(
         raise ReportError(
             "subject otp_zip_policy does not match the measured embedded archive"
         )
+    if subject.get("production_boot_image_attached") is not False:
+        raise ReportError("subject provenance must identify the detached production image")
+    if (
+        subject.get("enabled_row_activation")
+        != "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1"
+    ):
+        raise ReportError("subject provenance has an unknown enabled-row activation")
     estimates = parse_criterion_estimates(outputs, rows)
     return {
         "schema_version": SCHEMA_VERSION,

@@ -3,8 +3,8 @@
 Status: implemented envelope, deterministic CLI producer and carrying path,
 exact-source code-server admission with raw fallback, and quiet-host
 same-binary measurement. Current activation regresses startup and is not an
-accelerator; extension is rejected pending removal or redesign of its default
-runtime cost.
+accelerator; production bundles leave it detached, and extension is rejected
+pending cleanup or a separately evidenced redesign of the dormant carriage.
 
 The decision and remaining implementation sequence are tracked in the
 [boot performance plan](../plans/boot-performance.md) and
@@ -21,7 +21,8 @@ admission. It does not lower BEAM code, resolve a code path, or install a
 module.
 
 This is an internal startup substrate rather than an application-facing SDK.
-OTP and Elixir runtime profiles use it automatically; ADR 0039 defines the
+OTP and Elixir artifacts carry it for deterministic comparison, but production
+runtime profiles no longer attach it automatically; ADR 0039 defines the
 governing ownership, relocation, admission, and fallback contract.
 
 The CLI build script produces the OTP sibling image only after the embedded ZIP
@@ -29,8 +30,9 @@ bytes are finalized. It discovers the exact module set from the archive's
 authoritative no-dot boot script, uses the production BIF table for lowering,
 and fails instead of omitting any selected module that cannot complete the
 parse/lower/encode pipeline. Stock and generated executables carry the image
-beside the exact OTP ZIP and attach it through `RuntimeBundle`; the minimal
-profile carries neither artifact.
+beside the exact OTP ZIP, while normal `RuntimeBundle` construction leaves it
+detached; the minimal profile carries neither artifact. The carried bytes are
+dormant pending cleanup or a separately evidenced redesign.
 
 ## Contract
 
@@ -131,7 +133,8 @@ than inferred from finished IR. The runtime validates a symbolic module and
 required BIF bindings before mutation, replays only that module's atoms in the
 recorded order, and decodes through already-bound identities.
 
-The image is attached to one exact embedded archive. It is considered only
+A boot image is optional pre-lowered data attached to one exact embedded
+archive. It is considered only
 after the ordinary code path selects the matching archive entry. Rejection
 falls back to that entry's raw BEAM bytes; it never advances to a different
 source. Atom-cap exhaustion after replay starts remains a module-load failure,
@@ -202,7 +205,8 @@ The 2026-07-22 quiet-host comparison found that activation made the primary
 process row 3.50% to 3.58% slower, retired 17.13% to 18.78% more instructions,
 and raised peak RSS by 10.89% to 11.46%. Although accepted modules skip most
 raw parse/lower work, total attachment and admission cost exceeds that saving.
-Do not extend the image set or make a performance claim from the current path.
+Production therefore leaves the image detached. Do not extend the image set or
+make a performance claim from the dormant path.
 
 ## Test strategy
 

@@ -67,6 +67,8 @@ def provenance(policy: str = "deflated") -> str:
         '"boot_image":{"sha256":"'
         + "ab" * 32
         + '","bytes":123,"modules":17},'
+        '"production_boot_image_attached":false,'
+        '"enabled_row_activation":"DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",'
         f'"archive_source":"packed-root","zip_policy":"{policy}",'
         '"stored":{"entries":0,"compressed_bytes":0,"uncompressed_bytes":0},'
         '"deflated":{"entries":7,"compressed_bytes":31,'
@@ -79,6 +81,8 @@ def subject(policy: str = "deflated") -> dict[str, object]:
         "git_revision": "deadbeef",
         "otp_root": "/opt/otp 29",
         "otp_zip_policy": policy,
+        "production_boot_image_attached": False,
+        "enabled_row_activation": "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1",
         "wall_repetitions": 3,
         "wall_pair_schedule": "AB/BA alternating per repetition, enabled first",
     }
@@ -209,6 +213,20 @@ class ReportTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReportError, "does not match"):
             build_report([output], [ROWS[0]], subject("deflated"))
+
+    def test_production_image_semantics_are_required_in_provenance(self) -> None:
+        timed = row(ROWS[0], "1", "2", "3", "ms")
+        attached = provenance().replace(
+            '"production_boot_image_attached":false',
+            '"production_boot_image_attached":true',
+        )
+        with self.assertRaisesRegex(ReportError, "detached production image"):
+            build_report([timed + attached], [ROWS[0]], subject())
+
+        wrong_subject = subject()
+        wrong_subject["enabled_row_activation"] = "old-seam"
+        with self.assertRaisesRegex(ReportError, "enabled-row activation"):
+            build_report([timed + provenance()], [ROWS[0]], wrong_subject)
 
     def test_invalid_method_statistics_are_rejected(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms") + provenance().replace(

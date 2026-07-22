@@ -8,9 +8,9 @@ when it exactly matches the selected embedded archive and current VM binding;
 otherwise the same raw BEAM source remains authoritative. The quiet-host
 same-binary counterfactual is now complete: current image activation regresses
 the central startup path and must not be extended or described as an
-accelerator. The bounded 202-entry Stored archive policy is the measured
-implementation target, but remains a candidate until a separate minimal
-default-change slice lands.
+accelerator. Production bundles now leave it detached. The bounded 202-entry
+Stored archive policy is the measured production default; the all-Deflated
+layout remains an explicit compact opt-out.
 
 ADR 0039 owns the artifact and admission contract. The
 [BootImage scope](../crates/dreamvm-boot-image.md),
@@ -20,14 +20,16 @@ details.
 
 ## Workflow
 
-Checked items are prerequisites already on main. The deterministic CLI producer,
-generated-project carrying path, runtime activation, same-executable disable
-seam, and shared per-module admission timing now exist. The
+Checked items are prerequisites already on main. The measured Stored archive
+default is adopted. The deterministic CLI producer and generated-project
+carriage remain, but production bundles do not attach the image automatically;
+the hidden `DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1` stock-CLI seam opts into
+activation only for tests and measurement. Shared per-module admission timing
+supports that comparison. The
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md) records
-the decision evidence. Remaining work is implementation rather than another
-exploratory mechanism: adopt the measured archive candidate separately, remove
-the default image-activation cost or retire its carrying path, and keep the
-historical `<100 ms` row open.
+the decision evidence. Remaining work is dormant producer/carriage cleanup, a
+final-default spot measurement, and the historical `<100 ms` gap -- not archive
+adoption or automatic-image removal.
 
 ### B0 — trustworthy startup evidence
 
@@ -69,9 +71,10 @@ historical `<100 ms` row open.
   The 202-entry candidate improves the primary embedded CLI median by 3.25%
   and integrated boot by 8.00% for 2,028,592 additional archive bytes. Do not
   widen the set without new evidence.
-- [ ] Adopt the exact 202-entry Stored policy as the default in a separate
-  minimal implementation change, then validate the ordinary generated-runtime
-  path against this evidence. The current default remains all-Deflated.
+- [x] Adopt the exact 202-entry Stored policy as the default in a separate
+  minimal implementation change and validate the ordinary generated-runtime
+  path against this evidence. `DREAM_EMBED_OTP_ZIP_POLICY=deflated` remains the
+  explicit compact opt-out; configured archives remain byte-authoritative.
 
 ### B2 — relocatable BootImage substrate
 
@@ -153,9 +156,16 @@ historical `<100 ms` row open.
 - [x] User-facing assembly documentation explains the optional artifact,
   lack of an enablement switch, transparent fallback, continued raw-BEAM
   correctness path, and measured negative performance result.
-- [ ] Remove the current automatic image-activation cost or retire the carrying
-  path, and update user-facing documentation so no inactive or losing path is
-  called an accelerator.
+- [x] Remove the current automatic image-activation cost and update user-facing
+  documentation so no inactive or losing path is called an accelerator.
+  Production stock and generated runtime bundles now leave the image detached;
+  only the hidden stock-CLI measurement seam attaches it explicitly.
+- [ ] Retire the now-dormant BootImage producer and generated-project carriage,
+  or redesign them behind new evidence. This is an artifact-size and build-time
+  cleanup, not remaining boot-path activation work.
+- [ ] Record a final-default quiet-host spot measurement from an ordinary
+  selector-free build, confirming the Stored archive classification and
+  production image-detached admissions without reopening the completed A/B.
 - [ ] Bring the historical synthetic kernel row below its `<100 ms` bar. The
   quiet-host closeout measured 105.69-106.04 ms; this row is not interchangeable
   with the integrated archive decision boundary.

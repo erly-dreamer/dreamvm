@@ -18,12 +18,14 @@
 //   from the selected installation's `lib` directory.
 // - `cold_start_integrated/embedded_otp_bundle_construct` constructs and
 //   validates a `RuntimeBundle` from the exact OTP ZIP compiled into this
-//   benchmark by `dreamvm-cli`'s production build script.
+//   benchmark by `dreamvm-cli`'s production build script, then explicitly
+//   attaches the dormant BootImage to preserve this historical row's meaning.
 // - `cold_start_integrated/embedded_otp_boot_to_ready` starts kernel and stdlib
-//   from that bundle. Bundle construction is batched setup and is not timed.
+//   from that image-enabled comparison bundle. Bundle construction is batched
+//   setup and is not timed.
 // - `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` starts
-//   the same raw archive from the same executable after removing only the
-//   optional image attachment.
+//   the production-default raw archive from the same executable without an
+//   image attachment.
 //
 // `BatchSize::PerIteration` makes Criterion end each measurement before it
 // drops the returned `Vm`, so VM teardown is outside both boot rows.
@@ -42,13 +44,18 @@ use sha2::{Digest, Sha256};
 static EMBEDDED_OTP_BOOT_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_boot_image.bin"));
 
-fn embedded_otp_bundle() -> dreamvm_cli::RuntimeBundle {
+fn embedded_otp_bundle_without_image() -> dreamvm_cli::RuntimeBundle {
     compiled_runtime_bundle(RuntimeProfile::Otp, ApplicationBundle::empty())
         .expect("the benchmark must be built with embedded OTP and without embedded Elixir")
 }
 
-fn embedded_otp_bundle_without_image() -> dreamvm_cli::RuntimeBundle {
-    embedded_otp_bundle().without_otp_boot_image()
+fn embedded_otp_bundle() -> dreamvm_cli::RuntimeBundle {
+    embedded_otp_bundle_without_image()
+        .with_otp_boot_image(
+            EMBEDDED_OTP_BOOT_IMAGE,
+            dreamvm_interp::pinned_otp_version(),
+        )
+        .expect("the historical enabled row requires the compiled OTP image")
 }
 
 fn is_otp_only_build() -> bool {
@@ -79,8 +86,14 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         .expect("the selected OTP root must contain application ebin directories");
     let otp_lib = otp.root().join("lib");
 
-    // Validate the compiled archive before Criterion starts so a bad build
-    // fails as a prerequisite rather than becoming a timing sample.
+    // Validate both the production default and the explicit historical
+    // counterfactual before Criterion starts so a bad build fails as a
+    // prerequisite rather than becoming a timing sample.
+    let production = embedded_otp_bundle_without_image();
+    assert!(
+        !production.has_otp_boot_image(),
+        "the production bundle must leave the compiled image detached"
+    );
     let archive = embedded_otp_bundle();
     assert!(
         archive.has_otp_boot_image(),
@@ -88,7 +101,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     );
     assert!(
         !embedded_otp_bundle_without_image().has_otp_boot_image(),
-        "the disabled counterfactual must remove only the image attachment"
+        "the production row must use only the raw archive"
     );
     let otp_archive = archive
         .otp_archive()
@@ -130,6 +143,8 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         "DREAM_COLD_START_PROVENANCE {{\"kind\":\"embedded_otp\",\
          \"archive_sha256\":\"{}\",\"archive_bytes\":{},\"ebin_dirs\":{},\
          \"boot_image\":{{\"sha256\":\"{}\",\"bytes\":{},\"modules\":{}}},\
+         \"production_boot_image_attached\":false,\
+         \"enabled_row_activation\":\"DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE\",\
          \"archive_source\":\"{}\",\"zip_policy\":\"{}\",\
          \"stored\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}},\
          \"deflated\":{{\"entries\":{},\"compressed_bytes\":{},\"uncompressed_bytes\":{}}}}}",

@@ -49,10 +49,12 @@ carriage, and same-executable counterfactual are complete. Quiet-host evidence
 rejects current image activation: it makes the central process row 3.50% to
 3.58% slower and increases instructions and RSS. The bounded 202-entry Stored
 archive candidate improves the primary embedded CLI row by 3.25% and integrated
-boot by 8.00%, but remains all-Deflated by default until a separate minimal
-adoption change lands. Next adopt that measured candidate, remove or retire the
-losing automatic image path, and keep the historical `<100 ms` row open. See
-the [boot performance plan](../plans/boot-performance.md) and
+boot by 8.00% and is now the production default; an explicit `deflated` build
+selector retains the compact all-Deflated alternative. Production runtime
+bundles no longer attach the losing BootImage path. Its deterministic producer
+and generated-project carriage remain dormant pending a separate cleanup or
+redesign, while the historical `<100 ms` row stays open. See the
+[boot performance plan](../plans/boot-performance.md) and
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
 ### Build-time AOT — paused after the artifact-plan seam

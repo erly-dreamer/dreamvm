@@ -1498,13 +1498,21 @@ pub fn run() -> ExitCode {
     };
     let mut bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty())
         .expect("compiled runtime features must match their selected profile");
-    if std::env::var_os("DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE").is_some() {
-        bundle = bundle.without_otp_boot_image();
+    if std::env::var_os("DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE").is_some()
+        && let Some(image) = crate::embedded_otp::embedded_otp_boot_image()
+    {
+        bundle = bundle
+            .with_otp_boot_image(image, dreamvm_interp::pinned_otp_version())
+            .expect("the internal boot-image comparison requires an OTP runtime profile");
     }
     run_with_bundle(bundle)
 }
 
 /// Bind a profile to the runtime archives compiled into this executable.
+///
+/// The deterministic sibling BootImage remains carried for maintainer
+/// comparison, but production bundles use the measured raw-archive path and
+/// do not attach it automatically.
 pub fn compiled_runtime_bundle(
     profile: RuntimeProfile,
     applications: ApplicationBundle,
@@ -1516,16 +1524,7 @@ pub fn compiled_runtime_bundle(
     let elixir = (profile == RuntimeProfile::Elixir)
         .then(crate::embedded_elixir::embedded_elixir)
         .flatten();
-    let bundle = RuntimeBundle::from_archives(profile, otp, elixir, applications)?;
-    match (
-        bundle.has_otp(),
-        crate::embedded_otp::embedded_otp_boot_image(),
-    ) {
-        (true, Some(image)) => {
-            bundle.with_otp_boot_image(image, dreamvm_interp::pinned_otp_version())
-        }
-        _ => Ok(bundle),
-    }
+    RuntimeBundle::from_archives(profile, otp, elixir, applications)
 }
 
 /// Dispatch an Erlang or Elixir compatibility command selected by `argv[0]`.
@@ -2660,7 +2659,7 @@ mod unit_tests {
     use dreamvm_term::ReprView;
 
     #[test]
-    fn compiled_runtime_carries_the_optional_image_with_otp_profiles() {
+    fn compiled_runtime_uses_raw_archives_for_every_profile() {
         let profile = if cfg!(feature = "embedded-elixir") {
             RuntimeProfile::Elixir
         } else if cfg!(feature = "embedded-otp") {
@@ -2669,7 +2668,7 @@ mod unit_tests {
             RuntimeProfile::Minimal
         };
         let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
-        assert_eq!(bundle.has_otp_boot_image(), cfg!(feature = "embedded-otp"));
+        assert!(!bundle.has_otp_boot_image());
 
         let minimal =
             compiled_runtime_bundle(RuntimeProfile::Minimal, ApplicationBundle::empty()).unwrap();

@@ -8,18 +8,21 @@ use std::path::{Component, Path, PathBuf};
 /// The source-tree packing policy for the embedded OTP ZIP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OtpZipPolicy {
-    /// Compress every archive entry. This remains the shipped default.
+    /// Compress every archive entry. This remains the explicit compact opt-out.
     Deflated,
     /// Store only the BEAM files eagerly loaded by `no_dot_erlang.script`.
+    ///
+    /// This is the measured production default; every other entry remains
+    /// Deflated.
     BootBeamsStored,
 }
 
 impl OtpZipPolicy {
-    pub(crate) const DEFAULT: Self = Self::Deflated;
+    pub(crate) const DEFAULT: Self = Self::BootBeamsStored;
 
     pub(crate) fn parse(value: Option<&OsStr>) -> Result<Self, String> {
         match value {
-            None => Ok(Self::Deflated),
+            None => Ok(Self::DEFAULT),
             Some(value) if value == "deflated" => Ok(Self::Deflated),
             Some(value) if value == "boot-beams-stored" => Ok(Self::BootBeamsStored),
             Some(value) => Err(format!(

@@ -3,9 +3,9 @@
 //! Installs build-time runtime artifacts behind default-on features:
 //!
 //!   - `embedded-otp`: the pinned OTP `lib/` tree (`.beam` / `.app` / `.boot`),
-//!     written to `$OUT_DIR/embedded_otp.zip`. Entries are Deflated by default;
-//!     a maintainer-only policy can store the exact no-dot boot BEAM set for a
-//!     controlled cold-start experiment.
+//!     written to `$OUT_DIR/embedded_otp.zip`. The exact no-dot boot BEAM set is
+//!     Stored by default after measurement; every other entry remains Deflated,
+//!     and `DREAM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact opt-out.
 //!   - `embedded-otp`: a deterministic BootImage for the finalized ZIP's
 //!     authoritative no-dot `primLoad` set, written beside it as
 //!     `$OUT_DIR/embedded_boot_image.bin`.
@@ -260,7 +260,9 @@ fn embed_elixir() {
         ),
     }
 
-    write_embed(&ELIXIR, &root, &version, OtpZipPolicy::DEFAULT);
+    // The selective Stored policy is defined only by OTP's no-dot boot script.
+    // Elixir has no equivalent selector and remains an all-Deflated payload.
+    write_embed(&ELIXIR, &root, &version, OtpZipPolicy::Deflated);
 }
 
 /// Pack the unpublished DREAM + erly workspaces used by `dreamvm build`.
@@ -479,7 +481,9 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
             )
         })
     } else {
-        OtpZipPolicy::DEFAULT
+        // Policy metadata is OTP-only. Keep the shared Elixir packer's
+        // semantics explicit when installing its already-packed bytes.
+        OtpZipPolicy::Deflated
     };
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));

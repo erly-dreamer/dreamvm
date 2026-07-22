@@ -165,8 +165,9 @@ live runtime choice.
 
 ### Code-path admission and fallback
 
-A boot image is an accelerator attached to an exact embedded archive; it is
-not a `CodePath` entry. The ordinary ordered resolver selects a source first.
+A boot image is optional pre-lowered data attached to an exact embedded
+archive; it is not a `CodePath` entry. The ordinary ordered resolver selects a
+source first.
 Only when that selection names the exact paired archive handle and normalized
 entry may the corresponding image module be considered. Filesystem paths,
 `-pa`, `-pz`, configured paths, `.ez` archives, escript primary archives,
@@ -200,13 +201,13 @@ the other is absent.
 
 ### Documentation classification
 
-This is an internal future-capability decision. The crate scope, this ADR,
-architecture map, and process documents are maintainer documentation. No
-public guide, CLI help, build manifest, or rustdoc may claim BootImage support
-until a generated executable builds, carries, selects, falls back from, and
-executes the image under differential coverage. When the workflow is usable,
-the public startup and AOT guide named by ADR 0038 will explain the measured
-behavior without exposing internal campaign tracking.
+This began as an internal future-capability decision. Generated executables
+now build, carry, select, fall back from, and execute the image under
+differential coverage, so the public assembly guide explains its contract and
+measured result without exposing internal campaign tracking. Because the
+quiet-host experiment rejected production activation, public documentation
+must describe the image as dormant optional pre-lowered data rather than as an
+accelerator or supported user-facing switch.
 
 ## Implementation sequence
 
@@ -226,15 +227,18 @@ behavior without exposing internal campaign tracking.
 Application images, parallel admission, and AOT composition are not part of
 the first runtime slice.
 
-Steps 1-5 and fixed embedded-runtime activation are implemented. OTP and Elixir
-profiles carry and attach the exact sibling image automatically, configured
-archive/image mismatches fail assembly, and pre-mutation rejection retains
-typed same-source raw fallback. Step 6's
+Steps 1-5 and the initial fixed embedded-runtime activation were implemented.
+OTP and Elixir artifacts still carry the exact sibling image, configured
+archive/image mismatches fail assembly, and explicit pre-mutation admission
+retains typed same-source raw fallback. Step 6's
 [quiet-host comparison](../perf/runs/boot-image-cold-start-2026-07-22.md) is
 complete and rejects current activation: it regresses the central same-binary
 startup row, instructions, and RSS. No startup-performance claim or extension
-beyond the fixed OTP boot set follows from this implementation; the automatic
-path awaits removal or redesign.
+beyond the fixed OTP boot set follows from this implementation. Production
+stock and generated bundles therefore leave the image detached; a hidden
+stock-CLI seam attaches it only for maintainer comparison. The deterministic
+producer and carriage remain dormant pending cleanup or a separately evidenced
+redesign.
 
 ## Deferred policy and optimization
 

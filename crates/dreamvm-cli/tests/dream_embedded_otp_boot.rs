@@ -92,7 +92,11 @@ fn embedded_otp_boots_with_no_disk_otp() {
     );
 }
 
-fn counterfactual_boot(bin: &std::path::Path, log: &std::path::Path, disabled: bool) -> Output {
+fn counterfactual_boot(
+    bin: &std::path::Path,
+    log: &std::path::Path,
+    image_enabled: bool,
+) -> Output {
     let eval = r#"Mods=[application,code,erl_eval,file,lists,maps],
 Meta=[{M,code:which(M),M:module_info(md5)} || M <- Mods],
 Closure=(fun(X)->X+1 end)(41),
@@ -110,8 +114,8 @@ io:format("~0p~n",[{Meta,Closure,Stack,is_list(Cwd),byte_size(Compressed)}]),hal
         .env("DREAM_LOG_FORMAT", "json")
         .env("DREAM_LOG_FILE", log)
         .args(["erl", "-noshell", "-eval", eval]);
-    if disabled {
-        command.env("DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE", "1");
+    if image_enabled {
+        command.env("DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE", "1");
     }
     command.output().expect("spawn boot-image counterfactual")
 }
@@ -135,10 +139,11 @@ fn admission_modules(log: &std::path::Path, admission: &str) -> Vec<String> {
         .collect()
 }
 
-/// The stock executable produces the same observable boot result when only
-/// its optional image is disabled. The enabled trace proves that `erl_eval`
-/// came from the accepted image before executing the closure and projected
-/// stacktrace; `zlib:compress/1` adds a stable real native-backed observation.
+/// The stock executable's production raw-archive path produces the same
+/// observable boot result as the internal image-enabled comparison. The
+/// enabled trace proves that `erl_eval` came from the accepted image before
+/// executing the closure and projected stacktrace; `zlib:compress/1` adds a
+/// stable real native-backed observation.
 #[test]
 #[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
 fn embedded_boot_image_and_raw_counterfactual_have_the_same_transcript() {
@@ -150,8 +155,8 @@ fn embedded_boot_image_and_raw_counterfactual_have_the_same_transcript() {
     let scratch = tempfile::TempDir::new().unwrap();
     let enabled_log = scratch.path().join("enabled.jsonl");
     let disabled_log = scratch.path().join("disabled.jsonl");
-    let enabled = counterfactual_boot(&bin, &enabled_log, false);
-    let disabled = counterfactual_boot(&bin, &disabled_log, true);
+    let enabled = counterfactual_boot(&bin, &enabled_log, true);
+    let disabled = counterfactual_boot(&bin, &disabled_log, false);
 
     assert!(
         enabled.status.success(),

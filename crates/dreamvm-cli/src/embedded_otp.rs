@@ -1,10 +1,11 @@
 //! Runtime access to the build-time-embedded OTP set.
 //!
 //! `build.rs` packs the pinned OTP `lib/`/`releases/`/`bin/` artifacts into
-//! `$OUT_DIR/embedded_otp.zip` when the `embedded-otp` feature is ON. This
-//! The build also writes a deterministic pre-lowered sibling. This module
-//! `include_bytes!`s both and hands the archive plus optional accelerator to the
-//! runtime bundle so the binary boots with no OTP install on disk.
+//! `$OUT_DIR/embedded_otp.zip` when the `embedded-otp` feature is ON. The build
+//! also writes a deterministic pre-lowered sibling. This module
+//! `include_bytes!`s both so assembly can preserve their exact pairing. Normal
+//! runtime bundles use the measured raw-archive path; the sibling remains
+//! available only to internal comparison instrumentation.
 //!
 //! When the feature is OFF, [`embedded_otp`] returns `None`; callers fall back
 //! to an explicit on-disk OTP root (or fail with a clear message).
@@ -12,7 +13,8 @@
 #[cfg(feature = "embedded-otp")]
 use dreamvm_code_server::EmbeddedArchive;
 
-/// The packed OTP blob, embedded at build time (deflate ZIP).
+/// The packed OTP blob, embedded at build time with the measured selective
+/// Stored policy.
 #[cfg(feature = "embedded-otp")]
 static EMBEDDED_OTP_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_otp.zip"));
 
@@ -35,7 +37,8 @@ pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
     None
 }
 
-/// The exact optional OTP boot image carried by this executable.
+/// The exact dormant OTP boot image carried by this executable for internal
+/// comparison and generated-project byte preservation.
 #[cfg(feature = "embedded-otp")]
 pub(crate) fn embedded_otp_boot_image() -> Option<&'static [u8]> {
     (!EMBEDDED_OTP_BOOT_IMAGE.is_empty()).then_some(EMBEDDED_OTP_BOOT_IMAGE)

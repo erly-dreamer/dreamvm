@@ -69,26 +69,28 @@ different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
 An OTP or Elixir runtime also carries a deterministic BootImage beside its
-finalized OTP archive. Think of it as optional precomputed module preparation
-for the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM
-does not maintain a separate module list. Generated and ejected projects copy
-the exact archive and image together, so rebuilding them does not repeat this
-preparation or discover different runtime bytes from the host.
+finalized OTP archive. It is precomputed module preparation for the small,
+fixed set that OTP itself names in `no_dot_erlang.script`; DREAM does not
+maintain a separate module list. Generated and ejected projects still copy the
+exact archive and image together, preserving the deterministic artifact pair
+while the now-dormant carriage path awaits cleanup or redesign.
 
-There is no switch to manage. DREAM first resolves the ordinary code path and
-consults the image only when the winner is its exact paired embedded archive.
-A missing, corrupt, stale, or incompatible image records a diagnostic and
-loads the same raw BEAM bytes instead. Filesystem paths, `.ez` files, escripts,
-and explicit byte loading remain on the ordinary raw path. This preserves raw
-BEAM as the correctness source.
+There is no user-facing image switch to manage. Normal stock and generated
+runtime bundles do not attach the BootImage: they load the authoritative raw
+BEAM bytes. The internal image format retains exact-source validation and raw
+fallback for maintainer comparison and future research, but it is not on the
+production boot path. Filesystem paths, `.ez` files, escripts, and explicit byte
+loading likewise remain on the ordinary raw path.
 
 The same-executable comparison is now measured, and the current image path is
 slower overall even though it avoids most raw parsing and lowering. It also
 uses more instructions and resident memory. Treat it as an internal artifact
-workflow whose activation is being removed or redesigned, not as a reason to
+workflow whose production activation has been removed, not as a reason to
 choose DREAM or expect faster startup. The bounded archive change that stores
-only OTP's boot-selected BEAM entries did improve startup, but is not the
-default until its separate adoption change lands. See the
+only OTP's 202 boot-selected BEAM entries did improve startup and is now the
+source-pack default; `DREAM_EMBED_OTP_ZIP_POLICY=deflated` is the explicit
+compact opt-out. Configured and generated archives remain byte-authoritative.
+See the
 [measurement record](../perf/runs/boot-image-cold-start-2026-07-22.md) for the
 exact workload and trade-off.
 

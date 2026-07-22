@@ -94,11 +94,14 @@ figures above and are pending root-cause.
   its `<100 ms` bar. The public integrated boundary is separate.
 - Storing the exact 202 BEAM entries selected by OTP's no-dot boot script
   improved the primary embedded CLI median by 3.25% and integrated boot by
-  8.00%, for a 2,028,592-byte larger archive. It is a measured candidate; the
-  current default remains all-Deflated pending a minimal adoption change.
+  8.00%, for a 2,028,592-byte larger archive. This bounded policy is now the
+  production default; an explicit `deflated` selector retains the compact
+  all-Deflated alternative.
 - Current BootImage activation regressed the same-binary primary row by 3.50%
   to 3.58%, added 17.13% to 18.78% instructions, and raised peak RSS by 10.89%
-  to 11.46%. Do not describe it as an accelerator or extend it on this design.
+  to 11.46%. Production bundles no longer attach it. Deterministic producer
+  and carriage remain dormant pending cleanup or a separately evidenced
+  redesign; do not describe it as an accelerator or extend it on this design.
 
 Startup and process-memory figures remain host-sensitive. The closeout uses a
 warm page cache and is not a first-access or public latency guarantee.

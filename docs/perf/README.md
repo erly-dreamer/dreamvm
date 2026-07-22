@@ -45,11 +45,11 @@ Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
-The cold-start rig likewise alternates each primary BootImage enabled/disabled
-wall pair AB/BA and retains the ordered observations, medians, robust spread,
-and Criterion intervals. Its optional perf/resource aggregates corroborate
-attribution; they are not a substitute for the retained wall-clock noise
-evidence. The current quiet-host archive and image decision is
+The cold-start rig likewise alternates each explicitly image-enabled and
+production image-detached wall pair AB/BA and retains the ordered observations,
+medians, robust spread, and Criterion intervals. Its optional perf/resource
+aggregates corroborate attribution; they are not a substitute for the retained
+wall-clock noise evidence. The current quiet-host archive and image decision is
 [OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md).
 The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 records a bounded future use of deterministic AOT artifacts for offline

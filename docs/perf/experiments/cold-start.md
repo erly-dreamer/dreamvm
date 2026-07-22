@@ -21,10 +21,11 @@ The current-tree quiet-host closeout is
 On that host the historical row measured 105.69-106.04 ms, so the bar remains
 open. The exact 202-entry Stored candidate improved the primary embedded CLI
 median by 3.25% and integrated boot by 8.00%, at a 2,028,592-byte archive cost.
-It is a measured implementation target, not yet the default. Current BootImage
-activation made the same-binary primary row 3.50% to 3.58% slower and increased
-instructions and peak RSS, so it must not be extended or presented as an
-accelerator.
+It is now the production default. Current BootImage activation made the
+same-binary primary row 3.50% to 3.58% slower and increased instructions and
+peak RSS, so production bundles no longer attach it. Its deterministic producer
+and carriage remain dormant for internal comparison and later cleanup; it must
+not be extended or presented as an accelerator.
 
 The embedded-OTP central-directory re-parse that made archive boot much slower
 than disk is fixed. The maintained rig now keeps the historical bar boundary
@@ -47,9 +48,9 @@ and timing boundaries are:
 | `cold_start/scheduler_init` | Fresh scheduler, BIF inventory, and registration of already-discovered disk ebin paths. |
 | `cold_start/kernel_boot_to_ready` | Historical synthetic disk kernel boot. Fresh scheduler setup is excluded. This remains the only `<100ms` bar row. |
 | `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. |
-| `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive layout validation. |
-| `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that validated OTP bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
-| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same executable, archive, and readiness boundary after consuming the bundle through `RuntimeBundle::without_otp_boot_image`; only optional image attachment is absent. |
+| `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive validation, followed by explicit BootImage attachment. The attachment preserves this historical comparison row; it is not the production default. |
+| `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that explicitly image-enabled comparison bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
+| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same executable, archive, and readiness boundary through the production-default bundle, with the BootImage left detached. |
 
 The integrated boot rows return the running `Vm` from Criterion's timed
 routine. `BatchSize::PerIteration` ends the measurement before Criterion drops
@@ -57,32 +58,33 @@ that value, so teardown is excluded. The disk and embedded rows cross the same
 readiness boundary. They must not be compared directly with the narrower
 historical bar row.
 
-The stock executable also recognizes the presence of
-`DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE` for this maintainer counterfactual
-(`DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1` is the canonical invocation).
+The stock executable also recognizes
+`DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1` for this maintainer counterfactual.
 The variable is intentionally read only by the stock `dreamvm` composition
-root: it does not change `compiled_runtime_bundle`, generated application
-semantics, or the public assembly contract. A valid comparison records one
-binary hash and invokes that exact binary once normally and once with the
-variable present. This is diagnostic instrumentation, not a user-facing
-enablement switch.
+root. `compiled_runtime_bundle` and generated applications remain on the
+production raw-archive path, and the public assembly contract has no image
+control. A valid comparison records one binary hash and invokes that exact
+binary once with the variable present and once with it absent. This is
+diagnostic instrumentation, not a user-facing enablement switch.
 
 The integrated benchmark lives in `dreamvm-cli` because that crate owns the
-production build-time archive. Run it with only the OTP payload enabled. The
-normal build and an unset selector remain all-Deflated:
+production build-time archive. Run it with only the OTP payload enabled. An
+unset selector uses the measured 202-entry Stored default:
 
 ```console
-DREAM_EMBED_OTP_ZIP_POLICY=deflated \
-  cargo bench -p dreamvm-cli --bench embedded_cold_start \
+cargo bench -p dreamvm-cli --bench embedded_cold_start \
   --no-default-features --features unsafe-arena,embedded-otp
 ```
 
-It uses the public `compiled_runtime_bundle`, `ApplicationBundle`, `VmConfig`,
-and `Vm::start_blocking` APIs. It does not reach into the CLI's private archive
-module or duplicate the runtime packer. `dreamvm-cli/build.rs` selects the
-explicit OTP root, verifies the pinned version, invokes the same deterministic
-packer used by normal builds, and `include_bytes!` supplies those exact bytes
-to the benchmark.
+Set `DREAM_EMBED_OTP_ZIP_POLICY=deflated` explicitly to reproduce the compact
+all-Deflated comparison subject.
+
+It uses the public `compiled_runtime_bundle`, `RuntimeBundle` attachment,
+`ApplicationBundle`, `VmConfig`, and `Vm::start_blocking` APIs. It does not
+reach into the CLI's private archive module or duplicate the runtime packer.
+`dreamvm-cli/build.rs` selects the explicit OTP root, verifies the pinned
+version, invokes the same deterministic packer used by normal builds, and
+`include_bytes!` supplies those exact archive and image bytes to the benchmark.
 
 `DREAM_EMBED_OTP_ZIP_POLICY` accepts exactly `deflated` and
 `boot-beams-stored`. The latter parses the installed, pinned
@@ -91,7 +93,9 @@ and requires the `.beam` stems in those directories to equal the union of its
 `primLoad` actions. On OTP 29.0.1 this is 202 entries: 104 in the kernel ebin
 and 98 in the stdlib ebin. The derivation contains no versioned directory or
 module-name list, and a changed script shape or incomplete installation fails
-the build rather than silently changing the subject.
+the build rather than silently changing the subject. `boot-beams-stored` is the
+default for source-packed OTP archives; `deflated` is the explicit compact
+opt-out.
 
 Only those boot-loaded BEAM entries become Stored. `.app` files remain
 Deflated because the no-dot script carries the kernel and stdlib application
@@ -110,10 +114,10 @@ selector, provenance uses the classified policy.
 
 The process rows are also explicit:
 
-- `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT`, so the compiled archive is
-  authoritative;
+- `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT` and explicitly enables the
+  dormant image, preserving the historical enabled-row meaning;
 - `embedded_cli_erl_halt_image_disabled` invokes that same binary and archive
-  with only the optional image attachment disabled;
+  with the production-default image-detached path;
 - `disk_cli_erl_halt` sets `DREAM_OTP_ROOT` to the same pinned root used to
   build the archive; and
 - `otp_cli_erl_halt` invokes the `mise.toml`-pinned C BEAM.
@@ -221,10 +225,12 @@ host; follow the quiet-host procedure separately.
 The module load pipeline is the primary boot-specific target. The maintained
 rows first establish its disk/archive share, then support two bounded changes:
 
-1. **Stored boot entries A/B.** The bounded hybrid candidate and comparable
-   provenance are implemented and measured. The quiet-host result supports a
-   separate minimal default-change slice. Do not widen the exact script-derived
-   set without new size and latency evidence.
+1. **Stored boot entries A/B.** The bounded hybrid policy and comparable
+   provenance were implemented and measured. The quiet-host result supported
+   adoption, and the exact script-derived set is now the source-packed default.
+   Because archive layout is fixed at build time, this evidence compares
+   separately built executables rather than a same-binary runtime toggle. Do not
+   widen the set without new size and latency evidence.
 2. **Canonical pre-lowered `BootImage`.** Build a deterministic image of the
    pinned boot module set, keyed by exact BEAM identity and compiler/runtime
    compatibility, so startup can skip repeated disassembly and lowering while
@@ -267,13 +273,14 @@ changing OTP's load order.
 - **(S, complete)** exact embedded measurement: matched public disk/archive
   boot rows, isolated bundle construction, explicit process rows, and canonical
   provenance.
-- **(S/M, measured; adoption pending)** stored critical-path boot entries:
-  the bounded archive-format A/B improves the integrated and process rows; the
-  default remains all-Deflated until the separate adoption change.
+- **(S/M, measured and adopted)** stored critical-path boot entries: the
+  bounded archive-format A/B improves the integrated and process rows, and its
+  exact 202-entry selector is the production default.
 - **(M/L, measured negative)** canonical pre-lowered `BootImage`: the artifact,
   validation, fallback, and integration work is complete, but current
-  activation regresses the primary row, instructions, and RSS. Reject extension
-  and resolve or retire the automatic carrying path.
+  activation regresses the primary row, instructions, and RSS. Production
+  leaves it detached; retire the dormant producer/carriage or redesign it only
+  behind new evidence.
 
 ## Attribution target
 

@@ -240,19 +240,20 @@ quiet-host closeout shows that the current accepted-image path removes most raw
 parse/lower work but does not recover total attachment and admission cost; it
 must not be described as a startup accelerator.
 
-`RuntimeBundle` carries the optional OTP image independently from its required
-raw archive and attaches it after registering archive handles, without changing
-path order. A malformed carried image is retained as a typed format rejection
-so the exact selected raw entry remains usable; the public programmatic
-`CodePath::attach_boot_image` seam stays transactional.
+`RuntimeBundle` can carry the optional OTP image independently from its required
+raw archive and attach it after registering archive handles, without changing
+path order. Normal stock and generated bundle construction leaves that image
+detached. When explicitly attached, a malformed image is retained as a typed
+format rejection so the exact selected raw entry remains usable; the public
+programmatic `CodePath::attach_boot_image` seam stays transactional.
 `RuntimeBundle::without_otp_boot_image` consumes a bundle and removes only the
 optional attachment for same-executable maintainer diagnostics; its profile,
 raw archives, and application payloads remain unchanged. The CLI producer and
 generated-project assembly verify and copy the exact archive/image pair for OTP
 and Elixir profiles, while the minimal profile carries neither. This remains a
 correctness-tested artifact workflow, not an image-only runtime, a user-facing
-control, or a startup-performance claim. Its current automatic activation is a
-measured regression and awaits removal or redesign.
+control, or a startup-performance claim. Its measured-regressing automatic
+activation has been removed; dormant producer/carriage cleanup remains.
 
 ## Boot and release artifacts
 

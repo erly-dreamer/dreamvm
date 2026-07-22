@@ -31,7 +31,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPORT_PY="$SCRIPT_DIR/perf_cold_start_report.py"
 REPS="${REPS:-10}"
 REPORT_OUT="${REPORT_OUT:-}"
-OTP_ZIP_POLICY="${OTP_ZIP_POLICY:-deflated}"
+OTP_ZIP_POLICY="${OTP_ZIP_POLICY:-boot-beams-stored}"
 FULL_EVIDENCE="${FULL_EVIDENCE:-0}"
 REQUIRE_CLEAN="${REQUIRE_CLEAN:-0}"
 
@@ -209,7 +209,7 @@ PYEOF
 # `gleam run` still performs the real up-to-date build check and launches its
 # Erlang target through the compatibility `erl` entry.
 (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
-  -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+  -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" build --no-print-progress) >/dev/null 2>&1 \
   || fail "cannot warm the Gleam short-tooling fixture"
 
@@ -319,6 +319,8 @@ subject = {
     "perf_version": perf_version or None,
     "require_clean": require_clean == "1",
     "otp_zip_policy": otp_zip_policy,
+    "production_boot_image_attached": False,
+    "enabled_row_activation": "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1",
     "dream_binary": str(binary_path),
     "dream_binary_sha256": digest,
     "dream_binary_bytes": binary_path.stat().st_size,
@@ -327,22 +329,22 @@ subject = {
         "gleam_binary": gleam_binary,
         "gleam_binary_sha256": hashlib.sha256(pathlib.Path(gleam_binary).read_bytes()).hexdigest(),
         "gleam_version": gleam_version,
-        "warmup": "dependency-free Gleam build once, then one untimed enabled and disabled invocation per workload",
+        "warmup": "dependency-free Gleam build once, then one untimed internal-enabled and production-disabled invocation per workload",
     },
     "command_descriptions": {
         "low_level": "cargo bench -p dreamvm --bench cold_start",
         "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
         "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp",
-        "embedded_cli": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE dreamvm erl -noshell -eval halt(0).",
-        "embedded_cli_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
-        "disk_cli": "env -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
+        "embedded_cli": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 dreamvm erl -noshell -eval halt(0).",
+        "embedded_cli_image_disabled": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE dreamvm erl -noshell -eval halt(0).",
+        "disk_cli": "env -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
         "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
-        "erlang_escript_short": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE dreamvm escript <fixture>",
-        "erlang_escript_short_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm escript <fixture>",
-        "elixir_eval_short": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE dreamvm elixir -e IO.write(:ok)",
-        "elixir_eval_short_image_disabled": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 dreamvm elixir -e IO.write(:ok)",
-        "gleam_run_warm": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
-        "gleam_run_warm_image_disabled": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
+        "erlang_escript_short": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 dreamvm escript <fixture>",
+        "erlang_escript_short_image_disabled": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE dreamvm escript <fixture>",
+        "elixir_eval_short": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 dreamvm elixir -e IO.write(:ok)",
+        "elixir_eval_short_image_disabled": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE dreamvm elixir -e IO.write(:ok)",
+        "gleam_run_warm": "env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
+        "gleam_run_warm_image_disabled": "env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
     },
 }
 print(json.dumps(subject, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
@@ -363,12 +365,11 @@ python3 "$REPORT_PY" build \
 
 TRACE_FILTER='dreamvm_code_server::load=trace,dreamvm_code_server::boot_image=debug'
 echo "perf-cold-start: recording paired same-binary admission diagnostics..." >&2
-env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
   DREAM_LOG="$TRACE_FILTER" DREAM_LOG_FORMAT=json DREAM_LOG_FILE="$ENABLED_LOG" \
   "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
   || fail "image-enabled diagnostic boot failed"
-env -u DREAM_OTP_ROOT \
-  DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   DREAM_LOG="$TRACE_FILTER" DREAM_LOG_FORMAT=json DREAM_LOG_FILE="$DISABLED_LOG" \
   "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
   || fail "image-disabled diagnostic boot failed"
@@ -446,17 +447,17 @@ measure_wall_single() {
 }
 
 run_embedded_cli() {
-  env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).'
 }
 
 run_embedded_cli_image_disabled() {
-  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).'
 }
 
 run_disk_cli() {
-  env -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE DREAM_OTP_ROOT="$OTP_ROOT" \
+  env -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE DREAM_OTP_ROOT="$OTP_ROOT" \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).'
 }
 
@@ -465,54 +466,54 @@ run_otp_cli() {
 }
 
 run_erlang_short_tool() {
-  env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     "$DREAM_BIN" escript "$ERLANG_PROBE"
 }
 
 run_erlang_short_tool_image_disabled() {
-  env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     "$DREAM_BIN" escript "$ERLANG_PROBE"
 }
 
 run_elixir_short_tool() {
   env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
-    -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+    DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     "$DREAM_BIN" elixir -e 'IO.write(:ok)'
 }
 
 run_elixir_short_tool_image_disabled() {
   env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
-    DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     "$DREAM_BIN" elixir -e 'IO.write(:ok)'
 }
 
 run_gleam_short_tool() {
   (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
-    -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+    DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" run --no-print-progress)
 }
 
 run_gleam_short_tool_image_disabled() {
   (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
-    DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" run --no-print-progress)
 }
 
 # One untimed invocation of each side keeps first-use filesystem and language
 # setup out of the paired medians. The fixture digest and this policy are part
 # of report provenance.
-env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
   "$DREAM_BIN" escript "$ERLANG_PROBE" >/dev/null 2>&1 \
   || fail "Erlang short-tooling warmup failed"
-env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   "$DREAM_BIN" escript "$ERLANG_PROBE" >/dev/null 2>&1 \
   || fail "image-disabled Erlang short-tooling warmup failed"
 env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
-  -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+  DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
   "$DREAM_BIN" elixir -e 'IO.write(:ok)' >/dev/null 2>&1 \
   || fail "Elixir short-tooling warmup failed"
 env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT \
-  DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+  -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   "$DREAM_BIN" elixir -e 'IO.write(:ok)' >/dev/null 2>&1 \
   || fail "image-disabled Elixir short-tooling warmup failed"
 run_gleam_short_tool >/dev/null 2>&1 || fail "Gleam short-tooling warmup failed"
@@ -556,11 +557,11 @@ if [ "$FULL_EVIDENCE" = 1 ]; then
   PERF_EVENTS='instructions:u,cycles:u,task-clock:u'
   echo "perf-cold-start: recording optional paired counters and resources..." >&2
   perf stat -x, -r "$REPS" -e "$PERF_EVENTS" -o "$ENABLED_PERF" -- \
-    env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+    env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
     >/dev/null 2>&1 || fail "image-enabled perf stat failed"
   perf stat -x, -r "$REPS" -e "$PERF_EVENTS" -o "$DISABLED_PERF" -- \
-    env -u DREAM_OTP_ROOT DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    env -u DREAM_OTP_ROOT -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
     >/dev/null 2>&1 || fail "image-disabled perf stat failed"
 
@@ -600,11 +601,11 @@ with open(output, "w", encoding="utf-8") as target:
 PYEOF
   }
   measure_resources "$ENABLED_RESOURCES" env -u DREAM_OTP_ROOT \
-    -u DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE \
+    DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1 \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
     || fail "image-enabled resource measurement failed"
   measure_resources "$DISABLED_RESOURCES" env -u DREAM_OTP_ROOT \
-    DREAMVM_INTERNAL_DISABLE_OTP_BOOT_IMAGE=1 \
+    -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
     "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
     || fail "image-disabled resource measurement failed"
 

@@ -139,8 +139,13 @@ fn archive_with_duplicate_name() -> Vec<u8> {
 }
 
 #[test]
-fn policies_are_strict_and_default_to_deflated() {
+fn policies_are_strict_default_to_the_measured_boot_set_and_keep_a_compact_opt_out() {
+    assert_eq!(OtpZipPolicy::DEFAULT, OtpZipPolicy::BootBeamsStored);
     assert_eq!(OtpZipPolicy::parse(None).unwrap(), OtpZipPolicy::DEFAULT);
+    assert_eq!(
+        OtpZipPolicy::parse(Some("deflated".as_ref())).unwrap(),
+        OtpZipPolicy::Deflated
+    );
     assert_eq!(
         OtpZipPolicy::parse(Some("boot-beams-stored".as_ref())).unwrap(),
         OtpZipPolicy::BootBeamsStored
@@ -518,8 +523,21 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
     let archive = std::fs::read(out_dir.join("embedded_otp.zip")).unwrap();
     let image_bytes = std::fs::read(out_dir.join("embedded_boot_image.bin")).unwrap();
     let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
+    let stats = build_support::inspect_archive(&archive).unwrap();
     let image = BootImage::decode(image_bytes.clone(), DecodeLimits::default()).unwrap();
     boot_image_producer::verify_otp_boot_image(&archive, &image_bytes).unwrap();
+
+    assert_eq!(
+        option_env!("DREAM_EMBED_OTP_ZIP_POLICY"),
+        Some("boot-beams-stored"),
+        "an ordinary build must use the measured production archive policy"
+    );
+    assert_eq!(
+        build_support::classify_otp_archive_policy(&archive).unwrap(),
+        OtpZipPolicy::BootBeamsStored
+    );
+    assert_eq!(selected.modules.len(), 202);
+    assert_eq!(stats.stored.entries, 202);
 
     assert_eq!(image.canonical_bytes(), image_bytes);
     assert_eq!(image.header().schemas, SchemaVersions::CURRENT);
@@ -551,7 +569,7 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
 
 #[cfg(feature = "embedded-otp")]
 #[test]
-fn compiled_runtime_admits_a_real_pinned_otp_image_module() {
+fn produced_image_is_admitted_only_when_explicitly_attached() {
     use dreamvm_code_server::{
         ApplicationBundle, BootImageAdmission, CodePath, RuntimeProfile, prepare_resolved_module,
     };
@@ -569,17 +587,48 @@ fn compiled_runtime_admits_a_real_pinned_otp_image_module() {
     } else {
         RuntimeProfile::Otp
     };
-    let bundle = dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
-    let mut path = CodePath::new();
-    bundle.install(&mut path);
-    let resolved = path.resolve_module(&module).unwrap().unwrap();
-    assert_eq!(resolved.bytes, source.bytes);
-
     let atoms = dreamvm_atom_table::AtomTable::default();
     let bifs = dreamvm_cli::build_bif_table();
-    let prepared =
-        prepare_resolved_module(&module, &resolved, &RuntimeLowerer(&atoms), &bifs).unwrap();
-    assert!(matches!(prepared.admission, BootImageAdmission::Accepted));
+
+    let production =
+        dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
+    assert!(!production.has_otp_boot_image());
+    let mut production_path = CodePath::new();
+    production.install(&mut production_path);
+    let production_resolved = production_path.resolve_module(&module).unwrap().unwrap();
+    assert_eq!(production_resolved.bytes, source.bytes);
+    let production_prepared = prepare_resolved_module(
+        &module,
+        &production_resolved,
+        &RuntimeLowerer(&atoms),
+        &bifs,
+    )
+    .unwrap();
+    assert!(matches!(
+        production_prepared.admission,
+        BootImageAdmission::NotConsidered
+    ));
+
+    let image_bytes =
+        std::fs::read(Path::new(env!("OUT_DIR")).join("embedded_boot_image.bin")).unwrap();
+    let comparison = dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty())
+        .unwrap()
+        .with_otp_boot_image(image_bytes, dreamvm_interp::pinned_otp_version())
+        .unwrap();
+    let mut comparison_path = CodePath::new();
+    comparison.install(&mut comparison_path);
+    let comparison_resolved = comparison_path.resolve_module(&module).unwrap().unwrap();
+    let comparison_prepared = prepare_resolved_module(
+        &module,
+        &comparison_resolved,
+        &RuntimeLowerer(&atoms),
+        &bifs,
+    )
+    .unwrap();
+    assert!(matches!(
+        comparison_prepared.admission,
+        BootImageAdmission::Accepted
+    ));
 }
 
 struct NoBifs;

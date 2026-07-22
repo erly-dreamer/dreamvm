@@ -153,6 +153,12 @@ Rebuilding a copied or ejected project therefore does not rediscover an ambient
 language installation, repack different runtime bytes, or repeat image
 lowering.
 
+A source distribution stores exactly the 202 OTP BEAM entries selected by the
+pinned no-dot boot script and Deflates every other OTP entry. This measured
+policy is the default; `DREAM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact
+all-Deflated alternative. A configured or generated archive remains
+byte-authoritative and is never silently repacked to match either selector.
+
 ADR 0039 reserves a separate BootImage paired with the finalized runtime ZIP.
 When `embedded-otp` is enabled, the CLI build script derives the exact no-dot
 `primLoad` set from that finalized ZIP, lowers every selected module with the
@@ -161,23 +167,22 @@ production BIF table, and emits `embedded_boot_image.bin` beside
 unlowerable, or unencodable selected entry fails the build, and the image
 records the digest of the exact compressed ZIP bytes.
 
-OTP and Elixir profiles attach those bytes through `RuntimeBundle`; the minimal
-profile carries no image. Ordinary code-path selection remains authoritative,
-and only the exact embedded OTP archive winner may use the image. Structural,
-schema, release, archive, module, or symbolic-binding rejection is inspectable
-and returns to the same raw BEAM bytes before live mutation. No startup
-improvement is claimed: the retained quiet-host comparison found current image
-activation slower than the same executable without attachment, with more
-instructions and peak RSS. Do not extend or describe it as an accelerator;
-the automatic carrying path awaits removal or redesign. `dreamvm-boot-image`
-owns the envelope and the code server owns exact-source admission and fallback.
+OTP and Elixir profiles carry those bytes beside their archive, but production
+`RuntimeBundle`s leave them detached; the minimal profile carries no image.
+Ordinary raw-BEAM code-path selection is therefore the production path. The
+explicit internal comparison retains structural, schema, release, archive,
+module, and symbolic-binding rejection before live mutation. The quiet-host
+comparison found image activation slower than the same executable without
+attachment, with more instructions and peak RSS. Do not extend or describe it
+as an accelerator. Dormant production and generated-project carriage awaits
+removal or redesign. `dreamvm-boot-image` owns the envelope and the code server
+owns exact-source admission and fallback.
 
-The maintainer cold-start rig compares that optional image with the same
-executable after removing only its attachment. It also runs lightweight real
-Erlang, Elixir, and warmed Gleam commands through the same hashed executable.
-Those rows are evidence instrumentation rather than latency guarantees or
-user-facing image controls; the public runtime continues to select and fall
-back transparently.
+The maintainer cold-start rig explicitly attaches that optional image and
+compares it with the production image-detached path in the same executable. It
+also runs lightweight real Erlang, Elixir, and warmed Gleam commands through
+the same hashed executable. Those rows are evidence instrumentation rather
+than latency guarantees or user-facing image controls.
 
 `doctor` hashes those carried bytes independently and compares them with the
 generated provenance. The `minimal` profile records no runtime archive, `otp`

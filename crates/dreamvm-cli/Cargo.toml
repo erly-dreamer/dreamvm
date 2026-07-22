@@ -235,8 +235,10 @@ alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
 
 [build-dependencies]
-# `embedded-otp`: pack the build-time OTP tree into a deflate ZIP. Same crate
-# (and only the `deflate` feature) the code-server uses to read the blob back.
+# `embedded-otp`: pack the build-time OTP tree into a deterministic ZIP. The
+# measured boot-selected BEAM set is Stored; all other entries stay Deflated.
+# The code server uses the same crate (and only its `deflate` feature) to read
+# the blob back.
 zip = { workspace = true }
 # The sibling BootImage is produced from the finalized ZIP with the same
 # loader, lowering, symbolic codec, envelope, virtual-root, and production BIF
