@@ -1149,6 +1149,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustix",
+ "smallvec",
  "terminfo",
  "tokio",
  "tracing",
