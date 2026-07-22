@@ -98,6 +98,14 @@ pub type TupleElems = SmallVec<[Term; 4]>;
 /// lists retain only the current head and tail here.
 type DropWorklist = SmallVec<[Term; 8]>;
 
+/// Inline state for the non-recursive structural copier. Each compound frame
+/// schedules one child at a time, so a wide tuple or map does not duplicate its
+/// complete frontier on the native stack or in this worklist.
+type CopyWorklist = SmallVec<[CopyFrame; 8]>;
+
+/// Completed child terms waiting for their parent compound to be rebuilt.
+type CopyResults = SmallVec<[Term; 8]>;
+
 // ---------------------------------------------------------------------------
 // Tag constants (define once).
 // ---------------------------------------------------------------------------
@@ -831,19 +839,6 @@ unsafe fn boxed_clone_word(w: u64) -> u64 {
     w
 }
 
-/// `Box`-RAII variant of [`boxed_clone_word`] (flip OFF): a fresh deep copy.
-///
-/// # Safety
-/// `w` is a live `0b000` boxed word borrowed (not consumed) for the clone.
-#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
-#[inline]
-unsafe fn boxed_clone_word(w: u64) -> u64 {
-    // SAFETY: by the fn contract `w` is a live boxed word; `boxed_ref`'s borrow
-    // ends before `boxed_alloc` returns the fresh, independent box.
-    let payload = unsafe { boxed_ref(w) };
-    boxed_alloc(clone_boxed(payload))
-}
-
 /// How many `Term` references share the boxed payload `w` names -- the number of
 /// outer holders of this heap cell.
 ///
@@ -1136,22 +1131,30 @@ fn drop_one_word(w: u64) -> DropStep {
 }
 
 /// The `Clone` body for a `Term` word. Immediates return the word verbatim (the
-/// fib lever: a register move, no allocation, no drop glue); boxed deep-clones
-/// its payload; cons rebuilds the spine ITERATIVELY (mirrors the pre-N3
-/// collect-heads-then-fold clone) so a long list does not blow the stack.
+/// fib lever: a register move, no allocation, no drop glue). The arena runtime
+/// acquires another shallow owner because process-local lifetime is governed by
+/// its collector; the independently-owned representations rebuild the complete
+/// structure through [`copy_tree_word`].
 pub(crate) fn clone_word(w: u64) -> u64 {
+    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+    {
+        if !is_heap_word(w) {
+            return w;
+        }
+        copy_tree_word(w)
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     match w & TAG_MASK {
         // SAFETY: `w` is a live boxed word; `boxed_clone_word` produces another
-        // owned reference to the SAME payload word (flip OFF: a fresh deep-copied
-        // `Box`; flip ON: the same `Arc` word with its strong count bumped --
-        // intra-process sharing, SE-10/9.11.2 #1).
+        // owned reference to the SAME payload word with its Rc/Arc strong count
+        // bumped (intra-process sharing, SE-10/9.11.2 #1).
         TAG_BOXED => unsafe { boxed_clone_word(w) },
         // C4 copying-collector flip (C2 component 2, design section 9.3.3): an
         // arena cons is a verbatim word copy because the GC decides its
         // lifetime. A flagged off-heap cons is also a word copy after acquiring
         // one atomic strong reference. A copy that must be independent still
         // goes through `Term::copy_into`.
-        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         TAG_CONS => {
             if cons_is_shared(w) {
                 // SAFETY: the shared flag proves `cons_alloc` produced this
@@ -1162,26 +1165,283 @@ pub(crate) fn clone_word(w: u64) -> u64 {
             }
             w
         }
-        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
-        TAG_CONS => {
-            // Collect cloned heads down the original spine, then fold from the
-            // terminal back up to rebuild a fresh, properly-linked clone.
-            let mut heads: Vec<Term> = Vec::new();
-            let mut cur = w;
-            while cur & TAG_MASK == TAG_CONS {
-                // SAFETY: `cur` is a live cons word borrowed for this step only.
-                let cell = unsafe { cons_ref(cur) };
-                heads.push(cell.head.clone());
-                cur = cell.tail.raw_word();
-            }
-            // `cur` is the terminal (Nil / improper / boxed): clone it as a word.
-            let mut tail_word = clone_word(cur);
-            for head in heads.into_iter().rev() {
-                tail_word = cons_alloc(head, Term::from_raw_word(tail_word));
-            }
-            tail_word
-        }
         _ => w, // immediate: a true word copy
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopyKind {
+    Cons,
+    Tuple,
+    Map,
+    Fun,
+    NativeRecord,
+}
+
+enum CopyFrame {
+    Visit(u64),
+    Resume {
+        source: u64,
+        kind: CopyKind,
+        next_child: usize,
+        first_result: usize,
+    },
+}
+
+/// Structurally copy one term without using the native call stack.
+///
+/// Every ordinary cons or boxed occurrence gets a fresh destination allocation;
+/// there is deliberately no pointer memoization. That matches OTP's
+/// `copy_struct` and the pre-arena `Clone` contract. Immutable HAMT nodes and
+/// the Arc-backed interiors of leaf payloads retain their existing sharing.
+fn copy_tree_word(root: u64) -> u64 {
+    let mut work = CopyWorklist::new();
+    let mut results = CopyResults::new();
+    work.push(CopyFrame::Visit(root));
+
+    while let Some(frame) = work.pop() {
+        match frame {
+            CopyFrame::Visit(source) => match source & TAG_MASK {
+                TAG_CONS => schedule_compound(source, CopyKind::Cons, 2, &mut work, &mut results),
+                TAG_BOXED => {
+                    // SAFETY: every scheduled source word remains owned by the
+                    // borrowed root graph for the duration of this copy.
+                    match unsafe { boxed_ref(source) } {
+                        Boxed::Tuple(elems) => schedule_compound(
+                            source,
+                            CopyKind::Tuple,
+                            elems.len(),
+                            &mut work,
+                            &mut results,
+                        ),
+                        Boxed::Map(map) => schedule_compound(
+                            source,
+                            CopyKind::Map,
+                            map.len() * 2,
+                            &mut work,
+                            &mut results,
+                        ),
+                        Boxed::Fun(fun) => schedule_compound(
+                            source,
+                            CopyKind::Fun,
+                            fun.env.len(),
+                            &mut work,
+                            &mut results,
+                        ),
+                        Boxed::NativeRecord(record) => schedule_compound(
+                            source,
+                            CopyKind::NativeRecord,
+                            record.fields.len(),
+                            &mut work,
+                            &mut results,
+                        ),
+                        leaf => results.push(Term::from_raw_word(boxed_alloc(clone_leaf(leaf)))),
+                    }
+                }
+                _ => results.push(Term::from_raw_word(source)),
+            },
+            CopyFrame::Resume {
+                source,
+                kind,
+                next_child,
+                first_result,
+            } => {
+                let child_count = copy_child_count(source, kind);
+                if next_child < child_count {
+                    let child = copy_child_word(source, kind, next_child);
+                    work.push(CopyFrame::Resume {
+                        source,
+                        kind,
+                        next_child: next_child + 1,
+                        first_result,
+                    });
+                    work.push(CopyFrame::Visit(child));
+                } else {
+                    finish_compound(source, kind, first_result, &mut results);
+                }
+            }
+        }
+    }
+
+    assert_eq!(results.len(), 1, "copy worklist produced multiple roots");
+    results
+        .pop()
+        .expect("copy worklist must produce exactly one root")
+        .into_raw_forget()
+}
+
+fn schedule_compound(
+    source: u64,
+    kind: CopyKind,
+    child_count: usize,
+    work: &mut CopyWorklist,
+    results: &mut CopyResults,
+) {
+    let first_result = results.len();
+    if child_count == 0 {
+        finish_compound(source, kind, first_result, results);
+        return;
+    }
+    work.push(CopyFrame::Resume {
+        source,
+        kind,
+        next_child: 1,
+        first_result,
+    });
+    work.push(CopyFrame::Visit(copy_child_word(source, kind, 0)));
+}
+
+fn copy_child_count(source: u64, kind: CopyKind) -> usize {
+    match kind {
+        CopyKind::Cons => 2,
+        // SAFETY: the frame's kind was selected from this live source boxed
+        // variant and the root graph cannot change while it is copied.
+        CopyKind::Tuple => match unsafe { boxed_ref(source) } {
+            Boxed::Tuple(elems) => elems.len(),
+            _ => unreachable!("tuple copy frame changed source shape"),
+        },
+        CopyKind::Map => match unsafe { boxed_ref(source) } {
+            Boxed::Map(map) => map.len() * 2,
+            _ => unreachable!("map copy frame changed source shape"),
+        },
+        CopyKind::Fun => match unsafe { boxed_ref(source) } {
+            Boxed::Fun(fun) => fun.env.len(),
+            _ => unreachable!("fun copy frame changed source shape"),
+        },
+        CopyKind::NativeRecord => match unsafe { boxed_ref(source) } {
+            Boxed::NativeRecord(record) => record.fields.len(),
+            _ => unreachable!("native-record copy frame changed source shape"),
+        },
+    }
+}
+
+fn copy_child_word(source: u64, kind: CopyKind, index: usize) -> u64 {
+    match kind {
+        CopyKind::Cons => {
+            // SAFETY: a cons frame is created only from a live cons source.
+            let cell = unsafe { cons_ref(source) };
+            match index {
+                0 => cell.head.raw_word(),
+                1 => cell.tail.raw_word(),
+                _ => unreachable!("cons has exactly two children"),
+            }
+        }
+        // SAFETY: boxed frame kinds are created only from their corresponding
+        // live variants, and `index` is bounded by `copy_child_count`.
+        CopyKind::Tuple => match unsafe { boxed_ref(source) } {
+            Boxed::Tuple(elems) => elems[index].raw_word(),
+            _ => unreachable!("tuple copy frame changed source shape"),
+        },
+        CopyKind::Map => match unsafe { boxed_ref(source) } {
+            Boxed::Map(map) => {
+                let (key, value) = &map[index / 2];
+                if index.is_multiple_of(2) {
+                    key.raw_word()
+                } else {
+                    value.raw_word()
+                }
+            }
+            _ => unreachable!("map copy frame changed source shape"),
+        },
+        CopyKind::Fun => match unsafe { boxed_ref(source) } {
+            Boxed::Fun(fun) => fun.env[index].raw_word(),
+            _ => unreachable!("fun copy frame changed source shape"),
+        },
+        CopyKind::NativeRecord => match unsafe { boxed_ref(source) } {
+            Boxed::NativeRecord(record) => record.fields[index].1.raw_word(),
+            _ => unreachable!("native-record copy frame changed source shape"),
+        },
+    }
+}
+
+fn finish_compound(source: u64, kind: CopyKind, first_result: usize, results: &mut CopyResults) {
+    let copied_word = match kind {
+        CopyKind::Cons => {
+            let mut children = results.drain(first_result..);
+            let head = children.next().expect("copied cons head");
+            let tail = children.next().expect("copied cons tail");
+            debug_assert!(children.next().is_none());
+            cons_alloc(head, tail)
+        }
+        CopyKind::Tuple => {
+            let elems: TupleElems = results.drain(first_result..).collect();
+            boxed_alloc(Boxed::Tuple(elems))
+        }
+        CopyKind::Map => {
+            let copied: Vec<Term> = results.drain(first_result..).collect();
+            let mut children = copied.into_iter();
+            let mut pairs = Vec::with_capacity(copy_child_count(source, kind) / 2);
+            while let Some(key) = children.next() {
+                let value = children.next().expect("copied map value");
+                pairs.push((key, value));
+            }
+            // Structural copying preserves every key's value and therefore the
+            // source map's strict ordering; do not pay to sort it again.
+            boxed_alloc(Boxed::Map(SortedMap::from_sorted_unchecked(pairs)))
+        }
+        CopyKind::Fun => {
+            let env = results.drain(first_result..).collect();
+            // SAFETY: a fun frame is tied to this live source variant.
+            let source_fun = match unsafe { boxed_ref(source) } {
+                Boxed::Fun(fun) => fun,
+                _ => unreachable!("fun copy frame changed source shape"),
+            };
+            boxed_alloc(Boxed::Fun(Box::new(FunClosure {
+                module: source_fun.module.clone(),
+                function: source_fun.function.clone(),
+                arity: source_fun.arity,
+                fun_label: source_fun.fun_label,
+                env,
+                index: source_fun.index,
+                old_uniq: source_fun.old_uniq,
+                new_uniq: source_fun.new_uniq.clone(),
+                kind: source_fun.kind,
+                creator: source_fun.creator.clone(),
+            })))
+        }
+        CopyKind::NativeRecord => {
+            let values: Vec<Term> = results.drain(first_result..).collect();
+            // SAFETY: a native-record frame is tied to this live source variant.
+            let source_record = match unsafe { boxed_ref(source) } {
+                Boxed::NativeRecord(record) => record,
+                _ => unreachable!("native-record copy frame changed source shape"),
+            };
+            let fields = source_record
+                .fields
+                .iter()
+                .zip(values)
+                .map(|((name, _), value)| (name.clone(), value))
+                .collect();
+            boxed_alloc(Boxed::NativeRecord(Box::new(crate::term::NativeRecord {
+                module: source_record.module.clone(),
+                name: source_record.name.clone(),
+                is_exported: source_record.is_exported,
+                fields,
+            })))
+        }
+    };
+    results.push(Term::from_raw_word(copied_word));
+}
+
+/// Clone a payload with no ordinary `Term` children. HAMT nodes are already
+/// detached and immutable, so cloning their persistent root is the intended
+/// structural share while the caller still creates a fresh outer box.
+fn clone_leaf(b: &Boxed) -> Boxed {
+    match b {
+        Boxed::BigInt(n) => Boxed::BigInt(n.clone()),
+        Boxed::Float(v) => Boxed::Float(*v),
+        Boxed::Ref(r) => Boxed::Ref(r.clone()),
+        Boxed::MagicRef(b) => Boxed::MagicRef(b.clone()),
+        Boxed::Port(p) => Boxed::Port(p.clone()),
+        Boxed::Resource(r) => Boxed::Resource(r.clone()),
+        Boxed::Pid(p) => Boxed::Pid(p.clone()),
+        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
+        Boxed::Binary(bytes) => Boxed::Binary(bytes.clone()),
+        Boxed::BitBinary(bb) => Boxed::BitBinary(bb.clone()),
+        Boxed::MatchContext(context) => Boxed::MatchContext(context.clone()),
+        Boxed::Tuple(_) | Boxed::Map(_) | Boxed::Fun(_) | Boxed::NativeRecord(_) => {
+            unreachable!("compound reached leaf copier")
+        }
     }
 }
 
@@ -1195,52 +1455,19 @@ pub(crate) fn clone_word(w: u64) -> u64 {
 /// (the size-then-copy `erts_send_message` runs into the receiver's heap).
 ///
 /// - **Immediate:** word copy.
-/// - **Cons:** rebuild the spine ITERATIVELY (collect deep-copied heads down the
-///   original, then fold back up via `cons_alloc` so the fresh cells land in the
-///   dest arena), mirroring `clone_word`'s non-recursive spine discipline so a
-///   long list does not overflow the stack.
-/// - **Boxed Tuple / Map / Fun:** deep-copy interior `Term`s (so interior cons
-///   land in the dest arena too), then `boxed_alloc` a fresh box.
+/// - **Cons:** rebuild both children through the explicit frame worklist, then
+///   allocate the fresh cell in the destination arena.
+/// - **Boxed Tuple / Map / Fun / NativeRecord:** visit interior `Term`s one at a
+///   time through the same worklist, then allocate a fresh outer box.
 /// - **Boxed HamtMap:** `hamt.clone()` -- a structural share of its OFF-HEAP
 ///   `Box`-RAII interiors (C1.6 keeps HamtMap interiors off-heap, design section
 ///   9.9.2); sharing the heap-independent off-heap form across the boundary is
 ///   sound, the same property ETS relies on (section 9.9.6).
-/// - **Other boxed** (no interior `Term`): `clone_boxed` (Arc bump / value copy).
+/// - **Other boxed** (no ordinary `Term` interior): Arc bump or value copy into
+///   a fresh outer box.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub(crate) fn deep_copy_word(w: u64) -> u64 {
-    match w & TAG_MASK {
-        TAG_CONS => {
-            // Collect deep-copied heads down the original spine, then fold from
-            // the terminal back up, allocating fresh cells into the installed
-            // dest arena. This is OTP's single forward pass over the source
-            // (`copy_struct`, `erts/emulator/beam/copy.c`); the iterative spine
-            // walk mirrors the same non-recursive discipline `clone_word` uses
-            // so a long list cannot overflow the stack.
-            let mut heads: Vec<Term> = Vec::new();
-            let mut cur = w;
-            while cur & TAG_MASK == TAG_CONS {
-                // SAFETY: `cur` is a live cons word borrowed for this step only.
-                let cell = unsafe { cons_ref(cur) };
-                heads.push(Term::from_raw_word(deep_copy_word(cell.head.raw_word())));
-                cur = cell.tail.raw_word();
-            }
-            // The terminal (Nil / improper / boxed): deep-copy it as a word.
-            let mut tail_word = deep_copy_word(cur);
-            for head in heads.into_iter().rev() {
-                tail_word = cons_alloc(head, Term::from_raw_word(tail_word));
-            }
-            tail_word
-        }
-        TAG_BOXED => {
-            // SAFETY: `w` is a live boxed word borrowed (not consumed) here.
-            let payload = unsafe { boxed_ref(w) };
-            // Allocate a fresh outer box for the destination. Binary bytes and
-            // other thread-safe interiors retain their own shared storage, so
-            // scheduler boundaries never alias the non-atomic outer box.
-            boxed_alloc(deep_copy_boxed(payload))
-        }
-        _ => w, // immediate: a true word copy
-    }
+    copy_tree_word(w)
 }
 
 // OTP uses `ERL_ONHEAP_BINARY_LIMIT` to separate copied heap binaries from
@@ -1248,66 +1475,10 @@ pub(crate) fn deep_copy_word(w: u64) -> u64 {
 // so size does not change the copy path. Offset-sharing work must account for
 // OTP's parent-retention behavior explicitly.
 
-/// Deep-copy a boxed payload for [`deep_copy_word`]: interior-`Term`-bearing
-/// variants (`Tuple`/`Map`/`Fun`) deep-copy their interiors so interior cons
-/// land in the dest arena; `HamtMap` shares its off-heap interiors; everything
-/// else is an ordinary `clone_boxed`.
-#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
-fn deep_copy_boxed(b: &Boxed) -> Boxed {
-    match b {
-        Boxed::Tuple(elems) => Boxed::Tuple(
-            elems
-                .iter()
-                .map(|e| Term::from_raw_word(deep_copy_word(e.raw_word())))
-                .collect(),
-        ),
-        Boxed::Map(sm) => {
-            // Deep-copy keys + values. By design section 9.9.0 the copy is
-            // value-preserving, so the strictly-ascending key order is preserved
-            // -- rebuild via `from_sorted_unchecked`.
-            let pairs: Vec<(Term, Term)> = sm
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        Term::from_raw_word(deep_copy_word(k.raw_word())),
-                        Term::from_raw_word(deep_copy_word(v.raw_word())),
-                    )
-                })
-                .collect();
-            Boxed::Map(SortedMap::from_sorted_unchecked(pairs))
-        }
-        Boxed::Fun(c) => {
-            let mut c2 = c.clone();
-            for e in c2.env.iter_mut() {
-                *e = Term::from_raw_word(deep_copy_word(e.raw_word()));
-            }
-            Boxed::Fun(c2)
-        }
-        // A native record's field VALUES are interior slots -- deep-copy each so
-        // any interior cons/box lands in the dest arena (like `Tuple`/`Fun`).
-        // The field-name atoms are immediates.
-        Boxed::NativeRecord(rec) => {
-            let mut r2 = rec.clone();
-            for (_, v) in r2.fields.iter_mut() {
-                *v = Term::from_raw_word(deep_copy_word(v.raw_word()));
-            }
-            Boxed::NativeRecord(r2)
-        }
-        // Every HAMT construction path detaches its entries before they enter
-        // the structurally shared representation, and the public mutable view
-        // deliberately keeps HAMTs read-only. Cloning the root is therefore the
-        // ownership-preserving copy: the destination gets a fresh outer box,
-        // while immutable, heap-independent nodes remain shared. Rebuilding all
-        // entries here would turn every message copy into O(map size) work.
-        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
-        // No interior `Term`: an ordinary clone (Arc bump / value copy).
-        _ => clone_boxed(b),
-    }
-}
-
 /// Deep-clone a boxed payload. Mirrors the pre-N3 per-variant `Clone`: the
 /// `Arc`-backed payloads (`BitBinary`, `Resource`) clone their `Arc` header
 /// (refcount bump), everything else deep-clones its owned value.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 fn clone_boxed(b: &Boxed) -> Boxed {
     match b {
         Boxed::BigInt(n) => Boxed::BigInt(n.clone()),
@@ -1796,9 +1967,9 @@ mod tests {
     use std::any::Any;
     use std::cell::RefCell;
     use std::sync::Arc;
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const DEEP_COPY_DEPTH: usize = 20_000;
     const DEEP_DROP_DEPTH: usize = 100_000;
 
     thread_local! {
@@ -1808,17 +1979,14 @@ mod tests {
         static TLS_OWNED_TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
     }
 
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     struct CountedDrop(Arc<AtomicUsize>);
 
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     impl Drop for CountedDrop {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     impl crate::ErasedResource for CountedDrop {
         fn is_closed(&self) -> bool {
             false
@@ -1904,10 +2072,236 @@ mod tests {
         deeply_mixed_boxed_term_from(Term::int(0), depth)
     }
 
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     fn counted_resource(counter: &Arc<AtomicUsize>) -> Term {
         let erased: Arc<dyn crate::ErasedResource> = Arc::new(CountedDrop(Arc::clone(counter)));
         Term::resource(crate::ResourceRef::from_erased(erased, "test::CountedDrop"))
+    }
+
+    fn deeply_copyable_compound(mut term: Term, depth: usize) -> Term {
+        let field = test_atom("value");
+        for level in 0..depth {
+            term = match level % 4 {
+                0 => Term::tuple(vec![term]),
+                1 => Term::map_from_pairs(vec![(Term::int(0), term)]),
+                2 => wrapping_fun(term),
+                3 => Term::native_record(crate::NativeRecord {
+                    module: test_atom("deep_copy"),
+                    name: test_atom("wrapper"),
+                    is_exported: false,
+                    fields: vec![(field.clone(), term)],
+                }),
+                _ => unreachable!(),
+            };
+        }
+        term
+    }
+
+    fn assert_unary_tuple_depth(mut term: &Term, depth: usize) {
+        for _ in 0..depth {
+            let ReprView::Tuple(elements) = term.view() else {
+                panic!("expected unary tuple while walking copied term")
+            };
+            assert_eq!(elements.len(), 1);
+            term = &elements[0];
+        }
+        assert_eq!(term.as_int(), Some(0));
+    }
+
+    fn assert_mixed_copy_depth(mut term: &Term, depth: usize) {
+        for level in (0..depth).rev() {
+            term = match level % 4 {
+                0 => {
+                    let ReprView::Tuple(elements) = term.view() else {
+                        panic!("expected tuple at mixed copy level {level}")
+                    };
+                    &elements[0]
+                }
+                1 => {
+                    let ReprView::Map(map) = term.view() else {
+                        panic!("expected flat map at mixed copy level {level}")
+                    };
+                    &map[0].1
+                }
+                2 => {
+                    let ReprView::Fun(fun) = term.view() else {
+                        panic!("expected fun at mixed copy level {level}")
+                    };
+                    &fun.env[0]
+                }
+                3 => {
+                    let ReprView::NativeRecord(record) = term.view() else {
+                        panic!("expected native record at mixed copy level {level}")
+                    };
+                    &record.fields[0].1
+                }
+                _ => unreachable!(),
+            };
+        }
+        assert_eq!(term.as_int(), Some(0));
+    }
+
+    fn test_reference() -> crate::Ref {
+        let node = "copy@dreamvm".parse().expect("valid node atom");
+        crate::Ref::new(erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref"))
+    }
+
+    #[test]
+    fn clone_and_copy_into_deep_unary_tuples_on_a_small_stack() {
+        run_on_small_stack("deep-unary-tuple-copy", || {
+            let mut source = Term::int(0);
+            for _ in 0..DEEP_COPY_DEPTH {
+                source = Term::tuple(vec![source]);
+            }
+
+            let cloned = source.clone();
+            #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+            assert_eq!(cloned.raw_word(), source.raw_word());
+            #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+            assert_ne!(cloned.raw_word(), source.raw_word());
+            assert_unary_tuple_depth(&cloned, DEEP_COPY_DEPTH);
+
+            let copied = source.copy_into(&mut crate::Arena::off_heap());
+            assert_ne!(copied.raw_word(), source.raw_word());
+            assert_unary_tuple_depth(&copied, DEEP_COPY_DEPTH);
+        });
+    }
+
+    #[test]
+    fn clone_and_copy_deep_list_head_and_improper_tail_on_a_small_stack() {
+        run_on_small_stack("deep-list-parts-copy", || {
+            let mut head = Term::int(0);
+            let mut tail = Term::int(0);
+            for _ in 0..DEEP_COPY_DEPTH {
+                head = Term::tuple(vec![head]);
+                tail = Term::tuple(vec![tail]);
+            }
+            let source = Term::cons(head, tail);
+
+            let cloned = source.clone();
+            let (cloned_head, cloned_tail) = cloned.as_cons().expect("copied cons");
+            assert_unary_tuple_depth(cloned_head, DEEP_COPY_DEPTH);
+            assert_unary_tuple_depth(cloned_tail, DEEP_COPY_DEPTH);
+
+            let copied = source.copy_into(&mut crate::Arena::off_heap());
+            let (copied_head, copied_tail) = copied.as_cons().expect("copied cons");
+            assert_unary_tuple_depth(copied_head, DEEP_COPY_DEPTH);
+            assert_unary_tuple_depth(copied_tail, DEEP_COPY_DEPTH);
+        });
+    }
+
+    #[test]
+    fn clone_and_copy_mixed_compounds_on_a_small_stack() {
+        run_on_small_stack("deep-mixed-copy", || {
+            let source = deeply_copyable_compound(Term::int(0), DEEP_COPY_DEPTH);
+            let cloned = source.clone();
+            assert_mixed_copy_depth(&cloned, DEEP_COPY_DEPTH);
+
+            let copied = source.copy_into(&mut crate::Arena::off_heap());
+            assert_mixed_copy_depth(&copied, DEEP_COPY_DEPTH);
+        });
+    }
+
+    #[test]
+    fn copied_resources_and_magic_refs_keep_the_same_inner_identity() {
+        let resource_drops = Arc::new(AtomicUsize::new(0));
+        let resource = counted_resource(&resource_drops);
+        let original_resource = resource.as_resource().expect("resource term").clone();
+
+        let magic_drops = Arc::new(AtomicUsize::new(0));
+        let program = Arc::new(CountedDrop(Arc::clone(&magic_drops)));
+        let magic = Term::magic_reference(
+            test_reference(),
+            crate::MagicPayload::new(Arc::clone(&program)),
+        );
+        let source = Term::tuple(vec![resource, magic]);
+        let cloned = source.clone();
+        let copied = source.copy_into(&mut crate::Arena::off_heap());
+
+        for term in [&cloned, &copied] {
+            let ReprView::Tuple(elements) = term.view() else {
+                panic!("copied resource fixture must remain a tuple")
+            };
+            assert!(
+                original_resource.ptr_eq(elements[0].as_resource().expect("copied resource term"))
+            );
+            assert_eq!(
+                elements[1].as_reference(),
+                source.as_tuple().unwrap()[1].as_reference()
+            );
+            let copied_program = elements[1]
+                .magic_payload()
+                .expect("copied magic payload")
+                .downcast_arc::<CountedDrop>()
+                .expect("copied payload type");
+            assert!(Arc::ptr_eq(&program, &copied_program));
+        }
+
+        drop(original_resource);
+        drop(program);
+        drop(source);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+        drop(cloned);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+        drop(copied);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn copy_into_keeps_hamt_nodes_shared_behind_a_fresh_outer_box() {
+        let source = Term::hamt_map(
+            (0..64)
+                .map(|value| (Term::int(value), Term::int(value * 2)))
+                .collect(),
+        );
+        let copied = source.copy_into(&mut crate::Arena::off_heap());
+        assert_ne!(source.raw_word(), copied.raw_word());
+        let (ReprView::HamtMap(source_hamt), ReprView::HamtMap(copied_hamt)) =
+            (source.view(), copied.view())
+        else {
+            panic!("explicit HAMT constructor must retain its representation")
+        };
+        assert!(source_hamt.ptr_eq(copied_hamt));
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn destination_copy_duplicates_shared_ordinary_dag_occurrences() {
+        let shared = Term::tuple(vec![Term::int(7)]);
+        let source = Term::tuple(vec![shared.clone(), shared]);
+        let ReprView::Tuple(source_elements) = source.view() else {
+            unreachable!()
+        };
+        assert_eq!(source_elements[0].raw_word(), source_elements[1].raw_word());
+
+        let copied = source.copy_into(&mut crate::Arena::off_heap());
+        let ReprView::Tuple(copied_elements) = copied.view() else {
+            unreachable!()
+        };
+        assert_ne!(copied_elements[0].raw_word(), copied_elements[1].raw_word());
+        assert_eq!(copied_elements[0], copied_elements[1]);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn consuming_one_shared_owner_leaves_box_and_cons_siblings_live() {
+        let boxed = Term::tuple(vec![Term::tuple(vec![Term::int(1)])]);
+        let boxed_sibling = boxed.clone();
+        drop(boxed.into_repr_owned());
+        assert_eq!(
+            boxed_sibling.as_tuple().unwrap()[0].as_tuple().unwrap()[0].as_int(),
+            Some(1)
+        );
+
+        let cons = Term::cons(Term::tuple(vec![Term::int(2)]), Term::nil());
+        let cons_sibling = cons.clone();
+        drop(cons.into_repr_owned());
+        assert_eq!(
+            cons_sibling.as_cons().unwrap().0.as_tuple().unwrap()[0].as_int(),
+            Some(2)
+        );
     }
 
     #[test]

@@ -5065,11 +5065,10 @@ mod deep_comparison_tests {
 impl Clone for Term {
     fn clone(&self) -> Self {
         // Delegate to the tagged kernel: an immediate clones as a word copy
-        // (the fib lever -- no allocation, no drop glue); a boxed payload
-        // deep-clones (Arc-backed payloads bump their refcount inside their own
-        // `Clone`); a cons spine is rebuilt ITERATIVELY (collect-heads-then-
-        // fold) so a long list does not overflow the stack. See
-        // `tagged::clone_word`.
+        // (the fib lever -- no allocation, no drop glue). The arena runtime
+        // acquires another shallow Rc/Arc or arena owner; independently-owned
+        // configurations structurally copy arbitrary compound depth through an
+        // explicit worklist. See `tagged::clone_word`.
         Term(tagged::clone_word(self.0), PhantomData)
     }
 }

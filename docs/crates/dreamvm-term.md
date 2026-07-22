@@ -106,7 +106,9 @@ The normal arena-enabled runtime has two storage domains:
 a substitute for copying a term across process heaps. `Term::copy_into()`
 performs the destination-aware copy corresponding to OTP's `copy_struct`: it
 rebuilds process-owned structure in the destination while retaining immutable
-off-heap sharing where that is safe.
+off-heap sharing where that is safe. Structural cloning and destination copying
+walk cons cells, tuples, flat maps, fun environments, and native-record values
+iteratively, so accepted term depth does not depend on the native thread stack.
 
 Final-owner destruction is stack-safe across the complete term graph, not only
 along a proper list tail. Nested cons heads, tuples, flat and HAMT maps, fun

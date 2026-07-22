@@ -934,7 +934,8 @@ impl Term {
     /// into the source process's collectable heap. This operation is DREAM's
     /// equivalent of OTP's `copy_struct`: it copies the complete value into the
     /// selected destination while preserving immutable off-heap sharing where
-    /// that is safe.
+    /// that is safe. Compound traversal uses an explicit worklist, so accepted
+    /// term depth does not consume the native call stack.
     ///
     /// With `unsafe-arena` enabled, cons cells are copied into `dest`. Without
     /// it, terms use independently owned cells and this operation has the same
@@ -956,10 +957,8 @@ impl Term {
             return Term::from_raw_word(self.raw_word());
         }
         let _scope = CurrentArena::enter(dest);
-        // In the safe-cons representation the clone routes cons allocation
-        // through the thread-local pool (== `dest`'s arena, there being one per
-        // thread); boxed payloads clone in place. Behaviour-identical to
-        // `self.clone()`.
+        // In the independently-owned representations, Clone structurally copies
+        // the complete graph. Behaviour-identical to `self.clone()`.
         #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         {
             self.clone()
@@ -968,9 +967,9 @@ impl Term {
         // copy (sharing), so `copy_into` can NOT be `self.clone()` -- that would
         // share cells across the process/arena boundary (a cross-process pointer
         // into a collectable heap).
-        // It must DEEP-COPY the cons spine into the destination arena. The
-        // `CurrentArena::enter(dest)` scope installs `dest`'s `Region` pointer
-        // so `cons_alloc` inside `deep_copy_word` bumps `dest`.
+        // It must DEEP-COPY the complete compound graph into the destination
+        // arena. The `CurrentArena::enter(dest)` scope installs `dest`'s
+        // `Region` pointer so `cons_alloc` inside `deep_copy_word` bumps `dest`.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         {
             // arc A: a copy INTO the off-heap form is shared cross-thread, so its
