@@ -695,6 +695,11 @@ pub fn binary_to_term_used_trusted_with_hooks(
 /// Run the trusted ordered-hook decoder after the caller has already validated
 /// and sliced one complete structural prefix with
 /// [`external_term_prefix_len_with_opts`].
+///
+/// Rustler compatibility seam. This split validation/decode entry exists for
+/// `enif_binary_to_term`'s one-prefix side-effect order; ordinary DREAM code
+/// should use [`binary_to_term_with_opts`] or
+/// [`binary_to_term_used_with_opts`].
 #[doc(hidden)]
 pub fn binary_to_term_used_structurally_validated_trusted_with_hooks(
     bytes: &[u8],
@@ -712,6 +717,11 @@ pub fn binary_to_term_used_structurally_validated_trusted_with_hooks(
 /// reports its consumed prefix, and ignores the rest of the input binary. The
 /// explicit-frame scanner does not recurse on the Rust stack or pre-size later
 /// siblings.
+///
+/// Rustler compatibility seam. This scanner exists for
+/// `enif_binary_to_term`'s exact consumed-prefix contract; ordinary DREAM code
+/// should use [`binary_to_term_with_opts`] or
+/// [`binary_to_term_used_with_opts`].
 #[doc(hidden)]
 pub fn external_term_prefix_len_with_opts(
     bytes: &[u8],

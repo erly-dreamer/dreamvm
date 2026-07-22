@@ -4170,6 +4170,10 @@ pub fn emit_send_event(
 /// also the tracer, the target's liveness reservation stages the trace before
 /// the payload despite a concurrent close, and the payload commit wakes once
 /// for both entries.
+///
+/// Rustler compatibility seam. DREAM-native sends should use
+/// [`emit_send_event`] and the ordinary process-table delivery path.
+#[doc(hidden)]
 pub fn emit_prepared_nif_send_event(
     table: &mut ProcessTable,
     prepared: &PreparedNifSend,

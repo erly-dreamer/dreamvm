@@ -1355,6 +1355,10 @@ pub enum NativeAuthoringSurface {
     /// DREAM's canonical `#[bif]` surface.
     DreamBif,
     /// The Rustler compatibility `#[nif]` lowering surface.
+    ///
+    /// Generated Rustler shim code owns this classification. Hand-written
+    /// DREAM-native registrations must use [`Self::DreamBif`] through the
+    /// ordinary `#[bif]` macro rather than claim Rustler provenance.
     Rustler,
     /// A hand-written registration predating complete declaration metadata.
     LegacyManual,

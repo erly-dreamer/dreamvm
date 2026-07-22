@@ -170,9 +170,12 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// Decode one Rustler/ERTS NIF external term through this VM's atom and
     /// active-code state.
     ///
-    /// This is a doc-hidden compatibility seam rather than the general
-    /// `erlang:binary_to_term` BIF: the NIF operation has its own compressed
-    /// input and consumed-prefix contract.
+    /// This is Rustler compatibility plumbing rather than a preferred
+    /// DREAM-native codec path: the NIF operation has its own compressed-input
+    /// and consumed-prefix contract. Native BIFs should accept typed
+    /// `dreamvm-nif` arguments. Runtime code that owns ETF bytes should use the
+    /// option-aware decoders in `dreamvm-etf`; BEAM code should use
+    /// `erlang:binary_to_term/1,2`.
     #[doc(hidden)]
     #[inline]
     pub fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
@@ -182,6 +185,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
 
     /// Return the opaque identity used to bind retained Rustler local pids to
     /// this VM.
+    ///
+    /// This is Rustler compatibility plumbing. DREAM-native code should carry
+    /// canonical [`Pid`] values and use [`Self::send`] or a native process
+    /// handle.
     #[doc(hidden)]
     #[inline]
     pub fn local_pid_domain(&mut self) -> crate::LocalPidDomain {
@@ -236,6 +243,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// This deliberately differs from [`Self::send`]: it accepts only a local
     /// pid and returns false when either the caller is exiting or the target
     /// is gone at delivery admission.
+    ///
+    /// This is Rustler compatibility plumbing. DREAM-native BIFs should use
+    /// [`Self::send`] for BEAM `!` semantics or an explicit native process
+    /// handle for host messaging.
     #[doc(hidden)]
     #[inline]
     pub fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {

@@ -448,6 +448,13 @@ behavior is supported.
   private or narrowly scoped, and duplicate adapters are consolidated.
   Compile-fail and dependency checks prevent non-Rustler consumers from
   reaching adapter internals.
+  - [x] Label the current cross-crate compatibility seams in rustdoc, hide
+    plumbing from ordinary generated documentation, and name the canonical
+    DREAM-native alternative. Keep shared improvements such as iterative ETF,
+    ordinary resource ownership, and canonical BIF scheduling unmarked. This
+    inventory does not complete the final reachability/constructor audit:
+    generated Rustler code still requires public cross-crate hooks, and the
+    remaining capability work must make real authority unforgeable.
 - [ ] A final performance-isolation audit compares a pure-BEAM control, empty
   DREAM-native and Rustler-compatible calls, representative argument/result
   promotion, resource access, module load/reload, and NIF ETF decode.

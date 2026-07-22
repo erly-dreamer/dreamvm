@@ -161,8 +161,10 @@ is no scheduler to retain and resume a trap. It receives a never-cancelled
 token. This form is useful for focused unit tests, but does not weaken the
 attributed scheduler contract.
 
-When the private `__dreamvm_authoring = "rustler"` marker is present, generated
-code also brackets the Rustler callback with
+The Rustler shim's generated lowering supplies the compatibility-only
+`__dreamvm_authoring = "rustler"` marker. Hand-written DREAM-native code must
+not use it; declare a plain `#[bif]` instead. When the marker is present,
+generated code also brackets the Rustler callback with
 `dreamvm_bif_traits::scheduler_thread`. An attributed normal environment shim
 enters the marker around the Rustler inner call. A dirty shim enters it only in
 the worker closure, never during a direct off-slot call. The marker therefore

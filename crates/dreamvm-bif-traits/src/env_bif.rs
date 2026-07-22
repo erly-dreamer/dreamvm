@@ -25,6 +25,11 @@ use crate::{
 /// executing process's identity, messaging and relationship effects, timers,
 /// application environment, atom interning, and point-in-time introspection.
 /// Consult the linked [`Env`] methods for each operation's BEAM semantics.
+///
+/// The [`NifExternalTermDecoder`] supertrait and the doc-hidden
+/// `local_pid_domain`/`nif_send` methods are Rustler compatibility seams.
+/// DREAM-native BIF bodies should use the ordinary methods on this trait; they
+/// should not call those adapter hooks directly.
 pub trait EnvOps: NifExternalTermDecoder {
     // --- self-directed tier ----------------------------------------------
 
@@ -38,7 +43,8 @@ pub trait EnvOps: NifExternalTermDecoder {
     fn should_yield(&self) -> bool;
     /// See [`Env::make_ref`].
     fn make_ref(&mut self) -> Ref;
-    /// See [`Env::local_pid_domain`].
+    /// Rustler compatibility seam; see [`Env::local_pid_domain`]. Native code
+    /// should carry canonical pids and use [`Self::send`].
     #[doc(hidden)]
     fn local_pid_domain(&mut self) -> LocalPidDomain;
     /// See [`Env::group_leader`].
@@ -50,7 +56,8 @@ pub trait EnvOps: NifExternalTermDecoder {
 
     /// See [`Env::send`].
     fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception>;
-    /// See [`Env::nif_send`].
+    /// Rustler compatibility seam; see [`Env::nif_send`]. Native code should
+    /// use [`Self::send`] or an explicit native process handle.
     #[doc(hidden)]
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
     /// See [`Env::link`].

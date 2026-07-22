@@ -3,12 +3,6 @@ error[E0432]: unresolved import `rustler::__private::bif_traits::LocalPidDomain`
   |
 1 | use rustler::__private::bif_traits::LocalPidDomain;
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `LocalPidDomain` in `__private::bif_traits`
-  |
-help: consider importing this struct instead
-  |
-1 - use rustler::__private::bif_traits::LocalPidDomain;
-1 + use dreamvm_bif_traits::LocalPidDomain;
-  |
 
 error[E0432]: unresolved import `rustler::__private::code_server::CodeServer`
  --> tests/ui/surface/private_runtime_crates.rs:2:5
@@ -46,8 +40,6 @@ error[E0432]: unresolved imports `rustler::__private::resources::NativeResourceA
   |     |                  help: a similar name exists in the module: `NativeResourceDeclaration`
   |     no `NativeResourceArc` in `__private::resources`
   |
-  = help: consider importing this struct instead:
-          dreamvm_resources::NativeResourceArc
   = help: consider importing this struct instead:
           dreamvm_resources::NativeResourceRegistration
 

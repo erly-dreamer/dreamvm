@@ -18,6 +18,11 @@ thread_local! {
 /// This is the runtime seam behind `rustler::thread::is_scheduler_thread`.
 /// It intentionally says nothing about arbitrary work running on the same OS
 /// thread before or after the guarded Rustler callback.
+///
+/// Rustler compatibility seam. DREAM-native code should use the explicit
+/// environment or process context supplied to its callback; this query does
+/// not prove scheduler ownership and grants no runtime authority.
+#[doc(hidden)]
 #[inline]
 pub fn is_scheduler_thread() -> bool {
     RUSTLER_SCHEDULER_DEPTH.with(|depth| depth.get() != 0)
@@ -28,6 +33,10 @@ pub fn is_scheduler_thread() -> bool {
 /// The private guard restores the prior depth during ordinary return and stack
 /// unwinding. Its `Rc` marker keeps it `!Send`, so a context can never be
 /// entered on one thread and cleared on another.
+///
+/// Rustler compatibility seam. Only generated Rustler dispatch and its
+/// runtime adapter should install this marker; DREAM-native code should use
+/// the callback context it is passed.
 #[doc(hidden)]
 #[inline]
 pub fn with_scheduler_thread<R>(body: impl FnOnce() -> R) -> R {

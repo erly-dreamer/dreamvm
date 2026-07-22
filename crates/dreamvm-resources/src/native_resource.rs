@@ -5,6 +5,13 @@
 //! tombstone state. Typed and erased handles below therefore own the same
 //! immutable `Arc` allocation. The payload leaves that allocation only from
 //! its final `Drop`, after every kind of handle has gone away.
+//!
+//! # Rustler compatibility only
+//!
+//! Every public item in this module supports Rustler's `ResourceArc` contract.
+//! The module is public only because the shim and interpreter live in separate
+//! crates. DREAM-native code should use [`crate::Resource<T>`] and
+//! [`crate::ResourceRef`], which provide DREAM's canonical lifecycle.
 
 use std::any::TypeId;
 use std::marker::PhantomData;
@@ -72,7 +79,12 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
     }
 }
 
-/// Type mismatch between a linked resource lease and a requested Rust type.
+/// Type mismatch between a Rustler-compatible resource lease and a requested
+/// Rust type.
+///
+/// Compatibility-only result; DREAM-native resources use
+/// [`crate::ResourceError`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeResourceTypeMismatch {
     expected: TypeId,
@@ -115,6 +127,11 @@ impl std::error::Error for NativeResourceTypeMismatch {}
 /// Clones share stable allocation identity. [`Deref`] lends the resource as
 /// `&T` for as long as this handle is borrowed; synchronization for mutation is
 /// deliberately owned by `T` through ordinary Rust interior mutability.
+///
+/// Rustler compatibility handle. DREAM-native code should use
+/// [`crate::Resource<T>`], which has DREAM's explicit-close and owner-down
+/// lifecycle.
+#[doc(hidden)]
 pub struct NativeResourceArc<T: Send + Sync + 'static> {
     allocation: Arc<dyn ErasedNativeResourceAllocation>,
     _type: PhantomData<T>,
@@ -212,6 +229,10 @@ impl<T: Send + Sync + 'static> std::fmt::Debug for NativeResourceArc<T> {
 /// Dropping this handle only releases its `Arc`. It has no close operation and
 /// no tombstone state; the final typed or erased owner runs the payload's
 /// ordinary Rust [`Drop`] exactly once.
+///
+/// Rustler compatibility term owner. DREAM-native code should use
+/// [`crate::ResourceRef`].
+#[doc(hidden)]
 pub struct ErasedNativeResource {
     allocation: Arc<dyn ErasedNativeResourceAllocation>,
 }

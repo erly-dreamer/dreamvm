@@ -11,6 +11,13 @@
 //! authority pushes `None` when it must mask an active outer call. With no
 //! active authority the `None` path stays direct, avoiding TLS writes for
 //! ordinary native BIF traffic.
+//!
+//! # Rustler compatibility only
+//!
+//! Every public item in this module is interpreter/shim plumbing for Rustler
+//! resources. It is not an ambient VM API. DREAM-native code should pass
+//! [`crate::Resource<T>`], [`crate::ResourceRef`], or an explicit
+//! [`crate::ResourceOwner`] through its own call context.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -31,6 +38,9 @@ thread_local! {
 /// The module and set identify one committed code generation. `local_node` is
 /// cloned from the same VM's process table before the native body receives its
 /// mutable environment.
+/// Rustler compatibility capability; DREAM-native code should pass its
+/// resource or owner capability explicitly.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct LoadedResourceCallCapability {
     module: &'static str,
@@ -39,7 +49,11 @@ pub struct LoadedResourceCallCapability {
 }
 
 impl LoadedResourceCallCapability {
-    /// Build the capability resolved by the interpreter for an exact call.
+    /// Build the Rustler resource capability resolved by the interpreter for
+    /// an exact call.
+    ///
+    /// Compatibility-only constructor. Only interpreter dispatch should call
+    /// it; DREAM-native code should pass resource capabilities explicitly.
     pub fn new(module: &'static str, resources: Arc<NativeResourceSet>, local_node: Atom) -> Self {
         Self {
             module,
@@ -69,6 +83,9 @@ impl LoadedResourceCallCapability {
 /// Returning an owned clone prevents a `RefCell` borrow from crossing into
 /// native code or another lookup. A masking `None` frame is observed as no
 /// capability; the search never falls through to an older outer frame.
+/// Rustler compatibility seam; native code should use explicit resource
+/// handles rather than query thread-local authority.
+#[doc(hidden)]
 pub fn current_loaded_resource_call() -> Option<LoadedResourceCallCapability> {
     CALL_FRAMES.with(|stack| stack.borrow().last().and_then(Clone::clone))
 }
@@ -78,6 +95,9 @@ pub fn current_loaded_resource_call() -> Option<LoadedResourceCallCapability> {
 /// This is the old/current-generation hint for synchronous external-fun
 /// re-entry, not a general module resolver. It checks only the top frame, so an
 /// intervening call to another module cannot recover an older same-module set.
+/// Rustler compatibility seam; native code should use explicit resource
+/// handles rather than resolve a module generation from thread-local state.
+#[doc(hidden)]
 pub fn current_loaded_resource_generation(module: &str) -> Option<Arc<NativeResourceSet>> {
     CALL_FRAMES.with(|stack| {
         stack.borrow().last().and_then(|frame| {
@@ -94,6 +114,9 @@ pub fn current_loaded_resource_generation(module: &str) -> Option<Arc<NativeReso
 /// `None` masks an active outer capability. When the top frame already has no
 /// authority, no push/pop is necessary: that keeps unrelated ordinary native
 /// calls off the TLS mutation path while preserving the same observation.
+/// Rustler compatibility seam. Only interpreter dispatch should install this
+/// scope; DREAM-native code should pass capabilities explicitly.
+#[doc(hidden)]
 pub fn with_loaded_resource_call<R>(
     frame: Option<LoadedResourceCallCapability>,
     body: impl FnOnce() -> R,

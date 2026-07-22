@@ -5,6 +5,16 @@
 //! load callback runs, and publish the resulting immutable set only when the
 //! owning code generation commits. It deliberately does not allocate resource
 //! values or install a process-global `TypeId` map.
+//!
+//! # Rustler compatibility only
+//!
+//! Every public item in this module is cross-crate plumbing for Rustler's
+//! resource registration and module-load protocol. It is public because proc
+//! macro output, the code server, and the interpreter live in separate crates;
+//! `#[doc(hidden)]` is not a security boundary. DREAM-native code should use
+//! [`crate::Resource<T>`] and [`crate::ResourceRef`] instead; native type
+//! registration and introspection use [`crate::NifResource`] and
+//! [`crate::ResourceTypeInfo`].
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -15,6 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 /// Real NIF libraries conventionally register a handful of types. 1,024 keeps
 /// accidental callback loops and generated inventories from creating an
 /// unbounded transaction while leaving several orders of magnitude of headroom.
+/// Rustler compatibility plumbing; native resources use [`crate::Resource<T>`].
 pub const MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION: usize = 1_024;
 
 /// Live scheduling capability available while a native load callback runs.
@@ -22,13 +33,19 @@ pub const MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION: usize = 1_024;
 /// Kept deliberately narrower than a general process environment: the linked
 /// callback may charge the caller through its compatibility facade, while the
 /// interpreter retains ownership of scheduling policy and process state.
+/// Rustler compatibility plumbing; DREAM-native callbacks receive their
+/// ordinary explicit environment or process context.
 pub trait NativeLoadTimeslice {
     /// Apply the facade's percentage contract and report whether the caller's
     /// live budget is exhausted.
     fn consume_timeslice(&mut self, percent: i32) -> bool;
 }
 
-/// Type-erased metadata for one linked native resource type.
+/// Type-erased metadata for one Rustler-compatible linked resource type.
+///
+/// Generated Rustler registration code uses this compatibility seam.
+/// DREAM-native code should use [`crate::Resource<T>`] and its ordinary Rust
+/// type identity instead.
 #[derive(Clone, Copy)]
 pub struct NativeResourceRegistration {
     get_type_id: fn() -> TypeId,
@@ -129,6 +146,9 @@ impl NativeResourceRegistration {
 ///
 /// The module and native implementation keys prevent another linked crate's
 /// declaration from leaking into this module's load transaction.
+/// This is generated Rustler compatibility plumbing; DREAM-native code should
+/// use [`crate::Resource<T>`] rather than submit this inventory row manually.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct NativeResourceDeclaration {
     /// BEAM module that owns the resource type.
@@ -141,7 +161,11 @@ pub struct NativeResourceDeclaration {
 
 inventory::collect!(NativeResourceDeclaration);
 
-/// A registration failure that aborts the current native load transaction.
+/// A Rustler resource-registration failure that aborts the current load
+/// transaction.
+///
+/// Compatibility-only result; DREAM-native resources use
+/// [`crate::ResourceError`] and [`crate::Resource<T>`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeResourceRegistrationError {
     /// Two registrations in one module generation selected the same name.
@@ -197,6 +221,11 @@ impl std::error::Error for NativeResourceRegistrationError {}
 /// token opaque lets a compatibility facade reject cross-VM resource terms
 /// without installing a global `TypeId` registry. Searchable entries retain
 /// their exact generation only weakly.
+/// Rustler compatibility plumbing. DREAM-native code should use
+/// [`crate::Resource<T>`] and [`crate::ResourceRef`]; native type registration
+/// and introspection use [`crate::NifResource`] and
+/// [`crate::ResourceTypeInfo`].
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct NativeResourceDomain {
     searchable: Mutex<HashMap<(&'static str, &'static str), Weak<NativeResourceSet>>>,
@@ -212,7 +241,12 @@ impl NativeResourceDomain {
     }
 }
 
-/// Operation requested while opening a linked native resource type.
+/// Operation requested while opening a Rustler-compatible linked resource
+/// type.
+///
+/// Compatibility-only protocol; DREAM-native code constructs
+/// [`crate::Resource<T>`] directly.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeResourceOpenMode {
     /// Create a new `(BEAM module, registered name)` type.
@@ -221,7 +255,12 @@ pub enum NativeResourceOpenMode {
     Takeover,
 }
 
-/// A committed resource set could not enter its VM's searchable type table.
+/// A committed Rustler-compatible resource set could not enter its VM's
+/// searchable type table.
+///
+/// Compatibility-only result; DREAM-native resources use
+/// [`crate::ResourceError`].
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeResourceOpenError {
     /// CREATE found a still-searchable type with the same module-local name.
@@ -262,6 +301,10 @@ impl std::error::Error for NativeResourceOpenError {}
 /// `Arc`. Resource allocations retain that `Arc` through
 /// [`NativeResourceTypeLease`], so purge can remove the callable generation
 /// without invalidating already-existing resource handles.
+///
+/// Rustler compatibility plumbing. DREAM-native code should use
+/// [`crate::Resource<T>`] and [`crate::ResourceRef`] instead.
+#[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct NativeResourceSet {
     by_name: HashMap<&'static str, NativeResourceRegistration>,
@@ -485,6 +528,10 @@ impl NativeResourceSet {
 /// does not retain executable module code; DREAM links native implementations
 /// statically, while the exact generation set remains sufficient to reject a
 /// term decoded through another generation.
+///
+/// Rustler compatibility identity. DREAM-native resources use
+/// [`crate::Resource<T>`] and [`crate::ResourceRef`].
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct NativeResourceTypeLease {
     owner: Arc<NativeResourceSet>,
@@ -530,7 +577,11 @@ impl std::fmt::Debug for NativeResourceTypeLease {
     }
 }
 
-/// Private staging area for one module-generation load attempt.
+/// Staging area for one Rustler module-generation load attempt.
+///
+/// Public only for the cross-crate load adapter. DREAM-native code should use
+/// [`crate::Resource<T>`] rather than run this compatibility transaction.
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct NativeResourceTransaction {
     module: &'static str,

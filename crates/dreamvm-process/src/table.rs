@@ -1499,6 +1499,11 @@ pub enum FastSend {
 /// [`ProcessTable::commit_nif_send`] exactly once. Cross-scheduler preparation
 /// owns a producer reservation, so target exit waits for commit (or drop)
 /// without exposing the payload before its trace.
+///
+/// Rustler compatibility seam. DREAM-native code should use
+/// [`ProcessTable::deliver_send`] for BEAM send semantics or the public native
+/// process messaging APIs.
+#[doc(hidden)]
 pub struct PreparedNifSend {
     target: ErlPid,
     route: PreparedNifSendRoute,
@@ -2452,6 +2457,9 @@ impl ProcessTable {
     }
 
     /// Join another empty table's VM-local pid identity domain.
+    ///
+    /// Rustler compatibility seam for retained `LocalPid` handles. Native code
+    /// should carry canonical pids and use ordinary process-table routing.
     #[doc(hidden)]
     pub fn share_local_pid_domain_with(&mut self, owner: &Self) {
         assert!(
@@ -2462,6 +2470,9 @@ impl ProcessTable {
     }
 
     /// Return the lightweight identity attached to Rustler local-pid handles.
+    ///
+    /// Rustler compatibility seam. Native code should carry canonical pids and
+    /// use ordinary process-table routing.
     #[doc(hidden)]
     pub fn local_pid_domain(&self) -> LocalPidDomain {
         self.local_pid_domain.clone()
@@ -3664,6 +3675,11 @@ impl ProcessTable {
     /// sibling target's exit cleanup behind the later commit, allowing the
     /// ordinary process-trace event to be emitted first without holding the
     /// producer mutex (the tracer may equal the receiver).
+    ///
+    /// Rustler compatibility seam. Native code should use
+    /// [`Self::deliver_send`] for BEAM send semantics or the public native
+    /// process messaging APIs.
+    #[doc(hidden)]
     pub fn prepare_nif_send(
         &mut self,
         caller: &ErlPid,
@@ -3722,6 +3738,11 @@ impl ProcessTable {
     /// tracers must use ordinary routed delivery and remain subject to closure.
     /// The later [`Self::commit_nif_send`] posts the single wake covering both
     /// staged entries.
+    ///
+    /// Rustler compatibility seam. Only the Rustler send adapter and tracing
+    /// plumbing should stage this event; native callers should use ordinary
+    /// send and trace paths.
+    #[doc(hidden)]
     pub fn stage_prepared_nif_send_trace(
         &self,
         prepared: &PreparedNifSend,
@@ -3743,6 +3764,11 @@ impl ProcessTable {
     /// This is infallible with respect to target liveness: resident ownership
     /// cannot change between prepare and commit on this scheduler thread, while
     /// the sibling reservation makes exit wait until its payload is staged.
+    ///
+    /// Rustler compatibility seam. Native code should use
+    /// [`Self::deliver_send`] for BEAM send semantics or the public native
+    /// process messaging APIs.
+    #[doc(hidden)]
     pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
         match prepared.route {
             PreparedNifSendRoute::Resident => {

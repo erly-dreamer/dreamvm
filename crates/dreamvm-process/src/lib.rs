@@ -103,6 +103,12 @@ pub use process_limit::{ProcessAdmissionHandle, ProcessAdmissionPermit};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
+/// Rustler `enif_send` prepare/trace/commit compatibility token.
+///
+/// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
+/// semantics or the public native-process messaging APIs.
+#[doc(hidden)]
+pub use table::PreparedNifSend;
 pub use table::{
     DistExitTarget, DistSendTarget, DistSpawnCleanupRegistry, DistSpawnCleanupState,
     DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput,
@@ -111,6 +117,6 @@ pub use table::{
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
     PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
-    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, PreparedNifSend,
-    ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessTable, RegName, SendError, SpawnLimitError,
 };

@@ -935,6 +935,12 @@ fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup
 /// consumed-prefix count, and selects either lookup-only atom/export checks or
 /// trusted atom admission with a flag. DREAM retains its defensive default
 /// depth and size limits for both forms.
+///
+/// Rustler compatibility seam. DREAM-native BIFs should accept typed
+/// `dreamvm-nif` arguments. Runtime code that owns ETF bytes should use
+/// [`dreamvm_etf::binary_to_term_with_opts`] or
+/// [`dreamvm_etf::binary_to_term_used_with_opts`]; BEAM code should call
+/// `erlang:binary_to_term/1,2`.
 #[doc(hidden)]
 pub fn decode_nif_external_term(
     data: &[u8],

@@ -576,6 +576,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         });
                     }
                     "__dreamvm_authoring" => {
+                        // Compatibility-only macro handshake. The Rustler shim's
+                        // `#[nif]` lowering emits this marker so metadata and
+                        // callback classification remain exact. It is
+                        // syntactically public only because proc-macro output
+                        // crosses crates; handwritten DREAM-native BIFs must
+                        // use plain `#[bif]` and must not claim this provenance.
                         if let Lit::Str(s) = lit
                             && s.value() == "rustler"
                         {
@@ -583,7 +589,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         } else {
                             return Err(syn::Error::new_spanned(
                                 lit,
-                                "__dreamvm_authoring is an internal marker and must be \"rustler\"",
+                                "__dreamvm_authoring is generated Rustler compatibility plumbing; \
+                                 DREAM-native code must omit it and use plain #[bif]",
                             ));
                         }
                     }

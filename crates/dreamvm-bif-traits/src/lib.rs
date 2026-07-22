@@ -21,6 +21,12 @@ mod introspection;
 mod kernel;
 mod native_spawn;
 pub mod pole;
+/// Rustler scheduler-context compatibility plumbing.
+///
+/// This module exists only to implement `rustler::thread::is_scheduler_thread`
+/// and is not a general scheduler-thread API. DREAM-native code should use its
+/// explicit [`EnvOps`] or process context instead.
+#[doc(hidden)]
 pub mod scheduler_thread;
 pub use env::{BifEnv, Env, Priority, RegisterError};
 pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
@@ -28,24 +34,38 @@ pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 
-/// Opaque identity shared by every process table in one VM.
+/// Opaque identity shared by every process table in one VM for retained
+/// Rustler `LocalPid` values.
 ///
 /// Rustler's `LocalPid` is an ERTS-owned handle, so two otherwise-identical
 /// local pid values from different in-process VMs cannot alias. DREAM carries
 /// this lightweight allocation identity alongside retained local pids to
 /// preserve that rule. Holding a clone retains no process table, registry, or
 /// other VM state.
+///
+/// This is a Rustler compatibility seam, not DREAM's canonical pid API.
+/// DREAM-native code should carry [`Pid`] values and use [`EnvOps::send`] or a
+/// native process handle, rather than construct or compare this token.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct LocalPidDomain(Arc<()>);
 
 impl LocalPidDomain {
-    /// Create the identity for one independently constructed VM.
+    /// Create the Rustler-local-pid identity for one independently constructed
+    /// VM.
+    ///
+    /// Compatibility-only constructor. DREAM-native code should carry
+    /// canonical [`Pid`] values rather than mint this token.
     #[doc(hidden)]
     pub fn new() -> Self {
         Self(Arc::new(()))
     }
 
-    /// Whether two capabilities belong to the same VM.
+    /// Whether two retained Rustler local-pid capabilities belong to the same
+    /// VM.
+    ///
+    /// Compatibility-only query. DREAM-native process routing validates
+    /// canonical [`Pid`] values through its owning runtime.
     #[doc(hidden)]
     pub fn same_vm(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -200,12 +220,19 @@ pub trait ExportLookup: Send + Sync {
     }
 }
 
-/// Narrow VM-owned decoder used by Rustler's `Env::binary_to_term` methods.
+/// Narrow VM-owned decoder used only by Rustler's `Env::binary_to_term`
+/// methods.
 ///
 /// The implementation owns atom admission and active-code lookup. It exposes
 /// neither a process identity nor the general C NIF environment surface, so
 /// the same capability can be passed to a module-load callback without
 /// fabricating a caller.
+///
+/// This is Rustler compatibility plumbing, not a preferred DREAM-native codec
+/// API. Native BIFs should accept typed arguments through `dreamvm-nif`.
+/// Runtime code that genuinely owns ETF bytes should use the option-aware
+/// decoders in `dreamvm-etf`; BEAM code should call
+/// `erlang:binary_to_term/1,2`.
 #[doc(hidden)]
 pub trait NifExternalTermDecoder {
     /// Decode one version-prefixed ETF term and report the exact input prefix
@@ -215,11 +242,15 @@ pub trait NifExternalTermDecoder {
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)>;
 }
 
-/// Narrow VM-owned reference allocator for Rustler callback environments.
+/// Narrow VM-owned reference allocator used only by Rustler callback
+/// environments.
 ///
 /// Reference identity belongs to the VM, not to a calling process. Keeping
 /// this capability separate from [`EnvOps`] lets a module-load callback mint a
 /// term without fabricating process authority or gaining atom-table access.
+///
+/// This is Rustler compatibility plumbing, not a preferred DREAM-native API.
+/// Native BIFs should mint references through [`EnvOps::make_ref`].
 #[doc(hidden)]
 pub trait NifReferenceMint {
     /// Mint one reference in the VM's canonical reference space.
@@ -338,6 +369,12 @@ pub trait BifProcess {
     ///
     /// Stubs have no VM state and return `None`; the interpreter supplies the
     /// exact Rustler/ERTS NIF decoder for live normal calls.
+    ///
+    /// Rustler compatibility seam. DREAM-native BIFs should use typed
+    /// `dreamvm-nif` arguments. Runtime code that owns ETF bytes should use the
+    /// option-aware decoders in `dreamvm-etf`; BEAM code should use
+    /// `erlang:binary_to_term/1,2`.
+    #[doc(hidden)]
     fn decode_nif_external_term(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -351,6 +388,10 @@ pub trait BifProcess {
     ///
     /// A stub cannot fabricate this identity: retained `LocalPid` values use
     /// it to reject cross-VM encoding and delivery.
+    ///
+    /// Rustler compatibility seam. DREAM-native code should carry canonical
+    /// [`Pid`] values and use [`EnvOps::send`] or a native process handle.
+    #[doc(hidden)]
     fn local_pid_domain(&mut self, _ctx: &mut Self::Ctx<'_>) -> LocalPidDomain {
         unimplemented!("BifProcess::local_pid_domain has no VM identity on a stub process")
     }
@@ -361,6 +402,11 @@ pub trait BifProcess {
     /// whether delivery actually won the target-exit race. It also rejects an
     /// exiting caller and carries the `am_undefined` sequence token used by
     /// ERTS's null-message-environment branch. Default false for stubs.
+    ///
+    /// Rustler compatibility seam. DREAM-native BIFs should use [`Env::send`]
+    /// for BEAM `!` semantics or an explicit native process handle for host
+    /// messaging.
+    #[doc(hidden)]
     fn nif_send(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid, _msg: Term) -> bool {
         false
     }

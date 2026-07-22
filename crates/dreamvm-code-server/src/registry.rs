@@ -309,6 +309,10 @@ enum ModuleNifLoadTarget {
 /// The token is non-`Clone` and scoped to its code server, exact generation,
 /// and monotonic attempt. A callback runs without the registry lock; this token
 /// prevents a late result from publishing into a replacement generation.
+///
+/// Rustler compatibility seam. DREAM-native extensions are assembled through
+/// basename-keyed interception and do not begin module-keyed NIF loads.
+#[doc(hidden)]
 #[must_use = "a begun module NIF load remains in-flight until finalized"]
 pub struct ModuleNifLoadAttempt {
     module: Atom,
@@ -435,6 +439,9 @@ pub enum RollbackResult {
 ///
 /// The code server returns typed lifecycle state and leaves construction of
 /// OTP-shaped terms to the interpreter boundary.
+/// DREAM-native extensions use basename-keyed interception instead of this
+/// compatibility result.
+#[doc(hidden)]
 pub enum ModuleNifLoadResult {
     /// The calling module has no module-keyed interception declaration.
     NotIntercepted,
@@ -492,6 +499,10 @@ impl PartialEq for ModuleNifLoadResult {
 impl Eq for ModuleNifLoadResult {}
 
 /// A module NIF load could not publish its exact generation state.
+///
+/// Rustler compatibility seam for module-keyed `init!` load emulation.
+/// DREAM-native extensions use basename-keyed interception.
+#[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ModuleNifFinalizeError {
     /// The attempt no longer owns the generation slot it began against.
@@ -1053,6 +1064,10 @@ impl CodeServer {
     /// DREAM uses `DreamModule` object identity for the same purpose. The
     /// immutable registration inventory only declares availability; this
     /// per-code-server state records whether one VM loaded it.
+    ///
+    /// Rustler compatibility seam. DREAM-native extensions should use the
+    /// basename-keyed interception and ordinary code-loading path.
+    #[doc(hidden)]
     pub fn begin_module_nif_load(&mut self, caller: &DreamModule) -> ModuleNifLoadResult {
         use crate::nif_interception::{module_has_owned_native_surface, module_interception};
 
@@ -1156,6 +1171,10 @@ impl CodeServer {
     /// `false`, or panic) and clears only this attempt's staging marker. A
     /// successful set becomes immutable generation-owned state. Any intervening
     /// abort, replacement, or retry makes the token stale and publishes nothing.
+    ///
+    /// Rustler compatibility seam. Only the interpreter's Rustler load adapter
+    /// should finalize this token; native extensions use ordinary assembly.
+    #[doc(hidden)]
     pub fn finalize_module_nif_load(
         &mut self,
         attempt: ModuleNifLoadAttempt,
@@ -1237,6 +1256,10 @@ impl CodeServer {
     /// elsewhere cannot borrow the current generation's native state. The
     /// returned `Arc` is also the generation lease retained by future resource
     /// allocations after delete/purge removes the code-server binding.
+    ///
+    /// Rustler compatibility seam. DREAM-native resources should carry
+    /// `dreamvm_resources::Resource<T>` or `ResourceRef` explicitly rather
+    /// than resolve a module-keyed generation.
     #[doc(hidden)]
     pub fn module_nif_resources(
         &self,
@@ -1256,6 +1279,9 @@ impl CodeServer {
     /// transaction committed. `None` means the module has no linked
     /// interception and therefore does not need this additional readiness
     /// authority.
+    ///
+    /// Rustler compatibility seam. DREAM-native extensions use basename-keyed
+    /// interception and ordinary module readiness.
     #[doc(hidden)]
     pub fn module_nif_interception_ready(&self, module: &Atom) -> Option<bool> {
         crate::nif_interception::module_interception(module.as_str())?;
@@ -1268,6 +1294,8 @@ impl CodeServer {
     /// Number of native resource types committed for an exact owned generation.
     ///
     /// Returns `None` for an unregistered, foreign, or in-flight generation.
+    /// This is Rustler compatibility introspection; DREAM-native resources use
+    /// their explicit resource handles and registries.
     #[doc(hidden)]
     pub fn module_nif_resource_count(&self, module: &DreamModule) -> Option<usize> {
         match self.module_nif_binding(module)? {

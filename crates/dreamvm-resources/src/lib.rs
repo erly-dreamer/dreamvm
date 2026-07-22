@@ -96,6 +96,10 @@ pub use dist_inbox::{
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
 pub use error::ResourceError;
+/// Rustler loaded-resource call compatibility plumbing.
+///
+/// DREAM-native code should pass [`Resource<T>`], [`ResourceRef`], or
+/// [`ResourceOwner`] explicitly instead of consulting ambient call state.
 #[doc(hidden)]
 pub use loaded_resource_call::{
     LoadedResourceCallCapability, current_loaded_resource_call, current_loaded_resource_generation,
@@ -106,6 +110,11 @@ pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,
     truncate_panic_message,
 };
+/// Rustler module-load and resource-registration compatibility plumbing.
+///
+/// DREAM-native code should construct [`Resource<T>`] and [`ResourceRef`];
+/// native type registration and introspection use [`NifResource`] and
+/// [`ResourceTypeInfo`].
 #[doc(hidden)]
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeLoadTimeslice, NativeResourceDeclaration,
@@ -113,6 +122,10 @@ pub use native_registration::{
     NativeResourceRegistration, NativeResourceRegistrationError, NativeResourceSet,
     NativeResourceTransaction, NativeResourceTypeLease,
 };
+/// Rustler `ResourceArc` compatibility handles.
+///
+/// DREAM-native code should use [`Resource<T>`] and [`ResourceRef`], whose
+/// lifecycle is the canonical DREAM resource contract.
 #[doc(hidden)]
 pub use native_resource::{ErasedNativeResource, NativeResourceArc, NativeResourceTypeMismatch};
 #[doc(hidden)]

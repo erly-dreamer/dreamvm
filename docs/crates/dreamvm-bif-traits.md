@@ -86,12 +86,19 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     const COST_MULTIPLIER_DENOMINATOR: u32;
 }
 
+#[doc(hidden)]
 pub mod scheduler_thread {
+    #[doc(hidden)]
     pub fn is_scheduler_thread() -> bool;
     #[doc(hidden)]
     pub fn with_scheduler_thread<R>(body: impl FnOnce() -> R) -> R;
 }
 ```
+
+The entire `scheduler_thread` module is hidden Rustler compatibility plumbing,
+not an application-facing scheduler API. DREAM-native callbacks use their
+explicit `EnvOps` or process context instead of querying or installing this
+thread-local marker.
 
 `ExportLookup` is the per-Scheduler view of the loaded-module export
 table that `erlang:function_exported/3` queries, and (via the
