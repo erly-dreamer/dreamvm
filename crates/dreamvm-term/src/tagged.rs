@@ -93,6 +93,11 @@ use smallvec::SmallVec;
 /// (`ReprOwned::Tuple`) boundary stays `Vec<Term>` and converts at the edge.
 pub type TupleElems = SmallVec<[Term; 4]>;
 
+/// Inline graph-destruction frontier. Most term shapes need only a handful of
+/// pending children, and cons cells are dismantled one at a time so proper
+/// lists retain only the current head and tail here.
+type DropWorklist = SmallVec<[Term; 8]>;
+
 // ---------------------------------------------------------------------------
 // Tag constants (define once).
 // ---------------------------------------------------------------------------
@@ -958,29 +963,56 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 
 thread_local! {
     /// The active graph-destruction worklist on this thread, or null outside a
-    /// root `Term::drop`. The pointed-to `Vec` is owned by that root's stack
+    /// root `Term::drop`. The pointed-to worklist is owned by that root's stack
     /// frame. A raw pointer makes this TLS destructor-free: a term held by some
     /// other thread-local may safely begin dropping during TLS teardown without
     /// depending on the destruction order of two TLS values.
-    static DROP_WORKLIST: std::cell::Cell<*mut Vec<Term>> =
+    static DROP_WORKLIST: std::cell::Cell<*mut DropWorklist> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
+
+    #[cfg(test)]
+    static DROP_FRONTIER_MAX: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 /// Restores the preceding thread-local worklist pointer before the root-owned
-/// `Vec` drops, including while unwinding from an inner resource destructor.
+/// worklist drops, including while unwinding from an inner resource destructor.
 struct DropWorkGuard {
-    installed: *mut Vec<Term>,
-    previous: *mut Vec<Term>,
+    installed: *mut DropWorklist,
+    previous: *mut DropWorklist,
 }
 
 impl DropWorkGuard {
-    fn install(worklist: &mut Vec<Term>) -> Self {
+    fn install(worklist: &mut DropWorklist) -> Self {
         let installed = std::ptr::from_mut(worklist);
         let previous = DROP_WORKLIST.with(|slot| slot.replace(installed));
         Self {
             installed,
             previous,
         }
+    }
+}
+
+#[inline]
+fn push_drop_term(worklist: &mut DropWorklist, term: Term) {
+    worklist.push(term);
+    #[cfg(test)]
+    DROP_FRONTIER_MAX.with(|peak| {
+        if let Some(previous) = peak.get() {
+            peak.set(Some(previous.max(worklist.len())));
+        }
+    });
+}
+
+#[inline]
+fn queue_drop_child(worklist: &mut DropWorklist, term: Term) {
+    if is_heap_word(term.raw_word()) {
+        push_drop_term(worklist, term);
+    } else {
+        // The child was moved out of its parent, but immediates own no payload
+        // and need no worklist entry or `Drop` call.
+        let _ = term.into_raw_forget();
     }
 }
 
@@ -1017,10 +1049,10 @@ pub(crate) fn drop_word(w: u64) {
             false
         } else {
             // SAFETY: the non-null pointer was installed by the active root's
-            // `DropWorkGuard` and names its live, exclusively thread-owned Vec.
-            // The root never holds a Vec borrow across `drop_one_word`, which is
-            // the only operation that can re-enter here.
-            unsafe { &mut *worklist }.push(Term::from_raw_word(w));
+            // `DropWorkGuard` and names its live, exclusively thread-owned
+            // worklist. The root never borrows it across `drop_one_word`, which
+            // is the only operation that can re-enter here.
+            push_drop_term(unsafe { &mut *worklist }, Term::from_raw_word(w));
             true
         }
     });
@@ -1028,11 +1060,17 @@ pub(crate) fn drop_word(w: u64) {
         return;
     }
 
-    let mut pending = Vec::new();
+    let mut pending = DropWorklist::new();
     let _guard = DropWorkGuard::install(&mut pending);
     let mut current = w;
     loop {
-        drop_one_word(current);
+        if let DropStep::Cons { head, tail } = drop_one_word(current) {
+            // LIFO: retain the tail, then destroy the head before advancing the
+            // spine. This keeps a proper list's frontier bounded even when every
+            // head is boxed or is itself an iolist.
+            queue_drop_child(&mut pending, tail);
+            queue_drop_child(&mut pending, head);
+        }
         let Some(term) = pending.pop() else {
             break;
         };
@@ -1040,9 +1078,15 @@ pub(crate) fn drop_word(w: u64) {
     }
 }
 
-/// Destroy one heap word. Child `Term` fields reached by generated drop glue
-/// re-enter [`drop_word`] and are therefore appended to the active worklist.
-fn drop_one_word(w: u64) {
+enum DropStep {
+    Done,
+    Cons { head: Term, tail: Term },
+}
+
+/// Destroy one pending word. Immediates no-op; child `Term` fields reached by
+/// generated drop glue re-enter [`drop_word`] and are therefore appended to the
+/// active worklist.
+fn drop_one_word(w: u64) -> DropStep {
     match w & TAG_MASK {
         TAG_BOXED => {
             // SAFETY: a `0b000` word here is a live boxed allocation; THIS owning
@@ -1050,58 +1094,42 @@ fn drop_one_word(w: u64) {
             // the payload (flip OFF: the sole `Box`; flip ON: at strong-count
             // zero, decrementing the `Arc` otherwise -- 9.11).
             unsafe { boxed_drop(w) };
+            DropStep::Done
         }
         // C4 copying-collector flip (C2 component 2, design section 9.3.2): an
         // unflagged process-arena cons still needs no per-Term release here; its
         // Region owns the cell and reclaims it in bulk. A flagged off-heap cons instead
-        // owns one atomic reference and must release it. Walk unique tails
-        // iteratively so dropping a long detached list does not recurse through
-        // `Arc<ConsCell>` destructors.
+        // owns one atomic reference and must release it. Dismantle at most one
+        // cell so the root worklist controls head-first traversal and frontier
+        // size.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         TAG_CONS => {
-            let mut cur = w;
-            while cur & TAG_MASK == TAG_CONS && cons_is_shared(cur) {
-                // SAFETY: the shared flag proves this word came from the Arc
-                // fallback, and this `Term` owns one strong reference.
-                let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(cur) as *const ConsCell) };
-                match std::sync::Arc::try_unwrap(cell) {
-                    Ok(cell) => {
-                        drop(cell.head);
-                        cur = cell.tail.into_raw_forget();
-                    }
-                    Err(cell) => {
-                        // Another root owns the complete suffix. Release this
-                        // reference and leave its interior intact.
-                        drop(cell);
-                        return;
-                    }
+            debug_assert!(cons_is_shared(w));
+            // SAFETY: the shared flag proves this word came from the Arc
+            // fallback, and this `Term` owns one strong reference.
+            let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(w) as *const ConsCell) };
+            match std::sync::Arc::try_unwrap(cell) {
+                Ok(cell) => DropStep::Cons {
+                    head: cell.head,
+                    tail: cell.tail,
+                },
+                Err(cell) => {
+                    // Another root owns the complete suffix. Release exactly
+                    // this reference and leave its interior intact.
+                    drop(cell);
+                    DropStep::Done
                 }
-            }
-            // Arena-owned cons suffixes are bulk-owned and need no drop. A
-            // non-cons terminal still owns any boxed payload it names.
-            if cur & TAG_MASK != TAG_CONS {
-                drop_word(cur);
             }
         }
         #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         TAG_CONS => {
-            // Iterative spine walk. Each step takes ownership of one cons cell,
-            // drops its head (element nesting is shallow for real iolists), and
-            // continues into the tail's raw word -- forgetting the tail `Term`
-            // so its own `Drop` does not double-free the word we now own.
-            let mut cur = w;
-            while cur & TAG_MASK == TAG_CONS {
-                // SAFETY: `cur` is a live cons word (loop invariant: only set
-                // from `w` or a prior cons cell's tail word, each consumed
-                // once); `cons_take` frees this cell exactly once.
-                let (head, tail) = unsafe { cons_take(cur) };
-                drop(head);
-                let next = tail.into_raw_forget();
-                cur = next;
-            }
-            drop_word(cur); // terminal: Nil / improper boxed / immediate
+            // SAFETY: `w` is one live cons word consumed exactly once;
+            // `cons_take` frees this cell exactly once and transfers both child
+            // ownerships to the root worklist.
+            let (head, tail) = unsafe { cons_take(w) };
+            DropStep::Cons { head, tail }
         }
-        _ => unreachable!("drop_one_word receives only boxed or cons words"),
+        _ => DropStep::Done,
     }
 }
 
@@ -1899,6 +1927,27 @@ mod tests {
                 term = Term::cons(term, Term::nil());
             }
             drop(term);
+        });
+    }
+
+    #[test]
+    fn boxed_head_proper_list_uses_a_bounded_inline_drop_frontier() {
+        run_on_small_stack("boxed-head-list-drop", || {
+            let mut list = Term::nil();
+            for value in 0..DEEP_DROP_DEPTH {
+                let head = Term::tuple(vec![Term::int(value as i64)]);
+                list = Term::cons(head, list);
+            }
+
+            DROP_FRONTIER_MAX.with(|peak| peak.set(Some(0)));
+            drop(list);
+            let peak = DROP_FRONTIER_MAX.with(|peak| peak.replace(None).unwrap());
+
+            // Every cons step retains its tail and processes its boxed head
+            // first. The next spine cell is not dismantled until that head is
+            // gone, so this 100k-cell list never spills the eight-term inline
+            // worklist (and, more strongly, never retains more than two terms).
+            assert_eq!(peak, 2);
         });
     }
 
