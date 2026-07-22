@@ -956,10 +956,67 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 // Drop / Clone bodies (the safe facade `term.rs` calls).
 // ---------------------------------------------------------------------------
 
-/// The `Drop` body for a `Term` word. Immediates no-op; boxed frees its single
-/// payload; cons walks the spine ITERATIVELY (mirrors the pre-N3 iterative
-/// drop) so a million-element list does not blow the stack.
+thread_local! {
+    /// Heap terms whose `Drop` was reached while another term graph is already
+    /// being destroyed on this thread. Rust's generated field drop for a tuple,
+    /// map, fun environment, HAMT entry, or native record calls `Term::drop`
+    /// recursively. Deferring that child into the active worklist turns the
+    /// recursion into an iterative graph walk without teaching the tagged
+    /// kernel how to dismantle every container implementation.
+    static DROP_PENDING: std::cell::RefCell<Vec<Term>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+    static DROP_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the thread-local drop state even if an inner resource destructor
+/// panics. Any terms already transferred into the worklist remain owned and are
+/// dropped after the active marker is cleared.
+struct DropWorkGuard;
+
+impl Drop for DropWorkGuard {
+    fn drop(&mut self) {
+        DROP_ACTIVE.with(|active| active.set(false));
+        let pending = DROP_PENDING.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            (!pending.is_empty()).then(|| std::mem::take(&mut *pending))
+        });
+        drop(pending);
+    }
+}
+
+/// The `Drop` body for a `Term` word. Immediates no-op. The first heap term on
+/// a thread establishes an iterative destruction worklist; re-entrant child
+/// drops transfer their ownership into that list and return. This bounds Rust
+/// stack use for arbitrary nesting through boxed payloads as well as cons heads.
 pub(crate) fn drop_word(w: u64) {
+    if w & TAG_MASK != TAG_BOXED && w & TAG_MASK != TAG_CONS {
+        return;
+    }
+
+    if DROP_ACTIVE.with(|active| active.get()) {
+        // `Term::drop` will return without touching the word again, so this new
+        // wrapper takes over the one heap ownership represented by `w`.
+        DROP_PENDING.with(|pending| pending.borrow_mut().push(Term::from_raw_word(w)));
+        return;
+    }
+
+    DROP_ACTIVE.with(|active| active.set(true));
+    let _guard = DropWorkGuard;
+    let mut current = w;
+    loop {
+        drop_one_word(current);
+        let next = DROP_PENDING.with(|pending| pending.borrow_mut().pop());
+        let Some(term) = next else {
+            break;
+        };
+        current = term.into_raw_forget();
+    }
+}
+
+/// Destroy one heap word. Child `Term` fields reached by generated drop glue
+/// re-enter [`drop_word`] and are therefore appended to the active worklist.
+fn drop_one_word(w: u64) {
     match w & TAG_MASK {
         TAG_BOXED => {
             // SAFETY: a `0b000` word here is a live boxed allocation; THIS owning
@@ -1018,7 +1075,7 @@ pub(crate) fn drop_word(w: u64) {
             }
             drop_word(cur); // terminal: Nil / improper boxed / immediate
         }
-        _ => {} // immediate (small / nil / non_value): no owned heap, no-op
+        _ => unreachable!("drop_one_word receives only boxed or cons words"),
     }
 }
 
@@ -1680,6 +1737,115 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEEP_DROP_DEPTH: usize = 100_000;
+
+    fn run_on_small_stack(name: &str, f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(256 * 1024)
+            .spawn(f)
+            .expect("spawn deep-drop test thread")
+            .join()
+            .expect("deep-drop test thread must not panic");
+    }
+
+    fn test_atom(name: &str) -> crate::AtomIndex {
+        crate::AtomIndex::pack(name.parse().expect("valid atom"), 0, 0)
+    }
+
+    fn wrapping_fun(value: Term) -> Term {
+        Term::fun(crate::FunClosure {
+            module: test_atom("deep_drop"),
+            function: test_atom("wrapper"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![value],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: crate::FunKind::Local,
+            creator: None,
+        })
+    }
+
+    fn deeply_mixed_boxed_term(depth: usize) -> Term {
+        let field = test_atom("value");
+        let mut term = Term::int(0);
+        for level in 0..depth {
+            term = match level % 5 {
+                0 => Term::tuple(vec![term]),
+                1 => Term::map_from_pairs(vec![(Term::int(0), term)]),
+                2 => wrapping_fun(term),
+                3 => Term::native_record(crate::NativeRecord {
+                    module: test_atom("deep_drop"),
+                    name: test_atom("wrapper"),
+                    is_exported: false,
+                    fields: vec![(field.clone(), term)],
+                }),
+                4 => Term::hamt_map(std::iter::once((Term::int(0), term)).collect()),
+                _ => unreachable!(),
+            };
+        }
+        term
+    }
+
+    #[test]
+    fn drops_one_hundred_thousand_nested_unary_tuples_on_a_small_stack() {
+        run_on_small_stack("deep-unary-tuple-drop", || {
+            let mut term = Term::int(0);
+            for _ in 0..DEEP_DROP_DEPTH {
+                term = Term::tuple(vec![term]);
+            }
+            drop(term);
+        });
+    }
+
+    #[test]
+    fn drops_one_hundred_thousand_nested_list_heads_on_a_small_stack() {
+        run_on_small_stack("deep-list-head-drop", || {
+            let mut term = Term::int(0);
+            for _ in 0..DEEP_DROP_DEPTH {
+                term = Term::cons(term, Term::nil());
+            }
+            drop(term);
+        });
+    }
+
+    #[test]
+    fn drops_deeply_mixed_boxed_payloads_on_a_small_stack() {
+        run_on_small_stack("deep-mixed-boxed-drop", || {
+            drop(deeply_mixed_boxed_term(DEEP_DROP_DEPTH));
+        });
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn final_rc_owner_drops_a_deep_graph_but_an_earlier_owner_does_not() {
+        let term = deeply_mixed_boxed_term(10_000);
+        assert!(!boxed_is_atomic(term.raw_word()));
+        let survivor = term.clone();
+        assert_eq!(boxed_strong_count(term.raw_word()), 2);
+
+        drop(term);
+        assert!(survivor.is_map());
+        assert_eq!(boxed_strong_count(survivor.raw_word()), 1);
+        drop(survivor);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn final_arc_owner_drops_a_deep_graph_but_an_earlier_owner_does_not() {
+        let term = with_shared_boxes(|| deeply_mixed_boxed_term(10_000));
+        assert!(boxed_is_atomic(term.raw_word()));
+        let survivor = term.clone();
+        assert_eq!(boxed_strong_count(term.raw_word()), 2);
+
+        drop(term);
+        assert!(survivor.is_map());
+        assert_eq!(boxed_strong_count(survivor.raw_word()), 1);
+        drop(survivor);
+    }
 
     /// `Boxed` is allocated (as `Arc<Boxed>` / `Box<Boxed>`) for EVERY boxed
     /// term -- atom, float, small tuple, map node, binary -- so its size is the

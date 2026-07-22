@@ -108,6 +108,13 @@ performs the destination-aware copy corresponding to OTP's `copy_struct`: it
 rebuilds process-owned structure in the destination while retaining immutable
 off-heap sharing where that is safe.
 
+Final-owner destruction is stack-safe across the complete term graph, not only
+along a proper list tail. Nested cons heads, tuples, flat and HAMT maps, fun
+environments, and native-record fields are drained through an iterative
+thread-local worklist. Under `unsafe-arena`, dropping a non-final `Rc` or `Arc`
+owner still only releases that reference; interior destruction begins exactly
+once, when the final owner goes away.
+
 Use `OffHeapTerm::detach()` when a value must outlive its source process or be
 stored outside a process GC root. Its private field ensures construction goes
 through the detach operation. `Arena::off_heap()` and `with_shared_boxes()` are

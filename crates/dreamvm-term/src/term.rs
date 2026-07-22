@@ -1946,8 +1946,8 @@ impl Term {
     }
 }
 
-/// Manual `Drop` for [`Term`] that walks long `Repr::Cons` spines
-/// iteratively rather than recursively.
+/// Manual `Drop` for [`Term`] that destroys arbitrarily deep term graphs with
+/// bounded Rust stack use.
 ///
 /// The auto-derived `Drop` on `Repr::Cons(Box<(Term, Term)>)` recurses
 /// on the boxed tail: a list of N elements would unwind N nested Drop
@@ -1955,24 +1955,16 @@ impl Term {
 /// default 8MB stack on cleanup. The same valid-input crash class is
 /// what `resilience.md` rules out ("no VM crashes on valid input").
 ///
-/// This impl branches on the cons case and walks the spine in a loop,
-/// dropping each head normally (head depth is typically shallow in
-/// real iolists / charlists) and threading the tail through a single
-/// stack frame. Every other shape falls through to the compiler-
-/// generated field drops with no overhead beyond the discriminant
-/// check.
-///
-/// Note: `Repr::Tuple` and `Repr::Map` are `Vec`-bounded so their
-/// drops are already iterative inside `Vec::drop`. The risk there is
-/// pathological *nesting depth*, not length. If a real program
-/// surfaces it, mirror this pattern; today, `Cons` is the only
-/// observed cliff.
+/// The tagged kernel still walks ordinary cons tails directly. When generated
+/// field drop reaches a nested `Term` in a cons head, tuple, map, fun
+/// environment, HAMT entry, or native record, a thread-local destruction
+/// worklist defers that child instead of recursing. Reference-counted arena
+/// payloads keep the same rule: a non-final `Rc`/`Arc` owner only decrements its
+/// count; the final owner feeds its interior terms into the active worklist.
 impl Drop for Term {
     fn drop(&mut self) {
-        // Delegate to the tagged kernel: immediates no-op, boxed frees its
-        // single payload, and a cons spine is walked ITERATIVELY (the
-        // `mem::forget` ownership dance) so a million-element list does not
-        // overflow the stack. See `tagged::drop_word`.
+        // Delegate to the tagged kernel: immediates no-op and heap graphs are
+        // destroyed through its iterative per-thread worklist.
         tagged::drop_word(self.0);
     }
 }
