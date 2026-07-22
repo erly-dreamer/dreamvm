@@ -1104,7 +1104,9 @@ fn drop_one_word(w: u64) -> DropStep {
         // size.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         TAG_CONS => {
-            debug_assert!(cons_is_shared(w));
+            if !cons_is_shared(w) {
+                return DropStep::Done;
+            }
             // SAFETY: the shared flag proves this word came from the Arc
             // fallback, and this `Term` owns one strong reference.
             let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(w) as *const ConsCell) };
@@ -1949,6 +1951,33 @@ mod tests {
             // worklist (and, more strongly, never retains more than two terms).
             assert_eq!(peak, 2);
         });
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn shared_cons_drop_ignores_an_arena_owned_child() {
+        use crate::arena_kernel::Region;
+
+        let mut region = Box::new(Region::new());
+        let owner = crate::arena::ArenaOwner::new();
+        // SAFETY: `region` outlives the guard and the arena-owned term built
+        // while it is installed.
+        let arena = unsafe {
+            crate::arena::enter_current_arena((&raw mut *region) as *mut (), &owner, usize::MAX)
+        };
+        let arena_child = Term::cons(Term::int(1), Term::nil());
+        assert!(!cons_is_shared(arena_child.raw_word()));
+        assert_eq!(region.len(), 1);
+        drop(arena);
+
+        // Outside a process arena, this outer cell uses the shared Arc
+        // fallback. Its final drop moves `arena_child` into the iterative drop
+        // worklist; that unflagged child belongs to `region`, not to an Arc.
+        let shared_outer = Term::cons(arena_child, Term::nil());
+        assert!(cons_is_shared(shared_outer.raw_word()));
+        drop(shared_outer);
+
+        region.bulk_reclaim();
     }
 
     #[test]
