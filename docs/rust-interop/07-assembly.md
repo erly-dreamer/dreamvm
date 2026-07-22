@@ -69,8 +69,7 @@ different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
 An OTP or Elixir runtime also carries a deterministic BootImage beside its
-finalized OTP archive. It is a transparent internal startup accelerator: think
-of it as optional precomputed module preparation
+finalized OTP archive. Think of it as optional precomputed module preparation
 for the small, fixed set that OTP itself names in `no_dot_erlang.script`; DREAM
 does not maintain a separate module list. Generated and ejected projects copy
 the exact archive and image together, so rebuilding them does not repeat this
@@ -81,9 +80,17 @@ consults the image only when the winner is its exact paired embedded archive.
 A missing, corrupt, stale, or incompatible image records a diagnostic and
 loads the same raw BEAM bytes instead. Filesystem paths, `.ez` files, escripts,
 and explicit byte loading remain on the ordinary raw path. This preserves raw
-BEAM as the correctness source; the project does not claim a startup
-improvement until enabled and disabled modes have been measured in the same
-executable.
+BEAM as the correctness source.
+
+The same-executable comparison is now measured, and the current image path is
+slower overall even though it avoids most raw parsing and lowering. It also
+uses more instructions and resident memory. Treat it as an internal artifact
+workflow whose activation is being removed or redesigned, not as a reason to
+choose DREAM or expect faster startup. The bounded archive change that stores
+only OTP's boot-selected BEAM entries did improve startup, but is not the
+default until its separate adoption change lands. See the
+[measurement record](../perf/runs/boot-image-cold-start-2026-07-22.md) for the
+exact workload and trade-off.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application

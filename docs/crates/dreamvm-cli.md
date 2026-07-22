@@ -166,7 +166,10 @@ profile carries no image. Ordinary code-path selection remains authoritative,
 and only the exact embedded OTP archive winner may use the image. Structural,
 schema, release, archive, module, or symbolic-binding rejection is inspectable
 and returns to the same raw BEAM bytes before live mutation. No startup
-improvement is claimed before comparative measurement. `dreamvm-boot-image`
+improvement is claimed: the retained quiet-host comparison found current image
+activation slower than the same executable without attachment, with more
+instructions and peak RSS. Do not extend or describe it as an accelerator;
+the automatic carrying path awaits removal or redesign. `dreamvm-boot-image`
 owns the envelope and the code server owns exact-source admission and fallback.
 
 The maintainer cold-start rig compares that optional image with the same

@@ -88,12 +88,20 @@ figures above and are pending root-cause.
 
 - `scripts/perf-spawn-rss.sh` measured about 4.0 KiB of resident memory per
   process, compared with about 2.4 KiB on OTP.
-- `scripts/perf-cold-start.sh` measured daemon kernel boot between roughly 80
-  and 122 ms depending on host load. Empty VM construction was about 0.3 ms;
-  most of the measured time was OTP kernel bytecode boot.
+- The current quiet-host
+  [OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md)
+  measured the historical synthetic kernel row at 105.69-106.04 ms, still above
+  its `<100 ms` bar. The public integrated boundary is separate.
+- Storing the exact 202 BEAM entries selected by OTP's no-dot boot script
+  improved the primary embedded CLI median by 3.25% and integrated boot by
+  8.00%, for a 2,028,592-byte larger archive. It is a measured candidate; the
+  current default remains all-Deflated pending a minimal adoption change.
+- Current BootImage activation regressed the same-binary primary row by 3.50%
+  to 3.58%, added 17.13% to 18.78% instructions, and raised peak RSS by 10.89%
+  to 11.46%. Do not describe it as an accelerator or extend it on this design.
 
-Both figures are host-sensitive. Re-measure on a quiet host before using them
-for capacity or latency planning.
+Startup and process-memory figures remain host-sensitive. The closeout uses a
+warm page cache and is not a first-access or public latency guarantee.
 
 ## Scheduler scaling
 

@@ -44,13 +44,16 @@ first row justify reopening. See the
 
 ### Boot performance — active
 
-Complete the first exact-source OTP BootImage workflow. Persisted function-head
-`nif_start` markers now rebind against the assembled VM without preserving
-producer-side native coverage. The CLI build now generates the fixed no-dot OTP
-boot set from the finalized embedded ZIP. Next carry it through OTP and Elixir
-runtime profiles, preserve typed same-source raw fallback, and measure
-image-enabled and image-disabled startup in the same executable. See the
-[boot performance plan](../plans/boot-performance.md).
+The exact-source OTP BootImage workflow, typed raw fallback, runtime-profile
+carriage, and same-executable counterfactual are complete. Quiet-host evidence
+rejects current image activation: it makes the central process row 3.50% to
+3.58% slower and increases instructions and RSS. The bounded 202-entry Stored
+archive candidate improves the primary embedded CLI row by 3.25% and integrated
+boot by 8.00%, but remains all-Deflated by default until a separate minimal
+adoption change lands. Next adopt that measured candidate, remove or retire the
+losing automatic image path, and keep the historical `<100 ms` row open. See
+the [boot performance plan](../plans/boot-performance.md) and
+[quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
 ### Build-time AOT — paused after the artifact-plan seam
 

@@ -640,8 +640,10 @@ flake means the isolation is incomplete.
 
 ## v0.9 and pre-1.0 work
 
-- **Pre-lowered boot images.** Continue the exact finalized-archive generation,
-  runtime carrying, differential, and measurement work in the
+- **Boot startup follow-through.** The quiet-host comparison supports the exact
+  202-entry Stored archive candidate and rejects current automatic BootImage
+  activation. Adopt the archive candidate separately, then remove or redesign
+  the losing image path as sequenced in the
   [boot performance plan](../plans/boot-performance.md). ADR 0039 and the crate
   scopes remain the artifact and admission authorities.
 - **Build-time AOT.** The symbol-graph prerequisite is complete and the program

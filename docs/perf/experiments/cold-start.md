@@ -3,8 +3,8 @@
 - **Lever**: reduce `kernel_boot_to_ready` (daemon, no app), currently straddling
   the <100ms bar.
 - **Branch**: `perf/cold-start`
-- **Status**: on-the-bar (straddling); hybrid archive candidate is instrumented
-  but has no quiet-host verdict.
+- **Status**: quiet-host archive and BootImage verdict recorded; the historical
+  row remains above its bar.
 
 ## Current state
 
@@ -15,6 +15,16 @@ process or daemon boot: it runs a synthetic disk-backed `BootScript` containing
 the application controller, logger, and `application:ensure_all_started(kernel)`
 through `BootExecutor`. Scheduler construction is untimed batched setup. The
 process wall row separately exercises the CLI's named `no_dot_erlang.boot` path.
+
+The current-tree quiet-host closeout is
+[OTP boot archive and BootImage closeout](../runs/boot-image-cold-start-2026-07-22.md).
+On that host the historical row measured 105.69-106.04 ms, so the bar remains
+open. The exact 202-entry Stored candidate improved the primary embedded CLI
+median by 3.25% and integrated boot by 8.00%, at a 2,028,592-byte archive cost.
+It is a measured implementation target, not yet the default. Current BootImage
+activation made the same-binary primary row 3.50% to 3.58% slower and increased
+instructions and peak RSS, so it must not be extended or presented as an
+accelerator.
 
 The embedded-OTP central-directory re-parse that made archive boot much slower
 than disk is fixed. The maintained rig now keeps the historical bar boundary
@@ -212,9 +222,9 @@ The module load pipeline is the primary boot-specific target. The maintained
 rows first establish its disk/archive share, then support two bounded changes:
 
 1. **Stored boot entries A/B.** The bounded hybrid candidate and comparable
-   provenance are implemented. Measure its binary-size and inflate-time
-   trade-off against the same archive-backed row on a representative quiet
-   host. Do not change the default format without that evidence.
+   provenance are implemented and measured. The quiet-host result supports a
+   separate minimal default-change slice. Do not widen the exact script-derived
+   set without new size and latency evidence.
 2. **Canonical pre-lowered `BootImage`.** Build a deterministic image of the
    pinned boot module set, keyed by exact BEAM identity and compiler/runtime
    compatibility, so startup can skip repeated disassembly and lowering while
@@ -257,11 +267,13 @@ changing OTP's load order.
 - **(S, complete)** exact embedded measurement: matched public disk/archive
   boot rows, isolated bundle construction, explicit process rows, and canonical
   provenance.
-- **(S/M, instrumented; verdict pending)** stored critical-path boot entries:
-  bounded archive-format A/B against `embedded_otp_boot_to_ready`, including
-  compressed-size evidence. The default remains all-Deflated.
-- **(M/L)** canonical pre-lowered `BootImage`: deterministic build artifact,
-  validation and fallback contract, then integrated startup measurement.
+- **(S/M, measured; adoption pending)** stored critical-path boot entries:
+  the bounded archive-format A/B improves the integrated and process rows; the
+  default remains all-Deflated until the separate adoption change.
+- **(M/L, measured negative)** canonical pre-lowered `BootImage`: the artifact,
+  validation, fallback, and integration work is complete, but current
+  activation regresses the primary row, instructions, and RSS. Reject extension
+  and resolve or retire the automatic carrying path.
 
 ## Attribution target
 

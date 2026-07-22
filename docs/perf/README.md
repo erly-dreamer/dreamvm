@@ -49,7 +49,8 @@ The cold-start rig likewise alternates each primary BootImage enabled/disabled
 wall pair AB/BA and retains the ordered observations, medians, robust spread,
 and Criterion intervals. Its optional perf/resource aggregates corroborate
 attribution; they are not a substitute for the retained wall-clock noise
-evidence.
+evidence. The current quiet-host archive and image decision is
+[OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md).
 The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 records a bounded future use of deterministic AOT artifacts for offline
 inspection; AOT itself remains paused and unavailable.

@@ -5,9 +5,12 @@
 OTP and Elixir runtime profiles carry an optional deterministic BootImage for
 the fixed OTP no-dot boot set. The image skips proven representation work only
 when it exactly matches the selected embedded archive and current VM binding;
-otherwise the same raw BEAM source remains authoritative. A same-binary
-counterfactual establishes whether the feature improves startup enough to keep
-or extend.
+otherwise the same raw BEAM source remains authoritative. The quiet-host
+same-binary counterfactual is now complete: current image activation regresses
+the central startup path and must not be extended or described as an
+accelerator. The bounded 202-entry Stored archive policy is the measured
+implementation target, but remains a candidate until a separate minimal
+default-change slice lands.
 
 ADR 0039 owns the artifact and admission contract. The
 [BootImage scope](../crates/dreamvm-boot-image.md),
@@ -19,9 +22,12 @@ details.
 
 Checked items are prerequisites already on main. The deterministic CLI producer,
 generated-project carrying path, runtime activation, same-executable disable
-seam, and shared per-module admission timing now exist. The remaining decision
-is evidence: the workflow makes no startup-performance claim until the existing
-cold-start report records the counterfactual on a quiet host.
+seam, and shared per-module admission timing now exist. The
+[quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md) records
+the decision evidence. Remaining work is implementation rather than another
+exploratory mechanism: adopt the measured archive candidate separately, remove
+the default image-activation cost or retire its carrying path, and keep the
+historical `<100 ms` row open.
 
 ### B0 — trustworthy startup evidence
 
@@ -31,8 +37,13 @@ cold-start report records the counterfactual on a quiet host.
   including the OTP-only production Criterion path.
 - [x] Correct the public mental model: archive registration is eager, while
   ordinary module parsing and loading remain demand-driven.
-- [ ] Rebaseline on a quiet host after the active boot slices land, with
+- [x] Rebaseline on a quiet host after the active boot slices land, with
   repeatable raw observations rather than a shipping-performance claim.
+  The retained schema-v4 reports include ten ordered AB/BA observations per
+  side, confidence intervals, counter repeat variability, resources, sizes,
+  exact subject identities, the worktree-clean guard, and host/CPU provenance.
+  The narrative measurement record separately documents the process/load
+  quiescence snapshots.
 - [x] Add per-stage timing and committed-generation counts where they can
   explain a decision without materially perturbing the path being measured.
   Conditional production trace points distinguish resolution, embedded-entry
@@ -53,8 +64,14 @@ cold-start report records the counterfactual on a quiet host.
   extracted bytes for generated and configured archives;
   `dream_build_runtime_profiles` pins profile carriage; and
   `boot_image_admission` pins typed corruption and same-source fallback.
-- [ ] Measure artifact size, page faults, peak RSS, and boot impact before
+- [x] Measure artifact size, page faults, peak RSS, and boot impact before
   widening the stored-entry set.
+  The 202-entry candidate improves the primary embedded CLI median by 3.25%
+  and integrated boot by 8.00% for 2,028,592 additional archive bytes. Do not
+  widen the set without new evidence.
+- [ ] Adopt the exact 202-entry Stored policy as the default in a separate
+  minimal implementation change, then validate the ordinary generated-runtime
+  path against this evidence. The current default remains all-Deflated.
 
 ### B2 — relocatable BootImage substrate
 
@@ -106,7 +123,7 @@ cold-start report records the counterfactual on a quiet host.
   collections remain aggregate corroboration; repeat variability emitted by
   perf is retained. `REQUIRE_CLEAN=1` and recorded CPU affinity/governor
   provenance support closeout without obstructing exploratory runs; the
-  quiet-host evidence run remains.
+  quiet-host evidence is recorded in the 2026-07-22 closeout.
 - [x] Add paired same-binary short-tooling wall rows for a tiny Erlang escript,
   an Elixir evaluation, and a dependency-free warmed Gleam run. Keep language
   work outside the hardware-counter/resource collector unless the net result
@@ -128,11 +145,20 @@ cold-start report records the counterfactual on a quiet host.
   accepted-image admission suites cover fallback, shadowing, caps, generations,
   and live NIF rebinding; and the scheduler suite runs a real accepted-image
   `on_load` fixture before publication.
-- [ ] Quiet-host evidence compares enabled and disabled modes in the same binary
+- [x] Quiet-host evidence compares enabled and disabled modes in the same binary
   before any shipping-default or public performance claim.
-- [x] User-facing assembly documentation explains the optional accelerator,
-  lack of an enablement switch, transparent fallback, and continued raw-BEAM
-  correctness path without making an unmeasured performance claim.
+  Image activation is 3.50% to 3.58% slower on the primary process row,
+  retires 17.13% to 18.78% more instructions, and raises peak RSS by 10.89% to
+  11.46%; reject activation and extension on this implementation.
+- [x] User-facing assembly documentation explains the optional artifact,
+  lack of an enablement switch, transparent fallback, continued raw-BEAM
+  correctness path, and measured negative performance result.
+- [ ] Remove the current automatic image-activation cost or retire the carrying
+  path, and update user-facing documentation so no inactive or losing path is
+  called an accelerator.
+- [ ] Bring the historical synthetic kernel row below its `<100 ms` bar. The
+  quiet-host closeout measured 105.69-106.04 ms; this row is not interchangeable
+  with the integrated archive decision boundary.
 
 ## Deferred extensions
 

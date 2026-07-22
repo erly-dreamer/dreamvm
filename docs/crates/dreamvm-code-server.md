@@ -201,10 +201,12 @@ assembly and release lifecycle around these primitives.
 
 ADR 0039 assigns this crate the admission boundary for a BootImage
 paired with an exact embedded archive. Ordinary code-path resolution must
-select the archive entry first; the image is an accelerator for that exact
-source, not another path entry or a module-name-precedence table. Filesystem,
-`.ez`, escript, explicit byte-loading, and path mutation behavior therefore
-remain unchanged.
+select the archive entry first; the image participates only as an optimization
+candidate for that exact source, not as another path entry or a
+module-name-precedence table. Current measurement rejects its activation as a
+net startup accelerator.
+Filesystem, `.ez`, escript, explicit byte-loading, and path mutation behavior
+therefore remain unchanged.
 
 Before atom admission, the code server validates the envelope, exact
 archive and raw BEAM identities, module metadata, symbolic payload, and
@@ -233,7 +235,10 @@ must not be added together. Preparation records `accepted`,
 `raw_fallback`, or `not_considered`. Publication counts committed code-server
 generations, not scheduler directives or transient preparation. These
 conditional maintainer events let cold-start reports attribute the load path
-without adding default-on timing to ordinary execution.
+without adding default-on timing to ordinary execution. The 2026-07-22
+quiet-host closeout shows that the current accepted-image path removes most raw
+parse/lower work but does not recover total attachment and admission cost; it
+must not be described as a startup accelerator.
 
 `RuntimeBundle` carries the optional OTP image independently from its required
 raw archive and attaches it after registering archive handles, without changing
@@ -244,9 +249,10 @@ so the exact selected raw entry remains usable; the public programmatic
 optional attachment for same-executable maintainer diagnostics; its profile,
 raw archives, and application payloads remain unchanged. The CLI producer and
 generated-project assembly verify and copy the exact archive/image pair for OTP
-and Elixir profiles, while the minimal profile carries neither. This is a
-supported transparent accelerator workflow, not an image-only runtime or a
-startup-performance claim.
+and Elixir profiles, while the minimal profile carries neither. This remains a
+correctness-tested artifact workflow, not an image-only runtime, a user-facing
+control, or a startup-performance claim. Its current automatic activation is a
+measured regression and awaits removal or redesign.
 
 ## Boot and release artifacts
 

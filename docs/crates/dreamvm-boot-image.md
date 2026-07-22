@@ -1,11 +1,14 @@
 # dreamvm-boot-image
 
 Status: implemented envelope, deterministic CLI producer and carrying path,
-and exact-source code-server admission with raw fallback. Comparative startup
-measurement remains.
+exact-source code-server admission with raw fallback, and quiet-host
+same-binary measurement. Current activation regresses startup and is not an
+accelerator; extension is rejected pending removal or redesign of its default
+runtime cost.
 
-The remaining differential evidence and measurement sequence is tracked in the
-[boot performance plan](../plans/boot-performance.md).
+The decision and remaining implementation sequence are tracked in the
+[boot performance plan](../plans/boot-performance.md) and
+[quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -188,12 +191,18 @@ otherwise leaving the marker plain; producer coverage is not preserved.
 
 ## Performance budget
 
-The artifact exists to reduce cold-start representation work. Parsing and
+The artifact was designed to reduce cold-start representation work. Parsing and
 lookup must be linear in bounded envelope metadata and the selected module
 payload; module demand must not decode unrelated payloads or intern unrelated
 atoms. No compression, eager whole-image decode, or checksum policy becomes a
 shipping default without measuring boot-to-ready, artifact and executable
 size, hashing time, page faults, and RSS against the raw embedded path.
+
+The 2026-07-22 quiet-host comparison found that activation made the primary
+process row 3.50% to 3.58% slower, retired 17.13% to 18.78% more instructions,
+and raised peak RSS by 10.89% to 11.46%. Although accepted modules skip most
+raw parse/lower work, total attachment and admission cost exceeds that saving.
+Do not extend the image set or make a performance claim from the current path.
 
 ## Test strategy
 
@@ -212,7 +221,9 @@ size, hashing time, page faults, and RSS against the raw embedded path.
   parity, `on_load`, reload/delete/purge, stacktrace, closure, and boot-order
   behavior.
 - Integration measurement uses the existing matched disk and embedded
-  boot-to-ready lanes. A public performance claim requires a quiet-host record.
+  boot-to-ready lanes. The retained quiet-host record rejects current
+  activation; a future redesign requires a new same-binary comparison before
+  any public performance claim.
 
 ## Runtime stance
 

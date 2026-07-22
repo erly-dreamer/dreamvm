@@ -229,12 +229,16 @@ the first runtime slice.
 Steps 1-5 and fixed embedded-runtime activation are implemented. OTP and Elixir
 profiles carry and attach the exact sibling image automatically, configured
 archive/image mismatches fail assembly, and pre-mutation rejection retains
-typed same-source raw fallback. Step 6's comparative measurement remains before
-any startup-performance claim or extension beyond the fixed OTP boot set.
+typed same-source raw fallback. Step 6's
+[quiet-host comparison](../perf/runs/boot-image-cold-start-2026-07-22.md) is
+complete and rejects current activation: it regresses the central same-binary
+startup row, instructions, and RSS. No startup-performance claim or extension
+beyond the fixed OTP boot set follows from this implementation; the automatic
+path awaits removal or redesign.
 
 ## Deferred policy and optimization
 
-The following remain deferred until the initial format and measurements exist:
+The following remain deferred after the initial format's negative measurement:
 
 - application sidecars and disk or process-global caches;
 - compression, chunking, memory mapping, zero-copy views, literal deduplication,
