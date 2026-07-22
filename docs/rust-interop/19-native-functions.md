@@ -856,16 +856,24 @@ not select a C ABI. Rustler's `allocator` feature is intentionally unavailable
 because it installs an ERTS-backed global allocator. Keep Rust's allocator or
 use a DREAM-native ownership design instead.
 
-One checked binary helper remains representation-partial.
-`Binary::make_subbinary` returns the right bytes and `badarg` bounds behavior,
-but DREAM currently copies the selected bytes. On stock ERTS a sufficiently
-large, non-heap-copied subbinary can retain its large parent, so
-`binary:referenced_byte_size/1` reports
-the parent's allocation; DREAM reports the selected length. Use the helper
-when ordinary NIF code only consumes the returned bytes; that path is portable.
-Code relying on retained-backing size or its memory-accounting consequences is
-not exact yet and should keep stock/DREAM coverage. Offset-sharing ordinary
-binaries are tracked as runtime work rather than hidden by the shim.
+`Binary::make_subbinary` returns a checked view into the source binary. Offset
+and length are relative to the current view, so taking a subbinary of a
+subbinary works as expected; integer overflow or a range past the end returns
+`badarg`. The returned term roots its storage for the call and may be returned
+even when the source handle is no longer used.
+
+Backing retention follows OTP. A range of at most 64 bytes is copied into a
+small binary, so `binary:referenced_byte_size/1` reports the range length. A
+larger range retains the original shared allocation, and the same BIF reports
+that allocation's size. This can be useful for cheap parsing, but a long-lived
+100-byte view can also keep a multi-megabyte input alive. On the BEAM side,
+call `binary:copy/1` when releasing that parent matters more than avoiding one
+copy. DREAM and stock Rustler check the `0/1/64/65/128` boundary and nested
+views from the same Rust source. The same check includes a whole-byte input at
+bit offset one: Rustler still sees a binary, and a large returned view retains
+the original root even though its byte slice must be presented in aligned
+canonical storage. The unsafe unchecked helper remains unavailable; use the
+checked method.
 
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion

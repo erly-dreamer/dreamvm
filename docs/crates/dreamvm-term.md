@@ -46,6 +46,17 @@ Callers construct terms with methods such as `Term::int`, `Term::atom`,
 `Term::tuple`, and `Term::cons`, then inspect them through `view()` or the
 typed accessors.
 
+Whole-byte binaries keep their backing window private. `as_binary()` and the
+`ReprView` projections expose only value bytes; even `ReprViewMut::Binary` is a
+read-only slice because binaries and their offsets are immutable. Use
+`Term::binary_subrange` for a checked view. It copies values through OTP's
+64-byte on-heap threshold and shares larger backing allocations;
+`binary_referenced_byte_size` reports the retained allocation without exposing
+its owner or offset. A large whole-byte value beginning at an unaligned bit
+offset keeps canonical byte storage plus the original retained root; small
+values release that root. Clone, destination copy, matching, ETF, comparison,
+and hashing preserve the window while continuing to observe only its value.
+
 Small integers in `[-2^60, 2^60 - 1]`, atoms, nil, and the non-value sentinel
 are immediate words. Integers outside the immediate range become bignums.
 Atoms carry an index into the process-wide immutable atom registry; their

@@ -15,11 +15,12 @@
 //! base (`erl_bits.c:401`). A whole-byte-length result becomes a
 //! `Repr::Binary`, even when its source view begins at an unaligned offset.
 //!
-//! The base bytes are shared via `Arc<[u8]>` so a match context and any
-//! sub-binaries it spawns alias the original storage without copying -- no
-//! `unsafe`, no per-field clone of the underlying bytes. A context can also be
-//! seeded *from* a sub-byte bitstring (re-matching a `BitBinary` tail) via
-//! [`BinaryMatchContext::from_bitstring`].
+//! The base bytes are shared via `Arc<[u8]>` so a match context and aligned
+//! sub-binaries alias storage without per-field copies. A large whole-byte
+//! value repacked from an unaligned offset keeps a second `Arc` to its original
+//! root; later large extractions propagate that owner while reading canonical
+//! bytes. A context can also be seeded *from* a sub-byte bitstring (re-matching
+//! a `BitBinary` tail) via [`BinaryMatchContext::from_bitstring`].
 
 use std::sync::Arc;
 
@@ -86,6 +87,10 @@ impl FieldFlags {
 pub struct BinaryMatchContext {
     /// The base bytes, shared with the source binary and any sub-binaries.
     base: Arc<[u8]>,
+    /// Original root retained by a large whole-byte value repacked from an
+    /// unaligned bit offset. Value reads use `base`; larger extracted binaries
+    /// propagate this owner for `binary:referenced_byte_size/1` parity.
+    retained_root: Option<Arc<[u8]>>,
     /// Current bit offset into `base` (BEAM's `sb->start`).
     bit_pos: usize,
     /// Absolute end position (BEAM's `sb->end`). For a whole binary this is
@@ -155,8 +160,36 @@ impl BinaryMatchContext {
         let bit_end = bytes.len() * 8;
         BinaryMatchContext {
             base: bytes,
+            retained_root: None,
             bit_pos: 0,
             bit_end,
+        }
+    }
+
+    /// Build a match context over a byte-aligned window of shared backing.
+    ///
+    /// This is the whole-byte analogue of [`Self::from_bitstring`]. It keeps a
+    /// large sub-binary's backing rooted while starting the cursor at the
+    /// sub-binary's offset rather than copying or exposing that offset.
+    pub(crate) fn from_byte_window(
+        bytes: Arc<[u8]>,
+        byte_offset: usize,
+        byte_len: usize,
+        retained_root: Option<Arc<[u8]>>,
+    ) -> Self {
+        let bit_pos = byte_offset
+            .checked_mul(8)
+            .expect("validated binary byte offset must fit a bit position");
+        let bit_len = byte_len
+            .checked_mul(8)
+            .expect("validated binary byte length must fit a bit length");
+        BinaryMatchContext {
+            base: bytes,
+            retained_root,
+            bit_pos,
+            bit_end: bit_pos
+                .checked_add(bit_len)
+                .expect("validated binary match window must not overflow"),
         }
     }
 
@@ -176,6 +209,7 @@ impl BinaryMatchContext {
         let bit_end = bit_pos + source.bit_len() as usize;
         BinaryMatchContext {
             base: Arc::clone(source.data()),
+            retained_root: None,
             bit_pos,
             bit_end,
         }
@@ -917,14 +951,21 @@ impl BinaryMatchContext {
     ///
     /// The `Arc` base is cloned (refcount-only) so the result aliases the same
     /// storage without copying. [`Term::bitstring`] then demotes a byte-aligned
-    /// whole-byte view to the binary fast path, currently copying that slice,
-    /// and keeps a genuine sub-byte view as a bit binary.
+    /// whole-byte view to a binary, copying through OTP's 64-byte small-binary
+    /// threshold and retaining a larger shared window. A genuine sub-byte view
+    /// stays a bit binary.
     ///
     /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) building an
     /// `ErlSubBits` with `start = self.bit_pos`, `end = start + num_bits` over
     /// the same backing `BinRef`.
     fn slice_bits(&self, start_bit: usize, num_bits: usize) -> Term {
-        Term::bitstring(Arc::clone(&self.base), start_bit as u64, num_bits as u64)
+        Term::try_bitstring_with_retained_root(
+            Arc::clone(&self.base),
+            start_bit as u64,
+            num_bits as u64,
+            self.retained_root.clone(),
+        )
+        .expect("binary match slice must remain within its validated backing")
     }
 }
 

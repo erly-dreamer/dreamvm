@@ -105,9 +105,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   bytes as a new binary term for `to_term`, `From<Binary> for Term`, and
   encoding, matching Rustler 0.37.4. It dereferences to `[u8]` and supports the safe
   conversion, ownership, equality, hash, and borrow helpers. Checked subbinary
-  content/bounds are supported, but backing retention is representation-partial:
-  DREAM copies the slice, so `binary:referenced_byte_size/1` reports the slice
-  length rather than ERTS's retained parent allocation size.
+  content, bounds, rooting, and backing retention are supported: ranges up to
+  64 bytes copy into small storage while larger ranges retain their root
+  allocation, including whole-byte inputs that begin at an unaligned bit
+  offset, matching OTP's observable `binary:referenced_byte_size/1` behavior.
+  The unsafe unchecked helper remains absent.
 - `OwnedBinary` -- an owned mutable BEAM binary with the safe Rustler
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
@@ -359,12 +361,6 @@ proof, not a forced mapping):
   ETF decoding in ordinary and initialization environments. Dirty
   term-producing operations and VM-local ETF identities remain itemized
   separately.
-- Offset-sharing ordinary binaries. `Binary::make_subbinary` has exact content,
-  bounds, and error behavior, but copies today. The ported-NIF representation
-  probe pins stock `{128, 1048576, 128}` versus DREAM `{128, 128, 128}` for
-  `{byte_size(Sub), referenced_byte_size(Sub),
-  referenced_byte_size(binary:copy(Sub))}`. The B-2 backlog item owns the
-  shared-window representation and its cross-runtime coverage.
 - Resource callbacks and extended ownership. Registration, ordinary-call
   `ResourceArc` allocation, stable magic-reference encoding, owned/borrowed
   codecs, exact generation/type rejection, and ordinary final `Drop` are

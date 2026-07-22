@@ -41,6 +41,15 @@ fn assert_golden(term: &Term, expected: &[u8], label: &str) {
     );
 }
 
+fn one_bit_prefixed(bytes: &[u8]) -> Arc<[u8]> {
+    let mut packed = vec![0_u8; bytes.len() + 1];
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        packed[index] |= byte >> 1;
+        packed[index + 1] |= byte << 7;
+    }
+    packed.into()
+}
+
 // ---------------------------------------------------------------------------
 // Floats: negative zero, subnormals, inf/NaN rejection.
 //
@@ -305,6 +314,34 @@ fn byte_aligned_8bit_is_binary_ext() {
     let b = Term::binary(vec![255u8]);
     // OTP 29.0.1: term_to_binary(<<255>>) = <<131,109,0,0,0,1,255>>
     assert_golden(&b, &[131, 109, 0, 0, 0, 1, 255], "binary_255");
+}
+
+#[test]
+fn large_subbinary_encodes_only_its_value_window() {
+    let parent = Term::binary((0..=255).collect());
+    let subbinary = parent.binary_subrange(80, 100).expect("valid subrange");
+    let owned = Term::binary((80..180).collect());
+
+    assert_eq!(subbinary, owned);
+    assert_eq!(subbinary.binary_referenced_byte_size(), Some(256));
+    assert_eq!(
+        term_to_binary(&subbinary).expect("subbinary encodes"),
+        term_to_binary(&owned).expect("owned binary encodes")
+    );
+}
+
+#[test]
+fn unaligned_large_binary_encodes_only_its_canonical_value() {
+    let value: Vec<u8> = (0..200).collect();
+    let retained = Term::bitstring(one_bit_prefixed(&value), 1, 200 * 8);
+    let owned = Term::binary(value);
+
+    assert_eq!(retained, owned);
+    assert_eq!(retained.binary_referenced_byte_size(), Some(201));
+    assert_eq!(
+        term_to_binary(&retained).expect("retained binary encodes"),
+        term_to_binary(&owned).expect("owned binary encodes")
+    );
 }
 
 // ---------------------------------------------------------------------------

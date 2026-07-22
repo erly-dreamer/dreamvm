@@ -45,6 +45,7 @@ use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 
+use crate::binary_data::{BinaryData, ON_HEAP_BINARY_LIMIT};
 use crate::bit_binary::{self, BitBinary};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
@@ -1213,13 +1214,13 @@ impl Term {
 
     /// Construct a binary `Term` from owned bytes.
     ///
-    /// Used by binary pattern matching (`bs_get_tail`, fixed-size `binary`
-    /// segments) to materialise extracted sub-binaries.
+    /// Used for fresh owned byte values. Binary pattern matching and checked
+    /// subranges retain shared windows when OTP would use refcounted backing.
     #[inline]
     pub fn binary(bytes: Vec<u8>) -> Term {
         // arc B: `Vec<u8>` -> `Arc<[u8]>` (one copy at construction, where the
         // bytes already arrive owned); every subsequent op shares the `Arc`.
-        Term::from_boxed(Boxed::Binary(bytes.into()))
+        Term::from_boxed(Boxed::Binary(BinaryData::from_vec(bytes)))
     }
 
     /// Construct a bitstring `Term` from a bit-granular view.
@@ -1234,8 +1235,9 @@ impl Term {
     /// A value whose bit length is divisible by eight is a BEAM binary,
     /// regardless of its offset into the backing storage. Aligned views can
     /// reuse or slice the backing bytes directly; unaligned views are repacked
-    /// into an offset-zero binary. Only a value with a partial final byte uses
-    /// `Repr::BitBinary`.
+    /// into offset-zero value bytes while retaining the original root above
+    /// OTP's 64-byte small-binary threshold. Only a value with a partial final
+    /// byte uses `Repr::BitBinary`.
     ///
     /// This keeps `Eq`, `Ord`, `Hash`, and `is_binary/1` independent of the
     /// hidden storage layout. See
@@ -1261,6 +1263,22 @@ impl Term {
         bit_offset: u64,
         bit_len: u64,
     ) -> Result<Term, crate::BitstringBoundsError> {
+        Self::try_bitstring_with_retained_root(data, bit_offset, bit_len, None)
+    }
+
+    /// Construct a bitstring while carrying the original root of an earlier
+    /// unaligned whole-byte repack.
+    ///
+    /// Match contexts use this private path so a subsequent whole-byte field
+    /// larger than OTP's small-binary threshold keeps the same original
+    /// allocation. Partial-byte values still use `BitBinary`; their separate
+    /// retained-root parity work remains outside this whole-byte representation.
+    pub(crate) fn try_bitstring_with_retained_root(
+        data: Arc<[u8]>,
+        bit_offset: u64,
+        bit_len: u64,
+        retained_root: Option<Arc<[u8]>>,
+    ) -> Result<Term, crate::BitstringBoundsError> {
         // u128 avoids overflow in both the requested end and backing bit size.
         let requested_end = u128::from(bit_offset) + u128::from(bit_len);
         let available_bits = (data.len() as u128) * 8;
@@ -1273,17 +1291,22 @@ impl Term {
         }
 
         if bit_len.is_multiple_of(8) {
-            let bytes: Arc<[u8]> = if bit_offset.is_multiple_of(8) {
+            let bytes = if bit_offset.is_multiple_of(8) {
                 let start = (bit_offset / 8) as usize;
-                let end = start + (bit_len / 8) as usize;
-                if start == 0 && end == data.len() {
-                    data
-                } else {
-                    Arc::from(&data[start..end])
-                }
+                let end = start
+                    .checked_add((bit_len / 8) as usize)
+                    .expect("validated byte-aligned bitstring range must not overflow");
+                BinaryData::from_arc_range_with_retained(data, start, end - start, retained_root)
             } else {
+                let byte_len = (bit_len / 8) as usize;
+                let retained_root = (byte_len > ON_HEAP_BINARY_LIMIT)
+                    .then(|| retained_root.unwrap_or_else(|| Arc::clone(&data)));
                 let view = BitBinary::new(data, bit_offset, bit_len);
-                Arc::from(view.to_canonical_bytes().0)
+                let canonical = view.to_canonical_bytes().0;
+                match retained_root {
+                    Some(root) => BinaryData::from_repacked(canonical, root),
+                    None => BinaryData::from_vec(canonical),
+                }
             };
             Ok(Term::from_boxed(Boxed::Binary(bytes)))
         } else {
@@ -1364,13 +1387,47 @@ impl Term {
         }
     }
 
-    /// Clone this binary's shared byte backing without copying its contents.
+    /// Start a binary match context over this binary's exact value window.
     ///
-    /// Returns `None` for a partial-byte bitstring or non-binary term. This is
-    /// used to seed a match context while retaining the source bytes.
+    /// Large sub-binaries retain their shared root and offset. Returns `None`
+    /// for a partial-byte bitstring or non-binary term.
     #[inline]
-    pub fn as_binary_arc(&self) -> Option<Arc<[u8]>> {
-        tagged::binary_arc(self.raw_word())
+    pub fn binary_match_context(&self) -> Option<BinaryMatchContext> {
+        let binary = tagged::binary_data(self)?;
+        let (backing, byte_offset, byte_len, retained_root) = binary.match_parts();
+        Some(BinaryMatchContext::from_byte_window(
+            backing,
+            byte_offset,
+            byte_len,
+            retained_root,
+        ))
+    }
+
+    /// Return a checked byte subrange as another BEAM binary.
+    ///
+    /// The range is relative to this binary value, including when it is
+    /// already a sub-binary. Values up to 64 bytes are copied, matching OTP's
+    /// on-heap binary threshold. Larger values retain the original shared
+    /// allocation, which is observable through
+    /// [`binary_referenced_byte_size`](Self::binary_referenced_byte_size).
+    /// Returns `None` for a non-binary, integer overflow, or an out-of-bounds
+    /// range. There is deliberately no unchecked counterpart.
+    #[inline]
+    pub fn binary_subrange(&self, offset: usize, length: usize) -> Option<Term> {
+        let binary = tagged::binary_data(self)?;
+        binary
+            .subrange(offset, length)
+            .map(|binary| Term::from_boxed(Boxed::Binary(binary)))
+    }
+
+    /// Return the number of bytes retained by this binary's backing storage.
+    ///
+    /// This is equal to the value's byte length for an ordinary or small
+    /// on-heap-style binary. A large sub-binary can report its larger root
+    /// allocation, matching `binary:referenced_byte_size/1` on OTP.
+    #[inline]
+    pub fn binary_referenced_byte_size(&self) -> Option<usize> {
+        Some(tagged::binary_data(self)?.referenced_byte_size())
     }
 
     /// Borrow the inner [`BitBinary`] if this term has a partial final byte.
@@ -3019,7 +3076,7 @@ mod display_tests {
         Term::from_boxed(Boxed::Tuple(elems.into()))
     }
     fn binary(bytes: Vec<u8>) -> Term {
-        Term::from_boxed(Boxed::Binary(bytes.into()))
+        Term::binary(bytes)
     }
 
     fn display(t: &Term) -> String {
@@ -7234,6 +7291,18 @@ mod tests {
         matches!(t.view(), ReprView::BitBinary(_))
     }
 
+    /// Pack `bytes` after one leading zero bit, as in
+    /// `<<0:1, Bytes/binary>>`. A whole-byte view at bit offset one therefore
+    /// reconstructs `bytes` while retaining a deliberately unaligned root.
+    fn one_bit_prefixed(bytes: &[u8]) -> Arc<[u8]> {
+        let mut packed = vec![0_u8; bytes.len() + 1];
+        for (index, byte) in bytes.iter().copied().enumerate() {
+            packed[index] |= byte >> 1;
+            packed[index + 1] |= byte << 7;
+        }
+        packed.into()
+    }
+
     #[test]
     fn bitstring_demotes_byte_aligned_offset_zero_to_binary() {
         // A whole-byte, offset-0 view is the common byte-aligned case: it must
@@ -7258,6 +7327,162 @@ mod tests {
         let t = Term::bitstring(data, 8, 16);
         assert!(is_repr_binary(&t), "byte-aligned view must demote");
         assert_eq!(t.as_binary(), Some(&[0x22, 0x33][..]));
+    }
+
+    #[test]
+    fn bitstring_aligned_ranges_use_the_same_small_copy_threshold() {
+        let backing: Arc<[u8]> = Arc::from((0..=255).collect::<Vec<u8>>());
+        let small = Term::bitstring(Arc::clone(&backing), 20 * 8, 64 * 8);
+        let large = Term::bitstring(backing, 20 * 8, 65 * 8);
+
+        assert_eq!(small.binary_referenced_byte_size(), Some(64));
+        assert_eq!(large.binary_referenced_byte_size(), Some(256));
+        assert_eq!(small.as_binary().unwrap()[0], 20);
+        assert_eq!(large.as_binary().unwrap()[0], 20);
+    }
+
+    #[test]
+    fn bitstring_unaligned_ranges_copy_through_64_and_retain_above_it() {
+        let value: Vec<u8> = (0..=255).collect();
+        let backing = one_bit_prefixed(&value);
+        let small = Term::bitstring(Arc::clone(&backing), 1, 64 * 8);
+        let large = Term::bitstring(backing, 1, 65 * 8);
+
+        assert_eq!(small.as_binary(), Some(&value[..64]));
+        assert_eq!(large.as_binary(), Some(&value[..65]));
+        assert_eq!(small.binary_referenced_byte_size(), Some(64));
+        assert_eq!(large.binary_referenced_byte_size(), Some(257));
+    }
+
+    #[test]
+    fn unaligned_binary_value_equality_and_hash_ignore_retained_storage() {
+        let value: Vec<u8> = (0..200).collect();
+        let retained = Term::bitstring(one_bit_prefixed(&value), 1, 200 * 8);
+        let owned = Term::binary(value);
+
+        assert_eq!(retained, owned);
+        assert_eq!(retained.cmp(&owned), Ordering::Equal);
+
+        let hash = |term: &Term| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&retained), hash(&owned));
+        assert_eq!(retained.binary_referenced_byte_size(), Some(201));
+        assert_eq!(owned.binary_referenced_byte_size(), Some(200));
+    }
+
+    #[test]
+    fn binary_subrange_matches_otp_small_copy_threshold() {
+        let parent = Term::binary((0..=255).collect());
+
+        for length in [0, 1, 64] {
+            let sub = parent.binary_subrange(17, length).expect("valid range");
+            assert_eq!(
+                sub.as_binary(),
+                Some(&parent.as_binary().unwrap()[17..17 + length])
+            );
+            assert_eq!(sub.binary_referenced_byte_size(), Some(length));
+        }
+
+        let sub = parent.binary_subrange(17, 65).expect("valid range");
+        assert_eq!(sub.as_binary(), Some(&parent.as_binary().unwrap()[17..82]));
+        assert_eq!(sub.binary_referenced_byte_size(), Some(256));
+    }
+
+    #[test]
+    fn binary_subrange_checks_overflow_and_bounds() {
+        let parent = Term::binary(vec![1, 2, 3]);
+        assert!(parent.binary_subrange(2, 2).is_none());
+        assert!(parent.binary_subrange(usize::MAX, 1).is_none());
+        assert!(Term::int(1).binary_subrange(0, 0).is_none());
+
+        let partial = Term::bitstring(Arc::from([0b1010_1010].as_slice()), 0, 7);
+        assert!(partial.binary_subrange(0, 0).is_none());
+        assert_eq!(partial.binary_referenced_byte_size(), None);
+        assert!(partial.binary_match_context().is_none());
+    }
+
+    #[test]
+    fn nested_large_subrange_retains_root_while_small_subrange_releases_it() {
+        let parent = Term::binary((0..=255).collect());
+        let large = parent.binary_subrange(20, 180).expect("large range");
+        let nested_large = large.binary_subrange(30, 100).expect("nested range");
+        let nested_small = large.binary_subrange(30, 64).expect("nested range");
+
+        assert_eq!(nested_large.binary_referenced_byte_size(), Some(256));
+        assert_eq!(nested_small.binary_referenced_byte_size(), Some(64));
+        assert_eq!(nested_large.as_binary().unwrap()[0], 50);
+        assert_eq!(nested_small.as_binary().unwrap()[0], 50);
+    }
+
+    #[test]
+    fn nested_unaligned_subrange_retains_original_root_above_threshold() {
+        let value: Vec<u8> = (0..200).collect();
+        let unaligned = Term::bitstring(one_bit_prefixed(&value), 1, 200 * 8);
+        let nested_large = unaligned.binary_subrange(10, 100).expect("large range");
+        let nested_small = unaligned.binary_subrange(10, 64).expect("small range");
+
+        assert_eq!(nested_large.as_binary(), Some(&value[10..110]));
+        assert_eq!(nested_small.as_binary(), Some(&value[10..74]));
+        assert_eq!(nested_large.binary_referenced_byte_size(), Some(201));
+        assert_eq!(nested_small.binary_referenced_byte_size(), Some(64));
+    }
+
+    #[test]
+    fn binary_subrange_owner_survives_source_drop_clone_and_destination_copy() {
+        let sub = {
+            let parent = Term::binary((0..=255).collect());
+            parent.binary_subrange(80, 100).expect("valid range")
+        };
+        let cloned = sub.clone();
+        let copied = sub.copy_into(&mut crate::Arena::off_heap());
+        drop(sub);
+
+        for retained in [&cloned, &copied] {
+            assert_eq!(retained.as_binary().unwrap()[..3], [80, 81, 82]);
+            assert_eq!(retained.binary_referenced_byte_size(), Some(256));
+        }
+    }
+
+    #[test]
+    fn binary_match_context_preserves_a_subrange_offset() {
+        let sub = Term::binary((0..=255).collect())
+            .binary_subrange(80, 100)
+            .expect("valid range");
+        let mut context = sub.binary_match_context().expect("binary context");
+        drop(sub);
+
+        let first = context.get_binary(16).expect("two available bytes");
+        assert_eq!(first.as_binary(), Some(&[80, 81][..]));
+        assert_eq!(context.bits_remaining(), 98 * 8);
+    }
+
+    #[test]
+    fn binary_match_context_propagates_an_unaligned_retained_root() {
+        let value: Vec<u8> = (0..200).collect();
+        let source = Term::bitstring(one_bit_prefixed(&value), 1, 200 * 8);
+        let mut context = source.binary_match_context().expect("binary context");
+        drop(source);
+
+        let prefix = context.get_binary(10 * 8).expect("ten available bytes");
+        let large = context
+            .get_binary(100 * 8)
+            .expect("one hundred available bytes");
+        assert_eq!(prefix.as_binary(), Some(&value[..10]));
+        assert_eq!(prefix.binary_referenced_byte_size(), Some(10));
+        assert_eq!(large.as_binary(), Some(&value[10..110]));
+        assert_eq!(large.binary_referenced_byte_size(), Some(201));
+    }
+
+    #[test]
+    fn mutable_binary_projection_exposes_value_bytes_not_backing_mutation() {
+        let mut binary = Term::binary(vec![1, 2, 3]);
+        let crate::ReprViewMut::Binary(bytes) = binary.view_mut() else {
+            panic!("expected binary projection")
+        };
+        assert_eq!(bytes, [1, 2, 3]);
     }
 
     #[test]

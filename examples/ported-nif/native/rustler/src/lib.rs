@@ -321,7 +321,7 @@ fn subrange_sum(binary: Binary<'_>, offset: usize, length: usize) -> rustler::Ni
 }
 
 // Returned separately from the byte-identical value corpus so the harness can
-// pin the known backing-allocation difference with
+// compare backing retention as well as bytes with
 // binary:referenced_byte_size/1.
 #[rustler::nif]
 fn make_subbinary<'a>(

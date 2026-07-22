@@ -292,11 +292,14 @@ alone.
   liveness source exists. A prior resume-instruction approximation omitted
   roots and caused a use-after-free. The contract is in the
   [`dreamvm-gc` scope](../crates/dreamvm-gc.md).
-- Add offset-sharing byte-aligned refc sub-binaries behind a benchmark;
-  `binary:part`, `split_binary`, and Rustler `Binary::make_subbinary` currently
-  copy. The ported-NIF large-parent probe durably pins the resulting
-  `binary:referenced_byte_size/1` divergence until the shared-window
-  representation lands.
+- Route `binary:part` and `split_binary` through the term layer's checked
+  shared-window subrange now used by Rustler `Binary::make_subbinary`, then
+  benchmark repeated parsing and the retained-parent memory tradeoff. Keep
+  OTP's through-64-byte copy threshold and `binary:copy/1` escape exact.
+- Complete `binary:referenced_byte_size/1` for partial-byte bitstrings. OTP
+  accepts every bitstring and reports either its heap-bit size or retained
+  `BinRef` allocation; DREAM's BIF still accepts only whole-byte binaries, and
+  `BitBinary` does not yet apply OTP's small extracted-bitstring copy threshold.
 - Reconfirm the process inbox hot path with
   `dreamvm-process/benches/inbox_recv.rs`; add real-BEAM arrival-order fixtures
   only where the existing signal-order coverage is insufficient.

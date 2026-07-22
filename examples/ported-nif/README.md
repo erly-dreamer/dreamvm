@@ -204,12 +204,18 @@ leaf probe checks each boundary without turning an implementation order into a
 public guarantee. Raw `get_erl_type` remains part of the declined C `sys`
 surface; portable source uses `get_type` / `TermType`.
 
-The check runs one deliberately non-identical representation probe beside the
-byte-identical value corpus. A 128-byte checked subbinary of a 1 MiB parent has
+The check also exercises backing retention rather than comparing only binary
+contents. The unchanged Rustler source produces
 `{byte_size, referenced_byte_size, copied_referenced_byte_size}` of
-`{128, 1_048_576, 128}` on stock ERTS and `{128, 128, 128}` on both DREAM paths.
-This pins the current copy rather than presenting content equality as complete
-subbinary compatibility; the offset-sharing binary backlog owns the fix.
+`{128, 1_048_576, 128}` for a 128-byte view of a 1 MiB parent on stock ERTS and
+through DREAM's shim. A second same-source probe covers lengths `0`, `1`, `64`,
+`65`, and `128` plus nested views: OTP copies through 64 bytes and retains the
+root allocation above that threshold. It also starts from a whole-byte binary
+at bit offset one, proving that a large unaligned value keeps the original root
+while still exposing canonical bytes. `binary:copy/1` deliberately releases
+the retained parent. The hand-written DREAM-native example currently returns
+owned `Bytes`, so its independent probe remains `{128, 128, 128}` rather than
+claiming that an owned result is a view.
 
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
 not have an API-compatible replacement. Model long-lived or callback-driven

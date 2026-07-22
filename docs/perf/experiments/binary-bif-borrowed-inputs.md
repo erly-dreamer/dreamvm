@@ -5,18 +5,19 @@
 Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Corrections/sharpening:
 (1) This is an INPUT-BORROW pass only, not a scan-logic rewrite; keep the scan
-logic byte-identical. (2) arc-B (`Boxed::Binary` = `Arc<[u8]>`) has SHIPPED
+logic byte-identical. (2) arc-B (`Boxed::Binary` over `Arc<[u8]>`) has SHIPPED
 since this was written, so borrowing the subject slice for the call lifetime is
 now the natural shape -- this is the cleanup arc-B set up. (3) The
-"return shared views from split/part" tail is arc-B residual B-2
-(offset-sharing sub-binaries) -- sequence it AFTER this lands and measures.
+"return shared views from split/part" tail can now use the same checked private
+window as Rustler sub-binaries and binary matching -- sequence it after the
+borrowed-input measurements so attribution stays clear.
 (4) Pair with [[decode-packet-borrowed-parse]] in one sweep; gate on full
 workspace + acceptance (serving path), not per-crate tests.
 
 ## Status
 
-Research candidate. This is a safe Rust first experiment and a precursor to the
-larger shared-binary representation work.
+Research candidate. This is a safe Rust BIF-adoption and measurement pass over
+the implemented shared-window term representation.
 
 ## Current shape
 
@@ -96,15 +97,17 @@ Risk: low if the term remains alive for the whole call.
 
 ### Tie-in to shared binary views
 
-After `Boxed::Binary` grows shared backing and byte-aligned views, return
-sub-binary views for split and part-like outputs where OTP would avoid copying.
-This is intentionally sequenced after the borrowed-input pass because input
-borrowing is simpler and measurable on its own.
+Use `Term::binary_subrange` to return sub-binary views for split and part-like
+outputs where OTP would avoid copying. Preserve OTP's through-64-byte copy
+threshold and the larger retained-root size reported by
+`binary:referenced_byte_size/1`. This remains sequenced after the borrowed-input
+pass because input borrowing is simpler and measurable on its own.
 
 Expected upside: high for split-heavy large binaries.
 
-Risk: medium to high because representation changes cross term, ETF, NIF, ETS,
-send, and match-context boundaries.
+Risk: medium. The representation boundary is already covered across term, ETF,
+Rustler, destination copy, and match contexts; the remaining risk is exact BIF
+range/error behavior and retained-memory posture.
 
 ## Fastest-period track
 
@@ -141,5 +144,6 @@ Success criteria:
 
 ## Notes
 
-This experiment is distinct from the broad binary representation work. It can
-land as a safe local cleanup even if shared sub-binary views are deferred.
+This experiment no longer owns the broad binary representation. It measures
+borrowed inputs first, then adopts the checked shared subrange at the named BIF
+return sites.

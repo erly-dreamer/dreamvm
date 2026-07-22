@@ -1402,35 +1402,24 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
 //   For a heap binary: returns `BYTE_SIZE(size)` (the binary's own byte size).
 //   Non-binary argument: badarg.
 //
-// DREAM does not yet have sub-binary / refc-binary repr tracking. All binaries
-// are stored as flat heap binaries (`Repr::Binary(Box::new(Vec<u8>))`). For this repr,
-// `referenced_byte_size` must return the binary's own byte size -- the same
-// value as `byte_size/1`. This is the correct observable behaviour for the
-// DREAM flat repr (no sub-binary slicing means there is no larger backing
-// allocation to report).
-//
-// When DREAM gains a sub-binary / refc-binary repr, this BIF should be updated
-// to return the backing allocation size. The deferred task is recorded in the
-// `dreamvm-bif-erlang` scope doc.
+// DREAM retains the same distinction with a private window over `Arc<[u8]>`:
+// small extracted values own their bytes, while large sub-binaries retain the
+// root allocation.
 
 /// `binary:referenced_byte_size(Binary) -> non_neg_integer()`.
 ///
-/// For a heap binary (DREAM's only current repr), returns `byte_size(Binary)`.
-/// For a sub-binary in OTP, returns the backing refc binary's allocated size;
-/// DREAM does not have sub-binary tracking yet, so this falls back to the
-/// binary's own byte size (the correct observable value on DREAM's flat repr).
+/// For an ordinary or small extracted binary, returns `byte_size(Binary)`.
+/// For a large sub-binary, returns the backing allocation's byte size.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_referenced_byte_size_1` (~line 2508).
 ///
-/// DREAM simplification: flat `Repr::Binary` only; returns own byte size.
-/// Residual: sub-binary / refc accounting deferred -- see scope doc.
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
 pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
-    match binary.view() {
-        ReprView::Binary(b) => Ok(Term::int(b.len() as i64)),
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    binary
+        .binary_referenced_byte_size()
+        .map(|size| Term::int(size as i64))
+        .ok_or_else(Exception::badarg_no_interner)
 }
 
 // ---------------------------------------------------------------------------
@@ -2201,7 +2190,8 @@ mod tests {
     /// `binary:referenced_byte_size(<<"hello">>)` -> `5`.
     ///
     /// OTP: for a heap binary, returns the byte size (BYTE_SIZE(size)).
-    /// DREAM flat repr: always returns byte_size.
+    /// DREAM's ordinary binary has no larger retained root, so it returns its
+    /// own byte size.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
     /// `binary_referenced_byte_size_1` (~line 2508): if `br == NULL` (heap
@@ -2227,16 +2217,29 @@ mod tests {
         assert!(bif_binary_referenced_byte_size_1_inner(Term::int(42)).is_err());
     }
 
-    /// `referenced_byte_size/1` and `byte_size/1` agree on the flat repr.
-    ///
-    /// On DREAM's flat repr, both return the same value. This is the observable
-    /// correctness guarantee for the simplified implementation.
+    /// `referenced_byte_size/1` and `byte_size/1` agree on an ordinary binary.
     #[test]
-    fn referenced_byte_size_equals_byte_size_on_flat_repr() {
+    fn referenced_byte_size_equals_byte_size_on_an_ordinary_binary() {
         // 100-byte binary: referenced_byte_size must return 100.
         let bytes: Vec<u8> = (0u8..100).collect();
         let t = Term::binary(bytes);
         let result = bif_binary_referenced_byte_size_1_inner(t).unwrap();
         assert_eq!(result, Term::int(100));
+    }
+
+    #[test]
+    fn referenced_byte_size_reports_large_subbinary_root() {
+        let parent = Term::binary(vec![7; 1024]);
+        let large = parent.binary_subrange(100, 128).expect("valid subrange");
+        let small = parent.binary_subrange(100, 64).expect("valid subrange");
+
+        assert_eq!(
+            bif_binary_referenced_byte_size_1_inner(large).unwrap(),
+            Term::int(1024)
+        );
+        assert_eq!(
+            bif_binary_referenced_byte_size_1_inner(small).unwrap(),
+            Term::int(64)
+        );
     }
 }

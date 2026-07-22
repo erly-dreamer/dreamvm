@@ -647,6 +647,44 @@ defmodule PortedNif do
     }
   end
 
+  @doc false
+  def subbinary_threshold_probe do
+    parent = :binary.copy(:erlang.list_to_binary(Enum.to_list(0..255)), 4096)
+
+    thresholds =
+      Enum.map([0, 1, 64, 65, 128], fn length ->
+        subbinary = Native.make_subbinary(parent, 123, length)
+        {length, byte_size(subbinary), :binary.referenced_byte_size(subbinary)}
+      end)
+
+    outer = Native.make_subbinary(parent, 123, 200)
+    nested_large = Native.make_subbinary(outer, 10, 100)
+    nested_small = Native.make_subbinary(outer, 10, 64)
+
+    shifted = <<0::1, parent::binary>>
+    <<_::1, unaligned::binary-size(200), _::bitstring>> = shifted
+    unaligned_large = Native.make_subbinary(unaligned, 10, 100)
+    unaligned_small = Native.make_subbinary(unaligned, 10, 64)
+
+    {
+      thresholds,
+      {
+        :binary.referenced_byte_size(outer),
+        :binary.referenced_byte_size(nested_large),
+        :binary.referenced_byte_size(nested_small)
+      },
+      {
+        is_binary(unaligned),
+        :binary.first(unaligned_large),
+        :binary.last(unaligned_large),
+        :binary.referenced_byte_size(unaligned),
+        :binary.referenced_byte_size(unaligned_large),
+        :binary.referenced_byte_size(unaligned_small),
+        unaligned_large |> :binary.copy() |> :binary.referenced_byte_size()
+      }
+    }
+  end
+
   def verify! do
     corpus = corpus()
 

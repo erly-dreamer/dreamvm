@@ -1326,21 +1326,23 @@ impl<'a> Binary<'a> {
     /// A checked sub-binary of `length` bytes at `offset` -- Rustler's
     /// `Binary::make_subbinary`. `badarg` when the range is out of bounds.
     ///
-    /// DREAM currently copies and roots the selected bytes because ordinary
-    /// binaries do not yet carry a window over shared backing. The returned
-    /// value and bounds behavior match Rustler, but
-    /// `binary:referenced_byte_size/1` reports `length` on DREAM where ERTS
-    /// reports the retained parent allocation size. Treat this method as
-    /// representation-partial until DREAM's offset-sharing binary work lands.
-    /// The unsafe unchecked variant is intentionally absent under DREAM's
-    /// safe-Rust policy.
+    /// Like OTP, DREAM copies ranges up to 64 bytes into small binary storage
+    /// and lets larger ranges retain the source's shared root allocation. The
+    /// same rule applies when the source is a whole-byte binary at an
+    /// unaligned bit offset. The returned term owns that view in the call
+    /// arena, so it remains valid if the source handle is dropped.
+    /// `binary:referenced_byte_size/1` exposes the retained-root size; use
+    /// `binary:copy/1` on the BEAM side when a small long-lived value should
+    /// release a large parent. The unsafe unchecked variant is intentionally
+    /// absent under DREAM's safe-Rust policy.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
-        let bytes = self
-            .bytes
-            .get(offset..offset.checked_add(length).ok_or(Error::BadArg)?)
+        let term = self
+            .term
+            .raw()
+            .binary_subrange(offset, length)
             .ok_or(Error::BadArg)?;
-        let term = Term::from_raw(self.term.get_env(), RawTerm::binary(bytes.to_vec()));
+        let term = Term::from_raw(self.term.get_env(), term);
         Binary::from_term(term)
     }
 }
@@ -2931,8 +2933,41 @@ mod tests {
                 binary.make_subbinary(usize::MAX, 1),
                 Err(Error::BadArg)
             ));
+
+            let partial = __private::root_term(
+                env,
+                RawTerm::bitstring(std::sync::Arc::from([0b1010_1010].as_slice()), 0, 7),
+            );
+            assert!(matches!(Binary::from_term(partial), Err(Error::BadArg)));
             term
         });
+    }
+
+    #[test]
+    fn make_subbinary_roots_large_backing_across_calls_and_copies_small_views() {
+        let large = with_term_call(&TestTimeslice, |env| {
+            let parent = __private::root_term(env, RawTerm::binary((0..=255).collect()));
+            let binary = Binary::from_term(parent).unwrap();
+            binary.make_subbinary(80, 100).unwrap().into()
+        });
+        assert_eq!(large.as_binary().unwrap()[..3], [80, 81, 82]);
+        assert_eq!(large.binary_referenced_byte_size(), Some(256));
+
+        let rerooted = with_term_call(&TestTimeslice, |env| {
+            let term = __private::root_term(env, large);
+            let binary = Binary::from_term(term).unwrap();
+            assert_eq!(binary.as_slice()[..3], [80, 81, 82]);
+            term
+        });
+        assert_eq!(rerooted.binary_referenced_byte_size(), Some(256));
+
+        let small = with_term_call(&TestTimeslice, |env| {
+            let parent = __private::root_term(env, RawTerm::binary(vec![7; 256]));
+            let binary = Binary::from_term(parent).unwrap();
+            binary.make_subbinary(80, 64).unwrap().into()
+        });
+        assert_eq!(small.as_binary(), Some(&[7; 64][..]));
+        assert_eq!(small.binary_referenced_byte_size(), Some(64));
     }
 
     #[test]

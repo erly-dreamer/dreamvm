@@ -1,13 +1,13 @@
 # Offset-sharing byte-aligned sub-binaries
 
-Status: proposed performance work. The shared byte backing is implemented;
-offset-sharing for ordinary binaries is not.
+Status: shared-window substrate and Rustler checked sub-binaries implemented;
+BEAM BIF adoption and performance measurement remain.
 
 ## Current representation
 
-`Boxed::Binary` stores `Arc<[u8]>`. Cloning or sending a binary can retain the
-bytes without copying, and starting a binary match shares the same allocation
-with `BinaryMatchContext`.
+`Boxed::Binary` stores a private offset and length over `Arc<[u8]>`. Cloning,
+sending, and starting a binary match retain the exact byte window and shared
+owner without teaching value consumers about backing offsets.
 
 `BitBinary` already represents a bit offset and bit length over shared backing,
 but it is reserved for values whose length is not divisible by eight. A BEAM
@@ -15,44 +15,56 @@ binary is defined by its value length, not its backing offset, so using
 `BitBinary` for a whole-byte-length slice would give `is_binary/1` the wrong
 answer.
 
-`Term::bitstring` therefore handles whole-byte-length values as follows:
+`Term::bitstring` and `Term::binary_subrange` handle whole-byte-length values
+as follows:
 
 - a view spanning the complete allocation reuses the `Arc`;
-- an aligned view into part of the allocation copies its byte slice; and
-- an unaligned view is repacked into a new offset-zero binary.
+- an aligned view through 64 bytes copies into independent small storage;
+- a larger aligned view clones the `Arc` and records its byte window; and
+- an unaligned view is repacked into offset-zero value bytes, releases its
+  source through 64 bytes, and otherwise retains the original root alongside
+  those canonical bytes.
 
-The byte value is correct, but `binary:referenced_byte_size/1` makes the backing
-representation observable. The remaining work is therefore BEAM-compatibility
-work as well as avoiding the copy in the second case.
+The 64-byte threshold comes from OTP's `ERL_ONHEAP_BINARY_LIMIT` and
+`erts_build_sub_bitstring`. It prevents a tiny view from retaining a large
+parent while preserving cheap large parsing. `binary:referenced_byte_size/1`
+makes the choice observable.
 
-## Proposed representation
+## Representation boundary
 
-Give `Boxed::Binary` a byte window over its shared allocation:
+The private shape is equivalent to:
 
 ```rust
 struct Binary {
     data: Arc<[u8]>,
     byte_offset: usize,
     byte_len: usize,
+    retained_unaligned_root: Option<Arc<[u8]>>,
 }
 ```
 
-The exact private shape may differ, but the value must remain an ordinary
+The value remains an ordinary
 binary throughout `ReprView`, comparison, hashing, ETF, BIFs, NIF codecs, ETS,
 messages, and binary matching. Callers that only need bytes should continue to
 receive a slice rather than learning about backing offsets.
 
-Creating `binary:part/2,3`, `split_binary/2`, or a byte-aligned match tail can
-then clone the `Arc` and adjust the window. A partial-byte result still uses
-`BitBinary`.
+Rustler's checked `Binary::make_subbinary` and byte-aligned match tails use the
+window. `binary:part/2,3` and `split_binary/2` have not yet been routed through
+it. A partial-byte result still uses `BitBinary`.
 
 ## Observable behavior
 
 The change is mostly unobservable because binaries are immutable, with one
-important exception: `binary:referenced_byte_size/1` must return the size of
-the retained backing allocation for a view, matching OTP. A small slice may
-therefore keep a large allocation alive. That retention is part of OTP's
-refcounted sub-binary behavior, not something DREAM should silently hide.
+important exception: `binary:referenced_byte_size/1` returns the size of the
+retained backing allocation for a large view, matching OTP. A 65-byte slice may
+therefore keep a large allocation alive; a 64-byte slice does not. BEAM callers
+can use `binary:copy/1` to release the parent deliberately.
+
+An unaligned whole-byte value must repack its value bytes for DREAM's borrowed
+slice API. Above the threshold it therefore temporarily carries both those
+canonical bytes and the original retained root. This is a narrow correctness
+cost, not a reason to introduce a general binary-storage framework; revisit a
+bit-offset-native byte view only if measurement makes this rare path material.
 
 The implementation must preserve:
 
@@ -65,8 +77,8 @@ The implementation must preserve:
 
 ## Measurement
 
-Do not land the representation only because it resembles OTP. Measure workloads
-where the copy is visible:
+Measure the remaining call-site adoption on workloads where the copy is
+visible:
 
 - repeated parsing of a large binary into byte-aligned fields;
 - `binary:part` and `split_binary` over a large source;

@@ -13,8 +13,9 @@ document](../crates/dreamvm-term.md).
 
 Three types divide the work:
 
-- `Boxed::Binary(Arc<[u8]>)` stores values whose bit length is divisible by
-  eight.
+- `Boxed::Binary(BinaryData)` stores values whose bit length is divisible by
+  eight as a private byte window over `Arc<[u8]>`, plus the original retained
+  root only when a large unaligned view had to be repacked.
 - `BitBinary` stores a bit offset and bit length over shared `Arc<[u8]>`
   backing for values with a partial final byte.
 - `BinaryMatchContext` stores shared backing, the current bit position, and
@@ -34,10 +35,12 @@ runtime's size bounds before converting to platform indices.
 The value's length, not its backing offset, decides whether it is a binary:
 
 - If `bit_len` is divisible by eight, the result is `Boxed::Binary`.
-- If the view is also byte-aligned, DREAM reuses the whole backing allocation
-  or copies the selected byte slice.
+- If the view is also byte-aligned, DREAM reuses the whole backing allocation,
+  copies a selected value through 64 bytes, or retains a larger shared window.
 - If an eight-bit-multiple view starts at a non-byte-aligned offset, DREAM
-  repacks its significant bits into an offset-zero binary.
+  repacks its significant bits into offset-zero value bytes. Through 64 bytes
+  that releases the source; above 64 bytes the private representation also
+  retains the original root for OTP-compatible ownership accounting.
 - Otherwise the result is `BitBinary`, retaining the shared backing and exact
   bit window.
 
@@ -96,25 +99,35 @@ OTP's implementation is in `erts/emulator/beam/erl_bits.h` and
 - `ErlSubBits` describes a `start` and `end` bit window and also carries match
   contexts through its mutable form.
 
-DREAM does not copy OTP's heap layout. `Arc<[u8]>` provides the shared backing,
-`BitBinary` provides the value view, and `BinaryMatchContext` provides the
-mutable cursor. These types preserve the observable model without importing C
-pointer tagging into the Rust term representation.
+DREAM does not copy OTP's heap layout. A private whole-byte window over
+`Arc<[u8]>` provides binary values, `BitBinary` provides partial-byte views,
+and `BinaryMatchContext` provides the mutable cursor. These types preserve the
+observable model without importing C pointer tagging into the Rust term
+representation.
 
 Binary values are not identity objects, so this representation belongs in
 `dreamvm-term`; ADR 0004's canonical identity boundary for atoms, pids,
 references, ports, and node names is not involved.
 
-## Remaining offset-sharing work
+## Shared whole-byte windows
 
-`Boxed::Binary` has shared bytes but no offset and length fields. A
-byte-aligned sub-binary therefore copies its selected slice unless it spans the
-entire backing allocation. The binary value is correct, but the representation
-is observably incompatible with OTP: it misses zero-copy sub-binary behavior
-and `binary:referenced_byte_size/1` cannot report a larger retained backing
-allocation.
+`Boxed::Binary` carries canonical value backing, a private byte offset and
+length, and—only for a large unaligned repack—an additional owner for the
+original root. `ReprView`, comparison, hashing, ETF, and codecs continue to see
+only the selected bytes. Match contexts preserve both the hidden offset and
+retained owner, so matching a large sub-binary starts at the right value byte
+and any later large extraction keeps the same root. Destination copies clone
+the immutable window and its `Arc` ownership.
 
-The B-2 backlog item owns that performance work. It needs a benchmark and
-differential coverage for matching, `binary:part`, `split_binary`, ETF, NIFs,
-ETS keys, sends, and `binary:referenced_byte_size/1`. It must not change the
-value-level rule that every bitstring with a whole-byte length is a binary.
+`Term::binary_subrange` follows OTP's `erts_build_sub_bitstring`: a selected
+value through 64 bytes becomes independent small storage, while a larger value
+retains the root refcounted allocation. `binary:referenced_byte_size/1` reports
+that allocation, making the retention rule observable. Nested subranges stay
+relative to the current value and keep the original root above the threshold.
+
+Remaining work is call-site adoption and measurement, not another term
+representation. `binary:part` and `split_binary` still materialize owned
+results and should move to the checked subrange API with differential coverage.
+The performance follow-up must measure both avoided copies and the cost of a
+small long-lived view retaining a large parent. The value-level rule remains:
+every bitstring with a whole-byte length is a binary.

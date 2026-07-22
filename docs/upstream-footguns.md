@@ -91,6 +91,35 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 
 ## Native APIs with status and output values
 
+### Rustler's subbinary “view” copies through OTP's small-binary threshold
+
+- **Audit:** does a Rustler-compatible `Binary::make_subbinary` implementation
+  share every checked slice because Rustler describes the method as a
+  non-copying view?
+- **What bit us:** Rustler 0.37.4 checks `offset + length`, then delegates to
+  `enif_make_sub_binary`. ERTS routes that call through
+  `erts_build_sub_bitstring`, which copies values through
+  `ERL_ONHEAP_BINARY_LIMIT` (64 bytes) into heap storage and retains the
+  original `BinRef` only for larger values. The source-level method is a view,
+  but its observable backing retention has a size threshold.
+- **DREAM behavior:** checked whole-byte subranges use independent storage at
+  `0..=64` bytes and a private rooted `Arc<[u8]>` window above 64. Nested large
+  views retain the original root. A whole-byte value at an unaligned bit offset
+  is still a binary: DREAM exposes repacked canonical bytes but retains its
+  original root above 64, matching ERTS's otherwise easy-to-miss behavior.
+  `binary:referenced_byte_size/1` exposes the choice; `binary:copy/1` releases a
+  retained parent deliberately. The unsafe unchecked Rustler method remains
+  declined.
+- **Mitigation and proof:** keep same-source stock/shim coverage at
+  `0/1/64/65/128`, including nested and unaligned whole-byte views plus the copy
+  escape. Test patterned content, overflow/bounds errors, source drop,
+  destination copy, matching, and ETF separately so representation parity does
+  not hide a value or lifetime bug.
+- **Authority:** Rustler 0.37.4
+  `src/types/binary.rs::Binary::make_subbinary`; pinned OTP
+  `erl_nif.c::enif_make_sub_binary`, `erl_bits.c::erts_build_sub_bitstring`,
+  and `erl_bits.h::ERL_ONHEAP_BINARY_LIMIT`.
+
 ### `ResourceArc::new` has no supported initialization behavior
 
 - **Audit:** does a Rustler compatibility layer let a module initialization

@@ -11,8 +11,6 @@
 //!   [`Term::into_repr_owned`], for consumers that need ownership without an
 //!   extra clone.
 
-use std::sync::Arc;
-
 use num_bigint::BigInt as NumBigInt;
 use smallvec::SmallVec;
 
@@ -114,11 +112,11 @@ pub enum ReprViewMut<'a> {
     Nil,
     /// A cons cell: head (CAR) and tail (CDR) mutably borrowed.
     Cons(&'a mut Term, &'a mut Term),
-    /// A whole-byte binary handle, mutably borrowed.
+    /// A whole-byte binary, read-only even through the mutable projection.
     ///
-    /// Binaries are immutable. This permits replacing the complete shared
-    /// `Arc<[u8]>` handle, not mutating its bytes.
-    Binary(&'a mut Arc<[u8]>),
+    /// Binary bytes and their backing window are immutable. Callers construct
+    /// a replacement term rather than mutating storage or hidden offsets.
+    Binary(&'a [u8]),
     /// A sub-byte bitstring, mutably borrowed.
     BitBinary(&'a mut BitBinary),
     /// The internal non-value sentinel.
@@ -238,7 +236,7 @@ impl Term {
             ReprOwned::HamtMap(hamt) => Term::hamt_map(hamt),
             ReprOwned::Nil => Term::nil(),
             ReprOwned::Cons(head, tail) => Term::cons(head, tail),
-            ReprOwned::Binary(bytes) => Term::from_boxed(Boxed::Binary(bytes.into())),
+            ReprOwned::Binary(bytes) => Term::binary(bytes),
             ReprOwned::BitBinary(bb) => Term::from_boxed(Boxed::BitBinary(bb)),
             ReprOwned::NonValue => Term::NON_VALUE,
             ReprOwned::MatchContext(c) => Term::from_boxed(Boxed::MatchContext(c)),

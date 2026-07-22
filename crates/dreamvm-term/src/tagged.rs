@@ -71,10 +71,9 @@
 //! cons/box dealloc paths, the `mem::forget` ownership dance in the iterative
 //! Drop).
 
-use std::sync::Arc;
-
 use num_bigint::BigInt as NumBigInt;
 
+use crate::binary_data::BinaryData;
 use crate::bit_binary::BitBinary;
 use crate::match_context::BinaryMatchContext;
 use crate::repr_view::{ReprOwned, ReprView, ReprViewMut};
@@ -316,11 +315,10 @@ pub(crate) enum Boxed {
     Map(SortedMap),
     /// A large (HAMT) map (> 32 entries).
     HamtMap(imbl::HashMap<Term, Term>),
-    /// A whole-byte binary with atomically reference-counted byte storage.
-    /// Cross-process copies and match contexts can retain the bytes without
-    /// sharing the outer term box. Offset-sharing sub-binaries remain planned;
-    /// see `docs/perf/experiments/arc-b-refc-binaries.md`.
-    Binary(Arc<[u8]>),
+    /// A whole-byte binary window over atomically reference-counted storage.
+    /// Cross-process copies, large sub-binaries, and match contexts retain the
+    /// bytes without sharing the outer term box.
+    Binary(BinaryData),
     /// A sub-byte bitstring.
     BitBinary(BitBinary),
     /// An internal binary match context (transient interpreter value).
@@ -657,17 +655,21 @@ pub(crate) unsafe fn boxed_ref<'a>(w: u64) -> &'a Boxed {
     unsafe { &*boxed_ptr(w) }
 }
 
-/// Clone the shared byte storage from a live `Boxed::Binary` without copying
-/// its contents. Returns `None` for partial-byte bitstrings and non-binaries.
+/// Borrow the private whole-byte binary storage behind `t`.
+///
+/// This keeps the tagged-word dereference and backing-window type inside the
+/// term crate while letting the safe `Term` facade implement checked binary
+/// operations without projecting the value twice.
 #[inline]
-pub(crate) fn binary_arc(w: u64) -> Option<Arc<[u8]>> {
+pub(crate) fn binary_data(t: &Term) -> Option<&BinaryData> {
+    let w = t.raw_word();
     if classify(w) != Tag::Boxed {
         return None;
     }
-    // SAFETY: `w` classified as a live boxed word; the borrow is used only for
-    // this match and does not escape.
+    // SAFETY: `w` classified as a live boxed word owned by `t`; the returned
+    // borrow is tied to `t` and the match rejects every other boxed shape.
     match unsafe { boxed_ref(w) } {
-        Boxed::Binary(bytes) => Some(Arc::clone(bytes)),
+        Boxed::Binary(binary) => Some(binary),
         _ => None,
     }
 }
@@ -1477,13 +1479,12 @@ pub(crate) fn deep_copy_word(w: u64) -> u64 {
     copy_tree_word(w)
 }
 
-// OTP uses `ERL_ONHEAP_BINARY_LIMIT` to separate copied heap binaries from
-// shared refcounted binaries. DREAM uses shared byte storage for every binary,
-// so size does not change the copy path. Offset-sharing work must account for
-// OTP's parent-retention behavior explicitly.
+// OTP uses `ERL_ONHEAP_BINARY_LIMIT` to copy small extracted binaries and
+// retain shared backing for larger sub-binaries. `BinaryData` records that
+// distinction; term copying clones its window and shared owner.
 
 /// Deep-clone a boxed payload. Mirrors the pre-N3 per-variant `Clone`: the
-/// `Arc`-backed payloads (`BitBinary`, `Resource`) clone their `Arc` header
+/// `Arc`-backed payloads (`Binary`, `BitBinary`, `Resource`) clone their `Arc` header
 /// (refcount bump), everything else deep-clones its owned value.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 fn clone_boxed(b: &Boxed) -> Boxed {
@@ -1577,8 +1578,8 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 Boxed::Tuple(elems) => ReprView::Tuple(elems),
                 Boxed::Map(sm) => ReprView::Map(sm),
                 Boxed::HamtMap(hamt) => ReprView::HamtMap(hamt),
-                Boxed::Binary(bytes) => ReprView::Binary(bytes),
-                // ^ `&Arc<[u8]>` coerces to `&[u8]` (Deref) -- read sites unchanged.
+                Boxed::Binary(bytes) => ReprView::Binary(bytes.as_slice()),
+                // The private backing window projects only its value bytes.
                 Boxed::BitBinary(bb) => ReprView::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprView::MatchContext(c),
                 Boxed::NativeRecord(rec) => ReprView::NativeRecord(rec),
@@ -1910,7 +1911,7 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
                 Boxed::Tuple(elems) => ReprViewMut::Tuple(elems),
                 Boxed::Map(sm) => ReprViewMut::Map(sm),
                 Boxed::HamtMap(hamt) => ReprViewMut::HamtMap(hamt),
-                Boxed::Binary(bytes) => ReprViewMut::Binary(bytes),
+                Boxed::Binary(bytes) => ReprViewMut::Binary(bytes.as_slice()),
                 Boxed::BitBinary(bb) => ReprViewMut::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprViewMut::MatchContext(c),
                 Boxed::NativeRecord(rec) => ReprViewMut::NativeRecord(rec),
@@ -1959,7 +1960,7 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt),
                 // `ReprOwned` promises owned bytes, so this edge materializes a
                 // Vec. Borrowed views and match contexts keep the shared Arc.
-                Boxed::Binary(bytes) => ReprOwned::Binary(bytes.to_vec()),
+                Boxed::Binary(bytes) => ReprOwned::Binary(bytes.as_slice().to_vec()),
                 Boxed::BitBinary(bb) => ReprOwned::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprOwned::MatchContext(c),
                 Boxed::NativeRecord(rec) => ReprOwned::NativeRecord(*rec),

@@ -67,14 +67,20 @@ evidence attached to every Rustler row.
   D1 worker-local semantic-codec-arena gate. Recursive dirty `Atom` values and
   direct Rustler `Error` returns are a separate D2 owned VM atom-admission gate;
   current certification covers infallible scalar/owned dirty bodies only.
-- [ ] Finish the representation-partial `Atom`, `Binary`, and `LocalPid`
-  contracts. The safe normal-Env Atom/LocalPid slice is shipped;
+- [ ] Finish the representation-partial `Atom` and `LocalPid` contracts. The
+  safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation
   boundaries. Atom's exact built-ins, `Send + Sync`, one-way Term equality,
   truthiness, and expression-complete `atoms!` behavior are shipped. `LocalPid`
   now carries an opaque VM-domain token, rejecting cross-VM retained-value
   encoding, liveness, and send; other exact traits and helpers remain itemized
   in the ledger.
+- [x] Ship checked `Binary::make_subbinary` over rooted shared byte windows with
+  exact overflow/bounds failure, OTP's through-64-byte copy threshold, larger
+  and nested root retention (including unaligned whole-byte inputs),
+  `binary:referenced_byte_size/1`, `binary:copy/1` release behavior, and
+  same-source stock-Rustler/DREAM evidence. Keep the unsafe unchecked helper
+  declined.
 - [ ] Replace value-based local-identity heuristics with ADR 0040's explicit
   Internal/External provenance before completing `LOCAL_EXT` or deleting the
   normalization walks.

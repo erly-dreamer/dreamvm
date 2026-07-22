@@ -2243,16 +2243,9 @@ mod shims_impl {
             unsafe { write_reg_enc(frame, dst_enc, value) };
             return 0;
         }
-        // A plain byte binary shares its Arc buffer (zero copy on match start);
-        // a byte-aligned sub-slice copies once; a sub-byte bitstring seeds from
-        // its bit view. Mirrors `start_match`'s three seeding arms exactly.
-        if let Some(arc) = value.as_binary_arc() {
-            let ctx = BinaryMatchContext::from_bytes(arc);
-            // SAFETY: frame is valid.
-            unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
-            0
-        } else if let Some(bytes) = value.as_binary() {
-            let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::<[u8]>::from(bytes));
+        // Whole binaries and large sub-binaries share their exact byte window;
+        // a sub-byte bitstring seeds from its bit view.
+        if let Some(ctx) = value.binary_match_context() {
             // SAFETY: frame is valid.
             unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
             0
