@@ -310,9 +310,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `Env::binary_to_term_trusted` are available in ordinary calls and the
   optional module-load callback. Both decode one portable ETF prefix, return
   its exact consumed byte count, ignore trailing bytes, reject compressed tags
-  at any nesting depth, and keep DREAM's bounded size/depth checks. The safe
-  form admits no new atoms. For `EXPORT_EXT`, safe decoding reads the VM's
-  monotonic active export-entry table, not callable-export liveness.
+  at any nesting depth, and keep DREAM's bounded size/depth checks. Safe-mode
+  active-export validation is iterative within those bounds. The safe form
+  admits no new atoms. For `EXPORT_EXT`, safe decoding reads the VM's monotonic
+  active export-entry table, not callable-export liveness.
   Ordinary/trusted decoding stages valid MFAs in wire order; the next
   successful code-index commit promotes them. Imports are active before
   `on_load`, successful callbacks promote their own stubs, and failed

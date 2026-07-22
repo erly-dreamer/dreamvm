@@ -101,7 +101,7 @@ The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
 ETF term, returns the exact consumed prefix, and ignores trailing bytes. Unlike
 `erlang:binary_to_term`, the NIF path rejects `COMPRESSED_EXT` wherever it is
-nested. Safe mode performs existing-atom checks and recursively requires every
+nested. Safe mode performs existing-atom checks and structurally requires every
 `EXPORT_EXT` to name a builtin or an entry in the VM's active export table.
 That monotonic table includes imports and inactive stubs independently of
 callable exports. Trusted mode first validates the complete structural prefix,
@@ -109,6 +109,12 @@ then admits atoms and stages valid export MFAs together in wire order. Earlier
 side effects survive a later semantic decode failure; atom-cap failure stops
 before the corresponding export stub, while structurally truncated input has
 no side effect.
+
+The post-decode safe-export check uses an explicit borrowed continuation
+worklist. It checks an external fun before its captured environment and visits
+tuple, list, map, and record children in the same short-circuit order as the
+recursive definition, without consuming native stack per nesting level. This
+does not change the decoder's separate depth and size bounds.
 
 The helper intentionally does not accept `LOCAL_EXT`. Export-entry promotion is
 owned by code-loading seams: imports are active before `on_load`, successful

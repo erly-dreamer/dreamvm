@@ -16,6 +16,7 @@ use dreamvm_etf::DecodeLimits;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{FunKind, Pid, ReprView, Term};
 use erly_symbols::Atom;
+use smallvec::SmallVec;
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
@@ -791,47 +792,138 @@ pub fn bif_binary_to_term_2(
 /// still recurses into a local fun's captured environment so an active-entry
 /// gate nested inside one is not missed.
 fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup>) -> bool {
-    match term.view() {
-        ReprView::Fun(closure) => {
-            let current = closure.kind != FunKind::External
-                || crate::process::is_builtin_atoms(
-                    closure.module.atom(),
-                    closure.function.atom(),
-                    closure.arity,
-                )
-                || export_lookup.is_some_and(|lookup| {
-                    lookup.is_etf_export_entry_active(
-                        closure.module.atom(),
-                        closure.function.atom(),
-                        closure.arity,
-                    )
-                });
-            current
-                && closure
-                    .env
-                    .iter()
-                    .all(|term| all_external_mfas_active(term, export_lookup))
+    /// A suspended part of the recursive traversal this replaces. Iterators
+    /// retain only the unvisited siblings, so a wide compound does not put all
+    /// of its children on the worklist at once.
+    enum Frame<'a> {
+        Terms(std::slice::Iter<'a, Term>),
+        ConsTail(&'a Term),
+        FlatMap(std::slice::Iter<'a, (Term, Term)>),
+        HamtMap(Box<dyn Iterator<Item = (&'a Term, &'a Term)> + 'a>),
+        MapValue(&'a Term),
+        RecordValues(std::slice::Iter<'a, (dreamvm_term::AtomIndex, Term)>),
+    }
+
+    // `current` is the one child being visited. The SmallVec contains only
+    // borrowed continuations, preserving recursive DFS order without either
+    // Rust-stack growth or a frontier proportional to a compound's width.
+    let mut current = Some(term);
+    let mut worklist: SmallVec<[Frame<'_>; 16]> = SmallVec::new();
+
+    loop {
+        if let Some(term) = current.take() {
+            match term.view() {
+                ReprView::Fun(closure) => {
+                    // Preserve the recursive short circuit: an external MFA is
+                    // checked before any captured environment value.
+                    if closure.kind == FunKind::External
+                        && !crate::process::is_builtin_atoms(
+                            closure.module.atom(),
+                            closure.function.atom(),
+                            closure.arity,
+                        )
+                        && !export_lookup.is_some_and(|lookup| {
+                            lookup.is_etf_export_entry_active(
+                                closure.module.atom(),
+                                closure.function.atom(),
+                                closure.arity,
+                            )
+                        })
+                    {
+                        return false;
+                    }
+
+                    let mut env = closure.env.iter();
+                    if let Some(child) = env.next() {
+                        if !env.as_slice().is_empty() {
+                            worklist.push(Frame::Terms(env));
+                        }
+                        current = Some(child);
+                    }
+                }
+                ReprView::Tuple(elems) => {
+                    let mut elems = elems.iter();
+                    if let Some(child) = elems.next() {
+                        if !elems.as_slice().is_empty() {
+                            worklist.push(Frame::Terms(elems));
+                        }
+                        current = Some(child);
+                    }
+                }
+                ReprView::Cons(head, tail) => {
+                    worklist.push(Frame::ConsTail(tail));
+                    current = Some(head);
+                }
+                ReprView::Map(map) => {
+                    let mut entries = map.iter();
+                    if let Some((key, value)) = entries.next() {
+                        if !entries.as_slice().is_empty() {
+                            worklist.push(Frame::FlatMap(entries));
+                        }
+                        worklist.push(Frame::MapValue(value));
+                        current = Some(key);
+                    }
+                }
+                ReprView::HamtMap(map) => {
+                    let mut entries = map.iter();
+                    if let Some((key, value)) = entries.next() {
+                        if entries.len() != 0 {
+                            worklist.push(Frame::HamtMap(Box::new(entries)));
+                        }
+                        worklist.push(Frame::MapValue(value));
+                        current = Some(key);
+                    }
+                }
+                ReprView::NativeRecord(record) => {
+                    let mut fields = record.fields.iter();
+                    if let Some((_, value)) = fields.next() {
+                        if !fields.as_slice().is_empty() {
+                            worklist.push(Frame::RecordValues(fields));
+                        }
+                        current = Some(value);
+                    }
+                }
+                _ => {}
+            }
+            continue;
         }
-        ReprView::Tuple(elems) => elems
-            .iter()
-            .all(|term| all_external_mfas_active(term, export_lookup)),
-        ReprView::Cons(head, tail) => {
-            all_external_mfas_active(head, export_lookup)
-                && all_external_mfas_active(tail, export_lookup)
+
+        let Some(frame) = worklist.pop() else {
+            return true;
+        };
+        match frame {
+            Frame::Terms(mut terms) => {
+                let child = terms.next().expect("non-empty term continuation");
+                if !terms.as_slice().is_empty() {
+                    worklist.push(Frame::Terms(terms));
+                }
+                current = Some(child);
+            }
+            Frame::ConsTail(tail) | Frame::MapValue(tail) => current = Some(tail),
+            Frame::FlatMap(mut entries) => {
+                let (key, value) = entries.next().expect("non-empty flat-map continuation");
+                if !entries.as_slice().is_empty() {
+                    worklist.push(Frame::FlatMap(entries));
+                }
+                worklist.push(Frame::MapValue(value));
+                current = Some(key);
+            }
+            Frame::HamtMap(mut entries) => {
+                let (key, value) = entries.next().expect("non-empty HAMT continuation");
+                if entries.size_hint().0 != 0 {
+                    worklist.push(Frame::HamtMap(entries));
+                }
+                worklist.push(Frame::MapValue(value));
+                current = Some(key);
+            }
+            Frame::RecordValues(mut fields) => {
+                let (_, value) = fields.next().expect("non-empty record continuation");
+                if !fields.as_slice().is_empty() {
+                    worklist.push(Frame::RecordValues(fields));
+                }
+                current = Some(value);
+            }
         }
-        ReprView::Map(map) => map.iter().all(|(key, value)| {
-            all_external_mfas_active(key, export_lookup)
-                && all_external_mfas_active(value, export_lookup)
-        }),
-        ReprView::HamtMap(map) => map.iter().all(|(key, value)| {
-            all_external_mfas_active(key, export_lookup)
-                && all_external_mfas_active(value, export_lookup)
-        }),
-        ReprView::NativeRecord(record) => record
-            .fields
-            .iter()
-            .all(|(_, value)| all_external_mfas_active(value, export_lookup)),
-        _ => true,
     }
 }
 
@@ -2063,7 +2155,7 @@ mod tests {
     /// thing that can reject.
     fn proc_table_with_lists_exports() -> ProcessTable {
         let mut pt = make_proc_table();
-        for name in ["lists", "reverse", "module_info"] {
+        for name in ["lists", "reverse", "module_info", "m", "r", "f", "n"] {
             pt.atom_table().intern(name).unwrap();
         }
         let registry = Arc::new(crate::export_registry::ExportRegistry::new());
@@ -2075,6 +2167,103 @@ mod tests {
         )]);
         pt.set_export_lookup(registry);
         pt
+    }
+
+    #[derive(Clone, Copy)]
+    enum DeepCarrier {
+        Tuple,
+        List,
+        MapValue,
+        LocalFunEnv,
+        NativeRecordValue,
+    }
+
+    fn push_test_atom(bytes: &mut Vec<u8>, name: u8) {
+        bytes.extend_from_slice(&[119, 1, name]);
+    }
+
+    fn carrier_prefix(carrier: DeepCarrier, child_len: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match carrier {
+            DeepCarrier::Tuple => bytes.extend_from_slice(&[104, 1]),
+            DeepCarrier::List => bytes.extend_from_slice(&[108, 0, 0, 0, 1]),
+            DeepCarrier::MapValue => {
+                bytes.extend_from_slice(&[116, 0, 0, 0, 1, 97, 0]);
+            }
+            DeepCarrier::NativeRecordValue => {
+                bytes.extend_from_slice(&[67, 0, 0, 0, 1, 0]);
+                for name in [b'm', b'r', b'f'] {
+                    push_test_atom(&mut bytes, name);
+                }
+            }
+            DeepCarrier::LocalFunEnv => {
+                bytes.push(112);
+                // NEW_FUN_EXT's size includes its own four-byte size field.
+                let body_len = 4 + 48 + child_len;
+                bytes.extend_from_slice(&(body_len as u32).to_be_bytes());
+                bytes.push(0); // arity
+                bytes.extend_from_slice(&[0; 16]); // uniq
+                bytes.extend_from_slice(&0_u32.to_be_bytes()); // index
+                bytes.extend_from_slice(&1_u32.to_be_bytes()); // num_free
+                push_test_atom(&mut bytes, b'm');
+                bytes.extend_from_slice(&[97, 0, 97, 0]); // old index + old uniq
+                bytes.push(88); // NEW_PID_EXT creator
+                push_test_atom(&mut bytes, b'n');
+                bytes.extend_from_slice(&0_u32.to_be_bytes());
+                bytes.extend_from_slice(&0_u32.to_be_bytes());
+                bytes.extend_from_slice(&0_u32.to_be_bytes());
+                debug_assert_eq!(bytes.len(), 53);
+            }
+        }
+        bytes
+    }
+
+    fn carrier_suffix(carrier: DeepCarrier) -> &'static [u8] {
+        match carrier {
+            DeepCarrier::List => &[106],
+            _ => &[],
+        }
+    }
+
+    /// Build deep ETF without recursively constructing or encoding a source
+    /// `Term`, so the test isolates the decoder and active-export walk.
+    fn deep_external_fun_etf(depth: usize, external_fun: &[u8]) -> Vec<u8> {
+        let carriers = [
+            DeepCarrier::Tuple,
+            DeepCarrier::List,
+            DeepCarrier::MapValue,
+            DeepCarrier::LocalFunEnv,
+            DeepCarrier::NativeRecordValue,
+        ];
+        let shapes: Vec<_> = (0..depth)
+            .map(|index| carriers[index % carriers.len()])
+            .collect();
+        let mut inner_lengths = vec![0; depth + 1];
+        inner_lengths[depth] = external_fun.len();
+        for index in (0..depth).rev() {
+            let carrier = shapes[index];
+            inner_lengths[index] = carrier_prefix(carrier, inner_lengths[index + 1]).len()
+                + inner_lengths[index + 1]
+                + carrier_suffix(carrier).len();
+        }
+
+        let mut bytes = Vec::with_capacity(inner_lengths[0] + 1);
+        bytes.push(131);
+        for (index, carrier) in shapes.iter().copied().enumerate() {
+            bytes.extend_from_slice(&carrier_prefix(carrier, inner_lengths[index + 1]));
+        }
+        bytes.extend_from_slice(external_fun);
+        for carrier in shapes.into_iter().rev() {
+            bytes.extend_from_slice(carrier_suffix(carrier));
+        }
+        bytes
+    }
+
+    fn safe_depth_options(depth: usize) -> Term {
+        list(vec![
+            atom("safe"),
+            tuple(vec![atom("max_term_depth"), Term::from((depth + 8) as i64)]),
+        ])
     }
 
     /// `[safe]` decodes an EXPORT_EXT whose MFA has an active export entry.
@@ -2106,6 +2295,191 @@ mod tests {
             result.is_err(),
             "[safe] must reject fun lists:module_info/3 (atoms exist but MFA is not a loaded export), got: {result:?}"
         );
+    }
+
+    #[test]
+    fn safe_export_walk_short_circuits_at_the_first_inactive_sibling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use dreamvm_term::{AtomIndex, FunClosure};
+
+        struct RejectFirst(AtomicUsize);
+
+        impl ExportLookup for RejectFirst {
+            fn is_exported(&self, _module: &Atom, _function: &Atom, _arity: u32) -> bool {
+                false
+            }
+
+            fn register_module_exports(&self, _module: &Atom, _exports: &[(Atom, u32)]) {}
+
+            fn is_etf_export_entry_active(
+                &self,
+                _module: &Atom,
+                function: &Atom,
+                _arity: u32,
+            ) -> bool {
+                assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+                assert_eq!(function.as_str(), "module_info");
+                false
+            }
+        }
+
+        let inactive = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
+        let term = tuple(vec![inactive.clone(), inactive]);
+        let lookup = RejectFirst(AtomicUsize::new(0));
+        assert!(!all_external_mfas_active(&term, Some(&lookup)));
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 1);
+
+        let index = |name: &str| AtomIndex::pack(Atom::from_utf8(name.as_bytes()).unwrap(), 0, 0);
+        let unvisited_environment = Term::fun(FunClosure {
+            module: index("lists"),
+            function: index("should_not_visit"),
+            arity: 0,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        let inactive_outer = Term::fun(FunClosure {
+            module: index("lists"),
+            function: index("module_info"),
+            arity: 3,
+            fun_label: u32::MAX,
+            env: vec![unvisited_environment],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+        let lookup = RejectFirst(AtomicUsize::new(0));
+        assert!(!all_external_mfas_active(&inactive_outer, Some(&lookup)));
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn safe_export_walk_is_stack_safe_across_all_recursive_carriers() {
+        use dreamvm_term::{AtomIndex, FunClosure, NativeRecord};
+
+        std::thread::Builder::new()
+            .name("deep-safe-export-walk".into())
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let index =
+                    |name: &str| AtomIndex::pack(Atom::from_utf8(name.as_bytes()).unwrap(), 0, 0);
+                let mut term = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
+                for depth in 0..20_000 {
+                    term = match depth % 5 {
+                        0 => tuple(vec![term]),
+                        1 => Term::cons(term, Term::nil()),
+                        2 => Term::map_from_pairs(vec![(Term::from(0_i64), term)]),
+                        3 => Term::fun(FunClosure {
+                            module: index("m"),
+                            function: index("m"),
+                            arity: 0,
+                            fun_label: u32::MAX,
+                            env: vec![term],
+                            index: 0,
+                            old_uniq: 0,
+                            new_uniq: Some(Box::new([0; 16])),
+                            kind: FunKind::Local,
+                            creator: None,
+                        }),
+                        _ => Term::native_record(NativeRecord {
+                            module: index("m"),
+                            name: index("r"),
+                            is_exported: false,
+                            fields: vec![(index("f"), term)],
+                        }),
+                    };
+                }
+                let table = proc_table_with_lists_exports();
+                assert!(!all_external_mfas_active(
+                    &term,
+                    table.export_lookup().map(|lookup| lookup.as_ref()),
+                ));
+
+                let inactive = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
+                let hamt = Term::map_from_pairs(
+                    (0..33)
+                        .map(|key| {
+                            let value = if key == 17 {
+                                inactive.clone()
+                            } else {
+                                Term::from(key as i64)
+                            };
+                            (Term::from(key as i64), value)
+                        })
+                        .collect(),
+                );
+                assert!(matches!(hamt.view(), ReprView::HamtMap(_)));
+                assert!(!all_external_mfas_active(
+                    &hamt,
+                    table.export_lookup().map(|lookup| lookup.as_ref()),
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn bif_safe_decode_walks_deep_active_and_inactive_exports_on_a_small_stack() {
+        // The direct decoder deliberately retains its independent 1024-level
+        // ceiling. Stay below it while making the former recursive post-decode
+        // walk fail on this deliberately small native stack.
+        const DEPTH: usize = 900;
+        let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
+        let inactive = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+
+        std::thread::Builder::new()
+            .name("deep-bif-safe-export".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                for (bytes, accepted) in [(active, true), (inactive, false)] {
+                    let pid = dummy_pid();
+                    let mut table = proc_table_with_lists_exports();
+                    let result = bif_binary_to_term_2_inner(
+                        &pid,
+                        Term::binary(bytes),
+                        safe_depth_options(DEPTH),
+                        &mut table,
+                    );
+                    assert_eq!(result.is_ok(), accepted);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn nif_safe_decode_walks_max_depth_active_and_inactive_exports_on_a_small_stack() {
+        // Rustler's decoder intentionally retains DecodeLimits::default(); the
+        // 240-level shape approaches that public bound without changing it.
+        const DEPTH: usize = 240;
+        let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
+        let inactive = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
+
+        std::thread::Builder::new()
+            .name("deep-nif-safe-export".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let table = proc_table_with_lists_exports();
+                let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
+                assert!(
+                    decode_nif_external_term(&active, true, table.atom_table(), lookup).is_some()
+                );
+                assert!(
+                    decode_nif_external_term(&inactive, true, table.atom_table(), lookup).is_none()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// WITHOUT `[safe]`, the same unloaded-export EXPORT_EXT decodes to the fun

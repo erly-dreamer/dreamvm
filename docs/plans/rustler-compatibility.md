@@ -115,11 +115,11 @@ evidence attached to every Rustler row.
   - [ ] Complete the default-unbounded ETF stack-safety program before removing
     DREAM's current BIF/NIF depth defaults or direct-decoder ceiling. The
     structural scanner, direct decoder mechanics, deep `Term` destruction,
-    exact equality/ordering/hashing, flat sizing, structural clone/copy, and
-    direct encoding are iterative. Safe-export walking still requires explicit
-    traversal and adversarial coverage; VM-local identity validation and
-    conversion remain tracked by the separate `LOCAL_EXT` item above. Do not
-    treat either codec prerequisite as completion of this broader program.
+    exact equality/ordering/hashing, flat sizing, structural clone/copy, direct
+    encoding, and safe-export walking are iterative. VM-local identity
+    validation plus the generic erly/distribution conversion path remain under
+    the separate `LOCAL_EXT` and identity-provenance program above. Do not treat
+    the direct codec prerequisites as completion of that broader program.
     - [x] Replace recursive direct ETF container construction with explicit
       build frames while retaining the public legacy construction ceiling.
     - [x] Make deep `Term` destruction, exact equality/ordering/hashing, and flat
@@ -128,9 +128,11 @@ evidence attached to every Rustler row.
       order, first-error precedence, and exact `NEW_FUN_EXT` size patching.
     - [x] Make structural clone/copy iterative, including shared boxed children
       and leaf fast paths, with adversarial deep-copy coverage.
-    - [ ] Make the safe-export walker iterative; only then remove the public
-      BIF/NIF depth defaults and decoder ceiling together. VM-local identity
-      validation and conversion remain under the separate `LOCAL_EXT` item.
+    - [x] Make the safe-export walker iterative while preserving external-fun,
+      environment, tuple, list, map, and record short-circuit order.
+    - [ ] Complete VM-local identity validation and the generic erly/
+      distribution conversion stack before removing the public BIF/NIF depth
+      defaults and decoder ceiling together.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,

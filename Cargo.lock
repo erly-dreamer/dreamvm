@@ -1348,6 +1348,7 @@ dependencies = [
  "rustc-hash",
  "rustix",
  "serde",
+ "smallvec",
  "tempfile",
  "terminfo",
  "tokio",
