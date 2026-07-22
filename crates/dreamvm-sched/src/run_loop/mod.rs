@@ -1174,10 +1174,12 @@ impl Scheduler {
                             // `ok` after `q().`) genuinely finished -- the same
                             // state OTP's emulator is in when `halt()` fires at the
                             // end of init's shutdown walk.
+                            // Applied fences are part of reaching that quiescent
+                            // boundary and must settle before the owner sees halt.
+                            self.kernel.finish_quiescence_fences();
                             if let Some(drain) = self.io.halt_drain.take() {
                                 return RunResult::HaltRequested(drain.code);
                             }
-                            self.kernel.finish_quiescence_fences();
                             return RunResult::Drained;
                         }
                     };

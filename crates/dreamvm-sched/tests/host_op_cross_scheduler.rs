@@ -820,6 +820,52 @@ fn quiescence_fence_fails_when_a_participating_scheduler_has_stopped() {
 }
 
 #[test]
+fn quiescence_fence_applies_after_global_halt_is_requested() {
+    let (mut schedulers, _, _) = pinned_pair();
+    assert!(
+        schedulers[SENDER_SCHED].request_global_halt(17),
+        "the first VM-wide halt request wins"
+    );
+
+    // The fence is deliberately admitted after the halt became visible to
+    // every scheduler. Runtime owners may observe HaltRequested while they are
+    // still coordinating teardown, so keep driving both workers after that
+    // outcome until the already-admitted fence reaches applied quiescence.
+    let fence = QuiescenceAck::new();
+    schedulers[SENDER_SCHED]
+        .host_op_sender()
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source scheduler remains alive during halt coordination");
+
+    let mut saw_halt = [false; 2];
+    for _ in 0..64 {
+        for (index, scheduler) in schedulers.iter_mut().enumerate() {
+            match scheduler.run_one() {
+                RunResult::HaltRequested(17) => saw_halt[index] = true,
+                RunResult::Drained => {}
+                other => panic!("halt/fence drive produced an unexpected result: {other:?}"),
+            }
+        }
+        if fence.is_acknowledged() {
+            break;
+        }
+    }
+
+    assert!(
+        saw_halt.into_iter().all(|observed| observed),
+        "both schedulers must observe the shared halt request"
+    );
+    assert!(
+        fence.is_acknowledged(),
+        "an admitted cross-scheduler fence must reach Applied within the bounded drive"
+    );
+    assert!(
+        fence.wait(),
+        "the completed fence reports applied quiescence"
+    );
+}
+
+#[test]
 fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler() {
     let (mut schedulers, first, second, third) = pinned_trio();
     queue_and_drain(

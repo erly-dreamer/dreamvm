@@ -551,7 +551,10 @@ Any scheduler may request a VM halt. `Environment::halt_cell` is a
 first-writer-wins latch observed by every sibling, so `init:stop`, reboot, and
 `erlang:halt` stop the VM rather than one worker. A scheduler drains already
 runnable shutdown work before returning `HaltRequested`, subject to a bounded
-slot backstop.
+slot backstop. At an empty-queue boundary each scheduler settles or advances
+its pending applied-quiescence fence participation before surfacing
+`HaltRequested`, so a runtime owner which keeps workers driving during teardown
+cannot strand an admitted fence.
 
 OTP's interpreted application controller remains authoritative for
 application lifecycle. The runtime owner initiates application and kernel
