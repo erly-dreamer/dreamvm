@@ -128,6 +128,88 @@ The implementation attaches this service through host-runtime's doc-hidden
 assembly seam. That seam is not re-exported by `dreamvm-native`; application
 code sees only `VmConfigNodeExt::named_node` and its typed configuration.
 
+### Dormant worker bridge
+
+`DistributionWorkerBridge` and `DistributionWorkerEndpoint` are doc-hidden
+assembly seams for a runtime which may activate distribution after a wired
+scheduler set has already started. They are deliberately not a second node
+runtime: `DistributionRuntime` remains the only owner of `DreamNode`, peers,
+the listener, and EPMD. The bridge carries only a primary-side operation-queue
+lease, weak worker send capabilities, the coordinator wake, and node name. The
+primary scheduler remains the distribution coordinator; each non-primary
+scheduler owns one endpoint. Workers never receive `DreamNode` or peer access.
+
+The bridge is opt-in and is not connected to named-node boot or the default
+scheduler loop. Its constructor accepts the actual assembly-time
+`SchedulerSet`, not a caller-built scheduler slice. Each endpoint records that
+set's shared VM scope and assigned scheduler ID and rejects a drive from a
+foreign VM or the wrong worker before consuming a command. A composition which
+uses the bridge must install and drive the dormant endpoints at scheduler
+boundaries.
+
+Activation is generation-tagged. A transition reserves both its operation and
+rollback generations before sending either, so exhaustion cannot leave a
+partially applied generation. Before an endpoint acknowledges activation, it
+assigns the scheduler set's shared live-node identity, installs that
+scheduler's process-table wire alias, and publishes any already-pending worker
+operations. An older activation or quiescence command is an acknowledged no-op
+rather than a state reversal.
+
+Before activation, the owning composition must opt the runtime into dynamic
+workers with `DistributionRuntime::bind_dynamic_workers` and the scheduler-set
+primary. That bind checks the node and scheduler share one atom table, records
+the set's reply scope and primary scheduler ID, and creates a separate dynamic
+worker FIFO. Activation rejects an unbound runtime or a runtime bound to another
+set before reserving a generation, creating a capability, or publishing a
+command. The final dynamic drain repeats the scope and primary-ID check.
+
+The established statically named-node path keeps its original direct
+`mpsc::Sender`/`Receiver` pair. It does not acquire the dynamic queue's mutex or
+upgrade a weak capability during scheduler drives. Only an explicitly bound
+runtime owns the separate dynamic receiver lease. An active bridge clones that
+lease for the complete generation and its final quiescence publication; worker
+endpoints hold only weak send capabilities. Dropping the borrowed
+`DistributionRuntime` after activation starts therefore cannot strand a sender.
+Once both primary owners are gone, a worker publication fails before it takes
+any scheduler-owned pending queues and the endpoint cannot acknowledge the
+command as applied.
+
+Quiescence places the existing `HostOp::QuiescenceFence` on the primary
+scheduler's bounded external-ingress FIFO, the same lane used by
+host-runtime's public `Node` boundary. The scheduler set fans that fence out
+and acknowledges it only after causally admitted scheduler work has reached
+applied quiescence. After the fence, each endpoint publishes its final
+operations before removing its capability and acknowledging. The primary
+owner must then call `DistributionRuntime::drain_quiesced_worker_ops` before it
+releases peers or the registered identity.
+
+Fence admission never waits indefinitely for a full bounded ingress: a full
+lane fails the transition while leaving the bridge active. Once admitted, the
+condition-variable wait uses the transition bound and distinguishes a stopped
+participant from `FenceTimeout`. A failed or timed-out quiescence retains the
+active capability and receiver lease so its owner cannot mistake an incomplete
+barrier for safe teardown.
+
+The owning composition must stop or separately fence producers using other
+ingress sources before requesting worker quiescence; FIFO ordering cannot be
+claimed across independent channels. A closed, timed-out, partial, or invalid
+endpoint transition fails. If another endpoint may already have applied the
+command, the bridge applies a compensating command under a newer generation on
+every remaining live endpoint before reporting the failure. Transitions run on
+an owned coordinator thread, so dropping the caller's wait handle does not
+cancel activation, quiescence, or rollback.
+
+This seam does not stop `net_kernel` or `net_sup`, close peers, clear the wire
+alias, or reset visible node identity. A compensating activation rollback can
+remove capabilities, but it cannot retract a live-node identity or wire alias
+already published by an endpoint. Until exact identity cleanup exists, an
+owner which integrates this dormant seam must treat any activation failure
+after publication as VM-fatal teardown; it must not resume the caller as an
+ordinary non-distributed VM. Those are lifecycle decisions for the composition
+which owns `DistributionRuntime`. Before integrating the bridge, that
+composition also needs a dormant endpoint-driving hook which adds no work to
+scheduler configurations that do not request dynamic distribution.
+
 `LocalClusterConfig::new(cookie).node(node_name, vm_config)` declares a full
 mesh using validated `NodeName` identities. The cluster root acquires one EPMD lease, lends its actual address and one
 Tokio runtime to every member, boots members in declaration order, and dials
@@ -436,6 +518,15 @@ Integration tests cover:
 - `pg` cross-node convergence; and
 - listener drain behavior.
 
+Internal scheduler-set worker-bridge tests additionally cover activation and
+operation publication, the real primary drain API after final-operation
+quiescence ordering, stale-generation no-ops, an actual never-active drive, a
+dropped endpoint, live-endpoint rollback after partial activation, receiver
+lease lifetime and dead-receiver preservation, foreign-scheduler rejection,
+pre-application generation exhaustion, and caller-handle cancellation safety.
+The bridge remains an unintegrated assembly prerequisite, so these tests drive
+its endpoints explicitly.
+
 Run the focused checks with:
 
 ```console
@@ -446,7 +537,10 @@ cargo test -p dreamvm-node
 
 The crate is layer 9 in the workspace dependency map. Its principal runtime
 dependencies are `dreamvm-distribution`, `dreamvm-process`,
-`dreamvm-host-runtime`, `dreamvm-sched`, `dreamvm-bif-erlang`,
+`dreamvm-host-runtime`, `dreamvm-sched`, `dreamvm-node-substrate`,
+`dreamvm-bif-erlang`,
 `dreamvm-resources`, `dreamvm-term`, `dreamvm-atom-table`, and the Tokio erly
-distribution crates. Layering is enforced by `cargo xtask check-layers` and
-`just gate`.
+distribution crates. The direct `dreamvm-node-substrate` edge supplies the
+applied `HostOp::QuiescenceFence`; it is a downward layer 9 to layer 7 edge and
+the substrate has no production dependency back to this crate. Layering is
+enforced by `cargo xtask check-layers` and `just gate`.

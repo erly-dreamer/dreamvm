@@ -78,6 +78,7 @@ mod link_fault;
 mod listener;
 mod node;
 mod runtime;
+mod worker_bridge;
 
 pub use cluster::{
     LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
@@ -87,4 +88,12 @@ pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
 pub use listener::{InboundListenerEvent, InboundListenerTask};
 pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};
-pub use runtime::DistributionRuntime;
+pub use runtime::{
+    DistributionRuntime, DistributionWorkerDrainError, DistributionWorkerRuntimeBindError,
+};
+#[doc(hidden)]
+pub use worker_bridge::{
+    DistributionWorkerBridge, DistributionWorkerEndpoint, DistributionWorkerEndpointError,
+    DistributionWorkerGeneration, DistributionWorkerTransition, DistributionWorkerTransitionError,
+    DistributionWorkerTransitionOutcome,
+};

@@ -44,8 +44,8 @@ pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity};
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
-    ProcessEffectOutcome, QuiescenceAck, SendDest, SpawnReplyResponse, SubstrateTimerAck,
-    SubstrateTimerOutcome,
+    ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, SendDest, SpawnReplyResponse,
+    SubstrateTimerAck, SubstrateTimerOutcome,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,

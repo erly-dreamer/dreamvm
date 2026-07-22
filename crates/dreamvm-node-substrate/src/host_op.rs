@@ -123,6 +123,17 @@ impl HostOpSender {
 /// Equality is identity equality: cloned handles name the same one-shot fence.
 pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<QuiescenceState>, std::sync::Condvar)>);
 
+/// Outcome of waiting for an applied-quiescence fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuiescenceWaitOutcome {
+    /// Every participating scheduler completed a stable applied round.
+    Applied,
+    /// A participating scheduler dropped its marker before completion.
+    ParticipantDropped,
+    /// The caller's finite wait expired while participants remained live.
+    TimedOut,
+}
+
 struct QuiescenceState {
     acknowledged: bool,
     participants: Option<usize>,
@@ -161,6 +172,27 @@ impl QuiescenceAck {
             state = wake.wait(state).expect("quiescence fence mutex poisoned");
         }
         state.acknowledged
+    }
+
+    /// Wait at most `timeout` for the scheduler set to apply prior work.
+    ///
+    /// This uses the fence's condition variable directly. It does not poll and
+    /// does not cancel the marker when the caller's wait expires.
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> QuiescenceWaitOutcome {
+        let (state, wake) = &*self.0;
+        let state = state.lock().expect("quiescence fence mutex poisoned");
+        let (state, _) = wake
+            .wait_timeout_while(state, timeout, |state| {
+                !state.acknowledged && state.handles > 1
+            })
+            .expect("quiescence fence mutex poisoned");
+        if state.acknowledged {
+            QuiescenceWaitOutcome::Applied
+        } else if state.handles <= 1 {
+            QuiescenceWaitOutcome::ParticipantDropped
+        } else {
+            QuiescenceWaitOutcome::TimedOut
+        }
     }
 
     /// Whether every scheduler participating in this fence has acknowledged it.
@@ -1047,7 +1079,7 @@ pub enum SpawnReplyResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck};
+    use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome};
     use std::time::Duration;
 
     #[test]
@@ -1077,6 +1109,34 @@ mod tests {
         assert!(!marker.finish_round(0));
 
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+    }
+
+    #[test]
+    fn bounded_quiescence_wait_distinguishes_all_terminal_states() {
+        let timed_out = QuiescenceAck::new();
+        let held_marker = timed_out.clone();
+        assert_eq!(
+            timed_out.wait_timeout(Duration::from_millis(1)),
+            QuiescenceWaitOutcome::TimedOut
+        );
+        drop(held_marker);
+
+        let dropped = QuiescenceAck::new();
+        let dropped_marker = dropped.clone();
+        drop(dropped_marker);
+        assert_eq!(
+            dropped.wait_timeout(Duration::from_secs(1)),
+            QuiescenceWaitOutcome::ParticipantDropped
+        );
+
+        let applied = QuiescenceAck::new();
+        let applied_marker = applied.clone();
+        assert!(applied_marker.arm(1, 0));
+        assert!(!applied_marker.finish_round(0));
+        assert_eq!(
+            applied.wait_timeout(Duration::from_secs(1)),
+            QuiescenceWaitOutcome::Applied
+        );
     }
 
     #[test]

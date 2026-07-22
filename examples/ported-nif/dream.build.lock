@@ -1795,6 +1795,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-host-runtime",
  "dreamvm-mailbox",
+ "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-sched",

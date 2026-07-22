@@ -200,6 +200,9 @@ alias as the routing boundary.
   applied-quiescent point, and the set repeats the round if applying work sent
   more cross-scheduler work. A later query therefore sees effects ordered ahead
   of the marker, including sibling delivery and transitive exit propagation.
+  `QuiescenceAck::wait_timeout` gives lifecycle coordinators a condition-variable
+  wait which distinguishes an applied fence, a dropped participant, and an
+  expired bound without polling or cancelling the marker.
   The fence does not order a different producer racing through another sender,
   and future timers or independent host tasks do not hold it open.
 - Every production effect sender wakes an idle scheduler after successful

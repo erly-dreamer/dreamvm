@@ -1,10 +1,11 @@
 //! Runtime ownership for one distributed node's network lifecycle.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 use dreamvm_host_runtime::SchedulerRuntimeService;
-use dreamvm_sched::Scheduler;
+use dreamvm_node_substrate::ReplyScope;
+use dreamvm_sched::{Scheduler, SchedulerId};
 
 use crate::driver::WorkerDistOp;
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
@@ -33,15 +34,103 @@ pub struct DistributionRuntime {
     control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
     worker_ops_tx: mpsc::Sender<WorkerDistOp>,
     worker_ops_rx: mpsc::Receiver<WorkerDistOp>,
+    dynamic_workers: Option<DynamicWorkerBinding>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     worker_node_name: Option<erly_symbols::NodeName>,
 }
 
-struct DistributionWorkerRuntime {
+pub(crate) struct DistributionWorkerRuntime {
     ops: mpsc::Sender<WorkerDistOp>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     node_name: Option<erly_symbols::NodeName>,
     identity_installed: bool,
+}
+
+pub(crate) struct DynamicDistributionWorkerRuntime {
+    pub(crate) coordinator: DistributionWorkerSender,
+    pub(crate) coordinator_notify: Arc<tokio::sync::Notify>,
+    pub(crate) node_name: erly_symbols::NodeName,
+    pub(crate) identity_installed: bool,
+}
+
+struct DynamicWorkerBinding {
+    vm_scope: ReplyScope,
+    primary_scheduler: SchedulerId,
+    coordinator: DistributionWorkerCoordinatorLease,
+}
+
+struct DistributionWorkerCoordinator {
+    ops: mpsc::Sender<WorkerDistOp>,
+    queued: Mutex<mpsc::Receiver<WorkerDistOp>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DistributionWorkerCoordinatorLease(Arc<DistributionWorkerCoordinator>);
+
+#[derive(Clone)]
+pub(crate) struct DistributionWorkerSender(Weak<DistributionWorkerCoordinator>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DistributionWorkerCoordinatorStopped;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DynamicWorkerAccessError {
+    Unbound,
+    ForeignRuntime,
+}
+
+/// Why a distribution runtime could not bind its optional dynamic worker lane.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DistributionWorkerRuntimeBindError {
+    /// The node coordinator and scheduler do not share the same atom table.
+    #[error("distribution runtime and scheduler do not share one atom table")]
+    ForeignAtomTable,
+    /// This runtime was already bound to a different scheduler-set primary.
+    #[error("distribution runtime is already bound to another scheduler-set primary")]
+    AlreadyBound,
+}
+
+/// Why the post-quiescence dynamic worker drain rejected its scheduler.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DistributionWorkerDrainError {
+    /// Dynamic workers were never bound to a scheduler-set primary.
+    #[error("distribution runtime has no dynamic worker binding")]
+    UnboundRuntime,
+    /// The supplied scheduler is not the primary recorded by the binding.
+    #[error("distribution worker drain requires its bound scheduler-set primary")]
+    ForeignPrimary,
+}
+
+impl DistributionWorkerCoordinatorLease {
+    pub(crate) fn new() -> Self {
+        let (ops, queued) = mpsc::channel();
+        Self(Arc::new(DistributionWorkerCoordinator {
+            ops,
+            queued: Mutex::new(queued),
+        }))
+    }
+
+    pub(crate) fn sender(&self) -> DistributionWorkerSender {
+        DistributionWorkerSender(Arc::downgrade(&self.0))
+    }
+
+    fn try_recv(&self) -> Result<WorkerDistOp, mpsc::TryRecvError> {
+        self.0
+            .queued
+            .lock()
+            .expect("distribution worker queue poisoned")
+            .try_recv()
+    }
+}
+
+impl DistributionWorkerSender {
+    fn coordinator(
+        &self,
+    ) -> Result<Arc<DistributionWorkerCoordinator>, DistributionWorkerCoordinatorStopped> {
+        self.0.upgrade().ok_or(DistributionWorkerCoordinatorStopped)
+    }
 }
 
 enum DistributionControlRequest {
@@ -169,6 +258,7 @@ impl DistributionRuntime {
             control: None,
             worker_ops_tx,
             worker_ops_rx,
+            dynamic_workers: None,
             coordinator_notify: None,
             worker_node_name: None,
         }
@@ -187,6 +277,105 @@ impl DistributionRuntime {
     /// when their service instances begin driving.
     pub(crate) fn set_worker_node_name(&mut self, node: erly_symbols::NodeName) {
         self.worker_node_name = Some(node);
+    }
+
+    /// Bind the optional dynamic-worker lane to one scheduler-set primary.
+    ///
+    /// This is separate from [`Self::new`] so ordinary statically named nodes
+    /// retain their direct worker channel and pay no dynamic-lane locking or
+    /// weak-capability cost. Repeating the same binding is harmless; rebinding
+    /// to another primary fails closed.
+    #[doc(hidden)]
+    pub fn bind_dynamic_workers(
+        &mut self,
+        primary: &Scheduler,
+    ) -> Result<(), DistributionWorkerRuntimeBindError> {
+        if !self.node.shares_atom_table(&primary.arc_atom_table()) {
+            return Err(DistributionWorkerRuntimeBindError::ForeignAtomTable);
+        }
+        let vm_scope = primary.host_op_sender().reply_scope().clone();
+        let primary_scheduler = primary.scheduler_id();
+        if let Some(binding) = &self.dynamic_workers {
+            return if binding.primary_scheduler == primary_scheduler
+                && binding.vm_scope.same_vm(&vm_scope)
+            {
+                Ok(())
+            } else {
+                Err(DistributionWorkerRuntimeBindError::AlreadyBound)
+            };
+        }
+        self.dynamic_workers = Some(DynamicWorkerBinding {
+            vm_scope,
+            primary_scheduler,
+            coordinator: DistributionWorkerCoordinatorLease::new(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn dynamic_worker_runtime(
+        &self,
+        expected_scope: &ReplyScope,
+        expected_primary: SchedulerId,
+        coordinator_notify: Arc<tokio::sync::Notify>,
+    ) -> Result<
+        (
+            DistributionWorkerCoordinatorLease,
+            DynamicDistributionWorkerRuntime,
+        ),
+        DynamicWorkerAccessError,
+    > {
+        let binding = self
+            .dynamic_workers
+            .as_ref()
+            .ok_or(DynamicWorkerAccessError::Unbound)?;
+        if binding.primary_scheduler != expected_primary
+            || !binding.vm_scope.same_vm(expected_scope)
+        {
+            return Err(DynamicWorkerAccessError::ForeignRuntime);
+        }
+        Ok((
+            binding.coordinator.clone(),
+            DynamicDistributionWorkerRuntime {
+                coordinator: binding.coordinator.sender(),
+                coordinator_notify,
+                node_name: self.node.local_name().clone(),
+                identity_installed: false,
+            },
+        ))
+    }
+
+    /// Drain every operation published before worker-quiescence acknowledgements.
+    ///
+    /// The dynamic worker bridge orders each endpoint's final publication before
+    /// its acknowledgement. Its owner calls this only after all acknowledgements
+    /// arrive and before releasing peers or the registered identity. The return
+    /// value is the number of worker batches applied by this drain.
+    #[doc(hidden)]
+    pub async fn drain_quiesced_worker_ops(
+        &mut self,
+        primary: &mut Scheduler,
+    ) -> Result<usize, DistributionWorkerDrainError> {
+        let binding = self
+            .dynamic_workers
+            .as_ref()
+            .ok_or(DistributionWorkerDrainError::UnboundRuntime)?;
+        let sender = primary.host_op_sender();
+        if binding.primary_scheduler != primary.scheduler_id()
+            || !binding.vm_scope.same_vm(sender.reply_scope())
+        {
+            return Err(DistributionWorkerDrainError::ForeignPrimary);
+        }
+        let coordinator = binding.coordinator.clone();
+        Ok(self
+            .flush_dynamic_worker_ops(primary, &coordinator, usize::MAX)
+            .await)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_take_worker_op_for_test(&self) -> Option<WorkerDistOp> {
+        self.dynamic_workers
+            .as_ref()
+            .and_then(|binding| binding.coordinator.try_recv().ok())
     }
 
     pub(crate) fn enable_control(&mut self) -> DistributionControl {
@@ -342,11 +531,13 @@ impl SchedulerRuntimeService for DistributionRuntime {
 }
 
 impl DistributionRuntime {
-    async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) {
+    async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) -> usize {
+        let mut drained = 0;
         for _ in 0..limit {
             let Ok(op) = self.worker_ops_rx.try_recv() else {
                 break;
             };
+            drained += 1;
             match op {
                 WorkerDistOp::Links(batch) => {
                     crate::driver::flush_dist_links(&mut self.node, batch, scheduler).await;
@@ -388,6 +579,75 @@ impl DistributionRuntime {
                 }
             }
         }
+        if drained == limit {
+            return drained;
+        }
+        let dynamic = self
+            .dynamic_workers
+            .as_ref()
+            .map(|binding| binding.coordinator.clone());
+        if let Some(dynamic) = dynamic {
+            drained += self
+                .flush_dynamic_worker_ops(scheduler, &dynamic, limit - drained)
+                .await;
+        }
+        drained
+    }
+
+    async fn flush_dynamic_worker_ops(
+        &mut self,
+        scheduler: &mut Scheduler,
+        coordinator: &DistributionWorkerCoordinatorLease,
+        limit: usize,
+    ) -> usize {
+        let mut drained = 0;
+        for _ in 0..limit {
+            let Ok(op) = coordinator.try_recv() else {
+                break;
+            };
+            drained += 1;
+            match op {
+                WorkerDistOp::Links(batch) => {
+                    crate::driver::flush_dist_links(&mut self.node, batch, scheduler).await;
+                }
+                WorkerDistOp::Monitors(batch) => {
+                    crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
+                }
+                WorkerDistOp::Sends(batch) => {
+                    let atom_table = scheduler.arc_atom_table();
+                    crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                }
+                WorkerDistOp::Demonitors(batch) => {
+                    crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
+                }
+                WorkerDistOp::Exits(batch) => {
+                    crate::driver::flush_dist_exits(&mut self.node, batch).await;
+                }
+                WorkerDistOp::SpawnRequests(batch) => {
+                    crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
+                        .await;
+                }
+                WorkerDistOp::SpawnReplies(batch) => {
+                    crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
+                }
+                WorkerDistOp::SpawnLinks(batch) => {
+                    crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
+                }
+                WorkerDistOp::LinkExits(batch) => {
+                    crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
+                }
+                WorkerDistOp::RelationshipNoprocs(batch) => {
+                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch).await;
+                }
+                WorkerDistOp::Unlinks(batch) => {
+                    crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
+                }
+                WorkerDistOp::NoprocReplies(batch) => {
+                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch).await;
+                }
+            }
+        }
+        drained
     }
 
     async fn drive_control(
@@ -444,118 +704,143 @@ impl DistributionRuntime {
 
 impl DistributionWorkerRuntime {
     fn publish_ops(&mut self, scheduler: &mut Scheduler) {
-        if !self.identity_installed {
-            if let Some(node) = &self.node_name {
-                scheduler.assign_live_node(node.clone());
-                let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes())
-                    .expect("a validated node name always fits in a BEAM atom");
-                scheduler.process_table_mut().set_wire_node_alias(node_atom);
-            }
-            self.identity_installed = true;
-        }
-        let mut published = false;
-        let links = scheduler
-            .process_table_mut()
-            .take_pending_dist_links()
-            .into_iter()
-            .filter(|entry| scheduler.process_table().is_alive(&entry.local))
-            .collect::<Vec<_>>();
-        if !links.is_empty() {
-            published |= self.ops.send(WorkerDistOp::Links(links)).is_ok();
-        }
-
-        let monitors = scheduler
-            .process_table_mut()
-            .take_pending_dist_monitors()
-            .into_iter()
-            .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
-            .collect::<Vec<_>>();
-        if !monitors.is_empty() {
-            published |= self.ops.send(WorkerDistOp::Monitors(monitors)).is_ok();
-        }
-
-        let sends = scheduler.process_table_mut().take_pending_dist_sends();
-        if !sends.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)))
-                .is_ok();
-        }
-
-        let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
-        if !demonitors.is_empty() {
-            published |= self.ops.send(WorkerDistOp::Demonitors(demonitors)).is_ok();
-        }
-
-        let exits = scheduler.process_table_mut().take_pending_dist_exits();
-        if !exits.is_empty() {
-            published |= self.ops.send(WorkerDistOp::Exits(exits)).is_ok();
-        }
-
-        let spawn_requests = scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_requests();
-        if !spawn_requests.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::SpawnRequests(spawn_requests))
-                .is_ok();
-        }
-
-        let spawn_replies = scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_req_replies();
-        if !spawn_replies.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::SpawnReplies(spawn_replies))
-                .is_ok();
-        }
-
-        let spawn_links = scheduler
-            .process_table_mut()
-            .take_pending_dist_spawn_links();
-        if !spawn_links.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::SpawnLinks(
-                    crate::driver::detach_dist_spawn_links(spawn_links),
-                ))
-                .is_ok();
-        }
-
-        let relationship_noprocs = scheduler
-            .process_table_mut()
-            .take_pending_dist_relationship_noprocs();
-        if !relationship_noprocs.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::RelationshipNoprocs(relationship_noprocs))
-                .is_ok();
-        }
-
-        let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
-        if !link_exits.is_empty() {
-            published |= self.ops.send(WorkerDistOp::LinkExits(link_exits)).is_ok();
-        }
-
-        let unlinks = scheduler.process_table_mut().take_pending_dist_unlinks();
-        if !unlinks.is_empty() {
-            published |= self.ops.send(WorkerDistOp::Unlinks(unlinks)).is_ok();
-        }
-
-        let noproc_replies = scheduler.take_pending_dist_replies();
-        if !noproc_replies.is_empty() {
-            published |= self
-                .ops
-                .send(WorkerDistOp::NoprocReplies(noproc_replies))
-                .is_ok();
-        }
-
+        let published = publish_worker_ops(
+            scheduler,
+            self.node_name.as_ref(),
+            &mut self.identity_installed,
+            |op| self.ops.send(op).is_ok(),
+        );
         if published && let Some(notify) = &self.coordinator_notify {
             notify.notify_one();
         }
     }
+}
+
+impl DynamicDistributionWorkerRuntime {
+    pub(crate) fn publish_ops(
+        &mut self,
+        scheduler: &mut Scheduler,
+    ) -> Result<(), DistributionWorkerCoordinatorStopped> {
+        // Upgrade before touching scheduler-owned queues. The retained strong
+        // reference keeps the receiver alive across every destructive take.
+        let coordinator = self.coordinator.coordinator()?;
+        let published = publish_worker_ops(
+            scheduler,
+            Some(&self.node_name),
+            &mut self.identity_installed,
+            |op| {
+                assert!(
+                    coordinator.ops.send(op).is_ok(),
+                    "a live distribution coordinator lease owns its receiver"
+                );
+                true
+            },
+        );
+        if published {
+            self.coordinator_notify.notify_one();
+        }
+        Ok(())
+    }
+}
+
+fn publish_worker_ops(
+    scheduler: &mut Scheduler,
+    node_name: Option<&erly_symbols::NodeName>,
+    identity_installed: &mut bool,
+    mut send: impl FnMut(WorkerDistOp) -> bool,
+) -> bool {
+    if !*identity_installed {
+        if let Some(node) = node_name {
+            scheduler.assign_live_node(node.clone());
+            let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes())
+                .expect("a validated node name always fits in a BEAM atom");
+            scheduler.process_table_mut().set_wire_node_alias(node_atom);
+        }
+        *identity_installed = true;
+    }
+    let mut published = false;
+    let mut publish = |op| published |= send(op);
+    let links = scheduler
+        .process_table_mut()
+        .take_pending_dist_links()
+        .into_iter()
+        .filter(|entry| scheduler.process_table().is_alive(&entry.local))
+        .collect::<Vec<_>>();
+    if !links.is_empty() {
+        publish(WorkerDistOp::Links(links));
+    }
+
+    let monitors = scheduler
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .into_iter()
+        .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
+        .collect::<Vec<_>>();
+    if !monitors.is_empty() {
+        publish(WorkerDistOp::Monitors(monitors));
+    }
+
+    let sends = scheduler.process_table_mut().take_pending_dist_sends();
+    if !sends.is_empty() {
+        publish(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
+    }
+
+    let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
+    if !demonitors.is_empty() {
+        publish(WorkerDistOp::Demonitors(demonitors));
+    }
+
+    let exits = scheduler.process_table_mut().take_pending_dist_exits();
+    if !exits.is_empty() {
+        publish(WorkerDistOp::Exits(exits));
+    }
+
+    let spawn_requests = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_requests();
+    if !spawn_requests.is_empty() {
+        publish(WorkerDistOp::SpawnRequests(spawn_requests));
+    }
+
+    let spawn_replies = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_req_replies();
+    if !spawn_replies.is_empty() {
+        publish(WorkerDistOp::SpawnReplies(spawn_replies));
+    }
+
+    let spawn_links = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_links();
+    if !spawn_links.is_empty() {
+        publish(WorkerDistOp::SpawnLinks(
+            crate::driver::detach_dist_spawn_links(spawn_links),
+        ));
+    }
+
+    let relationship_noprocs = scheduler
+        .process_table_mut()
+        .take_pending_dist_relationship_noprocs();
+    if !relationship_noprocs.is_empty() {
+        publish(WorkerDistOp::RelationshipNoprocs(relationship_noprocs));
+    }
+
+    let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
+    if !link_exits.is_empty() {
+        publish(WorkerDistOp::LinkExits(link_exits));
+    }
+
+    let unlinks = scheduler.process_table_mut().take_pending_dist_unlinks();
+    if !unlinks.is_empty() {
+        publish(WorkerDistOp::Unlinks(unlinks));
+    }
+
+    let noproc_replies = scheduler.take_pending_dist_replies();
+    if !noproc_replies.is_empty() {
+        publish(WorkerDistOp::NoprocReplies(noproc_replies));
+    }
+
+    published
 }
 
 impl SchedulerRuntimeService for DistributionWorkerRuntime {
@@ -594,7 +879,6 @@ fn trace_listener_event(event: Option<InboundListenerEvent>) {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
@@ -651,23 +935,18 @@ mod tests {
             .exit_process(&watcher, ExitReason::Normal);
         worker.publish_ops(&mut scheduler);
 
-        let WorkerDistOp::Monitors(monitors) = queued.recv_timeout(Duration::from_secs(1)).unwrap()
-        else {
+        let WorkerDistOp::Monitors(monitors) = queued.try_recv().unwrap() else {
             panic!("monitor setup must stay first in the worker FIFO");
         };
         assert_eq!(monitors.len(), 1);
         assert_eq!(monitors[0].ref_, ref_);
-        let WorkerDistOp::Demonitors(demonitors) =
-            queued.recv_timeout(Duration::from_secs(1)).unwrap()
-        else {
+        let WorkerDistOp::Demonitors(demonitors) = queued.try_recv().unwrap() else {
             panic!("watcher cleanup must follow monitor setup in the worker FIFO");
         };
         assert_eq!(demonitors.len(), 1);
         assert_eq!(demonitors[0].ref_, ref_);
         assert_eq!(demonitors[0].target, target);
-        let WorkerDistOp::LinkExits(link_exits) =
-            queued.recv_timeout(Duration::from_secs(1)).unwrap()
-        else {
+        let WorkerDistOp::LinkExits(link_exits) = queued.try_recv().unwrap() else {
             panic!("process link cleanup must follow monitor teardown in the worker FIFO");
         };
         assert_eq!(link_exits.len(), 1);
@@ -700,9 +979,7 @@ mod tests {
         };
         worker.publish_ops(&mut scheduler);
 
-        let WorkerDistOp::RelationshipNoprocs(entries) =
-            queued.recv_timeout(Duration::from_secs(1)).unwrap()
-        else {
+        let WorkerDistOp::RelationshipNoprocs(entries) = queued.try_recv().unwrap() else {
             panic!("worker must publish the target-side monitor failure");
         };
         assert_eq!(
@@ -775,21 +1052,19 @@ mod tests {
         worker.publish_ops(&mut scheduler);
 
         assert!(matches!(
-            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            queued.try_recv().unwrap(),
             WorkerDistOp::SpawnRequests(_)
         ));
         assert!(matches!(
-            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            queued.try_recv().unwrap(),
             WorkerDistOp::SpawnReplies(_)
         ));
-        let WorkerDistOp::SpawnLinks(entries) =
-            queued.recv_timeout(Duration::from_secs(1)).unwrap()
-        else {
+        let WorkerDistOp::SpawnLinks(entries) = queued.try_recv().unwrap() else {
             panic!("spawn link reconciliation must follow its reply");
         };
         assert_eq!(entries.len(), 1);
         assert!(matches!(
-            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            queued.try_recv().unwrap(),
             WorkerDistOp::NoprocReplies(_)
         ));
         assert!(queued.try_recv().is_err());

@@ -622,6 +622,10 @@ pub struct DreamNode {
 }
 
 impl DreamNode {
+    pub(crate) fn shares_atom_table(&self, atom_table: &Arc<AtomTable>) -> bool {
+        Arc::ptr_eq(&self.atom_table, atom_table)
+    }
+
     /// Start the node coordinator with the given identity and cookie.
     ///
     /// Constructs the coordinator state. No network I/O happens here: the

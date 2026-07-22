@@ -25,6 +25,10 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # through the scheduler's native-callback primitive. NativeCallbackHandle lives
 # in dreamvm-sched (L7); dreamvm-node is L9, so this is a downward dep.
 dreamvm-sched = { path = "../dreamvm-sched" }
+# Dynamic worker activation places the substrate's applied-quiescence marker on
+# the scheduler set's bounded ingress lane. This is a direct layer 9 -> layer 7
+# dependency; node-substrate has no production edge back to dreamvm-node.
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 erly-node-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 # Owns the optional in-process EPMD service behind `EpmdLease`; callers can

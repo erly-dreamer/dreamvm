@@ -1,0 +1,1365 @@
+//! Opt-in worker coordination for distribution activated after scheduler startup.
+
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use dreamvm_node_substrate::{HostOp, QuiescenceAck, QuiescenceWaitOutcome, ReplyScope};
+use dreamvm_sched::{Scheduler, SchedulerId, SchedulerSet};
+
+use crate::DistributionRuntime;
+use crate::runtime::{
+    DistributionWorkerCoordinatorLease, DistributionWorkerCoordinatorStopped,
+    DistributionWorkerSender, DynamicDistributionWorkerRuntime, DynamicWorkerAccessError,
+};
+
+/// A checked, monotonically increasing distribution-worker transition generation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DistributionWorkerGeneration(NonZeroU64);
+
+impl DistributionWorkerGeneration {
+    /// Return the non-zero generation value.
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[derive(Clone)]
+struct WorkerCapability {
+    coordinator: DistributionWorkerSender,
+    coordinator_notify: Arc<tokio::sync::Notify>,
+    node_name: erly_symbols::NodeName,
+}
+
+impl WorkerCapability {
+    fn runtime(&self) -> DynamicDistributionWorkerRuntime {
+        DynamicDistributionWorkerRuntime {
+            coordinator: self.coordinator.clone(),
+            coordinator_notify: Arc::clone(&self.coordinator_notify),
+            node_name: self.node_name.clone(),
+            identity_installed: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActiveCapability {
+    worker: WorkerCapability,
+    // The bridge, not any worker, keeps the primary-side receiver alive for
+    // the complete active generation and its final quiescence publication.
+    _coordinator: DistributionWorkerCoordinatorLease,
+}
+
+#[derive(Clone)]
+struct EndpointControl {
+    index: usize,
+    commands: mpsc::Sender<WorkerCommand>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+enum WorkerCommand {
+    Activate {
+        generation: DistributionWorkerGeneration,
+        capability: WorkerCapability,
+        ack: mpsc::SyncSender<EndpointAck>,
+    },
+    Quiesce {
+        generation: DistributionWorkerGeneration,
+        ack: mpsc::SyncSender<EndpointAck>,
+    },
+}
+
+impl WorkerCommand {
+    fn generation(&self) -> DistributionWorkerGeneration {
+        match self {
+            Self::Activate { generation, .. } | Self::Quiesce { generation, .. } => *generation,
+        }
+    }
+
+    fn acknowledge(self, index: usize, disposition: EndpointDisposition) {
+        let generation = self.generation();
+        let ack = match self {
+            Self::Activate { ack, .. } | Self::Quiesce { ack, .. } => ack,
+        };
+        let _ = ack.send(EndpointAck {
+            index,
+            generation,
+            disposition,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndpointDisposition {
+    Applied,
+    Stale,
+    CoordinatorStopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EndpointAck {
+    index: usize,
+    generation: DistributionWorkerGeneration,
+    disposition: EndpointDisposition,
+}
+
+struct BridgeState {
+    next_generation: u64,
+    transition_in_flight: bool,
+    active: Option<ActiveCapability>,
+}
+
+/// The coordinator for optional distribution worker endpoints in one scheduler set.
+///
+/// This is an internal assembly seam for a VM which may acquire distribution
+/// after its scheduler workers have started. It carries no node or peer owner:
+/// [`DistributionRuntime`] remains the sole `DreamNode` and connection owner.
+/// The bridge only installs the existing worker operation capability and the
+/// matching wire alias on scheduler-owned process tables.
+///
+/// Transitions run on an owned coordinator thread. Dropping the returned
+/// [`DistributionWorkerTransition`] therefore abandons only the caller's wait;
+/// it cannot cancel an in-flight activation, quiescence, or rollback.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DistributionWorkerBridge {
+    endpoints: Arc<Vec<EndpointControl>>,
+    vm_scope: ReplyScope,
+    primary_scheduler: SchedulerId,
+    primary_ingress: tokio::sync::mpsc::Sender<HostOp>,
+    primary_notify: Arc<tokio::sync::Notify>,
+    transition_timeout: Duration,
+    state: Arc<Mutex<BridgeState>>,
+}
+
+impl DistributionWorkerBridge {
+    /// Create one endpoint for every non-primary scheduler in `set`.
+    ///
+    /// Accepting the assembly-time [`SchedulerSet`] rather than an arbitrary
+    /// scheduler slice ensures the fence routes, endpoint wakes, scheduler IDs,
+    /// and VM identity all came from one wiring factory. Construction installs
+    /// no scheduler hook. A runtime composition must explicitly drive each
+    /// returned endpoint at scheduler boundaries.
+    #[must_use]
+    pub fn new(
+        set: &SchedulerSet,
+        transition_timeout: Duration,
+    ) -> (Self, Vec<DistributionWorkerEndpoint>) {
+        let primary = set.primary();
+        let primary_host_ops = primary.host_op_sender();
+        let vm_scope = primary_host_ops.reply_scope().clone();
+        let worker_count = set.len().saturating_sub(1);
+        let mut controls = Vec::with_capacity(worker_count);
+        let mut endpoints = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let (commands, receiver) = mpsc::channel();
+            controls.push(EndpointControl {
+                index,
+                commands,
+                notify: set.notify(index + 1),
+            });
+            endpoints.push(DistributionWorkerEndpoint {
+                index,
+                scheduler_id: SchedulerId((index + 2) as u32),
+                vm_scope: vm_scope.clone(),
+                commands: receiver,
+                last_generation: 0,
+                active: None,
+            });
+        }
+        (
+            Self {
+                endpoints: Arc::new(controls),
+                vm_scope,
+                primary_scheduler: primary.scheduler_id(),
+                // This is the same FIFO used by the public `Node` handle in
+                // `SchedulerRuntime`, so a later fence cannot overtake work
+                // already accepted through that boundary.
+                primary_ingress: primary.host_op_bounded_sender(),
+                primary_notify: primary.scheduler_inbox_notify(),
+                transition_timeout,
+                state: Arc::new(Mutex::new(BridgeState {
+                    next_generation: 0,
+                    transition_in_flight: false,
+                    active: None,
+                })),
+            },
+            endpoints,
+        )
+    }
+
+    /// Install `runtime`'s worker capability and wire alias on every endpoint.
+    ///
+    /// The returned transition completes only after every live endpoint has
+    /// installed both pieces. A closed or partial transition is rolled back
+    /// through a newer quiescence generation before the failure is reported.
+    pub fn activate(
+        &self,
+        runtime: &DistributionRuntime,
+    ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
+        let (coordinator, capability_runtime) = runtime
+            .dynamic_worker_runtime(
+                &self.vm_scope,
+                self.primary_scheduler,
+                Arc::clone(&self.primary_notify),
+            )
+            .map_err(|error| match error {
+                DynamicWorkerAccessError::Unbound => {
+                    DistributionWorkerTransitionError::UnboundRuntime
+                }
+                DynamicWorkerAccessError::ForeignRuntime => {
+                    DistributionWorkerTransitionError::ForeignRuntime
+                }
+            })?;
+        let capability = ActiveCapability {
+            _coordinator: coordinator,
+            worker: WorkerCapability {
+                coordinator: capability_runtime.coordinator,
+                coordinator_notify: capability_runtime.coordinator_notify,
+                node_name: capability_runtime.node_name,
+            },
+        };
+        let generations = self.begin_transition(false)?;
+        let bridge = self.clone();
+        Ok(DistributionWorkerTransition::spawn(move || {
+            let outcome = bridge.run_activate(generations, capability.clone());
+            let mut state = bridge.state.lock().expect("worker bridge state poisoned");
+            match &outcome {
+                Ok(_) => state.active = Some(capability),
+                Err(DistributionWorkerTransitionError::RollbackFailed { .. }) => {
+                    // A worker may still retain capability. Keep the receiver
+                    // lease and require an explicit quiescence attempt rather
+                    // than pretending the bridge is safely inactive.
+                    state.active = Some(capability);
+                }
+                Err(_) => state.active = None,
+            }
+            state.transition_in_flight = false;
+            outcome
+        }))
+    }
+
+    /// Reach applied VM-wide quiescence, publish final worker operations, and
+    /// remove every endpoint capability.
+    ///
+    /// Endpoint acknowledgements are sent only after their final operation
+    /// batch has entered the primary FIFO. The caller which owns
+    /// [`DistributionRuntime`] must drain that FIFO after this transition
+    /// succeeds and before releasing peers or visible identity.
+    pub fn quiesce(
+        &self,
+    ) -> Result<DistributionWorkerTransition, DistributionWorkerTransitionError> {
+        let generations = self.begin_transition(true)?;
+        let capability = self
+            .state
+            .lock()
+            .expect("worker bridge state poisoned")
+            .active
+            .clone()
+            .expect("begin_transition checked active capability");
+        let bridge = self.clone();
+        Ok(DistributionWorkerTransition::spawn(move || {
+            let outcome = bridge.run_quiesce(generations, capability.clone());
+            let mut state = bridge.state.lock().expect("worker bridge state poisoned");
+            match &outcome {
+                Ok(_) => state.active = None,
+                Err(_) => state.active = Some(capability),
+            }
+            state.transition_in_flight = false;
+            outcome
+        }))
+    }
+
+    fn begin_transition(
+        &self,
+        require_active: bool,
+    ) -> Result<TransitionGenerations, DistributionWorkerTransitionError> {
+        let mut state = self.state.lock().expect("worker bridge state poisoned");
+        if state.transition_in_flight {
+            return Err(DistributionWorkerTransitionError::TransitionInFlight);
+        }
+        if require_active && state.active.is_none() {
+            return Err(DistributionWorkerTransitionError::NotActive);
+        }
+        if !require_active && state.active.is_some() {
+            return Err(DistributionWorkerTransitionError::AlreadyActive);
+        }
+        let generations = reserve_generations(&mut state)?;
+        state.transition_in_flight = true;
+        Ok(generations)
+    }
+
+    fn run_activate(
+        &self,
+        generations: TransitionGenerations,
+        capability: ActiveCapability,
+    ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
+        let result = self.apply_activate(generations.transition, capability.worker.clone(), false);
+        if let Err(error) = result {
+            if matches!(
+                error,
+                DistributionWorkerTransitionError::EndpointClosed { partial: false, .. }
+            ) {
+                return Err(error);
+            }
+            self.apply_fence().map_err(|rollback| {
+                DistributionWorkerTransitionError::RollbackFailed {
+                    transition: Box::new(error.clone()),
+                    rollback: Box::new(rollback),
+                }
+            })?;
+            self.apply_quiesce(generations.rollback, true)
+                .map_err(
+                    |rollback| DistributionWorkerTransitionError::RollbackFailed {
+                        transition: Box::new(error.clone()),
+                        rollback: Box::new(rollback),
+                    },
+                )?;
+            return Err(error);
+        }
+        Ok(DistributionWorkerTransitionOutcome::Activated(
+            generations.transition,
+        ))
+    }
+
+    fn run_quiesce(
+        &self,
+        generations: TransitionGenerations,
+        capability: ActiveCapability,
+    ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
+        self.apply_fence()?;
+        if let Err(error) = self.apply_quiesce(generations.transition, false) {
+            self.apply_activate(generations.rollback, capability.worker, true)
+                .map_err(
+                    |rollback| DistributionWorkerTransitionError::RollbackFailed {
+                        transition: Box::new(error.clone()),
+                        rollback: Box::new(rollback),
+                    },
+                )?;
+            return Err(error);
+        }
+        Ok(DistributionWorkerTransitionOutcome::Quiesced(
+            generations.transition,
+        ))
+    }
+
+    fn apply_fence(&self) -> Result<(), DistributionWorkerTransitionError> {
+        let ack = QuiescenceAck::new();
+        self.primary_ingress
+            .try_send(HostOp::QuiescenceFence { ack: ack.clone() })
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    DistributionWorkerTransitionError::PrimaryIngressFull
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    DistributionWorkerTransitionError::PrimaryClosed
+                }
+            })?;
+        self.primary_notify.notify_one();
+        match ack.wait_timeout(self.transition_timeout) {
+            QuiescenceWaitOutcome::Applied => Ok(()),
+            QuiescenceWaitOutcome::ParticipantDropped => {
+                Err(DistributionWorkerTransitionError::FenceFailed)
+            }
+            QuiescenceWaitOutcome::TimedOut => Err(DistributionWorkerTransitionError::FenceTimeout),
+        }
+    }
+
+    fn apply_activate(
+        &self,
+        generation: DistributionWorkerGeneration,
+        capability: WorkerCapability,
+        tolerate_closed: bool,
+    ) -> Result<(), DistributionWorkerTransitionError> {
+        self.apply_command(
+            generation,
+            |ack| WorkerCommand::Activate {
+                generation,
+                capability: capability.clone(),
+                ack,
+            },
+            tolerate_closed,
+        )
+    }
+
+    fn apply_quiesce(
+        &self,
+        generation: DistributionWorkerGeneration,
+        tolerate_closed: bool,
+    ) -> Result<(), DistributionWorkerTransitionError> {
+        self.apply_command(
+            generation,
+            |ack| WorkerCommand::Quiesce { generation, ack },
+            tolerate_closed,
+        )
+    }
+
+    fn apply_command(
+        &self,
+        generation: DistributionWorkerGeneration,
+        command: impl Fn(mpsc::SyncSender<EndpointAck>) -> WorkerCommand,
+        tolerate_closed: bool,
+    ) -> Result<(), DistributionWorkerTransitionError> {
+        if self.endpoints.is_empty() {
+            return Ok(());
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(self.endpoints.len());
+        let mut sent = 0usize;
+        let mut first_closed = None;
+        for endpoint in self.endpoints.iter() {
+            if endpoint.commands.send(command(ack_tx.clone())).is_ok() {
+                sent += 1;
+                endpoint.notify.notify_one();
+            } else if first_closed.is_none() {
+                first_closed = Some(endpoint.index);
+            }
+        }
+        drop(ack_tx);
+
+        let deadline = Instant::now()
+            .checked_add(self.transition_timeout)
+            .unwrap_or_else(Instant::now);
+        let mut arrived = vec![false; self.endpoints.len()];
+        for _ in 0..sent {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ack = ack_rx
+                .recv_timeout(remaining)
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        DistributionWorkerTransitionError::EndpointTimeout
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        DistributionWorkerTransitionError::EndpointAckClosed
+                    }
+                })?;
+            if ack.generation != generation
+                || ack.index >= arrived.len()
+                || std::mem::replace(&mut arrived[ack.index], true)
+            {
+                return Err(DistributionWorkerTransitionError::InvalidAck);
+            }
+            match ack.disposition {
+                EndpointDisposition::Applied => {}
+                EndpointDisposition::Stale => {
+                    return Err(DistributionWorkerTransitionError::StaleAck {
+                        endpoint: ack.index,
+                        generation: ack.generation,
+                    });
+                }
+                EndpointDisposition::CoordinatorStopped => {
+                    return Err(
+                        DistributionWorkerTransitionError::WorkerCoordinatorStopped {
+                            endpoint: ack.index,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(endpoint) = first_closed.filter(|_| !tolerate_closed) {
+            return Err(DistributionWorkerTransitionError::EndpointClosed {
+                endpoint,
+                partial: sent != 0,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TransitionGenerations {
+    transition: DistributionWorkerGeneration,
+    rollback: DistributionWorkerGeneration,
+}
+
+fn reserve_generations(
+    state: &mut BridgeState,
+) -> Result<TransitionGenerations, DistributionWorkerTransitionError> {
+    let transition = state
+        .next_generation
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(DistributionWorkerTransitionError::GenerationExhausted)?;
+    let rollback = transition
+        .get()
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(DistributionWorkerTransitionError::GenerationExhausted)?;
+    state.next_generation = rollback.get();
+    Ok(TransitionGenerations {
+        transition: DistributionWorkerGeneration(transition),
+        rollback: DistributionWorkerGeneration(rollback),
+    })
+}
+
+/// The scheduler-owned endpoint for one non-primary distribution worker.
+///
+/// Runtime compositions explicitly call [`Self::drive`] at a scheduler
+/// boundary. An endpoint with no active capability drains only transition
+/// commands and never owns a `DreamNode`, listener, peer, or visible-identity
+/// lifecycle.
+#[doc(hidden)]
+pub struct DistributionWorkerEndpoint {
+    index: usize,
+    scheduler_id: SchedulerId,
+    vm_scope: ReplyScope,
+    commands: mpsc::Receiver<WorkerCommand>,
+    last_generation: u64,
+    active: Option<DynamicDistributionWorkerRuntime>,
+}
+
+impl DistributionWorkerEndpoint {
+    /// Apply pending generation commands and publish current worker operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistributionWorkerEndpointError::ForeignScheduler`] before
+    /// consuming a command when `scheduler` is not this endpoint's factory
+    /// assignment. Returns
+    /// [`DistributionWorkerEndpointError::CoordinatorStopped`] without taking
+    /// pending worker operations when the primary-side receiver lease is gone.
+    pub fn drive(
+        &mut self,
+        scheduler: &mut Scheduler,
+    ) -> Result<(), DistributionWorkerEndpointError> {
+        let sender = scheduler.host_op_sender();
+        if scheduler.scheduler_id() != self.scheduler_id
+            || !self.vm_scope.same_vm(sender.reply_scope())
+        {
+            return Err(DistributionWorkerEndpointError::ForeignScheduler {
+                expected: self.scheduler_id,
+                actual: scheduler.scheduler_id(),
+            });
+        }
+        while let Ok(command) = self.commands.try_recv() {
+            self.apply(command, scheduler)?;
+        }
+        if let Some(active) = self.active.as_mut() {
+            active
+                .publish_ops(scheduler)
+                .map_err(|DistributionWorkerCoordinatorStopped| {
+                    DistributionWorkerEndpointError::CoordinatorStopped
+                })?;
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        command: WorkerCommand,
+        scheduler: &mut Scheduler,
+    ) -> Result<(), DistributionWorkerEndpointError> {
+        let generation = command.generation();
+        if generation.get() <= self.last_generation {
+            command.acknowledge(self.index, EndpointDisposition::Stale);
+            return Ok(());
+        }
+
+        let result = match &command {
+            WorkerCommand::Activate { capability, .. } => {
+                let mut runtime = capability.runtime();
+                // `publish_ops` installs the VM-shared public identity and this
+                // scheduler's wire alias before it considers any operation.
+                match runtime.publish_ops(scheduler) {
+                    Ok(()) => {
+                        self.active = Some(runtime);
+                        Ok(())
+                    }
+                    Err(DistributionWorkerCoordinatorStopped) => {
+                        Err(DistributionWorkerEndpointError::CoordinatorStopped)
+                    }
+                }
+            }
+            WorkerCommand::Quiesce { .. } => {
+                let publication = if let Some(active) = self.active.as_mut() {
+                    // The coordinator sends Quiesce only after an applied
+                    // VM-wide HostOp fence. Publish the final scheduler-owned
+                    // operations before removing capability or acknowledging.
+                    active
+                        .publish_ops(scheduler)
+                        .map_err(|DistributionWorkerCoordinatorStopped| {
+                            DistributionWorkerEndpointError::CoordinatorStopped
+                        })
+                } else {
+                    Ok(())
+                };
+                if publication.is_ok() {
+                    self.active = None;
+                }
+                publication
+            }
+        };
+        self.last_generation = generation.get();
+        command.acknowledge(
+            self.index,
+            if result.is_ok() {
+                EndpointDisposition::Applied
+            } else {
+                EndpointDisposition::CoordinatorStopped
+            },
+        );
+        result
+    }
+}
+
+/// Why a worker endpoint rejected a scheduler-boundary drive.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DistributionWorkerEndpointError {
+    /// The endpoint was driven by another scheduler ID or another VM.
+    #[error("distribution worker endpoint belongs to scheduler {expected:?}, not {actual:?}")]
+    ForeignScheduler {
+        /// Scheduler ID assigned by the endpoint's factory-owned set.
+        expected: SchedulerId,
+        /// Scheduler ID presented to this drive call.
+        actual: SchedulerId,
+    },
+    /// The primary-side worker-operation receiver no longer has an owner.
+    #[error("distribution worker coordinator is no longer alive")]
+    CoordinatorStopped,
+}
+
+/// Completion of one activation or quiescence transition.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DistributionWorkerTransitionOutcome {
+    /// Every worker installed the generation's capability and wire alias.
+    Activated(DistributionWorkerGeneration),
+    /// Every worker published final operations and removed its capability.
+    Quiesced(DistributionWorkerGeneration),
+}
+
+/// A non-cancelling wait handle for a distribution-worker transition.
+#[doc(hidden)]
+pub struct DistributionWorkerTransition {
+    result: mpsc::Receiver<
+        Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError>,
+    >,
+}
+
+impl DistributionWorkerTransition {
+    fn spawn(
+        transition: impl FnOnce() -> Result<
+            DistributionWorkerTransitionOutcome,
+            DistributionWorkerTransitionError,
+        > + Send
+        + 'static,
+    ) -> Self {
+        let (result_tx, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("dreamvm-dist-worker-transition".into())
+            .spawn(move || {
+                let _ = result_tx.send(transition());
+            })
+            .expect("distribution transition coordinator thread must spawn");
+        Self { result }
+    }
+
+    /// Wait until the transition, including any required rollback, finishes.
+    pub fn wait(
+        self,
+    ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
+        self.result
+            .recv()
+            .unwrap_or(Err(DistributionWorkerTransitionError::CoordinatorStopped))
+    }
+
+    /// Probe completion without cancelling or blocking the transition.
+    pub fn try_wait(
+        &self,
+    ) -> Option<Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError>>
+    {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(DistributionWorkerTransitionError::CoordinatorStopped))
+            }
+        }
+    }
+}
+
+/// Why a VM-wide distribution-worker transition did not complete.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DistributionWorkerTransitionError {
+    /// The runtime has not opted into this bridge's dynamic worker lane.
+    #[error("distribution runtime has no dynamic worker binding")]
+    UnboundRuntime,
+    /// The runtime is bound to another scheduler set or primary.
+    #[error("distribution runtime belongs to another scheduler-set primary")]
+    ForeignRuntime,
+    /// Another activate or quiesce transition still owns the bridge.
+    #[error("a distribution-worker transition is already in flight")]
+    TransitionInFlight,
+    /// Activation was requested while a capability was already active.
+    #[error("distribution-worker capability is already active")]
+    AlreadyActive,
+    /// Quiescence was requested before activation completed.
+    #[error("distribution-worker capability is not active")]
+    NotActive,
+    /// The transition and its rollback generation cannot both be reserved.
+    #[error("distribution-worker transition generations exhausted")]
+    GenerationExhausted,
+    /// The primary scheduler no longer accepts the VM-wide fence.
+    #[error("primary scheduler closed before distribution-worker quiescence")]
+    PrimaryClosed,
+    /// The bounded primary ingress had no immediate capacity for the fence.
+    #[error("primary scheduler ingress is full before distribution-worker quiescence")]
+    PrimaryIngressFull,
+    /// A participating scheduler stopped before applied VM-wide quiescence.
+    #[error("VM-wide quiescence fence failed")]
+    FenceFailed,
+    /// Live schedulers did not finish the VM-wide fence before the bound.
+    #[error("VM-wide quiescence fence timed out")]
+    FenceTimeout,
+    /// One endpoint dropped its command receiver.
+    #[error("distribution-worker endpoint {endpoint} is closed")]
+    EndpointClosed {
+        /// Zero-based endpoint index among non-primary workers.
+        endpoint: usize,
+        /// Whether another endpoint may already have applied the command.
+        partial: bool,
+    },
+    /// A live endpoint did not acknowledge before the transition bound.
+    #[error("distribution-worker endpoint acknowledgement timed out")]
+    EndpointTimeout,
+    /// Every remaining endpoint acknowledgement sender closed.
+    #[error("distribution-worker endpoint acknowledgement channel closed")]
+    EndpointAckClosed,
+    /// An endpoint produced a duplicate, unknown, or wrong-generation ack.
+    #[error("distribution-worker endpoint returned an invalid acknowledgement")]
+    InvalidAck,
+    /// An endpoint rejected a command older than its applied generation.
+    #[error("distribution-worker endpoint {endpoint} rejected stale generation {generation:?}")]
+    StaleAck {
+        /// Zero-based endpoint index among non-primary workers.
+        endpoint: usize,
+        /// Generation the endpoint rejected.
+        generation: DistributionWorkerGeneration,
+    },
+    /// A worker could not retain the primary-side operation receiver.
+    #[error("distribution worker endpoint {endpoint} lost its coordinator")]
+    WorkerCoordinatorStopped {
+        /// Zero-based endpoint index among non-primary workers.
+        endpoint: usize,
+    },
+    /// The transition failed and its compensating transition also failed.
+    #[error("distribution-worker transition failed ({transition}); rollback failed ({rollback})")]
+    RollbackFailed {
+        /// Original transition failure.
+        transition: Box<Self>,
+        /// Compensating transition failure.
+        rollback: Box<Self>,
+    },
+    /// The owned transition coordinator ended without publishing a result.
+    #[error("distribution-worker transition coordinator stopped")]
+    CoordinatorStopped,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::PendingDistRelationshipNoproc;
+    use dreamvm_sched::{Scheduler, SchedulerSet};
+    use erly_symbols::{Atom, NodeName, Pid, Ref};
+
+    use super::*;
+    use crate::driver::WorkerDistOp;
+    use crate::{DistributionRuntime, DreamNode};
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+    }
+
+    fn runtime(primary: &Scheduler) -> DistributionRuntime {
+        DistributionRuntime::new(
+            DreamNode::start(
+                NodeName::parse("dynamic@host").unwrap(),
+                "cookie",
+                primary.arc_atom_table(),
+            )
+            .unwrap(),
+            None,
+        )
+    }
+
+    fn two_scheduler_bridge() -> (
+        Scheduler,
+        Scheduler,
+        DistributionWorkerBridge,
+        DistributionWorkerEndpoint,
+        DistributionRuntime,
+    ) {
+        let set = SchedulerSet::build(scheduler(), 2);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let primary = schedulers.remove(0);
+        let worker = schedulers.remove(0);
+        let endpoint = endpoints.remove(0);
+        let mut runtime = runtime(&primary);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+        (primary, worker, bridge, endpoint, runtime)
+    }
+
+    fn drive_transition(
+        primary: &mut Scheduler,
+        worker: &mut Scheduler,
+        endpoint: &mut DistributionWorkerEndpoint,
+        transition: &DistributionWorkerTransition,
+    ) -> Result<DistributionWorkerTransitionOutcome, DistributionWorkerTransitionError> {
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            endpoint.drive(worker).unwrap();
+            if let Some(result) = transition.try_wait() {
+                return result;
+            }
+            std::thread::yield_now();
+        }
+        panic!("distribution worker transition did not settle deterministically");
+    }
+
+    fn generation(value: u64) -> DistributionWorkerGeneration {
+        DistributionWorkerGeneration(NonZeroU64::new(value).unwrap())
+    }
+
+    #[test]
+    fn s2_activation_installs_wire_alias_and_publishes_worker_ops() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let transition = bridge.activate(&runtime).unwrap();
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
+        assert_eq!(
+            worker.process_table().wire_node_alias(),
+            Some(&Atom::known("dynamic@host"))
+        );
+        let expected_node = NodeName::parse("dynamic@host").unwrap();
+        assert_eq!(primary.eval_handle().live_node(), expected_node);
+        assert_eq!(worker.eval_handle().live_node(), expected_node);
+
+        let local = Pid::new("dynamic@host".parse().unwrap(), 19, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[72]).unwrap();
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_,
+            });
+        endpoint.drive(&mut worker).unwrap();
+        assert!(matches!(
+            runtime.try_take_worker_op_for_test(),
+            Some(WorkerDistOp::RelationshipNoprocs(entries)) if entries.len() == 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn s2_quiesce_publishes_final_ops_before_ack_and_primary_drain() {
+        let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
+        let activate = bridge.activate(&runtime).unwrap();
+        drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
+
+        let quiesce = bridge.quiesce().unwrap();
+        let mut command = None;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            match endpoint.commands.try_recv() {
+                Ok(next) => {
+                    command = Some(next);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("quiescence command channel closed")
+                }
+            }
+        }
+        let command = command.expect("quiescence command did not arrive");
+
+        let local = Pid::new("dynamic@host".parse().unwrap(), 20, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 8, 0, 1);
+        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[73]).unwrap();
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_,
+            });
+        endpoint.apply(command, &mut worker).unwrap();
+        assert!(matches!(
+            quiesce.wait(),
+            Ok(DistributionWorkerTransitionOutcome::Quiesced(_))
+        ));
+        assert!(
+            endpoint.active.is_none(),
+            "worker capability is removed before the primary drain"
+        );
+        assert_eq!(runtime.drain_quiesced_worker_ops(&mut primary).await, Ok(1));
+        assert!(runtime.try_take_worker_op_for_test().is_none());
+    }
+
+    #[test]
+    fn stale_generation_is_an_acknowledged_no_op() {
+        let set = SchedulerSet::build(scheduler(), 2);
+        let (_bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let _primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let coordinator = DistributionWorkerCoordinatorLease::new();
+        let capability = WorkerCapability {
+            coordinator: coordinator.sender(),
+            coordinator_notify: Arc::new(tokio::sync::Notify::new()),
+            node_name: NodeName::parse("dynamic@host").unwrap(),
+        };
+        let mut endpoint = endpoints.remove(0);
+
+        let (ack, applied) = mpsc::sync_channel(1);
+        endpoint
+            .apply(
+                WorkerCommand::Activate {
+                    generation: generation(2),
+                    capability,
+                    ack,
+                },
+                &mut worker,
+            )
+            .unwrap();
+        assert_eq!(
+            applied.recv().unwrap().disposition,
+            EndpointDisposition::Applied
+        );
+
+        let (ack, stale) = mpsc::sync_channel(1);
+        endpoint
+            .apply(
+                WorkerCommand::Quiesce {
+                    generation: generation(1),
+                    ack,
+                },
+                &mut worker,
+            )
+            .unwrap();
+        assert_eq!(
+            stale.recv().unwrap().disposition,
+            EndpointDisposition::Stale
+        );
+        assert!(endpoint.active.is_some());
+        assert_eq!(endpoint.last_generation, 2);
+    }
+
+    #[test]
+    fn never_active_endpoint_drive_has_no_identity_or_capability_effect() {
+        let set = SchedulerSet::build(scheduler(), 2);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let _primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let mut endpoint = endpoints.remove(0);
+
+        assert!(matches!(
+            bridge.quiesce(),
+            Err(DistributionWorkerTransitionError::NotActive)
+        ));
+        endpoint.drive(&mut worker).unwrap();
+        assert!(endpoint.active.is_none());
+        assert_eq!(endpoint.last_generation, 0);
+        assert!(worker.process_table().wire_node_alias().is_none());
+    }
+
+    #[test]
+    fn dropped_s2_endpoint_fails_activation_without_partial_state() {
+        let (primary, worker, bridge, endpoint, runtime) = two_scheduler_bridge();
+        drop((primary, worker, endpoint));
+        let transition = bridge.activate(&runtime).unwrap();
+        assert!(matches!(
+            transition.wait(),
+            Err(DistributionWorkerTransitionError::EndpointClosed {
+                endpoint: 0,
+                partial: false,
+            })
+        ));
+    }
+
+    #[test]
+    fn activation_rejects_unbound_and_foreign_runtimes_before_mutation() {
+        let set = SchedulerSet::build(scheduler(), 2);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let mut endpoint = endpoints.remove(0);
+
+        let unbound = runtime(&primary);
+        assert!(matches!(
+            bridge.activate(&unbound),
+            Err(DistributionWorkerTransitionError::UnboundRuntime)
+        ));
+
+        let foreign_set = SchedulerSet::build(scheduler(), 2);
+        let mut foreign_schedulers = foreign_set.into_schedulers();
+        let foreign_primary = foreign_schedulers.remove(0);
+        let mut foreign = runtime(&foreign_primary);
+        foreign.bind_dynamic_workers(&foreign_primary).unwrap();
+        assert!(matches!(
+            bridge.activate(&foreign),
+            Err(DistributionWorkerTransitionError::ForeignRuntime)
+        ));
+
+        let state = bridge.state.lock().expect("worker bridge state poisoned");
+        assert_eq!(state.next_generation, 0);
+        assert!(!state.transition_in_flight);
+        assert!(state.active.is_none());
+        drop(state);
+        endpoint.drive(&mut worker).unwrap();
+        assert_eq!(endpoint.last_generation, 0);
+        assert!(endpoint.active.is_none());
+        assert!(worker.process_table().wire_node_alias().is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamic_drain_rejects_a_non_primary_scheduler_without_consuming() {
+        let (mut primary, mut worker, bridge, mut endpoint, mut runtime) = two_scheduler_bridge();
+        let activate = bridge.activate(&runtime).unwrap();
+        drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
+
+        let local = Pid::new("dynamic@host".parse().unwrap(), 31, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 11, 0, 1);
+        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[75]).unwrap();
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_,
+            });
+        endpoint.drive(&mut worker).unwrap();
+
+        assert_eq!(
+            runtime.drain_quiesced_worker_ops(&mut worker).await,
+            Err(crate::DistributionWorkerDrainError::ForeignPrimary)
+        );
+        assert_eq!(
+            runtime.drain_quiesced_worker_ops(&mut primary).await,
+            Ok(1),
+            "the rejected drain must leave the dynamic FIFO untouched"
+        );
+    }
+
+    #[test]
+    fn bridge_lease_outlives_runtime_and_dead_lease_preserves_worker_ops() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let transition = bridge.activate(&runtime).unwrap();
+        drop(runtime);
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
+
+        drop(bridge);
+        let local = Pid::new("dynamic@host".parse().unwrap(), 21, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
+        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[74]).unwrap();
+        worker
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_,
+            });
+        let (ack, result) = mpsc::sync_channel(1);
+        assert_eq!(
+            endpoint.apply(
+                WorkerCommand::Quiesce {
+                    generation: generation(3),
+                    ack,
+                },
+                &mut worker,
+            ),
+            Err(DistributionWorkerEndpointError::CoordinatorStopped)
+        );
+        assert_eq!(
+            result.recv().unwrap().disposition,
+            EndpointDisposition::CoordinatorStopped,
+            "a dead receiver cannot be acknowledged as applied"
+        );
+        assert_eq!(
+            worker
+                .process_table()
+                .pending_dist_relationship_noprocs
+                .len(),
+            1,
+            "a dead coordinator must not destructively consume worker state"
+        );
+    }
+
+    #[test]
+    fn foreign_scheduler_cannot_apply_an_endpoint_command() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let foreign_set = SchedulerSet::build(scheduler(), 2);
+        let mut foreign_schedulers = foreign_set.into_schedulers();
+        let _foreign_primary = foreign_schedulers.remove(0);
+        let mut foreign_worker = foreign_schedulers.remove(0);
+        let transition = bridge.activate(&runtime).unwrap();
+
+        assert!(matches!(
+            endpoint.drive(&mut foreign_worker),
+            Err(DistributionWorkerEndpointError::ForeignScheduler {
+                expected: SchedulerId(2),
+                actual: SchedulerId(2),
+            })
+        ));
+        assert!(foreign_worker.process_table().wire_node_alias().is_none());
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &transition),
+            Ok(DistributionWorkerTransitionOutcome::Activated(_))
+        ));
+    }
+
+    #[test]
+    fn dropped_transition_handle_does_not_cancel_activation() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        drop(bridge.activate(&runtime).unwrap());
+
+        let mut quiesce = None;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            endpoint.drive(&mut worker).unwrap();
+            match bridge.quiesce() {
+                Ok(transition) => {
+                    quiesce = Some(transition);
+                    break;
+                }
+                Err(DistributionWorkerTransitionError::TransitionInFlight)
+                | Err(DistributionWorkerTransitionError::NotActive) => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("activation completed with unexpected state: {error}"),
+            }
+        }
+        let quiesce = quiesce.expect("dropped activation handle cancelled the transition");
+        assert!(matches!(
+            drive_transition(&mut primary, &mut worker, &mut endpoint, &quiesce),
+            Ok(DistributionWorkerTransitionOutcome::Quiesced(_))
+        ));
+    }
+
+    #[test]
+    fn dropped_transition_handle_does_not_cancel_quiescence() {
+        let (mut primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let activate = bridge.activate(&runtime).unwrap();
+        drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
+        drop(bridge.quiesce().unwrap());
+
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            endpoint.drive(&mut worker).unwrap();
+            let state = bridge.state.lock().expect("worker bridge state poisoned");
+            if !state.transition_in_flight {
+                assert!(state.active.is_none());
+                assert!(endpoint.active.is_none());
+                return;
+            }
+            drop(state);
+            std::thread::yield_now();
+        }
+        panic!("dropped quiescence handle cancelled the transition");
+    }
+
+    #[test]
+    fn fence_timeout_retains_active_capability_and_receiver_lease() {
+        let set = SchedulerSet::build(scheduler(), 2);
+        let (bridge, mut endpoints) =
+            DistributionWorkerBridge::new(&set, Duration::from_millis(10));
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let mut endpoint = endpoints.remove(0);
+        let mut runtime = runtime(&primary);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+        let activate = bridge.activate(&runtime).unwrap();
+        drive_transition(&mut primary, &mut worker, &mut endpoint, &activate).unwrap();
+        let active_generation = endpoint.last_generation;
+
+        let quiesce = bridge.quiesce().unwrap();
+        assert_eq!(
+            quiesce.wait(),
+            Err(DistributionWorkerTransitionError::FenceTimeout)
+        );
+        let state = bridge.state.lock().expect("worker bridge state poisoned");
+        assert!(state.active.is_some());
+        assert!(!state.transition_in_flight);
+        drop(state);
+        assert!(endpoint.active.is_some());
+        assert_eq!(endpoint.last_generation, active_generation);
+    }
+
+    #[test]
+    fn near_exhaustion_rejects_before_a_partial_activation() {
+        let set = SchedulerSet::build(scheduler(), 3);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let closed = endpoints.pop().unwrap();
+        drop(closed);
+        let mut endpoint = endpoints.pop().unwrap();
+        let primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let _endpointless_worker = schedulers.remove(0);
+        let mut runtime = runtime(&primary);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+        bridge
+            .state
+            .lock()
+            .expect("worker bridge state poisoned")
+            .next_generation = u64::MAX - 1;
+
+        assert!(matches!(
+            bridge.activate(&runtime),
+            Err(DistributionWorkerTransitionError::GenerationExhausted)
+        ));
+        endpoint.drive(&mut worker).unwrap();
+        assert!(endpoint.active.is_none());
+        assert!(worker.process_table().wire_node_alias().is_none());
+        assert_eq!(
+            bridge
+                .state
+                .lock()
+                .expect("worker bridge state poisoned")
+                .next_generation,
+            u64::MAX - 1
+        );
+    }
+
+    #[test]
+    fn partial_activation_rolls_back_the_remaining_live_endpoint() {
+        let set = SchedulerSet::build(scheduler(), 3);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let closed = endpoints.pop().unwrap();
+        drop(closed);
+        let mut endpoint = endpoints.pop().unwrap();
+        let mut primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let mut endpointless_worker = schedulers.remove(0);
+        let mut runtime = runtime(&primary);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+
+        let transition = bridge.activate(&runtime).unwrap();
+        let mut result = None;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            let _ = endpointless_worker.run_one_gated();
+            endpoint.drive(&mut worker).unwrap();
+            if let Some(outcome) = transition.try_wait() {
+                result = Some(outcome);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let result = result.expect("partial activation rollback did not settle");
+
+        assert!(matches!(
+            result,
+            Err(DistributionWorkerTransitionError::EndpointClosed {
+                endpoint: 1,
+                partial: true,
+            })
+        ));
+        assert!(
+            endpoint.active.is_none(),
+            "the newer rollback generation removes the live capability"
+        );
+        assert_eq!(
+            worker.process_table().wire_node_alias(),
+            Some(&Atom::known("dynamic@host")),
+            "rollback cannot retract a wire alias already published to a process table"
+        );
+        assert_eq!(
+            worker.eval_handle().live_node(),
+            NodeName::parse("dynamic@host").unwrap(),
+            "rollback cannot retract the scheduler set's shared live identity"
+        );
+    }
+
+    #[test]
+    fn partial_quiescence_reactivates_every_remaining_live_endpoint() {
+        let set = SchedulerSet::build(scheduler(), 3);
+        let (bridge, mut endpoints) = DistributionWorkerBridge::new(&set, Duration::from_secs(1));
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut worker = schedulers.remove(0);
+        let mut other_worker = schedulers.remove(0);
+        let mut endpoint = endpoints.remove(0);
+        let mut closed_endpoint = endpoints.remove(0);
+        let mut runtime = runtime(&primary);
+        runtime.bind_dynamic_workers(&primary).unwrap();
+
+        let activate = bridge.activate(&runtime).unwrap();
+        let mut activated = None;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            let _ = other_worker.run_one_gated();
+            endpoint.drive(&mut worker).unwrap();
+            closed_endpoint.drive(&mut other_worker).unwrap();
+            if let Some(outcome) = activate.try_wait() {
+                activated = Some(outcome);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            activated,
+            Some(Ok(DistributionWorkerTransitionOutcome::Activated(_)))
+        ));
+        drop(closed_endpoint);
+
+        let quiesce = bridge.quiesce().unwrap();
+        let mut result = None;
+        for _ in 0..10_000 {
+            let _ = primary.run_one_gated();
+            let _ = worker.run_one_gated();
+            let _ = other_worker.run_one_gated();
+            endpoint.drive(&mut worker).unwrap();
+            if let Some(outcome) = quiesce.try_wait() {
+                result = Some(outcome);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            result,
+            Some(Err(DistributionWorkerTransitionError::EndpointClosed {
+                endpoint: 1,
+                partial: true,
+            }))
+        ));
+        assert!(endpoint.active.is_some());
+        assert!(
+            bridge
+                .state
+                .lock()
+                .expect("worker bridge state poisoned")
+                .active
+                .is_some(),
+            "failed quiescence keeps the receiver lease and active bridge state"
+        );
+    }
+}
