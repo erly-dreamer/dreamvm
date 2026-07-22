@@ -19,13 +19,13 @@ use crate::types::{ApplyMfa, BootScript, Instruction};
 /// The input must be the top-level term from a `.boot` file:
 /// `{script, {Name, Vsn}, Instructions}` as produced by
 /// `systools_make:generate_script/4` via `term_to_binary/1`.
-pub fn from_term(term: Term) -> Result<BootScript, BootScriptError> {
+pub fn from_term(mut term: Term) -> Result<BootScript, BootScriptError> {
     // Top-level must be a 3-tuple.
-    let elems = match term {
-        Term::Tuple(elems) if elems.len() == 3 => elems,
+    let elems = match &mut term {
+        Term::Tuple(elems) if elems.len() == 3 => std::mem::take(elems),
         other => {
             return Err(BootScriptError::NotScriptTuple {
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
@@ -78,9 +78,9 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
 // Identifier decoder
 // ---------------------------------------------------------------------------
 
-fn decode_identifier(term: Term) -> Result<(String, String), BootScriptError> {
-    let elems = match term {
-        Term::Tuple(elems) if elems.len() == 2 => elems,
+fn decode_identifier(mut term: Term) -> Result<(String, String), BootScriptError> {
+    let elems = match &mut term {
+        Term::Tuple(elems) if elems.len() == 2 => std::mem::take(elems),
         _ => {
             return Err(BootScriptError::BadIdentifier {
                 detail: "expected a 2-tuple {Name, Vsn}",
@@ -107,15 +107,15 @@ fn decode_identifier(term: Term) -> Result<(String, String), BootScriptError> {
 // Instruction decoder
 // ---------------------------------------------------------------------------
 
-fn decode_instruction(term: Term) -> Result<Instruction, BootScriptError> {
+fn decode_instruction(mut term: Term) -> Result<Instruction, BootScriptError> {
     // Every instruction is a tagged tuple `{Tag, ...}` except
     // `{kernel_load_completed}` which is a 1-tuple.
-    let elems = match term {
-        Term::Tuple(elems) if !elems.is_empty() => elems,
+    let elems = match &mut term {
+        Term::Tuple(elems) if !elems.is_empty() => std::mem::take(elems),
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: "<instruction>",
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
@@ -223,12 +223,12 @@ fn decode_kernel_process(elems: Vec<Term>) -> Result<Instruction, BootScriptErro
     let server_term = it.next().unwrap();
     let mfa_term = it.next().unwrap();
 
-    let server = match server_term {
-        Term::Atom(a) => a,
+    let server = match &server_term {
+        Term::Atom(a) => a.clone(),
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: "kernelProcess",
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
@@ -255,13 +255,13 @@ fn decode_apply(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
 // MFA decoder
 // ---------------------------------------------------------------------------
 
-fn decode_mfa(term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptError> {
-    let elems = match term {
-        Term::Tuple(elems) if elems.len() == 3 => elems,
+fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptError> {
+    let elems = match &mut term {
+        Term::Tuple(elems) if elems.len() == 3 => std::mem::take(elems),
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
@@ -271,22 +271,22 @@ fn decode_mfa(term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptError
     let f_term = it.next().unwrap();
     let a_term = it.next().unwrap();
 
-    let module = match m_term {
-        Term::Atom(a) => a,
+    let module = match &m_term {
+        Term::Atom(a) => a.clone(),
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
 
-    let function = match f_term {
-        Term::Atom(a) => a,
+    let function = match &f_term {
+        Term::Atom(a) => a.clone(),
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
@@ -311,11 +311,11 @@ fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScri
 
     items
         .into_iter()
-        .map(|item| match item {
-            Term::Atom(a) => Ok(a),
+        .map(|item| match &item {
+            Term::Atom(a) => Ok(a.clone()),
             other => Err(BootScriptError::InstructionShape {
                 tag: ctx,
-                got: describe_term(&other),
+                got: describe_term(other),
             }),
         })
         .collect()
@@ -328,16 +328,17 @@ fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScri
 /// Consume a `Term` as a proper list, returning the elements.
 ///
 /// Returns `Err(TermDescription)` for improper lists and non-list terms.
-pub(crate) fn as_proper_list(term: Term) -> Result<Vec<Term>, erly_etf::TermDescription> {
-    match term {
+pub(crate) fn as_proper_list(mut term: Term) -> Result<Vec<Term>, erly_etf::TermDescription> {
+    if let Term::List { tail, .. } = &term
+        && !matches!(tail.as_ref(), Term::Nil)
+    {
+        return Err(describe_term(&term));
+    }
+
+    match &mut term {
         Term::Nil => Ok(Vec::new()),
-        Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
-                return Err(describe_term(&Term::List { elements, tail }));
-            }
-            Ok(elements)
-        }
-        other => Err(describe_term(&other)),
+        Term::List { elements, .. } => Ok(std::mem::take(elements)),
+        other => Err(describe_term(other)),
     }
 }
 

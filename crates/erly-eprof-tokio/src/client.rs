@@ -228,11 +228,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
                 reason: Box::new(reason.clone()),
             });
         }
-        match reply {
-            Term::Atom(a) => Ok(a),
-            other => Err(EprofTokioClientError::UnexpectedReply {
+        match &reply {
+            Term::Atom(a) => Ok(a.clone()),
+            _ => Err(EprofTokioClientError::UnexpectedReply {
                 call: "erlang:node/0",
-                term: Box::new(other),
+                term: Box::new(reply),
             }),
         }
     }
@@ -716,16 +716,16 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
             reason: Box::new(reason.clone()),
         });
     }
-    match reply {
-        Term::Pid(p) => rpc.set_default_gleader(Some(p)),
+    match &reply {
+        Term::Pid(p) => rpc.set_default_gleader(Some(p.clone())),
         // Atom `undefined` is the legitimate "user is not registered" reply on
         // stripped-down BEAMs. Leave the default unset; the self_pid fallback
         // applies and the caller accepts the documented hang risk.
         Term::Atom(a) if a.as_str() == "undefined" => {}
-        other => {
+        _ => {
             return Err(EprofTokioClientError::UnexpectedReply {
                 call: WHEREIS_LABEL,
-                term: Box::new(other),
+                term: Box::new(reply),
             });
         }
     }
@@ -867,39 +867,40 @@ fn file_open_error_reason(call: &'static str, reason: &str) -> erly_file::FileEr
 }
 
 /// Decode an `erlang:processes/0` reply into a `Vec<Pid>`.
-fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofTokioClientError> {
+fn extract_processes_reply(mut reply: Term) -> Result<Vec<Pid>, EprofTokioClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "erlang:processes/0",
             reason: Box::new(reason.clone()),
         });
     }
-    match reply {
+    match &mut reply {
         Term::Nil => Ok(vec![]),
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(EprofTokioClientError::UnexpectedReply {
                     call: "erlang:processes/0",
-                    term: Box::new(Term::List { elements, tail }),
+                    term: Box::new(reply),
                 });
             }
+            let elements = std::mem::take(elements);
             let mut pids = Vec::with_capacity(elements.len());
             for el in elements {
-                match el {
-                    Term::Pid(p) => pids.push(p),
-                    other => {
+                match &el {
+                    Term::Pid(p) => pids.push(p.clone()),
+                    _ => {
                         return Err(EprofTokioClientError::UnexpectedReply {
                             call: "erlang:processes/0",
-                            term: Box::new(other),
+                            term: Box::new(el),
                         });
                     }
                 }
             }
             Ok(pids)
         }
-        other => Err(EprofTokioClientError::UnexpectedReply {
+        _ => Err(EprofTokioClientError::UnexpectedReply {
             call: "erlang:processes/0",
-            term: Box::new(other),
+            term: Box::new(reply),
         }),
     }
 }

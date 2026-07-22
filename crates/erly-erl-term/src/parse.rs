@@ -992,8 +992,15 @@ impl<'a> Parser<'a> {
 /// improper tail. A tail that is `Term::Nil` or another `Term::List` is
 /// therefore spliced onto `elements`; any other tail (an integer, atom,
 /// etc.) stays an improper-list tail, e.g. `[1 | 2]`.
-fn cons_list(mut elements: Vec<Term>, tail: Term) -> Term {
-    match tail {
+fn cons_list(mut elements: Vec<Term>, mut tail: Term) -> Term {
+    if !matches!(&tail, Term::Nil | Term::List { .. }) {
+        return Term::List {
+            elements,
+            tail: Box::new(tail),
+        };
+    }
+
+    match &mut tail {
         Term::Nil => Term::List {
             elements,
             tail: Box::new(Term::Nil),
@@ -1002,16 +1009,13 @@ fn cons_list(mut elements: Vec<Term>, tail: Term) -> Term {
             elements: tail_elements,
             tail: tail_tail,
         } => {
-            elements.extend(tail_elements);
+            elements.append(tail_elements);
             Term::List {
                 elements,
-                tail: tail_tail,
+                tail: std::mem::replace(tail_tail, Box::new(Term::Nil)),
             }
         }
-        other => Term::List {
-            elements,
-            tail: Box::new(other),
-        },
+        _ => unreachable!("non-list tails returned above"),
     }
 }
 

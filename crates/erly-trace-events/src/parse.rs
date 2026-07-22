@@ -60,10 +60,10 @@ fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
     Err(TraceError::UnknownTraceShape { term })
 }
 
-fn parse_trace(term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
-    let tuple = match term {
-        Term::Tuple(els) => els,
-        t => return Err(TraceError::UnknownTraceShape { term: t }),
+fn parse_trace(mut term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
+    let tuple = match &mut term {
+        Term::Tuple(els) => std::mem::take(els),
+        _ => return Err(TraceError::UnknownTraceShape { term }),
     };
 
     // Minimum: {trace[_ts], Tracee, Tag, ...payload...} = 4 elements;
@@ -715,11 +715,11 @@ fn parse_tag_payload(
     }
 }
 
-fn parse_seq_trace(term: Term) -> Result<TraceEvent, TraceError> {
+fn parse_seq_trace(mut term: Term) -> Result<TraceEvent, TraceError> {
     // {seq_trace, Label, Info} or {seq_trace, Label, Info, Timestamp}
-    let tuple = match term {
-        Term::Tuple(els) => els,
-        t => return Err(TraceError::UnknownTraceShape { term: t }),
+    let tuple = match &mut term {
+        Term::Tuple(els) => std::mem::take(els),
+        _ => return Err(TraceError::UnknownTraceShape { term }),
     };
 
     if tuple.len() < 3 {

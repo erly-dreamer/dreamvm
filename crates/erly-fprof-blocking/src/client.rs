@@ -205,11 +205,11 @@ impl<A: Adapter> FprofClient<A> {
                 reason: Box::new(reason.clone()),
             });
         }
-        match reply {
-            Term::Atom(a) => Ok(a),
-            other => Err(FprofClientError::UnexpectedReply {
+        match &reply {
+            Term::Atom(a) => Ok(a.clone()),
+            _ => Err(FprofClientError::UnexpectedReply {
                 call: "erlang:node/0",
-                term: Box::new(other),
+                term: Box::new(reply),
             }),
         }
     }
@@ -630,13 +630,13 @@ pub fn bootstrap_default_gleader<A: Adapter>(
             reason: Box::new(reason.clone()),
         });
     }
-    match reply {
-        Term::Pid(p) => inner.set_default_gleader(Some(p)),
+    match &reply {
+        Term::Pid(p) => inner.set_default_gleader(Some(p.clone())),
         Term::Atom(a) if a.as_str() == "undefined" => {}
-        other => {
+        _ => {
             return Err(FprofClientError::UnexpectedReply {
                 call: WHEREIS_LABEL,
-                term: Box::new(other),
+                term: Box::new(reply),
             });
         }
     }

@@ -1429,7 +1429,7 @@ mod tests {
         match event {
             DistEvent::Message(msg) => match *msg {
                 DistMessage::RegSend { message, .. } => {
-                    let Term::Tuple(elems) = message else {
+                    let Term::Tuple(elems) = &message else {
                         panic!("message is not a tuple");
                     };
                     assert_eq!(elems.len(), 3, "expected 3-tuple envelope");

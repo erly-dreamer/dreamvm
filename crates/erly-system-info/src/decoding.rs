@@ -914,7 +914,10 @@ pub fn parse_memory_one_reply(
 /// Parse the reply from `erlang:nodes/0` or `erlang:nodes(Filter)`.
 ///
 /// Returns a list of `NodeName` values.
-pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>, SystemInfoError> {
+pub fn parse_nodes_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<Vec<NodeName>, SystemInfoError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(SystemInfoError::BadRpc {
             call,
@@ -931,8 +934,8 @@ pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>
             });
         }
     }
-    let elements: Vec<Term> = match term {
-        Term::List { elements, .. } => elements,
+    let elements: Vec<Term> = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         _ => unreachable!(),
     };
     let mut names = Vec::with_capacity(elements.len());
@@ -964,7 +967,7 @@ pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>
 /// Parse the reply from `erlang:nodes(Filters, Opts)` -- a list of
 /// `{NodeName, #{connection_id => _, node_type => _}}` pairs.
 pub fn parse_nodes_with_info_reply(
-    term: Term,
+    mut term: Term,
     _filter: &NodeFilter,
     opts: &NodesInfoOptions,
     call: &'static str,
@@ -985,8 +988,8 @@ pub fn parse_nodes_with_info_reply(
             });
         }
     }
-    let elements: Vec<Term> = match term {
-        Term::List { elements, .. } => elements,
+    let elements: Vec<Term> = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         _ => unreachable!(),
     };
     let mut result = Vec::with_capacity(elements.len());

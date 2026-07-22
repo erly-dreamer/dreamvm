@@ -132,8 +132,8 @@ fn exit_kill_process_then_verify_dead() {
             rpc.on_event(ev);
         }
         match rpc.poll(pending_id) {
-            erly_rpc::Status::Ready(reply) => match reply {
-                erly_etf::Term::Pid(p) => break p,
+            erly_rpc::Status::Ready(reply) => match &reply {
+                erly_etf::Term::Pid(p) => break p.clone(),
                 other => panic!("expected pid from spawn, got {other:?}"),
             },
             erly_rpc::Status::Pending => continue,
@@ -199,8 +199,8 @@ fn register_and_unregister_name() {
             rpc.on_event(ev);
         }
         match rpc.poll(spawn_id) {
-            erly_rpc::Status::Ready(reply) => match reply {
-                erly_etf::Term::Pid(p) => break p,
+            erly_rpc::Status::Ready(reply) => match &reply {
+                erly_etf::Term::Pid(p) => break p.clone(),
                 other => panic!("unexpected spawn reply: {other:?}"),
             },
             erly_rpc::Status::Pending => continue,

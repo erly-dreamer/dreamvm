@@ -181,7 +181,7 @@ fn call_envelope_is_three_tuple_starting_with_gen_call_atom() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     assert_eq!(top.len(), 3, "gen_call envelope is a 3-tuple");
@@ -198,7 +198,7 @@ fn call_envelope_second_element_is_from_with_alias_tag() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(from_with_alias) = &top[1] else {
@@ -226,7 +226,7 @@ fn call_envelope_third_element_carries_module_function_args_gleader() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -260,7 +260,7 @@ fn call_with_default_gleader_set_uses_it_in_request_tuple_4() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -283,7 +283,7 @@ fn call_with_default_gleader_cleared_falls_back_to_self_pid() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -313,7 +313,7 @@ fn call_with_gleader_overrides_the_default_gleader() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -376,7 +376,7 @@ fn cast_emits_reg_send_to_rex_with_two_tuple_envelope() {
     assert_eq!(&from, r.self_pid());
     assert_eq!(to_name.as_str(), "rex");
 
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("cast envelope must be a tuple");
     };
     assert_eq!(top.len(), 2, "gen_cast envelope is a 2-tuple");
@@ -396,7 +396,7 @@ fn cast_request_inner_tuple_is_cast_module_function_args_gleader() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("expected tuple");
     };
     let Term::Tuple(request) = &top[1] else {
@@ -829,7 +829,7 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
     assert_eq!(to_name.as_str(), "rex");
 
     // Outer envelope: {'$gen_call', {Pid, [alias|Ref]}, {block_call, M, F, A, Pid}}
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     assert_eq!(top.len(), 3, "gen_call envelope is a 3-tuple");
@@ -889,7 +889,7 @@ fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -947,7 +947,7 @@ fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -1010,7 +1010,7 @@ fn call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -1049,7 +1049,7 @@ fn block_call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_sl
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -1091,7 +1091,7 @@ fn call_with_gleader_pid_variant_still_encodes_bare_pid() {
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be a tuple");
     };
     let Term::Tuple(request) = &top[2] else {
@@ -1269,7 +1269,7 @@ fn server_call_emits_reg_send_with_two_tuple_message() {
     assert_eq!(&from, r.self_pid(), "from is self_pid");
     assert_eq!(to_name.as_str(), "my_server", "to_name is server_name");
 
-    let Term::Tuple(elems) = message else {
+    let Term::Tuple(elems) = &message else {
         panic!("message must be a tuple, got {message:?}");
     };
     assert_eq!(elems.len(), 2, "message is a 2-tuple {{self_pid, msg}}");
@@ -1355,7 +1355,7 @@ fn gen_server_call_named_emits_reg_send_with_gen_call_envelope() {
     assert_eq!(&from, r.self_pid());
     assert_eq!(to_name.as_str(), "my_gs");
 
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be tuple");
     };
     assert_eq!(top.len(), 3);
@@ -1380,7 +1380,7 @@ fn gen_server_call_pid_emits_send_with_gen_call_envelope() {
     };
     assert_eq!(to, target_pid, "Send target is the supplied pid");
 
-    let Term::Tuple(top) = message else {
+    let Term::Tuple(top) = &message else {
         panic!("envelope must be tuple");
     };
     assert_eq!(top.len(), 3);

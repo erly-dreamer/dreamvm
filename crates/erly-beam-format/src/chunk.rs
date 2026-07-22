@@ -885,8 +885,8 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                             let version_term = inner[0].clone();
                             let metadata = inner[1].clone();
                             let specs = inner[2].clone();
-                            let version = match version_term {
-                                Term::Atom(a) => a,
+                            let version = match &version_term {
+                                Term::Atom(a) => a.clone(),
                                 _ => unreachable!(
                                     "inner.len()==3 + outer guard matched \
                                      Term::Atom(\"elixir_v1\"); inner[0] is an Atom"

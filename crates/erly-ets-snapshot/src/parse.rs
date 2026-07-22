@@ -146,9 +146,9 @@ fn is_end_of_table(term: &Term) -> bool {
 /// Expected shape: `['$end_of_table', [{count, N}, {md5, <<16-byte>>}]]`,
 /// a 2-element proper list whose second element is a proper list of
 /// `{count, N}` and/or `{md5, Binary}` tuples.
-fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
-    let elements = match term {
-        Term::List { elements, .. } => elements,
+fn decode_trailer(mut term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
+    let elements = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         _ => {
             return Err(EtsSnapshotError::InvalidTrailer {
                 detail: "trailer is not a list".to_string(),
@@ -187,7 +187,7 @@ fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
                 object_count = Some(n);
             }
             "md5" => {
-                let bytes = match val {
+                let bytes = match &val {
                     Term::Binary(b) => b,
                     other => {
                         return Err(EtsSnapshotError::InvalidTrailer {
@@ -203,7 +203,7 @@ fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
                     });
                 }
                 let mut arr = [0u8; 16];
-                arr.copy_from_slice(&bytes);
+                arr.copy_from_slice(bytes);
                 md5 = Some(arr);
             }
             _ => {
@@ -217,8 +217,8 @@ fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
 
 /// Collect the elements of a proper list as `Vec<Term>`. Returns an
 /// `InvalidTrailer` error if the term is not a proper list.
-fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
-    let elems: Vec<Term> = match term {
+fn proplist_terms(mut term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
+    let elems: Vec<Term> = match &mut term {
         Term::Nil => Vec::new(),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -226,7 +226,7 @@ fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
                     detail: "trailer info list is improper".to_string(),
                 });
             }
-            elements
+            std::mem::take(elements)
         }
         other => {
             return Err(EtsSnapshotError::InvalidTrailer {
@@ -236,9 +236,9 @@ fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
     };
 
     let mut pairs = Vec::with_capacity(elems.len());
-    for elem in elems {
-        match elem {
-            Term::Tuple(ref v) if v.len() == 2 => {
+    for mut elem in elems {
+        match &mut elem {
+            Term::Tuple(v) if v.len() == 2 => {
                 let key = match &v[0] {
                     Term::Atom(a) => a.clone(),
                     other => {
@@ -247,10 +247,7 @@ fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
                         });
                     }
                 };
-                let val = match elem {
-                    Term::Tuple(mut v) => v.remove(1),
-                    _ => unreachable!(),
-                };
+                let val = v.pop().expect("len == 2");
                 pairs.push((key, val));
             }
             other => {
@@ -269,9 +266,9 @@ fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
 /// produced by `ets:tab2file` via `list_to_tuple(ets:info(Table) ++ ExtraKVs)`.
 /// `ets:info/1` returns a proplist `[{k,v}, ...]`, so `list_to_tuple` of
 /// that proplist yields a tuple of 2-tuples, not a flat alternating sequence.
-fn decode_header(term: Term) -> Result<EtsHeader, EtsSnapshotError> {
-    let elements = match term {
-        Term::Tuple(v) => v,
+fn decode_header(mut term: Term) -> Result<EtsHeader, EtsSnapshotError> {
+    let elements = match &mut term {
+        Term::Tuple(v) => std::mem::take(v),
         _ => {
             return Err(EtsSnapshotError::InvalidHeader {
                 detail: "header item is not a tuple".to_string(),
@@ -291,19 +288,13 @@ fn decode_header(term: Term) -> Result<EtsHeader, EtsSnapshotError> {
     let mut extended_info: Option<Vec<EtsExtendedInfo>> = None;
     let mut extras: Vec<(Atom, Term)> = Vec::new();
 
-    for elem in elements {
+    for mut elem in elements {
         // Each element must be a 2-tuple {K, V}.
-        let (k_term, v_term) = match elem {
-            Term::Tuple(ref v) if v.len() == 2 => {
-                // Move out of the outer match to avoid a borrow.
-                match elem {
-                    Term::Tuple(mut v) => {
-                        let vt = v.remove(1);
-                        let kt = v.remove(0);
-                        (kt, vt)
-                    }
-                    _ => unreachable!(),
-                }
+        let (k_term, v_term) = match &mut elem {
+            Term::Tuple(v) if v.len() == 2 => {
+                let vt = v.pop().expect("len == 2");
+                let kt = v.pop().expect("len == 1");
+                (kt, vt)
             }
             other => {
                 return Err(EtsSnapshotError::InvalidHeader {
@@ -312,8 +303,8 @@ fn decode_header(term: Term) -> Result<EtsHeader, EtsSnapshotError> {
             }
         };
 
-        let key_atom = match k_term {
-            Term::Atom(a) => a,
+        let key_atom = match &k_term {
+            Term::Atom(a) => a.clone(),
             other => {
                 return Err(EtsSnapshotError::InvalidHeader {
                     detail: format!("header key is not an atom: {other:?}"),
@@ -388,8 +379,8 @@ fn decode_header(term: Term) -> Result<EtsHeader, EtsSnapshotError> {
 
 /// Extract an `Atom` from a `Term::Atom`, or return `InvalidHeader`.
 fn atom_from_term(term: Term, key: &str) -> Result<Atom, EtsSnapshotError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(EtsSnapshotError::InvalidHeader {
             detail: format!("header key `{key}` value is not an atom: {other:?}"),
         }),
@@ -447,8 +438,8 @@ fn u32_from_term(term: Term, key: &str) -> Result<u32, EtsSnapshotError> {
 /// Decode the `extended_info` list of atoms to `Vec<EtsExtendedInfo>`.
 ///
 /// Unknown atoms are silently ignored for forward compatibility.
-fn decode_extended_info(term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnapshotError> {
-    let elements: Vec<Term> = match term {
+fn decode_extended_info(mut term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnapshotError> {
+    let elements: Vec<Term> = match &mut term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -456,7 +447,7 @@ fn decode_extended_info(term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnapshotE
                     detail: "header `extended_info` is an improper list".to_string(),
                 });
             }
-            elements
+            std::mem::take(elements)
         }
         other => {
             return Err(EtsSnapshotError::InvalidHeader {
@@ -467,7 +458,7 @@ fn decode_extended_info(term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnapshotE
 
     let mut result = Vec::with_capacity(elements.len());
     for elem in elements {
-        match elem {
+        match &elem {
             Term::Atom(a) => match a.as_str() {
                 "object_count" => result.push(EtsExtendedInfo::ObjectCount),
                 "md5sum" => result.push(EtsExtendedInfo::Md5Sum),

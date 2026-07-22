@@ -381,11 +381,7 @@ fn parse_record_field_inner(
     match &term {
         Term::Tuple(elems) if elems.len() == 3 => {
             // {record_field, ANNO, {atom, _, Name}} -- no default
-            let mut e = if let Term::Tuple(e) = term {
-                e
-            } else {
-                unreachable!()
-            };
+            let mut e = expect_tuple_arity(term, 3, "record_field")?;
             e.remove(0); // "record_field" tag
             let anno = decode_anno(e.remove(0))?;
             let name = parse_atom_name_term(e.remove(0))?;
@@ -393,11 +389,7 @@ fn parse_record_field_inner(
         }
         Term::Tuple(elems) if elems.len() == 4 => {
             // {record_field, ANNO, {atom, _, Name}, DefaultExpr}
-            let mut e = if let Term::Tuple(e) = term {
-                e
-            } else {
-                unreachable!()
-            };
+            let mut e = expect_tuple_arity(term, 4, "record_field")?;
             e.remove(0); // "record_field" tag
             let anno = decode_anno(e.remove(0))?;
             let name = parse_atom_name_term(e.remove(0))?;
@@ -499,11 +491,7 @@ fn parse_spec_or_callback(
     // Decode the name-spec tuple.
     let (target, name, arity) = match &name_spec {
         Term::Tuple(elems) if elems.len() == 2 => {
-            let mut e = if let Term::Tuple(e) = name_spec {
-                e
-            } else {
-                unreachable!()
-            };
+            let mut e = expect_tuple_arity(name_spec, 2, "spec_name")?;
             let n = expect_atom(e.remove(0))?;
             let a = expect_u32_arity(e.remove(0), "spec_arity")?;
             let target = if is_callback {
@@ -521,11 +509,7 @@ fn parse_spec_or_callback(
                     form: "callback_name_spec",
                 });
             }
-            let mut e = if let Term::Tuple(e) = name_spec {
-                e
-            } else {
-                unreachable!()
-            };
+            let mut e = expect_tuple_arity(name_spec, 3, "spec_name")?;
             let module = expect_atom(e.remove(0))?;
             let n = expect_atom(e.remove(0))?;
             let a = expect_u32_arity(e.remove(0), "spec_arity")?;

@@ -49,10 +49,10 @@ fn to_term_identifier_is_2_tuple_of_strings() {
         vsn: "1.2.3".to_string(),
         instructions: vec![],
     };
-    let term = to_term(&script);
+    let mut term = to_term(&script);
 
-    let id = match term {
-        Term::Tuple(elems) => elems.into_iter().nth(1).unwrap(),
+    let id = match &mut term {
+        Term::Tuple(elems) => elems.remove(1),
         other => panic!("expected Tuple, got {:?}", other),
     };
 
@@ -248,13 +248,13 @@ fn encode_bytes_starts_with_etf_version() {
 // Helper
 // ---------------------------------------------------------------------------
 
-fn extract_instructions(term: Term) -> Vec<Term> {
-    match term {
+fn extract_instructions(mut term: Term) -> Vec<Term> {
+    match &mut term {
         Term::Tuple(elems) => {
-            let insts_term = elems.into_iter().nth(2).unwrap();
-            match insts_term {
+            let mut insts_term = elems.remove(2);
+            match &mut insts_term {
                 Term::Nil => vec![],
-                Term::List { elements, .. } => elements,
+                Term::List { elements, .. } => std::mem::take(elements),
                 other => panic!("expected List or Nil, got {:?}", other),
             }
         }

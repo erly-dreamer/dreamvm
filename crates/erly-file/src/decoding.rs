@@ -42,9 +42,9 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
             reason: Box::new(reason.clone()),
         });
     }
-    let (tag, payload) = split_ok_error_tuple(term, CALL)?;
+    let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
-        "ok" => match payload {
+        "ok" => match &mut payload {
             Term::Binary(bytes) => {
                 if let Some(cap) = max_bytes
                     && bytes.len() > cap
@@ -55,11 +55,11 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
                         cap,
                     });
                 }
-                Ok(bytes)
+                Ok(std::mem::take(bytes))
             }
             other => Err(FileError::ExpectedBinary {
                 call: CALL,
-                got: describe_term(&other),
+                got: describe_term(other),
             }),
         },
         "error" => Err(decode_error_reason(payload, CALL)),
@@ -102,16 +102,16 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
             reason: Box::new(reason.clone()),
         });
     }
-    let (tag, payload) = split_ok_error_tuple(term, CALL)?;
+    let (tag, mut payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
         "ok" => {
-            let elements = match payload {
+            let elements = match &mut payload {
                 Term::Nil => return Ok(vec![]),
-                Term::List { elements, .. } => elements,
+                Term::List { elements, .. } => std::mem::take(elements),
                 other => {
                     return Err(FileError::UnexpectedReply {
                         call: CALL,
-                        got: describe_term(&other),
+                        got: describe_term(other),
                     });
                 }
             };
@@ -174,22 +174,22 @@ pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
 ///
 /// Returns `(tag_atom, payload_term)` where `tag_atom` is the atom string.
 /// Errors for anything that isn't a 2-element tuple with an atom tag.
-fn split_ok_error_tuple(term: Term, call: &'static str) -> Result<(String, Term), FileError> {
-    match term {
-        Term::Tuple(mut fields) if fields.len() == 2 => {
+fn split_ok_error_tuple(mut term: Term, call: &'static str) -> Result<(String, Term), FileError> {
+    match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => {
             let payload = fields.remove(1);
             let tag = fields.remove(0);
-            match tag {
+            match &tag {
                 Term::Atom(a) => Ok((a.as_str().to_owned(), payload)),
                 other => Err(FileError::UnexpectedReply {
                     call,
-                    got: describe_term(&other),
+                    got: describe_term(other),
                 }),
             }
         }
-        other => Err(FileError::UnexpectedReply {
+        _ => Err(FileError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
@@ -313,13 +313,13 @@ fn decode_charlist_filename(elem: Term, call: &'static str) -> Result<String, Fi
 ///  11: Inode (non_neg_integer)
 ///  12: Uid (non_neg_integer)
 ///  13: Gid (non_neg_integer)
-fn decode_file_info_tuple(term: Term, call: &'static str) -> Result<FileInfo, FileError> {
-    let fields = match term {
-        Term::Tuple(f) if f.len() == 14 => f,
-        other => {
+fn decode_file_info_tuple(mut term: Term, call: &'static str) -> Result<FileInfo, FileError> {
+    let fields = match &mut term {
+        Term::Tuple(f) if f.len() == 14 => std::mem::take(f),
+        _ => {
             return Err(FileError::MalformedFileInfo {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };

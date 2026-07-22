@@ -412,7 +412,8 @@ fn handle_event_gen_call_all_loaded_returns_module_filename_list() {
             panic!("first field must be the module atom; got {:?}", fields[0]);
         };
         // The filename is the same charlist is_loaded emits inside {file, F}.
-        let Term::Tuple(loaded) = host.is_loaded(module) else {
+        let loaded_term = host.is_loaded(module);
+        let Term::Tuple(loaded) = &loaded_term else {
             panic!("is_loaded should return {{file, Filename}} for a known module");
         };
         assert_eq!(

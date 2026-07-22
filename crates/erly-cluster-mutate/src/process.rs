@@ -567,7 +567,7 @@ mod tests {
             ..SuspendOpts::default()
         };
         let t = opts.to_term();
-        match t {
+        match &t {
             Term::List { elements, .. } => {
                 assert_eq!(elements.len(), 1);
                 assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "asynchronous"));
@@ -586,7 +586,7 @@ mod tests {
             ..SuspendOpts::default()
         };
         let t = opts.to_term();
-        match t {
+        match &t {
             Term::List { elements, .. } => {
                 assert_eq!(elements.len(), 1);
                 match &elements[0] {
@@ -610,7 +610,7 @@ mod tests {
             no_suspending: false,
         };
         let t = opts.to_term();
-        match t {
+        match &t {
             Term::List { elements, .. } => {
                 assert_eq!(elements.len(), 2);
                 assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "asynchronous"));

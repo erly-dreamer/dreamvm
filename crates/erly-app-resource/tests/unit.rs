@@ -378,7 +378,7 @@ fn happy_vsn_vcs_tagged() {
     match app.vsn {
         Some(Vsn::VcsTagged { vcs, args }) => {
             assert_eq!(vcs.as_str(), "git");
-            match args {
+            match &args {
                 Term::Atom(a) => assert_eq!(a.as_str(), "short"),
                 other => panic!("expected Atom args, got {other:?}"),
             }

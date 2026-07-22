@@ -185,8 +185,8 @@ fn supervisor_live_get_callback_module_against_real_otp() {
         tail: Box::new(Term::Nil),
     };
     let kernel_sup_pid: Pid = poll_until(
-        || match one_shot_rpc(&fixture, "erlang", "whereis", whereis_args.clone()) {
-            Term::Pid(pid) => PollStep::Found(pid),
+        || match &one_shot_rpc(&fixture, "erlang", "whereis", whereis_args.clone()) {
+            Term::Pid(pid) => PollStep::Found(pid.clone()),
             // `undefined` (not yet registered) -> keep polling.
             Term::Atom(a) if a.as_str() == "undefined" => PollStep::NotYet,
             other => PollStep::Fatal(format!("whereis(kernel_sup) returned {other:?}")),

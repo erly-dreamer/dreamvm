@@ -151,11 +151,11 @@ impl<A: Adapter> TraceClient<A> {
                 reason: Box::new(reason.clone()),
             });
         }
-        match term {
-            Term::Atom(a) => Ok(a),
-            other => Err(TraceClientError::UnexpectedReply {
+        match &term {
+            Term::Atom(a) => Ok(a.clone()),
+            _ => Err(TraceClientError::UnexpectedReply {
                 call: "erlang:node",
-                term: Box::new(other),
+                term: Box::new(term),
             }),
         }
     }
@@ -866,10 +866,10 @@ mod tests {
             Term::Atom(Atom::known("badarg")),
         ]);
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
-        match err {
+        match &err {
             TraceClientError::RemoteRefused { call, reason } => {
-                assert_eq!(call, "dbg:tp");
-                assert!(matches!(*reason, Term::Atom(a) if a.as_str() == "badarg"));
+                assert_eq!(*call, "dbg:tp");
+                assert!(matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "badarg"));
             }
             other => panic!("expected RemoteRefused, got {other:?}"),
         }

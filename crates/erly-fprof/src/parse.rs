@@ -995,7 +995,7 @@ mod tests {
             ts(),
         ]);
         match parse_event(term, 0).unwrap() {
-            FprofEvent::Exit { reason, .. } => match reason {
+            FprofEvent::Exit { reason, .. } => match &reason {
                 Term::Atom(a) => assert_eq!(a.as_str(), "normal"),
                 other => panic!("expected atom reason, got {other:?}"),
             },

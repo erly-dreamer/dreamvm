@@ -613,7 +613,7 @@ fn read_link_returns_target() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     // Reply is {ok, Charlist}. Decode the charlist and assert the exact target.
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(
                 matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"),
@@ -676,7 +676,7 @@ fn make_symlink_read_only_returns_eacces() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
@@ -744,7 +744,7 @@ fn make_link_read_only_returns_eacces() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
@@ -832,7 +832,7 @@ fn get_cwd_returns_ok_charlist() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
             // Payload is a charlist (non-empty root path).
@@ -880,7 +880,7 @@ fn write_file_read_only_returns_eacces() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
@@ -933,7 +933,7 @@ fn traversal_escape_returns_eacces() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
@@ -1125,7 +1125,7 @@ fn assert_ok(reply: &Term) {
 
 /// Assert a reply is `{error, ReasonAtom}`.
 fn assert_error(reply: &Term, reason: &str) {
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(
@@ -1358,7 +1358,7 @@ fn altname_returns_enotsup() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
@@ -1406,7 +1406,7 @@ fn read_link_all_utf8_target_returned_as_charlist() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     // Decodable target: {ok, Charlist}, same as read_link.
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
             let target = charlist_to_string(&elems[1]);
@@ -1486,16 +1486,17 @@ fn list_dir_all_includes_non_utf8_names_as_binary() {
 
     let req = Term::Tuple(vec![atom(b"list_dir_all"), path_binary(".")]);
     let envelope = make_envelope(&mut substrate, req);
-    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    let mut reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     // list_dir_all: both names present; non-UTF-8 name is Term::Binary.
     // parse_list_dir_reply rejects Binary elements (it is the list_dir codec,
     // not list_dir_all), so we inspect the raw {ok, List} term directly.
-    let entries = match reply {
+    let entries = match &mut reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
-            match elems.into_iter().nth(1).unwrap() {
-                Term::List { elements, .. } => elements,
+            let mut list = elems.remove(1);
+            match &mut list {
+                Term::List { elements, .. } => std::mem::take(elements),
                 other => panic!("expected list, got: {other:?}"),
             }
         }
@@ -1543,7 +1544,7 @@ fn read_link_non_utf8_target_returns_einval() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     // read_link with non-UTF-8 target: {error, einval}
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(
                 matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"),
@@ -1577,7 +1578,7 @@ fn read_link_all_non_utf8_target_returns_binary() {
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
     // read_link_all with non-UTF-8 target: {ok, Binary(raw_bytes)}
-    match reply {
+    match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(
                 matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"),

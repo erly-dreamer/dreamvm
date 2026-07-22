@@ -1508,7 +1508,7 @@ fn dist_framing_regsend_roundtrip_via_shared_connection() {
             && let DistMessage::RegSend {
                 message: Term::Atom(a),
                 ..
-            } = *decoded_msg
+            } = &*decoded_msg
         {
             assert_eq!(a.as_str(), test_atom.as_str());
             found = true;
@@ -1549,7 +1549,7 @@ fn dist_framing_send_roundtrip_via_shared_connection() {
             && let DistMessage::Send {
                 message: Term::Atom(a),
                 ..
-            } = *decoded
+            } = &*decoded
         {
             assert_eq!(a.as_str(), payload.as_str());
             found = true;
@@ -1678,7 +1678,7 @@ fn send_blocking_round_trips_message() {
             && let DistMessage::RegSend {
                 message: Term::Atom(a),
                 ..
-            } = *decoded
+            } = &*decoded
         {
             assert_eq!(a.as_str(), payload.as_str());
             found = true;
@@ -2593,7 +2593,7 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
                 && let DistMessage::RegSend {
                     message: Term::Atom(a),
                     ..
-                } = *decoded
+                } = &*decoded
                 && a.as_str() == payload_str
             {
                 found = true;

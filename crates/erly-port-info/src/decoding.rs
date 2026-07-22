@@ -36,28 +36,28 @@ use crate::types::{Locking, PortInfo, PortInfoItem};
 /// port term.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
-pub fn parse_ports_reply(term: Term, call: &'static str) -> Result<Vec<Port>, PortInfoError> {
+pub fn parse_ports_reply(mut term: Term, call: &'static str) -> Result<Vec<Port>, PortInfoError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(PortInfoError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(PortInfoError::UnexpectedReply {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };
     let mut ports = Vec::with_capacity(elements.len());
     for elem in elements {
-        match elem {
-            Term::Port(p) => ports.push(p),
-            ref other => {
+        match &elem {
+            Term::Port(p) => ports.push(p.clone()),
+            other => {
                 return Err(PortInfoError::WrongValueType {
                     key: "port element",
                     call,
@@ -92,7 +92,7 @@ pub fn parse_ports_reply(term: Term, call: &'static str) -> Result<Vec<Port>, Po
 ///
 /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.
 pub fn parse_port_info_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Option<PortInfo>, PortInfoError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -112,8 +112,8 @@ pub fn parse_port_info_reply(
         }
     }
 
-    let elements = match term {
-        Term::List { elements, .. } => elements,
+    let elements = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         _ => unreachable!("matched above"),
     };
 
@@ -160,7 +160,7 @@ pub fn parse_port_info_reply(
 ///
 /// Reference: `erts/preloaded/src/erlang.erl:12269-12322`.
 pub fn parse_port_info_item_reply(
-    term: Term,
+    mut term: Term,
     item: &Item,
     call: &'static str,
 ) -> Result<Option<PortInfoItem>, PortInfoError> {
@@ -186,16 +186,16 @@ pub fn parse_port_info_item_reply(
         }
     }
 
-    let (key_term, val_term) = match term {
-        Term::Tuple(mut elems) if elems.len() == 2 => {
+    let (key_term, val_term) = match &mut term {
+        Term::Tuple(elems) if elems.len() == 2 => {
             let val = elems.remove(1);
             let key = elems.remove(0);
             (key, val)
         }
-        other => {
+        _ => {
             return Err(PortInfoError::UnexpectedReply {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };

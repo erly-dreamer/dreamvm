@@ -251,8 +251,8 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
         prop::collection::vec(arb_term(child_depth), 0..=2usize),
     )
         .prop_map(|(pid_term, module, arity, uniq, index, free_vars)| {
-            let pid = match pid_term {
-                Term::Pid(p) => p,
+            let pid = match &pid_term {
+                Term::Pid(p) => p.clone(),
                 _ => unreachable!(),
             };
             Term::NewFun(NewFun {

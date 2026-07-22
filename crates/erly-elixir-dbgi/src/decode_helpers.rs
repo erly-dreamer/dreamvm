@@ -27,26 +27,26 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
 
 /// Extract an atom from a term or return `UnexpectedShape`.
 pub(crate) fn expect_atom(term: Term, context: &'static str) -> Result<Atom, DbgiError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
 
 /// Extract a non-negative integer as `u32` from a term.
 pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiError> {
-    match term {
-        Term::SmallInteger(n) => Ok(u32::from(n)),
-        Term::Integer(n) if n >= 0 => u32::try_from(n).map_err(|_| DbgiError::UnexpectedShape {
+    match &term {
+        Term::SmallInteger(n) => Ok(u32::from(*n)),
+        Term::Integer(n) if *n >= 0 => u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
             reason: context,
-            payload: TermDescription::Integer(n.into()),
+            payload: TermDescription::Integer((*n).into()),
         }),
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
@@ -55,11 +55,11 @@ pub(crate) fn expect_u32(term: Term, context: &'static str) -> Result<u32, DbgiE
 ///
 /// Accepts `Term::Nil` (empty list) or `Term::List { tail: Nil }` (proper list).
 /// Rejects improper lists and non-list terms.
-pub(crate) fn expect_list(term: Term, context: &'static str) -> Result<Vec<Term>, DbgiError> {
-    match term {
+pub(crate) fn expect_list(mut term: Term, context: &'static str) -> Result<Vec<Term>, DbgiError> {
+    match &mut term {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(DbgiError::UnexpectedShape {
                     reason: context,
                     payload: TermDescription::List {
@@ -67,25 +67,25 @@ pub(crate) fn expect_list(term: Term, context: &'static str) -> Result<Vec<Term>
                     },
                 });
             }
-            Ok(elements)
+            Ok(std::mem::take(elements))
         }
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
 
 /// Consume a BEAM map term and return the key-value pairs.
 pub(crate) fn expect_map(
-    term: Term,
+    mut term: Term,
     context: &'static str,
 ) -> Result<Vec<(Term, Term)>, DbgiError> {
-    match term {
-        Term::Map(pairs) => Ok(pairs),
+    match &mut term {
+        Term::Map(pairs) => Ok(std::mem::take(pairs)),
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
@@ -118,19 +118,19 @@ pub(crate) fn map_require<'a>(
 
 /// Consume a tuple of exact arity, returning its elements.
 pub(crate) fn expect_tuple(
-    term: Term,
+    mut term: Term,
     arity: usize,
     context: &'static str,
 ) -> Result<Vec<Term>, DbgiError> {
-    match term {
-        Term::Tuple(elems) if elems.len() == arity => Ok(elems),
+    match &mut term {
+        Term::Tuple(elems) if elems.len() == arity => Ok(std::mem::take(elems)),
         Term::Tuple(elems) => Err(DbgiError::UnexpectedShape {
             reason: context,
             payload: TermDescription::Tuple(elems.len()),
         }),
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }

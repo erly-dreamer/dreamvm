@@ -63,7 +63,7 @@ mod tests {
             Term::SmallInteger(1),
         );
         let t = id.to_term();
-        match t {
+        match &t {
             Term::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
                 assert_eq!(elems[0], Term::Atom(Atom::known("my_resource")));

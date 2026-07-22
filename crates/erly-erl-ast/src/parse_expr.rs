@@ -164,12 +164,18 @@ fn parse_integer_expr(term: Term) -> Result<Expr, ParseError> {
     // {integer, ANNO, N}
     let mut elems = untagged(term, 3, "integer")?;
     let anno = decode_anno(elems.remove(0))?;
-    let n_term = elems.remove(0);
+    let mut n_term = elems.remove(0);
     // Check for BigInt before trying i64.
-    match n_term {
-        Term::BigInt(big) => Ok(Expr::BigInteger { value: big, anno }),
-        other => {
-            let value = expect_integer_i64(other, "integer_literal")?;
+    match &mut n_term {
+        Term::BigInt(big) => Ok(Expr::BigInteger {
+            value: erly_etf::BigInt {
+                sign: big.sign,
+                digits: std::mem::take(&mut big.digits),
+            },
+            anno,
+        }),
+        _ => {
+            let value = expect_integer_i64(n_term, "integer_literal")?;
             Ok(Expr::Integer { value, anno })
         }
     }
@@ -210,26 +216,32 @@ fn parse_string_expr(term: Term) -> Result<Expr, ParseError> {
 
 /// Decode a proper integer list or Nil as a `Vec<u32>` of codepoints.
 fn parse_codepoint_list(term: Term) -> Result<Vec<u32>, ParseError> {
-    match term {
+    match &term {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(ParseError::ExpectedList {
-                    got: describe(&Term::List {
-                        elements: elements.clone(),
-                        tail,
-                    }),
+                    got: describe(&term),
                 });
             }
             let mut codepoints = Vec::with_capacity(elements.len());
             for elem in elements {
-                let cp = expect_u32_arity(elem, "string_codepoint")?;
+                let cp = match elem {
+                    Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
+                        expect_u32_arity(elem.clone(), "string_codepoint")?
+                    }
+                    other => {
+                        return Err(ParseError::ExpectedInteger {
+                            got: describe(other),
+                        });
+                    }
+                };
                 codepoints.push(cp);
             }
             Ok(codepoints)
         }
         other => Err(ParseError::ExpectedList {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -424,22 +436,18 @@ fn parse_bin_element(term: Term) -> Result<BinElement, ParseError> {
 }
 
 fn parse_bin_type_spec(term: Term) -> Result<BinTypeSpec, ParseError> {
-    match term {
+    match &term {
         Term::Atom(a) => {
             let name_str = a.as_str();
             match name_str {
-                "big" | "little" | "native" => Ok(BinTypeSpec::Endianness { name: a }),
-                "signed" | "unsigned" => Ok(BinTypeSpec::Sign { name: a }),
-                _ => Ok(BinTypeSpec::Type { name: a }),
+                "big" | "little" | "native" => Ok(BinTypeSpec::Endianness { name: a.clone() }),
+                "signed" | "unsigned" => Ok(BinTypeSpec::Sign { name: a.clone() }),
+                _ => Ok(BinTypeSpec::Type { name: a.clone() }),
             }
         }
-        Term::Tuple(ref elems) if elems.len() == 2 => {
+        Term::Tuple(elems) if elems.len() == 2 => {
             // {unit, N}
-            let mut e = if let Term::Tuple(e) = term {
-                e
-            } else {
-                unreachable!()
-            };
+            let mut e = expect_tuple_arity(term, 2, "bin_type_spec")?;
             let tag_atom = expect_atom(e.remove(0))?;
             if tag_atom.as_str() != "unit" {
                 return Err(ParseError::UnknownExpressionTag { tag: tag_atom });
@@ -448,7 +456,7 @@ fn parse_bin_type_spec(term: Term) -> Result<BinTypeSpec, ParseError> {
             Ok(BinTypeSpec::Unit { size })
         }
         other => Err(ParseError::ExpectedAtom {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -671,84 +679,75 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
     let anno = decode_anno(elems.remove(0))?;
     let body = elems.remove(0);
 
-    match body {
-        Term::Tuple(ref inner) => match inner.len() {
-            3 => {
-                // {'fun', ANNO, {function, Name, Arity}} -- local fun ref.
-                // OTP emits bare atoms/integers for Name and Arity in this
-                // two-position form, so we wrap them as Expr::Atom /
-                // Expr::Integer to match the widened LocalFun shape.
-                let mut inner_elems = if let Term::Tuple(e) = body {
-                    e
-                } else {
-                    unreachable!()
-                };
-                let inner_tag = expect_atom(inner_elems.remove(0))?;
-                if inner_tag.as_str() != "function" {
-                    return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-                }
-                let name_atom = expect_atom(inner_elems.remove(0))?;
-                let arity_u32 = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
-                Ok(Expr::LocalFun {
-                    module: None,
-                    name: Box::new(Expr::Atom {
-                        value: name_atom,
-                        anno: anno.clone(),
-                    }),
-                    arity: Box::new(Expr::Integer {
-                        value: arity_u32 as i64,
-                        anno: anno.clone(),
-                    }),
-                    anno,
-                })
+    let inner_len = match &body {
+        Term::Tuple(inner) => inner.len(),
+        other => {
+            return Err(ParseError::ExpectedTuple {
+                got: describe(other),
+            });
+        }
+    };
+    match inner_len {
+        3 => {
+            // {'fun', ANNO, {function, Name, Arity}} -- local fun ref.
+            // OTP emits bare atoms/integers for Name and Arity in this
+            // two-position form, so we wrap them as Expr::Atom /
+            // Expr::Integer to match the widened LocalFun shape.
+            let mut inner_elems = expect_tuple_arity(body, 3, "fun_body")?;
+            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            if inner_tag.as_str() != "function" {
+                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            4 => {
-                // {'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}} -- remote
-                // fun ref (`fun M:F/A`). Each of M, F, A is a full expression
-                // node, so any position may be a variable (`fun Mod:f/3` is
-                // valid Erlang when `Mod` is in scope).
-                let mut inner_elems = if let Term::Tuple(e) = body {
-                    e
-                } else {
-                    unreachable!()
-                };
-                let inner_tag = expect_atom(inner_elems.remove(0))?;
-                if inner_tag.as_str() != "function" {
-                    return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-                }
-                let module_expr = parse_expr(inner_elems.remove(0))?;
-                let name_expr = parse_expr(inner_elems.remove(0))?;
-                let arity_expr = parse_expr(inner_elems.remove(0))?;
-                Ok(Expr::LocalFun {
-                    module: Some(Box::new(module_expr)),
-                    name: Box::new(name_expr),
-                    arity: Box::new(arity_expr),
-                    anno,
-                })
+            let name_atom = expect_atom(inner_elems.remove(0))?;
+            let arity_u32 = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
+            Ok(Expr::LocalFun {
+                module: None,
+                name: Box::new(Expr::Atom {
+                    value: name_atom,
+                    anno: anno.clone(),
+                }),
+                arity: Box::new(Expr::Integer {
+                    value: arity_u32 as i64,
+                    anno: anno.clone(),
+                }),
+                anno,
+            })
+        }
+        4 => {
+            // {'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}} -- remote
+            // fun ref (`fun M:F/A`). Each of M, F, A is a full expression
+            // node, so any position may be a variable (`fun Mod:f/3` is
+            // valid Erlang when `Mod` is in scope).
+            let mut inner_elems = expect_tuple_arity(body, 4, "fun_body")?;
+            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            if inner_tag.as_str() != "function" {
+                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            2 => {
-                // {clauses, [Clause, ...]}
-                let mut inner_elems = if let Term::Tuple(e) = body {
-                    e
-                } else {
-                    unreachable!()
-                };
-                let inner_tag = expect_atom(inner_elems.remove(0))?;
-                if inner_tag.as_str() != "clauses" {
-                    return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-                }
-                let clause_terms = expect_list_proper(inner_elems.remove(0))?;
-                let clauses = parse_clause_list(clause_terms)?;
-                Ok(Expr::LambdaFun { clauses, anno })
+            let module_expr = parse_expr(inner_elems.remove(0))?;
+            let name_expr = parse_expr(inner_elems.remove(0))?;
+            let arity_expr = parse_expr(inner_elems.remove(0))?;
+            Ok(Expr::LocalFun {
+                module: Some(Box::new(module_expr)),
+                name: Box::new(name_expr),
+                arity: Box::new(arity_expr),
+                anno,
+            })
+        }
+        2 => {
+            // {clauses, [Clause, ...]}
+            let mut inner_elems = expect_tuple_arity(body, 2, "fun_body")?;
+            let inner_tag = expect_atom(inner_elems.remove(0))?;
+            if inner_tag.as_str() != "clauses" {
+                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
             }
-            other_len => Err(ParseError::WrongArity {
-                expected: 3,
-                got: other_len,
-                form: "fun_body",
-            }),
-        },
-        other => Err(ParseError::ExpectedTuple {
-            got: describe(&other),
+            let clause_terms = expect_list_proper(inner_elems.remove(0))?;
+            let clauses = parse_clause_list(clause_terms)?;
+            Ok(Expr::LambdaFun { clauses, anno })
+        }
+        other_len => Err(ParseError::WrongArity {
+            expected: 3,
+            got: other_len,
+            form: "fun_body",
         }),
     }
 }
@@ -1163,9 +1162,13 @@ fn parse_map_field_pattern(term: Term) -> Result<(Box<Expr>, Box<Expr>, Anno), P
 
 /// Strip the tag atom from a tagged tuple and return the remaining elements.
 /// `total_arity` includes the tag.
-fn untagged(term: Term, total_arity: usize, form: &'static str) -> Result<Vec<Term>, ParseError> {
-    match term {
-        Term::Tuple(mut elems) => {
+fn untagged(
+    mut term: Term,
+    total_arity: usize,
+    form: &'static str,
+) -> Result<Vec<Term>, ParseError> {
+    match &mut term {
+        Term::Tuple(elems) => {
             if elems.len() != total_arity {
                 return Err(ParseError::WrongArity {
                     expected: total_arity,
@@ -1174,10 +1177,10 @@ fn untagged(term: Term, total_arity: usize, form: &'static str) -> Result<Vec<Te
                 });
             }
             elems.remove(0); // consume the tag
-            Ok(elems)
+            Ok(std::mem::take(elems))
         }
         other => Err(ParseError::ExpectedTuple {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }

@@ -61,6 +61,26 @@
 //!   ETF version byte and tag. Useful when a tool reads several BEAM
 //!   formats and needs to route bytes to the right parser.
 //!
+//! ## Inspecting a term
+//!
+//! Match on a borrowed term when you need its children:
+//!
+//! ```
+//! # use erly_etf::Term;
+//! let term = Term::Tuple(vec![Term::SmallInteger(42)]);
+//! let Term::Tuple(elements) = &term else {
+//!     unreachable!("the example constructs a tuple");
+//! };
+//! assert_eq!(elements.first(), Some(&Term::SmallInteger(42)));
+//! ```
+//!
+//! `Term` has an iterative destructor so deeply nested values do not
+//! overflow the Rust call stack. Rust therefore does not allow moving
+//! one field out of an owned `Term`; borrow the field as above, or clone
+//! the value you need. When a parser truly needs to consume compound
+//! children without cloning them, match on `&mut term` and use
+//! [`std::mem::take`] on the child vector.
+//!
 //! ## Shape helpers
 //!
 //! When decoding typed replies from a BEAM peer (for example an RPC
@@ -85,8 +105,12 @@
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`Term`]
-//! is `Send + Sync + 'static` and cheap to clone (atoms and compound
-//! types share via `Arc`).
+//! is `Send + Sync + 'static`. Cloning a term copies its structure;
+//! atoms and identity values retain their own shared backing where
+//! applicable. Clone, equality, hashing, and destruction walk deeply
+//! nested terms without consuming the Rust call stack. Their traversal
+//! continuations scale with nesting depth rather than the number of
+//! siblings in a tuple, list, map, record, or fun.
 //!
 //! `flate2` is a default dependency for compressed-term decoding (tag
 //! 80). The `serde` feature (off by default) adds `Serialize` and

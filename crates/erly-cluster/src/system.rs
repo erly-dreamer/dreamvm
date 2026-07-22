@@ -193,11 +193,11 @@ pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>)
 }
 
 fn parse_node(t: Term) -> Result<Atom, ReplyParseError> {
-    match t {
-        Term::Atom(a) => Ok(a),
+    match &t {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(ReplyParseError::UnexpectedShape {
             context: "node reply",
-            got: crate::error::describe_term(&other),
+            got: crate::error::describe_term(other),
         }),
     }
 }

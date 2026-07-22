@@ -2155,7 +2155,7 @@ mod session_companion_tests {
         match err {
             SessionError::BadRpc(reason) => {
                 // The reason is the inner `{'EXIT', system_limit}` tuple.
-                let Term::Tuple(elems) = reason else {
+                let Term::Tuple(elems) = &reason else {
                     panic!("expected EXIT tuple, got {reason:?}");
                 };
                 assert_eq!(elems.len(), 2);

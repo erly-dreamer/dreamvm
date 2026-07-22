@@ -359,13 +359,15 @@ pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
     if count > 1 {
         return Err(SysConfigError::TrailingTerm { count });
     }
-    let first = terms.into_iter().next().ok_or(SysConfigError::Empty)?;
-    let elements = match first {
+    let mut first = terms.into_iter().next().ok_or(SysConfigError::Empty)?;
+    let elements = match &mut first {
         Term::Nil => Vec::new(),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
-        other => {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
+        _ => {
             return Err(SysConfigError::NotAList {
-                kind: term_kind(&other),
+                kind: term_kind(&first),
             });
         }
     };

@@ -213,9 +213,9 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// non-negative integer count).
 ///
 /// Everything else is an `InvalidItemShape` error.
-fn classify_item(term: Term, item_index: usize) -> Result<CoverItem, CoverError> {
-    let outer = match term {
-        Term::Tuple(v) => v,
+fn classify_item(mut term: Term, item_index: usize) -> Result<CoverItem, CoverError> {
+    let outer = match &mut term {
+        Term::Tuple(v) => std::mem::take(v),
         other => {
             return Err(CoverError::InvalidItemShape {
                 item_index,
@@ -250,8 +250,8 @@ fn decode_file_decl(mut outer: Vec<Term>, item_index: usize) -> Result<CoverItem
     let module_term = outer.pop().expect("len == 3");
     let tag_term = outer.pop().expect("len == 3");
 
-    let tag = match tag_term {
-        Term::Atom(a) => a,
+    let tag = match &tag_term {
+        Term::Atom(a) => a.clone(),
         other => {
             return Err(CoverError::InvalidItemShape {
                 item_index,
@@ -280,15 +280,15 @@ fn decode_file_decl(mut outer: Vec<Term>, item_index: usize) -> Result<CoverItem
 
 fn decode_bump_pair(mut outer: Vec<Term>, item_index: usize) -> Result<CoverItem, CoverError> {
     let count_term = outer.pop().expect("len == 2");
-    let bump_record = outer.pop().expect("len == 2");
+    let mut bump_record = outer.pop().expect("len == 2");
 
     let count = term_to_u64(&count_term).ok_or_else(|| CoverError::InvalidInteger {
         field: "bump.count",
         detail: format!("not a non-negative u64-range integer: {count_term:?}"),
     })?;
 
-    let inner = match bump_record {
-        Term::Tuple(v) => v,
+    let inner = match &mut bump_record {
+        Term::Tuple(v) => std::mem::take(v),
         other => {
             return Err(CoverError::InvalidItemShape {
                 item_index,
@@ -310,8 +310,8 @@ fn decode_bump_pair(mut outer: Vec<Term>, item_index: usize) -> Result<CoverItem
     let clause_term = iter.next().expect("len == 6");
     let line_term = iter.next().expect("len == 6");
 
-    let tag_atom = match tag {
-        Term::Atom(a) => a,
+    let tag_atom = match &tag {
+        Term::Atom(a) => a.clone(),
         other => {
             return Err(CoverError::InvalidItemShape {
                 item_index,
@@ -346,8 +346,8 @@ fn decode_bump_pair(mut outer: Vec<Term>, item_index: usize) -> Result<CoverItem
 }
 
 fn atom_or_invalid(term: Term, field: &str, item_index: usize) -> Result<Atom, CoverError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(CoverError::InvalidItemShape {
             item_index,
             detail: format!("{field} is not an atom: {other:?}"),
@@ -361,8 +361,8 @@ fn atom_or_invalid(term: Term, field: &str, item_index: usize) -> Result<Atom, C
 /// `Term::SmallInteger`; there is no `Term::String` variant. Paths
 /// therefore arrive as `Term::Nil` (empty) or a proper `Term::List` of
 /// small integers. Returns `None` on any other shape.
-fn string_from_term(term: Term) -> Option<String> {
-    match term {
+fn string_from_term(mut term: Term) -> Option<String> {
+    match &mut term {
         Term::Binary(_) => None, // cover doesn't emit binaries here
         Term::Nil => Some(String::new()),
         Term::List { elements, tail } => {
@@ -370,10 +370,10 @@ fn string_from_term(term: Term) -> Option<String> {
                 return None;
             }
             let mut s = String::with_capacity(elements.len());
-            for elem in elements {
+            for elem in elements.iter() {
                 let cp = match elem {
-                    Term::SmallInteger(n) => u32::from(n),
-                    Term::Integer(n) if n >= 0 => u32::try_from(n).ok()?,
+                    Term::SmallInteger(n) => u32::from(*n),
+                    Term::Integer(n) if *n >= 0 => u32::try_from(*n).ok()?,
                     Term::Integer(_) => return None,
                     _ => return None,
                 };

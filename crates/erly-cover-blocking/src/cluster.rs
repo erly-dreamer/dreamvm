@@ -654,12 +654,12 @@ fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
     };
     let mut modules = Vec::with_capacity(items.len());
     for item in items {
-        match item {
-            Term::Atom(a) => modules.push(a),
+        match &item {
+            Term::Atom(a) => modules.push(a.clone()),
             other => {
                 return Err(CoverClientError::UnexpectedReply {
                     context: "erlang:loaded/0 atom",
-                    term: erly_etf::describe_term(&other),
+                    term: erly_etf::describe_term(other),
                 });
             }
         }

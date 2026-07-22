@@ -715,8 +715,8 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let pid_tag = self.read_u8()?;
         let pid_term = self.decode_for_tag(pid_tag, next_depth)?;
-        let pid = match pid_term {
-            Term::Pid(p) => p,
+        let pid = match &pid_term {
+            Term::Pid(p) => p.clone(),
             _ => {
                 return Err(DecodeError::NewFunPidExpected {
                     observed_tag: pid_tag,

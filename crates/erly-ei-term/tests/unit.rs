@@ -166,7 +166,7 @@ fn atom_truncates_at_255_input_bytes() {
     // ei TRUNCATES (does not fail) at MAXATOMLEN-1 = 255.
     let long = "a".repeat(300);
     let t = term(&long);
-    match t {
+    match &t {
         Term::Atom(a) => assert_eq!(a.as_str().len(), 255),
         other => panic!("expected truncated atom, got {other:?}"),
     }
@@ -328,7 +328,7 @@ fn quoted_atom_too_long_is_rejected() {
     assert_eq!(err(&at_limit), ParseErrorKind::AtomTooLong);
     // 255 chars is the largest accepted quoted atom.
     let ok = format!("'{}'", "a".repeat(255));
-    match term(&ok) {
+    match &term(&ok) {
         Term::Atom(a) => assert_eq!(a.as_str().len(), 255),
         other => panic!("expected 255-char atom, got {other:?}"),
     }

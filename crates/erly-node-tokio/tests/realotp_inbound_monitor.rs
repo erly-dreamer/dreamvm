@@ -323,7 +323,7 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
     let (mut conn, mut rpc) = connect_live(&fixture, "erly_tkimp_ctrl");
 
     // First: get the helper's pid so we can check is_process_alive later.
-    let helper_pid = match rpc_call(
+    let helper_pid = match &rpc_call(
         &mut conn,
         &mut rpc,
         Atom::known("erlang"),
@@ -333,7 +333,7 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
             tail: Box::new(Term::Nil),
         },
     ) {
-        Term::Pid(p) => p,
+        Term::Pid(p) => p.clone(),
         other => panic!("expected helper pid from whereis, got: {other:?}"),
     };
 
@@ -448,7 +448,7 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 
     let (mut conn, mut rpc) = connect_live(&fixture, "erly_tkimn_ctrl");
 
-    let helper_pid = match rpc_call(
+    let helper_pid = match &rpc_call(
         &mut conn,
         &mut rpc,
         Atom::known("erlang"),
@@ -458,7 +458,7 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
             tail: Box::new(Term::Nil),
         },
     ) {
-        Term::Pid(p) => p,
+        Term::Pid(p) => p.clone(),
         other => panic!("expected helper pid from whereis, got: {other:?}"),
     };
 
@@ -567,7 +567,7 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
 
     let (mut conn, mut rpc) = connect_live(&fixture, "erly_tklde_ctrl");
 
-    let helper_pid = match rpc_call(
+    let helper_pid = match &rpc_call(
         &mut conn,
         &mut rpc,
         Atom::known("erlang"),
@@ -577,7 +577,7 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
             tail: Box::new(Term::Nil),
         },
     ) {
-        Term::Pid(p) => p,
+        Term::Pid(p) => p.clone(),
         other => panic!("expected helper pid from whereis, got: {other:?}"),
     };
 

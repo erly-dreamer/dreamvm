@@ -49,10 +49,10 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
 
 /// Consume a term and return the atom, or `ParseError::ExpectedAtom`.
 pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(ParseError::ExpectedAtom {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -63,9 +63,9 @@ pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
 /// `ExpectedInteger`; a big integer is still an integer, but the
 /// caller asked for a narrower width than it carries.
 pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i64, ParseError> {
-    match term {
-        Term::SmallInteger(n) => Ok(i64::from(n)),
-        Term::Integer(n) => Ok(i64::from(n)),
+    match &term {
+        Term::SmallInteger(n) => Ok(i64::from(*n)),
+        Term::Integer(n) => Ok(i64::from(*n)),
         Term::BigInt(big) => {
             // Reconstruct the magnitude from little-endian base-256 digits
             // and check it fits.
@@ -84,7 +84,7 @@ pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i6
             i64::try_from(acc).map_err(|_| make_bad_width(context))
         }
         other => Err(ParseError::ExpectedInteger {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -108,11 +108,11 @@ pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32,
 /// wrong size" (`WrongArity { form, .. }`); both have happened in
 /// review and conflating them gives confusing error messages.
 pub(crate) fn expect_tuple_arity(
-    term: Term,
+    mut term: Term,
     expected_arity: usize,
     form: &'static str,
 ) -> Result<Vec<Term>, ParseError> {
-    match term {
+    match &mut term {
         Term::Tuple(elems) => {
             if elems.len() != expected_arity {
                 Err(ParseError::WrongArity {
@@ -121,11 +121,11 @@ pub(crate) fn expect_tuple_arity(
                     form,
                 })
             } else {
-                Ok(elems)
+                Ok(std::mem::take(elems))
             }
         }
         other => Err(ParseError::ExpectedTuple {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -138,16 +138,16 @@ pub(crate) fn expect_tuple_arity(
 /// - `Term::Nil`: empty string.
 ///
 /// Returns `ParseError::ExpectedString` on any shape or encoding mismatch.
-pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
-    match term {
-        Term::Binary(bytes) => String::from_utf8(bytes).map_err(|e| {
+pub(crate) fn expect_string(mut term: Term) -> Result<String, ParseError> {
+    match &mut term {
+        Term::Binary(bytes) => String::from_utf8(std::mem::take(bytes)).map_err(|e| {
             let len = e.as_bytes().len();
             ParseError::ExpectedString {
                 got: TermDescription::Binary { bytes: len },
             }
         }),
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(ParseError::ExpectedString {
                     got: TermDescription::List {
                         length: elements.len(),
@@ -155,15 +155,15 @@ pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
                 });
             }
             let mut result = String::with_capacity(elements.len());
-            for elem in elements {
+            for elem in elements.iter() {
                 let raw: u32 = match elem {
                     // SmallInteger is u8 (0..=255); always fits u32.
-                    Term::SmallInteger(n) => u32::from(n),
+                    Term::SmallInteger(n) => u32::from(*n),
                     // Integer is i32; the >= 0 guard makes the u32 cast lossless.
-                    Term::Integer(n) if n >= 0 => n as u32,
+                    Term::Integer(n) if *n >= 0 => *n as u32,
                     other => {
                         return Err(ParseError::ExpectedString {
-                            got: describe(&other),
+                            got: describe(other),
                         });
                     }
                 };
@@ -174,7 +174,7 @@ pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
         }
         Term::Nil => Ok(String::new()),
         other => Err(ParseError::ExpectedString {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -182,21 +182,21 @@ pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
 /// Consume a `Term::List` (proper) or `Term::Nil` and return the
 /// elements as a `Vec<Term>`.  Rejects improper lists with
 /// `ParseError::ExpectedList`.
-pub(crate) fn expect_list_proper(term: Term) -> Result<Vec<Term>, ParseError> {
-    match term {
+pub(crate) fn expect_list_proper(mut term: Term) -> Result<Vec<Term>, ParseError> {
+    match &mut term {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(ParseError::ExpectedList {
                     got: TermDescription::List {
                         length: elements.len(),
                     },
                 });
             }
-            Ok(elements)
+            Ok(std::mem::take(elements))
         }
         other => Err(ParseError::ExpectedList {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -243,9 +243,9 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
 /// - `Name`
 /// - `{Module, Name}`
 /// - `[]`
-pub(crate) fn parse_record_name_term(term: Term) -> Result<RecordName, ParseError> {
-    match term {
-        Term::Atom(name) => Ok(RecordName::Local { name }),
+pub(crate) fn parse_record_name_term(mut term: Term) -> Result<RecordName, ParseError> {
+    match &mut term {
+        Term::Atom(name) => Ok(RecordName::Local { name: name.clone() }),
         Term::Tuple(parts) => {
             if parts.len() != 2 {
                 return Err(ParseError::WrongArity {
@@ -254,14 +254,14 @@ pub(crate) fn parse_record_name_term(term: Term) -> Result<RecordName, ParseErro
                     form: "record_name",
                 });
             }
-            let mut parts = parts;
+            let mut parts = std::mem::take(parts);
             let module = expect_atom(parts.remove(0))?;
             let name = expect_atom(parts.remove(0))?;
             Ok(RecordName::Remote { module, name })
         }
         Term::Nil => Ok(RecordName::Wildcard),
         other => Err(ParseError::ExpectedAtom {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -290,12 +290,12 @@ pub(crate) fn tuple_tag(term: &Term) -> Option<&Atom> {
 /// - Tag atom doesn't match          -> `ParseError::UnknownFormTag`
 /// - Wrong element count             -> `ParseError::WrongArity`
 pub(crate) fn expect_tagged_tuple(
-    term: Term,
+    mut term: Term,
     expected_tag: &'static str,
     expected_arity: usize,
 ) -> Result<Vec<Term>, ParseError> {
-    match term {
-        Term::Tuple(mut elems) => {
+    match &mut term {
+        Term::Tuple(elems) => {
             match elems.first() {
                 Some(Term::Atom(a)) if a.as_str() == expected_tag => {}
                 Some(Term::Atom(a)) => {
@@ -321,10 +321,10 @@ pub(crate) fn expect_tagged_tuple(
                 });
             }
             elems.remove(0);
-            Ok(elems)
+            Ok(std::mem::take(elems))
         }
         other => Err(ParseError::ExpectedTuple {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }
@@ -340,10 +340,11 @@ pub(crate) fn expect_tagged_tuple(
 /// - A `{Line, Column}` 2-tuple.
 /// - A property list of `{atom_key, value}` 2-tuples.
 pub(crate) fn decode_anno(term: Term) -> Result<Anno, ParseError> {
-    match term {
-        Term::SmallInteger(n) => decode_anno_line(n as i64).map(Anno::new),
-        Term::Integer(n) => decode_anno_line(n as i64).map(Anno::new),
+    match &term {
+        Term::SmallInteger(n) => decode_anno_line(*n as i64).map(Anno::new),
+        Term::Integer(n) => decode_anno_line(*n as i64).map(Anno::new),
         Term::Tuple(elems) if elems.len() == 2 => {
+            let elems = expect_tuple_arity(term, 2, "annotation")?;
             let mut it = elems.into_iter();
             let line = decode_anno_line_term(it.next().unwrap())?;
             let col = decode_anno_column_term(it.next().unwrap())?;
@@ -412,14 +413,15 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
     for pair in pairs {
         let (key, val) = extract_proplist_pair(pair)?;
         match key.as_str() {
-            "location" => match val {
+            "location" => match &val {
                 Term::SmallInteger(n) => {
-                    line = decode_anno_line(n as i64)?;
+                    line = decode_anno_line(*n as i64)?;
                 }
                 Term::Integer(n) => {
-                    line = decode_anno_line(n as i64)?;
+                    line = decode_anno_line(*n as i64)?;
                 }
                 Term::Tuple(lc) if lc.len() == 2 => {
+                    let lc = expect_tuple_arity(val, 2, "annotation location")?;
                     let mut it = lc.into_iter();
                     line = decode_anno_line_term(it.next().unwrap())?;
                     column = Some(decode_anno_column_term(it.next().unwrap())?);
@@ -480,9 +482,9 @@ fn decode_anno_proplist(pairs: Vec<Term>) -> Result<Anno, ParseError> {
 }
 
 /// Pull a `{Atom, Value}` pair out of a property-list element.
-fn extract_proplist_pair(pair: Term) -> Result<(Atom, Term), ParseError> {
-    match pair {
-        Term::Tuple(mut elems) if elems.len() == 2 => {
+fn extract_proplist_pair(mut pair: Term) -> Result<(Atom, Term), ParseError> {
+    match &mut pair {
+        Term::Tuple(elems) if elems.len() == 2 => {
             let val = elems.remove(1);
             let key_term = elems.remove(0);
             let key = expect_atom(key_term).map_err(|_| ParseError::BadAnnotation {
@@ -498,7 +500,7 @@ fn extract_proplist_pair(pair: Term) -> Result<(Atom, Term), ParseError> {
 
 /// Decode a boolean atom (`true` | `false`).
 fn decode_bool_atom(term: Term, key: &'static str) -> Result<bool, ParseError> {
-    match term {
+    match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
         _ => Err(ParseError::BadAnnotation {
@@ -509,16 +511,17 @@ fn decode_bool_atom(term: Term, key: &'static str) -> Result<bool, ParseError> {
 
 /// Decode an `end_location` value: bare line or `{line, column}`.
 fn decode_end_location(term: Term) -> Result<EndLocation, ParseError> {
-    match term {
+    match &term {
         Term::SmallInteger(n) => {
-            let line = decode_anno_line(n as i64)?;
+            let line = decode_anno_line(*n as i64)?;
             Ok(EndLocation { line, column: None })
         }
         Term::Integer(n) => {
-            let line = decode_anno_line(n as i64)?;
+            let line = decode_anno_line(*n as i64)?;
             Ok(EndLocation { line, column: None })
         }
         Term::Tuple(lc) if lc.len() == 2 => {
+            let lc = expect_tuple_arity(term, 2, "end_location")?;
             let mut it = lc.into_iter();
             let l = decode_anno_line_term(it.next().unwrap())?;
             let c = decode_anno_column_term(it.next().unwrap())?;

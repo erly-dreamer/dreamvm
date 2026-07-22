@@ -222,13 +222,13 @@ fn assert_reply(mailbox: &mut Mailbox, mref: &Ref, expected: Term) {
         .try_recv()
         .expect("mailbox alive")
         .expect("io reply message");
-    let MailboxEvent::Message(Term::Tuple(elements)) = event else {
+    let MailboxEvent::Message(Term::Tuple(elements)) = &event else {
         panic!("expected io_reply tuple, got {event:?}");
     };
     assert_eq!(elements.len(), 3);
     assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "io_reply"));
     assert_eq!(&elements[1], &Term::Reference(mref.clone()));
-    assert_eq!(elements[2], expected);
+    assert_eq!(&elements[2], &expected);
 }
 
 // A sink that collects all received texts.

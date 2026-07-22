@@ -185,7 +185,7 @@ mod tests {
     fn encode_uncover_module() {
         let action = CleanupAction::UncoverModule(Atom::known("my_module"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "uncover"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "my_module"));
@@ -205,7 +205,7 @@ mod tests {
     fn encode_unregister_name() {
         let action = CleanupAction::UnregisterName(Atom::known("my_server"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "unregister_name"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "my_server"));
@@ -218,7 +218,7 @@ mod tests {
     fn encode_delete_ets_table() {
         let action = CleanupAction::DeleteEtsTable(Atom::known("my_table"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "delete_ets"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "my_table"));
@@ -235,7 +235,7 @@ mod tests {
             args: vec![Term::SmallInteger(42)],
         };
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 4 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "apply"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "mymod"));
@@ -264,11 +264,11 @@ mod tests {
         let node = NodeName::parse("erly@127.0.0.1").unwrap();
         let actions = vec![CleanupAction::StopTracer];
         let args = args_install_anchor(&node, actions);
-        match args {
+        match &args {
             Term::List { elements, tail } => {
                 assert_eq!(elements.len(), 2);
                 assert!(matches!(elements[0], Term::Atom(_)));
-                assert!(matches!(*tail, Term::Nil));
+                assert!(matches!(tail.as_ref(), Term::Nil));
             }
             other => panic!("expected list, got {other:?}"),
         }
@@ -281,11 +281,11 @@ mod tests {
     fn args_dismiss_anchor_shape() {
         let pid = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
         let args = args_dismiss_anchor(&pid);
-        match args {
+        match &args {
             Term::List { elements, tail } => {
                 assert_eq!(elements.len(), 1);
                 assert!(matches!(&elements[0], Term::Pid(p) if p == &pid));
-                assert!(matches!(*tail, Term::Nil));
+                assert!(matches!(tail.as_ref(), Term::Nil));
             }
             other => panic!("expected one-element list, got {other:?}"),
         }

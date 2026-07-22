@@ -270,13 +270,13 @@ pub fn whereis(
 }
 
 fn parse_whereis(t: Term) -> Result<Option<WhereisTarget>, ReplyParseError> {
-    match t {
+    match &t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
-        Term::Pid(p) => Ok(Some(WhereisTarget::Pid(p))),
-        Term::Port(p) => Ok(Some(WhereisTarget::Port(p))),
+        Term::Pid(p) => Ok(Some(WhereisTarget::Pid(p.clone()))),
+        Term::Port(p) => Ok(Some(WhereisTarget::Port(p.clone()))),
         other => Err(ReplyParseError::UnexpectedShape {
             context: "whereis reply",
-            got: crate::error::describe_term(&other),
+            got: crate::error::describe_term(other),
         }),
     }
 }

@@ -141,7 +141,7 @@ fn binary_non_byte_aligned_produces_bitbinary() {
     // a byte -> 0b0000001 in bits 6..0 -> 0b00000010 = 0x02, with 7 bits
     // significant. erly_etf::BitBinary already models this shape.
     let term = parse_term(b"<<1:7>>.").unwrap();
-    match term {
+    match &term {
         Term::BitBinary(bb) => {
             assert_eq!(bb.bytes(), &[0x02]);
             assert_eq!(bb.bits_in_last_byte(), 7);

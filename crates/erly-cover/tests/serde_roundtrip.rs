@@ -10,8 +10,6 @@
 
 #![cfg(feature = "serde")]
 
-use std::str::FromStr;
-
 use erly_cover::{Bump, CoverItem};
 use erly_symbols::Atom;
 

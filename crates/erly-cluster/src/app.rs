@@ -334,12 +334,12 @@ pub fn application_master(
 }
 
 fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
-    match t {
+    match &t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
-        Term::Pid(p) => Ok(Some(p)),
+        Term::Pid(p) => Ok(Some(p.clone())),
         other => Err(ReplyParseError::UnexpectedShape {
             context: "application_master reply",
-            got: crate::error::describe_term(&other),
+            got: crate::error::describe_term(other),
         }),
     }
 }
@@ -433,7 +433,7 @@ pub fn application_master_child(
 }
 
 fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
-    match t {
+    match &t {
         Term::Atom(a) if a.as_str() == "error" => Ok(None),
         Term::Tuple(elements) if elements.len() == 2 => {
             let root = match &elements[0] {
@@ -451,7 +451,7 @@ fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
         }
         other => Err(ReplyParseError::UnexpectedShape {
             context: "application_master get_child reply",
-            got: crate::error::describe_term(&other),
+            got: crate::error::describe_term(other),
         }),
     }
 }

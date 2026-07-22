@@ -70,7 +70,7 @@ use crate::types::{
 /// have unexpected types.
 ///
 /// Reference: `lib/kernel/src/code.erl:794-797`.
-pub fn parse_all_loaded_reply(term: Term) -> Result<Vec<ModuleEntry>, CodeError> {
+pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeError> {
     let call = "code:all_loaded";
     if let Some(reason) = is_badrpc(&term) {
         return Err(CodeError::BadRpc {
@@ -78,41 +78,38 @@ pub fn parse_all_loaded_reply(term: Term) -> Result<Vec<ModuleEntry>, CodeError>
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };
     let mut entries = Vec::with_capacity(elements.len());
-    for elem in elements {
-        let (module_term, loaded_term) = match elem {
-            Term::Tuple(ref fields) if fields.len() == 2 => match elem {
-                Term::Tuple(mut fields) => {
-                    let loaded = fields.remove(1);
-                    let module = fields.remove(0);
-                    (module, loaded)
-                }
-                _ => unreachable!(),
-            },
-            other => {
+    for mut elem in elements {
+        let (module_term, loaded_term) = match &mut elem {
+            Term::Tuple(fields) if fields.len() == 2 => {
+                let loaded = fields.pop().expect("len == 2");
+                let module = fields.pop().expect("len == 1");
+                (module, loaded)
+            }
+            _ => {
                 return Err(CodeError::WrongElementType {
                     call,
-                    got: describe_term(&other),
+                    got: describe_term(&elem),
                 });
             }
         };
-        let module = match module_term {
-            Term::Atom(a) => a,
+        let module = match &module_term {
+            Term::Atom(a) => a.clone(),
             other => {
                 return Err(CodeError::WrongValueType {
                     key: "module",
                     call,
-                    got: describe_term(&other),
+                    got: describe_term(other),
                 });
             }
         };
@@ -346,7 +343,7 @@ pub fn parse_module_status_all_reply(
 /// a valid codepoint integer.
 ///
 /// Reference: `lib/kernel/src/code.erl:1063-1065`.
-pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
+pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
     let call = "code:get_path";
     if let Some(reason) = is_badrpc(&term) {
         return Err(CodeError::BadRpc {
@@ -354,13 +351,13 @@ pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };
@@ -404,15 +401,18 @@ pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "interactive" => Ok(CodeMode::Interactive),
             "embedded" => Ok(CodeMode::Embedded),
-            _ => Err(CodeError::UnknownCodeMode { value: a, call }),
+            _ => Err(CodeError::UnknownCodeMode {
+                value: a.clone(),
+                call,
+            }),
         },
         other => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(other),
         }),
     }
 }
@@ -486,7 +486,7 @@ pub fn parse_del_path_reply(term: Term) -> Result<DelPathOutcome, CodeError> {
         Term::Atom(a) if a.as_str() == "false" => return Ok(DelPathOutcome::NotFound),
         _ => {}
     }
-    match term {
+    match &term {
         Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
             (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
                 match reason.as_str() {
@@ -500,12 +500,12 @@ pub fn parse_del_path_reply(term: Term) -> Result<DelPathOutcome, CodeError> {
             }
             _ => Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&Term::Tuple(fields)),
+                got: describe_term(&term),
             }),
         },
-        other => Err(CodeError::UnexpectedReply {
+        _ => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
@@ -529,7 +529,7 @@ pub fn parse_set_path_reply(term: Term) -> Result<SetPathOutcome, CodeError> {
         Term::Atom(a) if a.as_str() == "true" => return Ok(SetPathOutcome::Set),
         _ => {}
     }
-    match term {
+    match &term {
         Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
             (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
                 match reason.as_str() {
@@ -543,12 +543,12 @@ pub fn parse_set_path_reply(term: Term) -> Result<SetPathOutcome, CodeError> {
             }
             _ => Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&Term::Tuple(fields)),
+                got: describe_term(&term),
             }),
         },
-        other => Err(CodeError::UnexpectedReply {
+        _ => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
@@ -574,13 +574,13 @@ pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeEr
         Term::Atom(a) if a.as_str() == "true" => return Ok(ReplacePathOutcome::Replaced),
         _ => {}
     }
-    match term {
+    match &term {
         Term::Tuple(fields) if fields.len() == 2 => {
             let is_error = matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "error");
             if !is_error {
                 return Err(CodeError::UnexpectedReply {
                     call,
-                    got: describe_term(&Term::Tuple(fields)),
+                    got: describe_term(&term),
                 });
             }
             match &fields[1] {
@@ -608,9 +608,9 @@ pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeEr
                 }),
             }
         }
-        other => Err(CodeError::UnexpectedReply {
+        _ => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
@@ -702,7 +702,7 @@ pub fn parse_ensure_loaded_reply(term: Term) -> Result<LoadOutcome, CodeError> {
 ///
 /// Reference: `lib/kernel/src/code.erl:1314-1317`.
 pub fn parse_ensure_modules_loaded_reply(
-    term: Term,
+    mut term: Term,
 ) -> Result<EnsureModulesLoadedOutcome, CodeError> {
     let call = "code:ensure_modules_loaded";
     if let Some(reason) = is_badrpc(&term) {
@@ -711,22 +711,22 @@ pub fn parse_ensure_modules_loaded_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match &term {
+    match &mut term {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(EnsureModulesLoadedOutcome::AllLoaded),
         _ => {}
     }
-    match term {
+    match &mut term {
         Term::Tuple(fields) if fields.len() == 2 => {
             let is_error = matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "error");
             if !is_error {
                 return Err(CodeError::UnexpectedReply {
                     call,
-                    got: describe_term(&Term::Tuple(fields)),
+                    got: describe_term(&term),
                 });
             }
-            let elements = match &fields[1] {
+            let elements = match &mut fields[1] {
                 Term::Nil => Vec::new(),
-                Term::List { elements, .. } => elements.clone(),
+                Term::List { elements, .. } => std::mem::take(elements),
                 other => {
                     return Err(CodeError::WrongValueType {
                         key: "errors",
@@ -736,27 +736,27 @@ pub fn parse_ensure_modules_loaded_reply(
                 }
             };
             let mut failures = Vec::with_capacity(elements.len());
-            for elem in elements {
-                let (module_term, what_term) = match elem {
-                    Term::Tuple(mut pair) if pair.len() == 2 => {
-                        let what = pair.remove(1);
-                        let module = pair.remove(0);
+            for mut elem in elements {
+                let (module_term, what_term) = match &mut elem {
+                    Term::Tuple(pair) if pair.len() == 2 => {
+                        let what = pair.pop().expect("len == 2");
+                        let module = pair.pop().expect("len == 1");
                         (module, what)
                     }
-                    other => {
+                    _ => {
                         return Err(CodeError::WrongElementType {
                             call,
-                            got: describe_term(&other),
+                            got: describe_term(&elem),
                         });
                     }
                 };
-                let module = match module_term {
-                    Term::Atom(a) => a,
+                let module = match &module_term {
+                    Term::Atom(a) => a.clone(),
                     other => {
                         return Err(CodeError::WrongValueType {
                             key: "module",
                             call,
-                            got: describe_term(&other),
+                            got: describe_term(other),
                         });
                     }
                 };
@@ -765,9 +765,9 @@ pub fn parse_ensure_modules_loaded_reply(
             }
             Ok(EnsureModulesLoadedOutcome::Failed(failures))
         }
-        other => Err(CodeError::UnexpectedReply {
+        _ => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
@@ -808,7 +808,7 @@ fn decode_add_path_outcome(term: Term, call: &'static str) -> Result<AddPathOutc
         Term::Atom(a) if a.as_str() == "true" => return Ok(AddPathOutcome::Added),
         _ => {}
     }
-    match term {
+    match &term {
         Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
             (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
                 match reason.as_str() {
@@ -822,48 +822,49 @@ fn decode_add_path_outcome(term: Term, call: &'static str) -> Result<AddPathOutc
             }
             _ => Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&Term::Tuple(fields)),
+                got: describe_term(&term),
             }),
         },
-        other => Err(CodeError::UnexpectedReply {
+        _ => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(&term),
         }),
     }
 }
 
 /// Decode the shared `{module, Module} | {error, Reason}` shape used by
 /// `load_file/1`, `load_abs/1,2`, `load_binary/3`, and `ensure_loaded/1`.
-fn decode_load_outcome(term: Term, call: &'static str) -> Result<LoadOutcome, CodeError> {
-    match term {
-        Term::Tuple(ref fields) if fields.len() == 2 => match term {
-            Term::Tuple(mut fields) => {
-                let value = fields.remove(1);
-                let tag = fields.remove(0);
-                match tag {
-                    Term::Atom(t) if t.as_str() == "module" => match value {
-                        Term::Atom(m) => Ok(LoadOutcome::Loaded(m)),
-                        other => Err(CodeError::WrongValueType {
-                            key: "module",
-                            call,
-                            got: describe_term(&other),
-                        }),
-                    },
-                    Term::Atom(t) if t.as_str() == "error" => {
-                        let reason = decode_load_error_reason(value, call)?;
-                        Ok(LoadOutcome::Failed(reason))
-                    }
-                    other => Err(CodeError::UnexpectedReply {
-                        call,
-                        got: describe_term(&other),
-                    }),
-                }
-            }
-            _ => unreachable!(),
+fn decode_load_outcome(mut term: Term, call: &'static str) -> Result<LoadOutcome, CodeError> {
+    let (tag, value) = match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => {
+            let value = fields.pop().expect("len == 2");
+            let tag = fields.pop().expect("len == 1");
+            (tag, value)
+        }
+        _ => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&term),
+            });
+        }
+    };
+
+    match &tag {
+        Term::Atom(t) if t.as_str() == "module" => match &value {
+            Term::Atom(m) => Ok(LoadOutcome::Loaded(m.clone())),
+            other => Err(CodeError::WrongValueType {
+                key: "module",
+                call,
+                got: describe_term(other),
+            }),
         },
+        Term::Atom(t) if t.as_str() == "error" => {
+            let reason = decode_load_error_reason(value, call)?;
+            Ok(LoadOutcome::Failed(reason))
+        }
         other => Err(CodeError::UnexpectedReply {
             call,
-            got: describe_term(&other),
+            got: describe_term(other),
         }),
     }
 }
@@ -872,7 +873,7 @@ fn decode_load_outcome(term: Term, call: &'static str) -> Result<LoadOutcome, Co
 /// [`LoadErrorReason`]. Shared by [`decode_load_outcome`] and
 /// [`parse_ensure_modules_loaded_reply`].
 fn decode_load_error_reason(term: Term, call: &'static str) -> Result<LoadErrorReason, CodeError> {
-    match term {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "badfile" => Ok(LoadErrorReason::BadFile),
             "nofile" => Ok(LoadErrorReason::NoFile),
@@ -890,7 +891,7 @@ fn decode_load_error_reason(term: Term, call: &'static str) -> Result<LoadErrorR
         other => Err(CodeError::WrongValueType {
             key: "reason",
             call,
-            got: describe_term(&other),
+            got: describe_term(other),
         }),
     }
 }
@@ -902,44 +903,41 @@ fn decode_load_error_reason(term: Term, call: &'static str) -> Result<LoadErrorR
 /// different `call` labels. The `is_badrpc` guard lives in each public
 /// entry point, not here.
 fn decode_module_status_pair_list(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
-                got: describe_term(&other),
+                got: describe_term(&term),
             });
         }
     };
     let mut pairs = Vec::with_capacity(elements.len());
-    for elem in elements {
-        let (module_term, status_term) = match elem {
-            Term::Tuple(ref fields) if fields.len() == 2 => match elem {
-                Term::Tuple(mut fields) => {
-                    let status = fields.remove(1);
-                    let module = fields.remove(0);
-                    (module, status)
-                }
-                _ => unreachable!(),
-            },
-            other => {
+    for mut elem in elements {
+        let (module_term, status_term) = match &mut elem {
+            Term::Tuple(fields) if fields.len() == 2 => {
+                let status = fields.pop().expect("len == 2");
+                let module = fields.pop().expect("len == 1");
+                (module, status)
+            }
+            _ => {
                 return Err(CodeError::WrongElementType {
                     call,
-                    got: describe_term(&other),
+                    got: describe_term(&elem),
                 });
             }
         };
-        let module = match module_term {
-            Term::Atom(a) => a,
+        let module = match &module_term {
+            Term::Atom(a) => a.clone(),
             other => {
                 return Err(CodeError::WrongValueType {
                     key: "module",
                     call,
-                    got: describe_term(&other),
+                    got: describe_term(other),
                 });
             }
         };
@@ -981,13 +979,13 @@ fn decode_module_status_atom(term: Term, call: &'static str) -> Result<ModuleSta
 /// OTP source (`code_server.erl` stores `{Mod, File}` where `File` comes
 /// from `Filename :: file:filename() = string()`).
 fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource, CodeError> {
-    match term {
+    match &term {
         Term::Atom(a) if a.as_str() == "preloaded" => Ok(ModuleSource::Preloaded),
         Term::Atom(a) if a.as_str() == "cover_compiled" => Ok(ModuleSource::CoverCompiled),
-        Term::Atom(other) => Err(CodeError::WrongValueType {
+        Term::Atom(_) => Err(CodeError::WrongValueType {
             key: "loaded",
             call,
-            got: describe_term(&Term::Atom(other)),
+            got: describe_term(&term),
         }),
         Term::List { .. } | Term::Nil => {
             let path = decode_charlist_path(term, call, "loaded")?;
@@ -996,7 +994,7 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
         other => Err(CodeError::WrongValueType {
             key: "loaded",
             call,
-            got: describe_term(&other),
+            got: describe_term(other),
         }),
     }
 }
@@ -1009,13 +1007,15 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
 /// caller `parse_get_path_reply` passes `"path_entry"` (each element is a
 /// directory on the code path, not a "loaded" field).
 fn decode_charlist_path(
-    term: Term,
+    mut term: Term,
     call: &'static str,
     key: &'static str,
 ) -> Result<String, CodeError> {
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(String::new()),
-        Term::List { elements, tail } if matches!(*tail, Term::Nil) => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         Term::List { elements, .. } => {
             // Improper charlist: the tail is not Nil.  Report as WrongValueType
             // using the element count so the error is as informative as possible.
@@ -1031,7 +1031,7 @@ fn decode_charlist_path(
             return Err(CodeError::WrongValueType {
                 key,
                 call,
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };

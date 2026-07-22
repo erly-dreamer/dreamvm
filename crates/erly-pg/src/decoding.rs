@@ -51,19 +51,21 @@ use crate::types::LeaveOutcome;
 /// Returns `Err(PgError::UnexpectedReply)` for non-badrpc, non-list shapes.
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
-pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {
+pub fn parse_which_groups_reply(mut term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(PgError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &mut term {
         Term::Nil => Ok(vec![]),
-        Term::List { elements, tail } if matches!(*tail, Term::Nil) => Ok(elements),
-        other => Err(PgError::UnexpectedReply {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Ok(std::mem::take(elements))
+        }
+        _ => Err(PgError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }
@@ -87,28 +89,30 @@ pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Te
 /// `lib.rs`.
 ///
 /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
-pub fn parse_get_members_reply(term: Term, call: &'static str) -> Result<Vec<Pid>, PgError> {
+pub fn parse_get_members_reply(mut term: Term, call: &'static str) -> Result<Vec<Pid>, PgError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(PgError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
-    let elements: Vec<Term> = match term {
+    let elements: Vec<Term> = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, tail } if matches!(*tail, Term::Nil) => elements,
-        other => {
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
+        _ => {
             return Err(PgError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };
     let mut pids = Vec::with_capacity(elements.len());
     for elem in elements {
-        match elem {
-            Term::Pid(p) => pids.push(p),
-            ref other => {
+        match &elem {
+            Term::Pid(p) => pids.push(p.clone()),
+            other => {
                 return Err(PgError::DecodeMember {
                     call,
                     got: describe_term(other),

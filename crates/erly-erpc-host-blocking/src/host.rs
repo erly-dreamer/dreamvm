@@ -736,7 +736,7 @@ mod tests {
         let call = outcome_call();
         let value = Term::Atom(Atom::known("the_value"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Return(value.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[0], Term::Reference(_)));
@@ -753,7 +753,7 @@ mod tests {
         let call = outcome_call();
         let reason = Term::Atom(Atom::known("thrown"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Throw(reason.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "throw"));
@@ -769,7 +769,7 @@ mod tests {
         let call = outcome_call();
         let reason = Term::Atom(Atom::known("shutdown"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Exit(reason.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "exit"));
@@ -786,7 +786,7 @@ mod tests {
         let call = outcome_call();
         let reason = Term::Atom(Atom::known("badarg"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Error(reason.clone()));
-        let els = match term {
+        let els = match &term {
             Term::Tuple(els) => els,
             other => panic!("expected 4-tuple, got {other:?}"),
         };
@@ -817,7 +817,7 @@ mod tests {
     fn panic_term_reason_is_erpc_panic() {
         let call = outcome_call();
         let term = build_panic_term(&test_ref(), &call);
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 4);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "error"));

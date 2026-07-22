@@ -272,7 +272,7 @@ fn missing_module_key_returns_missing_key_error() {
 
 #[test]
 fn attributes_decoded_as_keyword_pairs() {
-    let attrs = list(vec![
+    let mut attrs = list(vec![
         // {vsn, "1.0"}
         tuple(vec![atom("vsn"), Term::Binary(b"1.0".to_vec())]),
         // {behaviour, some_behaviour}
@@ -283,8 +283,8 @@ fn attributes_decoded_as_keyword_pairs() {
         vec![],
         {
             // extract Vec<Term> from the list term
-            if let Term::List { elements, .. } = attrs {
-                elements
+            if let Term::List { elements, .. } = &mut attrs {
+                std::mem::take(elements)
             } else {
                 vec![]
             }

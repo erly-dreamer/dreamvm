@@ -56,12 +56,12 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, 
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &term {
         Term::Atom(a) if a.as_str() == "ignored" => Ok(NodeName::Ignored),
-        Term::Atom(a) => Ok(NodeName::Named(a)),
-        other => Err(NetKernelError::UnexpectedReply {
+        Term::Atom(a) => Ok(NodeName::Named(a.clone())),
+        _ => Err(NetKernelError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }
@@ -102,7 +102,10 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, 
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
 /// `handle_call(get_state, ...)` lines 1322-1343;
 /// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
-pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState, NetKernelError> {
+pub fn parse_get_state_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<DistState, NetKernelError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(NetKernelError::BadRpc {
             call,
@@ -126,12 +129,12 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
         });
     }
 
-    let pairs = match term {
-        Term::Map(pairs) => pairs,
-        other => {
+    let pairs = match &mut term {
+        Term::Map(pairs) => std::mem::take(pairs),
+        _ => {
             return Err(NetKernelError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };
@@ -448,12 +451,12 @@ pub fn parse_dflag_unicode_io_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        other => Err(NetKernelError::UnexpectedReply {
+        _ => Err(NetKernelError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }
@@ -550,13 +553,13 @@ pub fn parse_allow_reply(term: Term, call: &'static str) -> Result<AllowOutcome,
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &term {
         Term::Atom(a) if a.as_str() == "ok" => Ok(AllowOutcome::Allowed),
         Term::Atom(a) if a.as_str() == "error" => Ok(AllowOutcome::Rejected),
         Term::Atom(a) if a.as_str() == "ignored" => Ok(AllowOutcome::Ignored),
-        other => Err(NetKernelError::UnexpectedReply {
+        _ => Err(NetKernelError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }

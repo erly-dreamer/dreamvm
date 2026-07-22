@@ -12,8 +12,10 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 ///
 /// Variants cover the OTP-29 tag set in scope per the crate's scope
 /// doc. Legacy tags are widened at decode time so callers see only
-/// canonical OTP-26+ shapes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// canonical OTP-26+ shapes. Clone, equality, hashing, and destruction
+/// use explicit work stacks so deeply nested values do not consume the
+/// Rust call stack.
+#[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Term {
     /// `SMALL_INTEGER_EXT` (97). Unsigned byte value.
@@ -71,6 +73,862 @@ pub enum Term {
     /// `NEW_FUN_EXT` (112). A compiled-fun reference with free
     /// variables.
     NewFun(NewFun),
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        drain_term(self, &mut |_| {});
+    }
+}
+
+enum DropFrame {
+    Terms(std::vec::IntoIter<Term>),
+    List {
+        elements: std::vec::IntoIter<Term>,
+        tail: Option<Term>,
+    },
+    Map {
+        pairs: std::vec::IntoIter<(Term, Term)>,
+        value: Option<Term>,
+    },
+    NativeRecord(std::vec::IntoIter<(Atom, Term)>),
+}
+
+impl DropFrame {
+    fn next(&mut self) -> Option<Term> {
+        match self {
+            Self::Terms(terms) => terms.next(),
+            Self::List { elements, tail } => elements.next().or_else(|| tail.take()),
+            Self::Map { pairs, value } => {
+                if let Some(value) = value.take() {
+                    Some(value)
+                } else {
+                    let (key, next_value) = pairs.next()?;
+                    *value = Some(next_value);
+                    Some(key)
+                }
+            }
+            Self::NativeRecord(fields) => fields.next().map(|(_, value)| value),
+        }
+    }
+}
+
+fn take_drop_frame(term: &mut Term) -> Option<DropFrame> {
+    match term {
+        Term::Tuple(elements) => Some(DropFrame::Terms(std::mem::take(elements).into_iter())),
+        Term::List { elements, tail } => Some(DropFrame::List {
+            elements: std::mem::take(elements).into_iter(),
+            tail: Some(std::mem::replace(tail.as_mut(), Term::Nil)),
+        }),
+        Term::Map(pairs) => Some(DropFrame::Map {
+            pairs: std::mem::take(pairs).into_iter(),
+            value: None,
+        }),
+        Term::NativeRecord(record) => Some(DropFrame::NativeRecord(
+            std::mem::take(&mut record.fields).into_iter(),
+        )),
+        Term::NewFun(fun) => Some(DropFrame::Terms(
+            std::mem::take(&mut fun.free_vars).into_iter(),
+        )),
+        Term::SmallInteger(_)
+        | Term::Integer(_)
+        | Term::BigInt(_)
+        | Term::Float(_)
+        | Term::Atom(_)
+        | Term::Nil
+        | Term::Binary(_)
+        | Term::BitBinary(_)
+        | Term::Pid(_)
+        | Term::Port(_)
+        | Term::Reference(_)
+        | Term::Export(_) => None,
+    }
+}
+
+fn next_drop_child(frames: &mut Vec<DropFrame>) -> Option<Term> {
+    while let Some(frame) = frames.last_mut() {
+        if let Some(term) = frame.next() {
+            return Some(term);
+        }
+        frames.pop();
+    }
+    None
+}
+
+fn descend_drop(
+    term: &mut Term,
+    frames: &mut Vec<DropFrame>,
+    observe: &mut impl FnMut(usize),
+) -> Option<Term> {
+    let mut frame = take_drop_frame(term)?;
+    let child = frame.next();
+    if child.is_some() {
+        frames.push(frame);
+        observe(frames.len());
+    }
+    child
+}
+
+fn drain_term(term: &mut Term, observe: &mut impl FnMut(usize)) {
+    let mut frames = Vec::new();
+    let mut current = descend_drop(term, &mut frames, observe);
+
+    while let Some(mut term) = current {
+        current =
+            descend_drop(&mut term, &mut frames, observe).or_else(|| next_drop_child(&mut frames));
+        // Every recursive field has been replaced or moved into an owning
+        // continuation before `term` is dropped, so this invocation is shallow.
+    }
+
+    // On unwind, each frame still owns the original child allocation through
+    // its IntoIter. Its remaining Terms are independently safe to drop; no raw
+    // pointers, leaked children, or self-referential borrows are involved.
+}
+
+impl Clone for Term {
+    fn clone(&self) -> Self {
+        clone_term(self, &mut |_| {})
+    }
+}
+
+enum CloneFrame<'a> {
+    Tuple {
+        source: &'a [Term],
+        next: usize,
+        output: Vec<Term>,
+    },
+    List {
+        source: &'a [Term],
+        tail_source: &'a Term,
+        next: usize,
+        tail_requested: bool,
+        output: Vec<Term>,
+        tail: Option<Term>,
+    },
+    Map {
+        source: &'a [(Term, Term)],
+        next: usize,
+        key: Option<Term>,
+        output: Vec<(Term, Term)>,
+    },
+    NativeRecord {
+        source: &'a NativeRecord,
+        next: usize,
+        output: Vec<(Atom, Term)>,
+    },
+    NewFun {
+        source: &'a NewFun,
+        next: usize,
+        output: Vec<Term>,
+    },
+}
+
+impl<'a> CloneFrame<'a> {
+    fn new(term: &'a Term) -> Self {
+        match term {
+            Term::Tuple(source) => Self::Tuple {
+                source,
+                next: 0,
+                output: Vec::with_capacity(source.len()),
+            },
+            Term::List { elements, tail } => Self::List {
+                source: elements,
+                tail_source: tail,
+                next: 0,
+                tail_requested: false,
+                output: Vec::with_capacity(elements.len()),
+                tail: None,
+            },
+            Term::Map(source) => Self::Map {
+                source,
+                next: 0,
+                key: None,
+                output: Vec::with_capacity(source.len()),
+            },
+            Term::NativeRecord(source) => Self::NativeRecord {
+                source,
+                next: 0,
+                output: Vec::with_capacity(source.fields.len()),
+            },
+            Term::NewFun(source) => Self::NewFun {
+                source,
+                next: 0,
+                output: Vec::with_capacity(source.free_vars.len()),
+            },
+            _ => unreachable!("clone frames are only created for compound terms"),
+        }
+    }
+
+    fn next_source(&mut self) -> Option<&'a Term> {
+        match self {
+            Self::Tuple { source, next, .. } => {
+                let term = source.get(*next)?;
+                *next += 1;
+                Some(term)
+            }
+            Self::List {
+                source,
+                tail_source,
+                next,
+                tail_requested,
+                ..
+            } => {
+                if let Some(term) = source.get(*next) {
+                    *next += 1;
+                    Some(term)
+                } else if !*tail_requested {
+                    *tail_requested = true;
+                    Some(tail_source)
+                } else {
+                    None
+                }
+            }
+            Self::Map {
+                source, next, key, ..
+            } => {
+                let (source_key, source_value) = source.get(*next)?;
+                Some(if key.is_some() {
+                    source_value
+                } else {
+                    source_key
+                })
+            }
+            Self::NativeRecord { source, next, .. } => {
+                let term = &source.fields.get(*next)?.1;
+                *next += 1;
+                Some(term)
+            }
+            Self::NewFun { source, next, .. } => {
+                let term = source.free_vars.get(*next)?;
+                *next += 1;
+                Some(term)
+            }
+        }
+    }
+
+    fn accept(&mut self, term: Term) {
+        match self {
+            Self::Tuple { output, .. } | Self::NewFun { output, .. } => output.push(term),
+            Self::List {
+                source,
+                output,
+                tail,
+                ..
+            } => {
+                if output.len() < source.len() {
+                    output.push(term);
+                } else {
+                    debug_assert!(tail.is_none());
+                    *tail = Some(term);
+                }
+            }
+            Self::Map {
+                next, key, output, ..
+            } => {
+                if let Some(key) = key.take() {
+                    output.push((key, term));
+                    *next += 1;
+                } else {
+                    *key = Some(term);
+                }
+            }
+            Self::NativeRecord { source, output, .. } => {
+                let name = source.fields[output.len()].0.clone();
+                output.push((name, term));
+            }
+        }
+    }
+
+    fn finish(self) -> Term {
+        match self {
+            Self::Tuple { source, output, .. } => {
+                debug_assert_eq!(output.len(), source.len());
+                Term::Tuple(output)
+            }
+            Self::List {
+                source,
+                output,
+                tail,
+                ..
+            } => {
+                debug_assert_eq!(output.len(), source.len());
+                Term::List {
+                    elements: output,
+                    tail: Box::new(tail.expect("clone continuation visits the list tail")),
+                }
+            }
+            Self::Map {
+                source,
+                key,
+                output,
+                ..
+            } => {
+                debug_assert!(key.is_none());
+                debug_assert_eq!(output.len(), source.len());
+                Term::Map(output)
+            }
+            Self::NativeRecord { source, output, .. } => {
+                debug_assert_eq!(output.len(), source.fields.len());
+                Term::NativeRecord(NativeRecord {
+                    module: source.module.clone(),
+                    name: source.name.clone(),
+                    is_exported: source.is_exported,
+                    fields: output,
+                })
+            }
+            Self::NewFun { source, output, .. } => {
+                debug_assert_eq!(output.len(), source.free_vars.len());
+                Term::NewFun(NewFun {
+                    size: source.size,
+                    arity: source.arity,
+                    uniq: source.uniq,
+                    index: source.index,
+                    module: source.module.clone(),
+                    old_index: source.old_index,
+                    old_uniq: source.old_uniq,
+                    pid: source.pid.clone(),
+                    free_vars: output,
+                })
+            }
+        }
+    }
+}
+
+fn clone_term(term: &Term, observe: &mut impl FnMut(usize)) -> Term {
+    if let Some(cloned) = clone_leaf(term) {
+        return cloned;
+    }
+
+    // Frames borrow the unchanged source and own only already-cloned pieces of
+    // their eventual output node. If cloning or allocation unwinds, the source
+    // remains intact and those partial Terms use the iterative destructor.
+    let mut frames = Vec::new();
+    let mut current = term;
+
+    loop {
+        let mut completed = if let Some(cloned) = clone_leaf(current) {
+            cloned
+        } else {
+            let mut frame = CloneFrame::new(current);
+            if let Some(child) = frame.next_source() {
+                frames.push(frame);
+                observe(frames.len());
+                current = child;
+                continue;
+            }
+            frame.finish()
+        };
+
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return completed;
+            };
+            frame.accept(completed);
+            if let Some(child) = frame.next_source() {
+                current = child;
+                break;
+            }
+            completed = frames.pop().expect("clone continuation exists").finish();
+        }
+    }
+}
+
+fn clone_leaf(term: &Term) -> Option<Term> {
+    Some(match term {
+        Term::SmallInteger(value) => Term::SmallInteger(*value),
+        Term::Integer(value) => Term::Integer(*value),
+        Term::BigInt(value) => Term::BigInt(value.clone()),
+        Term::Float(value) => Term::Float(*value),
+        Term::Atom(value) => Term::Atom(value.clone()),
+        Term::Nil => Term::Nil,
+        Term::Binary(value) => Term::Binary(value.clone()),
+        Term::BitBinary(value) => Term::BitBinary(value.clone()),
+        Term::Pid(value) => Term::Pid(value.clone()),
+        Term::Port(value) => Term::Port(value.clone()),
+        Term::Reference(value) => Term::Reference(value.clone()),
+        Term::Export(value) => Term::Export(value.clone()),
+        Term::Tuple(_)
+        | Term::List { .. }
+        | Term::Map(_)
+        | Term::NativeRecord(_)
+        | Term::NewFun(_) => return None,
+    })
+}
+
+impl PartialEq for Term {
+    fn eq(&self, other: &Self) -> bool {
+        terms_equal(self, other, &mut |_, _| {})
+    }
+}
+
+enum EqFrame<'a> {
+    Terms {
+        left: &'a [Term],
+        right: &'a [Term],
+        next: usize,
+    },
+    List {
+        left: &'a [Term],
+        right: &'a [Term],
+        left_tail: &'a Term,
+        right_tail: &'a Term,
+        next: usize,
+        tail_visited: bool,
+    },
+    Map {
+        left: &'a [(Term, Term)],
+        right: &'a [(Term, Term)],
+        next: usize,
+        value: bool,
+    },
+    NativeRecord {
+        left: &'a [(Atom, Term)],
+        right: &'a [(Atom, Term)],
+        next: usize,
+    },
+}
+
+enum EqStep<'a> {
+    Pair(&'a Term, &'a Term),
+    Mismatch,
+    Done,
+}
+
+impl<'a> EqFrame<'a> {
+    fn next(&mut self) -> EqStep<'a> {
+        match self {
+            Self::Terms { left, right, next } => {
+                let Some(left) = left.get(*next) else {
+                    return EqStep::Done;
+                };
+                let right = &right[*next];
+                *next += 1;
+                EqStep::Pair(left, right)
+            }
+            Self::List {
+                left,
+                right,
+                left_tail,
+                right_tail,
+                next,
+                tail_visited,
+            } => {
+                if let Some(left) = left.get(*next) {
+                    let right = &right[*next];
+                    *next += 1;
+                    EqStep::Pair(left, right)
+                } else if !*tail_visited {
+                    *tail_visited = true;
+                    EqStep::Pair(left_tail, right_tail)
+                } else {
+                    EqStep::Done
+                }
+            }
+            Self::Map {
+                left,
+                right,
+                next,
+                value,
+            } => {
+                let Some((left_key, left_value)) = left.get(*next) else {
+                    return EqStep::Done;
+                };
+                let (right_key, right_value) = &right[*next];
+                if *value {
+                    *value = false;
+                    *next += 1;
+                    EqStep::Pair(left_value, right_value)
+                } else {
+                    *value = true;
+                    EqStep::Pair(left_key, right_key)
+                }
+            }
+            Self::NativeRecord { left, right, next } => {
+                let Some((left_name, left_value)) = left.get(*next) else {
+                    return EqStep::Done;
+                };
+                let (right_name, right_value) = &right[*next];
+                *next += 1;
+                if left_name == right_name {
+                    EqStep::Pair(left_value, right_value)
+                } else {
+                    EqStep::Mismatch
+                }
+            }
+        }
+    }
+}
+
+fn next_eq_pair<'a>(frames: &mut Vec<EqFrame<'a>>) -> EqStep<'a> {
+    while let Some(frame) = frames.last_mut() {
+        match frame.next() {
+            EqStep::Done => {
+                frames.pop();
+            }
+            step => return step,
+        }
+    }
+    EqStep::Done
+}
+
+fn terms_equal(left: &Term, right: &Term, observe: &mut impl FnMut(usize, usize)) -> bool {
+    let mut frames = Vec::new();
+    let mut current = Some((left, right));
+    let mut visited_pairs = 0;
+
+    while let Some((left, right)) = current {
+        visited_pairs += 1;
+        observe(frames.len(), visited_pairs);
+        let equal = match (left, right) {
+            (Term::SmallInteger(left), Term::SmallInteger(right)) => left == right,
+            (Term::Integer(left), Term::Integer(right)) => left == right,
+            (Term::BigInt(left), Term::BigInt(right)) => left == right,
+            (Term::Float(left), Term::Float(right)) => left == right,
+            (Term::Atom(left), Term::Atom(right)) => left == right,
+            (Term::Tuple(left), Term::Tuple(right)) => {
+                if left.len() != right.len() {
+                    false
+                } else {
+                    frames.push(EqFrame::Terms {
+                        left,
+                        right,
+                        next: 0,
+                    });
+                    true
+                }
+            }
+            (Term::Nil, Term::Nil) => true,
+            (
+                Term::List {
+                    elements: left_elements,
+                    tail: left_tail,
+                },
+                Term::List {
+                    elements: right_elements,
+                    tail: right_tail,
+                },
+            ) => {
+                if left_elements.len() != right_elements.len() {
+                    false
+                } else {
+                    frames.push(EqFrame::List {
+                        left: left_elements,
+                        right: right_elements,
+                        left_tail,
+                        right_tail,
+                        next: 0,
+                        tail_visited: false,
+                    });
+                    true
+                }
+            }
+            (Term::Binary(left), Term::Binary(right)) => left == right,
+            (Term::BitBinary(left), Term::BitBinary(right)) => left == right,
+            (Term::Map(left), Term::Map(right)) => {
+                if left.len() != right.len() {
+                    false
+                } else {
+                    frames.push(EqFrame::Map {
+                        left,
+                        right,
+                        next: 0,
+                        value: false,
+                    });
+                    true
+                }
+            }
+            (Term::NativeRecord(left), Term::NativeRecord(right)) => {
+                if left.module != right.module
+                    || left.name != right.name
+                    || left.is_exported != right.is_exported
+                    || left.fields.len() != right.fields.len()
+                {
+                    false
+                } else {
+                    frames.push(EqFrame::NativeRecord {
+                        left: &left.fields,
+                        right: &right.fields,
+                        next: 0,
+                    });
+                    true
+                }
+            }
+            (Term::Pid(left), Term::Pid(right)) => left == right,
+            (Term::Port(left), Term::Port(right)) => left == right,
+            (Term::Reference(left), Term::Reference(right)) => left == right,
+            (Term::Export(left), Term::Export(right)) => left == right,
+            (Term::NewFun(left), Term::NewFun(right)) => {
+                left.size == right.size
+                    && left.arity == right.arity
+                    && left.uniq == right.uniq
+                    && left.index == right.index
+                    && left.module == right.module
+                    && left.old_index == right.old_index
+                    && left.old_uniq == right.old_uniq
+                    && left.pid == right.pid
+                    && if left.free_vars.len() == right.free_vars.len() {
+                        frames.push(EqFrame::Terms {
+                            left: &left.free_vars,
+                            right: &right.free_vars,
+                            next: 0,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+            }
+            _ => false,
+        };
+
+        if !equal {
+            return false;
+        }
+        current = match next_eq_pair(&mut frames) {
+            EqStep::Pair(left, right) => Some((left, right)),
+            EqStep::Mismatch => return false,
+            EqStep::Done => None,
+        };
+    }
+
+    true
+}
+
+impl Eq for Term {}
+
+enum HashFrame<'a> {
+    Terms {
+        terms: &'a [Term],
+        next: usize,
+    },
+    List {
+        elements: &'a [Term],
+        tail: &'a Term,
+        next: usize,
+        tail_visited: bool,
+    },
+    Map {
+        pairs: &'a [(Term, Term)],
+        next: usize,
+        value: bool,
+    },
+    NativeRecord {
+        fields: &'a [(Atom, Term)],
+        next: usize,
+    },
+}
+
+impl<'a> HashFrame<'a> {
+    fn next<H: Hasher>(&mut self, state: &mut H) -> Option<&'a Term> {
+        match self {
+            Self::Terms { terms, next } => {
+                let term = terms.get(*next)?;
+                *next += 1;
+                Some(term)
+            }
+            Self::List {
+                elements,
+                tail,
+                next,
+                tail_visited,
+            } => {
+                if let Some(term) = elements.get(*next) {
+                    *next += 1;
+                    Some(term)
+                } else if !*tail_visited {
+                    *tail_visited = true;
+                    Some(tail)
+                } else {
+                    None
+                }
+            }
+            Self::Map { pairs, next, value } => {
+                let (key, next_value) = pairs.get(*next)?;
+                if *value {
+                    *value = false;
+                    *next += 1;
+                    Some(next_value)
+                } else {
+                    *value = true;
+                    Some(key)
+                }
+            }
+            Self::NativeRecord { fields, next } => {
+                let (name, value) = fields.get(*next)?;
+                *next += 1;
+                name.hash(state);
+                Some(value)
+            }
+        }
+    }
+}
+
+fn next_hash_term<'a, H: Hasher>(
+    frames: &mut Vec<HashFrame<'a>>,
+    state: &mut H,
+) -> Option<&'a Term> {
+    while let Some(frame) = frames.last_mut() {
+        if let Some(term) = frame.next(state) {
+            return Some(term);
+        }
+        frames.pop();
+    }
+    None
+}
+
+impl Hash for Term {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_term(self, state, &mut |_| {});
+    }
+}
+
+fn hash_term<H: Hasher>(term: &Term, state: &mut H, observe: &mut impl FnMut(usize)) {
+    let mut frames = Vec::new();
+    let mut current = Some(term);
+
+    while let Some(term) = current {
+        std::mem::discriminant(term).hash(state);
+        match term {
+            Term::SmallInteger(value) => value.hash(state),
+            Term::Integer(value) => value.hash(state),
+            Term::BigInt(value) => value.hash(state),
+            Term::Float(value) => value.hash(state),
+            Term::Atom(value) => value.hash(state),
+            Term::Tuple(elements) => {
+                elements.len().hash(state);
+                frames.push(HashFrame::Terms {
+                    terms: elements,
+                    next: 0,
+                });
+                observe(frames.len());
+            }
+            Term::Nil => {}
+            Term::List { elements, tail } => {
+                elements.len().hash(state);
+                frames.push(HashFrame::List {
+                    elements,
+                    tail,
+                    next: 0,
+                    tail_visited: false,
+                });
+                observe(frames.len());
+            }
+            Term::Binary(value) => value.hash(state),
+            Term::BitBinary(value) => value.hash(state),
+            Term::Map(pairs) => {
+                pairs.len().hash(state);
+                frames.push(HashFrame::Map {
+                    pairs,
+                    next: 0,
+                    value: false,
+                });
+                observe(frames.len());
+            }
+            Term::NativeRecord(record) => {
+                record.module.hash(state);
+                record.name.hash(state);
+                record.is_exported.hash(state);
+                record.fields.len().hash(state);
+                frames.push(HashFrame::NativeRecord {
+                    fields: &record.fields,
+                    next: 0,
+                });
+                observe(frames.len());
+            }
+            Term::Pid(value) => value.hash(state),
+            Term::Port(value) => value.hash(state),
+            Term::Reference(value) => value.hash(state),
+            Term::Export(value) => value.hash(state),
+            Term::NewFun(fun) => {
+                fun.size.hash(state);
+                fun.arity.hash(state);
+                fun.uniq.hash(state);
+                fun.index.hash(state);
+                fun.module.hash(state);
+                fun.old_index.hash(state);
+                fun.old_uniq.hash(state);
+                fun.pid.hash(state);
+                fun.free_vars.len().hash(state);
+                frames.push(HashFrame::Terms {
+                    terms: &fun.free_vars,
+                    next: 0,
+                });
+                observe(frames.len());
+            }
+        }
+        current = next_hash_term(&mut frames, state);
+    }
+}
+
+#[cfg(test)]
+mod continuation_shape_tests {
+    use std::hash::DefaultHasher;
+
+    use super::*;
+
+    const WIDTH: usize = 10_000;
+
+    fn wide_tuple(first: Term) -> Term {
+        let mut elements = Vec::with_capacity(WIDTH);
+        elements.push(first);
+        elements.resize_with(WIDTH, || Term::SmallInteger(7));
+        Term::Tuple(elements)
+    }
+
+    #[test]
+    fn drop_frame_keeps_the_wide_tuple_in_its_original_allocation() {
+        let mut term = wide_tuple(Term::SmallInteger(1));
+        let (original_ptr, original_len) = match &term {
+            Term::Tuple(elements) => (elements.as_ptr(), elements.len()),
+            _ => unreachable!(),
+        };
+
+        let frame = take_drop_frame(&mut term).expect("tuple has a drop continuation");
+        let DropFrame::Terms(terms) = &frame else {
+            panic!("tuple must use a term continuation");
+        };
+        assert_eq!(terms.as_slice().as_ptr(), original_ptr);
+        assert_eq!(terms.as_slice().len(), original_len);
+        assert!(matches!(&term, Term::Tuple(elements) if elements.is_empty()));
+    }
+
+    #[test]
+    fn wide_operations_keep_only_one_continuation_and_equality_exits_early() {
+        let left = wide_tuple(Term::SmallInteger(1));
+        let right = wide_tuple(Term::SmallInteger(2));
+
+        let mut eq_peak = 0;
+        let mut eq_visits = 0;
+        assert!(!terms_equal(&left, &right, &mut |frames, visits| {
+            eq_peak = eq_peak.max(frames);
+            eq_visits = visits;
+        }));
+        assert_eq!(eq_peak, 1, "siblings must not become pending comparisons");
+        assert_eq!(eq_visits, 2, "only the root and first child are compared");
+
+        let mut hash_peak = 0;
+        let mut hasher = DefaultHasher::new();
+        hash_term(&left, &mut hasher, &mut |frames| {
+            hash_peak = hash_peak.max(frames);
+        });
+        assert_eq!(hash_peak, 1, "siblings must not become pending hash tasks");
+
+        let mut clone_peak = 0;
+        let cloned = clone_term(&left, &mut |frames| {
+            clone_peak = clone_peak.max(frames);
+        });
+        assert_eq!(
+            clone_peak, 1,
+            "siblings must not become pending clone tasks"
+        );
+        assert_eq!(cloned, left);
+
+        let mut drop_peak = 0;
+        let mut dropped = wide_tuple(Term::SmallInteger(3));
+        drain_term(&mut dropped, &mut |frames| {
+            drop_peak = drop_peak.max(frames);
+        });
+        assert_eq!(drop_peak, 1, "siblings must stay in their owning iterator");
+    }
 }
 
 /// IEEE 754 double wrapped for bit-equal `PartialEq`, `Eq`, and

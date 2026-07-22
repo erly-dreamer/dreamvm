@@ -247,7 +247,7 @@ fn init_failure_propagates_reason() {
         }
     }
     let result = FailingServer::init(Term::Nil);
-    assert!(matches!(result, Err(Term::Atom(a)) if a.as_str() == "nope"));
+    assert!(matches!(&result, Err(Term::Atom(a)) if a.as_str() == "nope"));
 }
 
 /// SysAwareServer::handle_sys(GetState) returns Reply with the state count.

@@ -465,7 +465,7 @@ fn process_flags_emit_full_atom_set() {
         timestamp: true,
     };
     let term = flags.to_term(true);
-    let elements = match term {
+    let elements = match &term {
         Term::List { elements, .. } => elements,
         other => panic!("expected list, got {other:?}"),
     };

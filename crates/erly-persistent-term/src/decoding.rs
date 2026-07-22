@@ -48,7 +48,7 @@ use crate::types::PersistentTermInfo;
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/0` spec,
 /// lines 173-176.
 pub fn parse_get_all_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Vec<(Term, Term)>, PersistentTermError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -57,13 +57,13 @@ pub fn parse_get_all_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(PersistentTermError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };
@@ -75,16 +75,19 @@ pub fn parse_get_all_reply(
 }
 
 /// Decode one `{Key, Value}` 2-tuple from the `get/0` reply list.
-fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), PersistentTermError> {
-    match elem {
-        Term::Tuple(mut fields) if fields.len() == 2 => {
+fn decode_kv_tuple(
+    mut elem: Term,
+    call: &'static str,
+) -> Result<(Term, Term), PersistentTermError> {
+    match &mut elem {
+        Term::Tuple(fields) if fields.len() == 2 => {
             let value = fields.pop().unwrap(); // safe: len == 2 guard above
             let key = fields.pop().unwrap();
             Ok((key, value))
         }
-        other => Err(PersistentTermError::UnexpectedReply {
+        _ => Err(PersistentTermError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(elem),
         }),
     }
 }
@@ -233,7 +236,7 @@ pub fn parse_get_default_reply(
 /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
 /// lines 229-234.
 pub fn parse_info_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<PersistentTermInfo, PersistentTermError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -242,12 +245,12 @@ pub fn parse_info_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let pairs = match term {
-        Term::Map(pairs) => pairs,
-        other => {
+    let pairs = match &mut term {
+        Term::Map(pairs) => std::mem::take(pairs),
+        _ => {
             return Err(PersistentTermError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };

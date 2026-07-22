@@ -50,7 +50,7 @@ use crate::types::{
 /// Reference: `lib/stdlib/src/supervisor.erl::handle_call(which_children, ...)`
 /// lines 1162-1191.
 pub fn parse_which_children_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Vec<ChildInfo>, SupervisorError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -59,13 +59,13 @@ pub fn parse_which_children_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
+        Term::List { elements, .. } => std::mem::take(elements),
+        _ => {
             return Err(SupervisorError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };
@@ -191,7 +191,7 @@ fn decode_child_modules(
 /// Reference: `lib/stdlib/src/supervisor.erl::handle_call(count_children, ...)`
 /// lines 1213-1235.
 pub fn parse_count_children_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<ChildCounts, SupervisorError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -200,16 +200,16 @@ pub fn parse_count_children_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
-        Term::List { elements, .. } => elements,
+    let elements = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         // OTP never returns an empty list for `count_children` (always 4
         // entries), but handle it so the right error is `MissingCountKey`
         // rather than `UnexpectedReply`.
         Term::Nil => vec![],
-        other => {
+        _ => {
             return Err(SupervisorError::UnexpectedReply {
                 call,
-                term: Box::new(other),
+                term: Box::new(term),
             });
         }
     };
@@ -595,11 +595,11 @@ pub fn parse_get_callback_module_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
-        Term::Atom(module) => Ok(module),
-        other => Err(SupervisorError::UnexpectedReply {
+    match &term {
+        Term::Atom(module) => Ok(module.clone()),
+        _ => Err(SupervisorError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }

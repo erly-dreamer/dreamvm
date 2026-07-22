@@ -5147,19 +5147,19 @@ fn net_kernel_get_state_reply_shape_shortnames() {
     };
 
     assert!(
-        matches!(get_key("started"), Some(Term::Atom(a)) if a.as_str() == "dynamic"),
+        matches!(get_key("started").as_ref(), Some(Term::Atom(a)) if a.as_str() == "dynamic"),
         "started must be dynamic"
     );
     assert!(
-        matches!(get_key("name_type"), Some(Term::Atom(a)) if a.as_str() == "static"),
+        matches!(get_key("name_type").as_ref(), Some(Term::Atom(a)) if a.as_str() == "static"),
         "name_type must be static"
     );
     assert!(
-        matches!(get_key("name"), Some(Term::Atom(a)) if a.as_str() == node_name_str),
+        matches!(get_key("name").as_ref(), Some(Term::Atom(a)) if a.as_str() == node_name_str),
         "name must be the node atom"
     );
     assert!(
-        matches!(get_key("name_domain"), Some(Term::Atom(a)) if a.as_str() == "shortnames"),
+        matches!(get_key("name_domain").as_ref(), Some(Term::Atom(a)) if a.as_str() == "shortnames"),
         "name_domain must be shortnames for host 'localhost' (no dot)"
     );
 
@@ -5236,7 +5236,7 @@ fn net_kernel_get_state_reply_shape_longnames() {
     };
 
     assert!(
-        matches!(get_key("name_domain"), Some(Term::Atom(a)) if a.as_str() == "longnames"),
+        matches!(get_key("name_domain").as_ref(), Some(Term::Atom(a)) if a.as_str() == "longnames"),
         "name_domain must be longnames for host containing a dot"
     );
 

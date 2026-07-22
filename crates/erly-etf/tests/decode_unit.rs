@@ -715,7 +715,7 @@ fn new_fun_ext_small_big_old_fields_accepted_when_in_range() {
 
     let expected_pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
     let decoded = decode_with_prefix(&with_prefix(v)).unwrap();
-    match decoded {
+    match &decoded {
         Term::NewFun(nf) => {
             assert_eq!(nf.old_index, 7);
             assert_eq!(nf.old_uniq, -3);
@@ -1429,7 +1429,7 @@ fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
     };
     let bytes = encode_with_prefix(&Term::NewFun(fun.clone()));
     let decoded = decode_with_prefix(&bytes).expect("round-trip");
-    match decoded {
+    match &decoded {
         Term::NewFun(d) => {
             assert_eq!(d.old_index, 256);
             assert_eq!(d.old_uniq, 41_838_893);

@@ -131,11 +131,11 @@ fn dflag_unicode_io_module_and_function() {
 fn dflag_unicode_io_args_is_singleton_pid_list() {
     let pid = Pid::new(Atom::known("peer@host"), 35, 7, 2);
     let env = encode_dflag_unicode_io_call(pid.clone());
-    match env.args {
+    match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
             assert_eq!(elements[0], Term::Pid(pid));
-            assert_eq!(*tail, Term::Nil);
+            assert!(matches!(tail.as_ref(), Term::Nil));
         }
         other => panic!("expected a one-element list, got {other:?}"),
     }
@@ -221,13 +221,13 @@ fn set_net_ticktime_module_and_function() {
 #[test]
 fn set_net_ticktime_args_is_two_element_list() {
     let env = encode_set_net_ticktime_call(65, 5);
-    match env.args {
+    match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(
-                elements,
-                vec![Term::SmallInteger(65), Term::SmallInteger(5)]
+                elements.as_slice(),
+                &[Term::SmallInteger(65), Term::SmallInteger(5)]
             );
-            assert_eq!(*tail, Term::Nil);
+            assert!(matches!(tail.as_ref(), Term::Nil));
         }
         other => panic!("expected a two-element list, got {other:?}"),
     }
@@ -242,7 +242,7 @@ fn set_net_ticktime_label() {
 #[test]
 fn set_net_ticktime_small_values_use_small_integer() {
     let env = encode_set_net_ticktime_call(60, 0);
-    match env.args {
+    match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[0], Term::SmallInteger(60));
             assert_eq!(elements[1], Term::SmallInteger(0));
@@ -255,7 +255,7 @@ fn set_net_ticktime_small_values_use_small_integer() {
 fn set_net_ticktime_mid_range_value_uses_integer() {
     // 300 exceeds u8::MAX (255) but fits i32.
     let env = encode_set_net_ticktime_call(300, 60);
-    match env.args {
+    match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[0], Term::Integer(300));
         }
@@ -267,7 +267,7 @@ fn set_net_ticktime_mid_range_value_uses_integer() {
 fn set_net_ticktime_large_value_uses_bigint() {
     // 5_000_000_000 exceeds i32::MAX; must encode as BigInt.
     let env = encode_set_net_ticktime_call(5_000_000_000, 60);
-    match env.args {
+    match &env.args {
         Term::List { elements, .. } => match &elements[0] {
             Term::BigInt(big) => {
                 assert_eq!(big.sign, erly_etf::Sign::Positive);
@@ -301,10 +301,10 @@ fn allow_module_and_function() {
 fn allow_empty_nodes_args_is_singleton_nil_list() {
     // allow([]) -- the single argument is the empty list.
     let env = encode_allow_call(vec![]);
-    match env.args {
+    match &env.args {
         Term::List { elements, tail } => {
-            assert_eq!(elements, vec![Term::Nil]);
-            assert_eq!(*tail, Term::Nil);
+            assert_eq!(elements.as_slice(), &[Term::Nil]);
+            assert!(matches!(tail.as_ref(), Term::Nil));
         }
         other => panic!("expected a one-element list, got {other:?}"),
     }
@@ -314,10 +314,10 @@ fn allow_empty_nodes_args_is_singleton_nil_list() {
 fn allow_nonempty_nodes_args_preserves_order() {
     let nodes = vec![Atom::known("a@host"), Atom::known("b@host")];
     let env = encode_allow_call(nodes);
-    match env.args {
+    match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
-            assert_eq!(*tail, Term::Nil);
+            assert!(matches!(tail.as_ref(), Term::Nil));
             match &elements[0] {
                 Term::List {
                     elements: inner,
@@ -372,9 +372,9 @@ fn setopts_label() {
 #[test]
 fn setopts_new_args_shape() {
     let env = encode_setopts_call(Atom::known("new"), &[InetOpt::NoDelay(true)]);
-    match env.args {
+    match &env.args {
         Term::List { elements, tail } => {
-            assert_eq!(*tail, Term::Nil);
+            assert!(matches!(tail.as_ref(), Term::Nil));
             assert_eq!(elements.len(), 2, "setopts/2 takes two args");
             // First arg: the `new` target atom.
             assert_eq!(elements[0], Term::Atom(Atom::known("new")));
@@ -409,7 +409,7 @@ fn setopts_named_node_args_shape() {
         Atom::known("peer@host"),
         &[InetOpt::Active(Active::Once), InetOpt::Buffer(65536)],
     );
-    match env.args {
+    match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[0], Term::Atom(Atom::known("peer@host")));
             match &elements[1] {
@@ -441,7 +441,7 @@ fn setopts_named_node_args_shape() {
 #[test]
 fn setopts_empty_opts_is_nil_second_arg() {
     let env = encode_setopts_call(Atom::known("peer@host"), &[]);
-    match env.args {
+    match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[1], Term::Nil, "empty opts encode as []");
         }

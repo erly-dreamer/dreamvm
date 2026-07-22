@@ -492,7 +492,7 @@ mod tests {
         // BigInt fallback this would wrap to a negative i32 and OTP would
         // reject the option with badarg; the wire would be silently wrong.
         let term = integer_term(u32::MAX);
-        match term {
+        match &term {
             Term::BigInt(bi) => {
                 assert_eq!(bi.sign, erly_etf::Sign::Positive);
                 // u32::MAX = 0xFFFF_FFFF -> little-endian 4 bytes of 0xFF.

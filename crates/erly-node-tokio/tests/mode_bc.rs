@@ -150,7 +150,7 @@ async fn mode_b_routes_remote_name_to_inbound_peer_mailbox() {
         .await
         .expect("mailbox recv timeout")
         .expect("mailbox recv");
-    match event {
+    match &event {
         MailboxEvent::Message(erly_etf::Term::Atom(atom)) => {
             assert_eq!(atom.as_str(), "ping");
         }
@@ -188,7 +188,7 @@ async fn mode_b_surfaces_spawn_request_without_handler() {
         |event| matches!(event, NodeEvent::SpawnRequest { request } if request.ref_ == request_id),
     )
     .await;
-    match event {
+    match &event {
         NodeEvent::SpawnRequest { request } => {
             assert_eq!(request.ref_, request_id);
             assert_eq!(
@@ -433,7 +433,7 @@ async fn mode_b_routes_altact_sig_send_message_to_local_pid() {
         .await
         .expect("mailbox recv timeout")
         .expect("mailbox recv");
-    match event {
+    match &event {
         MailboxEvent::Message(erly_etf::Term::Atom(a)) => assert_eq!(a.as_str(), "pong"),
         other => panic!("expected pong message, got {other:?}"),
     }

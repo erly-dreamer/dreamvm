@@ -30,8 +30,9 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
         });
     }
     let unscanned_size = decode_u64(&unscanned, "unscanned_size")?;
-    let origins_pairs = match origins_term {
-        Term::Map(pairs) => pairs,
+    let mut origins_term = origins_term;
+    let origins_pairs = match &mut origins_term {
+        Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(InstrumentError::InvalidShape {
                 detail: format!("origins is not a map: {other:?}"),
@@ -40,10 +41,10 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
     };
 
     let mut origins = Vec::with_capacity(origins_pairs.len());
-    for (origin_term, types_term) in origins_pairs {
+    for (origin_term, mut types_term) in origins_pairs {
         let origin = decode_origin(origin_term)?;
-        let type_pairs = match types_term {
-            Term::Map(pairs) => pairs,
+        let type_pairs = match &mut types_term {
+            Term::Map(pairs) => std::mem::take(pairs),
             other => {
                 return Err(InstrumentError::InvalidShape {
                     detail: format!("origin types value is not a map: {other:?}"),
@@ -103,15 +104,16 @@ pub(crate) fn parse_carriers_inner(term: Term) -> Result<Carriers, InstrumentErr
 
 /// Strip the documented `{ok, Inner} | {error, not_enabled}`
 /// envelope, surfacing `not_enabled` as a typed error.
-fn unwrap_ok_envelope(term: Term) -> Result<Term, InstrumentError> {
-    match term {
-        Term::Tuple(mut elems) if elems.len() == 2 => {
+fn unwrap_ok_envelope(mut term: Term) -> Result<Term, InstrumentError> {
+    match &mut term {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let mut elems = std::mem::take(elems);
             let tag = elems.remove(0);
             let payload = elems.remove(0);
             let tag_atom = atom_or_err(tag, "envelope tag")?;
             match tag_atom.as_str() {
                 "ok" => Ok(payload),
-                "error" => match payload {
+                "error" => match &payload {
                     Term::Atom(reason) if reason.as_str() == "not_enabled" => {
                         Err(InstrumentError::NotEnabled)
                     }
@@ -130,9 +132,10 @@ fn unwrap_ok_envelope(term: Term) -> Result<Term, InstrumentError> {
     }
 }
 
-fn unwrap_2_tuple(term: Term, what: &'static str) -> Result<(Term, Term), InstrumentError> {
-    match term {
-        Term::Tuple(mut elems) if elems.len() == 2 => {
+fn unwrap_2_tuple(mut term: Term, what: &'static str) -> Result<(Term, Term), InstrumentError> {
+    match &mut term {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let mut elems = std::mem::take(elems);
             let b = elems.pop().unwrap();
             let a = elems.pop().unwrap();
             Ok((a, b))
@@ -143,9 +146,13 @@ fn unwrap_2_tuple(term: Term, what: &'static str) -> Result<(Term, Term), Instru
     }
 }
 
-fn unwrap_3_tuple(term: Term, what: &'static str) -> Result<(Term, Term, Term), InstrumentError> {
-    match term {
-        Term::Tuple(mut elems) if elems.len() == 3 => {
+fn unwrap_3_tuple(
+    mut term: Term,
+    what: &'static str,
+) -> Result<(Term, Term, Term), InstrumentError> {
+    match &mut term {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let mut elems = std::mem::take(elems);
             let c = elems.pop().unwrap();
             let b = elems.pop().unwrap();
             let a = elems.pop().unwrap();
@@ -157,8 +164,8 @@ fn unwrap_3_tuple(term: Term, what: &'static str) -> Result<(Term, Term, Term), 
     }
 }
 
-fn list_elements(term: Term, what: &'static str) -> Result<Vec<Term>, InstrumentError> {
-    match term {
+fn list_elements(mut term: Term, what: &'static str) -> Result<Vec<Term>, InstrumentError> {
+    match &mut term {
         Term::Nil => Ok(Vec::new()),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -166,7 +173,7 @@ fn list_elements(term: Term, what: &'static str) -> Result<Vec<Term>, Instrument
                     detail: format!("{what} is improper"),
                 });
             }
-            Ok(elements)
+            Ok(std::mem::take(elements))
         }
         other => Err(InstrumentError::InvalidShape {
             detail: format!("{what} is not a list: {other:?}"),
@@ -174,12 +181,13 @@ fn list_elements(term: Term, what: &'static str) -> Result<Vec<Term>, Instrument
     }
 }
 
-fn decode_origin(term: Term) -> Result<AllocationOrigin, InstrumentError> {
-    match term {
-        Term::Atom(a) => Ok(AllocationOrigin::Named(a)),
-        Term::Pid(pid) => Ok(AllocationOrigin::Pid(pid)),
-        Term::Port(port) => Ok(AllocationOrigin::Port(port)),
+fn decode_origin(mut term: Term) -> Result<AllocationOrigin, InstrumentError> {
+    match &mut term {
+        Term::Atom(a) => Ok(AllocationOrigin::Named(a.clone())),
+        Term::Pid(pid) => Ok(AllocationOrigin::Pid(pid.clone())),
+        Term::Port(port) => Ok(AllocationOrigin::Port(port.clone())),
         Term::Tuple(elems) if elems.len() == 3 => {
+            let elems = std::mem::take(elems);
             let mut it = elems.into_iter();
             let module = atom_or_err(it.next().unwrap(), "mfa.module")?;
             let function = atom_or_err(it.next().unwrap(), "mfa.function")?;
@@ -197,9 +205,9 @@ fn decode_origin(term: Term) -> Result<AllocationOrigin, InstrumentError> {
     }
 }
 
-fn decode_carrier(term: Term) -> Result<CarrierEntry, InstrumentError> {
-    let elems = match term {
-        Term::Tuple(elems) if elems.len() == 6 => elems,
+fn decode_carrier(mut term: Term) -> Result<CarrierEntry, InstrumentError> {
+    let elems = match &mut term {
+        Term::Tuple(elems) if elems.len() == 6 => std::mem::take(elems),
         other => {
             return Err(InstrumentError::InvalidShape {
                 detail: format!("carrier is not a 6-tuple: {other:?}"),
@@ -228,9 +236,9 @@ fn decode_carrier(term: Term) -> Result<CarrierEntry, InstrumentError> {
 fn decode_carrier_allocations(term: Term) -> Result<Vec<CarrierAllocation>, InstrumentError> {
     let entries = list_elements(term, "carrier.allocations")?;
     let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let elems = match entry {
-            Term::Tuple(elems) if elems.len() == 3 => elems,
+    for mut entry in entries {
+        let elems = match &mut entry {
+            Term::Tuple(elems) if elems.len() == 3 => std::mem::take(elems),
             other => {
                 return Err(InstrumentError::InvalidShape {
                     detail: format!("carrier allocation is not a 3-tuple: {other:?}"),
@@ -250,9 +258,12 @@ fn decode_carrier_allocations(term: Term) -> Result<Vec<CarrierAllocation>, Inst
     Ok(out)
 }
 
-fn decode_histogram_tuple(term: Term, field: &'static str) -> Result<Vec<u64>, InstrumentError> {
-    let elems = match term {
-        Term::Tuple(elems) => elems,
+fn decode_histogram_tuple(
+    mut term: Term,
+    field: &'static str,
+) -> Result<Vec<u64>, InstrumentError> {
+    let elems = match &mut term {
+        Term::Tuple(elems) => std::mem::take(elems),
         other => {
             return Err(InstrumentError::InvalidShape {
                 detail: format!("{field} is not a tuple: {other:?}"),
@@ -286,7 +297,7 @@ fn decode_histogram_tuple(term: Term, field: &'static str) -> Result<Vec<u64>, I
 }
 
 fn decode_bool(term: Term, field: &'static str) -> Result<bool, InstrumentError> {
-    match term {
+    match &term {
         Term::Atom(a) => match a.as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
@@ -301,8 +312,8 @@ fn decode_bool(term: Term, field: &'static str) -> Result<bool, InstrumentError>
 }
 
 fn atom_or_err(term: Term, field: &str) -> Result<Atom, InstrumentError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(InstrumentError::InvalidShape {
             detail: format!("{field} is not an atom: {other:?}"),
         }),

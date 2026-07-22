@@ -39,7 +39,7 @@ use crate::error::GlobalError;
 /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
 /// lines 531-535.
 pub fn parse_registered_names_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
 ) -> Result<Vec<Term>, GlobalError> {
     if let Some(reason) = is_badrpc(&term) {
@@ -48,12 +48,12 @@ pub fn parse_registered_names_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &mut term {
         Term::Nil => Ok(vec![]),
-        Term::List { elements, .. } => Ok(elements),
-        other => Err(GlobalError::UnexpectedReply {
+        Term::List { elements, .. } => Ok(std::mem::take(elements)),
+        _ => Err(GlobalError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }
@@ -83,15 +83,15 @@ pub fn parse_whereis_name_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    match term {
+    match &term {
         // The registered name was found; reply is the owning pid.
-        Term::Pid(p) => Ok(Some(p)),
+        Term::Pid(p) => Ok(Some(p.clone())),
         // Name not registered; OTP returns the literal atom `undefined`.
-        Term::Atom(ref a) if a.as_str() == "undefined" => Ok(None),
+        Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
         // Any other reply is a shape we don't understand.
-        other => Err(GlobalError::UnexpectedReply {
+        _ => Err(GlobalError::UnexpectedReply {
             call,
-            term: Box::new(other),
+            term: Box::new(term),
         }),
     }
 }

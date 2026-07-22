@@ -97,7 +97,7 @@ fn open_device(
             _ => None,
         })
         .expect("expected an open reply");
-    match reply {
+    match &reply {
         Term::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
             (Term::Atom(a), Term::Pid(p)) if a.as_str() == "ok" => p.clone(),
             other => panic!("expected {{ok, Pid}}, got {other:?}"),

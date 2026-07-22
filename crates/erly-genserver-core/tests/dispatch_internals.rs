@@ -270,7 +270,7 @@ fn classify_exit_synthesizes_exit_tuple() {
     };
     let dispatch = classify(event);
     match dispatch {
-        Dispatch::Info(msg) => match msg {
+        Dispatch::Info(msg) => match &msg {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert_eq!(els[0], Term::Atom(Atom::known("EXIT")));
@@ -297,7 +297,7 @@ fn classify_monitor_down_synthesizes_down_tuple() {
     };
     let dispatch = classify(event);
     match dispatch {
-        Dispatch::Info(msg) => match msg {
+        Dispatch::Info(msg) => match &msg {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 5);
                 assert_eq!(els[0], Term::Atom(Atom::known("DOWN")));
@@ -319,7 +319,7 @@ fn classify_node_up_synthesizes_nodeup() {
     let event = SubstrateEvent::NodeUp(node);
     let dispatch = classify(event);
     match dispatch {
-        Dispatch::Info(msg) => match msg {
+        Dispatch::Info(msg) => match &msg {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 2);
                 assert_eq!(els[0], Term::Atom(Atom::known("nodeup")));
@@ -343,7 +343,7 @@ fn classify_node_down_synthesizes_nodedown_dropping_reason() {
     let event = SubstrateEvent::NodeDown { node, reason };
     let dispatch = classify(event);
     match dispatch {
-        Dispatch::Info(msg) => match msg {
+        Dispatch::Info(msg) => match &msg {
             Term::Tuple(els) => {
                 // canonical {nodedown, Node} is a 2-tuple; reason is not present
                 assert_eq!(els.len(), 2);

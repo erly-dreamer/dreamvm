@@ -190,11 +190,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
                 reason: Box::new(reason.clone()),
             });
         }
-        match reply {
-            Term::Atom(a) => Ok(a),
-            other => Err(FprofTokioClientError::UnexpectedReply {
+        match &reply {
+            Term::Atom(a) => Ok(a.clone()),
+            _ => Err(FprofTokioClientError::UnexpectedReply {
                 call: "erlang:node/0",
-                term: Box::new(other),
+                term: Box::new(reply),
             }),
         }
     }
@@ -479,13 +479,13 @@ pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
             reason: Box::new(reason.clone()),
         });
     }
-    match reply {
-        Term::Pid(p) => rpc.set_default_gleader(Some(p)),
+    match &reply {
+        Term::Pid(p) => rpc.set_default_gleader(Some(p.clone())),
         Term::Atom(a) if a.as_str() == "undefined" => {}
-        other => {
+        _ => {
             return Err(FprofTokioClientError::UnexpectedReply {
                 call: WHEREIS_LABEL,
-                term: Box::new(other),
+                term: Box::new(reply),
             });
         }
     }

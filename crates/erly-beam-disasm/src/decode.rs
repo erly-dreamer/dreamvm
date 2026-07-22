@@ -183,10 +183,10 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
 /// [`erly_beam_format::LineFile::Source`] line entries.
 fn cinf_source(beam: &ParsedBeam) -> Option<String> {
     let info = beam.compile_info()?.ok()?;
-    let Term::List { elements, .. } = info else {
+    let Term::List { elements, .. } = &info else {
         return None;
     };
-    elements.into_iter().find_map(|item| match item {
+    elements.iter().find_map(|item| match item {
         Term::Tuple(kv) => match kv.as_slice() {
             [Term::Atom(key), value] if key.as_str() == "source" => term_to_string(value),
             _ => None,

@@ -909,7 +909,7 @@ mod tests {
     fn min_bin_vheap_size_above_i32_encodes_as_bignum() {
         let n: u64 = u64::from(u32::MAX);
         let flag = ProcessFlag::MinBinVheapSize(n);
-        match flag.value_term() {
+        match &flag.value_term() {
             Term::BigInt(_) => {}
             other => panic!("expected BigInt, got {other:?}"),
         }
@@ -950,7 +950,7 @@ mod tests {
             error_logger: None,
             include_shared_binaries: None,
         });
-        match flag.value_term() {
+        match &flag.value_term() {
             Term::Map(pairs) => {
                 let (_k, v) = pairs
                     .iter()

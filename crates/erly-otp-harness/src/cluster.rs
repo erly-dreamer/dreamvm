@@ -528,8 +528,8 @@ fn connect_node_rpc(
             .saturating_duration_since(Instant::now());
 
         match erly_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget) {
-            Ok(Term::Atom(a)) if a.as_bytes() == b"true" => return true,
-            Ok(Term::Atom(a)) if a.as_bytes() == b"false" => {
+            Ok(term) if matches!(&term, Term::Atom(a) if a.as_bytes() == b"true") => return true,
+            Ok(term) if matches!(&term, Term::Atom(a) if a.as_bytes() == b"false") => {
                 // OTP returned false; retry until deadline.
                 drop(conn);
                 thread::sleep(READINESS_POLL_INTERVAL);

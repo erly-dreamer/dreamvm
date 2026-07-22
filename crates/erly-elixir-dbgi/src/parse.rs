@@ -306,12 +306,12 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
     let mut enforce_keys: Vec<Atom> = Vec::new();
 
     for entry in entries {
-        match entry {
+        match &entry {
             Term::Map(pairs) => {
-                let field_name = extract_atom_from_pairs(&pairs, "field", "struct field:field")?;
-                let default = extract_term_from_pairs(&pairs, "default")
+                let field_name = extract_atom_from_pairs(pairs, "field", "struct field:field")?;
+                let default = extract_term_from_pairs(pairs, "default")
                     .ok_or(DbgiError::MissingKey { key: "default" })?;
-                let required = extract_bool_from_pairs(&pairs, "required")?;
+                let required = extract_bool_from_pairs(pairs, "required")?;
 
                 if required {
                     enforce_keys.push(field_name.clone());
@@ -324,7 +324,7 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
             other => {
                 return Err(DbgiError::UnexpectedShape {
                     reason: "struct field descriptor",
-                    payload: describe(&other),
+                    payload: describe(other),
                 });
             }
         }
@@ -682,7 +682,7 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
     let items = expect_list(term, "deprecated list")?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match item {
+        match &item {
             Term::Tuple(elems) if elems.len() == 2 => {
                 // First element: {name, arity}
                 let na_desc = describe(&elems[0]);
@@ -745,7 +745,7 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
             other => {
                 return Err(DbgiError::UnexpectedShape {
                     reason: "deprecated list element not a 2-tuple",
-                    payload: describe(&other),
+                    payload: describe(other),
                 });
             }
         }
@@ -760,7 +760,7 @@ fn decode_after_verify_list(term: Term) -> Result<Vec<AfterVerifyEntry>, DbgiErr
     let items = expect_list(term, "after_verify list")?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match item {
+        match &item {
             Term::Tuple(elems) if elems.len() == 2 => {
                 let module = match &elems[0] {
                     Term::Atom(a) => a.clone(),
@@ -785,7 +785,7 @@ fn decode_after_verify_list(term: Term) -> Result<Vec<AfterVerifyEntry>, DbgiErr
             other => {
                 return Err(DbgiError::UnexpectedShape {
                     reason: "after_verify list element not a 2-tuple",
-                    payload: describe(&other),
+                    payload: describe(other),
                 });
             }
         }
@@ -800,7 +800,7 @@ fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
     let items = expect_list(term, "unreachable list")?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match item {
+        match &item {
             Term::Tuple(elems) if elems.len() == 2 => {
                 let name = match &elems[0] {
                     Term::Atom(a) => a.clone(),
@@ -831,7 +831,7 @@ fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
             other => {
                 return Err(DbgiError::UnexpectedShape {
                     reason: "unreachable list element not a 2-tuple",
-                    payload: describe(&other),
+                    payload: describe(other),
                 });
             }
         }
@@ -855,7 +855,7 @@ fn decode_term_list(term: Term) -> Result<Vec<Term>, DbgiError> {
 /// `Err(DbgiError::UnexpectedShape)` when the payload is malformed.
 fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
     // Payload: {{name, arity}, [spec_expr, ...]}
-    match payload {
+    match &payload {
         Term::Tuple(elems) if elems.len() == 2 => {
             let na_desc = describe(&elems[0]);
             match &elems[0] {
@@ -899,7 +899,7 @@ fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
         }
         other => Err(DbgiError::UnexpectedShape {
             reason: "spec payload not a 2-tuple",
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
@@ -963,7 +963,7 @@ fn decode_typedef(
     line: u32,
     exported: &std::collections::HashSet<(String, u32)>,
 ) -> Result<TypeDef, DbgiError> {
-    match payload {
+    match &payload {
         Term::Tuple(elems) if elems.len() == 3 => {
             let name = match &elems[0] {
                 Term::Atom(a) => a.clone(),
@@ -994,7 +994,7 @@ fn decode_typedef(
         }
         other => Err(DbgiError::UnexpectedShape {
             reason: "type payload not a 3-tuple",
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
@@ -1005,7 +1005,7 @@ fn decode_typedef(
 /// always `TypeVisibility::Opaque`. Returns `Err(DbgiError::UnexpectedShape)`
 /// when the payload is malformed.
 fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {
-    match payload {
+    match &payload {
         Term::Tuple(elems) if elems.len() == 3 => {
             let name = match &elems[0] {
                 Term::Atom(a) => a.clone(),
@@ -1029,7 +1029,7 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
         }
         other => Err(DbgiError::UnexpectedShape {
             reason: "opaque payload not a 3-tuple",
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }
@@ -1046,7 +1046,7 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
 /// when the payload is malformed.
 fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
     // Same shape as spec payload.
-    match payload {
+    match &payload {
         Term::Tuple(elems) if elems.len() == 2 => {
             let na_desc = describe(&elems[0]);
             match &elems[0] {
@@ -1095,7 +1095,7 @@ fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
         }
         other => Err(DbgiError::UnexpectedShape {
             reason: "callback payload not a 2-tuple",
-            payload: describe(&other),
+            payload: describe(other),
         }),
     }
 }

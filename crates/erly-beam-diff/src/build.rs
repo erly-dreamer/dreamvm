@@ -197,50 +197,50 @@ fn decode_charlist(t: &Term) -> Option<String> {
 /// Non-conforming inputs fail loud with [`BeamDiffError::MalformedProplist`]:
 /// decoders at a format boundary do not coerce unexpected shapes.
 pub(crate) fn decode_proplist(
-    term: Term,
+    mut term: Term,
     chunk: &'static str,
 ) -> Result<Vec<(Atom, Term)>, BeamDiffError> {
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { elements, tail } => {
             // Improper lists are not a shape OTP's compiler emits for
             // these chunks; surface as malformed rather than silently
             // dropping the tail.
-            if !matches!(*tail, Term::Nil) {
+            if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(BeamDiffError::MalformedProplist {
                     chunk,
-                    got: describe_term(&tail),
+                    got: describe_term(tail),
                 });
             }
-            elements
+            std::mem::take(elements)
         }
         other => {
             return Err(BeamDiffError::MalformedProplist {
                 chunk,
-                got: describe_term(&other),
+                got: describe_term(other),
             });
         }
     };
 
     let mut out: Vec<(Atom, Term)> = Vec::with_capacity(elements.len());
-    for elem in elements {
-        let parts = match elem {
-            Term::Tuple(parts) if parts.len() == 2 => parts,
-            other => {
+    for mut elem in elements {
+        let parts = match &mut elem {
+            Term::Tuple(parts) if parts.len() == 2 => std::mem::take(parts),
+            _ => {
                 return Err(BeamDiffError::MalformedProplist {
                     chunk,
-                    got: describe_term(&other),
+                    got: describe_term(&elem),
                 });
             }
         };
         let mut iter = parts.into_iter();
         let key_term = iter.next().expect("len == 2 above");
-        let key = match key_term {
-            Term::Atom(a) => a,
+        let key = match &key_term {
+            Term::Atom(a) => a.clone(),
             other => {
                 return Err(BeamDiffError::MalformedProplist {
                     chunk,
-                    got: describe_term(&other),
+                    got: describe_term(other),
                 });
             }
         };

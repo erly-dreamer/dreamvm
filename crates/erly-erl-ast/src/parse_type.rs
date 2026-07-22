@@ -179,11 +179,17 @@ fn parse_type_integer(term: Term) -> Result<TypeExpr, ParseError> {
     // {integer, ANNO, N}
     let mut elems = untagged(term, 3, "integer")?;
     let anno = decode_anno(elems.remove(0))?;
-    let n_term = elems.remove(0);
-    match n_term {
-        Term::BigInt(big) => Ok(TypeExpr::BigInteger { value: big, anno }),
-        other => {
-            let value = expect_integer_i64(other, "type_integer_literal")?;
+    let mut n_term = elems.remove(0);
+    match &mut n_term {
+        Term::BigInt(big) => Ok(TypeExpr::BigInteger {
+            value: erly_etf::BigInt {
+                sign: big.sign,
+                digits: std::mem::take(&mut big.digits),
+            },
+            anno,
+        }),
+        _ => {
+            let value = expect_integer_i64(n_term, "type_integer_literal")?;
             Ok(TypeExpr::Integer { value, anno })
         }
     }
@@ -1170,9 +1176,13 @@ fn parse_type_expr_list(terms: Vec<Term>) -> Result<Vec<TypeExpr>, ParseError> {
 
 /// Strip the tag atom from a tagged tuple and return the remaining elements.
 /// `total_arity` includes the tag.
-fn untagged(term: Term, total_arity: usize, form: &'static str) -> Result<Vec<Term>, ParseError> {
-    match term {
-        Term::Tuple(mut elems) => {
+fn untagged(
+    mut term: Term,
+    total_arity: usize,
+    form: &'static str,
+) -> Result<Vec<Term>, ParseError> {
+    match &mut term {
+        Term::Tuple(elems) => {
             if elems.len() != total_arity {
                 return Err(ParseError::WrongArity {
                     expected: total_arity,
@@ -1181,10 +1191,10 @@ fn untagged(term: Term, total_arity: usize, form: &'static str) -> Result<Vec<Te
                 });
             }
             elems.remove(0); // consume the tag
-            Ok(elems)
+            Ok(std::mem::take(elems))
         }
         other => Err(ParseError::ExpectedTuple {
-            got: describe(&other),
+            got: describe(other),
         }),
     }
 }

@@ -6,8 +6,8 @@ use erly_symbols::Atom;
 use crate::error::MsaccError;
 use crate::types::{MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType};
 
-pub(crate) fn parse_term_inner(term: Term) -> Result<MsaccData, MsaccError> {
-    let elements = match term {
+pub(crate) fn parse_term_inner(mut term: Term) -> Result<MsaccData, MsaccError> {
+    let elements = match &mut term {
         Term::Nil => Vec::new(),
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -15,7 +15,7 @@ pub(crate) fn parse_term_inner(term: Term) -> Result<MsaccData, MsaccError> {
                     detail: "top-level list is improper".to_string(),
                 });
             }
-            elements
+            std::mem::take(elements)
         }
         other => {
             return Err(MsaccError::InvalidShape {
@@ -53,9 +53,9 @@ pub(crate) fn parse_term_inner(term: Term) -> Result<MsaccData, MsaccError> {
 
 /// Decode one thread map. Returns the kind for cross-checking and
 /// the typed thread.
-fn decode_thread(term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
-    let pairs = match term {
-        Term::Map(pairs) => pairs,
+fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
+    let pairs = match &mut term {
+        Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
                 detail: format!("thread entry is not a map: {other:?}"),
@@ -74,7 +74,7 @@ fn decode_thread(term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
     let mut system_percent: Option<f64> = None;
 
     for (k, v) in pairs {
-        let Term::Atom(key_atom) = k else {
+        let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
                 detail: format!("thread map key is not an atom: {k:?}"),
             });
@@ -170,11 +170,11 @@ fn decode_thread_type(term: Term) -> Result<MsaccThreadType, MsaccError> {
 }
 
 fn decode_counters(
-    term: Term,
+    mut term: Term,
     kind: MsaccKind,
 ) -> Result<Vec<(MsaccState, MsaccCounter)>, MsaccError> {
-    let pairs = match term {
-        Term::Map(pairs) => pairs,
+    let pairs = match &mut term {
+        Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
                 detail: format!("counters value is not a map: {other:?}"),
@@ -184,12 +184,12 @@ fn decode_counters(
 
     let mut out = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        let Term::Atom(key_atom) = k else {
+        let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
                 detail: format!("counters map key is not an atom: {k:?}"),
             });
         };
-        let state = decode_state(key_atom)?;
+        let state = decode_state(key_atom.clone())?;
         let counter = match kind {
             MsaccKind::Data => decode_data_counter(v)?,
             MsaccKind::Stats => decode_stats_counter(v)?,
@@ -255,9 +255,9 @@ fn decode_data_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
     }
 }
 
-fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
-    let pairs = match term {
-        Term::Map(pairs) => pairs,
+fn decode_stats_counter(mut term: Term) -> Result<MsaccCounter, MsaccError> {
+    let pairs = match &mut term {
+        Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
                 detail: format!("stats counter is not a map: {other:?}"),
@@ -271,7 +271,7 @@ fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
     // ERTS_MSACC_STATE_COUNTERS (msacc.erl:427-434).  Standard builds omit it.
     let mut cnt: Option<u64> = None;
     for (k, v) in pairs {
-        let Term::Atom(key_atom) = k else {
+        let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
                 detail: format!("stats counter map key is not an atom: {k:?}"),
             });
@@ -310,8 +310,8 @@ fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
 }
 
 fn atom_or_err(term: Term, field: &str) -> Result<Atom, MsaccError> {
-    match term {
-        Term::Atom(a) => Ok(a),
+    match &term {
+        Term::Atom(a) => Ok(a.clone()),
         other => Err(MsaccError::InvalidShape {
             detail: format!("{field} is not an atom: {other:?}"),
         }),

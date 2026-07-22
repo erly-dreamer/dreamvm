@@ -44,15 +44,15 @@ fn decode_term(hex: &str) -> Term {
 }
 
 /// Flatten a `Term::List` (proper) into its element vector.
-fn list_to_args(term: Term) -> Vec<Term> {
-    match term {
+fn list_to_args(mut term: Term) -> Vec<Term> {
+    match &mut term {
         Term::Nil => Vec::new(),
         Term::List { elements, tail } => {
             assert!(
-                matches!(*tail, Term::Nil),
+                matches!(tail.as_ref(), Term::Nil),
                 "format args list must be proper"
             );
-            elements
+            std::mem::take(elements)
         }
         other => panic!("format args must decode to a list, got {other:?}"),
     }

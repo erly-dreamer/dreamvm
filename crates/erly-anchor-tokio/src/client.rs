@@ -686,7 +686,7 @@ mod encode_action_tests {
     fn encode_uncover_module() {
         let action = CleanupAction::UncoverModule(Atom::known("my_module"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("uncover")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_module")));
@@ -706,7 +706,7 @@ mod encode_action_tests {
     fn encode_unregister_name() {
         let action = CleanupAction::UnregisterName(Atom::known("my_server"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("unregister_name")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_server")));
@@ -719,7 +719,7 @@ mod encode_action_tests {
     fn encode_delete_ets_table() {
         let action = CleanupAction::DeleteEtsTable(Atom::known("my_table"));
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 2 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("delete_ets")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_table")));
@@ -736,7 +736,7 @@ mod encode_action_tests {
             args: vec![Term::SmallInteger(42)],
         };
         let term = encode_action(action);
-        match term {
+        match &term {
             Term::Tuple(elems) if elems.len() == 4 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("apply")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("mymod")));

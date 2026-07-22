@@ -61,7 +61,7 @@ use crate::{Item, ProcessInfoError};
 ///
 /// [`QueryForm`]: crate::QueryForm
 pub fn parse_process_info_reply(
-    term: Term,
+    mut term: Term,
     call: &'static str,
     form: crate::QueryForm,
     requested_items: &[crate::Item],
@@ -97,12 +97,15 @@ pub fn parse_process_info_reply(
         }
     }
 
-    let elements: Vec<Term> = match term {
+    let elements: Vec<Term> = match &mut term {
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
-                return Err(ProcessInfoError::UnexpectedReply { call, term: tail });
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(ProcessInfoError::UnexpectedReply {
+                    call,
+                    term: std::mem::replace(tail, Box::new(Term::Nil)),
+                });
             }
-            elements
+            std::mem::take(elements)
         }
         _ => unreachable!("already matched above"),
     };
@@ -171,7 +174,10 @@ pub fn parse_process_info_reply(
 /// Parse the reply term from `erlang:processes/0`.
 ///
 /// Returns a `Vec<Pid>` or an `UnexpectedReply` if the shape is wrong.
-pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>, ProcessInfoError> {
+pub fn parse_processes_reply(
+    mut term: Term,
+    call: &'static str,
+) -> Result<Vec<Pid>, ProcessInfoError> {
     if let Some(reason) = is_badrpc(&term) {
         return Err(ProcessInfoError::BadRpc {
             call,
@@ -189,12 +195,15 @@ pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>,
         }
     }
 
-    let elements: Vec<Term> = match term {
+    let elements: Vec<Term> = match &mut term {
         Term::List { elements, tail } => {
-            if !matches!(*tail, Term::Nil) {
-                return Err(ProcessInfoError::UnexpectedReply { call, term: tail });
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(ProcessInfoError::UnexpectedReply {
+                    call,
+                    term: std::mem::replace(tail, Box::new(Term::Nil)),
+                });
             }
-            elements
+            std::mem::take(elements)
         }
         _ => unreachable!("already matched above"),
     };

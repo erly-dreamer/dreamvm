@@ -81,7 +81,7 @@ fn round_trip_regsend<A: Adapter>(sender: &mut A, receiver: &mut A, payload: &st
                 && let DistMessage::RegSend {
                     message: Term::Atom(a),
                     ..
-                } = *decoded
+                } = &*decoded
                 && a.as_str() == payload_atom.as_str()
             {
                 return true;

@@ -96,16 +96,16 @@ type OtpFlag = (String, Vec<String>);
 /// failure, so this panics loudly.
 fn otp_flags(entry: &Entry) -> Vec<OtpFlag> {
     let bytes = hex_decode(&entry.reply_hex);
-    let term = decode_with_prefix(&bytes).expect("captured reply decodes via erly-etf");
-    let elements = match term {
+    let mut term = decode_with_prefix(&bytes).expect("captured reply decodes via erly-etf");
+    let elements = match &mut term {
         Term::Nil => return vec![],
         Term::List { elements, tail } => {
             assert!(
-                matches!(*tail, Term::Nil),
+                matches!(tail.as_ref(), Term::Nil),
                 "{}: init:get_arguments() must be a proper list",
                 entry.description
             );
-            elements
+            std::mem::take(elements)
         }
         other => panic!(
             "{}: init:get_arguments() must be a list, got {other:?}",
@@ -119,9 +119,9 @@ fn otp_flags(entry: &Entry) -> Vec<OtpFlag> {
 }
 
 /// Decode one `{atom, [String]}` tuple into `(name, args)`.
-fn otp_flag_tuple(entry: &Entry, term: Term) -> OtpFlag {
-    let mut fields = match term {
-        Term::Tuple(fields) if fields.len() == 2 => fields,
+fn otp_flag_tuple(entry: &Entry, mut term: Term) -> OtpFlag {
+    let mut fields = match &mut term {
+        Term::Tuple(fields) if fields.len() == 2 => std::mem::take(fields),
         other => panic!(
             "{}: each init arg must be a 2-tuple, got {other:?}",
             entry.description
@@ -129,22 +129,23 @@ fn otp_flag_tuple(entry: &Entry, term: Term) -> OtpFlag {
     };
     let args_term = fields.pop().expect("len == 2");
     let name_term = fields.pop().expect("len == 2");
-    let name = match name_term {
+    let name = match &name_term {
         Term::Atom(a) => a.as_str().to_owned(),
         other => panic!(
             "{}: init arg name must be an atom, got {other:?}",
             entry.description
         ),
     };
-    let args = match args_term {
+    let mut args_term = args_term;
+    let args = match &mut args_term {
         Term::Nil => vec![],
         Term::List { elements, tail } => {
             assert!(
-                matches!(*tail, Term::Nil),
+                matches!(tail.as_ref(), Term::Nil),
                 "{}: init arg value list must be proper",
                 entry.description
             );
-            elements
+            std::mem::take(elements)
                 .into_iter()
                 .map(|e| charlist_to_string(entry, e))
                 .collect()
@@ -159,16 +160,16 @@ fn otp_flag_tuple(entry: &Entry, term: Term) -> OtpFlag {
 
 /// Decode an Erlang charlist `Term` (list of code-point integers, or a
 /// `STRING_EXT`-decoded list of small integers) into a Rust `String`.
-fn charlist_to_string(entry: &Entry, term: Term) -> String {
-    let elements = match term {
+fn charlist_to_string(entry: &Entry, mut term: Term) -> String {
+    let elements = match &mut term {
         Term::Nil => return String::new(),
         Term::List { elements, tail } => {
             assert!(
-                matches!(*tail, Term::Nil),
+                matches!(tail.as_ref(), Term::Nil),
                 "{}: charlist must be a proper list",
                 entry.description
             );
-            elements
+            std::mem::take(elements)
         }
         other => panic!(
             "{}: init arg element must be a charlist, got {other:?}",

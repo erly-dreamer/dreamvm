@@ -252,10 +252,10 @@ fn drain_node(node: &mut Node, duration: Duration) {
 /// Returns `Some(Vec<NodeName>)` on a well-formed list reply, `None` on any
 /// unexpected shape (including `[]` which decodes to `Term::Nil`).
 fn nodes_from_term(reply: Term) -> Vec<NodeName> {
-    match reply {
+    match &reply {
         Term::Nil => vec![],
         Term::List { elements, .. } => elements
-            .into_iter()
+            .iter()
             .filter_map(|t| {
                 if let Term::Atom(a) = t {
                     NodeName::parse(a.as_str()).ok()
@@ -776,8 +776,8 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
                 whereis_args,
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
-            let remote_pid = match sentinel_term {
-                Term::Pid(p) => p,
+            let remote_pid = match &sentinel_term {
+                Term::Pid(p) => p.clone(),
                 other => return Err(format!("expected Pid from whereis, got: {other:?}")),
             };
 
@@ -992,8 +992,8 @@ fn link_across_nodes_delivers_exit() {
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
 
-            let fixture_pid = match sentinel_term {
-                Term::Pid(p) => p,
+            let fixture_pid = match &sentinel_term {
+                Term::Pid(p) => p.clone(),
                 other => return Err(format!("expected Pid from whereis, got: {other:?}")),
             };
 
@@ -1670,8 +1670,8 @@ fn trap_exit_delivers_exit_event() {
                 whereis_args,
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
-            let remote_pid = match sentinel_term {
-                Term::Pid(p) => p,
+            let remote_pid = match &sentinel_term {
+                Term::Pid(p) => p.clone(),
                 other => return Err(format!("expected Pid from whereis, got: {other:?}")),
             };
 
@@ -2018,7 +2018,7 @@ fn start_rpc_drives_node_hosted_call() {
                 Atom::known("node"),
                 Term::Nil,
             )?;
-            match reply {
+            match &reply {
                 Term::Atom(a) if a.as_str() == fixture_peer.as_str() => Ok(()),
                 other => Err(format!(
                     "erlang:node/0 should return {fixture_peer:?}, got {other:?}"
@@ -2107,7 +2107,7 @@ fn start_rpc_routes_self_pid_send_to_mailbox() {
             }
 
             // The group_leader send routed to the client's mailbox.
-            match mailbox.recv(Duration::from_secs(2)) {
+            match &mailbox.recv(Duration::from_secs(2)) {
                 Ok(Some(MailboxEvent::Message(Term::Atom(a))))
                     if a.as_str() == "erly_node_gl_ping" =>
                 {
@@ -2173,8 +2173,8 @@ fn start_process_info_blocking_queries_real_otp() {
                     Atom::known("whereis"),
                     args,
                 )?;
-                match reply {
-                    Term::Pid(p) => p,
+                match &reply {
+                    Term::Pid(p) => p.clone(),
                     other => return Err(format!("whereis(init) returned {other:?}, expected pid")),
                 }
             };

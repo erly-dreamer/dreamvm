@@ -588,7 +588,7 @@ mod tests {
         let call = test_call("mymod", "my_func", Term::Nil);
         let value = Term::Atom(Atom::known("the_value"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Return(value.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "return"));
@@ -604,7 +604,7 @@ mod tests {
         let call = test_call("mymod", "my_func", Term::Nil);
         let reason = Term::Atom(Atom::known("thrown"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Throw(reason.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "throw"));
@@ -620,7 +620,7 @@ mod tests {
         let call = test_call("mymod", "my_func", Term::Nil);
         let reason = Term::Atom(Atom::known("shutdown"));
         let term = build_outcome_term(&test_ref(), &call, ErpcOutcome::Exit(reason.clone()));
-        match term {
+        match &term {
             Term::Tuple(els) => {
                 assert_eq!(els.len(), 3);
                 assert!(matches!(&els[1], Term::Atom(a) if a.as_str() == "exit"));
