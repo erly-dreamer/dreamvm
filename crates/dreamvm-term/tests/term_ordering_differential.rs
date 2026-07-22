@@ -22,7 +22,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use dreamvm_term::{Pid, Port, Ref, Term};
+use dreamvm_term::{Pid, Port, Ref, ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
@@ -308,6 +308,48 @@ fn bignum_vs_float_exact_ordering() {
         Ordering::Less,
         "-(2^64)-1 < float(-(2^64))"
     );
+}
+
+/// Exact float ordering uses OTP's sortable-bit transform, which distinguishes
+/// signed zero as `-0.0 < +0.0` even though arithmetic `<` is false both ways.
+///
+/// Pinned OTP 29.0.1:
+/// `erts_internal:cmp_term(-0.0, 0.0) -> -1` and the reverse -> `1`.
+#[test]
+fn exact_signed_zero_order_matches_otp() {
+    let negative = Term::float(-0.0);
+    let positive = Term::float(0.0);
+    assert_ne!(negative, positive, "signed zeros are not =:=");
+    assert_eq!(negative.cmp(&positive), Ordering::Less);
+    assert_eq!(positive.cmp(&negative), Ordering::Greater);
+    assert!(negative.cmp_equiv_eq(&positive), "signed zeros are ==");
+}
+
+/// PID and port node creation is part of exact identity after the ordinary
+/// numeric fields and node sysname have tied.
+///
+/// Pinned OTP 29.0.1, using hand-crafted `NEW_PID_EXT` / `NEW_PORT_EXT` terms
+/// with node `a@b`, id 7, and creation 1 vs 2: both pairs are `=:= false`,
+/// `erts_internal:cmp_term(creation_1, creation_2) -> -1`, and occupy two map
+/// entries.
+#[test]
+fn pid_and_port_creation_order_matches_otp() {
+    let pid1 = pid("a@b", 7, 0, 1);
+    let pid2 = pid("a@b", 7, 0, 2);
+    assert_ne!(pid1, pid2);
+    assert_eq!(pid1.cmp(&pid2), Ordering::Less);
+    assert_eq!(pid2.cmp(&pid1), Ordering::Greater);
+
+    let port1 = port("a@b", 7, 1);
+    let port2 = port("a@b", 7, 2);
+    assert_ne!(port1, port2);
+    assert_eq!(port1.cmp(&port2), Ordering::Less);
+    assert_eq!(port2.cmp(&port1), Ordering::Greater);
+
+    let pid_map = Term::map_from_pairs(vec![(pid2, Term::int(2)), (pid1, Term::int(1))]);
+    let port_map = Term::map_from_pairs(vec![(port2, Term::int(2)), (port1, Term::int(1))]);
+    assert!(matches!(pid_map.view(), ReprView::Map(map) if map.len() == 2));
+    assert!(matches!(port_map.view(), ReprView::Map(map) if map.len() == 2));
 }
 
 // ---------------------------------------------------------------------------

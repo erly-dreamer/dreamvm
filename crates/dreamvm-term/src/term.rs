@@ -427,9 +427,11 @@ impl FunClosure {
 /// (`Src == nil`) consults the per-VM record-definition registry, for the full
 /// field set / defaults / mandatory-field (`novalue`) semantics.
 ///
-/// Fields are stored in the record's canonical (atom-index-sorted) key order,
-/// matching OTP's `ErtsRecordDefinition::keys` ordering, so a linear field scan
-/// mirrors `erl_get_record_elements` / `erl_get_record_field`.
+/// Fields are stored in record-definition order, matching `RECORD_EXT` and the
+/// order reconstructed by OTP's `field_order` mapping over its atom-index-
+/// sorted `ErtsRecordDefinition::keys` / instance values. A linear field scan
+/// therefore mirrors `erl_get_record_elements` / `erl_get_record_field` while
+/// retaining the user-visible definition order for encoding and comparison.
 ///
 /// GC: the `value` half of each field pair is an interior `Term` slot the
 /// moving collector must trace (see `arena_kernel::visit_boxed_interior_slots`
@@ -1028,9 +1030,9 @@ impl Term {
 
     /// Construct a native-record instance `Term` (OTP 29 typed records).
     ///
-    /// `fields` must be in the record's canonical (atom-sorted) key order, each
-    /// paired with its field-name atom -- the same order the definition's
-    /// `keys` array uses, so field reads / `get_record_elements` scan linearly.
+    /// `fields` must be in record-definition order, each paired with its
+    /// field-name atom. This is the order OTP reconstructs through the record
+    /// definition's `field_order` mapping and emits in `RECORD_EXT`.
     pub fn native_record(record: NativeRecord) -> Term {
         Term::from_boxed(Boxed::NativeRecord(Box::new(record)))
     }
@@ -1729,9 +1731,9 @@ impl Term {
     ///
     /// `exact == true` is the total term order ([`Ord::cmp`]): a numerically-
     /// equal integer and float get the deterministic `Int < Float` tie-break,
-    /// and floats use bit-pattern ordering so `cmp == Equal` iff bits are equal
-    /// (required for `Ord`/`Eq` consistency, `ordered_set`, map-key storage,
-    /// and the `term_to_binary` canonical form).
+    /// and floats use OTP's exact sortable-bit ordering so `cmp == Equal` iff
+    /// bits are equal (required for `Ord`/`Eq` consistency, `ordered_set`,
+    /// map-key storage, and the `term_to_binary` canonical form).
     ///
     /// `exact == false` is the arithmetic order ([`Term::cmp_arith`], used by
     /// `< > =< >=`, `min`/`max`, guards, `lists:sort`): a numerically-equal
@@ -1773,6 +1775,7 @@ enum CompareTask<'a> {
         left: &'a [(AtomIndex, Term)],
         right: &'a [(AtomIndex, Term)],
         index: usize,
+        values: bool,
         exact: bool,
     },
 }
@@ -2013,12 +2016,14 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                                 .module
                                 .cmp(&b.module)
                                 .then_with(|| a.name.cmp(&b.name))
-                                .then_with(|| a.is_exported.cmp(&b.is_exported));
+                                .then_with(|| a.is_exported.cmp(&b.is_exported))
+                                .then_with(|| a.fields.len().cmp(&b.fields.len()));
                             if metadata_cmp == Ordering::Equal {
                                 pending.push(CompareTask::RecordFields {
                                     left: &a.fields,
                                     right: &b.fields,
                                     index: 0,
+                                    values: false,
                                     exact,
                                 });
                             }
@@ -2134,10 +2139,30 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                 left,
                 right,
                 index,
+                values,
                 exact,
             } => {
-                if index == left.len().min(right.len()) {
-                    left.len().cmp(&right.len())
+                if index == left.len() {
+                    if !values {
+                        pending.push(CompareTask::RecordFields {
+                            left,
+                            right,
+                            index: 0,
+                            values: true,
+                            exact,
+                        });
+                    }
+                    Ordering::Equal
+                } else if values {
+                    pending.push(CompareTask::RecordFields {
+                        left,
+                        right,
+                        index: index + 1,
+                        values,
+                        exact,
+                    });
+                    pending.push(CompareTask::Terms(&left[index].1, &right[index].1, exact));
+                    Ordering::Equal
                 } else {
                     let key_cmp = left[index].0.cmp(&right[index].0);
                     if key_cmp == Ordering::Equal {
@@ -2145,9 +2170,9 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                             left,
                             right,
                             index: index + 1,
+                            values,
                             exact,
                         });
-                        pending.push(CompareTask::Terms(&left[index].1, &right[index].1, exact));
                     }
                     key_cmp
                 }
@@ -2608,9 +2633,8 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 
         // --- native record (OTP 29 typed records) ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` RECORD_DEF case:
-        // `#Module:Name{key1=val1, key2=val2, ...}` with fields in the
-        // definition's atom-sorted key order -- exactly the order DREAM's
-        // instance stores them.
+        // `#Module:Name{key1=val1, key2=val2, ...}` with fields in definition
+        // order -- exactly the order DREAM's instance stores them.
         ReprView::NativeRecord(rec) => {
             write!(f, "#")?;
             display_atom(rec.module.atom().as_str(), f)?;
@@ -4046,8 +4070,9 @@ impl PartialEq for Term {
     /// - `Atom(a) == Atom(b)` iff the canonical `AtomId`s are equal (delegated
     ///   to `AtomIndex`'s `PartialEq`).
     /// - `Ref`, `Pid`, `Port`: equality is `cmp() == Equal`, using normalised
-    ///   comparison (trailing-zero stripping for refs; creation-ignoring for
-    ///   pids and ports). This is consistent with `Ord` and `Hash`.
+    ///   comparison. References strip insignificant trailing-zero id words;
+    ///   all three identities include node creation. This is consistent with
+    ///   `Ord` and `Hash`.
     /// - All other variants: structural equality.
     ///
     /// This impl does NOT delegate to `cmp()` for numeric types. The Rust
@@ -4117,9 +4142,9 @@ impl PartialEq for Term {
                 },
                 (ReprView::Port(_), ReprView::Port(_)) => self.cmp(other) == Ordering::Equal,
                 (ReprView::Pid(_), ReprView::Pid(_)) => self.cmp(other) == Ordering::Equal,
-                // Resource: identity equality (same Arc allocation).
-                // OTP source: `enif_is_identical` in erts/emulator/beam/erl_nif.c
-                // uses pointer comparison for resource terms.
+                // Legacy Resource extension: identity equality is the same Arc
+                // allocation. Rustler-compatible resources use magic-reference
+                // terms and therefore take the ordinary Ref path instead.
                 (ReprView::Resource(a), ReprView::Resource(b)) => a.ptr_eq(b),
                 // Structural variants.
                 (ReprView::Tuple(a), ReprView::Tuple(b)) => a == b,
@@ -4196,9 +4221,9 @@ impl PartialEq for Term {
                 // (cross-type wildcard below handles those cases).
                 (ReprView::NonValue, ReprView::NonValue) => true,
                 // Native record `=:=`: same module + name + field values (in the
-                // canonical key order both instances store). The field-name atoms
-                // are equal by construction when module+name match, but comparing
-                // the `(atom, value)` pairs directly is total and cheap.
+                // definition order both instances store). Comparing the complete
+                // `(atom, value)` pairs also keeps hand-built / decoded definitions
+                // with different field names distinct.
                 (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
                     a.module == b.module
                         && a.name == b.name
@@ -4302,11 +4327,13 @@ impl Hash for Term {
     ///   fields" invariant; it is a no-op for this-node refs (all creation 0)
     ///   and separates foreign different-incarnation refs (now `!=` under Eq).
     ///
-    /// - `Port`: hashed on node atom + id (not creation), matching
-    ///   `compare_ports`. OTP citation: `utils.c` lines 2229-2234.
+    /// - `Port`: hashed on node atom + creation + id, matching
+    ///   `compare_ports`. OTP citation: `utils.c` lines 2223-2234 plus
+    ///   `CMP_NODES` at lines 1714-1723.
     ///
-    /// - `Pid`: hashed on serial + id + node atom (not creation), matching
-    ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809.
+    /// - `Pid`: hashed on serial + id + node atom + creation, matching
+    ///   `compare_pids`. OTP citation: `utils.c` lines 1804-1809 plus
+    ///   `CMP_NODES` at lines 1714-1723.
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self.view() {
             // Int: discriminant 0u8 + i64 value. Int never equals Float or
@@ -4381,11 +4408,13 @@ impl Hash for Term {
                 let sig_len = ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
                 ids[..sig_len].hash(state);
             }
-            // Port: hash node atom + id (not creation), matching compare_ports.
+            // Port: hash the canonical node identity, then id, matching
+            // compare_ports and OTP's CMP_NODES-before-port-number order.
             ReprView::Port(p) => {
                 4u8.hash(state);
                 let ip = p.inner();
                 ip.node().hash(state);
+                ip.creation().hash(state);
                 ip.id().hash(state);
             }
             // Resource: hash the Arc pointer address. Two Resources from the same
@@ -4399,13 +4428,15 @@ impl Hash for Term {
                 11u8.hash(state);
                 (r.as_ptr() as usize).hash(state);
             }
-            // Pid: hash serial + id + node atom (not creation), matching compare_pids.
+            // Pid: hash serial + id + canonical node identity, matching
+            // compare_pids and OTP's pid_common -> CMP_NODES order.
             ReprView::Pid(p) => {
                 5u8.hash(state);
                 let ip = p.inner();
                 ip.serial().hash(state);
                 ip.id().hash(state);
                 ip.node().hash(state);
+                ip.creation().hash(state);
             }
             ReprView::Tuple(elems) => {
                 6u8.hash(state);
@@ -4580,6 +4611,7 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                     4u8.hash(state);
                     let port = port.inner();
                     port.node().hash(state);
+                    port.creation().hash(state);
                     port.id().hash(state);
                 }
                 ReprView::Resource(resource) => {
@@ -4592,6 +4624,7 @@ fn hash_term_iterative<H: Hasher>(term: &Term, state: &mut H) {
                     pid.serial().hash(state);
                     pid.id().hash(state);
                     pid.node().hash(state);
+                    pid.creation().hash(state);
                 }
                 ReprView::Tuple(elements) => {
                     6u8.hash(state);
@@ -4830,7 +4863,17 @@ mod deep_comparison_tests {
 
     #[test]
     fn iterative_hash_preserves_the_existing_write_stream() {
-        let tuple = Term::tuple(vec![Term::int(1), Term::atom(atom("tuple").atom().clone())]);
+        let node = "hash@trace"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid node atom");
+        let pid = Term::pid(Pid::new(erly_symbols::Pid::new(node.clone(), 7, 3, 11)));
+        let port = Term::port(Port::new(erly_symbols::Port::new(node, 9, 13)));
+        let tuple = Term::tuple(vec![
+            Term::int(1),
+            Term::atom(atom("tuple").atom().clone()),
+            pid,
+            port,
+        ]);
         let map = Term::map_from_pairs(vec![
             (Term::int(1), Term::atom(atom("one").atom().clone())),
             (Term::int(2), Term::float(2.5)),
@@ -5180,24 +5223,29 @@ fn compare_floats(a: f64, b: f64) -> Ordering {
 
 /// Float-to-float comparison for `Term::cmp`, consistent with `Eq`.
 ///
-/// Uses `compare_floats` (numeric / NaN-total) as the primary key. When
-/// `compare_floats` returns `Equal` but the bit patterns differ (the only
-/// case is `+0.0` vs `-0.0`, since IEEE 754 defines `+0.0 == -0.0`), falls
-/// back to bit-pattern ordering so that `cmp == Equal iff bits equal`.
+/// Transforms the raw bits with OTP's `erts_float_exact_sortable` mapping:
+/// negative encodings are complemented and non-negative encodings have their
+/// sign bit flipped. Unsigned comparison of the transformed values preserves
+/// numeric order while distinguishing every bit pattern, notably ordering
+/// `-0.0 < +0.0`.
 ///
-/// This is required to keep `Ord` consistent with `Eq`: `Term`'s `Eq` for
-/// `Float` is bit-exact (`a.to_bits() == b.to_bits()`), so `cmp` must also
-/// return non-Equal for `+0.0` and `-0.0`.
+/// OTP source: `erts/emulator/beam/erl_utils.h`
+/// `erts_float_exact_sortable`; the same transform is used by the exact float
+/// arm in `utils.c::erts_cmp_compound`. This is also required to keep `Ord`
+/// consistent with bit-exact float [`Eq`].
 fn compare_float_terms(a: f64, b: f64) -> Ordering {
-    match compare_floats(a, b) {
-        Ordering::Equal => {
-            // compare_floats is Equal. Check if bits actually match.
-            // If not (the only case: +/-0.0), use bit-pattern ordering
-            // as deterministic tiebreak.
-            a.to_bits().cmp(&b.to_bits())
+    #[inline]
+    fn exact_sortable(value: f64) -> u64 {
+        const SIGN_BIT: u64 = 1 << 63;
+        let bits = value.to_bits();
+        if bits & SIGN_BIT != 0 {
+            !bits
+        } else {
+            bits ^ SIGN_BIT
         }
-        other => other,
     }
+
+    exact_sortable(a).cmp(&exact_sortable(b))
 }
 
 /// Ref comparison: node sysname, then creation, then id words high-to-low.
@@ -5252,10 +5300,6 @@ fn compare_float_terms(a: f64, b: f64) -> Ordering {
 /// it is real identity -- so it survives to be compared here. Two this-node
 /// refs therefore always share creation 0 and the creation tier is a no-op
 /// among them; only genuinely foreign, different-incarnation refs differ.
-///
-/// (The identical `creation`-dropping shape still exists in `compare_pids` /
-/// `compare_ports`; distinguishing pid/port incarnations is a separate,
-/// higher-blast-radius change and is intentionally NOT bundled here.)
 fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
     let ia = a.inner();
     let ib = b.inner();
@@ -5291,28 +5335,28 @@ fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
     Ordering::Equal
 }
 
-/// Port comparison: node atom first, then id only.
+/// Port comparison: node atom, node creation, then id.
 ///
 /// OTP source: `erts/emulator/beam/utils.c` lines 2219-2238
 /// (`_TAG_HEADER_EXTERNAL_PORT` case). For external ports:
-///   1. `CMP_NODES(anode, bnode)` -- compare node sysname; if nodes differ,
-///      creation enters through `CMP_NODES` (lines 1714-1723).
+///   1. `CMP_NODES(anode, bnode)` -- compare node sysname, then creation for
+///      distinct node-table entries with the same sysname (lines 1714-1723).
 ///   2. Compare `port_number` (the id) -- lines 2230-2234.
 ///
-/// For internal ports the comparison is simply `internal_port_data`
-/// subtraction (lines 1753-1755), which encodes only the port id.
-///
-/// Creation does NOT enter port comparison as an independent field. It
-/// appears only inside `CMP_NODES` when node objects are not pointer-equal.
-/// For v0.1 (no distribution), all ports are local and share one node;
-/// the node comparison is a no-op.
+/// DREAM stores local and external ports in one canonical identity shape.
+/// Local ports carry the local-encoding creation while external ports retain
+/// their originating creation, so comparing `(node, creation)` reproduces the
+/// node-table identity that OTP compares by pointer before the port id.
 fn compare_ports(a: &Port, b: &Port) -> Ordering {
     let ia = a.inner();
     let ib = b.inner();
-    ia.node().cmp(ib.node()).then_with(|| ia.id().cmp(&ib.id()))
+    ia.node()
+        .cmp(ib.node())
+        .then_with(|| ia.creation().cmp(&ib.creation()))
+        .then_with(|| ia.id().cmp(&ib.id()))
 }
 
-/// Pid comparison: serial first, then id (number), then node atom.
+/// Pid comparison: serial, id (number), node atom, then node creation.
 ///
 /// OTP source: `erts/emulator/beam/utils.c` lines 1804-1810 (`pid_common` label):
 ///   ```c
@@ -5323,11 +5367,10 @@ fn compare_ports(a: &Port, b: &Port) -> Ordering {
 ///   CMP_NODES(anode, bnode);                           // line 1809
 ///   ```
 ///
-/// Order is: serial, then id (pid_number/num), then node atom (and creation
-/// via `CMP_NODES` only if node objects differ). Creation is NOT an
-/// independent comparison tier; it enters only through `CMP_NODES`.
-/// For v0.1 (no distribution), all pids share one node so `CMP_NODES`
-/// is a no-op.
+/// `CMP_NODES` compares the node-table identity: sysname first, then creation
+/// when two entries have the same sysname. DREAM's canonical PID carries both
+/// fields for local and external shapes, so the final two tiers reproduce that
+/// comparison without needing OTP's internal/external representation split.
 fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     let ia = a.inner();
     let ib = b.inner();
@@ -5335,6 +5378,7 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
         .cmp(&ib.serial())
         .then_with(|| ia.id().cmp(&ib.id()))
         .then_with(|| ia.node().cmp(ib.node()))
+        .then_with(|| ia.creation().cmp(&ib.creation()))
 }
 
 /// Borrow a flat map's already-exact-sorted key/value stream.
@@ -5788,8 +5832,8 @@ mod tests {
         // Float(+0.0) and Float(-0.0) differ in bit pattern
         // (0x0 vs 0x8000_0000_0000_0000). Under =:= Eq they are NOT equal.
         // Ord must also be non-Equal (contract: cmp == Equal iff == true).
-        // compare_float_terms falls back to to_bits() ordering when IEEE
-        // 754 partial_cmp returns Equal for +/-0.0.
+        // compare_float_terms applies OTP's erts_float_exact_sortable mapping
+        // when IEEE 754 comparison returns Equal for +/-0.0.
         let pos = float(0.0_f64);
         let neg = float(-0.0_f64);
         let cmp = pos.cmp(&neg);
@@ -5800,12 +5844,30 @@ mod tests {
         );
         // Antisymmetry: reverse must be the mirror.
         assert_eq!(neg.cmp(&pos), cmp.reverse());
-        // Deterministic: 0.0.to_bits() == 0 < -0.0.to_bits() == 0x8000...
+        // OTP exact order: the sortable-bit transform places negative zero
+        // before positive zero (erl_utils.h::erts_float_exact_sortable).
         assert_eq!(
             cmp,
-            Ordering::Less,
-            "Float(0.0) < Float(-0.0) by bit-pattern tiebreak"
+            Ordering::Greater,
+            "Float(-0.0) < Float(0.0) in OTP exact term order"
         );
+    }
+
+    #[test]
+    fn signed_zero_map_keys_are_distinct_and_to_list_ordered_like_otp() {
+        // Pinned OTP 29.0.1:
+        // maps:to_list(#{-0.0 => neg, 0.0 => pos})
+        //   -> [{-0.0,neg},{0.0,pos}]
+        // `erts_internal:cmp_term(-0.0, 0.0) -> -1`.
+        let map = Term::map_from_pairs(vec![(float(0.0), atom("pos")), (float(-0.0), atom("neg"))]);
+        let ReprView::Map(pairs) = map.view() else {
+            panic!("two-entry map must use the flat representation");
+        };
+        assert_eq!(pairs.len(), 2, "signed zero keys are exact-distinct");
+        assert_eq!(pairs.as_slice()[0].0, float(-0.0));
+        assert_eq!(pairs.as_slice()[0].1, atom("neg"));
+        assert_eq!(pairs.as_slice()[1].0, float(0.0));
+        assert_eq!(pairs.as_slice()[1].1, atom("pos"));
     }
 
     #[test]
@@ -5851,7 +5913,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Pid ordering (OTP: serial, then id, then node)
+    // Pid ordering (OTP: serial, then id, then node sysname + creation)
     // erts/emulator/beam/utils.c lines 1804-1810 (pid_common).
     // ------------------------------------------------------------------
 
@@ -5880,6 +5942,17 @@ mod tests {
             p1 < p2,
             "earlier node atom < later node atom when serial+id equal"
         );
+    }
+
+    #[test]
+    fn pid_ordering_creation_follows_equal_node_name() {
+        // Hand-crafted NEW_PID_EXT values decoded by pinned OTP 29.0.1:
+        // same node/id/serial, creation 1 vs 2 => =:= false and cmp_term -1.
+        let p1 = make_pid("a@b", 7, 0, 1);
+        let p2 = make_pid("a@b", 7, 0, 2);
+        assert_ne!(p1, p2);
+        assert_eq!(p1.cmp(&p2), Ordering::Less);
+        assert_eq!(p2.cmp(&p1), Ordering::Greater);
     }
 
     #[test]
@@ -6041,7 +6114,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Port ordering (OTP: node then id; no creation tier)
+    // Port ordering (OTP: node sysname + creation, then id)
     // erts/emulator/beam/utils.c lines 2219-2238 (external port case),
     // lines 1751-1763 (internal port case).
     // ------------------------------------------------------------------
@@ -6054,18 +6127,14 @@ mod tests {
     }
 
     #[test]
-    fn port_ordering_creation_does_not_affect_same_node_and_id() {
-        // Creation is NOT an independent comparison tier. Two ports with
-        // the same node and id but different creation values compare equal
-        // (creation enters only through CMP_NODES when node objects differ,
-        // which cannot happen when node atoms are equal).
-        let p1 = make_port("nonode@nohost", 1, 0);
-        let p2 = make_port("nonode@nohost", 1, 99);
-        assert_eq!(
-            p1.cmp(&p2),
-            Ordering::Equal,
-            "creation is not compared when node and id are equal"
-        );
+    fn port_ordering_creation_follows_equal_node_name() {
+        // Hand-crafted NEW_PORT_EXT values decoded by pinned OTP 29.0.1:
+        // same node/id, creation 1 vs 2 => =:= false and cmp_term -1.
+        let p1 = make_port("a@b", 7, 1);
+        let p2 = make_port("a@b", 7, 2);
+        assert_ne!(p1, p2);
+        assert_eq!(p1.cmp(&p2), Ordering::Less);
+        assert_eq!(p2.cmp(&p1), Ordering::Greater);
     }
 
     #[test]
@@ -6137,29 +6206,25 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Port equality: normalised via cmp (creation ignored)
+    // Port equality: canonical node identity includes creation
     // ------------------------------------------------------------------
 
     #[test]
-    fn port_eq_creation_ignored() {
-        // Two ports with same node+id but different creation compare Equal
-        // under cmp and are therefore == under Term's Eq.
-        let p1 = make_port("nonode@nohost", 1, 0);
-        let p2 = make_port("nonode@nohost", 1, 99);
-        assert_eq!(p1, p2, "Port Eq ignores creation (matches compare_ports)");
+    fn port_eq_distinguishes_creation() {
+        let p1 = make_port("a@b", 1, 1);
+        let p2 = make_port("a@b", 1, 2);
+        assert_ne!(p1, p2, "Port Eq includes node creation (OTP CMP_NODES)");
     }
 
     // ------------------------------------------------------------------
-    // Pid equality: normalised via cmp (creation ignored)
+    // Pid equality: canonical node identity includes creation
     // ------------------------------------------------------------------
 
     #[test]
-    fn pid_eq_creation_ignored() {
-        // Two pids with same node+id+serial but different creation compare
-        // Equal under cmp and are therefore == under Term's Eq.
-        let p1 = make_pid("nonode@nohost", 1, 0, 0);
-        let p2 = make_pid("nonode@nohost", 1, 0, 99);
-        assert_eq!(p1, p2, "Pid Eq ignores creation (matches compare_pids)");
+    fn pid_eq_distinguishes_creation() {
+        let p1 = make_pid("a@b", 1, 0, 1);
+        let p2 = make_pid("a@b", 1, 0, 2);
+        assert_ne!(p1, p2, "Pid Eq includes node creation (OTP CMP_NODES)");
     }
 
     // ------------------------------------------------------------------
@@ -6224,6 +6289,30 @@ mod tests {
             term_hash(&r1),
             term_hash(&r2),
             "equal Refs (after zero stripping) must hash equal"
+        );
+    }
+
+    #[test]
+    fn pid_and_port_creation_participate_in_root_and_nested_hash_streams() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn term_hash(term: &Term) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let pid1 = make_pid("a@b", 7, 0, 1);
+        let pid2 = make_pid("a@b", 7, 0, 2);
+        let port1 = make_port("a@b", 7, 1);
+        let port2 = make_port("a@b", 7, 2);
+
+        assert_ne!(term_hash(&pid1), term_hash(&pid2));
+        assert_ne!(term_hash(&port1), term_hash(&port2));
+        assert_ne!(
+            term_hash(&Term::tuple(vec![pid1, port1])),
+            term_hash(&Term::tuple(vec![pid2, port2])),
+            "iterative compound hashing must include child node creation"
         );
     }
 
@@ -7466,5 +7555,52 @@ mod tests {
 
         assert_ne!(private_a, exported);
         assert_ne!(private_a.cmp(&exported), Ordering::Equal);
+    }
+
+    #[test]
+    fn native_record_field_count_precedes_field_names() {
+        fn record(fields: Vec<(&str, i64)>) -> Term {
+            Term::native_record(NativeRecord {
+                module: atom_idx("m"),
+                name: atom_idx("r"),
+                is_exported: true,
+                fields: fields
+                    .into_iter()
+                    .map(|(name, value)| (atom_idx(name), int(value)))
+                    .collect(),
+            })
+        }
+
+        // Pinned OTP 29.0.1 RECORD_EXT differential:
+        // #m:r{z=0} cmp #m:r{a=255,b=255} -> -1. The record arity is
+        // compared before any field key, so one field sorts before two even
+        // though z sorts after a.
+        let one_field = record(vec![("z", 0)]);
+        let two_fields = record(vec![("a", 255), ("b", 255)]);
+        assert_eq!(one_field.cmp(&two_fields), Ordering::Less);
+        assert_eq!(two_fields.cmp(&one_field), Ordering::Greater);
+    }
+
+    #[test]
+    fn native_record_compares_all_field_names_before_any_values() {
+        fn record(fields: Vec<(&str, i64)>) -> Term {
+            Term::native_record(NativeRecord {
+                module: atom_idx("m"),
+                name: atom_idx("r"),
+                is_exported: true,
+                fields: fields
+                    .into_iter()
+                    .map(|(name, value)| (atom_idx(name), int(value)))
+                    .collect(),
+            })
+        }
+
+        // Pinned OTP 29.0.1 RECORD_EXT differential:
+        // #m:r{a=100,b=0} cmp #m:r{a=0,c=0} -> -1. The later key b<c
+        // decides before the earlier value 100>0 can be considered.
+        let lower_later_key = record(vec![("a", 100), ("b", 0)]);
+        let higher_later_key = record(vec![("a", 0), ("c", 0)]);
+        assert_eq!(lower_later_key.cmp(&higher_later_key), Ordering::Less);
+        assert_eq!(higher_later_key.cmp(&lower_later_key), Ordering::Greater);
     }
 }

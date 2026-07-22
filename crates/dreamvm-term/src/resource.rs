@@ -105,10 +105,12 @@ pub trait ErasedResource: Any + Send + Sync {
 ///
 /// ## BEAM semantics
 ///
-/// Resources are opaque in BEAM: they compare by identity only (`=:=` is
-/// pointer-equality on the underlying `Arc`). They are never serialised
-/// through ETF; attempts to encode a `Resource` term raise an error.
-/// OTP source: `enif_is_identical` in `erl_nif.c`.
+/// This legacy DREAM-only representation compares by underlying `Arc`
+/// allocation identity and is never serialised through ETF. OTP and DREAM's
+/// Rustler-compatible path expose NIF resources as magic references instead;
+/// those compare by their minted reference identity. `ResourceRef` preserves
+/// the same user-level opacity, but its pointer identity is an additive DREAM
+/// implementation choice rather than OTP's term representation.
 #[derive(Clone)]
 pub struct ResourceRef {
     /// The type-erased `Arc` pointing to the shared `ResourceInner<T>`.
@@ -158,9 +160,9 @@ impl ResourceRef {
     /// Arc pointer equality -- two `ResourceRef`s are identity-equal iff
     /// they point to the same `Arc` allocation.
     ///
-    /// Used by `Term`'s `Eq` impl for `Repr::Resource`: BEAM resources
-    /// compare equal iff they are the same resource instance.
-    /// OTP source: `enif_is_identical` in `erl_nif.c` (pointer comparison).
+    /// Used by `Term`'s `Eq` impl for the legacy `Repr::Resource` extension:
+    /// two handles compare equal iff they share this DREAM allocation. The
+    /// Rustler-compatible resource path uses `Term::magic_reference` instead.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }

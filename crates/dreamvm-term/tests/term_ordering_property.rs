@@ -122,13 +122,14 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
     });
     let nil_strat = Just(Term::nil());
 
-    // Small fixed Pid set: two nodes, two serials, two ids.
-    // Exercises serial-first ordering (Critical #1).
+    // Small fixed Pid set: two serials, two ids, and two creations.
+    // Exercises serial-first ordering and CMP_NODES creation identity.
     let pid_fixtures: Vec<Term> = vec![
         make_pid_term("nonode@nohost", 0, 0, 0),
         make_pid_term("nonode@nohost", 1, 0, 0),
         make_pid_term("nonode@nohost", 0, 1, 0),
         make_pid_term("nonode@nohost", 1, 1, 0),
+        make_pid_term("nonode@nohost", 1, 1, 99),
     ];
     let pid_strat = (0..pid_fixtures.len()).prop_map(move |i| pid_fixtures[i].clone());
 
@@ -141,11 +142,11 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
     ];
     let ref_strat = (0..ref_fixtures.len()).prop_map(move |i| ref_fixtures[i].clone());
 
-    // Small fixed Port set: exercises node-then-id ordering (Critical #3).
+    // Small fixed Port set: exercises node-then-creation-then-id ordering.
     let port_fixtures: Vec<Term> = vec![
         make_port_term("nonode@nohost", 1, 0),
         make_port_term("nonode@nohost", 2, 0),
-        // Different creation, same node and id: should compare Equal.
+        // Different creation, same node and id: distinct node incarnation.
         make_port_term("nonode@nohost", 1, 99),
     ];
     let port_strat = (0..port_fixtures.len()).prop_map(move |i| port_fixtures[i].clone());

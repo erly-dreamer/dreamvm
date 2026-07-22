@@ -84,6 +84,27 @@ fn map_encoding_is_insertion_order_independent() {
     );
 }
 
+/// Exact signed-zero ordering is visible in deterministic MAP_EXT bytes:
+/// `-0.0` precedes `+0.0` while the two keys remain distinct.
+///
+/// Captured from pinned OTP 29.0.1:
+/// `term_to_binary(#{-0.0=>neg,0.0=>pos}, [deterministic])`.
+#[test]
+fn signed_zero_map_matches_otp_deterministic() {
+    let map = Term::map_from_pairs(vec![
+        (Term::float(0.0), atom("pos")),
+        (Term::float(-0.0), atom("neg")),
+    ]);
+    let expected = &[
+        131, 116, 0, 0, 0, 2, // MAP_EXT, arity 2
+        70, 128, 0, 0, 0, 0, 0, 0, 0, // -0.0
+        119, 3, 110, 101, 103, // neg
+        70, 0, 0, 0, 0, 0, 0, 0, 0, // +0.0
+        119, 3, 112, 111, 115, // pos
+    ];
+    assert_eq!(term_to_binary(&map).unwrap(), expected);
+}
+
 /// A large (>32-entry) map -- a HAMT in both OTP and DREAM -- still encodes in
 /// term-sorted order in DREAM, matching OTP's `[deterministic]` output.
 ///

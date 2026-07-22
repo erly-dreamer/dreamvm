@@ -298,6 +298,35 @@ mod tests {
         assert_eq!(t1[1], int(20));
     }
 
+    /// Exact signed-zero keys remain distinct and `maps:to_list/1` exposes
+    /// OTP's exact order, `-0.0` before `+0.0`.
+    ///
+    /// Pinned OTP 29.0.1:
+    /// `maps:to_list(#{-0.0=>neg,0.0=>pos})`
+    /// returns `[{-0.0,neg},{0.0,pos}]`.
+    #[test]
+    fn to_list_orders_signed_zero_keys_like_otp() {
+        let map = make_map_from_unsorted(vec![
+            (Term::float(0.0), atom("pos")),
+            (Term::float(-0.0), atom("neg")),
+        ]);
+        let list = maps_to_list_inner(map).expect("signed-zero map is valid");
+        let items = list_to_vec(&list).expect("to_list result is proper");
+        assert_eq!(items.len(), 2, "signed-zero keys are exact-distinct");
+
+        let ReprView::Tuple(negative) = items[0].view() else {
+            panic!("first item is a pair");
+        };
+        assert_eq!(negative[0], Term::float(-0.0));
+        assert_eq!(negative[1], atom("neg"));
+
+        let ReprView::Tuple(positive) = items[1].view() else {
+            panic!("second item is a pair");
+        };
+        assert_eq!(positive[0], Term::float(0.0));
+        assert_eq!(positive[1], atom("pos"));
+    }
+
     /// `maps:to_list(none)` -> `[]` (an exhausted iterator).
     #[test]
     fn to_list_accepts_none_iterator() {
