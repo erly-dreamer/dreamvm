@@ -30,9 +30,11 @@ supports that comparison. The
 the decision evidence. The
 [production-default spot](../perf/runs/production-default-cold-start-spot-2026-07-22.md)
 then confirms selector-free Stored classification and detached-image
-admissions. Remaining work is dormant producer/carriage cleanup and the
-historical `<100 ms` gap -- not archive adoption, automatic-image removal, or
-another policy A/B.
+admissions. Execution is paused before the dormant producer/carriage cleanup;
+that cleanup remains the only open work in this plan. The historical `<100 ms`
+synthetic row is retained as a future optimization idea, not an active
+completion bar. Archive adoption, automatic-image removal, and the policy A/B
+are complete.
 
 ### B0 — trustworthy startup evidence
 
@@ -163,9 +165,14 @@ another policy A/B.
   documentation so no inactive or losing path is called an accelerator.
   Production stock and generated runtime bundles now leave the image detached;
   only the hidden stock-CLI measurement seam attaches it explicitly.
-- [ ] Retire the now-dormant BootImage producer and generated-project carriage,
-  or redesign them behind new evidence. This is an artifact-size and build-time
-  cleanup, not remaining boot-path activation work.
+- [ ] After an explicit restart, retire the now-dormant BootImage producer and
+  generated-project carriage, or redesign them behind new evidence. This is an
+  artifact-size and build-time cleanup, not remaining boot-path activation
+  work. Before integration, prove ordinary build-script artifact absence,
+  preserve feature-enabled producer and exact same-binary differential
+  coverage, compare controlled release binary/`OUT_DIR` artifacts and sizes,
+  reconcile assembly/performance/scope/ADR wording, and run the workspace
+  gates.
 - [x] Record a final-default quiet-host spot measurement from an ordinary
   selector-free build, confirming the Stored archive classification and
   production image-detached admissions without reopening the completed A/B.
@@ -173,9 +180,11 @@ another policy A/B.
   415.434 ms production-process median; it classified 202 Stored / 1,326
   Deflated entries and recorded zero accepted, zero raw-fallback, and 74
   not-considered image admissions.
-- [ ] Bring the historical synthetic kernel row below its `<100 ms` bar. The
-  quiet-host closeout measured 105.69-106.04 ms; this row is not interchangeable
-  with the integrated archive decision boundary.
+- [x] Remove the historical synthetic kernel `<100 ms` target from this
+  program's completion bar. The quiet-host closeout measured 105.69-106.04 ms;
+  retain further improvement as a future measured optimization idea because
+  this row is not interchangeable with the integrated archive decision
+  boundary.
 
 ## Deferred extensions
 
@@ -184,3 +193,7 @@ image-only runtimes, parallel preparation, AOT/BootImage combined packaging, a
 general artifact framework, or snapshot/restore into this slice. Each requires
 evidence or a separate ownership decision after the fixed OTP image is
 measured.
+
+Future boot optimization may revisit the 105.69-106.04 ms synthetic kernel row
+and pursue a sub-100 ms result, but only from a fresh profile and without
+reopening the completed archive/BootImage verdict by implication.

@@ -21,6 +21,11 @@ larger work package or a partially supported upstream type is complete. The
 roadmap ledger remains authoritative for the exact support classification and
 evidence attached to every Rustler row.
 
+Active implementation is paused after D1's worker-local dirty arena and
+realistic atom-independent same-source corpus. The bounded restart point is
+D2-VM below. D2-process and D2-resource do not reopen implicitly, and AOT plus
+generated NIF-cost work remain independently paused.
+
 ### R0 — macro and differential foundation
 
 - [x] Fix the shim's public contract, supported version, permanent boundaries,
@@ -67,12 +72,37 @@ evidence attached to every Rustler row.
   `Reference`, a borrowed application codec, atom-independent serde,
   fallible success/`BadArg`, raised atom-independent term payloads, and panic
   containment.
-- [ ] Supply D2's owned dirty VM capabilities for atom admission and the
-  remaining term-producing `Env` operations. Recursive dirty `Atom` values,
-  direct Rustler `Error` returns, atom-dependent serde/codecs, resources, fresh
-  references, and process operations remain loudly gated. An atom-dependent
-  `NifResult`/erased payload path currently becomes `nif_panicked`; no
-  worker-local arena handle crosses a thread boundary.
+- [ ] Resume with D2-VM: capture an owned exact-VM capability before scheduler
+  handoff and borrow it only inside D1's worker-local arena. It supplies typed
+  atom admission/existing lookup and encoding, reference minting, and
+  safe/trusted portable ETF decode without exposing a raw atom table, ambient
+  current-VM singleton, arbitrary closure, or general host-operation handle.
+  Use it to restore recursive dirty `Atom`, all semantic Rustler `Error`
+  variants, atom-dependent serde/custom codecs, and `Env::make_ref`.
+  - [ ] Preserve Rustler run-to-completion after work is admitted. Caller death
+    may discard completion but must not cancel a body still queued in the
+    fallback pool. Keep this non-cancellable admission specific to unchanged
+    Rustler dirty bodies; DREAM-native dirty BIF cancellation is unchanged.
+  - [ ] Add same-source direct/nested Atom, five-variant Error, reference,
+    safe/trusted ETF, and atom-dependent serde coverage; add focused two-VM
+    atom quota/isolation and caller-death-before-start/during-work proofs.
+- [ ] After D2-VM review, add D2-process as a separate per-invocation
+  capability: caller PID and VM domain plus narrow scheduler query/effect
+  channels for liveness, `whereis_pid`, and exact NIF send. Never move a
+  process `Env`, `EnvOps`, branded term, or `ProcessTable` borrow to the worker;
+  reuse the scheduler-owned query and NIF prepare/trace/commit paths, and make
+  every reply wait terminate when its route or runtime closes.
+  - [ ] Differentially cover PID codecs/liveness, cross-VM rejection,
+    direct/dead/name/port/remote-panic lookup, self/sibling/dead/exiting sends,
+    exit races, trace and sequence-token ordering, waiting wakeup,
+    multi-scheduler routing, and shutdown.
+- [ ] After the VM/process reviews, add D2-resource: resolve and retain the
+  exact loaded-resource generation before handoff, install it through worker
+  decode/body/encode/detach, and drop it only after completion. Cover dirty
+  `ResourceArc` new/owned/borrowed paths, wrong-type/two-VM rejection,
+  old/current generations across reload/purge/caller death, and detached magic
+  payload lifetime. Callback, monitor, and resource-binary lifecycle remain
+  separate R3 work.
 - [ ] Finish the representation-partial `Atom` and `LocalPid` contracts. The
   safe normal-Env Atom/LocalPid slice is shipped;
   their upstream `Copy` promises are explicit permanent representation

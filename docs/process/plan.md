@@ -17,7 +17,7 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rustler compatibility — active
+### Rustler compatibility — paused after D1
 
 Finish the high-level Rustler 0.37.4 source shim so unchanged native code can be
 tested on stock Rustler and DREAM. Work proceeds through the remaining safe
@@ -25,7 +25,11 @@ codec/helper tail, transactional resource identity and callbacks, monitors,
 realistic ports, explicit internal/external VM identity provenance for ETF and
 multi-VM boundaries, and a complete same-source differential ledger. ADR 0040
 fixes that cross-crate identity contract before `LOCAL_EXT` or heuristic
-normalization removal. The general C NIF ABI, handleless environments,
+normalization removal. D1's worker-local dirty arena and realistic
+atom-independent corpus are complete. Active implementation is paused; the
+next bounded restart is D2's exact-VM atom/reference/ETF capability, followed
+only after review by separate process and resource capabilities. The general C
+NIF ABI, handleless environments,
 arbitrary-thread send, and retrofitted cancellation into unmodified dirty
 bodies remain
 permanently declined. See the
@@ -42,7 +46,7 @@ artifacts are deferred until a reviewed scheduler-semantics policy and concrete
 first row justify reopening. See the
 [NIF ergonomics and cost plan](../plans/nif-ergonomics-and-cost.md).
 
-### Boot performance — active
+### Boot performance — paused before dormant-artifact cleanup
 
 The exact-source OTP BootImage workflow, typed raw fallback, runtime-profile
 carriage, and same-executable counterfactual are complete. Quiet-host evidence
@@ -52,8 +56,9 @@ archive candidate improves the primary embedded CLI row by 3.25% and integrated
 boot by 8.00% and is now the production default; an explicit `deflated` build
 selector retains the compact all-Deflated alternative. Production runtime
 bundles no longer attach the losing BootImage path. Its deterministic producer
-and generated-project carriage remain dormant pending a separate cleanup or
-redesign, while the historical `<100 ms` row stays open. See the
+and generated-project carriage remain dormant pending an explicitly restarted
+cleanup or redesign. The historical `<100 ms` synthetic row is a future idea,
+not an active completion bar. See the
 [boot performance plan](../plans/boot-performance.md) and
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
