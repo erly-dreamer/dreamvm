@@ -957,31 +957,39 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// Heap terms whose `Drop` was reached while another term graph is already
-    /// being destroyed on this thread. Rust's generated field drop for a tuple,
-    /// map, fun environment, HAMT entry, or native record calls `Term::drop`
-    /// recursively. Deferring that child into the active worklist turns the
-    /// recursion into an iterative graph walk without teaching the tagged
-    /// kernel how to dismantle every container implementation.
-    static DROP_PENDING: std::cell::RefCell<Vec<Term>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static DROP_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The active graph-destruction worklist on this thread, or null outside a
+    /// root `Term::drop`. The pointed-to `Vec` is owned by that root's stack
+    /// frame. A raw pointer makes this TLS destructor-free: a term held by some
+    /// other thread-local may safely begin dropping during TLS teardown without
+    /// depending on the destruction order of two TLS values.
+    static DROP_WORKLIST: std::cell::Cell<*mut Vec<Term>> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-/// Restores the thread-local drop state even if an inner resource destructor
-/// panics. Any terms already transferred into the worklist remain owned and are
-/// dropped after the active marker is cleared.
-struct DropWorkGuard;
+/// Restores the preceding thread-local worklist pointer before the root-owned
+/// `Vec` drops, including while unwinding from an inner resource destructor.
+struct DropWorkGuard {
+    installed: *mut Vec<Term>,
+    previous: *mut Vec<Term>,
+}
+
+impl DropWorkGuard {
+    fn install(worklist: &mut Vec<Term>) -> Self {
+        let installed = std::ptr::from_mut(worklist);
+        let previous = DROP_WORKLIST.with(|slot| slot.replace(installed));
+        Self {
+            installed,
+            previous,
+        }
+    }
+}
 
 impl Drop for DropWorkGuard {
     fn drop(&mut self) {
-        DROP_ACTIVE.with(|active| active.set(false));
-        let pending = DROP_PENDING.with(|pending| {
-            let mut pending = pending.borrow_mut();
-            (!pending.is_empty()).then(|| std::mem::take(&mut *pending))
+        DROP_WORKLIST.with(|slot| {
+            debug_assert_eq!(slot.get(), self.installed);
+            slot.set(self.previous);
         });
-        drop(pending);
     }
 }
 
@@ -990,24 +998,42 @@ impl Drop for DropWorkGuard {
 /// drops transfer their ownership into that list and return. This bounds Rust
 /// stack use for arbitrary nesting through boxed payloads as well as cons heads.
 pub(crate) fn drop_word(w: u64) {
-    if w & TAG_MASK != TAG_BOXED && w & TAG_MASK != TAG_CONS {
+    let tag = w & TAG_MASK;
+    if tag != TAG_BOXED && tag != TAG_CONS {
         return;
     }
 
-    if DROP_ACTIVE.with(|active| active.get()) {
-        // `Term::drop` will return without touching the word again, so this new
-        // wrapper takes over the one heap ownership represented by `w`.
-        DROP_PENDING.with(|pending| pending.borrow_mut().push(Term::from_raw_word(w)));
+    // An unflagged arena cons is owned and reclaimed by its Region. It has no
+    // per-Term release work, so keep this shipped hot path clear of TLS and a
+    // root worklist setup.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    if tag == TAG_CONS && !cons_is_shared(w) {
         return;
     }
 
-    DROP_ACTIVE.with(|active| active.set(true));
-    let _guard = DropWorkGuard;
+    let deferred = DROP_WORKLIST.with(|slot| {
+        let worklist = slot.get();
+        if worklist.is_null() {
+            false
+        } else {
+            // SAFETY: the non-null pointer was installed by the active root's
+            // `DropWorkGuard` and names its live, exclusively thread-owned Vec.
+            // The root never holds a Vec borrow across `drop_one_word`, which is
+            // the only operation that can re-enter here.
+            unsafe { &mut *worklist }.push(Term::from_raw_word(w));
+            true
+        }
+    });
+    if deferred {
+        return;
+    }
+
+    let mut pending = Vec::new();
+    let _guard = DropWorkGuard::install(&mut pending);
     let mut current = w;
     loop {
         drop_one_word(current);
-        let next = DROP_PENDING.with(|pending| pending.borrow_mut().pop());
-        let Some(term) = next else {
+        let Some(term) = pending.pop() else {
             break;
         };
         current = term.into_raw_forget();
@@ -1737,8 +1763,63 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const DEEP_DROP_DEPTH: usize = 100_000;
+
+    thread_local! {
+        /// Initialized before the drop worklist in the teardown-order test, so
+        /// this term's destructor runs after any later-initialized destructible
+        /// TLS state would already be unavailable.
+        static TLS_OWNED_TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    struct CountedDrop(Arc<AtomicUsize>);
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    impl Drop for CountedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    impl crate::ErasedResource for CountedDrop {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    struct PanickingDrop;
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("intentional resource drop panic");
+        }
+    }
+
+    impl crate::ErasedResource for PanickingDrop {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 
     fn run_on_small_stack(name: &str, f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
@@ -1769,9 +1850,8 @@ mod tests {
         })
     }
 
-    fn deeply_mixed_boxed_term(depth: usize) -> Term {
+    fn deeply_mixed_boxed_term_from(mut term: Term, depth: usize) -> Term {
         let field = test_atom("value");
-        let mut term = Term::int(0);
         for level in 0..depth {
             term = match level % 5 {
                 0 => Term::tuple(vec![term]),
@@ -1788,6 +1868,16 @@ mod tests {
             };
         }
         term
+    }
+
+    fn deeply_mixed_boxed_term(depth: usize) -> Term {
+        deeply_mixed_boxed_term_from(Term::int(0), depth)
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    fn counted_resource(counter: &Arc<AtomicUsize>) -> Term {
+        let erased: Arc<dyn crate::ErasedResource> = Arc::new(CountedDrop(Arc::clone(counter)));
+        Term::resource(crate::ResourceRef::from_erased(erased, "test::CountedDrop"))
     }
 
     #[test]
@@ -1819,32 +1909,69 @@ mod tests {
         });
     }
 
+    #[test]
+    fn thread_local_term_can_drop_after_worklist_initialization() {
+        std::thread::spawn(|| {
+            TLS_OWNED_TERM.with(|slot| {
+                *slot.borrow_mut() = Some(deeply_mixed_boxed_term(1_000));
+            });
+            // Initialize and exercise the worklist after TLS_OWNED_TERM. A
+            // destructible worklist TLS would be torn down first and make the
+            // stored term's later destructor re-enter unavailable TLS state.
+            drop(Term::tuple(vec![Term::tuple(vec![Term::int(1)])]));
+        })
+        .join()
+        .expect("TLS-held term must drop cleanly during thread teardown");
+    }
+
+    #[test]
+    fn panicking_resource_drop_restores_the_worklist() {
+        let erased: Arc<dyn crate::ErasedResource> = Arc::new(PanickingDrop);
+        let term = Term::resource(crate::ResourceRef::from_erased(
+            erased,
+            "test::PanickingDrop",
+        ));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(term)));
+        assert!(result.is_err());
+
+        // A stale pointer would target the unwound frame. A fresh deep drop on
+        // the same thread must install and drain its own worklist instead.
+        drop(deeply_mixed_boxed_term(10_000));
+    }
+
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[test]
     fn final_rc_owner_drops_a_deep_graph_but_an_earlier_owner_does_not() {
-        let term = deeply_mixed_boxed_term(10_000);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let term = deeply_mixed_boxed_term_from(counted_resource(&drops), 10_000);
         assert!(!boxed_is_atomic(term.raw_word()));
         let survivor = term.clone();
         assert_eq!(boxed_strong_count(term.raw_word()), 2);
 
         drop(term);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(survivor.is_map());
         assert_eq!(boxed_strong_count(survivor.raw_word()), 1);
         drop(survivor);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[test]
     fn final_arc_owner_drops_a_deep_graph_but_an_earlier_owner_does_not() {
-        let term = with_shared_boxes(|| deeply_mixed_boxed_term(10_000));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let term =
+            with_shared_boxes(|| deeply_mixed_boxed_term_from(counted_resource(&drops), 10_000));
         assert!(boxed_is_atomic(term.raw_word()));
         let survivor = term.clone();
         assert_eq!(boxed_strong_count(term.raw_word()), 2);
 
         drop(term);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(survivor.is_map());
         assert_eq!(boxed_strong_count(survivor.raw_word()), 1);
         drop(survivor);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     /// `Boxed` is allocated (as `Arc<Boxed>` / `Box<Boxed>`) for EVERY boxed
