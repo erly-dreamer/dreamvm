@@ -7,6 +7,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPORT_PY="$SCRIPT_DIR/perf_cold_start_report.py"
+SNAPSHOT_LIB="$SCRIPT_DIR/perf-cold-start-snapshot.sh"
 REPORT_OUT="${REPORT_OUT:-}"
 REPS="${REPS:-10}"
 DRY_RUN="${PRODUCTION_DEFAULT_SPOT_DRY_RUN:-0}"
@@ -22,6 +23,10 @@ SPOT_EMBED_ENV=(
 SPOT_UNSET_ARGS=()
 
 fail() { echo "perf-cold-start: production-default spot: $*" >&2; exit 1; }
+
+[ -f "$SNAPSHOT_LIB" ] || fail "snapshot helper not found: $SNAPSHOT_LIB"
+# shellcheck source=perf-cold-start-snapshot.sh
+source "$SNAPSHOT_LIB"
 
 [ "$REPS" = 10 ] || fail "REPS must be exactly 10"
 case "$DRY_RUN" in
@@ -139,9 +144,16 @@ echo "perf-cold-start: production-default spot: building ordinary release..." >&
 (cd "$ROOT" && env "${SPOT_UNSET_ARGS[@]}" \
   DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
   || fail "release build failed"
-DREAM_BIN="$TARGET_DIR/release/dreamvm"
-[ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
-DREAM_BIN="$(realpath -e "$DREAM_BIN")" || fail "cannot canonicalize DREAM binary"
+BUILT_DREAM_BIN="$TARGET_DIR/release/dreamvm"
+[ -x "$BUILT_DREAM_BIN" ] || fail "built binary not found at $BUILT_DREAM_BIN"
+BUILT_DREAM_BIN="$(realpath -e "$BUILT_DREAM_BIN")" \
+  || fail "cannot canonicalize built DREAM binary"
+SNAPSHOT_DREAM_BIN="$SCRATCH/dreamvm-production"
+BINARY_PROVENANCE_JSON="$(snapshot_cold_start_executable \
+  "$BUILT_DREAM_BIN" "$SNAPSHOT_DREAM_BIN")" \
+  || fail "cannot snapshot the production executable"
+DREAM_BIN="$(realpath -e "$SNAPSHOT_DREAM_BIN")" \
+  || fail "cannot canonicalize the production executable snapshot"
 
 echo "perf-cold-start: production-default spot: running one integrated row..." >&2
 if ! (cd "$ROOT" && env "${SPOT_UNSET_ARGS[@]}" DREAM_OTP_ROOT="$OTP_ROOT" \
@@ -180,11 +192,15 @@ PYEOF
 )" || fail "cannot collect CPU provenance"
 SUBJECT_JSON="$(python3 - "$GIT_REVISION" "$OTP_ROOT" "$OTP_PIN" "$OTP_RELEASE" \
   "$OTP_VERSION" "$CARGO_VERSION" "$RUSTC_VERSION" "$PERF_VERSION" "$HOST" \
-  "$CPU_PROVENANCE_JSON" "$DREAM_BIN" <<'PYEOF'
-import hashlib, json, pathlib, sys
+  "$CPU_PROVENANCE_JSON" "$DREAM_BIN" "$BINARY_PROVENANCE_JSON" <<'PYEOF'
+import json, pathlib, sys
 (git_revision, otp_root, otp_pin, otp_release, otp_version, cargo, rustc,
- perf_version, host, cpu_json, binary) = sys.argv[1:]
+ perf_version, host, cpu_json, binary, binary_provenance_json) = sys.argv[1:]
 binary_path = pathlib.Path(binary)
+binary_provenance = json.loads(binary_provenance_json)
+measured_binary = binary_provenance["measured_binary"]
+if measured_binary["path"] != str(binary_path):
+    raise SystemExit("measured binary provenance changed paths")
 scrubbed = [
     "DREAM_EMBED_OTP_ROOT",
     "DREAM_EMBED_OTP_ARCHIVE",
@@ -211,9 +227,10 @@ subject = {
     "scrubbed_environment": {name: None for name in scrubbed},
     "wall_repetitions": 10,
     "full_evidence": True,
+    "built_binary": binary_provenance["built_binary"],
     "dream_binary": str(binary_path),
-    "dream_binary_sha256": hashlib.sha256(binary_path.read_bytes()).hexdigest(),
-    "dream_binary_bytes": binary_path.stat().st_size,
+    "dream_binary_sha256": measured_binary["sha256"],
+    "dream_binary_bytes": measured_binary["bytes"],
     "command_descriptions": {
         "release_build": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
         "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features unsafe-arena,embedded-otp -- cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",

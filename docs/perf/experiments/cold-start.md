@@ -106,6 +106,13 @@ one sequential process population, production-only full evidence, and an
 unchanged executable hash and size after measurement. It does not run the
 historical `<100 ms` row, so its result cannot close that bar.
 
+The mode copies the exact ordinary release executable into its on-disk scratch
+directory before Cargo builds the OTP-only Criterion target. Every production
+process, counter, resource, and post-measurement identity check uses that
+immutable copy. The report retains both the original build path and the
+measured-copy identity and requires their initial hash and size to match, so a
+later Cargo feature-specific build cannot silently replace the process subject.
+
 It uses the public `compiled_runtime_bundle`, `RuntimeBundle` attachment,
 `ApplicationBundle`, `VmConfig`, and `Vm::start_blocking` APIs. It does not
 reach into the CLI's private archive module or duplicate the runtime packer.

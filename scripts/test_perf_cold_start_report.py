@@ -359,6 +359,11 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
+        report["provenance"]["subject"]["built_binary"]["bytes"] += 1
+        with self.assertRaisesRegex(ReportError, "snapshot does not match"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
         del report["provenance"]["embedded_archive"]["ebin_dirs"]
         with self.assertRaisesRegex(ReportError, "archive.*invalid shape"):
             decode_spot_report(encode_report(report), complete=True)
@@ -395,6 +400,12 @@ class ProductionDefaultSpotTests(unittest.TestCase):
                 binary.read_bytes()
             ).hexdigest()
             subject_payload["dream_binary_bytes"] = binary.stat().st_size
+            subject_payload["built_binary"]["sha256"] = subject_payload[
+                "dream_binary_sha256"
+            ]
+            subject_payload["built_binary"]["bytes"] = subject_payload[
+                "dream_binary_bytes"
+            ]
             report = build_spot_report(
                 [self.fixture("criterion.txt")], subject_payload
             )

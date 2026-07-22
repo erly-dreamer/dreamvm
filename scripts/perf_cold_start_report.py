@@ -286,6 +286,7 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
         "scrubbed_environment",
         "wall_repetitions",
         "full_evidence",
+        "built_binary",
         "dream_binary",
         "dream_binary_sha256",
         "dream_binary_bytes",
@@ -350,11 +351,29 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
     if subject["scrubbed_environment"] != expected_environment:
         raise ReportError("production-default spot must record every embedded input as scrubbed")
 
+    built_binary = _require_exact_keys(
+        subject["built_binary"],
+        {"path", "sha256", "bytes"},
+        "subject built_binary",
+    )
+    built_path = _require_nonempty_string(built_binary["path"], "subject built binary path")
+    if not Path(built_path).is_absolute():
+        raise ReportError("subject built binary path must be absolute")
+    _require_sha256(built_binary["sha256"], "subject built binary digest")
+    _require_positive_integer(built_binary["bytes"], "subject built binary bytes")
+
     binary = _require_nonempty_string(subject["dream_binary"], "subject dream_binary")
     if not Path(binary).is_absolute():
         raise ReportError("subject dream_binary must be absolute")
     _require_sha256(subject["dream_binary_sha256"], "subject dream binary digest")
     _require_positive_integer(subject["dream_binary_bytes"], "subject dream_binary_bytes")
+    if built_path == binary:
+        raise ReportError("production-default spot must measure an immutable binary snapshot")
+    if (
+        built_binary["sha256"] != subject["dream_binary_sha256"]
+        or built_binary["bytes"] != subject["dream_binary_bytes"]
+    ):
+        raise ReportError("production executable snapshot does not match the built binary")
 
     scrub = " ".join(f"-u {name}" for name in SPOT_SCRUBBED_ENVIRONMENT)
     commands = _require_exact_keys(
