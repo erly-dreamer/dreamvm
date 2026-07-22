@@ -25,6 +25,32 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   same pairs produced a map unequal to the original. The `ordered_set` kept its
   old traversal order; lookup of the internal key worked, while lookup of the
   still-enumerated external key returned `[]`.
+- **Exact flat-map observations:** before activation the stored order is
+  `[External, Internal]`, both `maps:find/2` calls succeed, and reconstruction
+  is both `=:=` and `==`. After the live comparison reverses, the stored order
+  and both finds remain unchanged, while reconstruction is neither `=:=` nor
+  `==`. `maps:update/3` and `maps:put/3` still update either retained key
+  without reordering it, and `maps:remove/2` removes either key. A full
+  `net_kernel:stop/0` restores the original comparison and reconstruction
+  results; restarting restores the activated results.
+- **Exact `ordered_set` observations:** before activation the traversal is
+  `[External, Internal]`; both lookups succeed; `first/1` and `last/1` return
+  External and Internal; `next(Internal)` is end-of-table,
+  `next(External)` is Internal, `prev(Internal)` is External, and
+  `prev(External)` is end-of-table. After activation the stored traversal and
+  endpoints remain, but External lookup fails, both `next` calls return
+  end-of-table, and only `prev(Internal)` still reaches External. Updating the
+  Internal row succeeds; updating External returns `false`. Deleting Internal
+  removes it. Deleting External returns `true`, as `ets:delete/2` ordinarily
+  does, but leaves its row in the table because the changed comparison cannot
+  route to it. A full stop restores the preactivation behavior.
+- **Restart observation:** every distributed creation in the pinned probe is
+  at least `4`; stop returns creation to `0`; and a same-name restart while an
+  encoded pid from the prior incarnation remains live chooses a different
+  creation. The retained Internal pid keeps the same `phash2` across all
+  transitions. After restart it has the same visible node name as the old
+  External pid but remains unequal under both `=:=` and `==`; the old External
+  pid sorts first.
 - **DREAM behavior:** ADR 0040 requires differential probes before choosing an
   implementation policy. Default behavior must match the pinned OTP result;
   do not silently repair ordered collections and call it parity. Any deliberate
@@ -34,15 +60,34 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   activation from changing equality as well as order. DREAM must hold the same
   live external-node lease across pid, port, reference, and fun-creator
   carriers as well as live distribution peer/node entries.
-- **Mitigation and proof:** pin flat-map lookup/enumeration/rebuild equality,
-  ETS `ordered_set` lookup/traversal, registry and Mnesia effects, repeated
-  creation collisions, and last-carrier release before selecting a DREAM data
-  structure. Keep known-source cross-VM values External even on an exact
-  visible match.
+- **Mitigation and proof:**
+  `dream_identity_order_lifecycle_diff` runs one compiled escript against the
+  pinned runtime with a private EPMD and projects runtime identities to stable
+  labels. Its active OTP characterization pins the flat-map, ETS, stop, and
+  restart observations above. Its strict DREAM replay first proves live OTP
+  still equals that golden, but currently stops before any DREAM
+  identity-ordering observation: dynamic `net_kernel:start/1` returns
+  `{error,not_found}`. Treat that startup support as a prerequisite blocker,
+  not identity-order evidence. Once unblocked, keep the replay ignored until
+  ADR 0040's domain lifecycle matches the same fixture. Registry and Mnesia
+  effects, repeated creation collisions, and last-carrier release remain
+  required before selecting a DREAM data structure. Keep known-source cross-VM
+  values External even on an exact visible match.
+  Run the characterization and the pending direct comparison with:
+
+  ```bash
+  cargo test -p dreamvm-cli --test dream_identity_order_lifecycle_diff \
+    pinned_otp_29_mutable_identity_ordering_characterization -- --exact
+  cargo test -p dreamvm-cli --test dream_identity_order_lifecycle_diff \
+    dream_identity_ordering_replay_is_blocked_at_dynamic_net_kernel_start \
+    -- --ignored --exact
+  ```
 - **Upstream status:** [reduced for reporting](upstream-issues.md#otp-internal-identity-ordered-collections).
 - **Authority:** pinned OTP 29.0.1 probes; `erl_term.h` internal/external
   identity representation; `utils.c::erts_cmp_compound`;
-  `dist.c::setnode_2`; and `erl_node_tables.c::erts_set_this_node`.
+  `erl_map.c::{erts_maps_get,erts_maps_update,erts_maps_take,erts_maps_put}`;
+  `erl_db_tree.c::{find_node,find_next,find_prev}`; `dist.c::setnode_2`; and
+  `erl_node_tables.c::erts_set_this_node`.
 
 ## Native APIs with status and output values
 

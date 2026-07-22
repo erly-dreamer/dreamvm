@@ -78,6 +78,24 @@ evidence attached to every Rustler row.
 - [ ] Replace value-based local-identity heuristics with ADR 0040's explicit
   Internal/External provenance before completing `LOCAL_EXT` or deleting the
   normalization walks.
+  - [ ] Pin mutable internal-pid ordering before choosing a DREAM collection
+    policy. Run one compiled escript unchanged on pinned OTP and DREAM through
+    a private EPMD; cover flat-map order, lookup, exact/coercing rebuild
+    equality and mutation, plus ETS `ordered_set` traversal, internal/external
+    lookup, update, delete, `next`, and `prev` across activation, stop, and
+    same-name restart.
+    - [x] Keep the pinned-OTP 29.0.1 characterization active and deterministic:
+      project runtime pids to semantic labels and raw creations to predicates.
+    - [ ] Unblock and then complete the direct DREAM replay. It currently stops
+      before any identity-ordering observation because dynamic
+      `net_kernel:start/1` returns `{error,not_found}`; that startup support is
+      a prerequisite, not identity-order evidence. After the replay reaches
+      the collections, remove its temporary `#[ignore]` only when ADR 0040's
+      mutable domain lifecycle and collection behavior run the same fixture to
+      completion. A permanent skip or a DREAM-only expected value is not an
+      acceptable completion.
+    - [ ] Extend the evidence to registries and Mnesia before the collection
+      policy is selected; do not infer those behaviors from flat maps or ETS.
   - [ ] Add the VM-lifetime `VmIdentityDomain` in `dreamvm-term`; evolve or
     re-export the existing `LocalPidDomain` so Rustler and core identities share
     one source-VM token rather than parallel domains. Rebase the existing
