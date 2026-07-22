@@ -1,0 +1,65 @@
+error[E0432]: unresolved import `rustler::__private::bif_traits::LocalPidDomain`
+ --> tests/ui/surface/private_runtime_crates.rs:1:5
+  |
+1 | use rustler::__private::bif_traits::LocalPidDomain;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `LocalPidDomain` in `__private::bif_traits`
+  |
+help: consider importing this struct instead
+  |
+1 - use rustler::__private::bif_traits::LocalPidDomain;
+1 + use dreamvm_bif_traits::LocalPidDomain;
+  |
+
+error[E0432]: unresolved import `rustler::__private::code_server::CodeServer`
+ --> tests/ui/surface/private_runtime_crates.rs:2:5
+  |
+2 | use rustler::__private::code_server::CodeServer;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `CodeServer` in `__private::code_server`
+  |
+help: consider importing this struct instead
+  |
+2 - use rustler::__private::code_server::CodeServer;
+2 + use dreamvm_code_server::CodeServer;
+  |
+
+error[E0432]: unresolved import `rustler::__private::nif::TermBuilder`
+ --> tests/ui/surface/private_runtime_crates.rs:3:5
+  |
+3 | use rustler::__private::nif::TermBuilder;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `TermBuilder` in `__private::nif`
+  |
+help: consider importing this struct instead
+  |
+3 - use rustler::__private::nif::TermBuilder;
+3 + use dreamvm_nif::TermBuilder;
+  |
+
+error[E0432]: unresolved import `rustler::__private::resources::NativeResourceArc`
+ --> tests/ui/surface/private_runtime_crates.rs:4:5
+  |
+4 | use rustler::__private::resources::NativeResourceArc;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `NativeResourceArc` in `__private::resources`
+  |
+help: consider importing this struct instead
+  |
+4 - use rustler::__private::resources::NativeResourceArc;
+4 + use dreamvm_resources::NativeResourceArc;
+  |
+
+error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
+ --> tests/ui/surface/private_runtime_crates.rs:5:5
+  |
+5 | use rustler::__private::term::ResourceRef;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `ResourceRef` in `__private::term`
+  |
+help: consider importing one of these structs instead
+  |
+5 - use rustler::__private::term::ResourceRef;
+5 + use dreamvm_nif::ResourceRef;
+  |
+5 - use rustler::__private::term::ResourceRef;
+5 + use dreamvm_resources::ResourceRef;
+  |
+5 - use rustler::__private::term::ResourceRef;
+5 + use dreamvm_term::ResourceRef;
+  |

@@ -27,7 +27,7 @@ error[E0277]: the trait bound `NewBinary<'static>: Decoder<'static>` is not sati
   |                      ^^^^^^^^^^^^^^^^^^ the trait `Decoder<'static>` is not implemented for `NewBinary<'static>`
   |
   = help: the following other types implement trait `Decoder<'a>`:
-            `&'a std::path::Path` implements `Decoder<'a>`
+            `&'a Path` implements `Decoder<'a>`
             `&'a str` implements `Decoder<'a>`
             `&'call T` implements `Decoder<'call>`
             `()` implements `Decoder<'a>`

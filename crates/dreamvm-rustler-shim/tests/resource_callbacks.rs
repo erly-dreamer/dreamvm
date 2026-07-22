@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use rustler::__private::resources::{
+use dreamvm_resources::{
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistrationError,
     NativeResourceTransaction,
 };
@@ -74,8 +74,8 @@ impl rustler::Resource for ManualPlain {}
 
 rustler::init!("Elixir.Resource.CallbackMetadata");
 
-fn automatic_registration(name: &str) -> rustler::__private::resources::NativeResourceRegistration {
-    rustler::__private::inventory::iter::<NativeResourceDeclaration>
+fn automatic_registration(name: &str) -> dreamvm_resources::NativeResourceRegistration {
+    inventory::iter::<NativeResourceDeclaration>
         .into_iter()
         .find(|declaration| {
             declaration.module == __DREAM_RUSTLER_MODULE
@@ -168,9 +168,9 @@ impl rustler::__private::bif_traits::NifExternalTermDecoder for TestExternalTerm
 struct TestReferenceMint;
 
 impl rustler::__private::bif_traits::NifReferenceMint for TestReferenceMint {
-    fn make_ref(&mut self) -> rustler::__private::symbols::Ref {
-        rustler::__private::symbols::Ref::new(
-            rustler::__private::symbols::Atom::known("resource-callbacks@localhost"),
+    fn make_ref(&mut self) -> erly_symbols::Ref {
+        erly_symbols::Ref::new(
+            erly_symbols::Atom::known("resource-callbacks@localhost"),
             0,
             &[1, 0, 0],
         )

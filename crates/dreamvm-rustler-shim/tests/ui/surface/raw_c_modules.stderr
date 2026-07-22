@@ -1,0 +1,8 @@
+error[E0432]: unresolved imports `rustler::codegen_runtime`, `rustler::sys`, `rustler::wrapper`
+ --> tests/ui/surface/raw_c_modules.rs:1:15
+  |
+1 | use rustler::{codegen_runtime, sys, wrapper};
+  |               ^^^^^^^^^^^^^^^  ^^^  ^^^^^^^ no `wrapper` in the root
+  |               |                |
+  |               |                no `sys` in the root
+  |               no `codegen_runtime` in the root

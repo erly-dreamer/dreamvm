@@ -33,12 +33,15 @@ Two crates, one substrate:
   tagged enums, and untagged newtype enums. ADR 0003 keeps `#[bif]` as *the*
   BIF surface -- these macros are a pre-processor emitting ordinary `#[bif]`
   and codec impls, wearing Rustler's names.
-- `rustler` (this facade): re-exports the macros, the codec types, and a hidden
-  `__private` module of runtime re-exports that `#[bif]`'s facade rewrite routes
-  generated paths through (a Rustler crate depends only on `rustler`, never on
-  `dreamvm-native`). It depends on `dreamvm-code-server` so `init!` can register
-  the module-keyed interception; a rustler crate reaches that registry only
-  through this shim.
+- `rustler` (this facade): re-exports the macros and codec types. Its hidden
+  `__private` module contains a purpose-built generated-code ABI rather than
+  whole DREAM crates: the registration rows, raw dispatch signatures,
+  dirty-worker helpers, and load descriptors emitted by the compatibility
+  macros. A Rustler crate depends only on `rustler`, never on
+  `dreamvm-native`. The necessary raw `Term` and `EnvOps` types remain in that
+  doc-hidden ABI because external inventory callbacks must have DREAM's exact
+  function-pointer signatures; unrelated term/resource constructors, code
+  server handles, and environment capability types are not re-exported.
 
 `init!` accepts Rustler 0.37.4's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.
@@ -405,5 +408,10 @@ declined, not detached terms as a concept. Retrofitting DREAM cooperative
 cancellation into an unmodified dirty body is likewise a non-goal; the shim
 preserves stock run-to-completion behavior. These surfaces must fail at compile
 time with migration guidance rather than disappear or misbehave silently.
+Compile-fail facade tests pin `OwnedEnv`/`SavedTerm`, the worker-spawn family,
+raw C modules, unfinished resource monitor/binary methods, and unrelated
+`__private` implementation types as absent. The external-consumer check also
+asks Cargo to resolve the declined `allocator` feature and requires that
+resolution to fail.
 The detailed boundary and certification matrix lives in
 [`18-rustler-shim-roadmap.md`](../rust-interop/18-rustler-shim-roadmap.md).

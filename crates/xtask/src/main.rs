@@ -802,6 +802,30 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         .workspace_root
         .join("tests/external-consumers/Cargo.toml");
 
+    let declined_allocator_manifest = root
+        .workspace_root
+        .join("tests/external-consumers/rustler-allocator-declined/Cargo.toml");
+    match MetadataCommand::new()
+        .manifest_path(&declined_allocator_manifest)
+        .exec()
+    {
+        Ok(_) => {
+            return Err(
+                "Rustler's permanently declined allocator feature unexpectedly resolved".to_owned(),
+            );
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if !message.contains("feature `allocator`")
+                || !message.contains("does not have that feature")
+            {
+                return Err(format!(
+                    "Rustler allocator rejection did not identify the declined feature: {error}"
+                ));
+            }
+        }
+    }
+
     let fixture = MetadataCommand::new()
         .manifest_path(&manifest)
         .no_deps()

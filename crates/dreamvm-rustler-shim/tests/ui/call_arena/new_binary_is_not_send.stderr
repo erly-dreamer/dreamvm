@@ -5,8 +5,8 @@ error[E0277]: `(dyn rustler::TimesliceCapability + 'static)` cannot be shared be
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::TimesliceCapability + 'static)` cannot be shared between threads safely
   |
   = help: the trait `Sync` is not implemented for `(dyn rustler::TimesliceCapability + 'static)`
-  = note: required for `&'static (dyn rustler::TimesliceCapability + 'static)` to implement `std::marker::Send`
-note: required because it appears within the type `rustler::Env<'static>`
+  = note: required for `&'static (dyn rustler::TimesliceCapability + 'static)` to implement `Send`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -28,10 +28,10 @@ error[E0277]: `*mut &'static u8` cannot be sent between threads safely
 5 |     assert_send::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `*mut &'static u8` cannot be sent between threads safely
   |
-  = help: within `NewBinary<'static>`, the trait `std::marker::Send` is not implemented for `*mut &'static u8`
+  = help: within `NewBinary<'static>`, the trait `Send` is not implemented for `*mut &'static u8`
 note: required because it appears within the type `PhantomData<*mut &'static u8>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -54,10 +54,10 @@ error[E0277]: `(dyn rustler::RegistrationCapability + 'static)` cannot be shared
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::RegistrationCapability + 'static)` cannot be shared between threads safely
   |
   = help: the trait `Sync` is not implemented for `(dyn rustler::RegistrationCapability + 'static)`
-  = note: required for `&'static (dyn rustler::RegistrationCapability + 'static)` to implement `std::marker::Send`
+  = note: required for `&'static (dyn rustler::RegistrationCapability + 'static)` to implement `Send`
 note: required because it appears within the type `Option<&'static (dyn rustler::RegistrationCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -80,10 +80,10 @@ error[E0277]: `(dyn rustler::ReferenceCapability + 'static)` cannot be shared be
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::ReferenceCapability + 'static)` cannot be shared between threads safely
   |
   = help: the trait `Sync` is not implemented for `(dyn rustler::ReferenceCapability + 'static)`
-  = note: required for `&'static (dyn rustler::ReferenceCapability + 'static)` to implement `std::marker::Send`
+  = note: required for `&'static (dyn rustler::ReferenceCapability + 'static)` to implement `Send`
 note: required because it appears within the type `Option<&'static (dyn rustler::ReferenceCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -106,10 +106,10 @@ error[E0277]: `(dyn rustler::ProcessCapability + 'static)` cannot be shared betw
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(dyn rustler::ProcessCapability + 'static)` cannot be shared between threads safely
   |
   = help: the trait `Sync` is not implemented for `(dyn rustler::ProcessCapability + 'static)`
-  = note: required for `&'static (dyn rustler::ProcessCapability + 'static)` to implement `std::marker::Send`
+  = note: required for `&'static (dyn rustler::ProcessCapability + 'static)` to implement `Send`
 note: required because it appears within the type `Option<&'static (dyn rustler::ProcessCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -131,17 +131,17 @@ error[E0277]: `Rc<()>` cannot be sent between threads safely
 5 |     assert_send::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<()>` cannot be sent between threads safely
   |
-  = help: within `NewBinary<'static>`, the trait `std::marker::Send` is not implemented for `Rc<()>`
+  = help: within `NewBinary<'static>`, the trait `Send` is not implemented for `Rc<()>`
 note: required because it appears within the type `PhantomData<Rc<()>>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -163,22 +163,22 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
 5 |     assert_send::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<usize>` cannot be shared between threads safely
   |
-  = help: within `rustler::call_arena::StableRootArena<term::term::Term>`, the trait `Sync` is not implemented for `Cell<usize>`
+  = help: within `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`, the trait `Sync` is not implemented for `Cell<usize>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required for `&'static rustler::call_arena::StableRootArena<term::term::Term>` to implement `std::marker::Send`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required for `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>` to implement `Send`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -200,22 +200,22 @@ error[E0277]: `Cell<bool>` cannot be shared between threads safely
 5 |     assert_send::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<bool>` cannot be shared between threads safely
   |
-  = help: within `rustler::call_arena::StableRootArena<term::term::Term>`, the trait `Sync` is not implemented for `Cell<bool>`
+  = help: within `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`, the trait `Sync` is not implemented for `Cell<bool>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicBool` instead
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required for `&'static rustler::call_arena::StableRootArena<term::term::Term>` to implement `std::marker::Send`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required for `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>` to implement `Send`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -237,23 +237,23 @@ error[E0277]: `Rc<()>` cannot be shared between threads safely
 5 |     assert_send::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<()>` cannot be shared between threads safely
   |
-  = help: within `rustler::call_arena::StableRootArena<term::term::Term>`, the trait `Sync` is not implemented for `Rc<()>`
+  = help: within `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`, the trait `Sync` is not implemented for `Rc<()>`
 note: required because it appears within the type `PhantomData<Rc<()>>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required for `&'static rustler::call_arena::StableRootArena<term::term::Term>` to implement `std::marker::Send`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required for `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>` to implement `Send`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -277,7 +277,7 @@ error[E0277]: `(dyn rustler::TimesliceCapability + 'static)` cannot be shared be
   |
   = help: within `NewBinary<'static>`, the trait `Sync` is not implemented for `(dyn rustler::TimesliceCapability + 'static)`
   = note: required because it appears within the type `&'static (dyn rustler::TimesliceCapability + 'static)`
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -302,7 +302,7 @@ error[E0277]: `*mut &'static u8` cannot be shared between threads safely
   = help: within `NewBinary<'static>`, the trait `Sync` is not implemented for `*mut &'static u8`
 note: required because it appears within the type `PhantomData<*mut &'static u8>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -328,7 +328,7 @@ error[E0277]: `(dyn rustler::RegistrationCapability + 'static)` cannot be shared
   = note: required because it appears within the type `&'static (dyn rustler::RegistrationCapability + 'static)`
 note: required because it appears within the type `Option<&'static (dyn rustler::RegistrationCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -354,7 +354,7 @@ error[E0277]: `(dyn rustler::ReferenceCapability + 'static)` cannot be shared be
   = note: required because it appears within the type `&'static (dyn rustler::ReferenceCapability + 'static)`
 note: required because it appears within the type `Option<&'static (dyn rustler::ReferenceCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -380,7 +380,7 @@ error[E0277]: `(dyn rustler::ProcessCapability + 'static)` cannot be shared betw
   = note: required because it appears within the type `&'static (dyn rustler::ProcessCapability + 'static)`
 note: required because it appears within the type `Option<&'static (dyn rustler::ProcessCapability + 'static)>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -405,14 +405,14 @@ error[E0277]: `Rc<()>` cannot be shared between threads safely
   = help: within `NewBinary<'static>`, the trait `Sync` is not implemented for `Rc<()>`
 note: required because it appears within the type `PhantomData<Rc<()>>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -436,20 +436,20 @@ error[E0277]: `Cell<usize>` cannot be shared between threads safely
   |
   = help: within `NewBinary<'static>`, the trait `Sync` is not implemented for `Cell<usize>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<term::term::Term>`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -473,20 +473,20 @@ error[E0277]: `Cell<bool>` cannot be shared between threads safely
   |
   = help: within `NewBinary<'static>`, the trait `Sync` is not implemented for `Cell<bool>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicBool` instead
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<term::term::Term>`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {
@@ -508,35 +508,35 @@ error[E0277]: `Rc<()>` cannot be sent between threads safely
 6 |     assert_sync::<rustler::NewBinary<'static>>();
   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<()>` cannot be sent between threads safely
   |
-  = help: within `term::term::Term`, the trait `std::marker::Send` is not implemented for `Rc<()>`
+  = help: within `dreamvm_term::term::Term`, the trait `Send` is not implemented for `Rc<()>`
 note: required because it appears within the type `PhantomData<Rc<()>>`
  --> $RUST/core/src/marker.rs
-note: required because it appears within the type `term::term::Term`
+note: required because it appears within the type `dreamvm_term::term::Term`
  --> $WORKSPACE/crates/dreamvm-term/src/term.rs
   |
   | pub struct Term(u64, PhantomData<Rc<()>>);
   |            ^^^^
-  = note: required for `OnceLock<term::term::Term>` to implement `Sync`
-  = note: required because it appears within the type `[OnceLock<term::term::Term>; 8]`
-note: required because it appears within the type `rustler::call_arena::Chunk<term::term::Term>`
+  = note: required for `OnceLock<dreamvm_term::term::Term>` to implement `Sync`
+  = note: required because it appears within the type `[OnceLock<dreamvm_term::term::Term>; 8]`
+note: required because it appears within the type `rustler::call_arena::Chunk<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct Chunk<T> {
   |        ^^^^^
-note: required because it appears within the type `rustler::call_arena::StableRootArena<term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | struct StableRootArena<T> {
   |        ^^^^^^^^^^^^^^^
-  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<term::term::Term>`
-note: required because it appears within the type `rustler::call_arena::CallScope<'static, term::term::Term>`
+  = note: required because it appears within the type `&'static rustler::call_arena::StableRootArena<dreamvm_term::term::Term>`
+note: required because it appears within the type `rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>`
  --> src/call_arena.rs
   |
   | pub(crate) struct CallScope<'call, T> {
   |                   ^^^^^^^^^
-note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, term::term::Term>>`
+note: required because it appears within the type `Option<rustler::call_arena::CallScope<'static, dreamvm_term::term::Term>>`
  --> $RUST/core/src/option.rs
-note: required because it appears within the type `rustler::Env<'static>`
+note: required because it appears within the type `Env<'static>`
  --> src/lib.rs
   |
   | pub struct Env<'call> {

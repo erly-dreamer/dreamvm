@@ -11,3 +11,4 @@ members = [
     "rustler-feature-default",
     "rustler-feature-requester",
 ]
+exclude = ["rustler-allocator-declined"]
