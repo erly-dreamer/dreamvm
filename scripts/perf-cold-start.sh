@@ -16,6 +16,7 @@
 #   OTP_ZIP_POLICY=boot-beams-stored scripts/perf-cold-start.sh
 #   FULL_EVIDENCE=1 scripts/perf-cold-start.sh
 #   REQUIRE_CLEAN=1 scripts/perf-cold-start.sh
+#   PRODUCTION_DEFAULT_SPOT=1 scripts/perf-cold-start.sh
 #   REPORT_OUT=/path/to/report.json scripts/perf-cold-start.sh
 #
 # `REPORT_OUT` is optional. The canonical JSON report is always printed and
@@ -23,6 +24,9 @@
 # provenance. This rig needs Criterion and the pinned language toolchain, but
 # it does not need perf-event privileges unless `FULL_EVIDENCE=1` requests the
 # paired instructions, cycles, task-clock, page-fault, and peak-RSS evidence.
+# `PRODUCTION_DEFAULT_SPOT=1` is a separate compact mode: it requires the
+# ordinary selector-free default, ten repetitions, and production-only full
+# evidence. It never activates the carried BootImage or runs the prior A/B.
 
 set -uo pipefail
 
@@ -34,8 +38,22 @@ REPORT_OUT="${REPORT_OUT:-}"
 OTP_ZIP_POLICY="${OTP_ZIP_POLICY:-boot-beams-stored}"
 FULL_EVIDENCE="${FULL_EVIDENCE:-0}"
 REQUIRE_CLEAN="${REQUIRE_CLEAN:-0}"
+PRODUCTION_DEFAULT_SPOT="${PRODUCTION_DEFAULT_SPOT:-0}"
 
 fail() { echo "perf-cold-start: $*" >&2; exit 1; }
+
+case "$PRODUCTION_DEFAULT_SPOT" in
+  0) ;;
+  1)
+    exec env -u DREAM_EMBED_OTP_ROOT \
+      -u DREAM_EMBED_OTP_ARCHIVE \
+      -u DREAM_EMBED_OTP_BOOT_IMAGE \
+      -u DREAM_EMBED_OTP_ZIP_POLICY \
+      -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
+      "$SCRIPT_DIR/perf-cold-start-default-spot.sh"
+    ;;
+  *) fail "PRODUCTION_DEFAULT_SPOT must be 0 or 1" ;;
+esac
 
 command -v mise >/dev/null 2>&1 || fail "mise not found on PATH"
 command -v cargo >/dev/null 2>&1 || fail "cargo not found"

@@ -79,6 +79,33 @@ cargo bench -p dreamvm-cli --bench embedded_cold_start \
 Set `DREAM_EMBED_OTP_ZIP_POLICY=deflated` explicitly to reproduce the compact
 all-Deflated comparison subject.
 
+After adoption, a final-default spot check does not need to repeat that A/B or
+activate the dormant image. The narrow canonical mode removes every embedded
+OTP source, archive, image, policy, and activation override from its environment,
+then supplies only the pinned `DREAM_OTP_ROOT`. It filters Criterion to the
+production image-detached integrated row and records ten production process
+starts plus counters, faults, RSS, archive/executable hashes, and admission
+provenance:
+
+```console
+taskset -c 0-7 env \
+  -u DREAM_EMBED_OTP_ROOT \
+  -u DREAM_EMBED_OTP_ARCHIVE \
+  -u DREAM_EMBED_OTP_BOOT_IMAGE \
+  -u DREAM_EMBED_OTP_ZIP_POLICY \
+  -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
+  PRODUCTION_DEFAULT_SPOT=1 \
+  REPORT_OUT=/path/to/production-default-spot.json \
+  scripts/perf-cold-start.sh
+```
+
+This mode requires a clean worktree and exactly ten repetitions. Its separate
+compact schema requires selector absence, the classified 202 Stored / 1326
+Deflated archive, `NotConsidered` production admissions, one integrated row,
+one sequential process population, production-only full evidence, and an
+unchanged executable hash and size after measurement. It does not run the
+historical `<100 ms` row, so its result cannot close that bar.
+
 It uses the public `compiled_runtime_bundle`, `RuntimeBundle` attachment,
 `ApplicationBundle`, `VmConfig`, and `Vm::start_blocking` APIs. It does not
 reach into the CLI's private archive module or duplicate the runtime packer.

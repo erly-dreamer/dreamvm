@@ -35,7 +35,6 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use dreamvm_boot_image::{BootImage, DecodeLimits};
 use dreamvm_cli::{ApplicationBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_native::embed::{Vm, VmConfig};
 use dreamvm_test_toolchain::OtpInstallation;
@@ -86,24 +85,15 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         .expect("the selected OTP root must contain application ebin directories");
     let otp_lib = otp.root().join("lib");
 
-    // Validate both the production default and the explicit historical
-    // counterfactual before Criterion starts so a bad build fails as a
-    // prerequisite rather than becoming a timing sample.
+    // Validate the production default before Criterion starts. The enabled
+    // comparison stays inside its benchmark closures so a filtered production
+    // row cannot construct or attach the dormant image.
     let production = embedded_otp_bundle_without_image();
     assert!(
         !production.has_otp_boot_image(),
         "the production bundle must leave the compiled image detached"
     );
-    let archive = embedded_otp_bundle();
-    assert!(
-        archive.has_otp_boot_image(),
-        "the enabled counterfactual must carry the compiled image"
-    );
-    assert!(
-        !embedded_otp_bundle_without_image().has_otp_boot_image(),
-        "the production row must use only the raw archive"
-    );
-    let otp_archive = archive
+    let otp_archive = production
         .otp_archive()
         .expect("the OTP profile must contain an OTP archive");
     let Some(source) = option_env!("DREAM_EMBED_OTP_ZIP_SOURCE") else {
@@ -136,8 +126,10 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         "DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES",
         option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES"),
     );
-    let boot_image = BootImage::decode(EMBEDDED_OTP_BOOT_IMAGE.to_vec(), DecodeLimits::default())
-        .expect("the benchmark's embedded boot image must decode");
+    let boot_image_modules = build_stat(
+        "DREAM_EMBED_OTP_BOOT_IMAGE_MODULES",
+        option_env!("DREAM_EMBED_OTP_BOOT_IMAGE_MODULES"),
+    );
     let boot_image_sha256 = format!("{:x}", Sha256::digest(EMBEDDED_OTP_BOOT_IMAGE));
     eprintln!(
         "DREAM_COLD_START_PROVENANCE {{\"kind\":\"embedded_otp\",\
@@ -153,7 +145,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         otp_archive.lib_ebin_dirs().len(),
         boot_image_sha256,
         EMBEDDED_OTP_BOOT_IMAGE.len(),
-        boot_image.modules().count(),
+        boot_image_modules,
         source,
         policy,
         stored_entries,
@@ -193,7 +185,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 
     group.bench_function("embedded_otp_boot_to_ready_image_disabled", |b| {
         b.iter_batched(
-            || VmConfig::new().runtime_bundle(embedded_otp_bundle_without_image()),
+            || VmConfig::new().runtime_bundle(production.clone()),
             |config| Vm::start_blocking(config).expect("raw embedded OTP must boot to ready"),
             BatchSize::PerIteration,
         );

@@ -202,6 +202,13 @@ fn finalize_embedded_otp_boot_image() {
             panic!("dreamvm-cli: failed to produce OTP boot image: {error}")
         })
     };
+    let module_count = build_support::select_otp_boot_image_source(&archive)
+        .unwrap_or_else(|error| {
+            panic!("dreamvm-cli: failed to count OTP boot image modules: {error}")
+        })
+        .modules
+        .len();
+    println!("cargo:rustc-env=DREAM_EMBED_OTP_BOOT_IMAGE_MODULES={module_count}");
     let image_path = out_dir.join(OTP_BOOT_IMAGE_NAME);
     write_if_changed(&image_path, &image);
     emit_size_note("embedded-boot-image", &image_path);

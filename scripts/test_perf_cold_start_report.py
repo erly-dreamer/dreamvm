@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import sys
+import hashlib
+import json
+import tempfile
 import unittest
 from io import StringIO
 from pathlib import Path
@@ -15,9 +18,15 @@ from perf_cold_start_report import (  # noqa: E402
     ReportError,
     add_boot_diagnostics,
     add_full_evidence,
+    add_spot_diagnostic,
+    add_spot_binary_verification,
+    add_spot_full_evidence,
+    add_spot_wall,
     add_wall_observations,
     build_report,
+    build_spot_report,
     decode_report,
+    decode_spot_report,
     encode_report,
     parse_boot_diagnostics,
     parse_criterion_estimates,
@@ -28,6 +37,7 @@ from perf_cold_start_report import (  # noqa: E402
 )
 
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures/cold-start-production-default-spot"
 ROWS = [
     "cold_start/scheduler_init",
     "cold_start/kernel_boot_to_ready",
@@ -241,6 +251,177 @@ class ReportTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReportError, "boot_image.modules"):
             build_report([output], [ROWS[0]], subject())
+
+
+class ProductionDefaultSpotTests(unittest.TestCase):
+    def fixture(self, name: str) -> str:
+        return (FIXTURES / name).read_text(encoding="utf-8")
+
+    def base(self) -> dict[str, object]:
+        return build_spot_report(
+            [self.fixture("criterion.txt")],
+            __import__("json").loads(self.fixture("subject.json")),
+        )
+
+    def complete(self) -> dict[str, object]:
+        report = add_spot_diagnostic(self.base(), self.fixture("diagnostic.jsonl"))
+        report = add_spot_wall(
+            report, parse_wall_observations_tsv(self.fixture("wall.tsv"))
+        )
+        report = add_spot_full_evidence(
+            report, self.fixture("perf.csv"), self.fixture("resources.json")
+        )
+        subject_payload = report["provenance"]["subject"]
+        report["post_measurement_binary"] = {
+            "path": subject_payload["dream_binary"],
+            "sha256": subject_payload["dream_binary_sha256"],
+            "bytes": subject_payload["dream_binary_bytes"],
+        }
+        return report
+
+    def test_complete_fixture_pins_the_narrow_production_shape(self) -> None:
+        report = self.complete()
+        self.assertEqual(decode_spot_report(encode_report(report), complete=True), report)
+        self.assertEqual(
+            set(report["rows_ms"]),
+            {"cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"},
+        )
+        self.assertEqual(
+            report["provenance"]["subject"]["scrubbed_environment"],
+            {
+                "DREAM_EMBED_OTP_ROOT": None,
+                "DREAM_EMBED_OTP_ARCHIVE": None,
+                "DREAM_EMBED_OTP_BOOT_IMAGE": None,
+                "DREAM_EMBED_OTP_ZIP_POLICY": None,
+                "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE": None,
+            },
+        )
+        self.assertIsNone(report["provenance"]["subject"]["otp_zip_selector"])
+        self.assertEqual(
+            report["production_diagnostic"]["admission_counts"],
+            {"accepted": 0, "raw_fallback": 0, "not_considered": 1},
+        )
+        self.assertEqual(len(report["production_wall"]["observations"]), 10)
+        self.assertEqual(
+            [item["repetition"] for item in report["production_wall"]["observations"]],
+            list(range(1, 11)),
+        )
+        self.assertEqual(set(report["production_full_evidence"]), {"perf", "resources"})
+        self.assertNotIn("boot_image_diagnostics", report)
+        self.assertNotIn("enabled", report["production_full_evidence"])
+
+    def test_selector_or_enabled_execution_cannot_enter_spot_provenance(self) -> None:
+        subject_payload = __import__("json").loads(self.fixture("subject.json"))
+        subject_payload["otp_zip_selector"] = "boot-beams-stored"
+        with self.assertRaisesRegex(ReportError, "absent OTP ZIP selector"):
+            build_spot_report([self.fixture("criterion.txt")], subject_payload)
+
+        with self.assertRaisesRegex(ReportError, "accepted image modules"):
+            add_spot_diagnostic(
+                self.base(),
+                self.fixture("diagnostic.jsonl").replace(
+                    '"admission":"not_considered"', '"admission":"accepted"'
+                ).replace(
+                    '{"target":"dreamvm_code_server::load","fields":{"message":"load","module":"erl_eval","parse_us":10,"lower_us":20}}\n',
+                    "",
+                ),
+            )
+
+    def test_spot_requires_ten_ordered_samples_and_full_evidence(self) -> None:
+        observations = parse_wall_observations_tsv(self.fixture("wall.tsv"))
+        with self.assertRaisesRegex(ReportError, "ten wall observations"):
+            add_spot_wall(self.base(), observations[:-1])
+        observations[1]["repetition"] = 3
+        with self.assertRaisesRegex(ReportError, "out of order"):
+            add_spot_wall(self.base(), observations)
+
+        incomplete = add_spot_wall(
+            add_spot_diagnostic(self.base(), self.fixture("diagnostic.jsonl")),
+            parse_wall_observations_tsv(self.fixture("wall.tsv")),
+        )
+        with self.assertRaisesRegex(ReportError, "production_full_evidence"):
+            decode_spot_report(encode_report(incomplete), complete=True)
+
+    def test_complete_spot_schema_rejects_tampered_shapes_and_values(self) -> None:
+        report = self.complete()
+        report["unexpected"] = True
+        with self.assertRaisesRegex(ReportError, "top-level shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        del report["provenance"]
+        with self.assertRaisesRegex(ReportError, "top-level shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        del report["provenance"]["subject"]["otp_pin"]
+        with self.assertRaisesRegex(ReportError, "subject.*invalid shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        del report["provenance"]["embedded_archive"]["ebin_dirs"]
+        with self.assertRaisesRegex(ReportError, "archive.*invalid shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        report["production_diagnostic"] = {
+            "admission_counts": {"accepted": 0, "raw_fallback": 0, "not_considered": 1}
+        }
+        with self.assertRaisesRegex(ReportError, "diagnostic.*invalid shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        report["production_full_evidence"]["perf"]["instructions"] = "many"
+        with self.assertRaisesRegex(ReportError, "finite non-negative"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        del report["production_full_evidence"]["resources"]["max_rss_kb"]
+        with self.assertRaisesRegex(ReportError, "resources.*invalid shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        report["post_measurement_binary"]["sha256"] = "d" * 64
+        with self.assertRaisesRegex(ReportError, "changed during measurement"):
+            decode_spot_report(encode_report(report), complete=True)
+
+    def test_post_measurement_binary_is_rehashed_and_restatted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "dreamvm"
+            binary.write_bytes(b"first binary")
+            subject_payload = json.loads(self.fixture("subject.json"))
+            subject_payload["dream_binary"] = str(binary.resolve())
+            subject_payload["dream_binary_sha256"] = hashlib.sha256(
+                binary.read_bytes()
+            ).hexdigest()
+            subject_payload["dream_binary_bytes"] = binary.stat().st_size
+            report = build_spot_report(
+                [self.fixture("criterion.txt")], subject_payload
+            )
+            report = add_spot_diagnostic(report, self.fixture("diagnostic.jsonl"))
+            report = add_spot_wall(
+                report, parse_wall_observations_tsv(self.fixture("wall.tsv"))
+            )
+            report = add_spot_full_evidence(
+                report, self.fixture("perf.csv"), self.fixture("resources.json")
+            )
+            verified = add_spot_binary_verification(report, binary)
+            decode_spot_report(encode_report(verified), complete=True)
+
+            binary.write_bytes(b"changed binary")
+            with self.assertRaisesRegex(ReportError, "changed during measurement"):
+                add_spot_binary_verification(report, binary)
+
+    def test_historical_and_spot_schemas_remain_distinct(self) -> None:
+        with self.assertRaisesRegex(ReportError, "schema version 4"):
+            decode_report(encode_report(self.base()))
+        historical = build_report(
+            [row(ROWS[0], "1", "2", "3", "ms") + provenance()],
+            [ROWS[0]],
+            subject(),
+        )
+        with self.assertRaisesRegex(ReportError, "top-level shape"):
+            decode_spot_report(encode_report(historical))
 
 
 def trace_event(target: str, **fields: object) -> str:
