@@ -27,9 +27,12 @@ the hidden `DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1` stock-CLI seam opts into
 activation only for tests and measurement. Shared per-module admission timing
 supports that comparison. The
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md) records
-the decision evidence. Remaining work is dormant producer/carriage cleanup, a
-final-default spot measurement, and the historical `<100 ms` gap -- not archive
-adoption or automatic-image removal.
+the decision evidence. The
+[production-default spot](../perf/runs/production-default-cold-start-spot-2026-07-22.md)
+then confirms selector-free Stored classification and detached-image
+admissions. Remaining work is dormant producer/carriage cleanup and the
+historical `<100 ms` gap -- not archive adoption, automatic-image removal, or
+another policy A/B.
 
 ### B0 — trustworthy startup evidence
 
@@ -163,9 +166,13 @@ adoption or automatic-image removal.
 - [ ] Retire the now-dormant BootImage producer and generated-project carriage,
   or redesign them behind new evidence. This is an artifact-size and build-time
   cleanup, not remaining boot-path activation work.
-- [ ] Record a final-default quiet-host spot measurement from an ordinary
+- [x] Record a final-default quiet-host spot measurement from an ordinary
   selector-free build, confirming the Stored archive classification and
   production image-detached admissions without reopening the completed A/B.
+  The retained spot measured 113.49 ms at the integrated boundary and a
+  415.434 ms production-process median; it classified 202 Stored / 1,326
+  Deflated entries and recorded zero accepted, zero raw-fallback, and 74
+  not-considered image admissions.
 - [ ] Bring the historical synthetic kernel row below its `<100 ms` bar. The
   quiet-host closeout measured 105.69-106.04 ms; this row is not interchangeable
   with the integrated archive decision boundary.

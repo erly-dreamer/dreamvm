@@ -51,6 +51,10 @@ medians, robust spread, and Criterion intervals. Its optional perf/resource
 aggregates corroborate attribution; they are not a substitute for the retained
 wall-clock noise evidence. The current quiet-host archive and image decision is
 [OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md).
+The subsequent
+[production-default spot](runs/production-default-cold-start-spot-2026-07-22.md)
+confirms the ordinary selector-free Stored archive and detached-image
+configuration without repeating the completed A/B.
 The [AOT/JIT code-generation comparison](experiments/aot-jit-codegen-comparison.md)
 records a bounded future use of deterministic AOT artifacts for offline
 inspection; AOT itself remains paused and unavailable.

@@ -92,6 +92,13 @@ figures above and are pending root-cause.
   [OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md)
   measured the historical synthetic kernel row at 105.69-106.04 ms, still above
   its `<100 ms` bar. The public integrated boundary is separate.
+- The follow-up
+  [selector-free production-default spot](runs/production-default-cold-start-spot-2026-07-22.md)
+  measured 113.49 ms at the integrated image-detached boundary and a 415.434 ms
+  production-process median. It confirmed 202 Stored / 1,326 Deflated entries,
+  no archive selector, and zero accepted, zero raw-fallback, and 74
+  not-considered image admissions. This spot did not run the historical row,
+  so that bar remains open.
 - Storing the exact 202 BEAM entries selected by OTP's no-dot boot script
   improved the primary embedded CLI median by 3.25% and integrated boot by
   8.00%, for a 2,028,592-byte larger archive. This bounded policy is now the

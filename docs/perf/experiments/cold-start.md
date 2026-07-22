@@ -27,6 +27,13 @@ peak RSS, so production bundles no longer attach it. Its deterministic producer
 and carriage remain dormant for internal comparison and later cleanup; it must
 not be extended or presented as an accelerator.
 
+The follow-up
+[production-default spot](../runs/production-default-cold-start-spot-2026-07-22.md)
+confirmed the ordinary selector-free build at 113.49 ms integrated and a
+415.434 ms production-process median. Its archive classified as 202 Stored /
+1,326 Deflated entries, the image remained detached, and all 74 admissions were
+not considered. It did not run the historical row, which remains open.
+
 The embedded-OTP central-directory re-parse that made archive boot much slower
 than disk is fixed. The maintained rig now keeps the historical bar boundary
 and adds matched disk/archive rows at the public `Vm::start_blocking` boundary,
