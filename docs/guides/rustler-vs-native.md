@@ -1,23 +1,34 @@
 # Choose Rustler or DREAM-native Rust
 
-Use DREAM-native APIs for new Rust code that is meant specifically for DREAM.
-Keep Rustler when you already have a Rustler crate, or when one Rust source tree
-must run on both stock BEAM and DREAM. Both paths expose ordinary BEAM
-`module:function/arity` calls; the choice is about Rust portability and which
-runtime capabilities the Rust code may use.
+If the Rust code only needs to run on DREAM, start with DREAM-native. Choose
+Rustler only when the same Rust source must also run on standard Erlang/OTP.
+The compatibility shim preserves that source portability, but exposes a
+narrower set of DREAM runtime features.
+
+Erlang, Elixir, or Gleam callers see ordinary module functions either way. The
+important difference is on the Rust side: DREAM-native types can distinguish
+temporary borrows from owned data, carry the identity of the VM they operate
+on, account for scheduler work, cooperate with cancellation, and grow into
+supervised processes. The shim preserves the supported Rustler 0.37.4
+programming model so one crate can run on both runtimes.
+
+Rustler calls Rust functions exposed to Erlang a NIF, or native implemented
+function. DREAM calls a function implemented directly by its runtime a BIF, or
+built-in function. You call both like any other module function.
 
 ## Decide in one minute
 
 | Your situation | Start with | Why |
 | --- | --- | --- |
-| New DREAM-specific function or resource | DREAM-native `#[bif]` | It uses DREAM's typed codec, explicit capabilities, reduction costs, cooperative dirty-work cancellation, and native process model. |
-| Existing high-level Rustler 0.37.4 crate | Rustler compatibility shim | Supported source can stay unchanged and keep a stock-BEAM oracle. |
-| One Rust source tree must target stock BEAM and DREAM | Rustler compatibility shim | Rustler is the portable authoring API; test the same calls on both runtimes. |
-| Existing Rustler code needs an unsupported shim API | DREAM-native port | Preserve the BEAM-facing module and term shapes, then express the work with DREAM's owned values and capabilities. |
-| Work owns state, waits repeatedly, receives messages, or needs supervision | DREAM-native process or typed service | A native function belongs to its BEAM caller. A process supplies the missing mailbox, lifecycle, backpressure, and supervision boundary. |
+| New DREAM-specific function or shared Rust state | DREAM-native `#[bif]` | It is the direct SDK path, with compiler-checked ownership and DREAM's scheduling and process APIs. |
+| Existing Rustler 0.37.4 crate must keep running on standard Erlang/OTP | Rustler compatibility shim | Supported source can stay unchanged. Run the same calls on Erlang/OTP and DREAM and compare their observable results. |
+| One Rust source tree must target Erlang/OTP and DREAM | Rustler compatibility shim | Source portability is the shim's specific advantage. Exercise the same public calls on both runtimes. |
+| Existing Rustler code no longer needs standard Erlang/OTP source portability | DREAM-native port | Keep the public API, then adopt DREAM's stronger native ownership and runtime contracts. |
+| Existing Rustler code needs an unsupported shim API | DREAM-native port | Preserve the public module and term shapes, then express the work with DREAM's owned values and checked VM operations. |
+| Work owns state, waits repeatedly, receives messages, or needs supervision | DREAM-native process or typed service | A native function runs as part of its caller. A process adds its own mailbox, lifetime, backpressure, and supervision. |
 | Raw C NIF or dynamic `.so` loading is required | Redesign or use a separate OS process | DREAM does not implement the general C NIF ABI or dynamically load NIF libraries. |
 
-Before choosing the shim, check the current
+Before choosing portability, check the current
 [supported Rustler boundary](../rust-interop/19-native-functions.md#know-the-current-rustler-limits).
 The compatibility target is Rustler 0.37.4, not every Rustler release or API.
 
@@ -61,9 +72,9 @@ fn checksum(binary: Binary<'_>) -> u64 {
 rustler::init!("Elixir.PortedNif.Native");
 ```
 
-Stock BEAM builds this crate with Rustler. A DREAM assembly manifest links the
-same crate with `rustler_shim = true`; DREAM patches its `rustler` dependency to
-the compatibility shim instead of loading the resulting `.so`.
+Standard Erlang/OTP builds this crate with Rustler. A DREAM assembly manifest
+links the same crate with `rustler_shim = true`; DREAM patches its `rustler`
+dependency to the compatibility shim instead of loading the resulting `.so`.
 
 Both are called the same way:
 
@@ -75,34 +86,145 @@ Run `just ported-nif` from the DREAM repository root to build the stock Rustler
 library, the unchanged shimmed source, and the hand-written DREAM-native port
 against one result corpus.
 
-## Compare the contracts
+## Why DREAM-native is the default
 
-A NIF is Rustler's native function. A BIF is a function implemented by the
-runtime. On DREAM, supported `#[rustler::nif]` functions are adapted onto the
-same linked `#[bif]` registration and dispatch substrate used by DREAM-native
-functions. That common substrate does not make their Rust APIs interchangeable.
+DREAM-native lets Rust code state which runtime powers it needs instead of
+receiving one general compatibility context.
+
+- **Temporary access and ownership are visible in the signature.** A Rust
+  borrow is temporary access checked by the compiler. Borrowed `&str`,
+  `&[u8]`, and `TermRef<'_>` are confined to one synchronous call. `String`,
+  `Bytes`, and `OwnedTerm` make an ownership crossing explicit. Dirty functions
+  accept only owned arguments. The codec derives preserve Rust types and report
+  conversion failures with a path into the input.
+- **Operations carry their VM or process identity.** DREAM calls such a checked
+  authority a capability. A native function asks for `&mut dyn EnvOps` only
+  when it needs short operations such as sending a message or starting a timer.
+  `Node`, `ProcessHandle`, `ResourceOwner`, reply capabilities, and native
+  process contexts retain the VM or process identity needed for their
+  operations. A raw `Pid` is only a BEAM process identity; routing it from host
+  Rust requires attaching a `Node` scope.
+- **Scheduler work is explicit and inspectable.** BEAM schedulers measure work
+  in reductions, a cooperative budget that gives other runnable processes a
+  turn. `#[bif]` accepts constant and input-length cost expressions, and
+  `EnvOps::charge` records additional body work. `dreamvm inspect native-costs`
+  reports the declarations linked into the executable. Accounting still does
+  not preempt Rust code, so normal bodies must remain bounded.
+- **Longer one-call work owns its inputs and can cooperate with cancellation.**
+  BEAM calls work moved off a normal scheduler thread *dirty* work. A native
+  dirty body receives a `CancelToken`; killing the waiting process flips the
+  token. The body must check it at bounded intervals because DREAM cannot
+  forcibly stop arbitrary Rust code. The bounded handoff raises `system_limit`
+  when saturated instead of creating unbounded worker threads.
+- **Work can grow into a real BEAM process.** A BEAM process is a lightweight
+  isolated task with its own mailbox. DREAM's async, thread, and fiber process
+  homes supply a pid, mailbox, lifecycle, and explicit VM-scoped context. Typed
+  services add request/reply contracts and backpressure; supervision supplies
+  a restart boundary. These are different runtime shapes, not features a
+  normal native call gains by waiting longer.
+- **The dependency surface matches the runtime.** `dreamvm-native` is the
+  supported application facade. New DREAM-only code does not need a Rustler API
+  compatibility layer, its temporary call storage, or upstream compatibility
+  types between the application and DREAM's runtime contracts.
+
+These properties make invalid ownership and VM-origin combinations harder to
+express. They do not make native Rust safe against arbitrary unsafe code or
+turn a VM into a security sandbox.
+
+## What Rustler uniquely preserves
+
+Choose the Rustler shim when the same Rust source must still compile with stock
+Rustler. That gives an existing crate two valuable things: source reuse and a
+standard Erlang/OTP result to compare with DREAM. A differential test runs the
+same public call on both runtimes and compares its observable result. Include
+arguments, return values, term shapes, errors, and load behavior that the
+application relies on.
+
+The price is a deliberately narrower DREAM contract. The shim implements the
+documented high-level Rustler 0.37.4 subset; it does not promise every upstream
+symbol or make a Rustler NIF into a DREAM-native process. If standard
+Erlang/OTP source portability is no longer required, keeping the compatibility
+layer usually gives away native ownership and lifecycle choices without buying
+anything in return.
+
+## Understand the guarantees and security boundary
+
+### What DREAM-native APIs can encode
+
+The native SDK uses Rust types and runtime checks together:
+
+- the borrow checker and `#[bif]` signature checks keep call-scoped values out
+  of dirty and owned boundaries;
+- VM-scoped handles reject use with an unrelated `Node` or VM, while raw
+  identity values such as `Pid` require an explicit routing scope;
+- `EnvOps` exposes a bounded set of non-suspending call effects rather than a
+  raw VM or NIF handle;
+- declared and body-charged reductions are attributed to the calling process
+  and can be audited after assembly;
+- dirty handoff is bounded, and native bodies receive a cooperative
+  cancellation signal; and
+- native processes and services represent mailboxes, waiting, backpressure,
+  shutdown, and supervision as lifecycle APIs instead of call conventions.
+
+An ordinary DREAM `Resource<T>` is shared Rust state, not a VM ownership
+capability. Rust may create it outside a VM and may share the same handle with
+more than one in-process VM. Its opaque BEAM resource term is local and cannot
+be serialized through ETF or Erlang distribution. Bind cleanup to a
+VM-and-process-scoped `ResourceOwner` when owner-down behavior is required.
+
+### What unchanged Rustler code does not gain
+
+The shim adapts supported Rustler calls onto DREAM's linked dispatch substrate,
+but it cannot infer stronger contracts that the source never expressed:
+
+- every shimmed function declares a fixed baseline cost of one reduction,
+  matching stock Rustler behavior; DREAM does not guess a native cost from the
+  body;
+- normal `consume_timeslice(env, percent)` adds a live charge and returns
+  whether the caller's budget is exhausted, but the Rustler body must act on
+  that advisory result; dirty calls observe the stock-compatible no-op;
+- an unchanged dirty Rustler body runs to completion and receives no native
+  `CancelToken`;
+- `Env<'call>`, terms, binaries, iterators, and borrows remain call-scoped
+  compatibility values, not general handles for later work; and
+- a NIF remains work owned by its caller. It does not gain a mailbox,
+  backpressure policy, independent lifecycle, or supervision boundary.
+
+The absence of `OwnedEnv`, arbitrary-thread send, worker-spawner patterns, raw
+C handles, the general C NIF ABI, and arbitrary dynamic `.so` loading reduces
+the compatibility and misuse surface. It does **not** sandbox the Rustler crate
+or its dependencies.
+
+### What neither path contains
+
+Both doors run trusted Rust and its Cargo dependency graph inside the VM's OS
+process. Supported unwind boundaries turn ordinary Rust panics into BEAM-visible
+failure. They cannot contain `abort`, undefined behavior, an unsafe or FFI
+fault, memory corruption, or a dependency that terminates the process.
+
+VM-scoped handles prevent accidental cross-VM operations; they are not tenant
+or crash isolation. Put native code in a separately managed OS process when a
+fault must not take down the VM or when hostile tenants require an isolation
+boundary.
+
+## Compare the remaining contracts
+
+On DREAM, supported `#[rustler::nif]` functions are adapted onto the same linked
+`#[bif]` registration and dispatch substrate used by DREAM-native functions.
+The interfaces below support the portability decision; they do not change it.
 
 | Concern | Rustler compatibility | DREAM-native |
 | --- | --- | --- |
-| Rust-source portability | The supported high-level Rustler 0.37.4 subset can compile against stock Rustler and DREAM's shim. Keep both runtime tests. | Targets DREAM. Prefer it when stock BEAM source portability is not a requirement. |
-| Function declaration | Keep `#[rustler::nif]` and `rustler::init!`. DREAM activates the linked registration when the wrapper calls `load_nif/2`. | Use `#[bif]` and optionally `bif_module!`. Link the crate as an ordinary native assembly entry. |
-| Codecs | Uses Rustler `Encoder` and `Decoder`, built-in codecs, supported derives, and normal-call Serde support. | Uses DREAM `Encode`, `Decode`, and `DecodeRef`, including derived application types and path-aware conversion errors. |
-| Terms and borrows | `Term<'call>`, `Binary<'call>`, `NewBinary`, map iterators, and resource borrows are call-scoped. Direct terms cannot cross calls or threads. | Typed values are preferred. Borrowed `&str`, `&[u8]`, and `TermRef<'_>` stay in a synchronous call; use `String`, `Bytes`, or `OwnedTerm` across suspension or ownership boundaries. Raw `Term` is an explicit escape hatch. |
-| Resources | Normal calls support registered `ResourceArc<T>` values, owned and borrowed decoding, stable identity, and plain Rust `Drop`. Environment-taking destructor callbacks, resource monitors, dirty resource values, and resource-backed binaries are not supported yet. | Use `#[resource]` and `Resource<T>` for VM-local opaque Rust state. Access is explicit through the resource API rather than Rustler callback conventions. |
-| Call environment | `Env<'call>` is a bounded compatibility capability. Its supported normal-call and load-callback operations are documented explicitly; it is not general `Env` or a raw NIF handle. | A BIF opts into `&mut dyn EnvOps` for short, non-suspending effects. Application code receives the trait object and does not construct or name the concrete VM context. |
-| Capabilities outside a call | Handleless `OwnedEnv`, arbitrary-thread send, and Rustler worker-spawner patterns are unavailable. A retained `LocalPid` remains bound to its originating VM. | `Node`, process handles, typed services, and async, thread, or fiber process contexts own explicit VM-scoped capabilities. Choose the context whose waiting and failure contract matches the work. |
-| Normal scheduling | A normal NIF runs on its BEAM caller's scheduler thread. It must remain short, bounded, and non-blocking. | A normal BIF has the same caller-owned scheduling rule. It must remain short, bounded, and non-blocking. |
-| Dirty scheduling | Supported scalar and owned signatures can keep `DirtyCpu` or `DirtyIo`. The unchanged Rustler body runs to completion; some term, error, atom, and resource shapes remain compile-time gated. | `schedule = "dirty_cpu"` or `"dirty_io"` moves owned arguments to bounded blocking work and supplies a `CancelToken`. Saturation raises `system_limit`. |
-| Async work and cancellation | Rustler does not make a normal NIF async. DREAM does not retrofit cancellation into an unchanged dirty body, and the declined `OwnedEnv` pattern is not an async substitute. | Dirty work checks `CancelToken` cooperatively. Long-lived async work usually belongs in an async native process or typed service; thread and fiber homes cover blocking or scheduler-coupled loops. |
-| Reductions | Shimmed functions keep the stock-compatible one-reduction descriptor baseline. `consume_timeslice` can charge a normal caller and asks the body to return soon; it is a dirty-call no-op. | `#[bif]` accepts constant or input-length cost expressions. `EnvOps::charge` supports explicit body accounting. `dreamvm inspect native-costs` reports linked declarations; there is no automatic calibration command. |
-| Errors and panics | Rustler codecs, `NifResult`, `Error`, `Return`, and panic conversion preserve the supported Rustler call contract. Keep stock-runtime tests for representation-sensitive behavior. | Decode failure raises `badarg`; return `Result<T, Exception>` for an intentional BEAM exception. An unwinding panic at the BIF boundary raises `rust_panic`. |
-| Hot code | The BEAM wrapper follows per-VM module-version `load_nif/2` lifecycle rules, including reload, unsupported upgrade, old-code, rollback, and purge behavior. The linked Rust implementation still changes only with a new executable. | BEAM modules can reload normally, but compiled-in Rust does not participate in BEAM hot code loading. Updating the Rust implementation requires a new executable. |
-| Multiple VMs | Registration and module-generation state are independent in each VM. Local pids and resources are checked against their originating VM. | `Vm`, `Node`, process handles, pids, and resources retain VM scope. Several VMs may share one host process, allocator, and linked native code; they are not hostile-tenant or crash isolation. |
-| Performance | On DREAM, the adapter reaches the shared native dispatch substrate but preserves Rustler's call arena and compatibility conversions where its API requires them. Do not infer a universal overhead from the attribute name. | Direct typed and borrowed codecs can avoid work when their ownership contract fits. Dirty handoff and process boundaries add different costs. Neither path is always faster; measure the real payload and concurrency. |
-| Trust boundary | The Rustler crate and its Cargo graph are trusted in-process code on DREAM. Unwinding panics are contained at supported boundaries, but unsafe code, FFI faults, aborts, and memory corruption can terminate the host. | The same trust rule applies. VM-scoped capabilities prevent accidental cross-VM use; they do not sandbox hostile native code. |
-| Testing | Best when one source tree is exercised on stock BEAM and DREAM. Compare public results, term shapes, errors, load lifecycle, and any representation-sensitive cases the application relies on. | Test through the public SDK and a real BEAM caller when behavior crosses the language boundary. Use focused codec tests for Rust types and integration tests for scheduler, lifecycle, and VM effects. |
-| Deployment | Stock BEAM deploys Rustler's native library in its usual application layout. DREAM instead links the same Rust source into the assembled executable; it never loads that `.so`. | `dreamvm build` links the crate and packages it with the BEAM application. The redistributed executable contains the native implementation; updating it means replacing the executable. |
-| API posture | Source compatibility is deliberately bounded and pinned. Use the documented subset rather than assuming an upstream symbol exists in the shim. | `dreamvm-native` is the application facade. It is pre-1.0 and DREAM-specific, and it is the intended path to DREAM's native SDK. |
+| Declaration and assembly | Keep `#[rustler::nif]` and `rustler::init!`; add `rustler_shim = true` to the DREAM assembly entry. The wrapper's direct `load_nif/2` call activates code already linked into the executable. | Use `#[bif]` and optionally `bif_module!`; link an ordinary native assembly entry. No NIF-loading wrapper is needed for a new module. |
+| Values | Uses supported Rustler `Encoder`, `Decoder`, derives, normal-call Serde, and call-scoped term and binary views. | Uses `Encode`, `Decode`, and `DecodeRef`, derived application types, path-aware errors, borrowed synchronous views, and explicit owned forms. Raw `Term` is an escape hatch. |
+| Resources | Normal calls support registered `ResourceArc<T>`, stable identity, and plain Rust `Drop`. Values are bound to their VM and module generation. Environment-taking destructors, monitors, dirty resource values, and resource-backed binaries remain unavailable. | `#[resource]` and `Resource<T>` expose a host allocation through a local opaque BEAM term. The Rust handle itself is not VM-bound; owner-down tracking uses `ResourceOwner`. |
+| Call effects | `Env<'call>` exposes the explicitly documented compatibility subset for normal calls and load callbacks. It is not a general environment or raw NIF handle. | A BIF opts into `&mut dyn EnvOps` for short, non-suspending effects; application code does not construct the concrete VM context. |
+| Normal scheduling | Runs on the caller's scheduler thread and must remain short, bounded, and non-blocking. `consume_timeslice` is cooperative body accounting, not preemption. | The same caller-owned rule applies. Cost expressions and `EnvOps::charge` make accounting explicit, but are not preemption. |
+| Dirty scheduling | Supported scalar and owned signatures can keep `DirtyCpu` or `DirtyIo`. The unchanged body runs to completion; unsupported term, atom, error, and resource shapes are compile-time gated. | `schedule = "dirty_cpu"` or `"dirty_io"` moves owned arguments to bounded blocking work and supplies `CancelToken`. Saturation raises `system_limit`. |
+| Errors | Supported codecs, `NifResult`, `Error`, `Return`, and panic conversion preserve the Rustler call contract. Keep stock tests for representation-sensitive behavior. | Decode failure raises `badarg`; `Result<T, Exception>` raises an intentional BEAM exception; an unwinding boundary panic raises `rust_panic`. |
+| Code lifecycle | The wrapper follows per-VM, per-module-version `load_nif/2` rules for reload, unsupported upgrade, old code, rollback, and purge. Linked Rust changes only with a new executable. | BEAM modules can reload, but compiled-in Rust does not participate in BEAM hot code loading. Rust changes require a new executable. |
+| Multiple VMs | Registration and module-generation state are independent per VM. Retained `LocalPid` and `ResourceArc` values reject another VM. | `Vm`, `Node`, `ProcessHandle`, and `ResourceOwner` carry scope. A raw `Pid` and ordinary `Resource<T>` do not. In-process VMs still share linked code and a crash boundary. |
+| Performance | The adapter reaches shared native dispatch but retains its call arena and compatibility conversions where required. Source portability can be worth that cost. | Direct borrowed and typed codecs can avoid work when their ownership contract fits. Dirty and process handoffs have their own costs. Measure the shipped payload and concurrency. |
 
 For detailed contracts, continue to:
 
@@ -126,7 +248,7 @@ On DREAM, both doors share these runtime foundations:
 - typed decode and encode around the Rust body;
 - scheduler dispatch, panic containment, and BEAM-visible failure delivery;
 - static inclusion in the assembled executable; and
-- the same VM-owned term, process, code-server, and resource foundations.
+- the same term, process, code-server, and resource foundations.
 
 Rustler names such as `Env<'call>`, `Term<'call>`, `ResourceArc<T>`,
 `NifResult`, `rustler::init!`, `consume_timeslice`, and
@@ -148,9 +270,10 @@ for a new direct DREAM-native module.
 ## Avoid the common wrong turns
 
 - Do not start new DREAM-only code on the compatibility shim solely because
-  `#[rustler::nif]` is familiar. The shim is for source portability.
+  `#[rustler::nif]` is familiar. The shim is for a concrete standard
+  Erlang/OTP source portability requirement.
 - Do not port an existing Rustler crate before checking the supported subset.
-  Keeping a working stock-BEAM oracle is valuable.
+  Comparing its observable results with standard Erlang/OTP is valuable.
 - Do not block in a normal BIF or NIF. Reduction accounting is not preemption,
   and an `Env` does not make waiting safe.
 - Do not use a dirty call as a long-lived service. Dirty work is one bounded
@@ -158,9 +281,10 @@ for a new direct DREAM-native module.
   process.
 - Do not move borrowed binaries, strings, terms, iterators, or resource borrows
   across a call, trap, or thread boundary. Decode or detach an owned value.
-- Do not treat a resource as a serializable Rust object. It is a VM-local
-  opaque handle, even when its reference-shaped term can be inspected or
-  encoded.
+- Do not treat a resource as a serializable Rust object. A native Rust
+  `Resource<T>` handle may be shared in-process, but its opaque BEAM term cannot
+  cross ETF or distribution. Rustler `ResourceArc<T>` additionally retains its
+  VM and module-generation provenance.
 - Do not assume a successful `load_nif/2` call means DREAM loaded a shared
   library. The shim activated code already linked into this executable.
 - Do not build a shim design around `OwnedEnv`, arbitrary-thread send, raw C
@@ -183,7 +307,7 @@ facade, `EnvOps`, dirty scheduling, and process homes are the supported choices.
 
 1. Freeze the BEAM-facing module, function names, arities, term shapes, and
    failure behavior in a shared corpus. Keep the stock Rustler result as the
-   oracle while porting.
+   reference result while porting.
 2. Replace `#[rustler::nif]` with `#[bif]`, and name the module once with
    `bif_module!`. Preserve the Rust body when its inputs and outputs map
    directly, as the `checksum` example does.
@@ -193,9 +317,10 @@ facade, `EnvOps`, dirty scheduling, and process homes are the supported choices.
 4. Replace call-scoped terms with typed values. Use `Term` only where the
    protocol is intentionally open, `TermRef<'_>` for a synchronous borrow, and
    `OwnedTerm` when the value crosses an ownership boundary.
-5. Replace `ResourceArc<T>` with `#[resource]` and `Resource<T>`. Preserve
-   VM-local identity and final-owner behavior in tests rather than matching a
-   Rust pointer or debug representation.
+5. Replace `ResourceArc<T>` with `#[resource]` and `Resource<T>`. Preserve the
+   BEAM-visible opaque identity and final-owner behavior in tests rather than
+   matching a Rust pointer or debug representation. Add `ResourceOwner` when
+   cleanup must remain bound to one VM process.
 6. Translate supported `Env` operations to the matching `EnvOps` capability.
    Redesign `OwnedEnv`, arbitrary-thread send, callbacks, or repeated waits as
    a native process or typed service.
@@ -215,8 +340,8 @@ without pretending every source line has a one-to-one translation.
 
 ## Migrate from DREAM-native to Rustler
 
-Move in this direction only when stock-BEAM source portability is a real
-requirement.
+Move in this direction only when standard Erlang/OTP source portability is a
+real requirement.
 
 1. Freeze the public BEAM API and build a stock/DREAM result corpus before
    changing the Rust boundary.

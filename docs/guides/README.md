@@ -29,14 +29,15 @@ adds the concepts and options needed to adapt it.
 
 ## Write BEAM-callable Rust
 
-- [Choose Rustler or DREAM-native](rustler-vs-native.md) when deciding between
-  portable Rustler source and DREAM's broader native SDK.
+- [Choose Rustler or DREAM-native](rustler-vs-native.md) before writing a native
+  function. DREAM-native is the default; use the shim when the same Rust source
+  must also run on standard Erlang/OTP.
 - [Choose a native-function authoring path](../rust-interop/19-native-functions.md)
   for DREAM-native Rust or an existing Rustler crate.
 - [Write a DREAM-native extension](../../examples/native-extension/) when you
   control the Rust source and want DREAM's native API.
 - [Check Rustler source compatibility](../../examples/ported-nif/) when you need
-  one supported Rust source tree to build for both stock BEAM and DREAM.
+  one supported Rust source tree to build for both Erlang/OTP and DREAM.
 - Use the [Rust interop cookbook](../rust-interop/cookbook.md) for focused
   process, messaging, and embedding recipes.
 

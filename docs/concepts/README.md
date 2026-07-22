@@ -29,8 +29,9 @@ task requires.
 
 ## Native code choices
 
-- [Rustler or DREAM-native?](../guides/rustler-vs-native.md) compares the two
-  authoring contracts and gives migration paths in both directions.
+- [Rustler or DREAM-native?](../guides/rustler-vs-native.md) explains why
+  DREAM-native is the default and when running one Rust source tree on both
+  standard Erlang/OTP and DREAM makes the compatibility shim worthwhile.
 - [Environment and suspension](../rust-interop/03-env-and-suspend.md) explains
   how a BEAM call gives Rust access to VM services and asynchronous work.
 - [Native functions from Rust or Rustler](../rust-interop/19-native-functions.md)

@@ -1,19 +1,21 @@
 # Write Rust functions that BEAM code can call
 
 You can expose Rust as ordinary `module:function/arity` calls in Erlang,
-Elixir, or Gleam. Choose one of two authoring doors:
+Elixir, or Gleam. Use DREAM-native for new DREAM-specific code. Choose Rustler
+compatibility when keeping the same Rust source runnable on standard
+Erlang/OTP is a concrete requirement.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
 | DREAM-native | You control the Rust source and want DREAM's typed codec, resources, call context, and scheduling choices | `dreamvm-native` |
-| Rustler compatibility | You already have a high-level Rustler 0.37.4 crate and its source stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
+| Rustler compatibility | A high-level Rustler 0.37.4 crate must keep the same source on standard Erlang/OTP and stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
 
 Both doors compile the Rust crate into the application executable. DREAM does
 not dynamically load its `.so`.
 
 If you are deciding between the doors rather than implementing one already,
 start with [Rustler or DREAM-native?](../guides/rustler-vs-native.md) for the
-one-minute recommendation, side-by-side contracts, and migration steps.
+one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
 ## Start with the checked examples
 
@@ -26,8 +28,8 @@ cargo xtask check-native-extension
 ```
 
 The [ported-NIF example](../../examples/ported-nif/) runs one checked Rustler
-source file on stock BEAM and through DREAM's compatibility shim, then compares
-both with a hand-written DREAM port:
+source file on standard Erlang/OTP and through DREAM's compatibility shim, then
+compares both with a hand-written DREAM port:
 
 ```console
 just ported-nif
@@ -843,7 +845,8 @@ formats. DREAM exact-tiebreaks its ordering where ERTS comparison considers,
 for example, integer `1` and float `1.0` tied, preserving Rust's `Eq`/`Ord`
 contract.
 
-The shim's Cargo package and stock oracle are pinned to Rustler 0.37.4.
+The shim's Cargo package and its standard Erlang/OTP comparison target are
+pinned to Rustler 0.37.4.
 `big_integer` gates both the optional dependency and `BigInt` exports;
 `default` and `nif_version_2_14` through `nif_version_2_17` preserve upstream's
 feature chain; and `serde` enables the high-level `rustler::serde` module and
