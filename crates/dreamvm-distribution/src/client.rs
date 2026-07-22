@@ -3588,8 +3588,8 @@ mod tests {
                 let DistEvent::Message(message) = event else {
                     continue;
                 };
-                match *message {
-                    DistMessage::MonitorP { ref_, .. } => monitor_ref = Some(ref_),
+                match message.as_ref() {
+                    DistMessage::MonitorP { ref_, .. } => monitor_ref = Some(ref_.clone()),
                     DistMessage::Send {
                         message: EtfTerm::Reference(ref_),
                         ..
@@ -3597,7 +3597,7 @@ mod tests {
                     | DistMessage::SendSender {
                         message: EtfTerm::Reference(ref_),
                         ..
-                    } => request_ref = Some(ref_),
+                    } => request_ref = Some(ref_.clone()),
                     _ => {}
                 }
             }

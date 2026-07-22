@@ -175,12 +175,12 @@ fn dream_to_etf_group_proper_list() {
     let forty_two = Term::int(42);
     let list = Term::cons(workers, Term::cons(forty_two, Term::nil()));
     let etf = dream_to_etf_group(&list).expect("convert list group");
-    match etf {
+    match &etf {
         EtfTerm::List { elements, tail } => {
             assert_eq!(elements.len(), 2);
             assert_eq!(elements[0], etf_atom("workers"));
             assert_eq!(elements[1], EtfTerm::Integer(42));
-            assert_eq!(*tail, EtfTerm::Nil);
+            assert_eq!(tail.as_ref(), &EtfTerm::Nil);
         }
         other => panic!("expected List, got {other:?}"),
     }
@@ -664,11 +664,15 @@ fn dream_to_etf_group_bigint_converts() {
     let big = NumBigInt::parse_bytes(b"123456789012345678901234567890", 10).expect("bigint");
     let t = Term::bigint(big.clone());
     let etf = dream_to_etf_group(&t).expect("bigint group is a valid term()");
-    match etf {
+    match &etf {
         EtfTerm::BigInt(b) => {
             assert_eq!(b.sign, erly_etf::Sign::Positive);
             let (_, le) = big.to_bytes_le();
-            assert_eq!(b.digits, le, "magnitude must match little-endian bytes");
+            assert_eq!(
+                b.digits.as_slice(),
+                le.as_slice(),
+                "magnitude must match little-endian bytes"
+            );
         }
         other => panic!("expected BigInt, got {other:?}"),
     }
@@ -681,8 +685,8 @@ fn dream_to_etf_group_ref_converts() {
     let erl_ref = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("test ref");
     let t = Term::reference(dreamvm_term::Ref::new(erl_ref.clone()));
     let etf = dream_to_etf_group(&t).expect("ref group is a valid term()");
-    match etf {
-        EtfTerm::Reference(r) => assert_eq!(r, erl_ref),
+    match &etf {
+        EtfTerm::Reference(r) => assert_eq!(r, &erl_ref),
         other => panic!("expected Reference, got {other:?}"),
     }
 }
@@ -694,8 +698,8 @@ fn dream_to_etf_group_port_converts() {
     let erl_port = erly_symbols::Port::new(node, 7, 1);
     let t = Term::port(dreamvm_term::Port::new(erl_port.clone()));
     let etf = dream_to_etf_group(&t).expect("port group is a valid term()");
-    match etf {
-        EtfTerm::Port(p) => assert_eq!(p, erl_port),
+    match &etf {
+        EtfTerm::Port(p) => assert_eq!(p, &erl_port),
         other => panic!("expected Port, got {other:?}"),
     }
 }
@@ -708,7 +712,7 @@ fn dream_to_etf_group_map_converts() {
     let val = Term::int(1);
     let t = Term::map_from_pairs(vec![(key, val)]);
     let etf = dream_to_etf_group(&t).expect("map group is a valid term()");
-    match etf {
+    match &etf {
         EtfTerm::Map(pairs) => {
             assert_eq!(pairs.len(), 1);
             assert_eq!(pairs[0].0, etf_atom("workers"));

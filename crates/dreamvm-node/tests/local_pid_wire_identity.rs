@@ -290,7 +290,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
 
     // Read the payload off the wire and assert every embedded pid resolved.
     let observed = recv_reg_send_payload(&mut peer_conn).await;
-    let EtfTerm::Tuple(elems) = observed else {
+    let EtfTerm::Tuple(elems) = &observed else {
         panic!("expected a 4-tuple payload, got {observed:?}");
     };
     assert_eq!(elems.len(), 4);

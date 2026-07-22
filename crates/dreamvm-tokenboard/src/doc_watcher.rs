@@ -135,17 +135,20 @@ fn registered_init(application_args: OffHeapTerm, incarnation: i64) -> OffHeapTe
     ]))
 }
 
-fn decode_registered_init(init: EtfTerm) -> Option<(EtfTerm, i64)> {
-    let EtfTerm::Tuple(mut fields) = init else {
-        return None;
+fn decode_registered_init(mut init: EtfTerm) -> Option<(EtfTerm, i64)> {
+    let mut fields = match &mut init {
+        EtfTerm::Tuple(fields) => std::mem::take(fields),
+        _ => return None,
     };
     if fields.len() != 3
         || !matches!(&fields[0], EtfTerm::Atom(tag) if tag.as_str() == REGISTERED_INIT_TAG)
     {
         return None;
     }
-    let EtfTerm::Binary(bytes) = fields.pop()? else {
-        return None;
+    let mut incarnation = fields.pop()?;
+    let bytes = match &mut incarnation {
+        EtfTerm::Binary(bytes) => std::mem::take(bytes),
+        _ => return None,
     };
     let bytes: [u8; 8] = bytes.try_into().ok()?;
     let application_args = fields.pop()?;

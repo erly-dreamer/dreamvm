@@ -189,20 +189,23 @@ struct RawMonitorState {
 impl GenServer for RawMonitorService {
     type State = RawMonitorState;
 
-    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        let EtfTerm::Tuple(mut elements) = args else {
-            return Err(EtfTerm::Atom(atom("badarg")));
+    fn init(mut args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        let mut elements = match &mut args {
+            EtfTerm::Tuple(elements) => std::mem::take(elements),
+            _ => return Err(EtfTerm::Atom(atom("badarg"))),
         };
         if elements.len() != 2 {
             return Err(EtfTerm::Atom(atom("badarg")));
         }
-        let mode = match elements.pop() {
-            Some(EtfTerm::Atom(mode)) if mode.as_str() == "keep" => MonitorMode::Keep,
-            Some(EtfTerm::Atom(mode)) if mode.as_str() == "demonitor" => MonitorMode::Demonitor,
+        let mode = elements.pop().expect("length checked");
+        let mode = match &mode {
+            EtfTerm::Atom(mode) if mode.as_str() == "keep" => MonitorMode::Keep,
+            EtfTerm::Atom(mode) if mode.as_str() == "demonitor" => MonitorMode::Demonitor,
             _ => return Err(EtfTerm::Atom(atom("badarg"))),
         };
-        let target = match elements.pop() {
-            Some(EtfTerm::Pid(pid)) => pid,
+        let target = elements.pop().expect("length checked");
+        let target = match &target {
+            EtfTerm::Pid(pid) => pid.clone(),
             _ => return Err(EtfTerm::Atom(atom("badarg"))),
         };
         Ok(RawMonitorState {

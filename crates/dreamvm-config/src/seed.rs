@@ -662,7 +662,7 @@ mod tests {
         let cfg =
             parse_sys_config(b"[{kernel, [{error_logger_format_depth, unlimited}]}].").unwrap();
         assert!(matches!(
-            extract_kernel_format_depth(&cfg),
+            &extract_kernel_format_depth(&cfg),
             Some(erly_etf::Term::Atom(atom)) if atom.as_str() == "unlimited"
         ));
     }
@@ -671,9 +671,9 @@ mod tests {
     fn extract_format_depth_preserves_invalid_value() {
         let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, [a,b]}]}].").unwrap();
         assert!(matches!(
-            extract_kernel_format_depth(&cfg),
+            &extract_kernel_format_depth(&cfg),
             Some(erly_etf::Term::List { elements, tail })
-                if elements.len() == 2 && matches!(*tail, erly_etf::Term::Nil)
+                if elements.len() == 2 && matches!(tail.as_ref(), erly_etf::Term::Nil)
         ));
     }
 

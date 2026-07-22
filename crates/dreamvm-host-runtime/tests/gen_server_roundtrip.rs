@@ -219,7 +219,7 @@ impl GenServer for CallbackEffects {
         message: EtfTerm,
         _context: &mut Context<'_>,
     ) -> InfoReply<Self::State> {
-        let digit = match message {
+        let digit = match &message {
             EtfTerm::Atom(name) if name.as_str() == "sent" => 1,
             EtfTerm::Atom(name) if name.as_str() == "bare" => 2,
             EtfTerm::Tuple(elements)

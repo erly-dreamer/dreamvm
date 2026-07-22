@@ -2995,7 +2995,7 @@ fn effective_sys_config_logger_level(
         }
     }
 
-    match effective {
+    match &effective {
         None => Ok(None),
         Some((_, EtfTerm::Atom(level)))
             if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>

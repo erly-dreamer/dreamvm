@@ -770,7 +770,7 @@ mod tests {
         };
         assert_eq!(idx.atom().as_str(), "hello");
         let back = dream_to_etf(&dream).unwrap();
-        let EtfTerm::Atom(a) = back else {
+        let EtfTerm::Atom(a) = &back else {
             panic!("expected ETF Atom");
         };
         assert_eq!(a.as_str(), "hello");

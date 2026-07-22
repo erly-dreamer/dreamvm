@@ -284,60 +284,62 @@ fn is_this_node_roundtrip(
 /// stale-incarnation identities are preserved -- real identity (see
 /// [`is_this_node_roundtrip`]).
 fn normalize_inbound_payload(
-    term: erly_etf::Term,
+    mut term: erly_etf::Term,
     local_node: &ErlAtom,
     local_creation: u32,
 ) -> erly_etf::Term {
     use erly_etf::Term as EtfTerm;
     let recur = |t| normalize_inbound_payload(t, local_node, local_creation);
-    match term {
+    match &mut term {
         EtfTerm::Pid(p)
             if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
         {
-            EtfTerm::Pid(ErlPid::new(p.node().clone(), p.id(), p.serial(), 0))
+            *p = ErlPid::new(p.node().clone(), p.id(), p.serial(), 0);
         }
         EtfTerm::Port(p)
             if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
         {
-            EtfTerm::Port(ErlPort::new(p.node().clone(), p.id(), 0))
+            *p = ErlPort::new(p.node().clone(), p.id(), 0);
         }
         EtfTerm::Reference(r)
             if is_this_node_roundtrip(r.node(), r.creation(), local_node, local_creation) =>
         {
-            match ErlRef::new(r.node().clone(), 0, r.ids()) {
-                Ok(stripped) => EtfTerm::Reference(stripped),
-                Err(_) => EtfTerm::Reference(r),
+            if let Ok(stripped) = ErlRef::new(r.node().clone(), 0, r.ids()) {
+                *r = stripped;
             }
         }
-        EtfTerm::Tuple(elems) => EtfTerm::Tuple(elems.into_iter().map(recur).collect()),
-        EtfTerm::List { elements, tail } => EtfTerm::List {
-            elements: elements.into_iter().map(recur).collect(),
-            tail: Box::new(recur(*tail)),
-        },
-        EtfTerm::Map(pairs) => EtfTerm::Map(
-            pairs
+        EtfTerm::Tuple(elems) => {
+            *elems = std::mem::take(elems).into_iter().map(recur).collect();
+        }
+        EtfTerm::List { elements, tail } => {
+            *elements = std::mem::take(elements).into_iter().map(recur).collect();
+            let tail_term = std::mem::replace(tail.as_mut(), EtfTerm::Nil);
+            **tail = recur(tail_term);
+        }
+        EtfTerm::Map(pairs) => {
+            *pairs = std::mem::take(pairs)
                 .into_iter()
                 .map(|(k, v)| (recur(k), recur(v)))
-                .collect(),
-        ),
-        EtfTerm::NewFun(f) => EtfTerm::NewFun(erly_etf::NewFun {
-            pid: match normalize_inbound_payload(EtfTerm::Pid(f.pid), local_node, local_creation) {
-                EtfTerm::Pid(p) => p,
-                _ => unreachable!("normalize of a Pid yields a Pid"),
-            },
-            free_vars: f.free_vars.into_iter().map(recur).collect(),
-            ..f
-        }),
-        EtfTerm::NativeRecord(r) => EtfTerm::NativeRecord(erly_etf::NativeRecord {
-            fields: r
-                .fields
+                .collect();
+        }
+        EtfTerm::NewFun(f) => {
+            if is_this_node_roundtrip(f.pid.node(), f.pid.creation(), local_node, local_creation) {
+                f.pid = ErlPid::new(f.pid.node().clone(), f.pid.id(), f.pid.serial(), 0);
+            }
+            f.free_vars = std::mem::take(&mut f.free_vars)
+                .into_iter()
+                .map(recur)
+                .collect();
+        }
+        EtfTerm::NativeRecord(r) => {
+            r.fields = std::mem::take(&mut r.fields)
                 .into_iter()
                 .map(|(name, value)| (name, recur(value)))
-                .collect(),
-            ..r
-        }),
-        other => other,
+                .collect();
+        }
+        _ => {}
     }
+    term
 }
 
 /// Decode an inbound peer payload to a DREAM term, first normalizing every
@@ -4362,7 +4364,7 @@ mod tests {
 
         let outcome = route_message(msg, &mut table, &at);
         match outcome {
-            RouteOutcome::ReplyOnly { reply } => match *reply {
+            RouteOutcome::ReplyOnly { reply } => match reply.as_ref() {
                 DistMessage::MonitorPExit {
                     from,
                     to,
@@ -4371,11 +4373,11 @@ mod tests {
                 } => {
                     assert_eq!(
                         from,
-                        MonitorTarget::Pid(dead),
+                        &MonitorTarget::Pid(dead),
                         "noproc reply `from` must be the watched (dead) pid"
                     );
-                    assert_eq!(to, watcher, "noproc reply `to` must be the remote watcher");
-                    assert_eq!(r, ref_, "noproc reply must echo the monitor ref");
+                    assert_eq!(to, &watcher, "noproc reply `to` must be the remote watcher");
+                    assert_eq!(r, &ref_, "noproc reply must echo the monitor ref");
                     assert!(
                         matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
                         "reason must be the atom noproc"
@@ -4413,7 +4415,7 @@ mod tests {
 
         let outcome = route_message(msg, &mut table, &at);
         match outcome {
-            RouteOutcome::ReplyOnly { reply } => match *reply {
+            RouteOutcome::ReplyOnly { reply } => match reply.as_ref() {
                 DistMessage::MonitorPExit {
                     from,
                     to,
@@ -4422,11 +4424,11 @@ mod tests {
                 } => {
                     assert_eq!(
                         from,
-                        MonitorTarget::Name(name),
+                        &MonitorTarget::Name(name),
                         "noproc reply `from` must be the watched name atom, not the watcher pid"
                     );
-                    assert_eq!(to, watcher, "noproc reply `to` must be the remote watcher");
-                    assert_eq!(r, ref_, "noproc reply must echo the monitor ref");
+                    assert_eq!(to, &watcher, "noproc reply `to` must be the remote watcher");
+                    assert_eq!(r, &ref_, "noproc reply must echo the monitor ref");
                     assert!(
                         matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
                         "reason must be the atom noproc"

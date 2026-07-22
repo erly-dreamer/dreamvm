@@ -223,16 +223,18 @@ fn expand_entries(
         });
     }
 
-    let first = match terms.into_iter().next() {
+    let mut first = match terms.into_iter().next() {
         Some(t) => t,
         // Empty file is valid (OTP allows `[].`); treat as zero entries.
         None => return Ok(Vec::new()),
     };
 
     // The top-level term must be a proper list (or nil `[]`).
-    let elements: Vec<Term> = match first {
+    let elements: Vec<Term> = match &mut first {
         Term::Nil => Vec::new(),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(SysConfigIncludeError::NotAList {
                 path: source_path.to_owned(),

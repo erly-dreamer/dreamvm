@@ -13809,9 +13809,9 @@ mod tests {
     #[test]
     fn etf_charlist_builds_a_codepoint_list() {
         let cl = etf_charlist("ab");
-        match cl {
+        match &cl {
             EtfTerm::List { elements, tail } => {
-                assert!(matches!(*tail, EtfTerm::Nil), "proper list");
+                assert!(matches!(tail.as_ref(), EtfTerm::Nil), "proper list");
                 assert_eq!(elements.len(), 2);
                 assert!(matches!(elements[0], EtfTerm::SmallInteger(b'a')));
                 assert!(matches!(elements[1], EtfTerm::SmallInteger(b'b')));

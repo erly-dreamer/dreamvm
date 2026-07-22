@@ -76,12 +76,12 @@ pub fn parse_hosts_erlang(bytes: &[u8]) -> Result<Vec<String>, HostsErlangError>
     let terms = erly_erl_term::parse_terms(bytes)?;
     let mut hosts = Vec::with_capacity(terms.len());
     for (index, term) in terms.into_iter().enumerate() {
-        match term {
+        match &term {
             Term::Atom(a) => hosts.push(a.as_str().to_owned()),
             other => {
                 return Err(HostsErlangError::NotAnAtom {
                     index,
-                    kind: term_kind_name(&other).to_owned(),
+                    kind: term_kind_name(other).to_owned(),
                 });
             }
         }

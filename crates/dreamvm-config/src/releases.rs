@@ -228,14 +228,16 @@ fn parse_releases(bytes: &[u8], path: &Path) -> Result<Vec<ReleaseEntry>, Releas
 
     // `file:consult` returns a list of terms; the RELEASES file contains
     // exactly one term: the list of release entries.
-    let first = match terms.into_iter().next() {
+    let mut first = match terms.into_iter().next() {
         Some(t) => t,
         None => return Ok(Vec::new()),
     };
 
-    let elements = match first {
+    let elements = match &mut first {
         Term::Nil => return Ok(Vec::new()),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(ReleasesError::NotAList {
                 path: path.to_path_buf(),
@@ -250,14 +252,14 @@ fn parse_releases(bytes: &[u8], path: &Path) -> Result<Vec<ReleaseEntry>, Releas
 }
 
 /// Parse one `{release, Name, Vsn, ErtsVsn, Libs, Status}` tuple.
-fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
+fn parse_entry(mut term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
     let bad = |detail: &str| ReleasesError::MalformedEntry {
         path: path.to_path_buf(),
         detail: detail.to_owned(),
     };
 
-    let elems = match term {
-        Term::Tuple(e) => e,
+    let elems = match &mut term {
+        Term::Tuple(e) => std::mem::take(e),
         _ => return Err(bad("expected a tuple")),
     };
 
@@ -272,7 +274,8 @@ fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
     let mut it = elems.into_iter();
 
     // Field 0: atom `release`.
-    match it.next().unwrap() {
+    let release_tag = it.next().unwrap();
+    match &release_tag {
         Term::Atom(a) if a.as_str() == "release" => {}
         other => {
             return Err(bad(&format!(
@@ -293,7 +296,8 @@ fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
     let apps = parse_libs(it.next().unwrap(), path)?;
 
     // Field 5: Status atom.
-    let status = match it.next().unwrap() {
+    let status_term = it.next().unwrap();
+    let status = match &status_term {
         Term::Atom(a) => match a.as_str() {
             "unpacked" => ReleaseStatus::Unpacked,
             "current" => ReleaseStatus::Current,
@@ -314,23 +318,25 @@ fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
 }
 
 /// Parse the `Libs` field: `[{AppName, AppVsn, LibDir} | ...]`.
-fn parse_libs(term: Term, path: &Path) -> Result<Vec<AppEntry>, ReleasesError> {
+fn parse_libs(mut term: Term, path: &Path) -> Result<Vec<AppEntry>, ReleasesError> {
     let bad = |detail: &str| ReleasesError::MalformedEntry {
         path: path.to_path_buf(),
         detail: detail.to_owned(),
     };
 
-    let elements = match term {
+    let elements = match &mut term {
         Term::Nil => return Ok(Vec::new()),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => return Err(bad("Libs must be a proper list")),
     };
 
     elements
         .into_iter()
-        .map(|elem| {
-            let fields = match elem {
-                Term::Tuple(f) => f,
+        .map(|mut elem| {
+            let fields = match &mut elem {
+                Term::Tuple(f) => std::mem::take(f),
                 _ => return Err(bad("Libs entry must be a tuple")),
             };
             if fields.len() != 3 {
@@ -361,11 +367,11 @@ fn parse_libs(term: Term, path: &Path) -> Result<Vec<AppEntry>, ReleasesError> {
 /// `Term::List` of `SmallInteger` codepoints). Atoms are also accepted for
 /// AppName since older OTP versions used atom app names in some contexts.
 fn term_to_string(term: Term) -> Option<String> {
-    match term {
+    match &term {
         Term::Atom(a) => Some(a.as_str().to_owned()),
         Term::Nil => Some(String::new()),
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
-            charlist_to_string(&elements)
+            charlist_to_string(elements)
         }
         _ => None,
     }

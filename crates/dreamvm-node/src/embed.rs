@@ -2768,7 +2768,7 @@ mod multi_scheduler_tests {
                     .expect("real peer poll succeeds")
                 {
                     if let DistEvent::Message(message) = event {
-                        match *message {
+                        match message.as_ref() {
                             DistMessage::DemonitorP { ref_, .. }
                                 if ref_.ids() == wire_ref.ids() =>
                             {
@@ -2780,7 +2780,7 @@ mod multi_scheduler_tests {
                                 reason: EtfTerm::Atom(reason),
                                 ..
                             } if from.id() == requester.id()
-                                && to == remote_child
+                                && to == &remote_child
                                 && reason.as_str() == "abandoned" =>
                             {
                                 saw_abandoned_exit = true;
@@ -3157,13 +3157,13 @@ mod multi_scheduler_tests {
                     let DistEvent::Message(message) = event else {
                         continue;
                     };
-                    match *message {
+                    match message.as_ref() {
                         DistMessage::Exit2 {
                             from, to, reason, ..
                         }
                         | DistMessage::PayloadExit2 {
                             from, to, reason, ..
-                        } if to == target => {
+                        } if to == &target => {
                             assert_eq!(from.node().as_str(), NODE);
                             assert!(
                                 matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "worker_pid_exit")
@@ -3177,7 +3177,7 @@ mod multi_scheduler_tests {
                             prio: true,
                             payload,
                             ..
-                        } if ref_ == alias => {
+                        } if ref_ == &alias => {
                             assert_eq!(from.node().as_str(), NODE);
                             assert!(
                                 matches!(payload, EtfTerm::Atom(atom) if atom.as_str() == "worker_alias_exit")
@@ -3736,10 +3736,10 @@ mod multi_scheduler_tests {
                             to,
                             ref_,
                             reason: EtfTerm::Atom(reason),
-                        } = *message
-                        && name == watched_name
-                        && to == remote_watcher
-                        && ref_ == completion_ref
+                        } = message.as_ref()
+                        && name == &watched_name
+                        && to == &remote_watcher
+                        && ref_ == &completion_ref
                         && reason.as_str() == "finished"
                     {
                         return true;
@@ -4010,11 +4010,11 @@ mod multi_scheduler_tests {
                             to,
                             ref_: actual_ref,
                             reason: EtfTerm::Atom(reason),
-                        } = *message
+                        } = message.as_ref()
                         && from.id() == target.id()
                         && from.node().as_str() == NODE
-                        && to == watcher
-                        && actual_ref == ref_
+                        && to == &watcher
+                        && actual_ref == &ref_
                         && reason.as_str() == "noproc"
                     {
                         return true;

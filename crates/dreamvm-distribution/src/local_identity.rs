@@ -45,7 +45,7 @@
 //! post-`dream_to_etf` rewrite, applied only on the wire-send primitives, with
 //! the identity threaded down from the L9 `DreamNode` coordinator that owns it.
 
-use erly_etf::{NativeRecord as EtfNativeRecord, NewFun as EtfNewFun, Term as EtfTerm};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 /// The registered local-node identity used to resolve local pids/ports/refs at
@@ -89,30 +89,39 @@ impl LocalNodeIdentity {
     /// `Scheduler::with_node` mints pids with the live node atom and creation
     /// zero, while older or unnamed paths use the `nonode@nohost` sentinel.
     /// Both are local and receive the EPMD-assigned creation here.
-    pub fn resolve(&self, term: EtfTerm) -> EtfTerm {
-        match term {
-            EtfTerm::Pid(p) if self.needs_creation_stamp(p.node(), p.creation()) => EtfTerm::Pid(
-                ErlPid::new(self.node.clone(), p.id(), p.serial(), self.creation),
-            ),
+    pub fn resolve(&self, mut term: EtfTerm) -> EtfTerm {
+        match &mut term {
+            EtfTerm::Pid(p) if self.needs_creation_stamp(p.node(), p.creation()) => {
+                *p = ErlPid::new(self.node.clone(), p.id(), p.serial(), self.creation);
+            }
             EtfTerm::Port(p) if self.needs_creation_stamp(p.node(), p.creation()) => {
-                EtfTerm::Port(ErlPort::new(self.node.clone(), p.id(), self.creation))
+                *p = ErlPort::new(self.node.clone(), p.id(), self.creation);
             }
             EtfTerm::Reference(r) if self.needs_creation_stamp(r.node(), r.creation()) => {
-                EtfTerm::Reference(self.resolve_ref(r))
+                if let Ok(resolved) = ErlRef::new(self.node.clone(), self.creation, r.ids()) {
+                    *r = resolved;
+                }
             }
             EtfTerm::Tuple(elems) => {
-                EtfTerm::Tuple(elems.into_iter().map(|e| self.resolve(e)).collect())
-            }
-            EtfTerm::List { elements, tail } => EtfTerm::List {
-                elements: elements.into_iter().map(|e| self.resolve(e)).collect(),
-                tail: Box::new(self.resolve(*tail)),
-            },
-            EtfTerm::Map(pairs) => EtfTerm::Map(
-                pairs
+                *elems = std::mem::take(elems)
                     .into_iter()
-                    .map(|(k, v)| (self.resolve(k), self.resolve(v)))
-                    .collect(),
-            ),
+                    .map(|element| self.resolve(element))
+                    .collect();
+            }
+            EtfTerm::List { elements, tail } => {
+                *elements = std::mem::take(elements)
+                    .into_iter()
+                    .map(|element| self.resolve(element))
+                    .collect();
+                let tail_term = std::mem::replace(tail.as_mut(), EtfTerm::Nil);
+                **tail = self.resolve(tail_term);
+            }
+            EtfTerm::Map(pairs) => {
+                *pairs = std::mem::take(pairs)
+                    .into_iter()
+                    .map(|(key, value)| (self.resolve(key), self.resolve(value)))
+                    .collect();
+            }
             // A local closure (NEW_FUN_EXT) carries node-bearing sub-terms: its
             // creator `pid` and its captured environment `free_vars`. A closure
             // capturing `self()` sent cross-node would otherwise leak a
@@ -121,29 +130,33 @@ impl LocalNodeIdentity {
             // emits these (`Repr::Fun` -> NEW_FUN_EXT), so the walk descends
             // both. OTP resolves `erts_this_node` per-term during `enc_term`,
             // including a fun's environment, so this mirrors that.
-            EtfTerm::NewFun(f) => EtfTerm::NewFun(EtfNewFun {
-                pid: self.resolve_pid(f.pid),
-                free_vars: f.free_vars.into_iter().map(|v| self.resolve(v)).collect(),
-                ..f
-            }),
+            EtfTerm::NewFun(f) => {
+                if self.needs_creation_stamp(f.pid.node(), f.pid.creation()) {
+                    f.pid =
+                        ErlPid::new(self.node.clone(), f.pid.id(), f.pid.serial(), self.creation);
+                }
+                f.free_vars = std::mem::take(&mut f.free_vars)
+                    .into_iter()
+                    .map(|value| self.resolve(value))
+                    .collect();
+            }
             // A native record's field values can likewise carry local pids; the
             // field-name atoms cannot, so only the values are walked.
-            EtfTerm::NativeRecord(r) => EtfTerm::NativeRecord(EtfNativeRecord {
-                fields: r
-                    .fields
+            EtfTerm::NativeRecord(r) => {
+                r.fields = std::mem::take(&mut r.fields)
                     .into_iter()
                     .map(|(name, value)| (name, self.resolve(value)))
-                    .collect(),
-                ..r
-            }),
+                    .collect();
+            }
             // Scalars and remaining non-container shapes carry no nested node
             // container.
             //
             // `EtfTerm::Export` falls through here but is benign: its fields are
             // `module: Atom`, `function: Atom`, `arity: u8` -- no node-bearing
             // sub-terms, so there is nothing to walk.
-            other => other,
+            _ => {}
         }
+        term
     }
 
     /// Resolve a bare local sender pid (the `From` of a SEND_SENDER / REG_SEND).
@@ -303,7 +316,8 @@ mod tests {
                 tail: Box::new(EtfTerm::Nil),
             },
         ]);
-        let EtfTerm::Tuple(elems) = id.resolve(term) else {
+        let resolved = id.resolve(term);
+        let EtfTerm::Tuple(elems) = &resolved else {
             panic!("expected tuple");
         };
         let EtfTerm::List { elements, .. } = &elems[1] else {
@@ -320,14 +334,16 @@ mod tests {
     fn resolves_local_port_and_ref() {
         let id = identity();
         let port = EtfTerm::Port(ErlPort::new("nonode@nohost".parse().unwrap(), 5, 0));
-        let EtfTerm::Port(p) = id.resolve(port) else {
+        let resolved_port = id.resolve(port);
+        let EtfTerm::Port(p) = &resolved_port else {
             panic!("expected port");
         };
         assert_eq!(p.node().as_str(), "dream@host");
         assert_eq!(p.creation(), 42);
 
         let r = ErlRef::new("nonode@nohost".parse().unwrap(), 0, &[1, 2, 3]).unwrap();
-        let EtfTerm::Reference(rr) = id.resolve(EtfTerm::Reference(r)) else {
+        let resolved_ref = id.resolve(EtfTerm::Reference(r));
+        let EtfTerm::Reference(rr) = &resolved_ref else {
             panic!("expected ref");
         };
         assert_eq!(rr.node().as_str(), "dream@host");
@@ -359,7 +375,8 @@ mod tests {
             free_vars: vec![EtfTerm::Pid(local_pid(7))], // captured self()
         });
 
-        let EtfTerm::NewFun(f) = id.resolve(new_fun) else {
+        let resolved = id.resolve(new_fun);
+        let EtfTerm::NewFun(f) = &resolved else {
             panic!("expected new_fun");
         };
 
@@ -395,7 +412,8 @@ mod tests {
             ],
         });
 
-        let EtfTerm::NativeRecord(r) = id.resolve(record) else {
+        let resolved = id.resolve(record);
+        let EtfTerm::NativeRecord(r) = &resolved else {
             panic!("expected native_record");
         };
         let EtfTerm::Pid(owner) = &r.fields[0].1 else {

@@ -82,11 +82,10 @@ impl GenServer for FailingWorker {
     type State = ();
 
     fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        match args {
-            EtfTerm::Atom(reason) if reason.as_str() == "system_limit" => {
-                Err(EtfTerm::Atom(reason))
-            }
-            _ => Err(EtfTerm::Atom(atom("bad_configuration"))),
+        if matches!(&args, EtfTerm::Atom(reason) if reason.as_str() == "system_limit") {
+            Err(args)
+        } else {
+            Err(EtfTerm::Atom(atom("bad_configuration")))
         }
     }
 
@@ -112,14 +111,14 @@ impl GenServer for RestartWorker {
     type State = ();
 
     fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        match args {
+        match &args {
             EtfTerm::Atom(name) if name.as_str() == "top" => {
                 TOP_WORKER_STARTS.fetch_add(1, Ordering::SeqCst);
             }
             EtfTerm::Atom(name) if name.as_str() == "sub" => {
                 SUB_WORKER_STARTS.fetch_add(1, Ordering::SeqCst);
             }
-            other => return Err(other),
+            _ => return Err(args),
         }
         Ok(())
     }
