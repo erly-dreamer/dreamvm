@@ -112,6 +112,12 @@ evidence attached to every Rustler row.
   - [x] Match active/staged `EXPORT_EXT` ordering and every successful
     code-index promotion seam without coupling visibility to callability.
   - [ ] Add VM-local `LOCAL_EXT` support at the core ETF boundary.
+  - [ ] Complete the default-unbounded ETF stack-safety program before removing
+    DREAM's current BIF/NIF depth defaults or direct-decoder ceiling. The
+    structural scanner is iterative, but the separate direct decoder and deep
+    `Term` drop, clone, equality, ordering, and hashing paths still require
+    explicit traversal and adversarial coverage; do not treat the scanner
+    prerequisite as completion of this broader program.
 - [x] Finish Rustler's feature-gated high-level `serde` module and root
   `SerdeTerm`: exact topology, conversion table, borrowed values, errors and
   wrapper panics, same-source normal-call evidence, feature absence/unification,
@@ -257,5 +263,29 @@ behavior is supported.
   hand-written shim smoke test.
 - [ ] The public native-extension and assembly guides describe the supported path,
   caveats, and migration diagnostics for both Rust-first and BEAM-first users.
+- [ ] Add `docs/guides/rustler-vs-native.md` with a one-minute choice and the
+  same small function implemented both ways. Compare portability, codecs,
+  resources, environments, scheduling, async work, reductions, hot-code
+  behavior, multi-VM use, performance, and trust; distinguish shared substrate
+  from adapter-only APIs; call out common wrong turns and migration paths; and
+  link checked examples. Link the guide from the guides index and the detailed
+  native-functions guide when it lands.
+- [ ] A final surface audit classifies every Rustler-motivated API: compatibility
+  shapes are reachable only through the Rustler facade, DREAM-native users have
+  one canonical safe path, low-level hooks and capability constructors are
+  private or narrowly scoped, and duplicate adapters are consolidated.
+  Compile-fail and dependency checks prevent non-Rustler consumers from
+  reaching adapter internals.
+- [ ] A final performance-isolation audit compares a pure-BEAM control, empty
+  DREAM-native and Rustler-compatible calls, representative argument/result
+  promotion, resource access, module load/reload, and NIF ETF decode.
+  Compatibility costs remain confined to compatibility paths, and every
+  intentional delta is documented.
+- [ ] A final security-surface audit keeps activation fail-closed on exact
+  owner, VM, and generation; makes capability constructors and private hooks
+  unforgeable; documents callback authority; and confirms raw/C, dynamic, and
+  handleless-thread escape hatches remain absent. Non-Rustler consumers cannot
+  reach adapter internals, and public docs state native code is trusted
+  in-process host code rather than a sandbox.
 - [ ] The workspace gate and the dedicated ported-NIF check pass for the final
   integrated program.

@@ -32,7 +32,7 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 - `external_term_prefix_len_with_opts` is a doc-hidden runtime seam for
   Rustler/ERTS NIF decoding. It validates and sizes exactly the first ETF term,
   bounds that consumed prefix rather than irrelevant trailing bytes, and
-  rejects `COMPRESSED_EXT` at any nested position before inflation.
+  rejects `COMPRESSED_EXT` at any position before inflation.
 - `etf_to_dream` interns decoded atoms into a node `AtomTable`.
   `etf_to_dream_unindexed` preserves canonical atom identity without adding a
   node-local table entry.
@@ -78,13 +78,25 @@ a precise malformed-edge limitation rather than a normal compiler contract.
 
 `DecodeLimits::max_size_bytes` bounds the complete input slice, including the
 version byte and trailing bytes, and a compressed term's declared inflated
-size. `max_depth` is a DREAM extension. The direct decoder retains its legacy
-1024-level ceiling while iterative OTP-parity traversal remains a prerequisite.
+size. `max_depth` is a DREAM extension. Structural validation carries depth in
+an explicit frame stack, so configured limits do not consume the Rust stack or
+impose a second hidden structural ceiling. The separate direct term decoder
+still retains its legacy 1024-level ceiling; removing that default mismatch is
+a broader decoder and term-operation program, not part of structural scanning.
+
+The structural scanner advances one cursor through wire order and returns the
+exact width of the first term. It does not recursively size each later sibling,
+so deep/wide terms remain linear. Its frames cover generic `EXPORT_EXT` arity
+and `NEW_FUN_EXT` legacy children, native-record fields, pid/port/reference node
+atoms, and the tail of `LIST_EXT` even when the declared list length is zero.
 
 The NIF prefix-sizing seam deliberately differs: its size limit covers only
 the first complete term because `enif_binary_to_term` returns that term's
 consumed width and ignores trailing input. The runtime slices to that validated
-prefix before safe scanning, trusted atom admission, or full decoding.
+prefix before safe scanning, trusted atom admission, or full decoding. It
+rejects both root and nested `COMPRESSED_EXT`. OTP's Erlang decoder accepts the
+tag only as the root term; option-aware BIF validation preserves that root-only
+rule and rejects a compressed child.
 
 Safe decoding rejects any atom that is absent from the supplied node atom
 table. The BIF and NIF adapters additionally check `EXPORT_EXT` against the
@@ -140,7 +152,9 @@ recursively constructing the term.
 ## Verification
 
 - Unit and integration tests cover supported shapes, malformed input, limits,
-  safe atom handling, compression, and trailing-byte behavior.
+  safe atom handling, compression, trailing-byte behavior, 100,000-level
+  structural scans, exact N/N+1 depth boundaries, deepest truncation, and a
+  deep/wide sibling shape that detects recursive re-sizing.
 - Golden tests compare tag selection and deterministic bytes with the OTP
   version pinned in `mise.toml`.
 - Fuzz targets exercise the plain and option-aware decoders with arbitrary
