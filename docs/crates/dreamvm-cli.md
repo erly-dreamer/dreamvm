@@ -213,7 +213,7 @@ order it:
 - unregisters the node and shuts down on process termination.
 
 The daemon constructs and drives the primary scheduler on one dedicated
-`dreamvm-scheduler` OS thread. Boot scripts, synchronous `-eval`, `-s`, and
+`dreamvm-sched` OS thread. Boot scripts, synchronous `-eval`, `-s`, and
 `-run` actions, the steady-state drive loop, and scheduler destruction all
 remain on that thread. This is required for native fibers: their coroutine may
 be polled during boot and must never move to another OS thread afterward.
