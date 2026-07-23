@@ -1,17 +1,15 @@
-//! Deadline-ordered one-shot timers for DREAM's process runtime.
+//! One-shot process timers for DREAM's runtime: arm a deadline, cancel it by
+//! reference, and drain everything that has come due.
 //!
-//! [`TimerWheel`] stores deadlines and payloads but does not read the clock,
-//! resolve registered names, or deliver messages. Its owner supplies monotonic
-//! millisecond timestamps, calls [`TimerWheel::expire`], and handles each
-//! returned [`FiredTimer`]. This keeps timer ordering deterministic and leaves
-//! process lookup and scheduling in `dreamvm-process`.
+//! [`TimerWheel`] is a deadline-ordered store. It holds timer destinations and
+//! payloads but does not read the clock, resolve registered names, or deliver
+//! messages. Its owner supplies monotonic millisecond timestamps, calls
+//! [`TimerWheel::expire`] to drain due timers, and handles each returned
+//! [`FiredTimer`]. Destination lookup, message construction, delivery, and
+//! process wakeup belong to the caller, so timer ordering stays deterministic
+//! and process behavior stays out of this crate.
 //!
-//! DREAM gives each scheduler its own wheel. Mutating operations require
-//! `&mut TimerWheel`; cross-scheduler reads and cancellations are routed to the
-//! scheduler encoded in the timer reference. The type has no locks or other
-//! internal synchronization.
-//!
-//! # Example
+//! # Quick start
 //!
 //! ```
 //! use dreamvm_term::{OffHeapTerm, Term};
@@ -33,6 +31,57 @@
 //! let fired = timers.expire(1_250);
 //! assert_eq!(fired[0].timer_ref, timer_ref);
 //! ```
+//!
+//! # Background: BEAM timers
+//!
+//! On the BEAM, `erlang:send_after/3` arranges for a message to be delivered
+//! to a process after a delay, and `erlang:start_timer/3` arranges for a
+//! `{timeout, Ref, Msg}` tuple to be delivered instead. Both return a
+//! reference. `erlang:read_timer/1` reports the remaining time without firing,
+//! and `erlang:cancel_timer/1` removes a pending timer. [`TimerWheel`] is the
+//! data structure behind those operations: it orders timers by deadline,
+//! cancels them by reference, and yields the fired set in deadline order.
+//!
+//! # Main entry points
+//!
+//! - [`TimerWheel`]: arm, read, cancel, and drain one-shot timers.
+//! - [`TimerWheel::start`], [`TimerWheel::start_abs`], and
+//!   [`TimerWheel::start_with_ref`]: register a timer with a relative delay, an
+//!   absolute deadline, or a caller-supplied reference.
+//! - [`TimerWheel::cancel`], [`TimerWheel::read`], [`TimerWheel::expire`], and
+//!   [`TimerWheel::next_deadline`]: cancel a timer, peek remaining time, drain
+//!   due timers, and report the next live deadline.
+//! - [`FiredTimer`] and [`DeliveryKind`]: the fired value and the message shape
+//!   the process runtime should produce on expiry.
+//! - [`now_ms`], [`now_ns`], and [`VirtualClock`]: the process-wide monotonic
+//!   clock shared with `erlang:monotonic_time`, plus an injectable clock for
+//!   test VMs.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-process`: owns destination validation, registered-name lookup,
+//!   message construction, delivery, and process wakeup.
+//! - `dreamvm-bif-erlang`: implements the `send_after`, `start_timer`,
+//!   `read_timer`, and `cancel_timer` BIF contract on top of this wheel.
+//! - `dreamvm-term`: provides `OffHeapTerm` (detached timer payloads) and
+//!   `Term` (the fired payload type).
+//! - `erly-symbols`: provides the reference and atom types.
+//!
+//! # Runtime stance
+//!
+//! [`TimerWheel`] is a sans-I/O data structure: no clock reads, no I/O, no
+//! locks, no threads. DREAM keeps one wheel per scheduler-owned process table;
+//! mutation requires `&mut TimerWheel`, so the owning scheduler's exclusive
+//! access is the synchronization. Cross-scheduler reads and cancellations are
+//! routed to the scheduler encoded in the timer reference
+//! ([`arming_home_of_ref`]).
+//!
+//! Timers are one-shot: there are no repeating or interval timers. The wheel
+//! does not validate destinations or resolve registered names. The clock
+//! helpers ([`now_ms`] and [`now_ns`]) read a process-wide monotonic epoch
+//! shared with `erlang:monotonic_time`; a test VM may install a [`VirtualClock`]
+//! to freeze and advance time deterministically, while a production VM does
+//! not.
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -57,10 +106,10 @@ pub enum DeliveryKind {
     AwaitTimeout,
     /// Wake a scheduler-owned Rust fiber without delivering a mailbox message.
     ///
-    /// Fiber sleep, receive-any timeout, and multi-call deadline parks keep the
-    /// matching timer ref in the process's cold state. On expiry the process
-    /// table republishes that fiber's trap for one readiness check. A stale
-    /// entry whose ref is no longer current is ignored.
+    /// Fiber sleep, receive-any timeout, and multi-call deadline parks store the
+    /// matching timer ref with the parked fiber. On expiry the scheduler
+    /// re-checks that fiber's readiness once. A stale entry whose ref is no
+    /// longer current is ignored.
     FiberWake,
 }
 
@@ -429,7 +478,7 @@ fn mono_epoch() -> std::time::Instant {
 
 /// Milliseconds elapsed since DREAM's process-wide monotonic epoch, or the
 /// virtual monotonic time when a [`VirtualClock`] is installed and enabled on
-/// this thread (testing-experience pillar 3).
+/// this thread.
 ///
 /// The timer BIFs and scheduler share this clock. The wheel itself remains
 /// clock-independent and accepts explicit timestamps.
@@ -489,11 +538,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 pub struct VirtualClock {
     enabled: AtomicBool,
     mono_ns: AtomicI64,
-    /// Timeout-compression mode (testing-experience pillar 3). When set (and the
-    /// clock enabled), an idle scheduler jumps virtual now straight to the next
-    /// timer deadline instead of parking, so a retry loop's sleeps collapse to
-    /// milliseconds with no explicit `advance`. Off by default; a production VM
-    /// never sets it.
+    /// Timeout-compression mode. When set (and the clock enabled), an idle
+    /// scheduler jumps virtual now straight to the next timer deadline instead
+    /// of parking, so a retry loop's sleeps collapse to milliseconds with no
+    /// explicit `advance`. Off by default; a production VM never sets it.
     compression: AtomicBool,
 }
 
@@ -592,14 +640,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Install `clock` as this thread's virtual clock for the current slot. The
-/// scheduler calls this alongside its other per-slot VM globals; a production VM
-/// passes nothing here.
+/// Install `clock` as this thread's virtual clock. A test VM's scheduler
+/// installs a clock before running each slice; a production VM does not.
 pub fn set_virtual_clock(clock: Arc<VirtualClock>) {
     VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock));
 }
 
-/// Clear this thread's virtual clock at slot end.
+/// Clear this thread's virtual clock.
 pub fn clear_virtual_clock() {
     VIRTUAL_CLOCK.with(|slot| *slot.borrow_mut() = None);
 }
@@ -1067,9 +1114,6 @@ mod tests {
     /// message (not wrapped in `{timeout, Ref, Msg}`). The distinction is
     /// recorded in the fired value; the caller (scheduler/process table)
     /// uses it to decide the message shape.
-    ///
-    /// OTP source: `erl_hl_timer.c send_after_3` -- `setup_bif_timer` with
-    /// the `is_head_in_value` flag cleared (bare delivery).
     #[test]
     fn send_after_bare_delivery_kind_is_preserved() {
         let mut w = TimerWheel::new();
