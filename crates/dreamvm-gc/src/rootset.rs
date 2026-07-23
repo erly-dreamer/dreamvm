@@ -4,11 +4,11 @@
 //! # What a root is
 //!
 //! A root is a *mutable location holding a `Term` word* -- not a copy of the
-//! term. This mirrors OTP's `Roots{ v: Eterm*, sz }` (`erl_gc.c:2585`,
-//! `setup_rootset`): a root is a pointer into the live register / stack array,
-//! so the collector can rewrite the slot in place after it relocates a cell
-//! (the forwarding step). DREAM's [`Rootset`] holds `&mut Term` slot
-//! references for exactly that reason.
+//! term. This mirrors OTP's `setup_rootset`: a root is a pointer into the live
+//! register / stack array (`Roots{ v: Eterm*, sz }`), so the collector can
+//! rewrite the slot in place after it relocates a cell (the forwarding step).
+//! DREAM's [`Rootset`] holds `&mut Term` slot references for exactly that
+//! reason.
 //!
 //! # Why `&mut` slots, not value clones
 //!
@@ -30,11 +30,9 @@
 //! - parked continuations and pending runtime terms.
 //!
 //! OTP's `setup_rootset` additionally lists `seq_trace_token`,
-//! `group_leader`, and `parent`. In DREAM these are *identity* values
-//! (`SeqTraceToken`, `Option<ErlPid>`), not heap-bearing `Term`s -- they
-//! carry no collectable cons spine -- so they are deliberately not term roots.
-//! See the `dreamvm-sched` root-gathering site, which is the layer that owns
-//! the field borrows and documents this mapping in full.
+//! `group_leader`, and `parent`. In DREAM these are identity values
+//! (`SeqTraceToken`, `Option<ErlPid>`), not heap-bearing `Term`s: they carry
+//! no collectable cons spine, so they are deliberately not term roots.
 
 use dreamvm_term::Term;
 
@@ -95,7 +93,7 @@ impl<'a> Rootset<'a> {
 
     /// Iterate the roots as the `&mut Term` slots they are.
     ///
-    /// This is the in-place-rewrite seam the arena collector uses: after
+    /// This is the in-place-rewrite interface the arena collector uses: after
     /// evacuating a slot's cell to to-space, the collector overwrites the slot
     /// with the re-tagged to-space pointer through this `&mut`. The snapshot
     /// collector only reads roots through [`iter`](Self::iter).

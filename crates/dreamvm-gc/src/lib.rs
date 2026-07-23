@@ -1,25 +1,89 @@
-//! Per-process heap management and garbage collection for DREAM.
+//! Per-process heap management and generational garbage collection for DREAM.
 //!
-//! Each process owns a [`ProcessHeap`] with young and old generations. Minor
-//! collection promotes live young data to old space; major collection compacts
-//! both generations into fresh young space and discards old space. A collection
-//! pauses only its owning process.
+//! Collect a process's young generation to reclaim short-lived terms and
+//! promote survivors, or run a full sweep to compact both generations into one
+//! fresh young heap. Each process owns a [`ProcessHeap`]; a collection pauses
+//! only that process while sibling processes and scheduler threads keep
+//! running. The crate performs no I/O and has no async-runtime dependency.
 //!
-//! Runtime integration uses [`Rootset`], whose mutable slots let the arena
-//! collector rewrite relocated pointers. The `dreamvm` facade enables that
-//! collector by default. Building this crate without `unsafe-arena` selects a
-//! safe snapshot model used by focused tests and feature-matrix builds.
+//! Most application authors do not use this crate directly. The `dreamvm`
+//! runtime drives collection through the scheduler and gathers roots at each
+//! collection point; application code uses the `dreamvm-native` facade.
+//! `dreamvm-gc` is for runtime integrations that own the process table and the
+//! scheduler drive loop.
 //!
-//! [`ProcessHeap`] documents the collection entry points. Applications should
-//! use the `dreamvm` facade rather than manage process heaps directly.
+//! # Example
 //!
-//! # OTP defaults
+//! A minor collection promotes live terms out of the young generation. With
+//! the snapshot model (the default build) the call needs no live VM:
 //!
-//! - Initial heap: 233 words (`erl_vm.h::H_DEFAULT_SIZE`).
-//! - Growth: the pinned 64-bit OTP heap-size table and
-//!   `erl_gc.c::erts_next_heap_size` search.
-//! - Max minor GCs before a forced major: `u16::MAX`
-//!   (`erl_init.c::erts_max_gen_gcs`).
+//! ```no_run
+//! use dreamvm_gc::ProcessHeap;
+//! use dreamvm_term::Term;
+//!
+//! let mut heap = ProcessHeap::new();
+//! let keep = Term::cons(Term::from(42_i64), Term::nil());
+//! heap.alloc(keep.clone());
+//! heap.alloc(Term::from(1.0_f64));
+//!
+//! let roots = vec![keep];
+//! let stats = heap.gc_minor(&roots, None);
+//! assert_eq!(stats.young_kept, 2);
+//! assert_eq!(stats.young_dropped, 2);
+//! ```
+//!
+//! The arena collector (the `unsafe-arena` feature, enabled by the `dreamvm`
+//! runtime) evacuates reachable cons cells from per-process bump regions and
+//! rewrites roots in place. Runtime code feeds it a [`Rootset`] of mutable
+//! slots rather than cloned values, so relocated pointers are visible to the
+//! process without a second copy.
+//!
+//! # Background
+//!
+//! DREAM mirrors OTP's per-process generational collector. Each process owns a
+//! young and an old generation. Allocation lands in young; a minor collection
+//! promotes survivors to old; a major collection compacts both generations into
+//! fresh young space and discards old space; hibernate runs a major collection
+//! and then shrinks the heap to its minimum footprint. Collection runs
+//! synchronously in the process's scheduler slot, so it is stop-the-world for
+//! that one process only. Heap sizing follows OTP's pinned 64-bit growth table:
+//! a 233-word initial heap (`H_DEFAULT_SIZE`), Fibonacci-plus growth through
+//! `erts_next_heap_size`, and `u16::MAX` minor collections before a forced
+//! major sweep.
+//!
+//! # Main entry points
+//!
+//! - [`ProcessHeap`]: per-process young and old generations, with minor,
+//!   major, and hibernate collection methods.
+//! - [`Rootset`]: the complete set of mutable term slots a collection traces
+//!   from.
+//! - [`GcStats`] and [`gc_cost`]: per-pass and VM-aggregate collection
+//!   accounting.
+//! - [`ResourceDropHook`] and [`ForceCloseResourceDropHook`]: resource cleanup
+//!   at collection time.
+//! - [`heap_sizes_slice`] and [`next_bin_vheap_size`]: OTP's heap-size growth
+//!   table and binary-vheap rounding.
+//!
+//! # Related crates
+//!
+//! `dreamvm-term` provides the [`Term`](dreamvm_term::Term) representation,
+//! region allocator, and arena kernel that this crate collects. The `dreamvm`
+//! runtime wires [`ProcessHeap`] into the scheduler; `dreamvm-native` exposes
+//! the resulting process model to applications.
+//!
+//! # Runtime stance and limitations
+//!
+//! Sans-I/O and runtime-neutral: the crate takes terms and yields collection
+//! results with no socket, scheduler, or async-runtime dependency.
+//!
+//! The `unsafe-arena` feature compiles the live Cheney collector over
+//! per-process bump regions; without it, a safe snapshot model backs the same
+//! API for focused tests and feature-matrix builds. The audited unsafe code is
+//! confined to the arena and collection boundary.
+//!
+//! This crate does not own atom lifetime, cross-process message copying,
+//! VM-level resource caps, concurrent or incremental collection, or JIT stack
+//! maps.
 
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
@@ -41,10 +105,10 @@ pub use heap::{
 
 /// Restores process-arena and allocation-pressure thread-local state on drop.
 ///
-/// Created by the unsafe arena collector's `ProcessHeap::install_arena` seam.
-/// The guard is thread-bound by its term-layer arena guard. Heap teardown also
-/// carries a liveness token so leaked and nested contexts fail closed instead
-/// of restoring a reclaimed region.
+/// Created by [`ProcessHeap::install_arena`]. The guard wraps the
+/// `dreamvm-term` arena guard, so it is thread-bound, and carries a liveness
+/// token so leaked and nested contexts fail closed instead of restoring a
+/// reclaimed region.
 #[cfg(feature = "unsafe-arena")]
 #[must_use = "dropping the guard ends the installed process-arena scope"]
 pub struct ProcessArenaGuard {
@@ -102,8 +166,8 @@ pub fn stack_words() -> usize {
 
 /// Return the native stack words that fit at the current heap occupancy.
 ///
-/// This hidden runtime seam is safe to cache only for native regions whose
-/// admission rules exclude heap allocation.
+/// This hidden runtime entry point is safe to cache only for native regions
+/// whose admission rules exclude heap allocation.
 #[doc(hidden)]
 #[inline]
 pub fn young_native_stack_limit() -> usize {

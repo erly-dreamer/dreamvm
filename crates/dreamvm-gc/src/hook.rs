@@ -57,11 +57,9 @@ pub trait ResourceDropHook: Send + 'static {
 /// process or a runtime resource table. Non-resource terms are ignored.
 ///
 /// This matches the lifecycle of an OTP NIF resource: its destructor runs when
-/// the final reference is released. Explicit close remains separate and may
-/// release an operating-system handle before the final term is collected.
-///
-/// OTP source: `erts/emulator/beam/erl_nif.c`,
-/// `nif_resource_dtor_prologue` and `run_resource_dtor`.
+/// the final reference is released (OTP's `nif_resource_dtor_prologue` and
+/// `run_resource_dtor`). Explicit close remains separate and may release an
+/// operating-system handle before the final term is collected.
 pub struct ForceCloseResourceDropHook;
 
 impl ResourceDropHook for ForceCloseResourceDropHook {

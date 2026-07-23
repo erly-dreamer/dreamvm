@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-/// OTP `gc_cost` -- the reduction cost of a completed collection.
+/// OTP `gc_cost`: the reduction cost of a completed collection.
 ///
-/// Reproduces `erts/emulator/beam/erl_gc.c:219-230` exactly:
+/// Mirrors OTP's `gc_cost(gc_moved_live_words, resize_moved_words)` formula:
 ///
 /// ```c
 /// static ERTS_INLINE int
@@ -20,9 +20,8 @@ use std::time::Duration;
 /// ```
 ///
 /// `live_words` is the live heap size after the collection (OTP's
-/// `size_after`, passed by both the minor return at `erl_gc.c:1539`
-/// -- `gc_cost(size_after, adjust_size)` -- and the major return at
-/// `:1928` -- `gc_cost(size_after, adjusted ? size_after : 0)`).
+/// `size_after`, passed by both the minor and major return paths of
+/// `garbage_collect` as `gc_cost(size_after, adjust_size)`).
 /// `resize_words` is the words moved by a heap resize/grow (OTP's
 /// `adjust_size`; zero when the heap was not resized).
 ///
@@ -87,9 +86,8 @@ impl GcStats {
     /// Matches C BEAM: a GC is not free, it is charged to the running
     /// process's reduction budget proportional to the live data it moved,
     /// so a GC-heavy process yields the scheduler sooner instead of
-    /// out-competing allocation-light processes
-    /// (`erts/emulator/beam/erl_gc.c:962` `BUMP_REDS(p, reds)` after
-    /// `garbage_collect`).
+    /// out-competing allocation-light processes (OTP's `BUMP_REDS(p, reds)`
+    /// after `garbage_collect`).
     ///
     /// `live_words` is [`total_kept`](Self::total_kept). The arena collector
     /// counts every moved cons as two words. Process-owned boxes carry their
@@ -98,8 +96,7 @@ impl GcStats {
     /// `resize_words` is 0: DREAM's collector reclaims into a fresh region
     /// rather than performing OTP's separate
     /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
-    /// distinct resize-word count to charge (design:
-    /// `reduction-cost-model.md` 3.3). This stays faithful in OTP's
+    /// distinct resize-word count to charge. This preserves OTP's
     /// proportionality: where OTP charges the resize term, that term is at
     /// most `size_after/100` and never changes the dominant `size_after/10`
     /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
@@ -111,9 +108,9 @@ impl GcStats {
 
     /// Reduction cost to charge the process for a hibernate full sweep.
     ///
-    /// OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
+    /// OTP's `erts_garbage_collect_hibernate` calls
     /// `gc_cost(final_size, final_size)`, where `final_size` is the
-    /// compacted heap after the full sweep.  The double-charge (both
+    /// compacted heap after the full sweep. The double-charge (both
     /// arguments equal) reflects that hibernate compacts to an exact-size
     /// heap: the live-word traversal AND the heap-copy step are both
     /// proportional to `final_size`, so OTP counts both with
@@ -123,7 +120,7 @@ impl GcStats {
     /// the terms that survived both generations after the full sweep. The
     /// stack words OTP folds into `final_size` have no direct equivalent
     /// here (DREAM's y-stack is register-file state, not heap-resident), so
-    /// `total_kept` is the closest faithful approximation.
+    /// `total_kept` is the closest approximation.
     pub fn hibernate_reduction_cost(&self) -> usize {
         let live = self.total_kept();
         gc_cost(live, live)

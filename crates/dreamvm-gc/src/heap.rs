@@ -14,8 +14,6 @@
 //! Before releasing a dead resource term, the collector invokes the optional
 //! [`ResourceDropHook`]. Production call sites install
 //! `ForceCloseResourceDropHook`; focused tests may pass `None`.
-//!
-//! OTP sources: `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`.
 
 use std::collections::HashMap;
 // FxHash over the internal set of heap addresses: keys are `usize` box
@@ -39,35 +37,31 @@ use dreamvm_term::arena_kernel::Region;
 
 /// Initial young-generation collection threshold.
 ///
-/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h`. The value is in BEAM
-/// words. Both collectors compare it with physical BEAM-word occupancy.
+/// Matches BEAM's `H_DEFAULT_SIZE = 233`. The value is in BEAM words. Both
+/// collectors compare it with physical BEAM-word occupancy.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 /// Minimum binary virtual heap size for a fresh process.
 ///
-/// Matches BEAM's `BIN_VH_MIN_SIZE` from `erl_init.c:809`:
-///   `BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE, 0)`
-/// where `VH_DEFAULT_SIZE = 32768` (`erl_vm.h:67`) and the Fibonacci-rounded
-/// result is 46422 on 64-bit OTP 29.0.1.
+/// Matches BEAM's `BIN_VH_MIN_SIZE`, defined as
+/// `erts_next_heap_size(VH_DEFAULT_SIZE, 0)` where `VH_DEFAULT_SIZE = 32768`;
+/// the Fibonacci-rounded result is 46422 on 64-bit OTP 29.
 ///
 /// This is the floor that `process_flag(min_bin_vheap_size, N)` enforces:
 /// any requested value below this constant is clamped to `BIN_VH_MIN_SIZE`.
-/// Verified differentially against OTP 29.0.1 (ADR 0008): setting
-/// `min_bin_vheap_size` to 100 stores 46422, and a fresh process reports
-/// `{min_bin_vheap_size, 46422}` before any explicit flag set.
-///
-/// OTP source: `erts/emulator/beam/erl_init.c:809`;
-/// `erts/emulator/beam/erl_vm.h:67`; `erts/emulator/beam/bif.c:2130-2135`.
+/// Verified differentially against OTP 29: setting `min_bin_vheap_size` to 100
+/// stores 46422, and a fresh process reports `{min_bin_vheap_size, 46422}`
+/// before any explicit flag set.
 pub const BIN_VH_MIN_SIZE: usize = 46422;
 
 /// Maximum heap size (words) for the 64-bit BEAM, mirroring OTP's runtime
-/// computation in `erl_gc.c::erts_init_gc`:
+/// computation in `erts_init_gc`:
 ///   `max_heap_size = ((Uint64)1 << 53) / sizeof(Eterm)`
 /// On 64-bit `sizeof(Eterm) = 8`, so `(1u64 << 53) / 8 = (1u64 << 50)`.
 ///
 /// `build_heap_sizes` stops adding stage-2 entries when the next value
 /// would exceed this limit (identical to OTP's `heap_sizes[i] > max_heap_size`
-/// check). This gives 137 entries on 64-bit OTP 29.0.1.
+/// check). This gives 137 entries on 64-bit OTP 29.
 const HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
 
 /// Number of entries in [`HEAP_SIZES`] on a 64-bit target.
@@ -75,15 +69,15 @@ const HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
 /// OTP computes `num_heap_sizes` at startup by filling `heap_sizes[]` until
 /// the next 20%-growth entry would exceed `max_heap_size`
 /// (`((Uint64)1 << 53) / sizeof(Eterm)` words). This yields 137 entries on
-/// OTP 29.0.1 64-bit. See `erl_gc.c:276-291`.
+/// OTP 29 64-bit.
 ///
-/// Differential oracle: `erlang:system_info(heap_sizes)` on OTP 29.0.1
-/// returns a 137-element list. DREAM must match.
+/// Differential oracle: `erlang:system_info(heap_sizes)` on OTP 29 returns a
+/// 137-element list. DREAM must match.
 const NUM_HEAP_SIZES: usize = 137;
 
 /// OTP's precomputed heap-size growth table (`heap_sizes[]`).
 ///
-/// Mirrors `erl_gc.c:265-291` for the 64-bit BEAM:
+/// Mirrors the 64-bit BEAM table:
 /// - `s[0] = 12`, `s[1] = 38` (seeds).
 /// - indices 2..=22: Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`).
 /// - indices 23..: 20% growth, stopping when the next entry would exceed
@@ -94,7 +88,7 @@ const NUM_HEAP_SIZES: usize = 137;
 /// exactly.
 const HEAP_SIZES: [usize; NUM_HEAP_SIZES] = build_heap_sizes();
 
-/// Build [`HEAP_SIZES`] at compile time, mirroring `erl_gc.c:265-291`.
+/// Build [`HEAP_SIZES`] at compile time.
 const fn build_heap_sizes() -> [usize; NUM_HEAP_SIZES] {
     let mut sizes = [0usize; NUM_HEAP_SIZES];
     sizes[0] = 12;
@@ -128,19 +122,18 @@ const fn build_heap_sizes() -> [usize; NUM_HEAP_SIZES] {
 
 /// Maximum number of minor GCs before a major GC is forced.
 ///
-/// OTP default: `u16::MAX` (initialised in `erl_init.c:839` as
-/// `(erts_aint32_t) ((Uint16) -1)`). In practice, OTP forces a full sweep
-/// on heap pressure rather than hitting this counter. DREAM keeps the same
-/// high default.
+/// OTP default: `u16::MAX` (initialised as `(erts_aint32_t) ((Uint16) -1)`).
+/// In practice, OTP forces a full sweep on heap pressure rather than hitting
+/// this counter. DREAM keeps the same high default.
 pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
 
 /// The OTP heap-size growth table as a slice, for `erlang:system_info(heap_sizes)`.
 ///
-/// OTP source: `erl_gc.c::heap_sizes[]` + `erts_next_heap_size/1`.
-/// `system_info(heap_sizes)` returns this table as a list of integers
-/// (`erl_bif_info.c::BIF_RETTYPE system_info_1`).
+/// Backed by OTP's `heap_sizes[]` table and the `erts_next_heap_size/1`
+/// search. `system_info(heap_sizes)` returns this table as a list of
+/// integers.
 ///
-/// OTP 29.0.1 (64-bit): 137 entries, starting `[12, 38, 51, 90, 142, ...]`.
+/// OTP 29 (64-bit): 137 entries, starting `[12, 38, 51, 90, 142, ...]`.
 pub fn heap_sizes_slice() -> &'static [usize] {
     &HEAP_SIZES
 }
@@ -149,20 +142,19 @@ pub fn heap_sizes_slice() -> &'static [usize] {
 /// [`BIN_VH_MIN_SIZE`], then round UP to the next heap-size table entry.
 ///
 /// `process_flag(min_bin_vheap_size, N)` does not store `N` verbatim. OTP runs
-/// the requested value through `erts_next_heap_size` (`erl_gc.c:310-337`), which
-/// returns the smallest internal heap-size table entry `>= N` -- the same Fibonacci/20%
+/// the requested value through `erts_next_heap_size`, which returns the
+/// smallest internal heap-size table entry `>= N`: the same Fibonacci/20%
 /// growth table that backs `system_info(heap_sizes)`. Combined with the
-/// `BIN_VH_MIN_SIZE` floor (itself a table entry, `46422`), the stored value is
-/// the smallest table entry `>= max(N, BIN_VH_MIN_SIZE)`.
+/// `BIN_VH_MIN_SIZE` floor (itself a table entry, `46422`), the stored value
+/// is the smallest table entry `>= max(N, BIN_VH_MIN_SIZE)`.
 ///
-/// Differential oracle (OTP 29.0.1, ADR 0008):
-/// `process_flag(min_bin_vheap_size, 50000)` stores `75113` (50000 falls between
-/// the `46422` and `75113` entries); `46422` stays `46422`; any value below the
-/// floor stores `46422`.
+/// Differential oracle (OTP 29): `process_flag(min_bin_vheap_size, 50000)`
+/// stores `75113` (50000 falls between the `46422` and `75113` entries);
+/// `46422` stays `46422`; any value below the floor stores `46422`.
 ///
-/// For a requested value larger than every table entry (astronomically large --
-/// no real heap flag reaches `~10^15` words), this returns the floored value
-/// unchanged; OTP would continue the 20% growth, but the case has no consumer.
+/// For a requested value larger than every table entry, this returns the
+/// floored value unchanged; OTP would continue the 20% growth, but the case
+/// has no consumer.
 pub fn next_bin_vheap_size(requested: usize) -> usize {
     let floored = requested.max(BIN_VH_MIN_SIZE);
     HEAP_SIZES
@@ -183,7 +175,7 @@ pub fn next_bin_vheap_size(requested: usize) -> usize {
 /// process's scheduler slot (stop-the-world for the individual process;
 /// other processes on other schedulers continue running).
 ///
-/// ## Usage
+/// # Examples
 ///
 /// ```
 /// use dreamvm_gc::ProcessHeap;
@@ -202,7 +194,7 @@ pub fn next_bin_vheap_size(requested: usize) -> usize {
 /// assert_eq!(stats.young_dropped, 2);
 /// ```
 ///
-/// ## Ownership
+/// # Ownership
 ///
 /// The heap is owned and accessed exclusively by its process while that
 /// process holds a scheduler slot. Cross-process and cross-thread transfer
@@ -229,19 +221,20 @@ pub struct ProcessHeap {
     /// # Why the regions live in one `Box`
     ///
     /// The regions are heap-indirected so their addresses stay stable across
-    /// a `Process` move**. `Process` lives by value, inline, in
-    /// `ProcessTable.processes: HashMap<ErlPid, Process>` (ADR 0014's central
-    /// invariant). A mid-slot `spawn` inserts into that `HashMap` synchronously
-    /// and can rehash, relocating the running `Process` -- and with it any *inline*
-    /// field. Boxing the regions lets the arena allocation survive a `Process`
-    /// move unchanged: the `Box` pointer moves, while its pointee stays put.
+    /// a `Process` move. `Process` lives by value, inline, in
+    /// `ProcessTable.processes: HashMap<ErlPid, Process>` (the central
+    /// invariant that lets a mid-slot spawn insert into that `HashMap`
+    /// synchronously and rehash, relocating the running `Process` and with
+    /// it any inline field). Boxing the regions lets the arena allocation
+    /// survive a `Process` move unchanged: the `Box` pointer moves, while
+    /// its pointee stays put.
     ///
-    /// The same reasoning covers migration-via-inbox (ADR 0014): a `Process`
-    /// migrates between schedulers as a by-value record move at a *slot boundary*,
-    /// and the installed pointer is live only *within* a slot (set at context-IN,
-    /// cleared at context-OUT). So no migration can move the `Region` while a
-    /// pointer to it is installed; and even if it could, the `Box`'s pointee is
-    /// move-stable, so the address would remain valid regardless.
+    /// The same reasoning covers migration-via-inbox: a `Process` migrates
+    /// between schedulers as a by-value record move at a slot boundary, and
+    /// the installed pointer is live only within a slot (set at context-in,
+    /// cleared at context-out). So no migration can move the `Region` while a
+    /// pointer to it is installed; and even if it could, the `Box`'s pointee
+    /// is move-stable, so the address would remain valid regardless.
     ///
     /// The fields do not exist without `unsafe-arena`; that configuration uses
     /// the snapshot vectors above.
@@ -293,10 +286,9 @@ impl ProcessHeap {
 
     /// Create a heap with the given initial young-generation limit.
     ///
-    /// The old-generation limit starts at `0`: OTP
-    /// allocates no old heap until the first minor GC finds mature data to
-    /// promote (`erl_gc.c:1429`), so a freshly spawned process reports
-    /// `process_info(total_heap_size) == heap_size` and
+    /// The old-generation limit starts at `0`: OTP allocates no old heap until
+    /// the first minor GC finds mature data to promote, so a freshly spawned
+    /// process reports `process_info(total_heap_size) == heap_size` and
     /// `old_heap_block_size == 0`.
     ///
     /// Snapshot backing vectors start empty and grow on demand. The configured
@@ -333,7 +325,7 @@ impl ProcessHeap {
     }
 
     /// The address of this process's young cons [`Region`], type-erased to
-    /// `*mut ()` for the scheduler arena seam.
+    /// `*mut ()` for the scheduler arena handoff.
     ///
     /// [`Self::install_arena`] passes this pointer to the term allocator so every
     /// `Term::cons` during the guarded process slot bumps this region.
@@ -363,8 +355,8 @@ impl ProcessHeap {
     /// Borrow this process's young region as a destination for a term copy.
     ///
     /// The returned arena keeps the region exclusively borrowed for as long as
-    /// the copy destination exists. The raw [`Self::young_region_ptr`] seam is
-    /// reserved for scheduler context installation, whose slot lifetime is
+    /// the copy destination exists. The raw [`Self::young_region_ptr`] handoff
+    /// is reserved for scheduler context installation, whose slot lifetime is
     /// enforced by the context-in/context-out protocol instead of a lexical
     /// Rust borrow.
     ///
@@ -388,8 +380,8 @@ impl ProcessHeap {
     /// current arena until the returned guard drops. Arena context and its
     /// allocation-pressure counters move together; nested guards restore both.
     ///
-    /// This is the scheduler context-in seam. Context-out is RAII: dropping the
-    /// guard restores the previous arena even during unwinding.
+    /// This is the scheduler context-in entry point. Context-out is RAII:
+    /// dropping the guard restores the previous arena even during unwinding.
     ///
     /// Safe Rust cannot express the full contract. Holding a lexical `&mut
     /// ProcessHeap` borrow for the slot would prevent the scheduler from
@@ -536,7 +528,7 @@ impl ProcessHeap {
     ///
     /// Exposed for `process_info(Pid, garbage_collection)` which returns
     /// `[{minor_gcs, N}, ...]`. Resets to zero after every major (full-sweep)
-    /// collection, matching OTP's `GEN_GCS(rp)` macro (`erl_gc.h`).
+    /// collection, matching OTP's `GEN_GCS` counter.
     pub fn minor_gc_count(&self) -> u16 {
         self.minor_gc_count
     }
@@ -984,29 +976,22 @@ impl ProcessHeap {
     ///
     /// Matches `erlang:hibernate/3` semantics: both generations are fully
     /// collected (the same liveness check and drop-hook pipeline as a major
-    /// GC), then the old generation's size limit is shrunk to the minimum.
+    /// GC), then the heap is shrunk to the minimum.
     ///
-    /// Post-hibernate state: old generation is DISCARDED (`old_limit == 0`,
+    /// Post-hibernate state: old generation is discarded (`old_limit == 0`,
     /// empty); the young generation contains only the surviving root terms;
     /// `young_limit` is at the `INITIAL_HEAP_SIZE` floor (minimum heap
-    /// footprint). This mirrors OTP `garbage_collect_hibernate`, which frees the
-    /// old heap in `full_sweep_heaps` and compacts everything into one young heap.
+    /// footprint). This mirrors OTP's `garbage_collect_hibernate`, which frees
+    /// the old heap in `full_sweep_heaps` and compacts everything into one
+    /// young heap.
     ///
-    /// ## Why a full GC rather than a blind copy
+    /// Routing through the major-collection path (rather than cloning roots
+    /// directly) ensures the drop hook visits every dead term. A blind copy
+    /// would bypass [`ResourceDropHook::on_term_dropped`] for terms not in
+    /// `roots`, silently leaking the OS handle behind explicit-close resources
+    /// such as file descriptors and sockets.
     ///
-    /// A naive implementation that clones roots directly bypasses the drop
-    /// hook for dead terms (terms in young or old that are NOT in `roots`).
-    /// Resources with explicit-close semantics (file descriptors, sockets)
-    /// would then lose their `ResourceDropHook::on_term_dropped` callback,
-    /// silently leaking the underlying OS handle. Routing through
-    /// `gc_major_inner` ensures every dead term is visited by the hook before
-    /// the heap is compacted.
-    ///
-    /// OTP citation: `erl_gc.c:1019` -- `garbage_collect_hibernate` routes
-    /// through `full_sweep_heaps`, which performs a complete liveness pass
-    /// over both generations before shrinking to the final size.
-    ///
-    /// ## Parameters
+    /// # Parameters
     ///
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
@@ -1085,15 +1070,14 @@ fn claim_root_occurrence(occurrences: &mut HashMap<&Term, usize>, candidate: &Te
 
 /// Find the next heap size equal to or greater than `size`.
 ///
-/// Faithful port of `erts_next_heap_size` (`erl_gc.c:310-337`):
+/// Mirrors OTP's `erts_next_heap_size`:
 /// - `offset == 0` returns the smallest table entry `>= size`.
 /// - `offset == 1` returns the entry one step beyond that (the next
 ///   strictly-larger size; used when a full generation must grow).
 ///
 /// Sizes above the largest table entry saturate at the top of the table
-/// rather than panicking as C BEAM's `erts_exit` does -- DREAM degrades
-/// gracefully on user-supplied bytecode (resilience.md) and a heap that
-/// large is already past the multi-tenant ceiling handled at v0.5+.
+/// rather than panicking as C BEAM's `erts_exit` does. DREAM degrades
+/// gracefully on user-supplied bytecode.
 fn next_heap_size(size: usize, offset: usize) -> usize {
     if size < HEAP_SIZES[0] {
         return HEAP_SIZES[0];
@@ -1120,54 +1104,52 @@ fn next_heap_size(size: usize, offset: usize) -> usize {
     HEAP_SIZES[NUM_HEAP_SIZES - 1]
 }
 
-/// Grow a generation limit so it fits an allocation `need` in a single snap --
+/// Grow a generation limit so it fits an allocation `need` in a single snap:
 /// the DREAM analogue of OTP's `need` parameter to `erts_garbage_collect`.
 ///
 /// When one slot allocates a live set larger than the current limit by more
 /// than one table step (e.g. `lists:seq(1, 100000)` building 100k cells before
 /// the slot yields), a single [`grow`] step undershoots: the limit would have
-/// to be grown once per table entry to clear the live set. OTP instead sizes the
-/// post-GC heap directly to `next_heap_size(p, MAX(size_before, need), 0)`
-/// (`erl_gc.c:1462` minor; `adjust_after_fullsweep` `need_after` `erl_gc.c:2042`
-/// fullsweep), snapping to the smallest table entry that holds the whole live
-/// set in one shot.
+/// to be grown once per table entry to clear the live set. OTP instead sizes
+/// the post-GC heap directly to `next_heap_size(MAX(size_before, need), 0)`
+/// (the minor and `adjust_after_fullsweep` fullsweep sizing), snapping to the
+/// smallest table entry that holds the whole live set in one shot.
 ///
 /// `need` is the post-sweep generation occupancy (the live survivors that must
 /// fit). The returned limit is the smallest OTP table entry greater than or
 /// equal to `need`, never below `current`. An exact table-size fit is usable:
-/// both OTP's `erts_next_heap_size(size, 0)` and DREAM's pressure trigger use a
-/// strict overflow comparison.
+/// both OTP's `erts_next_heap_size(size, 0)` and DREAM's pressure trigger use
+/// a strict overflow comparison.
 fn grow_to_fit(current: usize, need: usize) -> usize {
     next_heap_size(need, 0).max(current)
 }
 
 /// Resize the young and old generation limits after a minor collection, sharing
-/// the OTP-faithful sizing policy across the snapshot (`gc_minor_refs`) and arena
+/// the OTP sizing policy across the snapshot (`gc_minor_refs`) and arena
 /// (`gc_minor_arena`) collectors.
 ///
-/// # The young limit -- size to survivors
+/// # The young limit: size to survivors
 ///
 /// `kept` is this collection's promotion count (the survivors). OTP sizes the
-/// post-minor young heap to the live set after the sweep (`need_after`,
-/// `erl_gc.c:1481`) and shrinks it when survivors collapse below a quarter of it,
-/// so a slot that allocates a burst of short-lived garbage and keeps almost
-/// nothing must NOT inflate the young limit to fit the garbage. In DREAM every
-/// survivor tenures straight to old, so `kept` is the live count to size to.
-/// `grow_to_fit` is monotonic, so a slot whose survivors fit the current limit
-/// leaves it untouched.
+/// post-minor young heap to the live set after the sweep (`need_after`) and
+/// shrinks it when survivors collapse below a quarter of it, so a slot that
+/// allocates a burst of short-lived garbage and keeps almost nothing must NOT
+/// inflate the young limit to fit the garbage. In DREAM every survivor tenures
+/// straight to old, so `kept` is the live count to size to. [`grow_to_fit`] is
+/// monotonic, so a slot whose survivors fit the current limit leaves it
+/// untouched.
 ///
-/// # The old limit -- fixed between full sweeps
+/// # The old limit: fixed between full sweeps
 ///
-/// C BEAM's old generation is a FIXED-size region between fullsweeps: it is sized
-/// once when first allocated (to `erts_next_heap_size(size_before, 1)`, the young
-/// occupancy being promoted -- `erl_gc.c:1414`/`1440`), then tenuring bumps
-/// `OLD_HTOP` toward the fixed `OLD_HEND` until the next minor's mature set will
-/// not fit, which forces a fullsweep (`erl_gc.c:1455` guard / `:1543`
-/// fallthrough). The fullsweep, and only the fullsweep, resizes old via
-/// `adjust_after_fullsweep` (`erl_gc.c:2030`).
+/// C BEAM's old generation is a fixed-size region between fullsweeps: it is
+/// sized once when first allocated (to `erts_next_heap_size(size_before, 1)`,
+/// the young occupancy being promoted), then tenuring bumps `OLD_HTOP` toward
+/// the fixed `OLD_HEND` until the next minor's mature set will not fit, which
+/// forces a fullsweep. The fullsweep, and only the fullsweep, resizes old via
+/// `adjust_after_fullsweep`.
 ///
-/// So a minor grows `old_limit` ONLY when old was empty before this collection --
-/// the OTP "allocate the old heap" case -- sizing it to
+/// So a minor grows `old_limit` ONLY when old was empty before this collection:
+/// the OTP "allocate the old heap" case, sizing it to
 /// `next_heap_size(size_before, 1)` (the young occupancy being promoted). After
 /// that the limit stays fixed: subsequent minors tenure into the headroom, and
 /// when cumulative old reaches the limit, `old_full()` trips on the next
@@ -1203,32 +1185,31 @@ fn size_limits_after_minor(
 }
 
 /// Resize the young (new) heap after a major (fullsweep) collection, mirroring
-/// OTP's `adjust_after_fullsweep` (`erl_gc.c:2031-2066`). Shared by the snapshot
-/// and arena major paths.
+/// OTP's `adjust_after_fullsweep`. Shared by the snapshot and arena major
+/// paths.
 ///
-/// OTP's `major_collection` (`erl_gc.c:1819` "Major collection. DISCARD the old
-/// heap") sweeps ALL live data -- both young and old -- into a single fresh young
-/// heap and frees the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`,
-/// `erl_gc.c:2020-2025`). So the post-fullsweep survivors live in the YOUNG heap
-/// and it is `HEAP_SIZE(p)` -- the young block -- that `adjust_after_fullsweep`
-/// grows or shrinks. `heap_size` here is DREAM's `young_limit` (the OTP
-/// `HEAP_SIZE` analogue); `need_after` is the post-sweep young occupancy (the
-/// true live survivors).
+/// OTP's `major_collection` ("Major collection. DISCARD the old heap") sweeps
+/// all live data, both young and old, into a single fresh young heap and frees
+/// the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`). So the
+/// post-fullsweep survivors live in the young heap, and it is `HEAP_SIZE(p)`
+/// (the young block) that `adjust_after_fullsweep` grows or shrinks.
+/// `heap_size` here is DREAM's `young_limit` (the OTP `HEAP_SIZE` analogue);
+/// `need_after` is the post-sweep young occupancy (the true live survivors).
 ///
-/// - **Grow** when survivors meet or exceed the limit: snap to a table entry that
-///   leaves ~2x headroom (`next_heap_size(2 * need_after, 0)`). OTP sizes its
-///   post-fullsweep heap generously (`wanted = 3 * need_after` on the shrink
-///   side, and the heap in practice runs several times the live set) so a
-///   process whose live set is still growing runs a span of minor GCs into the
-///   headroom before the next fullsweep, rather than escalating to a major on
-///   nearly every slot. A tight one-table-step grow made a monotonically-growing
-///   live structure thrash majors.
+/// - **Grow** when survivors meet or exceed the limit: snap to a table entry
+///   that leaves ~2x headroom (`next_heap_size(2 * need_after, 0)`). OTP sizes
+///   its post-fullsweep heap generously (`wanted = 3 * need_after` on the
+///   shrink side, and the heap in practice runs several times the live set) so
+///   a process whose live set is still growing runs a span of minor GCs into
+///   the headroom before the next fullsweep, rather than escalating to a major
+///   on nearly every slot. A tight one-table-step grow made a
+///   monotonically-growing live structure thrash majors.
 /// - **Shrink** when survivors need under 25% of the limit, toward `2 *
 ///   need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE`
-///   (OTP's `H_MIN_SIZE`) -- the `adjust_after_fullsweep` shrink branch (only
-///   commit when it actually reduces the limit). This collapses the young limit
-///   back after a long-running garbage allocator's fullsweep reclaims its
-///   promoted garbage.
+///   (OTP's `H_MIN_SIZE`): the `adjust_after_fullsweep` shrink branch (only
+///   commit when it actually reduces the limit). This collapses the young
+///   limit back after a long-running garbage allocator's fullsweep reclaims
+///   its promoted garbage.
 fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
     if need_after >= heap_size {
         // Grow with ~2x headroom so a still-growing live set runs minor GCs
