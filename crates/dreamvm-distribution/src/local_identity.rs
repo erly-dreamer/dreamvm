@@ -2,48 +2,44 @@
 //!
 //! # The problem
 //!
-//! DREAM's `dreamvm-process::PidGenerator` mints locally-created pids at VM boot,
-//! before the node has registered with EPMD, so every local pid carries the boot
-//! sentinel node atom `nonode@nohost` and creation `0`. erly's ETF encoder writes
-//! a pid's stored node + creation **verbatim** (`erly-etf::encode`'s
-//! `NEW_PID_EXT` / `NEW_PORT_EXT` / `NEWER_REFERENCE_EXT` paths -- no
+//! DREAM's `dreamvm-process::PidGenerator` mints locally-created pids at VM
+//! boot, before the node has registered with EPMD, so every local pid carries
+//! the boot sentinel node atom `nonode@nohost` and creation `0`. erly's ETF
+//! encoder writes a pid's stored node + creation **verbatim** (the
+//! `NEW_PID_EXT` / `NEW_PORT_EXT` / `NEWER_REFERENCE_EXT` paths perform no
 //! global-node substitution). So once the node has registered (handshake
-//! advertises the EPMD-assigned creation N), a local pid sent on the wire still
-//! says `nonode@nohost` / `0`. A real OTP peer keys replies, monitors, and links
-//! on the sender pid's node, so a `From` pid that says `nonode@nohost`
-//! mis-routes.
+//! advertises the EPMD-assigned creation N), a local pid sent on the wire
+//! still says `nonode@nohost` / `0`. A real OTP peer keys replies, monitors,
+//! and links on the sender pid's node, so a `From` pid that says
+//! `nonode@nohost` mis-routes.
 //!
 //! # The OTP model this mirrors
 //!
-//! A modern OTP *internal* pid stores **neither** node nor creation in the term;
-//! both are resolved through the global `erts_this_node` at encode time:
-//! `erts/emulator/beam/erl_term.h` `_unchecked_internal_pid_node(x)` is literally
-//! `erts_this_node` (and `_unchecked_internal_port_node` /
-//! `_unchecked_internal_ref_node` likewise), and `enc_internal_pid`
-//! (`external.c`) writes `internal_pid_node_name(pid)` = `erts_this_node->sysname`
-//! with `erts_this_node->creation`. So the instant `erlang:setnode(Node,
-//! Creation)` runs, *every* local pid -- including those minted while the node
-//! was `nonode@nohost` -- encodes with the new node + creation.
+//! A modern OTP *internal* pid stores **neither** node nor creation in the
+//! term; both are resolved through the global `erts_this_node` at encode
+//! time. So the instant `erlang:setnode(Node, Creation)` runs, *every*
+//! local pid, including those minted while the node was `nonode@nohost`,
+//! encodes with the new node + creation.
 //!
-//! DREAM mirrors this at the dream->etf encode boundary: a pid/port/ref whose
-//! node atom is the boot sentinel `nonode@nohost` is rewritten to carry the
-//! registered (node atom, creation) before erly serialises it. A non-distributed
-//! node (never registered) has no registered identity, so the substitution is a
-//! no-op and the term stays `nonode@nohost` / `0` -- which is exactly what OTP
-//! reports for a node with no distribution (`erts_this_node` initialised to
-//! `am_Noname` / creation `0`, `erl_node_tables.c`).
+//! DREAM mirrors this at the dream-to-etf encode boundary: a pid/port/ref
+//! whose node atom is the boot sentinel `nonode@nohost` is rewritten to
+//! carry the registered (node atom, creation) before erly serialises it. A
+//! non-distributed node (never registered) has no registered identity, so
+//! the substitution is a no-op and the term stays `nonode@nohost` / `0`,
+//! which is exactly what OTP reports for a node with no distribution.
 //!
 //! # Why the substitution lives here and not in `dreamvm-etf`
 //!
-//! `dreamvm-etf::dream_to_etf` is the shared term<->ETF codec, also used by the
-//! `term_to_binary/1,2` BIF (`dreamvm-bif-erlang`). `term_to_binary` must NOT
-//! substitute: it serialises a term faithfully, and a local pid passed to
-//! `term_to_binary` on a non-distributed node legitimately encodes as
-//! `nonode@nohost`. The node substitution is specific to the *distribution* send
-//! path, where the registered node identity is known and the peer needs the
-//! resolved sender node. So it lives in `dreamvm-distribution` (L8) as a
-//! post-`dream_to_etf` rewrite, applied only on the wire-send primitives, with
-//! the identity threaded down from the L9 `DreamNode` coordinator that owns it.
+//! `dreamvm-etf::dream_to_etf` is the shared term<->ETF codec, also used by
+//! the `term_to_binary/1,2` BIF (`dreamvm-bif-erlang`). `term_to_binary`
+//! must NOT substitute: it serialises a term faithfully, and a local pid
+//! passed to `term_to_binary` on a non-distributed node legitimately
+//! encodes as `nonode@nohost`. The node substitution is specific to the
+//! *distribution* send path, where the registered node identity is known
+//! and the peer needs the resolved sender node. So it lives in
+//! `dreamvm-distribution` as a post-`dream_to_etf` rewrite, applied only
+//! on the wire-send primitives, with the identity threaded down from the
+//! `DreamNode` coordinator that owns it.
 
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -51,11 +47,11 @@ use erly_symbols::{Atom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef
 /// The registered local-node identity used to resolve local pids/ports/refs at
 /// wire-encode time (DREAM's stand-in for OTP's `erts_this_node`).
 ///
-/// Constructed by the L9 `DreamNode` coordinator from its node name +
-/// EPMD-assigned creation (`DreamNode::node_creation`) and passed down to the L8
+/// Constructed by the `DreamNode` coordinator from its node name +
+/// EPMD-assigned creation (`DreamNode::node_creation`) and passed down to the
 /// send primitives. A node that has not registered (no `listen`) has no
 /// identity, so the send primitives receive `None` and encode local terms
-/// unchanged -- correct for a non-distributed node.
+/// unchanged, correct for a non-distributed node.
 #[derive(Debug, Clone)]
 pub struct LocalNodeIdentity {
     /// The registered node-name atom (e.g. `dream@host`), substituted onto a
@@ -77,14 +73,14 @@ impl LocalNodeIdentity {
     /// node + creation, returning the rewritten term.
     ///
     /// A term whose node atom matches the local node (either the boot
-    /// sentinel `nonode@nohost` -- non-distributed VM, or
-    /// `Scheduler::with_node`-not-used -- OR the configured live name)
-    /// is local and gets its creation stamped from `self.creation`. Any
-    /// term already carrying a foreign node atom -- a peer's pid being
-    /// relayed -- is left untouched. Walks tuples, lists, and maps so a
-    /// local pid nested in the message payload (not just the top-level
-    /// `From`) is resolved too, matching OTP, where `erts_this_node`
-    /// resolution happens per-term during the recursive `enc_term` walk.
+    /// sentinel `nonode@nohost` for a non-distributed VM, or a
+    /// `Scheduler::with_node`-configured live name) is local and gets its
+    /// creation stamped from `self.creation`. Any term already carrying a
+    /// foreign node atom (a peer's pid being relayed) is left untouched.
+    /// Walks tuples, lists, and maps so a local pid nested in the message
+    /// payload (not just the top-level `From`) is resolved too, matching OTP,
+    /// where the equivalent substitution happens per-term during the
+    /// recursive encode walk.
     ///
     /// `Scheduler::with_node` mints pids with the live node atom and creation
     /// zero, while older or unnamed paths use the `nonode@nohost` sentinel.

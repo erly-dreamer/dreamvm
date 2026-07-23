@@ -5,14 +5,6 @@
 //! established [`PeerConnection`] used to send and receive control messages.
 //! The caller may use the client's simple stored-connection API or place
 //! returned peers in the unified pool owned by `dreamvm-node`.
-//!
-//! # OTP citations
-//!
-//! - EPMD protocol: `lib/kernel/src/erl_epmd.erl`.
-//! - Dist handshake initiator: `lib/kernel/src/dist_util.erl`.
-//! - Mandatory OTP-26 flags: `erts/emulator/beam/erl_dflags.h` (`DFLAG_MANDATORY_25_DIGEST`,
-//!   `DFLAG_BIG_CREATION`).
-//! - Net-tick interval default (60 s): `lib/kernel/src/dist_util.erl:net_ticktime/0`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -55,58 +47,24 @@ use crate::transport::DistTransport;
 
 /// Distribution capabilities advertised by DREAM.
 ///
-/// OTP 26 made two flags mandatory beyond the OTP-25 set: `DFLAG_V4_NC`
-/// (64-bit node containers -- pids/ports/refs with a full creation word) and
-/// `DFLAG_UNLINK_ID` (the OTP-23 unlink protocol).  Both live in
-/// `DFLAG_DIST_MANDATORY_26`.  An OTP 26+ peer rejects any initiator whose
-/// advertised flags lack a mandatory bit (`dist.c:5175`:
-/// `if (~flags & DFLAG_DIST_MANDATORY) ... goto badarg`), replying
-/// `not_allowed`.  The pinned reference node is OTP 29.0.1, so `DFLAG_V4_NC`
-/// is required for any handshake in the development environment.
-///
-/// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
-/// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals),
-/// `DFLAG_SEND_SENDER`, `DFLAG_ALIAS` (process-alias delivery via
-/// `DOP_ALIAS_SEND`, op 33 -- required for `gen_server:call` / `rpc:call`
-/// replies when the caller uses an alias-tagged `From`; see OTP's
-/// `gen.erl:549-550`), `DFLAG_DIST_MONITOR` + `DFLAG_DIST_MONITOR_NAME`
-/// (cross-node `monitor/2` via `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT`, by pid
-/// and by registered name -- both in OTP's `DFLAG_DIST_HOPEFULLY`; without them
-/// a real C peer's `erts_dsig_send_monitor` / `erts_dsig_send_m_exit` skip the
-/// monitor DOPs and silently downgrade a cross-node monitor to connection
-/// supervision only, so its `DOWN` never arrives until nodedown), and
-/// `DFLAG_FRAGMENTS` (send-side fragmentation of
-/// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
-/// and inbound reassembly), and `DFLAG_ALTACT_SIG` (the OTP-28+ unified signal
-/// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals),
-/// and `DFLAG_UNICODE_IO` (modern I/O requests retain their explicit encoding).
-/// `erly-erldist` negotiates these advertised capabilities with the peer. Without
-/// `DFLAG_FRAGMENTS`, large Phoenix Presence state replication payloads that
-/// exceed 64 KiB are silently dropped: OTP will not send fragments to a peer
-/// that did not advertise the flag, and DREAM will not fragment its own outbound
-/// sends.  Without `DFLAG_ALTACT_SIG`, an OTP-28+ peer continues to use the
-/// legacy `ALIAS_SEND` (op 33) for `gen_server:call` replies.
-/// Without `DFLAG_UNICODE_IO`, OTP strips the encoding element from remote
-/// `get_line` / `get_until` requests for pre-R16 compatibility. DREAM ships
-/// the current OTP group server, which expects the encoded form; a remote shell
-/// consequently crashes before its first prompt if the flag is absent.
+/// The advertised set covers every opcode and feature a real OTP peer
+/// negotiates today: the OTP-26 mandatory bits (`DFLAG_V4_NC` for 64-bit node
+/// containers, `DFLAG_UNLINK_ID` for the OTP-23 unlink protocol, plus the
+/// OTP-25 mandatory digest and big-creation bits), the atom-cache
+/// distribution header, separate-ETF-payload EXIT signals, alias delivery,
+/// cross-node monitors by pid and registered name, send-side fragmentation
+/// and inbound reassembly, the OTP-28 unified alternative-action signal, and
+/// Unicode-preserving remote I/O requests. `erly-erldist` negotiates these
+/// advertised capabilities with the peer.
 ///
 /// `published` controls whether `DFLAG_PUBLISHED` is advertised. A published
-/// node is a *visible* node (`erl -name` / `-sname`); a node that omits it is
-/// *hidden* (`erl -hidden`), excluded from `nodes/0` and the global name
+/// node is a *visible* node (`erl -name` / `-sname`); a node that omits it
+/// is *hidden* (`erl -hidden`), excluded from `nodes/0` and the global name
 /// registry. The initiator path leaves it off (a dialing client's own
-/// visibility is established by its EPMD registration, not the connect flags),
-/// and the acceptor chooses the value from its visibility configuration. OTP:
-/// `DFLAG_PUBLISHED` (bit `0x01`, `dist.h`); the
-/// publish/hidden choice is `dist_util.erl:148` (`make_this_flags`).
+/// visibility is established by its EPMD registration, not the connect
+/// flags), and the acceptor chooses the value from its visibility
+/// configuration.
 ///
-/// OTP reference: `erts/emulator/beam/dist.h:66` `DFLAG_V4_NC`
-/// (`((Uint64)0x4) << 32`, bit 34); `dist.h:92-98` `DFLAG_DIST_MANDATORY_26`
-/// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
-/// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
-/// (bit `0x40000`); `DFLAG_FRAGMENTS` (bit `0x800000`, `dist.h`) and
-/// `ERTS_DIST_FRAGMENT_SIZE` (64 KiB, `dist.h`);
-/// `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37, `dist.h:69`).
 /// Resolve every locally-minted pid/port/ref in an outbound ETF payload to the
 /// registered node + creation, when the node has registered. A no-op when
 /// `local_id` is `None` (a non-distributed node, correctly `nonode@nohost`/0).
@@ -208,9 +166,9 @@ fn resolve_local_from(msg: DistMessage, local_id: Option<&LocalNodeIdentity>) ->
 /// and the `route_message` fallback) are built in the legacy shape because no
 /// connection is in scope there. The sender picks the negotiated variant at
 /// flush, mirroring OTP's `erts_dsig_send_exit` / `erts_dsig_send_exit2` /
-/// `erts_dsig_send_m_exit`, which consult dflags at the connection
-/// (`dist.c:1776`, `dist.c:1794`, `dist.c:1510`). With the flag clear (or for
-/// any non-exit reply) the message passes through unchanged.
+/// `erts_dsig_send_m_exit`, which consult dflags at the connection. With the
+/// flag clear (or for any non-exit reply) the message passes through
+/// unchanged.
 fn select_exit_payload_variants(msg: DistMessage, exit_payload: bool) -> DistMessage {
     if !exit_payload {
         return msg;
@@ -277,23 +235,14 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
 
 /// Why a peer connection went down, mapped from erly's wire `NodeDownReason`.
 ///
-/// DREAM's own (layer-9-facing) projection of `erly_erldist::NodeDownReason`,
-/// so the node coordinator can map a disconnect to the correct
-/// link/monitor-exit reason and `monitor_nodes` `nodedown_reason` without
-/// depending on `erly-erldist` directly. The distinction the nodedown fan-out
-/// keys on:
+/// DREAM's projection of `erly_erldist::NodeDownReason`, so the node
+/// coordinator can map a disconnect to the correct link/monitor-exit reason
+/// and `monitor_nodes` `nodedown_reason` without depending on `erly-erldist`
+/// directly. The distinction the nodedown fan-out keys on:
 ///
 /// - [`NodeDownCause::ConnectionClosed`] / [`NodeDownCause::SendNetTickFailed`]
 ///   -> local link/monitor exit reason `noconnection`.
 /// - [`NodeDownCause::NetTickTimeout`] -> exit reason `net_tick_timeout`.
-///
-/// # OTP citation
-///
-/// `lib/kernel/src/net_kernel.erl` `nodedown_reason`s
-/// (`m:net_kernel#nodedown_reasons`): `connection_closed`,
-/// `net_tick_timeout`, `{send_net_tick_failed, _}`. `erts/.../dist.c`
-/// `erts_do_net_exits` synthesises the local EXIT/DOWN with reason
-/// `am_noconnection` for the connection-loss cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeDownCause {
     /// The peer closed the connection (EOF / reset / undecodable frame).
@@ -309,7 +258,7 @@ pub enum NodeDownCause {
     SendNetTickFailed,
     /// erly surfaced a fatal `BadFrame` (an unsupported / undecodable control
     /// op) rather than a typed close. Folds to `noconnection` like a closed
-    /// connection -- there is no live peer to talk to once a frame is
+    /// connection: there is no live peer to talk to once a frame is
     /// unparseable.
     BadFrame,
 }
@@ -318,7 +267,7 @@ impl NodeDownCause {
     /// The local link/monitor exit-reason atom name for this cause.
     ///
     /// `net_tick_timeout` for a tick timeout; `noconnection` for every
-    /// connection-loss cause, matching OTP `erts_do_net_exits`.
+    /// connection-loss cause.
     pub fn exit_reason_atom(self) -> &'static str {
         match self {
             NodeDownCause::NetTickTimeout => "net_tick_timeout",
@@ -350,6 +299,13 @@ pub struct PollOutcome {
 /// Returns `Ok(Some(routed))` for a live connection (number of messages
 /// routed), or `Ok(None)` if the connection closed or hit a fatal bad frame and
 /// should be dropped by the caller.
+///
+/// # Errors
+///
+/// Returns `Err` only when the underlying transport returned a typed error
+/// other than a clean close (broken pipe, malformed frame, ETF decode error
+/// that is not an atom-cap overflow). A closed or bad-frame connection
+/// returns `Ok(None)`.
 pub(crate) async fn poll_peer(
     peer: &mut PeerConnection,
     proc_table: &mut ProcessTable,
@@ -391,8 +347,8 @@ pub struct PeerConnection {
     /// The local node's name atom, used by [`collect_dist_events_for_recipient`] to identify
     /// this-node pids/refs/ports nested in an inbound message payload and strip
     /// their wire creation back to the canonical `0` (the inbound inverse of the
-    /// outbound `LocalNodeIdentity::resolve`). Node identity -- not creation
-    /// alone -- is the discriminator: a peer's pid can carry a creation equal to
+    /// outbound `LocalNodeIdentity::resolve`). Node identity, not creation
+    /// alone, is the discriminator: a peer's pid can carry a creation equal to
     /// our incarnation's, so only the node atom reliably says "this is ours".
     /// `None` for a node with no parseable registered name (the nested
     /// normalization is then a no-op, identical to the non-distributed case).
@@ -489,7 +445,7 @@ impl PeerConnection {
     /// node identity + the peer creation and builds the [`DistOutQueue`]. Both
     /// transports drive that watermark through the accumulating producer (the
     /// send path's `note_frame_queued` / `reconcile_flushed`), so no per-frame
-    /// traffic observer is attached here -- see the body.
+    /// traffic observer is attached here; see the body.
     pub(crate) fn assemble(
         conn: DistTransport,
         peer_creation: u32,
@@ -576,11 +532,11 @@ impl PeerConnection {
     /// Serve-loop backstop drain (accumulating producer): push whatever the
     /// socket will accept right now with a NON-BLOCKING `try_flush`, then
     /// reconcile the `+zdbbl` watermark down to the transport's real pending
-    /// bytes -- recording a resume once the queue drains below `+zdbbl / 2`.
+    /// bytes, recording a resume once the queue drains below `+zdbbl / 2`.
     ///
     /// The daemon serve loop calls this once per cycle so a peer that was busy
     /// and has since started reading drains and RESUMES its parked senders on the
-    /// same cycle it caught up -- without any sender having to send again.
+    /// same cycle it caught up, without any sender having to send again.
     /// Reconciling off `pending_write_bytes` (rather than this call's `try_flush`
     /// return alone) also absorbs any bytes erly's `poll` flushed on the read
     /// path, so the watermark can never get stuck busy after the buffer genuinely
@@ -632,7 +588,7 @@ impl PeerConnection {
     /// of silence) and hands back the raw decoded events. It touches only the
     /// socket, never the `ProcessTable`, so the node coordinator can drive this
     /// phase across *all* pool peers concurrently with a short `read_timeout`
-    /// (`futures::future::join_all`) -- a quiet peer returns its empty slice
+    /// (`futures::future::join_all`): a quiet peer returns its empty slice
     /// quickly rather than blocking the join for a full tick interval, so an
     /// active peer's traffic is observed promptly. The routing phase
     /// ([`route_events`](Self::route_events)) then runs sequentially against the
@@ -726,12 +682,20 @@ impl PeerConnection {
     /// drains that inbox and performs the `ProcessTable` mutations. The
     /// production node path uses a persistent inbox drained by the scheduler.
     ///
-    /// # Connection-level recording (Q2)
+    /// # Connection-level recording
     ///
     /// Connection-level `dist_links` / `dist_monitors` recording on
-    /// `PeerConnection` still happens here (before the collect call), per the
-    /// design's "option (a)" resolution: only `ProcessTable` writes move to the
-    /// scheduler; connection-level bookkeeping stays dist-side.
+    /// `PeerConnection` still happens here (before the collect call): only
+    /// `ProcessTable` writes move to the scheduler; connection-level bookkeeping
+    /// stays dist-side.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if a transport send needed for a wire-level reply
+    /// (UNLINK_ID_ACK, noproc MONITOR_P_EXIT, spawn-reply cleanup) fails for a
+    /// reason other than a typed clean close, or if the gather phase raised a
+    /// non-close error. A peer close surfaces as `Ok` with
+    /// [`PollOutcome::closed`] set rather than as `Err`.
     pub async fn route_events(
         &mut self,
         events: Vec<DistEvent>,
@@ -1313,14 +1277,12 @@ impl PeerConnection {
     /// exits.
     ///
     /// `local_id` resolves the locally-minted `watcher` pid to the registered
-    /// node + creation before it goes on the wire, matching OTP's
-    /// `enc_internal_pid` resolution in `external.c`.
+    /// node + creation before it goes on the wire (the analogue of OTP's
+    /// per-encode `erts_this_node` substitution on internal pids).
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_monitor` (line 1527):
-    /// `{DOP_MONITOR_P, Local pid, Remote pid or name, Ref}`.  The origin
-    /// monitor is recorded via `erts_monitor_dist_insert` in the same path.
+    /// Returns `Err` if the wire send fails.
     pub async fn send_monitor_p(
         &mut self,
         watcher: &ErlPid,
@@ -1335,19 +1297,17 @@ impl PeerConnection {
     /// Send `DOP_MONITOR_P` for either a remote PID or a remote registered name.
     ///
     /// When `watched_name` is `Some(Name)`, the wire `Watched` term is the
-    /// registered *name atom* (OTP `erts_dsig_send_monitor`: a
-    /// `monitor(process, {Name, Node})` puts the name on the wire, not a pid),
-    /// and the connection's node determines `Node`. `target` is then the
-    /// node-derived placeholder pid the BIF parked (the ref is the real key in
-    /// `local_monitors`); recording it keeps the nodedown `noconnection` DOWN
-    /// fan-out uniform. When `watched_name` is `None`, this is the plain
-    /// remote-pid monitor (`Watched = target`).
+    /// registered *name atom* (a `monitor(process, {Name, Node})` puts the
+    /// name on the wire, not a pid), and the connection's node determines
+    /// `Node`. `target` is then the node-derived placeholder pid the BIF
+    /// parked (the ref is the real key in `local_monitors`); recording it
+    /// keeps the nodedown `noconnection` DOWN fan-out uniform. When
+    /// `watched_name` is `None`, this is the plain remote-pid monitor
+    /// (`Watched = target`).
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_monitor` (line 1527):
-    /// `{DOP_MONITOR_P, Local pid, Remote pid or name, Ref}` -- the third
-    /// element is `is_atom(watched) ? name : pid`.
+    /// Returns `Err` if the wire send fails.
     pub async fn send_monitor_p_named(
         &mut self,
         watcher: &ErlPid,
@@ -1449,12 +1409,10 @@ impl PeerConnection {
     /// `local_id` resolves the locally-minted `watcher` pid to the registered
     /// wire identity.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from
-    /// `erts_proc_exit_handle_monitor` when the watcher exits, and from the
-    /// `demonitor/1,2` BIF path).  The control tuple is
-    /// `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
+    /// Returns `Err` if the wire send fails. The connection record is removed
+    /// only after a successful send.
     pub async fn send_demonitor_p(
         &mut self,
         watcher: &ErlPid,
@@ -1540,14 +1498,11 @@ impl PeerConnection {
     /// (`Process.links`) so an inbound `DOP_EXIT` from the peer propagates.
     ///
     /// `local_id` resolves the locally-minted `local` pid to the registered
-    /// node + creation before it goes on the wire, matching OTP's
-    /// `enc_internal_pid`.
+    /// node + creation before it goes on the wire.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_link` (line 1453):
-    /// `{DOP_LINK, Local, Remote}`. The dist-side link entry is created via
-    /// `erts_link_dist_insert` in `bif.c::link_opt`.
+    /// Returns `Err` if the wire send fails.
     pub async fn send_link(
         &mut self,
         local: &ErlPid,
@@ -1611,17 +1566,15 @@ impl PeerConnection {
     /// `DOP_PAYLOAD_EXIT2` variant (reason carried as a separate, fragmentable
     /// payload) when the peer negotiated `DFLAG_EXIT_PAYLOAD`. The
     /// `erly-erldist` encoder assigns a fixed opcode per `DistMessage` variant,
-    /// so the SENDER -- not the codec -- selects the variant from the negotiated
+    /// so the sender, not the codec, selects the variant from the negotiated
     /// flag (see the private `choose_exit2_signal` helper). `exit/2` is NOT link-propagated and
     /// creates no connection-level bookkeeping: it is a one-directional exit
     /// signal. `local_id` resolves the locally-minted `from` pid.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/bif.c::exit_2` (line 1862) -> `erts_dsig_send_exit2`
-    /// (`dist.c:1787-1802`): the `dflags & DFLAG_EXIT_PAYLOAD` branch at
-    /// `dist.c:1794` emits `{DOP_PAYLOAD_EXIT2, From, To}` + reason payload; the
-    /// `else` at `dist.c:1798` the legacy `{DOP_EXIT2, From, To, Reason}`.
+    /// Returns `Err` if ETF encoding fails (unsupported term shape) or the
+    /// wire send fails.
     pub async fn send_exit2(
         &mut self,
         from: &ErlPid,
@@ -1646,14 +1599,14 @@ impl PeerConnection {
 
     /// Send an `erlang:exit/2` signal targeting a remote process ALIAS.
     ///
-    /// The alias-ref analogue of [`send_exit2`](Self::send_exit2): OTP routes
-    /// `exit(ExternalAliasRef, Reason)` through `erts_dsig_send_exit2`, which
-    /// emits a `DOP_ALTACT_SIG_SEND` exit signal (`ERTS_DOP_ALTACT_SIG_FLG_EXIT
-    /// | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`) whose `To` is the alias ref and whose
-    /// payload is the exit reason (`dist.c:1805-1822`). Returns `Ok(false)` when
-    /// the peer has not negotiated `DFLAG_ALTACT_SIG` (no legacy wire form
-    /// carries an exit to an alias, so the signal is dropped -- `exit/2` is
-    /// best-effort and always returns `true` to the caller).
+    /// The alias-ref analogue of [`send_exit2`](Self::send_exit2): an
+    /// `exit(ExternalAliasRef, Reason)` is routed through the same OTP path as
+    /// `exit/2` against a pid, emitting a `DOP_ALTACT_SIG_SEND` exit signal
+    /// (`ERTS_DOP_ALTACT_SIG_FLG_EXIT | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`) whose
+    /// `To` is the alias ref and whose payload is the exit reason. Returns
+    /// `Ok(false)` when the peer has not negotiated `DFLAG_ALTACT_SIG` (no
+    /// legacy wire form carries an exit to an alias, so the signal is dropped;
+    /// `exit/2` is best-effort and always returns `true` to the caller).
     ///
     /// The alias ref names the OWNING peer node and is preserved verbatim (it is
     /// foreign identity); only `from` and any local terms in `reason` are
@@ -1662,14 +1615,17 @@ impl PeerConnection {
     /// # EEP-76 priority
     ///
     /// `priority` is the `exit/3 [priority]` option. When set, OTP tags the
-    /// `DOP_ALTACT_SIG_SEND` exit with `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
-    /// (`erts_dsig_send_exit2`, `dist.c:1815-1819`) so the owning node delivers
-    /// the alias-targeted exit message ahead of ordinary mailbox traffic if the
-    /// alias is an active priority alias. The bit is carried verbatim -- the
-    /// sending node cannot verify the remote alias's priority-ness, so the
-    /// receiver downgrades it if not. Without `DFLAG_ALTACT_SIG` there is no wire
-    /// form for an exit-to-alias at all, so the signal is dropped (`Ok(false)`)
-    /// regardless of `priority`.
+    /// `DOP_ALTACT_SIG_SEND` exit with `ERTS_DOP_ALTACT_SIG_FLG_PRIO` so the
+    /// owning node delivers the alias-targeted exit message ahead of ordinary
+    /// mailbox traffic if the alias is an active priority alias. The bit is
+    /// carried verbatim: the sending node cannot verify the remote alias's
+    /// priority-ness, so the receiver downgrades it if not. Without
+    /// `DFLAG_ALTACT_SIG` there is no wire form for an exit-to-alias at all,
+    /// so the signal is dropped (`Ok(false)`) regardless of `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if ETF encoding fails or the wire send fails.
     pub async fn send_exit2_alias(
         &mut self,
         from: &ErlPid,
@@ -1706,10 +1662,10 @@ impl PeerConnection {
     /// `DOP_EXIT` to a peer it has unlinked from. `local_id` resolves the
     /// locally-minted `local` pid.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_unlink` (line 1460):
-    /// `{DOP_UNLINK_ID, Id, Local, Remote}`. `bif.c::unlink_1` (line 1213).
+    /// Returns `Err` if the wire send fails. The connection record is removed
+    /// only after a successful send.
     pub async fn send_unlink(
         &mut self,
         id: u64,
@@ -1785,8 +1741,8 @@ impl PeerConnection {
     ///
     /// Sends `DOP_MONITOR_P_EXIT reason=noproc` back to the remote watcher and
     /// removes the connection-level `dist_monitors` entry that
-    /// `route_events_to_inbox` inserted optimistically (Q2: connection-level
-    /// recording happens before the scheduler checks pid liveness).
+    /// `route_events_to_inbox` inserted optimistically: connection-level
+    /// recording happens before the scheduler checks pid liveness.
     ///
     /// # Wire shape
     ///
@@ -1795,14 +1751,15 @@ impl PeerConnection {
     /// `MONITOR_P`). `Watched` is the *watched name atom* when `watched_name`
     /// is `Some` (a registered-name monitor) so the watcher delivers the
     /// immediate `DOWN` as `{Name, Node}`; otherwise it is `to_local_pid` (the
-    /// non-existent watched process) for a pid-target monitor.
+    /// non-existent watched process) for a pid-target monitor. `local_id`
+    /// resolves a pid-shaped `to_local_pid` (`nonode@nohost` sentinel) to the
+    /// registered node + creation before the frame goes out (a name atom is
+    /// unaffected).
     ///
-    /// OTP citation: `dist.c:2407` -- when the target is dead/missing,
-    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` fires;
-    /// `watched` is the original target (the name atom for the
-    /// `is_atom(watched)` branch, `dist.c:2367-2371`). `local_id` resolves a
-    /// pid-shaped `to_local_pid` (`nonode@nohost` sentinel) to the registered
-    /// node + creation before the frame goes out (a name atom is unaffected).
+    /// # Errors
+    ///
+    /// Returns `Err` if the wire send fails; the caller folds a transport
+    /// error into a peer close exactly as it would for any other send.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         to_local_pid: &ErlPid,
@@ -1851,9 +1808,9 @@ impl PeerConnection {
     /// `trace_token` carries the sender's active `seq_trace` token, already
     /// updated and serialized as the detached 5-tuple
     /// `{Flags, Label, Serial, SenderPid, LastCnt}`. When present, it is attached
-    /// to the control message, causing the
-    /// peer to decode a `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` opcode and install the
-    /// token on the receiving process via `ERL_MESSAGE_TOKEN`.
+    /// to the control message, causing the peer to decode a `DOP_SEND_TT` /
+    /// `DOP_SEND_SENDER_TT` opcode and install the token on the receiving
+    /// process via `ERL_MESSAGE_TOKEN`.
     ///
     /// `local_id` is the registered local-node identity (DREAM's `erts_this_node`
     /// stand-in). When present, every locally-minted pid/port/ref in the encoded
@@ -1862,13 +1819,12 @@ impl PeerConnection {
     /// node that has not registered with EPMD) encodes local terms as
     /// `nonode@nohost` / `0`, the correct shape for a non-distributed node.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c:1643-1693` (`erts_dsig_send_msg`): selects
-    /// `DOP_SEND_SENDER_TT` (op 23) when `DFLAG_SEND_SENDER` + token, `DOP_SEND_TT`
-    /// (op 12) when token but no `DFLAG_SEND_SENDER`, `DOP_SEND_SENDER` (op 22) /
-    /// `DOP_SEND` (op 2) otherwise. The token 5-tuple layout is
-    /// `{Flags, Label, Serial, Sender, LastCnt}` per `erl_process.h:1443-1447`.
+    /// Returns `Err` if ETF encoding fails (unsupported term shape) or the
+    /// underlying transport write fails. A `+zdbbl` busy crossing is recorded
+    /// but does not surface as an error; the caller drains it through
+    /// [`Self::take_busy_dist_suspends`].
     pub async fn send_term(
         &mut self,
         to: &ErlPid,
@@ -1915,8 +1871,8 @@ impl PeerConnection {
     ///
     /// Both transports use the **accumulating producer**: `enqueue` the frame
     /// WITHOUT flushing, feed its wire size (the pending-bytes delta) into the
-    /// watermark via `note_frame_queued` -- which records a TRUE park + a monitor
-    /// crossing on the busy up-crossing -- then do a single NON-BLOCKING
+    /// watermark via `note_frame_queued`, which records a TRUE park + a monitor
+    /// crossing on the busy up-crossing, then do a single NON-BLOCKING
     /// `try_flush` and reconcile the counter to the real pending bytes. A fast
     /// peer drains the frame in that one `try_flush`, so the queue never
     /// accumulates and the sender never parks (zero added latency). A slow peer
@@ -1929,9 +1885,9 @@ impl PeerConnection {
     /// arm previously flushed synchronously inside `send().await` and could not
     /// suspend a backed-up sender; it now backpressures identically to plaintext.
     ///
-    /// OTP: `erts_dsig_send` buffers on `dep->qsize`, suspends the caller + fires
-    /// `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`), resumes
-    /// on the drain below `+zdbbl / 2` (`dist.c:4718-4720`).
+    /// OTP's `erts_dsig_send` buffers on `dep->qsize`, suspends the caller, and
+    /// fires `monitor_busy_dist_port` on the busy up-crossing, then resumes on
+    /// the drain below `+zdbbl / 2`.
     async fn dispatch_with_backpressure(
         &mut self,
         dist_msg: DistMessage,
@@ -1961,7 +1917,7 @@ impl PeerConnection {
     /// The named-destination counterpart of [`PeerConnection::send_term`]: the
     /// message is addressed to the process registered as `to_name` on the peer
     /// node, not to a concrete pid. The node coordinator's `broadcast` fan-out
-    /// (the D2 cross-node hot-reload seam) routes through this per peer.
+    /// (the cross-node hot-reload seam) routes through this per peer.
     ///
     /// When `trace_token` is `Some`, the sender has an active seq_trace token
     /// represented by its detached 5-tuple `{Flags, Label, Serial, SenderPid,
@@ -1970,18 +1926,14 @@ impl PeerConnection {
     /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
     /// based on whether `trace_token` is `Some`.
     ///
-    /// # OTP citation
-    ///
-    /// `erts/emulator/beam/dist.c` `erts_dsig_send_reg_msg`:
-    /// - `{DOP_REG_SEND, From, Cookie, ToName}` control tuple + payload (op 6)
-    /// - `{DOP_REG_SEND_TT, From, Cookie, ToName, TraceToken}` + payload (op 16)
-    ///
-    /// Token 5-tuple layout: `{Flags, Label, Serial, Sender, LastCnt}` per
-    /// `erl_process.h:1443-1447`.
-    ///
     /// `local_id` resolves locally-minted pids/ports/refs (and the `from` sender)
     /// to the registered node + creation so peers can address replies to the
     /// sender. See [`PeerConnection::send_term`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if `to_name` is not a valid atom, ETF encoding fails, or
+    /// the underlying transport write fails.
     pub async fn send_reg(
         &mut self,
         to_name: &str,
@@ -2008,8 +1960,8 @@ impl PeerConnection {
         let etf_token = trace_token.and_then(|token| dream_to_etf(token.as_term()).ok());
 
         // `+zdbbl` back-pressure on the registered-name send path: same model as
-        // `send_term` -- accumulating producer for plaintext (park on the busy
-        // up-crossing), synchronous flush for TLS.
+        // `send_term`, accumulating producer for plaintext (park on the busy
+        // up-crossing) and synchronous flush for TLS.
         let reg_send = DistMessage::RegSend {
             from: resolve_local_pid(from.inner().clone(), local_id),
             to_name: name_atom,
@@ -2026,15 +1978,16 @@ impl PeerConnection {
     /// monitor (carrying the already-ETF-encoded `reason`), then drops the
     /// matching entries. The per-peer half of `DreamNode::exit_local_process`.
     ///
-    /// # OTP citation
-    ///
-    /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
-    /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`).
-    ///
     /// `local_id` resolves the dying process's `from` pid on the outbound wire.
     /// The connection tables compare local pids by their VM-owned `(id, serial)`
     /// identity, so an internal `nonode@nohost` pid and its registered wire
     /// identity select the same records.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if any of the reverse-exit wire sends fails. The first
+    /// transport error short-circuits the remaining flushes; the caller folds
+    /// it into a peer close.
     pub async fn notify_local_exit(
         &mut self,
         local_pid: &ErlPid,
@@ -2065,12 +2018,13 @@ impl PeerConnection {
     ///
     /// `link_setup` / `monitor_setup` encode the reply flags (bit 0 / bit 1):
     /// the requesting peer reads them to learn whether the link and/or monitor
-    /// it asked for were established (OTP `dist.h:185-186`,
-    /// `erl_process.c:13099` `dsflags |= ERTS_DIST_SPAWN_FLAG_*`). The matching
-    /// connection-level `dist_links` / `dist_monitors` entries are inserted by
-    /// the daemon caller (`DreamNode::send_spawn_reply`) before this sends.
+    /// it asked for were established. The matching connection-level
+    /// `dist_links` / `dist_monitors` entries are inserted by the daemon caller
+    /// (`DreamNode::send_spawn_reply`) before this sends.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c` spawn-reply send path.
+    /// # Errors
+    ///
+    /// Returns `Err` if the wire send fails.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
@@ -2122,7 +2076,11 @@ impl PeerConnection {
     /// `DFLAG_SPAWN` must be negotiated; returns `Ok(false)` when it is not
     /// (the caller should deliver an immediate `notsup` reply).
     ///
-    /// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+    /// # Errors
+    ///
+    /// Returns `Err` if `module` or `function` is not a valid atom, ETF
+    /// encoding fails, or the wire send fails. Returns `Ok(false)` (no error)
+    /// when the peer did not negotiate `DFLAG_SPAWN`.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,
@@ -2213,15 +2171,13 @@ impl PeerConnection {
     /// fall back to the ordinary `DOP_ALIAS_SEND` with the priority bit
     /// dropped.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts/emulator/beam/dist.c:1642-1655` (`erts_dsig_send_msg`): the
-    /// `(prio || is_external_ref(remote)) && (dflags & DFLAG_ALTACT_SIG)` branch
-    /// selects `DOP_ALTACT_SIG_SEND`, setting `FLG_ALIAS` for an external ref
-    /// and `FLG_PRIO` when `prio`. `dist.c:1675-1681`
-    /// (`erts_dsig_send_alias_msg`): the fallback builds `{DOP_ALIAS_SEND,
-    /// FromPid, AliasRef}`. `dist.c:2555-2576` / `dist.c:2579+` (receive
-    /// handlers): resolve the ref in the receiver's `alias_table`.
+    /// Returns `Err` if ETF encoding fails or the wire send fails. Returns
+    /// `Ok(false)` (no error) when the peer negotiated neither
+    /// `DFLAG_ALTACT_SIG` nor `DFLAG_ALIAS`: there is no wire form for the
+    /// send, matching OTP's silent-drop semantics for an alias send to a
+    /// peer that does not understand aliases.
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
@@ -2275,14 +2231,14 @@ impl PeerConnection {
 /// `[priority]` option and the peer's negotiated distribution flags.
 ///
 /// Pure decision seam for [`PeerConnection::send_alias`] so the OTP encode
-/// choice (`dist.c:1642-1655`) is unit-testable without a live transport.
+/// choice is unit-testable without a live transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasSendForm {
     /// `DOP_ALTACT_SIG_SEND` (op 37) with `FLG_ALIAS | FLG_PRIO`: a `[priority]`
     /// send to a peer that negotiated `DFLAG_ALTACT_SIG`.
     AltactPrio,
     /// `DOP_ALIAS_SEND` (op 33): an ordinary alias send (also the fallback for a
-    /// `[priority]` send whose peer lacks `DFLAG_ALTACT_SIG` -- the priority bit
+    /// `[priority]` send whose peer lacks `DFLAG_ALTACT_SIG`. The priority bit
     /// has no legacy wire form and is dropped, matching OTP).
     Alias,
     /// No wire form: the peer negotiated neither `DFLAG_ALTACT_SIG` (for a
@@ -2290,10 +2246,10 @@ enum AliasSendForm {
     Drop,
 }
 
-/// Decide the outbound alias-send wire form. Mirrors OTP `erts_dsig_send_msg`
-/// (`dist.c:1642-1655`): `(prio || is_external_ref) && DFLAG_ALTACT_SIG` selects
+/// Decide the outbound alias-send wire form. Mirrors OTP `erts_dsig_send_msg`:
+/// `(prio || is_external_ref) && DFLAG_ALTACT_SIG` selects
 /// `DOP_ALTACT_SIG_SEND`; otherwise an external ref uses `DOP_ALIAS_SEND`. The
-/// `prio` bit is the raw `[priority]` option -- the sending node cannot verify
+/// `prio` bit is the raw `[priority]` option; the sending node cannot verify
 /// the remote alias is an active priority alias, so the receiver downgrades it.
 fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
     if priority && flags.contains(DFlag::AltactSig) {
@@ -2314,10 +2270,6 @@ fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
 /// `DOP_PAYLOAD_EXIT2` variant (op 26, reason carried as a separate payload);
 /// otherwise the legacy `DOP_EXIT2` (op 8, reason inlined). The `erly-erldist`
 /// encoder assigns a fixed opcode per variant, so the sender picks it.
-///
-/// OTP: `erts_dsig_send_exit2` (`erts/emulator/beam/dist.c:1787-1802`); the
-/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1794` selects
-/// `DOP_PAYLOAD_EXIT2`, the `else` at `dist.c:1798` the legacy `DOP_EXIT2`.
 fn choose_exit2_signal(
     exit_payload: bool,
     from: ErlPid,
@@ -2344,7 +2296,7 @@ fn choose_exit2_signal(
 
 /// DREAM's outbound Erlang distribution client.
 ///
-/// Manages outbound connections to C BEAM nodes, routes incoming control
+/// Manages outbound connections to BEAM peers, routes incoming control
 /// messages into the local process model, and encodes outbound SEND messages.
 ///
 /// # Usage
@@ -2365,7 +2317,7 @@ fn choose_exit2_signal(
 ///     Arc::clone(&atom_table),
 /// ).expect("valid node name");
 ///
-/// // Connect to a peer C BEAM node.
+/// // Connect to a peer BEAM node.
 /// let peer = NodeName::parse("peer@localhost").unwrap();
 /// client.connect(&peer).await.unwrap();
 /// # }
@@ -2529,11 +2481,9 @@ impl DistClient {
     /// its dialer so it dials out over TLS, paralleling the acceptor side
     /// (`DistServer::with_tls`). Builder-style; returns `self`.
     ///
-    /// # OTP citation
-    ///
-    /// `-proto_dist inet_tls`: a node selects the TLS distribution module for
-    /// *both* the listen and connect directions; the choice is node-wide, not
-    /// per-peer (`lib/ssl/src/inet_tls_dist.erl`).
+    /// This mirrors OTP's `-proto_dist inet_tls`, which selects the TLS
+    /// distribution module for both the listen and connect directions: the
+    /// choice is node-wide, not per-peer.
     pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
         self.tls = Some(tls);
         self
@@ -2544,15 +2494,12 @@ impl DistClient {
     /// A *visible* node advertises Published on both its acceptor and its
     /// initiator handshakes; the negotiated flag (the AND of both peers' bits) is
     /// what `nodes/0` keys on. The node coordinator calls this so its outbound
-    /// dialer matches the node's configured visibility -- otherwise a visible
+    /// dialer matches the node's configured visibility: otherwise a visible
     /// DREAM node would still dial out as hidden, and `nodes/0` would omit peers
     /// it dialed even when both sides are visible.
     ///
-    /// # OTP citation
-    ///
-    /// `lib/kernel/src/dist_util.erl:148` (`make_this_flags`): a node's publish
-    /// status is fixed for the node and applied to every handshake it runs,
-    /// initiator or acceptor.
+    /// A node's publish status is fixed for the node and applied to every
+    /// handshake it runs, initiator or acceptor.
     pub fn set_visibility(&mut self, published: bool) {
         let node_name = self.identity.node_name.clone();
         let creation = self.identity.creation();
@@ -2617,9 +2564,11 @@ impl DistClient {
     ///
     /// If a connection already exists, it is replaced (the old socket is closed).
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// The connect flow follows `lib/kernel/src/dist_util.erl:handshake_we_started/1`.
+    /// Returns `Err` if the EPMD lookup, TCP connect, or distribution handshake
+    /// fails. A cookie mismatch surfaces as
+    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), DistError> {
         let peer = self.connect_peer(peer_node).await?;
         self.connections.insert(peer_node.clone(), peer);
@@ -2636,14 +2585,16 @@ impl DistClient {
     ///
     /// When TLS is configured ([`with_tls`](Self::with_tls)) the dial runs over
     /// a TLS-wrapped socket (mutual-TLS node auth); otherwise plaintext TCP. The
-    /// returned [`PeerConnection`] is transport-blind -- the coordinator drives a
+    /// returned [`PeerConnection`] is transport-blind: the coordinator drives a
     /// TLS peer and a plaintext peer identically.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `lib/kernel/src/dist_util.erl:handshake_we_started/1` (plaintext);
-    /// `lib/ssl/src/inet_tls_dist.erl:do_setup/7` (the TLS variant: `ssl:connect`
-    /// then the same `dist_util` initiator handshake over the TLS socket).
+    /// Returns `Err` if the EPMD lookup, TCP (or TLS) connect, or distribution
+    /// handshake fails. A cookie mismatch surfaces as
+    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; a TLS-side
+    /// rejection (no peer cert, wrong CA, failed CN/SAN pin) surfaces as
+    /// `DistError::Tls(..)`.
     pub async fn connect_peer(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let conn: DistTransport = match &self.tls {
             None => {
@@ -2697,16 +2648,17 @@ impl DistClient {
     /// where every node in the cluster listens on a fixed port: the caller
     /// constructs `peer_addr` as `peer_host:ERL_DIST_PORT` and dials directly.
     ///
-    /// # OTP note
-    ///
     /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
-    /// none). OTP's own no-EPMD setup path runs a custom `epmd_module`: in
-    /// `inet_tcp_dist.erl` `fam_setup`, `address_please/3` (and, if it does not
-    /// short-circuit the port, `port_please/2,3`) resolve the peer address from
-    /// a convention instead of contacting `epmd`, the module chosen by
-    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`).
-    /// Dialing a precomputed `peer_host:port` directly is the Rust-native
-    /// equivalent.
+    /// none). OTP's own no-EPMD setup path runs a custom `-epmd_module` whose
+    /// `address_please/3` (and, if it does not short-circuit the port,
+    /// `port_please/2,3`) resolve the peer address from a convention instead of
+    /// contacting EPMD. Dialing a precomputed `peer_host:port` directly is the
+    /// Rust-native equivalent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` for the same handshake and transport failure modes as
+    /// [`connect_peer`](Self::connect_peer), except EPMD is not consulted.
     pub async fn connect_peer_at(
         &self,
         peer_node: &NodeName,
@@ -2773,21 +2725,18 @@ impl DistClient {
     /// control message, and flushes it over the connection to the peer node that
     /// owns `to`.
     ///
-    /// Returns `DistError::NoConnection` if there is no active connection to the
-    /// peer node identified by `to.node`.
-    ///
-    /// # OTP citation
-    ///
-    /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`):
-    /// selects `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated,
-    /// `DOP_SEND` otherwise.
-    ///
     /// This standalone-dialer path passes no [`LocalNodeIdentity`]: a bare
-    /// standalone `DistClient` used by single-peer tests is not the EPMD-registered
-    /// node, so local terms encode as `nonode@nohost` / `0`. The registered
-    /// identity is threaded from the L9 `DreamNode` coordinator, which holds the
-    /// authoritative EPMD-assigned creation and calls the [`PeerConnection`]
-    /// send primitives directly with it.
+    /// standalone `DistClient` used by single-peer tests is not the
+    /// EPMD-registered node, so local terms encode as `nonode@nohost` / `0`.
+    /// The registered identity is threaded from the `DreamNode` coordinator,
+    /// which holds the authoritative EPMD-assigned creation and calls the
+    /// [`PeerConnection`] send primitives directly with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistError::NoConnection`] when no active connection is
+    /// registered for `to.node()`. Returns `Err` if ETF encoding or the wire
+    /// send fails.
     pub async fn send(
         &mut self,
         to: &ErlPid,
@@ -2888,11 +2837,11 @@ impl DistClient {
     /// [`PeerConnection::send_queued_monitor_noproc`]. `DreamNode` performs
     /// that ordering automatically.
     ///
-    /// # OTP citation
+    /// # Errors
     ///
-    /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
-    /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`):
-    /// the dist link/monitor tables drive the outbound signal on local death.
+    /// Returns `Err` on the first peer whose reverse-exit flush fails; later
+    /// peers are not visited in that case. The caller should treat the failed
+    /// peer as closed.
     pub async fn notify_local_exit(
         &mut self,
         local_pid: &ErlPid,
@@ -3645,7 +3594,7 @@ mod tests {
     /// mandatory.  `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 |
     /// DFLAG_DIST_MANDATORY_26`; the OTP-26 additions are `DFLAG_V4_NC` and
     /// `DFLAG_UNLINK_ID`.  An OTP 26+ node rejects an initiator missing any
-    /// mandatory bit (`dist.c:5175`).
+    /// mandatory bit.
     #[test]
     fn default_dflags_includes_otp26_mandatory_flags() {
         let flags = default_dflags(false);
@@ -3731,11 +3680,6 @@ mod tests {
     /// for alias-targeted and priority signals.  Without it, an OTP 28+ peer
     /// falls back to the legacy `ALIAS_SEND` (op 33); with it, every
     /// `gen_server:call` reply and priority send arrives via op 37.
-    ///
-    /// OTP reference: `erts/emulator/beam/dist.h:69`
-    /// (`DFLAG_ALTACT_SIG = 0x20 << 32`), `dist.h:105-110`
-    /// (`DFLAG_DIST_HOPEFULLY` includes `DFLAG_ALTACT_SIG`), `dist.c:1646`
-    /// (encode path selects op 37 when the flag is negotiated).
     #[test]
     fn default_dflags_includes_altact_sig() {
         let flags = default_dflags(false);
@@ -3755,19 +3699,15 @@ mod tests {
     /// `default_dflags` must advertise `DFLAG_DIST_MONITOR` (0x08) and
     /// `DFLAG_DIST_MONITOR_NAME` (0x20).
     ///
-    /// Without them a real C BEAM peer's `erts_dsig_send_monitor`
-    /// (`dist.c:1532`) and `erts_dsig_send_m_exit` (`dist.c:1505`) take the
+    /// Without them a real BEAM peer's `erts_dsig_send_monitor` and
+    /// `erts_dsig_send_m_exit` take the
     /// `~ctx->dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)` early
-    /// return -- it skips `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT` entirely and
+    /// return: it skips `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT` entirely and
     /// "reduce[s] this monitor to only supervise the connection", so a
     /// cross-node `monitor/2` never receives its `DOWN` until nodedown. Both
-    /// flags are in OTP's `DFLAG_DIST_HOPEFULLY` (`dist.h:105-106`) and thus the
-    /// `DFLAG_DIST_DEFAULT` every stock node advertises. DREAM<->DREAM masked
+    /// flags are in OTP's `DFLAG_DIST_HOPEFULLY` and thus the
+    /// `DFLAG_DIST_DEFAULT` every stock node advertises. DREAM-to-DREAM masked
     /// this because DREAM's own monitor send does not gate on the flag.
-    ///
-    /// OTP reference: `erts/emulator/beam/erl_dflags.h:33,35`
-    /// (`DFLAG_DIST_MONITOR = 0x08`, `DFLAG_DIST_MONITOR_NAME = 0x20`);
-    /// `dist.h:105-106` (`DFLAG_DIST_HOPEFULLY`).
     #[test]
     fn default_dflags_includes_dist_monitor() {
         for published in [false, true] {
@@ -3850,8 +3790,7 @@ mod tests {
     /// OTP wire format reference:
     /// - `DIST_FRAG_HEADER` (`'E'`, 69): first fragment, carries atom-cache header
     /// - `DIST_FRAG_CONT` (`'F'`, 70): continuation fragments
-    /// - `ERTS_DIST_FRAGMENT_SIZE = 64 KiB` (`erts/emulator/beam/dist.h`)
-    /// - `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`
+    /// - `ERTS_DIST_FRAGMENT_SIZE` = 64 KiB
     #[test]
     fn large_message_fragments_and_reassembles() {
         use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
@@ -3947,12 +3886,11 @@ mod tests {
     /// `seq_id` values so a receiver with both in-flight can reassemble them
     /// independently.
     ///
-    /// OTP reference: `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`
-    /// uses the sender PID as the sequence id; erly uses a monotonically
-    /// incrementing u64 counter, which gives the same uniqueness guarantee within
-    /// a connection lifetime.  `erl_dist_protocol.md` §Fragments: "the
+    /// OTP uses the sender PID as the sequence id; erly uses a monotonically
+    /// incrementing u64 counter, which gives the same uniqueness guarantee
+    /// within a connection lifetime. Per the distribution protocol, the
     /// `SequenceId` identifies the sequence of fragments that make up a single
-    /// message."
+    /// message.
     #[test]
     fn two_large_messages_have_distinct_seq_ids() {
         use erly_erldist::{Connection, DFlags, DistMessage, FRAGMENT_SIZE};
@@ -4037,7 +3975,6 @@ mod tests {
     /// round-trips through Connection::send + Connection::feed_bytes without mutation.
     ///
     /// OTP wire shape (op 33): `{33, FromPid, AliasRef}` + ETF payload.
-    /// Reference: `erts/emulator/beam/dist.c:1675-1681` (emit).
     #[test]
     fn alias_send_encodes_and_decodes() {
         use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
@@ -4108,7 +4045,7 @@ mod tests {
     }
 
     /// `choose_alias_send_form` maps the EEP-76 `[priority]` option + the peer's
-    /// negotiated flags onto the OTP wire choice (`dist.c:1642-1655`): a priority
+    /// negotiated flags onto the OTP wire choice: a priority
     /// send to a `DFLAG_ALTACT_SIG` peer becomes `DOP_ALTACT_SIG_SEND`; every
     /// other case is an ordinary `DOP_ALIAS_SEND` (or a silent drop when neither
     /// flag is negotiated). The `false` cases guard against regressing the
@@ -4143,11 +4080,9 @@ mod tests {
 
     /// `choose_exit2_signal` (the `send_exit2` decision seam) picks the
     /// `DOP_PAYLOAD_EXIT2` variant (op 26) when the peer negotiated
-    /// `DFLAG_EXIT_PAYLOAD` and the legacy `DOP_EXIT2` (op 8) otherwise. This
-    /// is the parity-audit fix: dreamvm advertises `DFLAG_EXIT_PAYLOAD` but
-    /// previously always built `Exit2`. OTP: `erts_dsig_send_exit2`
-    /// (`dist.c:1787-1802`); same discipline as `erly-node-blocking`'s
-    /// `PayloadExit2` vs `Exit2` selection.
+    /// `DFLAG_EXIT_PAYLOAD` and the legacy `DOP_EXIT2` (op 8) otherwise.
+    /// `dreamvm` advertises `DFLAG_EXIT_PAYLOAD` and the sender selects the
+    /// variant from the negotiated flag, mirroring OTP's `erts_dsig_send_exit2`.
     #[test]
     fn exit2_signal_selection_matches_otp() {
         let from = ErlPid::new("dream@host".parse().unwrap(), 1, 0, 1);
@@ -4236,8 +4171,7 @@ mod tests {
     /// alias-exit is `DOP_ALTACT_SIG_SEND` (op 37) with
     /// `FLG_EXIT | FLG_ALIAS | FLG_PRIO` and survives the codec with both
     /// `is_exit` and `prio` set. The owning node downgrades the prio bit if the
-    /// alias is not an active priority alias (`erts_dsig_send_exit2`,
-    /// `dist.c:1815-1819`; receiver gate `erl_proc_sig_queue.c:4670`).
+    /// alias is not an active priority alias.
     #[test]
     fn priority_alias_exit_sets_wire_prio_and_exit_flags() {
         use erly_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage};

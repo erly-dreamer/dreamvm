@@ -11,29 +11,29 @@
 //! for a *different* node and the acceptor has no basis to refuse it at the
 //! TLS layer.
 //!
-//! # OTP reference
+//! # The OTP model
 //!
-//! `lib/ssl/src/inet_tls_dist.erl` `:482-540` (`verify_client/3` /
-//! `verify_server/3`): OTP's TLS distribution supports a custom `verify_fun`
-//! in `ssl_dist_opts`. The verify_fun receives the peer cert after chain
-//! validation passes and can apply additional constraints -- CN/host matching
-//! is the canonical use. Note the asymmetry OTP itself has: the *initiator*
-//! (`verify_server`) knows the node it dialed and pins the server cert to it;
-//! the *acceptor* (`verify_client`) does not know the connecting peer's node
-//! identity at TLS time, so it checks the cert against a configured allowed-host
-//! list and, when that list is empty, allows any CA-valid client cert
-//! (`inet_tls_dist.erl:486-488`, the `{[],_}` "Allow all hosts" clause).
+//! OTP's TLS distribution supports a custom `verify_fun` in `ssl_dist_opts`.
+//! The verify_fun receives the peer cert after chain validation passes and
+//! can apply additional constraints; CN/host matching is the canonical use.
+//! Note the asymmetry OTP itself has: the *initiator* (`verify_server`)
+//! knows the node it dialed and pins the server cert to it; the *acceptor*
+//! (`verify_client`) does not know the connecting peer's node identity at
+//! TLS time, so it checks the cert against a configured allowed-host list
+//! and, when that list is empty, allows any CA-valid client cert (the
+//! `{[],_}` "Allow all hosts" clause).
 //!
 //! DREAM mirrors this asymmetry. The initiator-side pin (`node_name_pin`,
 //! default `true`, configurable via `[tls] node_name_pin = false`) is enforced
 //! during the TLS handshake by the server-certificate verifier. The acceptor
-//! side has no per-node pin: like OTP's empty-allowed-list default, a CA-valid
-//! client cert is accepted regardless of node name (the CA gate is the active
-//! control). The client-certificate verifier is the structural hook for this
-//! side but is a no-op at the CN/SAN layer because the peer node name is
-//! unavailable at TLS time. A per-node acceptor pin would require resolving the
-//! peer's claimed node name after the handshake and re-checking the cert, which
-//! OTP does not do and DREAM does not currently implement.
+//! side has no per-node pin: like OTP's empty-allowed-list default, a
+//! CA-valid client cert is accepted regardless of node name (the CA gate is
+//! the active control). The client-certificate verifier is the structural
+//! hook for this side but is a no-op at the CN/SAN layer because the peer
+//! node name is unavailable at TLS time. A per-node acceptor pin would
+//! require resolving the peer's claimed node name after the handshake and
+//! re-checking the cert, which OTP does not do and DREAM does not currently
+//! implement.
 //!
 //! # How pinning works
 //!
@@ -64,7 +64,7 @@
 //! For the acceptor side the expected node name is not available at TLS time
 //! (it arrives in the dist `send_name` frame only after TLS completes).
 //! The client-certificate verifier therefore skips the CN/SAN check when
-//! `peer_node` is `None` -- the CA gate is still in effect.
+//! `peer_node` is `None`: the CA gate is still in effect.
 
 use erly_erldist_tls_tokio::{ClientCertVerifier, ServerCertVerifier, VerifyError};
 use erly_symbols::NodeName;
@@ -81,7 +81,7 @@ use x509_parser::prelude::*;
 /// Because the node name is not available at TLS time (it arrives in the
 /// dist `send_name` frame post-handshake), `peer_node` is always `None`
 /// here. The verifier delegates to the CA chain (already run by rustls)
-/// and is a no-op at the CN/SAN layer -- matching OTP's acceptor default
+/// and is a no-op at the CN/SAN layer, matching OTP's acceptor default
 /// (empty allowed-host list = accept any CA-valid cert). There is **no**
 /// post-handshake acceptor pin wired today; this struct is the hook point,
 /// present so the code path is exercised and a future per-node acceptor
@@ -159,6 +159,12 @@ impl ServerCertVerifier for ServerSidePinVerifier {
 /// 4. All else -> REJECT.
 ///
 /// Wildcard expansion is intentionally not supported; see module-level docs.
+///
+/// # Errors
+///
+/// Returns `Err` if the certificate cannot be parsed or if no CN/SAN entry
+/// matches the expected host. The error message names the expected host and
+/// lists the CN and SAN entries seen, for diagnosis.
 pub fn verify_node_name_pin(cert: &CertificateDer<'_>, host: &str) -> Result<(), VerifyError> {
     let (_, x509) = X509Certificate::from_der(cert.as_ref()).map_err(|e| {
         VerifyError::new(format!("CN/SAN pin: failed to parse peer certificate: {e}"))
@@ -226,8 +232,7 @@ pub fn verify_node_name_pin(cert: &CertificateDer<'_>, host: &str) -> Result<(),
 
     let reason = format!(
         "CN/SAN pin rejected: expected host '{host}', \
-         cert CN={cn_list:?}, SANs={sans:?}. \
-         OTP ref: inet_tls_dist.erl verify_fun semantics."
+         cert CN={cn_list:?}, SANs={sans:?}."
     );
     tracing::debug!(%reason, "CN/SAN pin: REJECTED");
     Err(VerifyError::new(reason))
@@ -329,9 +334,6 @@ mod tests {
     /// A cert whose CN does not match the host AND has no matching SANs is
     /// rejected. This is the core security invariant: a cert for a different
     /// node must not be accepted.
-    ///
-    /// OTP ref: `inet_tls_dist.erl verify_fun` rejects when cert identity
-    /// does not match the expected peer.
     #[test]
     fn cn_mismatch_rejected() {
         let ca = TestCa::new();
@@ -355,9 +357,6 @@ mod tests {
 
     /// A cert with a DNS SAN that matches the host is accepted even when the
     /// CN is different. SAN takes precedence in the algorithm (checked first).
-    ///
-    /// OTP ref: OTP's ssl library performs standard RFC 6125 identity checks
-    /// where SANs are preferred over CN when present.
     #[test]
     fn san_dns_match_accepted() {
         let ca = TestCa::new();

@@ -1,8 +1,8 @@
 //! DREAM-Term <-> `erly_etf::Term` conversion, delegated to `dreamvm-etf`.
 //!
-//! The canonical conversion lives in `dreamvm-etf` (layer 5) so the
+//! The canonical conversion lives in `dreamvm-etf` so the
 //! `erlang:term_to_binary/1,2` /
-//! `binary_to_term/1,2` BIFs in `dreamvm-bif-erlang` (layer 6) can reach it
+//! `binary_to_term/1,2` BIFs in `dreamvm-bif-erlang` can reach it
 //! without an upward dependency.
 //!
 //! This module is a thin wrapper that delegates to `dreamvm_etf` and maps its
@@ -20,11 +20,6 @@
 //! variant and closes the connection, emitting a `tracing::warn!` with the peer
 //! name before doing so. This prevents a flooding peer from exhausting the
 //! atom table silently.
-//!
-//! OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
-//! `THE_NON_VALUE` when the table is full; the dist frame decoder propagates
-//! that as a decode failure and the distribution controller tears down the
-//! connection (`erts_dist_command/3`).
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
@@ -69,6 +64,12 @@ impl From<dreamvm_etf::EtfError> for DistError {
 /// into `atom_table`.
 ///
 /// Delegates to [`dreamvm_etf::etf_to_dream`].
+///
+/// # Errors
+///
+/// Returns [`DistError::AtomCapExceeded`] when the atom table is full and the
+/// frame introduces a novel atom. Returns
+/// [`DistError::UnsupportedTermShape`] for ETF shapes DREAM does not model.
 pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistError> {
     Ok(dreamvm_etf::etf_to_dream(etf, atom_table)?)
 }
@@ -76,6 +77,11 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.
 ///
 /// Delegates to [`dreamvm_etf::dream_to_etf`].
+///
+/// # Errors
+///
+/// Returns [`DistError::UnsupportedTermShape`] when the input term cannot be
+/// represented in ETF (e.g. `Term::NON_VALUE`).
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, DistError> {
     Ok(dreamvm_etf::dream_to_etf(term)?)
 }

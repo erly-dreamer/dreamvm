@@ -19,9 +19,9 @@ pub enum DistError {
     ///
     /// Wraps `erly_erldist_tls_tokio::TlsDistTokioError`. A peer presenting no
     /// certificate, or one not chaining to the configured CA, surfaces here as
-    /// a TLS-handshake / cert-verification failure -- the mutual-TLS node-auth
-    /// rejection. OTP: `inet_tls_dist` aborts the connection in
-    /// `ssl:handshake/2` before the dist handshake begins.
+    /// a TLS-handshake / cert-verification failure: the mutual-TLS node-auth
+    /// rejection. OTP aborts the connection in `ssl:handshake/2` before the
+    /// dist handshake begins.
     #[error("TLS distribution connection error: {0}")]
     Tls(#[from] erly_erldist_tls_tokio::TlsDistTokioError),
 
@@ -46,10 +46,7 @@ pub enum DistError {
     ///
     /// Per BEAM semantics this is silent for outbound SEND (dead-pid sends are
     /// no-ops). The error variant is exposed so callers that need diagnostics
-    /// can distinguish the case.
-    ///
-    /// OTP: `erts_dsig_send` returns `ERTS_DSIG_SEND_OK` even when the
-    /// target is unknown; the send is a fire-and-forget.
+    /// can distinguish the case. The send is fire-and-forget.
     #[error("local pid not found in process table: {pid}")]
     LocalPidNotFound {
         /// Display of the target pid.
@@ -89,17 +86,12 @@ pub enum DistError {
     /// A peer node attempted to intern more atoms than the local table allows.
     ///
     /// Raised when `AtomTableError::CapExceeded` occurs during distribution
-    /// frame decoding -- a misbehaving or malicious peer could otherwise exhaust
+    /// frame decoding: a misbehaving or malicious peer could otherwise exhaust
     /// the atom table by sending frames containing many novel atom names.
     ///
     /// The distribution receive loop should close the connection cleanly when
     /// it sees this error, emitting a `tracing::warn!` with the peer name before
     /// doing so. This prevents a single flooded peer from bringing down the VM.
-    ///
-    /// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
-    /// `THE_NON_VALUE` when the atom table is full; the dist frame decoder
-    /// propagates that as a decode error and the distribution controller
-    /// (`erts_dist_command/3`) tears down the connection.
     #[error("atom table cap exceeded during distribution frame decoding (cap: {cap})")]
     AtomCapExceeded {
         /// The atom table capacity that was hit.

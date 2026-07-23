@@ -11,14 +11,14 @@
 //! The server exposes the acceptor and receiver-handshake primitives needed to
 //! run a visible node:
 //!
-//! - `DistServer::bind` -> a [`DistListener`](erly_erldist_tokio::DistListener)
+//! - `DistServer::bind` produces a [`DistListener`](erly_erldist_tokio::DistListener)
 //!   bound to a TCP port **and registered with EPMD** (the `ALIVE2_REQ` that
 //!   makes DREAM resolvable by `net_adm:ping` / `nodes/0`). The `DistListener`
 //!   *holds* the [`EpmdRegistration`](erly_epmd_tokio::EpmdRegistration) for its
 //!   lifetime; dropping it unregisters the node from EPMD.
-//! - `DistServer::accept_one` -> run one acceptor handshake to completion,
+//! - `DistServer::accept_one` runs one acceptor handshake to completion,
 //!   producing a [`PeerConnection`] equivalent to `DistClient::connect`.
-//! - `DistServer::poll_all` -> drive accepted peers through the same router as
+//! - `DistServer::poll_all` drives accepted peers through the same router as
 //!   the client.
 //!
 //! # Ownership
@@ -31,28 +31,23 @@
 //! lifetime and owns the accept loop, peer pool, reconnect policy, reverse-exit
 //! handling, and shutdown order.
 //!
-//! # OTP citations
+//! # Handshake and EPMD registration
 //!
-//! - Acceptor handshake state machine: `lib/kernel/src/dist_util.erl:202`
-//!   (`handshake_other_started/1`): `recv_name` (`:209`) -> `send_status` ok
-//!   (`:324`) -> `send_challenge` (`:228`) -> `recv_challenge_reply`
-//!   (`:236`, validates the reply digest against the cookie via `gen_digest`
-//!   at `:467` / `:546`) -> `send_challenge_ack` (`:241`). erly's
-//!   `run_acceptor_handshake` (`erly-erldist-tokio::listener`) drives exactly
-//!   this sequence; cookie authentication is performed inside the handshake
-//!   and a mismatch surfaces as `DistTokioError::AuthFailed`.
-//! - EPMD registration (`ALIVE2_REQ`): `lib/kernel/src/erl_epmd.erl:438`
-//!   (`?EPMD_ALIVE2_REQ` packet build) -> `:450` `wait_for_reg_reply` ->
-//!   `:489` (the daemon replies `ALIVE2_RESP` / `ALIVE2_X_RESP` carrying the
-//!   assigned creation). erly's `EpmdClient::register` (driven inside the
-//!   public `bind`) speaks exactly this transaction and holds the socket open;
-//!   EPMD treats socket-close as deregistration.
-//! - Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
-//! - Publish vs hidden flag: `dist_util.erl:148-155` (`publish_flag`: a node
-//!   advertises `?DFLAG_PUBLISHED` unless it is hidden); `dist_util.erl:915`
-//!   (`publish_type/1`: a peer is `normal` -- listed in `nodes/0` -- iff it set
-//!   `?DFLAG_PUBLISHED`, otherwise `hidden` and only in `nodes(connected)`);
-//!   `DFLAG_PUBLISHED` bit `0x01` in `erts/emulator/beam/dist.h:30`.
+//! The acceptor-side distribution handshake is the receiver sequence
+//! `recv_name` -> `send_status` ok -> `send_challenge` -> validate the reply
+//! digest against the cookie -> `send_challenge_ack`. erly's
+//! `run_acceptor_handshake` drives exactly this sequence; cookie authentication
+//! is performed inside the handshake and a mismatch surfaces as
+//! `DistTokioError::AuthFailed`.
+//!
+//! EPMD registration (`ALIVE2_REQ`) is performed inside the public `bind`. The
+//! daemon replies `ALIVE2_RESP` / `ALIVE2_X_RESP` carrying the assigned
+//! creation. erly's `EpmdClient::register` speaks exactly this transaction and
+//! holds the socket open; EPMD treats socket-close as deregistration.
+//!
+//! A node advertises `?DFLAG_PUBLISHED` unless it is hidden. A peer is
+//! `normal` (listed in `nodes/0`) iff it set `?DFLAG_PUBLISHED`, otherwise
+//! `hidden` and only in `nodes(connected)`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,8 +81,8 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// (`with_visibility(true)`) combines with EPMD registration so `erl -name`
 /// peers resolve DREAM via
 /// `port_please` and list it in `nodes/0` (a `net_adm:ping` succeeds). Hidden
-/// mode (`new`, the conservative default) still registers with EPMD -- so the
-/// node is discoverable -- but advertises as hidden, appearing only in
+/// mode (`new`, the conservative default) still registers with EPMD, so the
+/// node is discoverable, but advertises as hidden, appearing only in
 /// `nodes(connected)`.
 ///
 /// # Usage
@@ -128,8 +123,8 @@ pub struct DistServer {
     /// EPMD daemon address used by `bind` for the `ALIVE2_REQ` registration.
     ///
     /// Defaults to `127.0.0.1:4369` (the standard EPMD port). Override via
-    /// [`DistServer::with_epmd`] -- used by tests that run a private `epmd` on
-    /// an ephemeral port, and by the node coordinator when a non-default EPMD
+    /// [`DistServer::with_epmd`]: used by tests that run a private `epmd` on an
+    /// ephemeral port, and by the node coordinator when a non-default EPMD
     /// address is configured.
     epmd_addr: SocketAddr,
     /// How long an accepted peer may remain silent before the connection times out.
@@ -283,12 +278,9 @@ impl DistServer {
     /// transport selector is node-wide and config-driven, paralleling the dialer
     /// (`DistClient::with_tls`). Builder-style; returns `self`.
     ///
-    /// # OTP citation
-    ///
-    /// `-proto_dist inet_tls`: `lib/ssl/src/inet_tls_dist.erl` wraps the listen
-    /// socket with `ssl:transport_accept` + `ssl:handshake`, enforcing
-    /// `verify_peer` / `fail_if_no_peer_cert` before the `dist_util` acceptor
-    /// handshake.
+    /// This mirrors OTP's `-proto_dist inet_tls`, which wraps the listen socket
+    /// with `ssl:transport_accept` + `ssl:handshake`, enforcing `verify_peer` /
+    /// `fail_if_no_peer_cert` before the acceptor handshake.
     pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
         self.tls = Some(tls);
         self
@@ -307,15 +299,18 @@ impl DistServer {
     /// caller must keep the listener alive for as long as the node should
     /// be discoverable; dropping it closes the registration socket and EPMD
     /// unregisters the node. The lifecycle owner is the node coordinator
-    /// (`dreamvm-node`, L9) -- this layer-8 crate only produces the handle.
+    /// (`dreamvm-node`); this wire crate only produces the handle.
     ///
-    /// # OTP citation
+    /// When TLS is configured ([`with_tls`](Self::with_tls)) the listener
+    /// accepts TLS connections (mutual-TLS node auth); otherwise plaintext
+    /// TCP. Both register with EPMD identically and yield transport-blind
+    /// peers.
     ///
-    /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
-    /// The listen/accept driver mirrors `lib/kernel/src/inet_tcp_dist.erl`.
-    /// When TLS is configured ([`with_tls`](Self::with_tls)) the listener accepts
-    /// TLS connections (mutual-TLS node auth); otherwise plaintext TCP. Both
-    /// register with EPMD identically and yield transport-blind peers.
+    /// # Errors
+    ///
+    /// Returns `Err` if the TCP (or TLS) listen socket cannot be bound, EPMD
+    /// registration fails, or (in TLS mode) the rustls configuration cannot be
+    /// built from the configured PEM material.
     pub async fn bind(&self, listen_addr: SocketAddr) -> Result<DistListenerHandle, DistError> {
         match &self.tls {
             None => {
@@ -351,14 +346,16 @@ impl DistServer {
     /// `EpmdRegistration`), so dropping it closes only the bound socket; EPMD is
     /// not contacted.
     ///
-    /// # OTP note
-    ///
     /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
-    /// none). OTP's own EPMD-less listen path is a custom `epmd_module` whose
+    /// none). OTP's own EPMD-less listen path is a custom `-epmd_module` whose
     /// `listen_port_please/2` returns a fixed port and whose `register_node/3`
-    /// is a no-op (`inet_tcp_dist.erl` `fam_listen`, dispatched via
-    /// `net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`). This
-    /// no-EPMD bind is the Rust-native equivalent of that convention.
+    /// is a no-op. This no-EPMD bind is the Rust-native equivalent of that
+    /// convention.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` for the same bind and transport failure modes as
+    /// [`bind`](Self::bind), except EPMD is not contacted.
     pub async fn bind_without_epmd(
         &self,
         listen_addr: SocketAddr,
@@ -406,9 +403,17 @@ impl DistServer {
     /// registered under the peer's node name for subsequent
     /// [`DistServer::poll_all`] calls.
     ///
-    /// This accepts exactly one connection and returns -- the loop that
+    /// This accepts exactly one connection and returns: the loop that
     /// repeatedly accepts and folds peers into the cluster pool is the node
     /// coordinator's responsibility, not this wire crate's.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the TLS handshake (when configured), the dist
+    /// acceptor handshake, or cookie authentication fails. A wrong-cookie peer
+    /// fails the digest check inside erly and surfaces as
+    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; no
+    /// `PeerConnection` is recorded.
     pub async fn accept_one(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -423,6 +428,10 @@ impl DistServer {
     /// Accept one inbound connection, waiting at most `timeout`.
     ///
     /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`accept_one`](Self::accept_one).
     pub async fn accept_one_with_timeout(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -450,6 +459,10 @@ impl DistServer {
     /// A bad-cookie peer fails the digest check inside erly and surfaces as
     /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; nothing is
     /// returned and no peer is recorded anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`accept_one`](Self::accept_one).
     pub async fn accept_peer(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -471,6 +484,10 @@ impl DistServer {
     /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed. The
     /// timeout-bounded variant of [`DistServer::accept_peer`] the node accept
     /// loop uses so it can interleave accepting with polling existing peers.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`accept_one`](Self::accept_one).
     pub async fn accept_peer_with_timeout(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -530,9 +547,15 @@ impl DistServer {
 
     /// Poll all accepted connections for incoming messages and route them.
     ///
-    /// Identical to `DistClient::poll_all` -- an accepted peer is just a
+    /// Identical to `DistClient::poll_all`: an accepted peer is just a
     /// `DistConnection`, so it drives the same `router::route_message` path via
     /// the shared polling helper. Returns the number of messages routed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` on the first peer whose poll or routing raised a typed
+    /// transport error. A peer close is reported through the poll outcome, not
+    /// as `Err`.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<NodeName> = Vec::new();

@@ -10,21 +10,6 @@
 //! process table, and the atom table, then applies the BEAM-faithful routing
 //! rules.  No I/O; no async.  The caller (`DistClient`) drives the connection
 //! loop and calls this function for each `DistEvent::Message`.
-//!
-//! # OTP citations
-//!
-//! - `SEND` / `SEND_SENDER` routing: `dist.c case DOP_SEND` (line 2519)
-//!   -- `erts_proc_lookup` + `erts_queue_message`.
-//! - `EXIT` / `EXIT2` routing: `dist.c case DOP_EXIT` (line 2747); signal pushed via
-//!   `erts_proc_sig_send_exit` which enqueues onto the signal queue
-//!   (`erl_proc_sig_queue.c`).
-//! - `LINK` routing: `dist.c case DOP_LINK` (line 2223); `erts_proc_sig_send_link`.
-//! - `MONITOR_P` routing: `dist.c case DOP_MONITOR_P` (line 2340); `erts_proc_sig_send_monitor`.
-//! - `MONITOR_P_EXIT` routing: `dist.c case DOP_MONITOR_P_EXIT` (line 2688); `erts_proc_sig_send_monitor_down`.
-//! - `DEMONITOR_P` routing: `dist.c:2414-2459` (case DOP_DEMONITOR_P); for a
-//!   pid target `erts_proc_sig_send_dist_demonitor` removes the monitor entry.
-//! - `UNLINK_ID` / `UNLINK_ID_ACK`: `dist.c:2476-2499`; OTP-23 unlink protocol.
-//! - `REG_SEND`: `dist.c:2453-2460`; lookup the registered name, queue the message.
 
 use std::sync::Arc;
 
@@ -89,18 +74,10 @@ use crate::term_conv::etf_to_dream;
 /// | N > 0 | N (match) | accept -- current incarnation |
 /// | N > 0 | M != N | **reject** -- stale incarnation |
 ///
-/// This mirrors `erts_this_node` comparison in OTP's `dec_is_this_node`
-/// (`external.c`): a pid whose sysname matches the local node but whose
-/// creation differs from `erts_this_node->creation` is treated as an
-/// *external* (stale) pid, never routed to an internal process slot.
-///
-/// # OTP source
-///
-/// `external.c::dec_is_this_node` -- accepts only when `creation ==
-/// erts_this_node->creation` (or the INTERNAL_LOCAL_SYSNAME sentinel for
-/// legacy pids with creation `0`).  `erts_proc_lookup` (dist.c fast path):
-/// `is_internal_pid` + slot lookup; the internal representation carries no
-/// creation, so all post-handshake internal lookups ignore it.
+/// This mirrors OTP's `erts_this_node` comparison: a pid whose sysname
+/// matches the local node but whose creation differs from the live node's
+/// creation is treated as an *external* (stale) pid, never routed to an
+/// internal process slot.
 pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<ErlPid> {
     let creation = pid.creation();
 
@@ -128,7 +105,7 @@ pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<
 ///
 /// Strips the creation field unconditionally, regardless of whether the
 /// incoming creation matches the current node incarnation.  Use this only
-/// where the operation is idempotent with respect to stale pids -- specifically
+/// where the operation is idempotent with respect to stale pids, specifically
 /// removal / lookup paths where the worst case is a no-op:
 ///
 /// - `UNLINK_ID` / `DEMONITOR_P` removals from `dist_links` / `dist_monitors`:
@@ -138,13 +115,11 @@ pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<
 ///   types not yet migrated to `collect_dist_events + apply_events_to_table`).
 /// - Tests that do not need to exercise stale detection.
 ///
-/// All *insert* paths in the Q2 connection-level bookkeeping (`LINK`,
+/// All *insert* paths in the connection-level bookkeeping (`LINK`,
 /// `MONITOR_P`) and all signal-delivery paths (`collect_dist_events`) use
 /// [`normalize_inbound_pid`] instead.
 ///
-/// # OTP source
-///
-/// See `normalize_inbound_pid` for the authoritative OTP reference.
+/// See [`normalize_inbound_pid`] for the authoritative OTP reference.
 pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
 }
@@ -152,13 +127,14 @@ pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
 /// Normalize an inbound-from-dist local monitor/alias ref to the creation-0
 /// key shape `monitors_in` / `alias_table` are keyed under.
 ///
-/// DREAM mints monitor / alias / `make_ref` refs creation-0 via `fresh_ref`,
+/// DREAM mints monitor / alias / `make_ref` refs creation-0 via `freshref`,
 /// and the lookup tables key on that exact `(node, creation = 0, ids)` shape.
 /// On the wire-send path `LocalNodeIdentity::resolve` stamps the EPMD creation
 /// onto a local ref; when a peer bounces that ref back in a DOP_DEMONITOR_P,
 /// DOP_ALIAS_SEND, or an ALTACT alias-exit, the inbound ref carries the EPMD
-/// creation. A lookup keyed on the wire ref then MISSES the creation-0 entry --
-/// the same failure the timer-ref fix established for `make_ref`-keyed timers.
+/// creation. A lookup keyed on the wire ref then MISSES the creation-0 entry,
+/// the same failure the timer-ref analogue established for `make_ref`-keyed
+/// timers.
 ///
 /// This is the ref analogue of [`normalize_inbound_pid`], with one disposition
 /// difference: a ref the demonitor/alias path cannot resolve is a *harmless
@@ -175,18 +151,6 @@ pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
 /// - A stamped local ref is re-minted with creation zero when it matches the
 ///   current incarnation, or while the node is not registered yet.
 /// - A local ref from another creation stays unchanged so lookup misses.
-///
-/// # OTP source
-///
-/// `external.c::dec_is_this_node` (`external.c:3107`) accepts an inbound ref as
-/// *internal* iff `sysname == erts_this_node->sysname && creation ==
-/// erts_this_node->creation` (or the `INTERNAL_LOCAL_SYSNAME` sentinel). The
-/// `NEWER_REFERENCE_EXT` decode (`external.c:4769`) then calls `make_internal_ref`
-/// for an internal ref, **dropping the creation** so the monitor/alias tree keys
-/// on the id words alone (`dist.c:2444` `erts_monitor_tree_lookup`). A foreign
-/// creation stays external and never matches a local entry. DREAM performs the
-/// equivalent normalization at the collect boundary instead of decode time --
-/// the same place [`normalize_inbound_pid`] strips inbound pids.
 pub(crate) fn normalize_inbound_ref(
     ref_: ErlRef,
     local_node: Option<&ErlAtom>,
@@ -611,12 +575,11 @@ fn etf_to_dream_checked(
 /// Push one decoded distribution message onto a [`DistInboxSender`] as a
 /// [`DistEvent`], without touching `ProcessTable`.
 ///
-/// This is the dist-coordinator half of the task-#5 decoupling: all ETF->DREAM
-/// term conversion and pid normalization happen here; the scheduler receives
-/// ready-to-apply values via the inbox and performs all `ProcessTable`
-/// mutations itself at slot entry.
+/// All ETF-to-DREAM term conversion and pid normalization happen here; the
+/// scheduler receives ready-to-apply values via the inbox and performs all
+/// `ProcessTable` mutations itself at slot entry.
 ///
-/// # Stale-pid detection (task #92)
+/// # Stale-pid detection
 ///
 /// `local_creation` is the EPMD-assigned creation for the current node
 /// incarnation (from `LocalNodeIdentity`).  Pass `0` for a non-distributed
@@ -630,10 +593,10 @@ fn etf_to_dream_checked(
 ///   are silently dropped (mirrors OTP's silent drop for a send to an old
 ///   pid: the process does not exist in this incarnation).  `MONITOR_P` with
 ///   a stale pid is forwarded to the apply path, which synthesises the
-///   correct `noproc` reply -- dropping it here would leave the remote
+///   correct `noproc` reply; dropping it here would leave the remote
 ///   watcher's `monitor/2` hanging.
 ///
-/// # Connection-level recording (Q2)
+/// # Connection-level recording
 ///
 /// Per the design, the dist side STILL records `dist_links` / `dist_monitors`
 /// on the `PeerConnection` before pushing the `DistEvent` (the "option (a)"
@@ -641,14 +604,14 @@ fn etf_to_dream_checked(
 /// that need connection-level recording (i.e. `PeerConnection::route_events`)
 /// perform that recording before calling this function.
 ///
-/// # Noproc MONITOR_P (Q1)
+/// # Noproc MONITOR_P
 ///
 /// `collect_dist_events` pushes `DistEvent::MonitorP` without checking pid
-/// liveness (no `ProcessTable` here) -- even for stale pids (see above). The
+/// liveness (no `ProcessTable` here), even for stale pids (see above). The
 /// [`apply_events_to_table`] function handles the noproc case by synthesising
-/// a `MONITOR_P_EXIT noproc` reply. `Scheduler::apply_dist_events` (layer 7)
-/// queues the noproc reply onto `ProcessTable::pending_dist_sends` for the
-/// daemon to flush next loop iteration (chunk 3+ wiring).
+/// a `MONITOR_P_EXIT noproc` reply. `Scheduler::apply_dist_events` queues
+/// the noproc reply onto `ProcessTable::pending_dist_sends` for the daemon
+/// to flush next loop iteration.
 ///
 /// # REG_SEND name resolution
 ///
@@ -664,7 +627,7 @@ fn etf_to_dream_checked(
 /// 2. **Apply** (`apply_events_to_table` / `Scheduler::apply_dist_events`): the
 ///    full `whereis_name` resolution runs after the event is drained from the
 ///    inbox. Names that are interned but not currently registered are silently
-///    dropped here, matching OTP `dist.c case DOP_REG_SEND` behaviour.
+///    dropped here, matching OTP's `DOP_REG_SEND` behaviour.
 ///
 /// # Return value
 ///
@@ -675,9 +638,12 @@ fn etf_to_dream_checked(
 ///   the peer tried to intern a new atom. The caller must close the peer
 ///   connection cleanly and emit a `tracing::warn!`.
 ///
-/// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` -- returns
-/// `THE_NON_VALUE` when the table is full; `erts_dist_command/3` tears down
-/// the connection on decode failure.
+/// # Errors
+///
+/// Returns [`DistError::AtomCapExceeded`] when the atom table is full and the
+/// peer tried to intern a new atom via an inbound frame. Any other conversion
+/// error (unsupported shape, decode failure) is mapped to `Ok(false)` so
+/// routing of subsequent messages in the batch is not aborted.
 pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
@@ -1553,16 +1519,14 @@ pub struct ApplyOutcome {
     /// `SPAWN_REQUEST` carrying the link option. The caller inserts each into
     /// the peer connection's `dist_links` so the reverse `DOP_EXIT` fires when
     /// the local child exits (the process table has no handle to the
-    /// per-connection table). OTP analogue: `erts_link_dist_insert` on the
-    /// child's `ERTS_LNK_TYPE_DIST_PROC` link (`erl_process.c:13065`).
+    /// per-connection table).
     pub spawn_links: Vec<(erly_symbols::Pid, erly_symbols::Pid)>,
     /// `(spawn_ref, local_child, remote_watcher)` monitor triples established
     /// by a `SPAWN_REQUEST` carrying the monitor option. The caller inserts
     /// each into the peer connection's `dist_monitors` so the reverse
     /// `DOP_MONITOR_P_EXIT` fires when the local child exits
     /// (`PeerConnection::notify_local_exit` drains `dist_monitors`). Parallel
-    /// to `spawn_links`. OTP analogue: `erts_monitor_dist_insert` on the
-    /// child's `ERTS_MON_TYPE_DIST_PROC` monitor (`erl_process.c:13077`).
+    /// to `spawn_links`.
     pub spawn_monitors: Vec<(erly_symbols::Ref, erly_symbols::Pid, erly_symbols::Pid)>,
     /// Registered-name monitors resolved by the compatibility router. The
     /// caller binds each ref to the selected process in its peer connection;
@@ -1589,11 +1553,9 @@ pub struct ApplyOutcome {
 /// Returns an [`ApplyOutcome`] carrying:
 ///
 /// - `replies`: the list of reply messages that must be sent back to the peer
-///   on the same connection:
-///   - `DistMessage::MonitorPExit { reason: noproc }` when a `MonitorP` event
-///     finds the target pid absent (OTP `dist.c:2379-2412`).
-///   - `DistMessage::UnlinkIdAck` for `Unlink` events with a non-zero `id`
-///     (OTP `erl_proc_sig_queue.c:2753`).
+///   on the same connection. Includes `DistMessage::MonitorPExit { reason:
+///   noproc }` when a `MonitorP` event finds the target pid absent, and
+///   `DistMessage::UnlinkIdAck` for `Unlink` events with a non-zero `id`.
 /// - `delivered`: count of events that produced an observable effect (a
 ///   mailbox delivery, signal push, monitor-table mutation, or reply). Events
 ///   that were silently dropped (e.g. `Send` to a dead pid, `RegSend` to an
@@ -1607,13 +1569,12 @@ pub struct ApplyOutcome {
 /// The caller is responsible for flushing replies and executing connection
 /// actions. [`crate::PeerConnection::route_events`] does both automatically.
 ///
-/// # Layer note
+/// # Errors
 ///
-/// This function lives in `dreamvm-distribution` (layer 8) because it needs
-/// both `ProcessTable` (layer 6) and `DistMessage` (from `erly-erldist-tokio`).
-/// `Scheduler::apply_dist_events` (layer 7) performs the equivalent mutations
-/// without generating wire-level reply messages -- that is the chunk-3+ path
-/// where the scheduler drives the inbox at slot entry.
+/// This function itself does not return `Err`. ETF conversion errors that
+/// surface during application are folded into the `delivered` count (a
+/// dropped event is not counted). Atom-cap errors are observed at collect
+/// time, not here.
 pub fn apply_events_to_table(
     events: Vec<DistEvent>,
     table: &mut ProcessTable,
@@ -2352,11 +2313,8 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
 /// single-peer `DistClient` path delivers the same shapes as the sched-drain
 /// path). The Info term carries ONLY the keys the subscriber requested, so the
 /// `global_name_server` shape `monitor_nodes(true, #{connection_id => true})`
-/// receives `{nodeup, Node, #{connection_id => CId}}` (no `node_type`), the
-/// clause `global.erl:1433` matches.
-///
-/// OTP citation: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
-/// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`.
+/// receives `{nodeup, Node, #{connection_id => CId}}` (no `node_type`), which
+/// `global`'s receive clause matches.
 fn deliver_nodeup(
     node: &str,
     connection_id: Option<u64>,
@@ -2477,9 +2435,6 @@ fn deliver_nodeup(
 ///
 /// Called from [`apply_events_to_table`] for `DistEvent::NodeDown` events.
 /// Mirrors the scheduler's `apply_nodedown_to_table`.
-///
-/// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
-/// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
 // Mirrors every NodeDown event field at the direct ProcessTable compatibility
 // seam; grouping unrelated booleans only to shorten the signature obscures the
 // event contract.
@@ -2766,9 +2721,7 @@ pub enum RouteOutcome {
     /// link on the local side (via `Signal::Unlink`) and replies with
     /// `UNLINK_ID_ACK` so the originator can finalise its own unlink.  The
     /// pure router cannot perform I/O, so it returns the reply for the async
-    /// caller (`DistClient::poll_all`) to flush over the connection.
-    ///
-    /// OTP: `erl_proc_sig_queue.c:2753` (`reply_dist_unlink_ack`) -- the ack
+    /// caller (`DistClient::poll_all`) to flush over the connection.  The ack
     /// carries the same `id`, swapped pids, on the same connection.
     SignalPushedWithReply {
         /// The pid that received the signal.
@@ -2780,33 +2733,24 @@ pub enum RouteOutcome {
     /// the peer on the same connection.
     ///
     /// Used by `MONITOR_P` against a dead/missing local pid: OTP does not
-    /// silently drop -- it immediately replies `DOP_MONITOR_P_EXIT` with reason
-    /// `noproc` so the remote `monitor/2` resolves to a `{'DOWN', Ref, process,
-    /// Pid, noproc}` instead of hanging.  The pure router cannot perform I/O,
-    /// so it returns the reply for the async caller to flush.
-    ///
-    /// OTP: `dist.c:2379-2412` (case DOP_MONITOR_P, target internal-but-not-
-    /// alive -> `erts_dsig_send_m_exit(..., am_noproc)`).
+    /// silently drop, it immediately replies `DOP_MONITOR_P_EXIT` with reason
+    /// `noproc` so the remote `monitor/2` resolves to a `{'DOWN', Ref,
+    /// process, Pid, noproc}` instead of hanging.  The pure router cannot
+    /// perform I/O, so it returns the reply for the async caller to flush.
     ReplyOnly {
         /// The control message to send back to the peer.
         reply: Box<DistMessage>,
     },
     /// A monitor recorded on a local process was removed (inbound DEMONITOR_P).
     ///
-    /// No signal is enqueued and no wakeup is recorded -- removing a monitor
+    /// No signal is enqueued and no wakeup is recorded: removing a monitor
     /// does not make the target runnable.  The caller counts it as routed.
-    ///
-    /// OTP: `dist.c:2432-2438` (case DOP_DEMONITOR_P, `is_internal_pid(watched)`
-    /// -> `erts_proc_sig_send_dist_demonitor`).
     MonitorRemoved {
         /// The local process whose `monitors_in` entry was removed.
         to: ErlPid,
     },
     /// The target pid was not in the local process table (process already
     /// exited). The message is silently dropped per BEAM semantics.
-    ///
-    /// OTP: `erts_proc_lookup` can return NULL in `dist.c case DOP_SEND` (line 2519);
-    /// the send is silently discarded.
     Dropped,
     /// The message was an unsupported opcode or a shape DREAM does not
     /// handle; logged and skipped.
@@ -2822,12 +2766,12 @@ pub enum RouteOutcome {
 ///
 /// - `msg`: the decoded distribution control message from `erly-erldist`.
 /// - `table`: mutable reference to the local process table.
-/// - `atom_table`: the shared atom intern table; used for ETF->DREAM term conversion.
+/// - `atom_table`: the shared atom intern table; used for ETF-to-DREAM term conversion.
 ///
 /// # BEAM compatibility
 ///
-/// All routing rules follow OTP's `dist.c` dispatch table (`erts_do_net_exits`
-/// and the per-opcode handlers).  Deviations are documented inline.
+/// All routing rules follow OTP's dist dispatch table. Deviations are
+/// documented inline.
 pub fn route_message(
     msg: Box<DistMessage>,
     table: &mut ProcessTable,
@@ -3663,9 +3607,6 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
 /// signal is still delivered -- the semantics are preserved; only the reason
 /// is sanitised.
 ///
-/// OTP wire spec: `dist.c case DOP_EXIT` (line 2747);
-/// `erl_proc_sig_queue.c::handle_exit_signal` (line 4633).
-///
 /// ERTS does not impose an explicit size cap on dist exit reasons (it trusts
 /// the authenticated peer); this cap is a DREAM resilience extension for
 /// single-tenant deployments that want defense-in-depth against an unexpected
@@ -3750,8 +3691,7 @@ fn malformed_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
 /// DOP_PAYLOAD_EXIT, OTP `ERTS_SIG_Q_OP_EXIT_LINKED`) from a direct
 /// `erlang:exit/2` (DOP_EXIT2 / DOP_PAYLOAD_EXIT2, `ERTS_SIG_Q_OP_EXIT`).
 /// The drain path consults the flag to remove the link from the receiver's
-/// link set on a link-propagated exit, mirroring
-/// `erl_proc_sig_queue.c:4714` (`erts_link_tree_delete`).
+/// link set on a link-propagated exit.
 fn push_exit_signal(
     table: &mut ProcessTable,
     to: &ErlPid,
@@ -3817,8 +3757,7 @@ fn push_exit_signal(
 /// table key includes creation, but DREAM mints local pids with creation = 0
 /// and the inbound `to` field carries the EPMD-assigned creation. Without
 /// stripping, every cross-node Link / Exit / Monitor / Demonitor / Unlink
-/// signal silently drops on the receive side. OTP source: `erts_proc_lookup`
-/// (dist.c) ignores creation for local pids.
+/// signal silently drops on the receive side.
 fn push_signal_to(table: &mut ProcessTable, to: &ErlPid, signal: Signal) -> RouteOutcome {
     let key = strip_creation(to.clone());
     if let Some(proc) = table.get_mut(&key) {

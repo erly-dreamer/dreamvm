@@ -24,16 +24,7 @@
 //! must be flushed back to the peer when a local process exits.  The exit path
 //! lives in the node coordinator (`dreamvm-node`), which owns both the process
 //! exit lifecycle and the `DistClient` pool; it walks these tables on local
-//! process exit and sends the resulting messages.  See the crate scope doc.
-//!
-//! # OTP citations
-//!
-//! - Link registration: `dist.c:2245-2256` (`erts_link_external_create` +
-//!   `erts_link_dist_insert`).
-//! - Monitor registration: `dist.c:2340-2380` (`erts_monitor_create` +
-//!   `erts_monitor_dist_insert`).
-//! - Reverse exit on local death: `erts_proc_sig_send_dist_link_exit` /
-//!   `erts_proc_sig_send_dist_monitor_down`.
+//! process exit and sends the resulting messages.
 
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
@@ -58,12 +49,8 @@ fn same_local_pid(left: &ErlPid, right: &ErlPid) -> bool {
 /// (op 24) carrying the reason as a separate, fragmentable payload term;
 /// otherwise it sends the legacy `DOP_EXIT` (op 3) with the reason inlined in
 /// the control tuple. The `erly-erldist` encoder assigns a fixed opcode per
-/// `DistMessage` variant, so the sender -- not the codec -- picks the variant
+/// `DistMessage` variant, so the sender, not the codec, picks the variant
 /// from the negotiated flag.
-///
-/// OTP: `erts_dsig_send_exit` (`erts/emulator/beam/dist.c:1772-1784`); the
-/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1776` selects
-/// `DOP_PAYLOAD_EXIT`, the `else` at `dist.c:1780` the legacy `DOP_EXIT`.
 pub(crate) fn exit_signal(
     exit_payload: bool,
     from: ErlPid,
@@ -95,10 +82,6 @@ pub(crate) fn exit_signal(
 /// (op 28) carrying the reason as a separate payload; otherwise the legacy
 /// `DOP_MONITOR_P_EXIT` (op 21) inlines the reason. Same sender-picks-variant
 /// discipline as the private `exit_signal` helper.
-///
-/// OTP: `erts_dsig_send_m_exit` (`erts/emulator/beam/dist.c:1498-1520`); the
-/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1510` selects
-/// `DOP_PAYLOAD_MONITOR_P_EXIT`, the `else` at `dist.c:1514` the legacy op.
 pub(crate) fn monitor_exit_signal(
     exit_payload: bool,
     from: MonitorTarget,
@@ -180,9 +163,8 @@ impl DistLinkTable {
     ///
     /// One message per remote peer that linked to `local_pid`.  `DOP_EXIT`
     /// (not `DOP_EXIT2`) is link-propagated, matching OTP's reverse-exit on
-    /// link death (`erts_proc_sig_send_dist_link_exit`).  The caller (node
-    /// coordinator) flushes these over the peer connection and then removes
-    /// the entries.
+    /// link death.  The caller (node coordinator) flushes these over the peer
+    /// connection and then removes the entries.
     ///
     /// `exit_payload` is the peer's negotiated `DFLAG_EXIT_PAYLOAD`: when set,
     /// each message is the `DOP_PAYLOAD_EXIT` variant, otherwise the legacy
@@ -233,13 +215,6 @@ impl DistLinkTable {
     /// `noconnection` / `net_tick_timeout`. Returns `(local_pid, remote_pid)`
     /// pairs; the node coordinator turns each into a `Signal::Exit { from:
     /// remote, reason }` for the local pid.
-    ///
-    /// # OTP citation
-    ///
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits` walks the dying
-    /// connection's link set and delivers a link-propagated EXIT
-    /// (`erts_proc_sig_send_link_exit`) with reason `am_noconnection` to each
-    /// local end.
     pub fn links_on_nodedown(&self) -> Vec<(ErlPid, ErlPid)> {
         self.links.clone()
     }
@@ -345,9 +320,8 @@ impl DistMonitorTable {
     /// The `DOP_MONITOR_P_EXIT` messages to send when `local_pid` exits.
     ///
     /// One per remote watcher of `local_pid`.  The `from` is the monitored
-    /// (local) process, `to` is the remote watcher, matching OTP's
-    /// `erts_proc_sig_send_dist_monitor_down`.  The caller flushes these and
-    /// removes the entries.
+    /// (local) process, `to` is the remote watcher.  The caller flushes these
+    /// and removes the entries.
     ///
     /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
     /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
@@ -447,7 +421,7 @@ impl DistMonitorTable {
 /// On peer disconnect (nodedown) the two directions need opposite treatment:
 ///
 /// - A remote watcher of a local process (in [`DistMonitorTable`]) gets
-///   nothing -- it lives on the dead peer, so there is no one to notify.
+///   nothing: it lives on the dead peer, so there is no one to notify.
 /// - A local watcher of a remote process (this table) must receive a local
 ///   `DOWN` with reason `noconnection`, because its monitored target just
 ///   became unreachable. OTP's `erts_do_net_exits` walks the node's monitor
@@ -455,13 +429,6 @@ impl DistMonitorTable {
 ///
 /// Conflating the two into one table would lose the direction the nodedown
 /// fan-out keys on, so DREAM keeps them separate.
-///
-/// # OTP citation
-///
-/// `erts/emulator/beam/dist.c::erts_do_net_exits` walks `ERTS_ML_FLG_IN_TABLE`
-/// origin monitors on the dying connection and delivers a local
-/// `{'DOWN', Ref, process, Pid, noconnection}` to each local watcher
-/// (`erts_proc_sig_send_monitor_down` with reason `am_noconnection`).
 #[derive(Debug, Default)]
 pub struct DistLocalMonitorTable {
     monitors: Vec<LocalMonitorEntry>,
@@ -640,12 +607,6 @@ impl DistLocalMonitorTable {
     /// watcher exits: DREAM must send `DOP_DEMONITOR_P` to the remote peer for
     /// each outstanding monitor, so the peer can clean up the monitored process's
     /// `monitors_in` entry rather than holding a stale monitor forever.
-    ///
-    /// # OTP citation
-    ///
-    /// `erl_proc_sig_queue.c::erts_proc_exit_handle_monitor`: when the watcher
-    /// (origin) exits, OTP walks the origin monitor set and, for each remote
-    /// target, calls `erts_dsig_send_demonitor` (which emits `DOP_DEMONITOR_P`).
     pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, MonitorTarget)> {
         let mut drained = Vec::new();
         self.monitors.retain(|entry| {

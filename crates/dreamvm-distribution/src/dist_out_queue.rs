@@ -5,8 +5,8 @@
 //! The distribution-send analogue of `dreamvm-port`'s local-port output-queue
 //! busy watermark. When a peer's outbound distribution queue
 //! exceeds the `+zdbbl` busy limit (`erlang:system_info(dist_buf_busy_limit)`),
-//! OTP marks the distribution entry busy, suspends the sending process, and --
-//! if `system_monitor` has the `busy_dist_port` flag -- fires a
+//! OTP marks the distribution entry busy, suspends the sending process, and,
+//! if `system_monitor` has the `busy_dist_port` flag, fires a
 //! `{monitor, SusPid, busy_dist_port, DistPort}` message to the monitor. The
 //! entry un-busies (and suspended senders resume) once the queue drains below
 //! half the limit.
@@ -19,21 +19,18 @@
 //! mirroring `dreamvm_port::PortTable::busy_suspends` /
 //! `take_busy_suspends`.
 //!
-//! # Watermark semantics (matched to OTP source)
+//! # Watermark semantics
 //!
-//! - Busy when `qsize >= erts_dist_buf_busy_limit` after enqueuing the frame
-//!   (`erts/emulator/beam/dist.c:3649-3651`, `de_qflags_read_set(dep,
-//!   ERTS_DE_QFLG_BUSY)`).
-//! - Resume (un-busy) when the queue drains below `erts_dist_buf_busy_limit/2`
-//!   (`erts/emulator/beam/dist.c:4718`, `qsize < erts_dist_buf_busy_limit/2`).
-//!   So the hysteresis band is `[limit/2, limit)`, identical in shape to the
-//!   local-port `{busy_limits_port, {Low, High}}` band (`High`, `High/2`).
-//! - The default limit is `ERTS_DE_BUSY_LIMIT` = 1 MiB (`dist.h:213`).
+//! - Busy when `qsize >= erts_dist_buf_busy_limit` after enqueuing the frame.
+//! - Resume (un-busy) when the queue drains below
+//!   `erts_dist_buf_busy_limit/2`. The hysteresis band is `[limit/2, limit)`,
+//!   identical in shape to the local-port `{busy_limits_port, {Low, High}}`
+//!   band.
+//! - The default limit is `ERTS_DE_BUSY_LIMIT` = 1 MiB.
 //! - `busy_dist_port` monitor message + suspend fire on the *entry into* busy
-//!   only (`if (!resume && erts_system_monitor_busy_dist_port_cnt)
-//!   monitor_busy_dist_port(...)`, `dist.c:3746`, `:3771`), so the queue
-//!   exposes a monotonic [`DistOutQueueShared::busy_edges`] generation counter:
-//!   the send path attributes exactly one suspend per false->true crossing.
+//!   only, so the queue exposes a monotonic
+//!   [`DistOutQueueShared::busy_edges`] generation counter: the send path
+//!   attributes exactly one suspend per false-to-true crossing.
 //!
 //! # DREAM architecture note (why the frame is enqueued *and* drained per send)
 //!
@@ -59,8 +56,6 @@ use tokio::sync::Notify;
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
 
 /// OTP's default distribution buffer busy limit (`+zdbbl`), 1 MiB.
-///
-/// OTP: `ERTS_DE_BUSY_LIMIT (1024*1024)` (`erts/emulator/beam/dist.h:213`).
 pub const DEFAULT_DIST_BUF_BUSY_LIMIT: u64 = 1024 * 1024;
 
 /// The disabled sentinel: a limit the queue can never reach, so the connection
@@ -137,11 +132,8 @@ impl DistOutQueueShared {
     }
 
     /// Enqueue `len` bytes. Returns `true` if this enqueue crossed the queue
-    /// into busy (false->true edge), which is exactly when OTP suspends the
+    /// into busy (false-to-true edge), which is exactly when OTP suspends the
     /// sender and fires the `busy_dist_port` monitor.
-    ///
-    /// OTP: `if (!(qflgs & ERTS_DE_QFLG_BUSY) && qsize >= erts_dist_buf_busy_limit)`
-    /// -> set busy (`dist.c:3649-3651`).
     pub fn enqueue(&self, len: u64) -> bool {
         if self.is_disabled() {
             return false;
@@ -156,10 +148,7 @@ impl DistOutQueueShared {
     }
 
     /// Drain `len` bytes (a flushed frame). Returns `true` if this drain
-    /// resumed the connection (busy true->false), which wakes any parked sender.
-    ///
-    /// OTP: after `update_qsizes(... -obufsize ...)`, resume when
-    /// `qsize < erts_dist_buf_busy_limit/2` (`dist.c:4718-4720`).
+    /// resumed the connection (busy true-to-false), which wakes any parked sender.
     pub fn drain(&self, len: u64) -> bool {
         if self.is_disabled() {
             return false;
@@ -278,7 +267,7 @@ impl DistOutQueue {
     /// `(from, DistPort)` so the scheduler fires the `busy_dist_port` monitor
     /// and (once the process-suspend seam lands) suspends `from`. A crossing
     /// with no `from` pid (system-originated send) or no registered dist port is
-    /// dropped -- OTP only suspends/monitors a real caller process.
+    /// dropped: OTP only suspends/monitors a real caller process.
     pub fn note_send(&mut self, from: Option<&DreamPid>, edges_before: u64) {
         if self.shared.busy_edges() <= edges_before {
             return;
@@ -306,22 +295,18 @@ impl DistOutQueue {
     /// The accumulating counterpart of the synchronous-flush
     /// [`DistOutQueueShared::observe_outbound`] + [`Self::note_send`] pair: where
     /// the sync path enqueues and immediately drains each frame (so the busy edge
-    /// opens and closes within one send), this ONLY enqueues -- the bytes linger
+    /// opens and closes within one send), this ONLY enqueues: the bytes linger
     /// in the peer's write buffer until a later [`Self::note_frame_flushed`]
     /// drains what the (possibly slow) socket accepted. Because the queue can now
     /// STAY busy across many sends, a busy up-crossing here records BOTH:
     ///
-    /// - a `system_monitor` crossing (`suspends`) -- the `busy_dist_port`
+    /// - a `system_monitor` crossing (`suspends`), the `busy_dist_port`
     ///   monitor hook, same as the sync path; and
-    /// - a true park (`parks`) -- the sender the scheduler suspends off
+    /// - a true park (`parks`), the sender the scheduler suspends off
     ///   the run queue until the queue drains.
     ///
     /// A crossing with no `from` pid (system-originated send) or no registered
-    /// dist port is dropped -- OTP only suspends/monitors a real caller process.
-    ///
-    /// OTP: `erts_dsig_send` buffers the frame on `dep->qsize`; on the busy
-    /// up-crossing it fires `monitor_busy_dist_port` (`dist.c:3746`) AND
-    /// `erts_suspend`s the caller until `dep->qsize` drains.
+    /// dist port is dropped: OTP only suspends/monitors a real caller process.
     pub fn note_frame_queued(&mut self, from: Option<&DreamPid>, len: u64) {
         if !self.shared.enqueue(len) {
             return;
@@ -341,10 +326,6 @@ impl DistOutQueue {
     /// queue crosses below half the limit, the peer's parked senders must all be
     /// resumed, so the peer's dist port is recorded in `resumes` for the
     /// scheduler to apply via `dreamvm_resources::DistEvent::ResumeDistSenders`.
-    ///
-    /// OTP: after `update_qsizes(... -obufsize ...)`, `qsize <
-    /// erts_dist_buf_busy_limit/2` triggers
-    /// `erts_resume_processes(get_suspended_on_de(dep))` (`dist.c:4718-4720`).
     pub fn note_frame_flushed(&mut self, len: u64) {
         if self.shared.drain(len)
             && let Some(dist_port) = self.dist_port.as_ref()

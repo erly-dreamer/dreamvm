@@ -12,7 +12,7 @@
 //! they differ only in whether the bytes ride a raw `TcpStream` or a
 //! `tokio-rustls` stream. Wrapping them in one enum means the router, the
 //! per-connection link/monitor tables, and the node coordinator's pool drive a
-//! TLS peer and a plaintext peer through exactly the same code path -- the only
+//! TLS peer and a plaintext peer through exactly the same code path: the only
 //! difference is which arm a `connect`/`accept` produced. Both adapters
 //! implement `erly_erldist::AsyncAdapter`, but DREAM's drive surface also needs
 //! the inherent `peer()` / `close()` / (plaintext-only) `poll_with_timeout`
@@ -36,13 +36,12 @@
 //! possible erly improvement; the DREAM-side bound preserves the required
 //! behavior today.
 //!
-//! # OTP citation
+//! # The OTP model
 //!
-//! `lib/ssl/src/inet_tls_dist.erl` vs `lib/kernel/src/inet_tcp_dist.erl`: OTP
-//! selects the distribution transport module by `-proto_dist` (`inet_tcp` vs
-//! `inet_tls`); both drive the same `dist_util` handshake + `erlang:dist_ctrl_*`
-//! frame path over their respective sockets. `DistTransport` is the Rust
-//! analogue of that per-connection transport selection.
+//! OTP selects the distribution transport module by `-proto_dist` (`inet_tcp`
+//! vs `inet_tls`); both drive the same handshake + frame path over their
+//! respective sockets. [`DistTransport`] is the Rust analogue of that
+//! per-connection transport selection.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +98,11 @@ impl DistTransport {
     }
 
     /// Send a distribution control message over the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the underlying transport write fails (broken pipe,
+    /// connection reset, TLS write error).
     pub async fn send(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
             DistTransport::Plain(c, _) => c.send(msg).await.map_err(DistError::from),
@@ -110,8 +114,12 @@ impl DistTransport {
     /// producer seam). Both transports participate: the plaintext arm queues into
     /// erly's write buffer; the TLS arm queues into the rustls-backed write buffer
     /// (drained by the non-blocking `try_flush` that drives rustls' encrypt path
-    /// with WouldBlock tolerated -- the TLS counterpart of the plaintext
+    /// with WouldBlock tolerated, the TLS counterpart of the plaintext
     /// non-blocking flush).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if encoding the message to wire bytes fails.
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
             DistTransport::Plain(c, _) => c.enqueue(msg).map_err(DistError::from),
@@ -123,6 +131,10 @@ impl DistTransport {
     /// as the socket accepts right now, returning the number flushed (`0` if not
     /// writable). Both transports; the TLS arm drives rustls' encrypt-then-write
     /// pipeline with a no-op waker and leaves the residual queued on WouldBlock.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the underlying transport write fails.
     pub fn try_flush(&mut self) -> Result<usize, DistError> {
         match self {
             DistTransport::Plain(c, _) => c.try_flush().map_err(DistError::from),
@@ -131,10 +143,11 @@ impl DistTransport {
     }
 
     /// Bytes currently queued in the transport's write buffer (the accumulating
-    /// producer's live back-pressure signal). For TLS this counts plaintext still
-    /// awaiting rustls, not TLS records rustls has already buffered internally --
-    /// the non-blocking flush feeds rustls only while its send buffer has drained,
-    /// so a stalled peer's backlog stays visible here (what `+zdbbl` needs).
+    /// producer's live back-pressure signal). For TLS this counts plaintext
+    /// still awaiting rustls, not TLS records rustls has already buffered
+    /// internally: the non-blocking flush feeds rustls only while its send
+    /// buffer has drained, so a stalled peer's backlog stays visible here
+    /// (what `+zdbbl` needs).
     pub fn pending_write_bytes(&self) -> usize {
         match self {
             DistTransport::Plain(c, _) => c.pending_write_bytes(),
@@ -144,6 +157,11 @@ impl DistTransport {
 
     /// Poll for the next batch of decoded events, blocking up to one tick
     /// interval on a quiet peer (the single-peer drive path).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the underlying transport read fails (peer reset, TLS
+    /// read error, ETF decode error).
     pub async fn poll(&mut self) -> Result<Vec<DistEvent>, DistError> {
         match self {
             DistTransport::Plain(c, _) => c.poll().await.map_err(DistError::from),
@@ -158,10 +176,10 @@ impl DistTransport {
     /// `AsyncAdapter::poll`, whose inbound read blocks up to one tick interval
     /// (~15s) on a quiet peer; left unbounded that stalls the concurrent
     /// multi-peer driver for a full tick on every idle TLS link. We bound it
-    /// here by racing the
-    /// full-tick `poll` against a `read_timeout` deadline: when the deadline
-    /// wins, the in-flight `poll` future is dropped and we return "no events
-    /// this slice" -- the same empty-on-timeout contract as the plaintext arm.
+    /// here by racing the full-tick `poll` against a `read_timeout` deadline:
+    /// when the deadline wins, the in-flight `poll` future is dropped and we
+    /// return "no events this slice", the same empty-on-timeout contract as
+    /// the plaintext arm.
     ///
     /// This is cancel-safe. erly's TLS `poll` does its tick-send and dead-peer
     /// (net-tick-timeout) checks BEFORE it blocks on the socket read, so those
@@ -171,6 +189,11 @@ impl DistTransport {
     /// net-tick therefore still fires every call (preserving the idle-cluster
     /// keepalive invariant), and a quiet TLS peer now yields promptly instead
     /// of pinning the driver for a tick interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the underlying transport read fails. A timeout returns
+    /// `Ok(vec![])`, not `Err`.
     pub async fn poll_with_timeout(
         &mut self,
         read_timeout: Duration,
@@ -219,6 +242,10 @@ impl DistTransport {
     }
 
     /// Gracefully close the connection (consumes the transport).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the underlying close flush fails.
     pub async fn close(self) -> Result<(), DistError> {
         match self {
             DistTransport::Plain(c, _) => c.close().await.map_err(DistError::from),
@@ -230,29 +257,29 @@ impl DistTransport {
 /// Feeds every distribution wire frame into the node-wide `statistics(io)`
 /// aggregate (`dreamvm_resources::io_accounting`).
 ///
-/// In C BEAM a distribution connection is an `inet_drv` socket (plain `inet_tcp`
-/// or TLS-wrapped `inet_tls`), so every byte the dist controller reads or writes
-/// flows through the port I/O layer and counts toward `statistics(io)`. A live
-/// OTP 29 oracle confirms it: routing a message carrying a 1000-byte binary to a
-/// peer advances the `{output, _}` total by ~1273 -- the ETF-encoded term plus
-/// the distribution-header framing and the 4-byte length prefix, i.e. the full
-/// wire frame, not the raw payload.
+/// In C BEAM a distribution connection is an `inet_drv` socket (plain
+/// `inet_tcp` or TLS-wrapped `inet_tls`), so every byte the dist controller
+/// reads or writes flows through the port I/O layer and counts toward
+/// `statistics(io)`. A live OTP 29 oracle confirms it: routing a message
+/// carrying a 1000-byte binary to a peer advances the `{output, _}` total by
+/// ~1273, the ETF-encoded term plus the distribution-header framing and the
+/// 4-byte length prefix, i.e. the full wire frame, not the raw payload.
 ///
 /// DREAM's dist wire I/O lives inside erly (`erly-erldist-tokio` /
 /// `erly-erldist-tls-tokio`), not inet's `SocketInner`, so those bytes would be
 /// invisible to `statistics(io)` without this hook. erly's [`TrafficObserver`]
 /// delivers the complete length-prefixed frame for every decoded/encoded frame,
-/// in wire order -- exactly what `inet_drv` counts. Installed on every
+/// in wire order, exactly what `inet_drv` counts. Installed on every
 /// connection (plaintext and TLS, initiator and acceptor) as it becomes a
 /// [`DistTransport`].
 ///
 /// The observer only sees post-handshake frames (the handshake bytes are
 /// written directly by erly before a `Connection` exists), so DREAM's absolute
 /// total omits the small fixed handshake overhead. That is consistent with the
-/// counter's VM-internal contract: the absolute is not byte-matchable to C BEAM,
-/// only the per-message accounting *behaviour* is (a message moving the totals
-/// by its full wire size), and the handshake is a one-time cost that predates
-/// any delta a consumer measures.
+/// counter's VM-internal contract: the absolute is not byte-matchable to C
+/// BEAM, only the per-message accounting *behaviour* is (a message moving the
+/// totals by its full wire size), and the handshake is a one-time cost that
+/// predates any delta a consumer measures.
 ///
 struct StatIoObserver {
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
@@ -414,16 +441,11 @@ impl DistListenerHandle {
     /// place, so a static creation is the correct single-incarnation value.
     /// A custom `-epmd_module`'s `register_node/3` is handled differently: it
     /// DOES hand back a real creation, which the coordinator adopts via
-    /// [`set_creation`](Self::set_creation) -- this accessor then returns that
+    /// [`set_creation`](Self::set_creation); this accessor then returns that
     /// value instead of the placeholder.
     ///
-    /// # OTP citation
-    ///
-    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` ->
-    /// `erlang:setnode(Node, Creation)` adopts the `erl_epmd:register_node/3`
-    /// creation as the node's own; `erts/emulator/beam/external.c` `enc_pid`
-    /// writes it into `NEW_PID_EXT` (and the `NEWER_REFERENCE_EXT` /
-    /// `NEW_PORT_EXT` siblings carry it likewise).
+    /// Mirrors OTP's `net_kernel:set_node(Node, Creation)`, which adopts the
+    /// `erl_epmd:register_node/3` creation as the node's own.
     pub fn creation(&self) -> u32 {
         match self {
             DistListenerHandle::Plain(l) => l.creation(),
@@ -452,11 +474,8 @@ impl DistListenerHandle {
     /// adopted the EPMD `ALIVE2_X_RESP` creation into the acceptor identity,
     /// so there is nothing left to stamp.
     ///
-    /// # OTP citation
-    ///
-    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` adopts the
-    /// creation the EPMD callback (or the `-epmd_module` replacement)
-    /// returned; see [`Self::creation`] for the fuller citation.
+    /// Mirrors OTP's `net_kernel:set_node(Node, Creation)`, which adopts the
+    /// creation the EPMD callback (or the `-epmd_module` replacement) returned.
     pub fn set_creation(&mut self, creation: u32) {
         match self {
             DistListenerHandle::Plain(_) | DistListenerHandle::Tls(_) => {}
@@ -483,6 +502,13 @@ impl DistListenerHandle {
 
     /// Accept and fully establish the next inbound connection (TLS handshake,
     /// if applicable, then the dist acceptor handshake).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the TCP/TLS accept, the TLS handshake, or the dist
+    /// acceptor handshake fails. A wrong-cookie peer fails the digest check
+    /// inside erly and surfaces as
+    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`.
     pub async fn accept(&mut self) -> Result<DistTransport, DistError> {
         match self {
             DistListenerHandle::Plain(l) => Ok(l.accept().await?.into()),
@@ -513,6 +539,10 @@ impl DistListenerHandle {
     /// Accept the next inbound connection, waiting at most `timeout`.
     ///
     /// `Ok(None)` if `timeout` elapses before a connection arrives.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`accept`](Self::accept).
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,

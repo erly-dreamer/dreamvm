@@ -2,10 +2,9 @@
 //!
 //! DREAM's `-proto_dist inet_tls` equivalent: the inter-node handshake and the
 //! dist frames run over a TLS-wrapped socket with mutual-TLS node
-//! authentication. A
-//! [`DistTlsConfig`] carries the PEM paths and verify posture, and builds the
-//! `erly-erldist-tls-tokio` initiator ([`TlsConfig`]) and acceptor
-//! ([`TlsServerConfig`]) configs the transport consumes.
+//! authentication. A [`DistTlsConfig`] carries the PEM paths and verify
+//! posture, and builds the `erly-erldist-tls-tokio` initiator ([`TlsConfig`])
+//! and acceptor ([`TlsServerConfig`]) configs the transport consumes.
 //!
 //! # Configuration ownership
 //!
@@ -24,17 +23,17 @@
 //! `TlsServerMode` enums directly. This is a small, contained duplication of
 //! parsing logic, not a fork of the TLS protocol.
 //!
-//! # OTP citation
+//! # The OTP model
 //!
-//! `lib/ssl/src/inet_tls_dist.erl`: the TLS distribution module runs the dist
-//! handshake over an `ssl:connect` / `ssl:transport_accept` + `ssl:handshake`
-//! socket. The `ssl_dist_opts` (`server`/`client` proplists in `sys.config`)
-//! carry `certfile` / `keyfile` / `cacertfile` and `verify => verify_peer` /
+//! OTP's TLS distribution module (`inet_tls_dist`) runs the dist handshake over
+//! an `ssl:connect` / `ssl:transport_accept` + `ssl:handshake` socket. The
+//! `ssl_dist_opts` (`server`/`client` proplists in `sys.config`) carry
+//! `certfile` / `keyfile` / `cacertfile` and `verify => verify_peer` /
 //! `fail_if_no_peer_cert => true`, which together are OTP's mutual-TLS node
-//! authentication. `inet_tls_dist:verify_client/3` / `verify_server/3`
-//! (`:482-540`) are the `verify_fun` hooks layered atop the built-in X.509
-//! chain validation -- the equivalent of the additional verifier callbacks
-//! `erly-erldist-tls-tokio` exposes.
+//! authentication. `inet_tls_dist:verify_client/3` / `verify_server/3` are the
+//! `verify_fun` hooks layered atop the built-in X.509 chain validation, the
+//! equivalent of the additional verifier callbacks `erly-erldist-tls-tokio`
+//! exposes.
 //!
 //! # CN/SAN pinning
 //!
@@ -115,9 +114,6 @@ pub struct DistTlsConfig {
     /// Set to `false` only for legacy deployments that cannot issue per-node
     /// certs. A `tracing::warn!` is emitted once per handshake when disabled
     /// so the reduced security posture is visible in logs.
-    ///
-    /// OTP ref: `inet_tls_dist.erl verify_fun` semantics -- OTP's
-    /// `verify_client/3` and `verify_server/3` are the analogous hooks.
     node_name_pin: bool,
 }
 
@@ -191,7 +187,7 @@ impl DistTlsConfig {
 
     /// TLS protocol versions DREAM dist negotiates.
     ///
-    /// TLS 1.3 preferred, TLS 1.2 accepted -- matching the cluster target. (OTP
+    /// TLS 1.3 preferred, TLS 1.2 accepted, matching the cluster target. (OTP
     /// `inet_tls_dist` defaults to TLS 1.2; DREAM also offers 1.3 since both
     /// ends are DREAM/erly under our control.)
     fn versions() -> Vec<&'static rustls::SupportedProtocolVersion> {
@@ -206,6 +202,11 @@ impl DistTlsConfig {
     /// as `additional_verifier` so the acceptor's cert CN/SAN is checked
     /// against the expected node host. When `false`, a `tracing::warn!` flags
     /// the reduced security posture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistError::TlsConfig`] if the cert / key / CA PEM material
+    /// cannot be loaded or parsed.
     pub(crate) fn build_client(&self) -> Result<TlsConfig, DistError> {
         use crate::cn_san_verifier::ServerSidePinVerifier;
 
@@ -252,9 +253,14 @@ impl DistTlsConfig {
     /// it is a no-op at the CN/SAN layer regardless of `node_name_pin`: the
     /// peer node name is `None` at TLS time, so the acceptor cannot pin to a
     /// specific node. This matches OTP's acceptor default (empty allowed-host
-    /// list = accept any CA-valid client cert; `inet_tls_dist.erl:486-488`).
+    /// list = accept any CA-valid client cert).
     /// The CA gate (mutual-auth cert verification) is the active control on
     /// this side. `node_name_pin` governs only the initiator-side pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistError::TlsConfig`] if the cert / key / CA PEM material
+    /// cannot be loaded or parsed.
     pub(crate) fn build_server(&self) -> Result<TlsServerConfig, DistError> {
         use crate::cn_san_verifier::ClientSidePinVerifier;
 
@@ -285,8 +291,8 @@ impl DistTlsConfig {
 /// (matching `erly-erldist-tls-tokio`), so install it before building any
 /// config that constructs a rustls `ClientConfig`/`ServerConfig` via the
 /// version-pinned builder. `install_default` is idempotent (a no-op once set),
-/// so calling it on every config build is safe and keeps DREAM -- not ambient
-/// crate-feature resolution -- in charge of provider selection. Mirrors the
+/// so calling it on every config build is safe and keeps DREAM, not ambient
+/// crate-feature resolution, in charge of provider selection. Mirrors the
 /// pattern in `dreamvm-bif-ssl::tls`.
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
