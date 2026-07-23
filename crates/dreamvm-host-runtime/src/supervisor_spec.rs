@@ -51,8 +51,8 @@ use crate::service_spec::ServiceSpec;
 type RuntimeChildFactory =
     Arc<dyn Fn(&Handle, Arc<ThreadTierPool>, VmScopeId) -> ChildFactory + Send + Sync>;
 
-/// OTP `?default_flags` restart intensity (`supervisor.erl:444`): at most 1
-/// restart in a 5-second window.
+/// OTP `?default_flags` restart intensity: at most 1 restart in a 5-second
+/// window.
 const DEFAULT_MAX_RESTARTS: u32 = 1;
 const DEFAULT_RESTART_PERIOD: Duration = Duration::from_secs(5);
 
@@ -158,16 +158,14 @@ pub enum SpecError {
         id: Atom,
     },
     /// A `significant` child under `auto_shutdown: never`. A significant child
-    /// is meaningless if the supervisor never auto-shuts
-    /// (`supervisor.erl:2207-2208`).
+    /// is meaningless if the supervisor never auto-shuts.
     #[error("child `{}` is significant but auto_shutdown is never", id.as_str())]
     SignificantRequiresAutoShutdown {
         /// The offending child id.
         id: Atom,
     },
     /// A `significant` child that is also `permanent`. A permanent child is
-    /// always restarted, so it can never *trigger* a shutdown
-    /// (`supervisor.erl:2209-2210`).
+    /// always restarted, so it can never *trigger* a shutdown.
     #[error(
         "child `{}` is significant and permanent (a permanent child is always restarted)",
         id.as_str()
@@ -302,12 +300,12 @@ enum ChildSource {
 /// One child in a [`SupervisorSpec`], built fluently.
 ///
 /// A constructor picks the kind and seeds OTP's child-spec defaults
-/// (`supervisor.erl` `?default_child_spec` + the type-dependent shutdown at
-/// `supervisor.erl:267-268`): `restart => permanent`, `modules => dynamic`
-/// (closure-started children have no static start MFA, so OTP's `[M]`
-/// derivation cannot apply -- see `erly-supervisor-host-core`'s `Modules`
-/// docs), `significant => false`, and `shutdown => 5000` for a worker /
-/// `infinity` for a supervisor. The setters override individual knobs.
+/// (OTP's `?default_child_spec` plus the type-dependent shutdown): `restart =>
+/// permanent`, `modules => dynamic` (closure-started children have no static
+/// start MFA, so OTP's `[M]` derivation cannot apply; see
+/// `erly-supervisor-host-core`'s `Modules` docs), `significant => false`, and
+/// `shutdown => 5000` for a worker / `infinity` for a supervisor. The setters
+/// override individual knobs.
 #[derive(Clone)]
 #[must_use = "a child specification does nothing until it is added to or started by a supervisor"]
 pub struct Child {
@@ -478,9 +476,8 @@ impl Default for SupervisorSpec {
 }
 
 impl SupervisorSpec {
-    /// A new `one_for_one` tree with OTP's `?default_flags`
-    /// (`supervisor.erl:442-446`): intensity 1 / period 5 /
-    /// `auto_shutdown => never`, no registered name.
+    /// A new `one_for_one` tree with OTP's `?default_flags`: intensity 1 /
+    /// period 5 / `auto_shutdown => never`, no registered name.
     pub fn new() -> Self {
         Self {
             name: None,
@@ -571,9 +568,8 @@ impl SupervisorSpec {
     ///
     /// Rejects a zero or fractional-second restart period, child shutdown
     /// timeouts that cannot be represented exactly in milliseconds, duplicate
-    /// child ids, and the two `significant` bad-combinations
-    /// (`supervisor.erl:2207-2210`). Zero restart intensity and zero shutdown
-    /// timeout are valid.
+    /// child ids, and the two `significant` bad-combinations. Zero restart
+    /// intensity and zero shutdown timeout are valid.
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.restart_period.is_zero() || self.restart_period.subsec_nanos() != 0 {
             return Err(SpecError::InvalidRestartPeriod {

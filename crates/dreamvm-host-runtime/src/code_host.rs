@@ -173,8 +173,8 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 /// `get_object_code` returning `error` for those.
 ///
 /// The snapshot is frozen at install time: modules loaded after this call are
-/// not visible to the host. The existing BIF-side `CodeServer` (ADR 0010)
-/// remains the authoritative front door for dynamic loading; this host is the
+/// not visible to the host. The BIF-side `CodeServer` remains the
+/// authoritative front door for dynamic loading; this host is the
 /// gen_server *query* facade for `get_object_code` / `all_loaded`.
 ///
 /// It uses the same construction order as the other runtime hosts: create the
@@ -240,8 +240,8 @@ pub fn install_code_host(
 /// Runs until the inbound channel closes (the supervisor dropped its sender on
 /// exit). Construction calls `CodeHost::with_substrate`, which issues the host's
 /// own `spawn_local_named("code_server", _)` (the duplicate registration that
-/// loses to the supervisor's -- see the module doc) and sets `trap_exit: true`
-/// (OTP `code_server.erl:92-93`).
+/// loses to the supervisor's; see the module doc) and sets `trap_exit: true`
+/// (matching OTP's `code_server` init).
 async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,

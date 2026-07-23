@@ -1010,6 +1010,9 @@ impl AsyncCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    ///
+    /// # Cancellation
+    ///
     /// Dropping this future before it returns does not arm the timer. The poll
     /// that returns the reference queues its commit before completing.
     pub async fn start_timer(
@@ -1025,6 +1028,9 @@ impl AsyncCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    ///
+    /// # Cancellation
+    ///
     /// Dropping this future before it returns does not arm the timer. The poll
     /// that returns the reference queues its commit before completing.
     pub async fn send_after(
@@ -1079,6 +1085,8 @@ impl AsyncCtx {
 
     /// Cancel a timer and return how long it had left.
     ///
+    /// # Cancellation
+    ///
     /// The first poll queues the cancellation. Dropping the future after that
     /// point abandons the remaining-time result, but does not retract the
     /// cancellation.
@@ -1090,6 +1098,8 @@ impl AsyncCtx {
     }
 
     /// Read a timer's remaining duration without cancelling it.
+    ///
+    /// # Cancellation
     ///
     /// The first poll queues the read. Dropping the future after that point
     /// abandons its result; it does not cancel or modify the timer.
@@ -1130,10 +1140,13 @@ impl AsyncCtx {
 
     /// Establish a bidirectional link to a process.
     ///
+    /// The link then has normal BEAM semantics: a target that lost the race
+    /// with publication produces the corresponding link-exit at this process.
+    ///
+    /// # Cancellation
+    ///
     /// Dropping this future before it returns does not create a link. The poll
-    /// that returns success queues its commit before completing. The link then has
-    /// normal BEAM semantics: a target that lost the race with publication
-    /// produces the corresponding link-exit at this process.
+    /// that returns success queues its commit before completing.
     pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         let target_for_commit = target.clone();
@@ -1164,9 +1177,12 @@ impl AsyncCtx {
     /// Remove a link to a process.
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
-    /// that has already exited still succeeds. The first poll queues the
-    /// unlink. Dropping the future after that point abandons only its result;
-    /// the queued unlink still takes effect.
+    /// that has already exited still succeeds.
+    ///
+    /// # Cancellation
+    ///
+    /// The first poll queues the unlink. Dropping the future after that point
+    /// abandons only its result; the queued unlink still takes effect.
     pub async fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1189,6 +1205,8 @@ impl AsyncCtx {
     /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
     /// Erlang distribution when available; a native-only runtime returns
     /// [`ProcessEffectError::RemoteUnsupported`].
+    ///
+    /// # Cancellation
     ///
     /// The first poll queues the signal. Dropping the future after that point
     /// abandons only this acknowledgement; an accepted exit signal cannot be
@@ -1224,6 +1242,9 @@ impl AsyncCtx {
     /// Monitor a process. A dead local target still returns a handle and queues
     /// an immediate `Delivery::Down` with reason `noproc`; an unreachable
     /// remote target produces `noconnection` through the distribution driver.
+    ///
+    /// # Cancellation
+    ///
     /// Dropping this future before it returns does not create a monitor. The
     /// poll that returns its handle queues the commit before completing.
     pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
@@ -1256,6 +1277,8 @@ impl AsyncCtx {
 
     /// Remove a monitor, returning whether it was still active.
     ///
+    /// # Cancellation
+    ///
     /// The first poll queues the demonitor. Dropping the future after that
     /// point abandons the active-state result, but does not retract the queued
     /// removal.
@@ -1281,9 +1304,13 @@ impl AsyncCtx {
     ///
     /// The returned connected-node snapshot is taken after the subscription is
     /// armed. A concurrent connection may appear in both the snapshot and a
-    /// later [`Delivery::NodeUp`], but it is not missed. The subscription is
-    /// committed once queued; dropping this future abandons only the snapshot,
-    /// and later node events remain typed for this context.
+    /// later [`Delivery::NodeUp`], but it is not missed.
+    ///
+    /// # Cancellation
+    ///
+    /// The subscription is committed once queued. Dropping this future
+    /// abandons only the snapshot; later node events remain typed for this
+    /// context.
     pub async fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         let previous_mask = self.kernel_mask;
@@ -1311,6 +1338,12 @@ impl AsyncCtx {
     /// until the process exits. Multiple calls for the same signal are
     /// idempotent. Native-only runtimes return
     /// [`ProcessEffectError::SignalUnsupported`].
+    ///
+    /// # Cancellation
+    ///
+    /// The first poll queues the subscription. Dropping the future after that
+    /// point abandons only its acknowledgement; a queued subscription stays in
+    /// effect until the process exits.
     pub async fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
         #[cfg(not(feature = "beam"))]
         {
@@ -1350,6 +1383,11 @@ impl AsyncCtx {
     /// call acknowledges successful initialization. Returns `None` when the mailbox channel
     /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
     /// shutdown); the body must return promptly.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future abandons the wait and leaves the mailbox
+    /// unchanged; a later receive can still consume the next message.
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?.into_inner();
@@ -1364,6 +1402,11 @@ impl AsyncCtx {
     ///
     /// The first call acknowledges successful initialization. A timeout leaves
     /// the mailbox unchanged; a later receive can consume the next message.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future abandons the wait and leaves the mailbox
+    /// unchanged, matching a timeout.
     pub async fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
@@ -1869,7 +1912,7 @@ fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
 }
 
 /// Apply a body's outcome: fire the init ack (completion or pre-ack failure) and
-/// push the terminating [`HostOp`] so the pid exits with the BEAM-faithful
+/// push the terminating [`HostOp`] so the pid exits with the exact BEAM
 /// reason (`Ok` -> `normal`; a fault -> abnormal, propagated to links/monitors).
 fn finalize(
     outcome: Result<(), TaskFault>,

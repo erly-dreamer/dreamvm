@@ -1,32 +1,91 @@
-//! Runtime composition for Rust processes hosted by DREAM.
+//! Compose DREAM's scheduler, process homes, and host services into an
+//! embeddable runtime.
 //!
-//! This crate connects native process homes and erly host behaviours to the
-//! scheduler. Application code normally uses the curated `dreamvm-native`
-//! facade instead.
+//! [`Vm`] owns one local scheduler and its resources; [`Node`] is the
+//! cloneable handle host tasks use to call, send, spawn, and introspect
+//! processes in that VM. This crate is the runtime integration layer: it wires
+//! the scheduler, mailbox, codec, native process homes, and host adapters
+//! together and exposes the typed surface the facade re-exports.
 //!
-//! Runtime integrations that depend on this crate directly use [`Vm`] to
-//! own a local runtime and [`Node`] for off-VM access:
+//! Most application authors do not use this crate directly. The application
+//! API called `Node`, `Vm`, and `ProcessHandle` is re-exported by the
+//! `dreamvm-native` facade, which curates the author-facing surface and hides
+//! most runtime plumbing. Depend on `dreamvm-host-runtime` directly for VM
+//! assembly, custom host adapters, and focused integration tests.
+//!
+//! # Example
+//!
+//! Boot one VM from a [`VmConfig`], hand out clones of its [`Node`], and stop
+//! it with an explicit graceful drain:
 //!
 //! ```no_run
 //! use dreamvm_host_runtime::{Vm, VmConfig, ShutdownOutcome};
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let vm = Vm::start_blocking(VmConfig::new())?;
-//!     let node = vm.node().clone();
-//!     // Spawn native processes or make VM calls through `node`.
-//!     drop(node);
-//!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-//!     Ok(())
-//! }
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let vm = Vm::start(VmConfig::new()).await?;
+//! let node = vm.node().clone();
+//! // Spawn native processes or make VM calls through `node`.
+//! drop(node);
+//! assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! The `native-processes` feature provides local embedding, `Node`, typed and
-//! raw gen servers, supervision, and the async, thread, and fiber process homes.
-//! The default `beam` feature is additive: it adds eval, runtime bundles, code
-//! and application resources, ETS, distribution-facing hosts, and native child
-//! registration reachable from BEAM code.
+//! The blocking lifecycle methods run on ordinary OS threads and in
+//! `tokio::task::spawn_blocking`. A direct blocking call from a multi-thread
+//! Tokio task hands its worker off; a direct blocking call on a current-thread
+//! runtime, a DREAM scheduler slot, or a fiber panics. Prefer the async
+//! methods in async code.
 //!
-//! Mutable process state remains scheduler-owned. Off-scheduler tasks submit
+//! # Background
+//!
+//! A BEAM process is a lightweight isolated task with its own mailbox and
+//! scheduler-owned state. DREAM hosts Rust code as such processes through
+//! three homes: a Tokio task (`ProcessSpec::async_task`), a bounded OS thread
+//! (`ProcessSpec::thread`), and a VM-owned stackful fiber
+//! (`ProcessSpec::fiber`). Off-scheduler work never borrows scheduler state
+//! directly: it submits effects over bounded channels and reads authoritative
+//! state through explicit query channels.
+//!
+//! # Main entry points
+//!
+//! - [`Vm`] and [`VmConfig`] boot and own a local runtime; [`Vm::stop`] runs a
+//!   bounded graceful drain.
+//! - [`Node`] is the cloneable off-VM handle for calls, sends, eval,
+//!   spawning, and introspection.
+//! - [`ProcessHandle`] and [`SupervisorHandle`] address a live process or
+//!   supervisor tree.
+//! - [`ServiceSpec`] and [`SupervisorSpec`] describe typed gen_servers and
+//!   Rust supervision trees.
+//! - [`ProcessSpec`] selects a process home for a typed native process.
+//!
+//! # Cancellation
+//!
+//! Each async public method documents its drop semantics in a `# Cancellation`
+//! section. In summary: spawn futures reap an unclaimed child; call and wait
+//! futures remove their reply alias or BEAM monitor without stopping the
+//! target; send, cast, and detached-reply futures abandon the message if
+//! dropped before VM ingress accepts it, and cannot recall an accepted
+//! message; and [`Vm::stop`] runs to completion once polled even if the
+//! awaiter is dropped.
+//!
+//! # Features
+//!
+//! The default `beam` feature includes BEAM execution and implies
+//! `native-processes`. To compile only DREAM's Rust process model, disable
+//! default features and enable `native-processes`:
+//!
+//! ```toml
+//! # From a sibling DREAM checkout; the crates are not published yet.
+//! dreamvm-host-runtime = { path = "../dreamvm/crates/dreamvm-host-runtime", default-features = false, features = ["native-processes"] }
+//! ```
+//!
+//! That build retains pids, mailboxes, links, monitors, supervision, and the
+//! async-task, OS-thread, and scheduler-fiber process homes. It omits bytecode
+//! execution, BIF implementations, ETS and port runtime support, distribution,
+//! code loading, and runtime bundles.
+//!
+//! Mutable process state stays scheduler-owned. Off-scheduler tasks submit
 //! effects over bounded channels and use explicit query channels for the small
 //! set of authoritative reads they need.
 

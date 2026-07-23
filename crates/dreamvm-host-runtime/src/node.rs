@@ -476,6 +476,12 @@ impl SupervisorHandle {
     }
 
     /// Add and start a child under this running supervisor.
+    ///
+    /// # Cancellation
+    ///
+    /// The supervisor owns the new child, so dropping the future after the
+    /// drive task accepts the request does not retract it: the child is still
+    /// started under the supervisor. Dropping earlier abandons the request.
     pub async fn start_child(
         &self,
         child: Child,
@@ -504,6 +510,12 @@ impl SupervisorHandle {
     ///
     /// Non-temporary child specifications remain registered and can be passed
     /// to [`Self::restart_child`] or [`Self::delete_child`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after the drive task accepts the request does not
+    /// retract it: the child is still stopped. Dropping earlier abandons the
+    /// request and leaves the child running.
     pub async fn terminate_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
         self.control.terminate_child(id).await
     }
@@ -519,6 +531,12 @@ impl SupervisorHandle {
     }
 
     /// Start a retained, stopped child specification again.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after the drive task accepts the request does not
+    /// retract it: the child is still restarted under the supervisor. Dropping
+    /// earlier abandons the request.
     pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.restart_child(id).await?;
         Ok(self.process.node.assume_pid_scope(pid))
@@ -543,6 +561,12 @@ impl SupervisorHandle {
     /// Delete a stopped child specification.
     ///
     /// Use [`Self::terminate_child`] first when the child is still running.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after the drive task accepts the request does not
+    /// retract it: the specification is still deleted. Dropping earlier
+    /// abandons the request.
     pub async fn delete_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
         self.control.delete_child(id).await
     }
@@ -558,6 +582,11 @@ impl SupervisorHandle {
     }
 
     /// Read a consistent snapshot of the supervisor's children.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future only abandons the snapshot; it does not change
+    /// supervisor state.
     pub async fn children(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
         let children = self.control.children().await?;
         Ok(self.bind_children(children))
@@ -577,6 +606,11 @@ impl SupervisorHandle {
     }
 
     /// Count retained specifications and currently running children.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future only abandons the snapshot; it does not change
+    /// supervisor state.
     pub async fn child_counts(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
         let counts = self.control.child_counts().await?;
         Ok(SupervisorChildCounts {
@@ -671,6 +705,11 @@ impl ProcessHandle {
     /// Read this process's current BEAM-visible state.
     ///
     /// Returns `Ok(None)` when the process is no longer alive.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future only abandons the snapshot; it does not change
+    /// process or VM state.
     pub async fn summary(
         &self,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
@@ -744,6 +783,11 @@ impl ProcessHandle {
     ///
     /// The deadline covers monitor registration and the exit wait. A timeout
     /// unregisters the monitor and does not stop the target process.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future unregisters its monitor and does not stop the
+    /// target process, matching [`Self::wait`].
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
         match AsyncDeadline::new(timeout).run(self.wait()).await {
             Some(result) => result,
@@ -1303,6 +1347,11 @@ impl Node {
     ///
     /// These totals cover VM-managed process heaps and mailbox lengths. They do
     /// not include Rust allocations, ETS storage, or binary carrier memory.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future only abandons the snapshot; it does not change
+    /// process or VM state.
     pub async fn memory_stats(
         &self,
     ) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
@@ -1431,6 +1480,12 @@ impl Node {
     /// shared by several call sites. Its atoms are already canonical, so DREAM
     /// does not parse the module and function again. The MFA's arity must match
     /// `args.len()`.
+    ///
+    /// # Cancellation
+    ///
+    /// Has the same cancellation contract as [`Self::eval`]: dropping the
+    /// returned future unregisters its reply alias and cancels the transient
+    /// runner, including while the request is waiting for ingress capacity.
     #[cfg(feature = "beam")]
     pub async fn eval_mfa<T: Decode, A: Encode>(
         &self,
@@ -1492,6 +1547,12 @@ impl Node {
     ///
     /// This combines [`Self::eval_mfa`]'s reusable typed target with
     /// [`Self::eval_terms`]'s open-ended argument and return values.
+    ///
+    /// # Cancellation
+    ///
+    /// Has the same cancellation contract as [`Self::eval`]: dropping the
+    /// returned future unregisters its reply alias and cancels the transient
+    /// runner, including while the request is waiting for ingress capacity.
     #[cfg(feature = "beam")]
     pub async fn eval_terms_mfa(
         &self,

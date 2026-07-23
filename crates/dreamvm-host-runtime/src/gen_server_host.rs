@@ -44,7 +44,7 @@ use crate::hibernate::{Hibernate, HibernateAfter};
 use crate::process_tier::{InitAck, duration_to_relative_ms};
 use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
-/// Whether an enqueue-only callback effect can honestly accept `target`.
+/// Whether an enqueue-only callback effect can accept `target`.
 ///
 /// Ordinary embedded VMs retain `nonode@nohost` and have no distribution
 /// carrier. Starting named distribution publishes the selected node through
@@ -183,7 +183,7 @@ mod bridge_accounting_tests {
 /// they launch over the returned [`GenServerBoot`], and the startup contract
 /// below is delicate enough that it must not exist twice.
 ///
-/// Follows OTP's `gen_server:init_it/6` (`gen_server.erl:2249-2272`) with the
+/// Follows OTP's `gen_server:init_it/6` with the
 /// core's documented simplifications: the pid is minted and any requested name
 /// is registered before initialization, so no caller can race a call to the
 /// name before the mailbox is live. `G::init(init_args)` then runs on the caller's thread. On
@@ -1452,7 +1452,7 @@ async fn drive<D: HostedDriver>(
 /// working state and frees whatever it held, then blocks indefinitely on the next
 /// message and rebuilds ([`Hibernate::resume`]).
 ///
-/// OTP fidelity, two rules, both from `gen_server.erl:2320-2325`:
+/// OTP fidelity, two rules, both from OTP's `gen_server` loop:
 ///
 /// - The idle deadline lives on the `infinity` loop ONLY. A server with a
 ///   receive-timeout armed is not idle -- it is waiting for a deadline it asked
@@ -1604,9 +1604,8 @@ pub(crate) enum Served<S> {
 ///
 /// Decodes the term, arbitrates it against the pending receive-timeout (drop a
 /// stale fire, turn this server's live fire into the synthesised `timeout` info
-/// message, cancel a pending timeout on any other message -- OTP `decode_msg`,
-/// `gen_server.erl:2373-2388`), dispatches it through the callbacks, and applies
-/// the outcome.
+/// message, cancel a pending timeout on any other message (OTP's `decode_msg`),
+/// dispatches it through the callbacks, and applies the outcome.
 pub(crate) fn serve_one_raw<G: GenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,

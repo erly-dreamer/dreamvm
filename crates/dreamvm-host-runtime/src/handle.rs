@@ -1,4 +1,4 @@
-//! [`PgHostHandle`]: the synchronous API the pg BIFs (C7) drive, plus
+//! [`PgHostHandle`]: the synchronous API the pg BIFs drive, plus
 //! [`SupervisedPgHost`], the `RustProcess` that ties the host task's lifecycle
 //! to a DREAM process.
 //!
@@ -7,8 +7,8 @@
 //! ```text
 //!            sync DREAM world                    async host task
 //!   ----------------------------------    -----------------------------
-//!   PgHostHandle::join(...)  -- cmd -->    command_rx.recv()
-//!                            <-- reply --  oneshot (block_on)
+//!   PgHostHandle::join(...)  -> cmd ->     command_rx.recv()
+//!                            <- reply -    oneshot (block_on)
 //!                                          pg.join(...) / notify / broadcast
 //!   scheduler.drain_events() <- HostEvent  sink mailbox -> std::mpsc
 //! ```
@@ -18,7 +18,8 @@
 //!   the stored runtime [`Handle`] (`block_on`), exactly as `dreamvm-bif-pg`'s
 //!   `PgScope` bridges its client.
 //! - Notifications flow back over a `std::sync::mpsc` the scheduler drains
-//!   ([`PgHostHandle::drain_events`]), modelled on A7's socket_delivery.
+//!   ([`PgHostHandle::drain_events`]), modelled on the active-mode
+//!   socket_delivery path.
 
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
@@ -39,7 +40,7 @@ use crate::task;
 /// A synchronous handle onto the supervised pg host task.
 ///
 /// Clone cheaply: every clone shares the same command channel into the one host
-/// task. `dreamvm-bif-pg` (C7) holds a handle and drives the local pg BIFs
+/// task. The pg BIF surface holds a handle and drives the local pg BIFs
 /// (`join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
 /// `get_members` / `which_groups` / `get_local_members`); the node coordinator
 /// drives the peer-event entry points.
@@ -73,12 +74,12 @@ impl PgHostHandle {
     /// and spawns its drive task onto `runtime`.
     ///
     /// `scope` is the *default* scope (conventionally `pg`, matching OTP's
-    /// `pg:start_link/0` = `?DEFAULT_SCOPE`, `pg.erl:194-195`). It is the scope
-    /// the scope-free convenience methods target. Additional scopes are created
-    /// on demand inside the host task the first time a scope-explicit `*_in`
-    /// method names them, so a single spawned host serves every scope -- one
-    /// independent registry per scope name, exactly as OTP `pg`'s multiple
-    /// `pg:start_link(Scope)` servers are independent (`pg.erl:96-105`).
+    /// `pg:start_link/0` default scope). It is the scope the scope-free
+    /// convenience methods target. Additional scopes are created on demand
+    /// inside the host task the first time a scope-explicit `*_in` method names
+    /// them, so a single spawned host serves every scope: one independent
+    /// registry per scope name, exactly as OTP `pg`'s multiple
+    /// `pg:start_link(Scope)` servers are independent.
     ///
     /// `node_name` MUST be the DREAM node's own name (e.g. `"dream@host"`): the
     /// host's `Node::name` is what `PgHost::join` checks local member pids
@@ -91,7 +92,7 @@ impl PgHostHandle {
     /// ([`PgHostEvents`], the scheduler drains it), and the outbound-protocol
     /// receiver ([`PgOutboundEvents`], the node coordinator drains it to re-emit
     /// the host's `discover` / `local_data` / `update` sends over DREAM's
-    /// distribution -- the leg that closes cross-node convergence).
+    /// distribution, the leg that closes cross-node convergence).
     ///
     /// # Errors
     ///
@@ -185,8 +186,8 @@ impl PgHostHandle {
     /// `PgHost::join_many`, OTP-atomic over the whole add set). A non-local
     /// pid surfaces as the typed [`HostRuntimeError::PidNotLocal`] carrying the
     /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`. `scope`
-    /// names the independent registry to join in (`pg.erl:236-238`); an unknown
-    /// scope is created on first use.
+    /// names the independent registry to join in; an unknown scope is created
+    /// on first use.
     pub fn join_in(
         &self,
         scope: Atom,
@@ -412,7 +413,7 @@ impl PgHostHandle {
     /// member lives in the scheduler, not as an erly-node mailbox), so the
     /// scheduler is the authority. Maps to `PgHost::leave` per group, which
     /// removes the local occurrences and notifies subscribers, mirroring OTP's
-    /// `pg.erl::handle_info({'DOWN', ...})`.
+    /// `handle_info({'DOWN', ...})` for a member process.
     pub fn member_down(&self, pid: ErlPid) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::MemberDown { pid })
     }
@@ -600,16 +601,15 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 /// registers nowhere (`Node::new` ignores them beyond validation), so the host
 /// task never opens a socket. The DREAM coordinator owns the real transport.
 ///
-/// `creation: 1` (not 0): the host's `self_pid` and every pid it allocates carry
-/// the DREAM node's *name* plus creation 1, never the `nonode@nohost` / creation
-/// 0 boot sentinel. So when these pids ride the wire in a captured outbound send
-/// (ERLY-4), the coordinator's C4c encode-time resolver leaves them untouched --
-/// it only rewrites the sentinel. This works because the same node name is used
-/// for the host node, `DreamNode::with_epmd`, and the member pids the BIFs hand
+/// `creation: 1` (not 0): the host's `self_pid` and every pid it allocates
+/// carry the DREAM node's *name* plus creation 1, never the `nonode@nohost` /
+/// creation 0 boot sentinel. So when these pids ride the wire in a captured
+/// outbound send, the coordinator's encode-time resolver leaves them untouched;
+/// it only rewrites the sentinel. This works because the same node name is
+/// used for the host node, the coordinator, and the member pids the BIFs hand
 /// in, and pg routing is name-based. The latent footgun (a host minted under a
 /// name that later diverges from the coordinator's registered identity) is the
-/// same one the C4c `PidGenerator` resolution owns; see
-/// `docs/crates/dreamvm-node.md` "Added at v0.5 C4c".
+/// same one the coordinator's pid-identity resolution owns.
 fn host_node_config(name: NodeName, cookie: String) -> NodeConfig {
     // spawn_handler was removed from NodeConfig (erly-node-tokio/src/config.rs).
     NodeConfig {

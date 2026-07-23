@@ -207,9 +207,9 @@ pub fn install_global_host(
 /// A decoded `global_name_server` registry request (the subset of OTP's
 /// `global` `handle_call` protocol the local-node host serves).
 ///
-/// OTP source: `global.erl:1058-1110` (the `handle_call` clauses). The
+/// OTP source: the `global` module's `handle_call` clauses. The
 /// cluster-protocol clauses (`{registrar, Fun}`, `get_known`, `sync`,
-/// high-level-trace, ...) are not decoded here -- see the module doc's
+/// high-level-trace, ...) are not decoded here; see the module doc's
 /// "deferred" note.
 enum GlobalRequest {
     /// `{register, Name, Pid}` (or the OTP `{register, Name, Pid, Method}` form,

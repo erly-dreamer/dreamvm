@@ -5,15 +5,15 @@
 //! # Why one task multiplexes many scopes
 //!
 //! OTP `pg` supports multiple *completely independent* scopes: a scope "is used
-//! to register [the scope `gen_server`] locally, and to name an ETS table"
-//! (`pg.erl:96-105`), `pg:start_link/0` registers under the default scope `pg`
-//! (`pg.erl:194-195`), and `pg:join(Scope, ...)` routes to the `data_publisher`
-//! registered under `Scope` (`pg.erl:236-238`). A group joined in scope `s1` is
-//! therefore invisible in scope `s2`. Each `erly_pg_host_tokio::PgHost` is a
-//! self-contained registry (its own `groups` / `subscriptions` / `remote`
-//! maps), so the task keeps one `PgHost` per scope in `scopes` and dispatches
-//! each scope-bearing command to the registry it names, creating the registry
-//! lazily on first use. The default scope (`default_scope`, the atom passed to
+//! to register [the scope `gen_server`] locally, and to name an ETS table" (per
+//! OTP's `pg` module), `pg:start_link/0` registers under the default scope `pg`,
+//! and `pg:join(Scope, ...)` routes to the `data_publisher` registered under
+//! `Scope`. A group joined in scope `s1` is therefore invisible in scope `s2`.
+//! Each `erly_pg_host_tokio::PgHost` is a self-contained registry (its own
+//! `groups` / `subscriptions` / `remote` maps), so the task keeps one `PgHost`
+//! per scope in `scopes` and dispatches each scope-bearing command to the
+//! registry it names, creating the registry lazily on first use. The default
+//! scope (`default_scope`, the atom passed to
 //! [`crate::PgHostHandle::spawn`], conventionally `pg`) is pre-created so the
 //! existing single-scope consumers (Phoenix.PubSub uses the default `pg` scope)
 //! are unchanged.
@@ -24,13 +24,13 @@
 //! `Node::monitor` (auto-removing a pid from its groups when it exits), it
 //! delivers `{Ref, join|leave, Group, Pids}` notifications via `Node::send`,
 //! and it sends the cross-node discover / local_data / update protocol over
-//! `Node`. The DREAM coordinator (`dreamvm-node`, layer 9) wraps
-//! `dreamvm-distribution` for the *wire* transport, but the host's pg-scope
-//! membership bookkeeping needs a `Node` of its own. That `Node` is created
-//! Mode-A (`Node::new`: no listener, no EPMD) under the *DREAM node's identity*
-//! so the local DREAM pids the BIFs hand in pass `PgHost`'s `ensure_local`
-//! check (`pid.node() == node.name()`). All scopes share the one host `Node`;
-//! each `PgHost` registers under its own distinct scope name, so they coexist
+//! `Node`. The DREAM coordinator (`dreamvm-node`) wraps `dreamvm-distribution`
+//! for the *wire* transport, but the host's pg-scope membership bookkeeping
+//! needs a `Node` of its own. That `Node` is created Mode-A (`Node::new`: no
+//! listener, no EPMD) under the *DREAM node's identity* so the local DREAM
+//! pids the BIFs hand in pass `PgHost`'s `ensure_local` check
+//! (`pid.node() == node.name()`). All scopes share the one host `Node`; each
+//! `PgHost` registers under its own distinct scope name, so they coexist
 //! without collision.
 //!
 //! # The notification sink
@@ -46,7 +46,7 @@
 //! the task drains the sink, looks up the DREAM destination by the
 //! notification's `Ref`, and emits a [`HostEvent`] over the std-mpsc the
 //! scheduler drains. This is the same "tokio task feeds a `std::sync::mpsc`"
-//! shape A7 uses for active-mode socket delivery
+//! shape the active-mode socket delivery path uses
 //! (`dreamvm_resources::socket_delivery`).
 //!
 //! # Loop shape
@@ -61,8 +61,8 @@
 //!
 //! Mirrors OTP `pg`'s scope `gen_server` loop, which interleaves
 //! `handle_call` / `handle_cast` (the command side) with `handle_info`
-//! (inbound protocol + monitor downs) -- `lib/kernel/src/pg.erl` -- once per
-//! scope, here multiplexed onto the one task.
+//! (inbound protocol + monitor downs) in the `pg` module, once per scope, here
+//! multiplexed onto the one task.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
@@ -235,8 +235,8 @@ async fn recv_any_mailbox(node: &Node, scopes: &mut HashMap<Atom, PgHost>) -> Re
 /// delta) or a `RegSend` to the scope name (`ToName`, the discover-on-connect
 /// probe) -- targets the peer's pg scope process. OTP's `data_publisher`
 /// addresses all of them to `{Scope, Node}`, so DREAM re-emits uniformly as a
-/// REG_SEND to the scope name on the captured peer node
-/// (`data_publisher.erl::do_send/2`).
+/// REG_SEND to the scope name on the captured peer node (OTP's
+/// `data_publisher:do_send/2`).
 ///
 /// # Per-scope routing of the captured send
 ///
@@ -502,7 +502,7 @@ async fn service_command(
 ///
 /// A new scope is a fresh independent `PgHost` on the shared host node, exactly
 /// as OTP's `pg:start_link(Scope)` spins up a new `data_publisher` registered
-/// under `Scope` (`pg.erl:213-215`). Construction needs the substrate guard
+/// under `Scope`. Construction needs the substrate guard
 /// (`PgHost::with_substrate` spawns the scope's own mailbox); the caller already
 /// holds it for the command being serviced, so it threads it in. A construction
 /// failure is unreachable in practice (the substrate `spawn_local` does not
@@ -574,8 +574,8 @@ fn drain_sink(
 /// `PgHostError::PidNotLocal` does not carry the offending pid, but the task
 /// owns the node identity and the pid list, so it identifies the first
 /// non-local pid here -- exactly the element OTP's `ensure_local/1`
-/// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`
-/// (`pg.erl::ensure_local/1` lines 657-668). That typed pid lets the BIF build
+/// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`. That typed pid
+/// lets the BIF build
 /// the `{nolocal, Pid}` reason without string-matching a flattened message.
 fn map_host_error(
     err: PgHostError<NodeError>,
@@ -609,7 +609,7 @@ fn map_host_error(
 /// Extract the leading `Ref` of a `{Ref, join|leave, Group, Pids}`
 /// notification tuple, or `None` if `term` is not that shape.
 ///
-/// OTP `pg.erl::notify/5` always builds the notification as a 4-tuple whose
+/// OTP `pg:notify/5` always builds the notification as a 4-tuple whose
 /// first element is the subscription reference; matching on that shape lets the
 /// task route by `Ref` without re-decoding the whole tuple.
 fn notification_ref(term: &erly_etf::Term) -> Option<ErlRef> {

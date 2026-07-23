@@ -37,10 +37,10 @@ pub enum HostRuntimeError {
     ///
     /// Threads erly's typed `PgHostError::PidNotLocal` through with the
     /// offending pid in hand, so the pg BIF surface can build OTP's
-    /// `error:{nolocal, Pid}` reason (`pg.erl::ensure_local/1` lines 657-668)
-    /// rather than string-matching a flattened message. The offending pid is
-    /// the one DREAM handed to the host, so the BIF can reconstruct the
-    /// `{nolocal, Pid}` tuple faithfully.
+    /// `error:{nolocal, Pid}` reason (the `ensure_local/1` check in OTP's
+    /// `pg` module) rather than string-matching a flattened message. The
+    /// offending pid is the one DREAM handed to the host, so the BIF can
+    /// reconstruct the `{nolocal, Pid}` tuple exactly.
     #[error("pid {pid:?} is not local to this node")]
     PidNotLocal {
         /// The offending non-local pid.

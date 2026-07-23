@@ -511,31 +511,30 @@ fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, even
 
 /// A decoded `net_kernel` `'$gen_call'` request (the subset the host serves).
 ///
-/// OTP source: `lib/kernel/src/net_kernel.erl` `handle_call` clauses.
+/// OTP source: the `net_kernel` module's `handle_call` clauses.
 enum NetKernelRequest {
-    /// `nodename` -> this node's name (`net_kernel.erl:1242`).
+    /// `nodename` -> this node's name.
     Nodename,
-    /// `get_state` -> the `#{started, name_type, name, name_domain}` map
-    /// (`net_kernel.erl:1322`).
+    /// `get_state` -> the `#{started, name_type, name, name_domain}` map.
     GetState,
     /// `ticktime` / `get_net_ticktime` -> the net tick time in milliseconds
-    /// (`net_kernel.erl:1256`; `get_net_ticktime/0` divides by 1000 for seconds).
+    /// (`get_net_ticktime/0` divides by 1000 for seconds).
     Ticktime,
     /// `{new_ticktime, Milliseconds, TransitionMilliseconds}`. DREAM can answer
     /// the idempotent same-value case exactly; a real mutation remains
     /// unsupported until the distribution transport exposes live timer updates.
     NewTicktime { milliseconds: u64 },
-    /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
+    /// `longnames` -> the long/short-names boolean.
     Longnames,
     /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
     /// the caller for `{nodeup, Node}` / `{nodedown, Node}` host fan-out. OTP
     /// routes ordinary `monitor_nodes` calls through the emulator process flag;
     /// this form serves substrate-side subscribers.
     MonitorNodes { flag: bool },
-    /// `{is_auth, _Node}` -> `yes` (`net_kernel.erl:1229`). This is the call
-    /// `net_adm:ping/1` makes: `gen:call({net_kernel, Node}, '$gen_call',
-    /// {is_auth, FromNode})` and matches `yes -> pong; _ -> pang`. A connected
-    /// node always answers `yes` (OTP ignores the node argument).
+    /// `{is_auth, _Node}` -> `yes`. This is the call `net_adm:ping/1` makes:
+    /// `gen:call({net_kernel, Node}, '$gen_call', {is_auth, FromNode})` and
+    /// matches `yes -> pong; _ -> pang`. A connected node always answers `yes`
+    /// (OTP ignores the node argument).
     IsAuth,
 }
 
@@ -658,12 +657,12 @@ fn serve(
     }
 }
 
-/// Build the `get_state` reply map per `net_kernel.erl:1322-1344`.
+/// Build the `get_state` reply map per OTP's `net_kernel:get_state/0`.
 ///
 /// `#{started => static, name_type => static, name => Node,
 ///    name_domain => longnames|shortnames}`. DREAM nodes are statically named
-/// (the dynamic-node-name path is not a v0.6 target), so `started` /
-/// `name_type` are `static`.
+/// (the dynamic-node-name path is not supported), so `started` / `name_type`
+/// are `static`.
 fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
     let name_domain = if config.longnames {
         "longnames"

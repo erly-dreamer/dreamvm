@@ -346,15 +346,15 @@ enum DeviceLifecycle {
 ///    `terminate_local` reclaimed the slot through `HostOp::TerminateLocal`).
 ///
 /// Unlike a `RustProcessHost`, this driver has no process identity of its own;
-/// its [`DriveRustProcess::pid`] reports the supervisor pid (a stable,
-/// non-load-bearing identity -- the scheduler's `drive_rust_hosts` never reads
-/// it). Its [`DriveRustProcess::is_closed`] tracks the drive task: when the
+/// its [`DriveRustProcess::pid`] reports the supervisor pid (the scheduler's
+/// `drive_rust_hosts` never reads it, so the value is informational). Its [`DriveRustProcess::is_closed`] tracks the drive task: when the
 /// supervisor exits and the task ends, the task drops its lifecycle sender, the
 /// channel disconnects, and the driver reports closed (the scheduler then reaps
 /// it; any straggler device slots were already reclaimed by the host's
 /// `terminate_local`s).
 pub struct FileDeviceDriver {
-    /// The supervisor pid, reported as this driver's identity (non-load-bearing).
+    /// The supervisor pid, reported as this driver's identity (informational;
+    /// the scheduler never reads it).
     supervisor_pid: ErlPid,
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,

@@ -27,7 +27,7 @@ use tokio::runtime::Handle;
 pub(crate) struct HostExitRoute {
     /// The BEAM pid to exit abnormally on a panic.
     pub pid: Pid,
-    /// The scheduler's host-op effect channel (ADR 0015 C2).
+    /// The scheduler's host-op effect channel.
     pub host_op_tx: HostOpSender,
 }
 

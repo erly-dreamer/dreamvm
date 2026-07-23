@@ -18,7 +18,7 @@ use crate::error::HostRuntimeError;
 /// A scope membership snapshot: each known group with its current member pids.
 ///
 /// Returned by `monitor_scope` alongside the subscription `Ref`, taken
-/// atomically with the subscription (OTP `pg.erl::monitor_scope/1`).
+/// atomically with the subscription (OTP's `pg:monitor_scope/1`).
 pub type ScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
 
 /// A command sent from the synchronous DREAM world into the async host task.
@@ -30,29 +30,29 @@ pub type ScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
 /// peer events / `Shutdown`) carry no reply.
 ///
 /// OTP mapping: these mirror the `gen_server:call` / `gen_server:cast` surface
-/// of `pg`'s scope process (`lib/kernel/src/pg.erl`): `join_local` /
-/// `leave_local` are casts; `get_members` / `which_groups` are calls.
+/// of `pg`'s scope process: `join_local` / `leave_local` are casts;
+/// `get_members` / `which_groups` are calls.
 ///
 /// # Scope routing
 ///
 /// Every group-bearing command carries a `scope` atom. OTP `pg` supports
-/// multiple *completely independent* scopes -- a scope is "used to register
-/// [the scope `gen_server`] locally, and to name an ETS table"
-/// (`pg.erl:96-105`), and `pg:start_link/0` registers under the default scope
-/// `pg` (`pg.erl:194-195`). `pg:join(Scope, ...)` / `pg:get_members(Scope, ...)`
-/// route to the `data_publisher` registered under `Scope` (`pg.erl:236-238`),
-/// so a group joined in scope `s1` is invisible in scope `s2`. The host task
-/// keeps one independent `PgHost` registry per scope and dispatches each command
-/// to the registry named by its `scope` field, creating the registry on first
-/// use. Node-level commands (`PeerConnected` / `PeerDisconnected` / `Shutdown`)
-/// carry no scope: they fan out to every scope's registry.
+/// multiple *completely independent* scopes: a scope is "used to register
+/// [the scope `gen_server`] locally, and to name an ETS table",
+/// `pg:start_link/0` registers under the default scope `pg`, and
+/// `pg:join(Scope, ...)` / `pg:get_members(Scope, ...)` route to the
+/// `data_publisher` registered under `Scope`, so a group joined in scope `s1`
+/// is invisible in scope `s2`. The host task keeps one independent `PgHost`
+/// registry per scope and dispatches each command to the registry named by its
+/// `scope` field, creating the registry on first use. Node-level commands
+/// (`PeerConnected` / `PeerDisconnected` / `Shutdown`) carry no scope: they
+/// fan out to every scope's registry.
 pub enum HostCommand {
-    /// `pg:join(Scope, Group, PidOrPids)` -- add one or more local pids to
+    /// `pg:join(Scope, Group, PidOrPids)`: add one or more local pids to
     /// `group` in a single OTP-atomic call (`PgHost::join_many`).
     Join {
-        /// The scope registry to join in (`pg.erl:236-238`).
+        /// The scope registry to join in.
         scope: Atom,
-        /// The group key (any term; OTP `group() :: term()`, `pg.erl:168`).
+        /// The group key (any term; OTP `group() :: term()`).
         group: EtfTerm,
         /// The local member pids to add (a bare pid widens to a one-element
         /// list at the BIF boundary).
@@ -150,10 +150,10 @@ pub enum HostCommand {
     ///
     /// OTP mapping: `data_publisher:start_link/3` registers the scope gen_server
     /// under the scope name and, on init, broadcasts `discover` to every node
-    /// (`data_publisher.erl::init/1`).
+    /// (OTP's `data_publisher:init/1`).
     EnablePeerBroadcast {
         /// The scope registry to flip into peer-broadcast mode (each scope
-        /// registers under its own name; `pg.erl:96-105`).
+        /// registers under its own name).
         scope: Atom,
     },
     /// An inbound pg protocol term arrived for this scope over DREAM's
@@ -187,8 +187,7 @@ pub enum HostCommand {
     },
     /// A local member process exited: remove it from every group in every
     /// scope and notify subscribers, exactly as OTP's scope `gen_server` does
-    /// on the member's `{'DOWN', ...}` (`pg.erl::handle_info({'DOWN', MRef,
-    /// process, Pid, _Info}, ...)`).
+    /// on the member's `{'DOWN', ...}` message.
     ///
     /// Node-level (no scope): a member can belong to groups in any number of
     /// scopes, so this fans out to every scope registry. On single-node DREAM
@@ -284,8 +283,8 @@ pub struct HostEvent {
     /// scheduler knows which mailbox to enqueue into.
     pub subscriber: ErlPid,
     /// The notification term, exactly as OTP `pg` builds it:
-    /// `{Ref, join, Group, Pids}` or `{Ref, leave, Group, Pids}`
-    /// (`pg.erl::notify/5`). Carried as an `erly_etf::Term` and converted to the
+    /// `{Ref, join, Group, Pids}` or `{Ref, leave, Group, Pids}` (OTP's
+    /// `pg:notify/5`). Carried as an `erly_etf::Term` and converted to the
     /// DREAM term enqueued into the subscriber's mailbox.
     pub notification: EtfTerm,
 }
