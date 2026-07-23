@@ -1,11 +1,10 @@
 //! Module registry with current, old, and non-callable pending generations.
 //!
-//! # Design
-//!
 //! Each registered module has at most two callable generations and one pending
 //! candidate:
+//!
 //! - `curr` (current): the version used for new calls.
-//! - `old`:  the previous version, retained while any process has frames in it.
+//! - `old`: the previous version, retained while any process has frames in it.
 //! - `pending`: a replacement awaiting its `on_load` result.
 //!
 //! Staging never changes the callable generations. A successful hook commits
@@ -16,30 +15,22 @@
 //! older immediate stage-and-commit behavior for callers without a hook
 //! transaction.
 //!
-//! OTP source: `lib/kernel/src/code_server.erl` -- `load_code/4` and
-//! `prepare_old/2`. The "not_purged" failure is returned by `code:load_file/1`
-//! when the old generation is still occupied.
-//!
 //! # Process-stack scanning
 //!
 //! Deciding which processes hold live frames in the old instance of a module
-//! is the key step in `soft_purge` and `purge`. It cannot be answered
-//! from `ProcessTable` alone: a process's live frames (`call_stack`,
-//! `cur_module`) are part of its layer-7 `ProcessImpl`, reachable only when the
-//! interpreter runs that process's slot. The purge orchestrator in
-//! `dreamvm-interp` therefore asks every process to perform a
-//! `check_process_code` frame scan, traps, and collects the results. A frame is
-//! in the old instance when its module `Arc<DreamModule>` is `Arc::ptr_eq` to
-//! the code server's `entry.old` generation—the DREAM analogue of OTP's
-//! `ErtsInArea(cp_val(*sp), mod_start, mod_size)` (`beam_bif_load.c:1175`).
+//! is the key step in `soft_purge` and `purge`. It cannot be answered from the
+//! process table alone: a process's live frames are part of its interpreter
+//! state, reachable only when the interpreter runs that process's slot. The
+//! purge orchestrator in `dreamvm-interp` therefore asks every process to
+//! perform a `check_process_code` frame scan, traps, and collects the results.
+//! A frame is in the old instance when its module `Arc<DreamModule>` is
+//! `Arc::ptr_eq` to the code server's `old` generation.
 //!
 //! Once the orchestrator has the real set, it drives the registry's
 //! decision-free primitives: [`CodeServer::remove_old`] (drop the old
 //! generation) and [`kill_pids_in_old`] (signal the holders for a hard purge).
-//! `soft_purge` refuses (`false`) iff any process holds a live old frame --
-//! OTP's contract (verified on OTP 29.0.1).
-//! OTP source: `erts_code_purger.erl::check_proc_code/4` and the CPC system task
-//! in `erl_process.c` / `beam_bif_load.c::check_process_code`.
+//! `soft_purge` refuses (`false`) when any process holds a live old frame,
+//! matching OTP's `code:soft_purge/1` contract.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -60,8 +51,8 @@ use crate::code_path::{CodePath, ModuleReadError};
 
 /// Which module generation: current (primary) or old (awaiting purge).
 ///
-/// OTP represents this with two code indices (0 and 1); DREAM uses an
-/// explicit enum for clarity. See `code_ix.c` in the OTP emulator.
+/// OTP represents this with two code indices; DREAM uses an explicit enum for
+/// clarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleGeneration {
     /// The active (primary) code version used for new calls.
@@ -77,16 +68,17 @@ pub enum ModuleGeneration {
 /// The loaded-from filename recorded for a module generation.
 ///
 /// OTP's `loaded_filename()` type is `file:filename() | 'cover_compiled' |
-/// 'preloaded'` (`lib/kernel/src/code_server.erl:55`). The filename is stored
-/// verbatim in the `?moddb` ETS table as `{Mod, File}` and surfaced unchanged
-/// by `code:which/1` and `code:is_loaded/1`. Crucially, the *term type* is
-/// preserved: a charlist path stays a charlist; an atom filename stays an atom.
+/// 'preloaded'`. The filename is stored verbatim in the module database and
+/// surfaced unchanged by `code:which/1` and `code:is_loaded/1`. Crucially, the
+/// term type is preserved: a charlist path stays a charlist; an atom filename
+/// stays an atom.
 ///
-/// `Option<PathBuf>` alone could not represent this: an atom filename (e.g. the
-/// `cover` tool's `code:load_binary(Mod, cover_compiled, Bin)`) was coerced to a
-/// path string, so `code:which(Mod)` returned a charlist where OTP returns the
-/// atom `cover_compiled`. That broke `cover`'s `get_compiled_still_loaded`,
-/// which filters on `code:which(Module) =:= cover_compiled`.
+/// `Option<PathBuf>` alone could not represent this: an atom filename (for
+/// example the `cover` tool's `code:load_binary(Mod, cover_compiled, Bin)`)
+/// was coerced to a path string, so `code:which(Mod)` returned a charlist
+/// where OTP returns the atom `cover_compiled`. That broke `cover`'s
+/// `get_compiled_still_loaded`, which filters on
+/// `code:which(Module) =:= cover_compiled`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadedFilename {
     /// A filesystem path (a charlist in OTP, e.g. from `ensure_loaded` or a
@@ -209,24 +201,24 @@ pub struct ModuleEntry {
     pub info_old: Option<LoadedModuleInfo>,
     /// The loaded-from filename for the current generation.
     ///
-    /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
-    /// shape (OTP: `lib/kernel/src/code.erl:745-756`). `None` for modules with no
-    /// recorded filename (boot-preloaded modules), which surface as `preloaded`.
+    /// Used by `code:is_loaded/1` to return the OTP-shaped `{file, Filename}`
+    /// shape. `None` for modules with no recorded filename (boot-preloaded
+    /// modules), which surface as `preloaded`.
     ///
-    /// OTP: stored in the `?moddb` ETS table as `{Mod, File}` where `File` is the
-    /// absolute path (a charlist), or an atom such as `preloaded` or
+    /// OTP stores this in the module database as `{Mod, File}` where `File` is
+    /// the absolute path (a charlist), or an atom such as `preloaded` or
     /// `cover_compiled`. The [`LoadedFilename`] variant preserves the term type
     /// so `code:which/1` returns a charlist for paths and an atom for atoms.
     pub source_path: Option<LoadedFilename>,
     /// The loaded-from filename recorded for the `old` generation.
     ///
-    /// Symmetric with `source_path` the way `info_old` is symmetric with `info`:
-    /// set when `curr` is promoted to `old` (carrying that generation's recorded
-    /// filename), cleared when `old` is purged, and restored to `source_path` on a
-    /// rollback (`on_load` Keep=false or `rollback_to_old`). Without this, a
-    /// rolled-back module reports the *newer* filename through `code:is_loaded/1`
-    /// while running the older code -- the active generation and the reported
-    /// filename diverge.
+    /// Symmetric with `source_path` the way `info_old` is symmetric with
+    /// `info`: set when `curr` is promoted to `old` (carrying that generation's
+    /// recorded filename), cleared when `old` is purged, and restored to
+    /// `source_path` on a rollback (`on_load` Keep=false or `rollback_to_old`).
+    /// Without this, a rolled-back module reports the newer filename through
+    /// `code:is_loaded/1` while running the older code, so the active
+    /// generation and the reported filename diverge.
     pub source_path_old: Option<LoadedFilename>,
     /// Module-keyed Rustler registration loaded for `curr`.
     nif: Option<ModuleNifBinding>,
@@ -540,16 +532,14 @@ pub enum DeleteResult {
 
 /// Outcome of [`CodeServer::ensure_loaded`].
 ///
-/// OTP: `code:ensure_loaded/1` returns `{module, Module}` whether the module
-/// was already loaded or freshly loaded; we distinguish the two for
-/// observability while preserving the BEAM-faithful "module is now loaded"
-/// post-condition.
+/// OTP's `code:ensure_loaded/1` returns `{module, Module}` whether the module
+/// was already loaded or freshly loaded; DREAM distinguishes the two for
+/// observability while preserving the "module is now loaded" post-condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnsureLoaded {
     /// The module was already loaded; no disk resolution was performed.
     ///
-    /// OTP: `code:ensure_loaded/1` short-circuits when `is_loaded/1` is true
-    /// (`code.erl::ensure_loaded/1`, line 581).
+    /// OTP's `code:ensure_loaded/1` short-circuits when `is_loaded/1` is true.
     AlreadyLoaded,
     /// The module was resolved on the code path and lazily loaded from disk.
     Loaded,
@@ -568,8 +558,8 @@ pub enum CodeServerError {
 
     /// Attempted to soft_purge a module that has running consumers.
     ///
-    /// OTP: `code:soft_purge/1` returns `false` in this case (not an error;
-    /// we surface it here for result-type symmetry in the internal API).
+    /// OTP's `code:soft_purge/1` returns `false` in this case (not an error;
+    /// surfaced here for result-type symmetry in the internal API).
     #[error("soft purge failed: processes are still running old code for module {0}")]
     SoftPurgeFailed(String),
 
@@ -588,9 +578,8 @@ pub enum CodeServerError {
 
     /// `code:ensure_loaded/1` could not find `<module>.beam` on the code path.
     ///
-    /// OTP: `code:ensure_loaded/1` returns `{error, nofile}` when `which/1`
-    /// resolves to `non_existing` (`code.erl::ensure_loaded/1`, line 581;
-    /// `code_server.erl::try_load_module_*`).
+    /// OTP's `code:ensure_loaded/1` returns `{error, nofile}` when `which/1`
+    /// resolves to `non_existing`.
     #[error("no .beam file for module {0} on the code path")]
     NoFile(String),
 
@@ -629,12 +618,12 @@ pub enum CodeServerError {
 /// A plain-data snapshot of a single loaded module for crashdump capture.
 ///
 /// Produced by [`CodeServer::module_snapshot`] and converted to
-/// `dreamvm_logging::crashdump::ModuleInfo` at the capture site.
-/// Kept here at layer 7 (code-server), separate from `dreamvm-logging`
-/// (also layer 7 but no cross-dep between them per the layer DAG rule).
+/// `dreamvm_logging::crashdump::ModuleInfo` at the capture site. Kept in this
+/// crate (rather than `dreamvm-logging`) so it can read `CodeServer` state
+/// directly without a cross-dependency.
 ///
-/// OTP: mirrors the `=mod:<name>` section in an OTP `erl_crash.dump` (written
-/// by `erts/emulator/beam/erl_crash_dump.c::print_loaded_modules`).
+/// Mirrors the `=mod:<name>` section in an OTP `erl_crash.dump`, which carries
+/// "Current size" and "Old size" in bytes.
 #[derive(Debug, Clone)]
 pub struct ModuleSnapshot {
     /// Module name atom string.
@@ -664,32 +653,25 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// `CodeServer` itself carries no interior mutability or locking: it is a plain
 /// `HashMap<Atom, ModuleEntry>` whose generations pair `Arc<DreamModule>` with
-/// small [`LoadedModuleInfo`] values. Under the multi-scheduler runtime (ADR
-/// 0014) the N scheduler
-/// threads share one instance as `Arc<Mutex<CodeServer>>` on the shared
-/// `Environment`, and the mutex serialises every load / purge / rollback /
-/// finish-after-on-load -- matching OTP's global staging model where code
-/// loading flips a single active code index (`code_ix.h`). The mutex is held
-/// only for the operation, never across a scheduler slot.
+/// small [`LoadedModuleInfo`] values. Under the multi-scheduler runtime the
+/// scheduler threads share one instance as `Arc<Mutex<CodeServer>>` on the
+/// shared environment, and the mutex serialises every load, purge, rollback,
+/// and finish-after-on-load, matching OTP's global staging model where code
+/// loading flips a single active code index. The mutex is held only for the
+/// operation, never across a scheduler slot.
 ///
 /// Crucially, the code server is **not** on the hot cross-module dispatch path.
-/// Dispatch resolves an MFA through the per-slot lock-free
-/// `Arc<HashMap<AtomIndex, Arc<DreamModule>>>` snapshot in `ProcessBifCtx`
-/// (taken once per slot from `Environment::modules`'s `RwLock` with a
-/// read-lock-then-`Arc::clone`); a load/reload installs into that table with a
-/// copy-on-write `Arc<HashMap>` swap under the write lock. So the registry
-/// mutex never contends with dispatch. See the dreamvm-code-server scope doc's
-/// "Concurrency model" section and `module_registry_concurrent.rs`.
+/// Dispatch resolves an MFA through a per-slot lock-free snapshot of the module
+/// table; a load or reload installs into that table with a copy-on-write swap
+/// under a write lock, so the registry mutex never contends with dispatch.
 ///
 /// The two-version model composes with this lock-free read path because an
 /// executing frame holds its own `Arc<DreamModule>` (snapshotted at dispatch
 /// time): a concurrent purge that drops `entry.old` only releases the registry's
 /// reference, so the module stays alive until the last live frame drops its
-/// `Arc` -- no use-after-free of code a thread is still running.
+/// `Arc`. Code a thread is still running is never freed underneath it.
 pub struct CodeServer {
     /// Map from module name atom to entry (current + old + pending).
-    ///
-    /// O(1) lookup per the performance budget in the scope doc.
     modules: HashMap<Atom, ModuleEntry>,
 
     /// Opaque resource identity shared by generations committed in this VM.
@@ -711,30 +693,28 @@ pub struct CodeServer {
 
     /// The set of modules flagged sticky.
     ///
-    /// OTP tracks stickiness per-module in `?moddb` as `{{sticky, M}, true}`
-    /// records inserted by `code:stick_dir/1` (one per `.beam` in the directory)
-    /// and removed by `code:unstick_dir/1` (`code_server.erl::stick_dir/3`).
-    /// A loaded module in a sticky directory cannot be reloaded by an ordinary
-    /// `code:load_*` without an explicit unstick (the OTP kernel ships the
-    /// preloaded + kernel/stdlib dirs sticky). DREAM mirrors the per-module flag
-    /// here; `is_sticky/1` is `module_loaded(M) andalso flag_set(M)`
-    /// (`code_server.erl::is_sticky/2`).
+    /// OTP tracks stickiness per module as `{{sticky, M}, true}` records
+    /// inserted by `code:stick_dir/1` (one per `.beam` in the directory) and
+    /// removed by `code:unstick_dir/1`. A loaded module in a sticky directory
+    /// cannot be reloaded by an ordinary `code:load_*` without an explicit
+    /// unstick (the OTP kernel ships the preloaded and kernel/stdlib dirs
+    /// sticky). DREAM mirrors the per-module flag here; `is_sticky/1` is
+    /// `module_loaded(M) andalso flag_set(M)`.
     sticky_modules: HashSet<Atom>,
 
-    /// Modules that are known to be preloaded in ERTS (i.e. their bytecode is
+    /// Modules that are known to be preloaded in ERTS (their bytecode is
     /// embedded in the VM, not loaded from disk).
     ///
-    /// OTP: `code:is_loaded/1` returns `{file, preloaded}` for these modules
-    /// (`code_server.erl:55`). In DREAM, their BIFs are dispatched natively and
-    /// their Erlang wrapper bytecode is lowered lazily, so they are not
-    /// initially registered via `load_module/2`. The `preloaded_set` lets
-    /// `is_loaded/1` and `all_loaded/0` faithfully report them; the scheduler
-    /// separately seeds their decoded exports for `function_exported/3`.
+    /// OTP's `code:is_loaded/1` returns `{file, preloaded}` for these modules.
+    /// In DREAM, their BIFs are dispatched natively and their Erlang wrapper
+    /// bytecode is lowered lazily, so they are not initially registered via
+    /// `load_module/2`. The `preloaded_set` lets `is_loaded/1` and
+    /// `all_loaded/0` report them correctly; the scheduler separately seeds
+    /// their decoded exports for `function_exported/3`.
     ///
-    /// Populated at startup by `Scheduler` when OTP root is discovered
-    /// (the erts preloaded module list is fixed at compile time per OTP version).
-    /// OTP source: `erts/preloaded/src/*.erl` -- the 22 preloaded modules in
-    /// OTP 29.
+    /// Populated at startup by the scheduler when the OTP root is discovered
+    /// (the ERTS preloaded module list is fixed at compile time per OTP
+    /// version).
     preloaded_set: HashSet<Atom>,
 
     /// The native NIF-package interceptions observed at load, keyed by package
@@ -976,8 +956,8 @@ impl CodeServer {
     /// - Both `curr` and `old`, or `pending`, are occupied: finalize or purge
     ///   first. Returns `NotPurged`.
     ///
-    /// OTP source: `code_server.erl::load_code/4` -- the prepare-old path
-    /// and the `not_purged` return when the old slot is occupied.
+    /// This mirrors OTP's `code_server` prepare-old path and its `not_purged`
+    /// return when the old slot is occupied.
     pub fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
         let name = info.name.clone();
         let Ok(token) = self.stage_module(module, info, None) else {
@@ -991,7 +971,7 @@ impl CodeServer {
     /// Announce and record a native NIF-package interception when its module
     /// loads. Loud-once on the collision; warn-not-fail on version drift.
     ///
-    /// No-op for any module not in [`crate::nif_interception`] -- the common
+    /// No-op for any module not in [`crate::nif_interception`], the common
     /// case, one cheap linear scan of a handful of static entries.
     fn note_nif_interception(&mut self, module: &str, attributes: Option<&dreamvm_term::Term>) {
         let Some(entry) = crate::nif_interception::by_module(module) else {
@@ -1044,9 +1024,9 @@ impl CodeServer {
     /// occupied callable slots makes the immediate compatibility load return
     /// [`LoadResult::NotPurged`].
     ///
-    /// OTP analogue: `code_server.erl::load_code/4`'s prepare-old path returns
-    /// `{error, not_purged}` when preparing a new generation would require a
-    /// third callable slot; this is the pure predicate version of that branch.
+    /// This is the pure-predicate version of OTP's `code_server` prepare-old
+    /// branch, which returns `{error, not_purged}` when preparing a new
+    /// generation would require a third callable slot.
     pub fn can_load(&self, name: &Atom) -> bool {
         match self.modules.get(name) {
             None => true,
@@ -1383,9 +1363,9 @@ impl CodeServer {
     /// back to `curr`, discarding the current generation.
     ///
     /// This is the registry leg of a cluster-reload rollback. After a hot reload
-    /// installs v2 as `curr` (v1 demoted to `old`), an
-    /// operator- or failure-driven rollback re-promotes v1: `curr` is dropped and
-    /// `old` becomes `curr` again. The two-version model already retains the prior
+    /// installs v2 as `curr` (v1 demoted to `old`), an operator- or
+    /// failure-driven rollback re-promotes v1: `curr` is dropped and `old`
+    /// becomes `curr` again. The two-version model already retains the prior
     /// generation until it is purged, so rollback is a swap, not a reload.
     ///
     /// Returns:
@@ -1393,15 +1373,14 @@ impl CodeServer {
     ///   re-promoted (the common case: rolling back a still-unpurged upgrade).
     /// - [`RollbackResult::NoPriorGeneration`] when there is no `old` to roll back
     ///   to (a fresh first-ever load, or the old generation was already purged).
-    ///   The caller must treat this as a failed rollback -- there is nothing to
+    ///   The caller must treat this as a failed rollback: there is nothing to
     ///   restore, and silently leaving the broken `curr` in place is the hazard
-    ///   the resilience doc says to fail loud on.
+    ///   the resilience guidance says to fail loud on.
     ///
-    /// OTP analogue: there is no single `code:rollback/1` BIF; this mirrors the
-    /// `finish_after_on_load` Keep=false restore path (`code_server.erl:1360`,
-    /// `erts_code_purger.erl:166`) which re-promotes the previous current version
-    /// when a load is rejected. DREAM reuses that restore mechanic for a
-    /// post-commit cluster rollback.
+    /// There is no single `code:rollback/1` BIF; this mirrors the
+    /// `finish_after_on_load` Keep=false restore path, which re-promotes the
+    /// previous current version when a load is rejected. DREAM reuses that
+    /// restore mechanic for a post-commit cluster rollback.
     pub fn rollback_to_old(&mut self, name: &Atom) -> RollbackResult {
         let entry = match self.modules.get_mut(name) {
             Some(e) => e,
@@ -1432,8 +1411,8 @@ impl CodeServer {
     ///
     /// This is DREAM's `code:ensure_loaded/1`. If the module already has a
     /// `curr` generation, it returns [`EnsureLoaded::AlreadyLoaded`] without
-    /// touching the filesystem (OTP short-circuits on `is_loaded/1`,
-    /// `code.erl:581`). Otherwise it:
+    /// touching the filesystem (OTP short-circuits on `is_loaded/1`).
+    /// Otherwise it:
     ///
     /// 1. Resolves `<module>.beam` on `path` ([`CodePath::which`]). A miss is
     ///    [`CodeServerError::NoFile`] (OTP `{error, nofile}`).
@@ -1450,6 +1429,12 @@ impl CodeServer {
     /// [`crate::async_loader::load_beam_file`]; callers on the scheduler hot
     /// path use that and then call [`CodeServer::load_module`] directly.
     ///
+    /// # Errors
+    ///
+    /// Returns [`CodeServerError::NoFile`] when no `.beam` is found on the
+    /// path, [`CodeServerError::SourceRead`] for an unreadable source, and
+    /// [`CodeServerError::Parse`] or [`CodeServerError::Lower`] when the
+    /// selected bytes fail decoding or IR lowering.
     pub fn ensure_loaded(
         &mut self,
         module: &Atom,
@@ -1530,23 +1515,20 @@ impl CodeServer {
     /// Whether a module is currently loaded (has a `curr` generation OR is a
     /// known ERTS preloaded module).
     ///
-    /// OTP: `code:is_loaded/1` returns `{file, Filename}` or `false`.
-    /// DREAM returns a bool; callers reconstruct the OTP tuple above this layer.
+    /// OTP's `code:is_loaded/1` returns `{file, Filename}` or `false`. DREAM
+    /// returns a bool; callers reconstruct the OTP tuple above this layer.
     ///
-    /// The preloaded check covers the 22 ERTS modules (`erlang`, `init`,
-    /// `prim_file`, etc.) that DREAM intercepts natively: they are never
-    /// registered via `load_module/2`, so without the preloaded check
+    /// The preloaded check covers the ERTS preloaded modules (`erlang`,
+    /// `init`, `prim_file`, and the rest) that DREAM intercepts natively: they
+    /// are never registered via `load_module/2`, so without the preloaded check
     /// `code:is_loaded(erlang)` returns `false` where OTP returns
-    /// `{file, preloaded}` (`code_server.erl:75-80`).
+    /// `{file, preloaded}`.
     ///
-    /// NOTE: this is for reporting only (`code:is_loaded/1`, `code:all_loaded/0`,
+    /// This is for reporting only (`code:is_loaded/1`, `code:all_loaded/0`,
     /// `code:is_sticky/1`). The load short-circuit in `ensure_loaded` uses
-    /// `is_curr_loaded` (the physical `curr` slot only) so that preloaded_set
+    /// `is_curr_loaded` (the physical `curr` slot only) so that `preloaded_set`
     /// entries do not prevent the module from being loaded from disk when first
-    /// called -- which would cause a `ModuleNotLoaded` / `ensure_module_loaded`
-    /// infinite loop at the scheduler level (the scheduler returns `Ok(true)` for
-    /// `AlreadyLoaded` but never registers the module in the dispatch table when
-    /// `lookup_current` is `None`).
+    /// called, which would otherwise wedge the scheduler.
     pub fn is_loaded(&self, name: &Atom) -> bool {
         let in_curr = self
             .modules
@@ -1574,12 +1556,10 @@ impl CodeServer {
     }
 
     /// Whether the named module has an `old` generation (a prior version of
-    /// the module is still resident, e.g. after a hot reload).
+    /// the module is still resident, for example after a hot reload).
     ///
-    /// OTP: `erlang:check_old_code/1` returns `true` when the module table
-    /// has an old code index slot for `Module`.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_bif_code.c::check_old_code_1`.
+    /// Mirrors OTP's `erlang:check_old_code/1`, which returns `true` when the
+    /// module table has an old code index slot for `Module`.
     pub fn has_old_code(&self, name: &Atom) -> bool {
         self.modules
             .get(name)
@@ -1589,24 +1569,24 @@ impl CodeServer {
 
     /// Whether `name` is a sticky module.
     ///
-    /// OTP: `code:is_sticky/1` (`code_server.erl::is_sticky/2`):
+    /// Mirrors OTP's `code:is_sticky/1`:
     /// `erlang:module_loaded(M) andalso (the {sticky, M} record exists)`. A
-    /// module that is flagged sticky but NOT loaded reports `false` -- the flag
+    /// module that is flagged sticky but not loaded reports `false`; the flag
     /// alone is not enough.
     pub fn is_sticky(&self, name: &Atom) -> bool {
         self.is_loaded(name) && self.sticky_modules.contains(name)
     }
 
-    /// Whether `name` carries the sticky flag, IGNORING whether it is loaded.
+    /// Whether `name` carries the sticky flag, ignoring whether it is loaded.
     ///
     /// OTP's `is_sticky/2` is `module_loaded(M) andalso flagged`. The registry's
     /// own [`is_sticky`](Self::is_sticky) AND-s the flag with this registry's
     /// `curr`-slot view of "loaded", which misses modules that are callable via
     /// the interpreter's flat dispatch `module_table` but were never registered
-    /// in the code-server `curr` slot (preloaded / auto-loaded stdlib modules
-    /// like `lists`). Callers that have the wider `module_loaded/1` union in hand
-    /// combine this flag-only check with that union to reproduce OTP's exact
-    /// `is_sticky` semantics for those modules. Used by the interp-level
+    /// in the code-server `curr` slot (preloaded or auto-loaded stdlib modules
+    /// like `lists`). Callers that have the wider `module_loaded/1` union in
+    /// hand combine this flag-only check with that union to reproduce OTP's
+    /// exact `is_sticky` semantics for those modules. Used by the interp-level
     /// `code:is_sticky/1` and sticky load-path guards.
     pub fn is_flagged_sticky(&self, name: &Atom) -> bool {
         self.sticky_modules.contains(name)
@@ -1614,17 +1594,17 @@ impl CodeServer {
 
     /// Flag `name` as sticky.
     ///
-    /// OTP: `code:stick_dir/1` inserts one `{{sticky, M}, true}` record per
-    /// `.beam` in the directory (`code_server.erl::stick_dir/3` with `Stick =
-    /// true`). The per-module flag is the unit of stickiness, not the directory.
+    /// Mirrors OTP's `code:stick_dir/1`, which inserts one `{{sticky, M},
+    /// true}` record per `.beam` in the directory. The per-module flag is the
+    /// unit of stickiness, not the directory.
     pub fn stick_module(&mut self, name: Atom) {
         self.sticky_modules.insert(name);
     }
 
     /// Clear the sticky flag on `name`.
     ///
-    /// OTP: `code:unstick_dir/1` deletes the `{sticky, M}` record per `.beam`
-    /// (`code_server.erl::stick_dir/3` with `Stick = false`).
+    /// Mirrors OTP's `code:unstick_dir/1`, which deletes the `{sticky, M}`
+    /// record per `.beam`.
     pub fn unstick_module(&mut self, name: &Atom) {
         self.sticky_modules.remove(name);
     }
@@ -1632,14 +1612,14 @@ impl CodeServer {
     /// Return the recorded loaded-from filename for the current generation of
     /// `name`, if any.
     ///
-    /// Used by `code:is_loaded/1` and `code:which/1` to return the OTP-faithful
+    /// Used by `code:is_loaded/1` and `code:which/1` to return the OTP-shaped
     /// `{file, Filename}` / `Filename` response. Returns `None` if the module is
     /// not loaded or if no filename was recorded (a boot-preloaded module with a
     /// `curr` entry, which callers interpret as the atom `preloaded`).
     ///
-    /// For ERTS preloaded modules (in `preloaded_set`) that have no `curr` entry,
-    /// returns `Some(LoadedFilename::Atom("preloaded"))` so callers surface the
-    /// correct OTP term `{file, preloaded}` (`code_server.erl:75-80`).
+    /// For ERTS preloaded modules (in `preloaded_set`) that have no `curr`
+    /// entry, returns `Some(LoadedFilename::Atom("preloaded"))` so callers
+    /// surface the correct OTP term `{file, preloaded}`.
     pub fn source_path(&self, name: &Atom) -> Option<&LoadedFilename> {
         // A module with a `curr` entry: return its recorded filename (or None
         // for in-memory-only loads, which callers interpret as `preloaded`).
@@ -1657,11 +1637,11 @@ impl CodeServer {
 
     /// Register `name` as an ERTS preloaded module.
     ///
-    /// OTP: the 22 modules in `erts/preloaded/src/` are loaded before
-    /// `code_server` starts and reported by `code:all_loaded/0` with
-    /// `{M, preloaded}`. DREAM intercepts their BIFs natively without loading
-    /// a `.beam`, so they are never passed through `load_module/2`. Registering
-    /// them here makes `code:is_loaded/1` and `code:all_loaded/0` faithful.
+    /// OTP loads the modules in `erts/preloaded/src/` before `code_server`
+    /// starts and reports them via `code:all_loaded/0` with `{M, preloaded}`.
+    /// DREAM intercepts their BIFs natively without loading a `.beam`, so they
+    /// are never passed through `load_module/2`. Registering them here makes
+    /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly.
     ///
     /// Calling this for a module that already has a `curr` entry is a no-op
     /// (the real loaded entry takes precedence).
@@ -1679,7 +1659,7 @@ impl CodeServer {
 
     /// Whether `name` is registered as an ERTS preloaded module.
     ///
-    /// Used by `erlang:get_module_info/{1,2}` to answer OTP-faithfully for a
+    /// Used by `erlang:get_module_info/{1,2}` to answer correctly for a
     /// natively-dispatched preloaded module (`erlang`, `init`, ...) that has no
     /// `DreamModule` in the module table or `curr` slot: OTP reports
     /// `module_loaded(erlang)` as `true` and `get_module_info(erlang, _)` as a
@@ -1701,9 +1681,10 @@ impl CodeServer {
     /// preserving the OTP term type (charlist path vs. atom).
     ///
     /// Called by the `code:load_binary/3` intercept, whose `Filename` argument
-    /// may be either a charlist or an atom (e.g. the `cover` tool's
-    /// `cover_compiled`). OTP records `File` verbatim in `?moddb`; this preserves
-    /// the distinction so `code:which/1` reports an atom for an atom filename.
+    /// may be either a charlist or an atom (for example the `cover` tool's
+    /// `cover_compiled`). OTP records `File` verbatim in the module database;
+    /// this preserves the distinction so `code:which/1` reports an atom for an
+    /// atom filename.
     pub fn set_loaded_filename(&mut self, name: &Atom, filename: LoadedFilename) {
         if let Some(entry) = self.modules.get_mut(name) {
             entry.source_path = Some(filename);
@@ -1737,11 +1718,6 @@ impl CodeServer {
     /// each IR instruction is 1 word (8 bytes on 64-bit). This is a rough
     /// upper bound (IR instructions are larger than BEAM's compact format) but
     /// it gives operators a meaningful relative size signal rather than `null`.
-    ///
-    /// OTP: "Loaded Module Information" in `erl_crash.dump` is written by
-    /// `erl_crash_dump.c::print_loaded_modules` which iterates the code index
-    /// and emits `=mod:<name>` sections with "Current size" and "Old size" in
-    /// bytes.
     pub fn module_snapshot(&self) -> Vec<ModuleSnapshot> {
         let mut out = Vec::with_capacity(self.modules.len());
         for entry in self.modules.values() {
@@ -1774,15 +1750,15 @@ impl CodeServer {
 
     /// Remove the old generation of `name` (and its retained metadata / path).
     ///
-    /// This is the registry leg of a purge once the *decision* has been made --
+    /// This is the registry leg of a purge once the decision has been made:
     /// `soft_purge` cleared (no live old frames) or `purge` killed the holders.
     /// The interpreter-layer purge orchestrator runs the per-process
     /// `check_process_code` scan because that is where each process's frames are
     /// reachable. The registry only performs the already-decided transition.
     ///
     /// Idempotent: a `name` with no old generation (or not registered) is a
-    /// no-op. OTP source: the old-generation slot clear in
-    /// `erts_code_purger.erl::do_purge/2` after the scan.
+    /// no-op. This is the old-generation slot clear OTP's `erts_code_purger`
+    /// performs after its scan.
     pub fn remove_old(&mut self, name: &Atom) {
         if let Some(entry) = self.modules.get_mut(name) {
             entry.old = None;
@@ -1818,8 +1794,8 @@ impl Default for CodeServer {
 /// `killed` when it drains the signal queue. Bystander processes (not in the
 /// set) are untouched.
 ///
-/// OTP source: `erts_code_purger.erl::do_purge/2` -- after the per-process CPC
-/// scan flags the holders, the hard path sends each an exit signal.
+/// This mirrors OTP's `erts_code_purger` hard-purge path: after the per-process
+/// scan flags the holders, it sends each an exit signal.
 pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[ErlPid]) {
     use dreamvm_resources::cross_sched::CrossSchedSignal;
     use dreamvm_term::{OffHeapTerm, Pid, Term};

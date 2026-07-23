@@ -1,48 +1,39 @@
 //! Async module loading: non-blocking `.beam` file reads for the scheduler.
 //!
-//! # What this module is
+//! [`load_beam_file`] is an `async fn` that reads a `.beam` file from disk
+//! using `tokio::fs::read` (non-blocking) then decodes it synchronously with
+//! `dreamvm_loader::parse_beam`. The decoded `ModuleRepr` is returned to the
+//! caller; the caller is responsible for IR lowering (via `dreamvm_ir::lower`)
+//! and registration in `CodeServer::load_module`.
 //!
-//! Provides `load_beam_file`, an `async fn` that reads a `.beam` file from
-//! disk using `tokio::fs::read` (non-blocking) then decodes it synchronously
-//! with `dreamvm_loader::parse_beam`. The decoded `ModuleRepr` is returned
-//! to the caller; the caller is responsible for IR lowering (via
-//! `dreamvm_ir::lower`) and registration in `CodeServer::load_module`.
+//! # Why the async wrapper lives here
 //!
-//! # Why this lives at layer 7
-//!
-//! `dreamvm-loader` is at layer 4 (foundation, sans-io per ADR 0002). Its
-//! `load_beam` function uses `std::fs::read` -- a synchronous blocking call.
-//! When the scheduler's coordination thread calls `load_beam` during hot
-//! reload, that blocking read stalls the entire scheduler thread for the
-//! duration of the I/O, preventing other BEAM processes from running.
-//!
-//! The fix: move the file-read to an async context. `dreamvm-code-server`
-//! is at layer 7 (runtime tier), which is explicitly excluded from the
-//! sans-io discipline per ADR 0002. This module adds the thin async wrapper
-//! here without altering the foundation layer.
-//!
-//! `dreamvm-loader::parse_beam` (bytes -> `ModuleRepr`) remains synchronous
-//! and pure; only the I/O step is async.
+//! `dreamvm-loader::parse_beam` uses `std::fs::read`, a synchronous blocking
+//! call. When a scheduler coordination thread calls it during hot reload, that
+//! blocking read stalls the scheduler worker for the duration of the I/O,
+//! preventing other BEAM processes from running. The fix is to move the
+//! file-read into an async context. This crate is the runtime tier, which is
+//! free to depend on a runtime, so the thin async wrapper lives here without
+//! altering the foundation layer. `dreamvm_loader::parse_beam` (bytes to
+//! `ModuleRepr`) remains synchronous and pure; only the I/O step is async.
 //!
 //! # Non-blocking guarantee
 //!
-//! `load_beam_file` uses `tokio::fs::read`, which dispatches the file read
-//! to a blocking thread pool via `tokio::task::spawn_blocking` internally.
-//! The async task that calls `load_beam_file` yields during the read; the
-//! tokio runtime can service other tasks (including other BEAM processes
-//! running on async-aware scheduler workers) in the interim.
+//! `load_beam_file` uses `tokio::fs::read`, which dispatches the file read to
+//! a blocking thread pool via `tokio::task::spawn_blocking` internally. The
+//! async task that calls `load_beam_file` yields during the read; the tokio
+//! runtime can service other tasks (including other BEAM processes running on
+//! async-aware scheduler workers) in the interim.
 //!
-//! Multiple concurrent calls to `load_beam_file` for different modules will
-//! execute in parallel on the blocking pool without blocking each other.
+//! Multiple concurrent calls to `load_beam_file` for different modules execute
+//! in parallel on the blocking pool without blocking each other.
 //!
 //! # OTP analogue
 //!
-//! OTP's `code_server` (a gen_server) receives `{load_file, Mod}` requests,
+//! OTP's `code_server` (a `gen_server`) receives `{load_file, Mod}` requests,
 //! reads from disk, and replies asynchronously. The concurrency model differs
-//! (OTP uses a single code_server process; DREAM uses a tokio task), but the
+//! (OTP uses a single `code_server` process; DREAM uses a tokio task), but the
 //! non-blocking property is equivalent.
-//!
-//! OTP source: `lib/kernel/src/code_server.erl:handle_call/3` -- `{load_file, Mod}`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -90,9 +81,9 @@ pub enum AsyncLoaderError {
 ///
 /// # Errors
 ///
-/// - `AsyncLoaderError::Io` -- `tokio::fs::read` failed (file not found,
+/// - [`AsyncLoaderError::Io`]: `tokio::fs::read` failed (file not found,
 ///   permissions, I/O error).
-/// - `AsyncLoaderError::Parse` -- the `.beam` bytes failed IFF / chunk
+/// - [`AsyncLoaderError::Parse`]: the `.beam` bytes failed IFF or chunk
 ///   decoding (corrupt file, wrong format).
 ///
 /// # Non-blocking property

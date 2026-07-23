@@ -1,43 +1,29 @@
-//! Boot-script interpreter: parse + execute OTP `.boot` files.
-//!
-//! # What this module is
+//! Boot-script interpreter: parse and execute OTP `.boot` files.
 //!
 //! OTP's `.boot` files (produced from `.script` files by `systools:make_boot/2`)
 //! are ETF-encoded terms that contain the boot sequence for an Erlang node.
 //! DREAM reads them to install the initial module set in a defined order and
 //! to seed the runtime code search path.
 //!
-//! # Parsing: delegated to `erly-boot-script`
+//! # Parsing
 //!
 //! The ETF decode and the closed-set instruction grammar live in the
-//! `erly-boot-script` crate (a typed view over the
-//! `{script, {Name, Vsn}, Instructions}` triple). This module is the *DREAM
-//! consumer*: it converts the typed `erly_boot_script::Instruction` set into
-//! DREAM's `BootInstruction` and drives interpretation against a
-//! [`BootContext`].
+//! `erly-boot-script` crate (a typed view over the `{script, {Name, Vsn},
+//! Instructions}` triple). This module is the DREAM consumer: it converts the
+//! typed `erly_boot_script::Instruction` set into DREAM's [`BootInstruction`]
+//! and drives interpretation against a [`BootContext`].
 //!
-//! The hand-rolled ETF parser that previously lived here (~330 lines of
-//! tuple/list/atom extraction) was removed in the D1 migration: erly already
-//! ships a verified, round-trip-tested, OTP-faithful `.boot` reader, and
-//! re-implementing it here duplicated the wire-format knowledge for no gain.
-//! See ADR 0010 ("CONSUME erly's artifact parsers; do NOT hand-roll parsers
-//! that erly already ships").
+//! # Instruction set
 //!
-//! # Instruction set (OTP source: `init.erl::eval_script/2`, lines 1317-1358)
-//!
-//! `eval_script/2` accepts exactly seven instruction tags. `erly-boot-script`
-//! models that closed set; any other tag surfaces as
-//! `BootScriptError::EtfDecode` (carrying erly's `UnknownInstruction`). The
-//! previous DREAM enum carried an eighth variant, `Stop`, that OTP's
-//! `eval_script/2` has no clause for -- a `{stop, _}` term in a real `.boot`
-//! file fires `'unexpected command in bootfile'`. That invented variant was
-//! dropped in the migration (pre-1.0 dead-variant deletion).
+//! `init:eval_script/2` accepts exactly seven instruction tags. The set is
+//! closed; any other tag surfaces as [`BootScriptError::EtfDecode`] (carrying
+//! erly's `UnknownInstruction`). There is no `stop` instruction.
 //!
 //! | OTP instruction         | DREAM action                                        |
 //! |-------------------------|-----------------------------------------------------|
 //! | `{preLoaded, [Mod]}`    | Register modules as pre-loaded stubs.               |
 //! | `{progress, Info}`      | Emit a progress event (informational).              |
-//! | `{path, [Dir]}`         | Record code path entries (resolved at v0.5/D1).     |
+//! | `{path, [Dir]}`         | Record code path entries (resolved at boot).        |
 //! | `{primLoad, [Mod]}`     | Load listed modules from the code path.             |
 //! | `{kernelProcess, Name, {Mod, Fun, Args}}` | Record a kernel-process entry.  |
 //! | `{apply, {Mod, Fun, Args}}`               | Record an apply entry.          |
@@ -45,14 +31,12 @@
 //!
 //! # The `{path, [Dir]}` directive
 //!
-//! Through v0.4 the `path` instruction was informational only. Per ADR 0010,
-//! D1 turns it into a real source for the runtime code path: callers harvest
-//! the `Path` directives' directories -- with `$ROOT` / `$<Var>` placeholders
-//! expanded via [`BootScript::resolved_path_dirs`] -- and feed them into
-//! [`crate::code_path::CodePathSources::boot_paths`]. OTP's
-//! `init.erl::eval_script` applies the `{path, Path}` arm to
-//! `erl_prim_loader:set_path/1` (line 1323) unless a `-path` flag overrides
-//! it (the `#es{path=false}` guard).
+//! The `path` instruction seeds the runtime code path. Callers harvest the
+//! `Path` directives' directories (with `$ROOT` / `$<Var>` placeholders
+//! expanded via [`BootScript::resolved_path_dirs`]) and feed them into
+//! [`CodePathSources::boot_paths`](crate::CodePathSources::boot_paths). OTP's
+//! `init:eval_script` applies the `{path, Path}` arm to
+//! `erl_prim_loader:set_path/1` unless a `-path` flag overrides it.
 
 use std::path::PathBuf;
 
@@ -93,7 +77,6 @@ pub enum BootScriptError {
 
 /// A `{kernelProcess, Name, {Mod, Fun, Args}}` instruction.
 ///
-/// OTP: `init.erl:1348` -- `eval_script([{kernelProcess,Server,{Mod,Fun,Args}}|T])`.
 /// In OTP this spawns a kernel process. In DREAM the entry is recorded for the
 /// scheduler to act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +97,6 @@ pub struct KernelProcessEntry {
 
 /// An `{apply, {Mod, Fun, Args}}` instruction.
 ///
-/// OTP: `init.erl:1352` -- `eval_script([{apply,{Mod,Fun,Args}}|T])`.
 /// Applied synchronously during boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyEntry {
@@ -132,52 +114,43 @@ pub struct ApplyEntry {
 
 /// A parsed boot-script instruction.
 ///
-/// Covers the seven instructions defined in `init.erl::eval_script/2`
-/// (lines 1317-1358). This is DREAM's projection of
-/// `erly_boot_script::Instruction`; the MFA-bearing variants flatten erly's
-/// `ApplyMfa` into explicit fields.
+/// Covers the seven instructions OTP's `init:eval_script/2` accepts. This is
+/// DREAM's projection of `erly_boot_script::Instruction`; the MFA-bearing
+/// variants flatten erly's `ApplyMfa` into explicit fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootInstruction {
-    /// `{preLoaded, [Module]}` -- list of pre-loaded module names.
-    ///
-    /// OTP: `init.erl:1321`.
+    /// `{preLoaded, [Module]}`: list of pre-loaded module names.
     PreLoaded(Vec<Atom>),
 
-    /// `{progress, Info}` -- progress marker.
+    /// `{progress, Info}`: progress marker.
     ///
-    /// OTP: `init.erl:1317-1319`. `Info` is an arbitrary `term()`: `eval_script`
-    /// forwards it verbatim to `init`, which stores it as the `ProvidedStatus`
-    /// half of `init:get_status/0` (documented `term()`, `init.erl:446,450`).
-    /// In practice `systools` only emits atoms (`preloaded`,
-    /// `kernel_load_completed`, `started`, ...), but a hand-written `.script`
-    /// may carry any term, and `get_status/0` must report it unchanged --
-    /// so we preserve the full term rather than coercing to an atom.
+    /// `Info` is an arbitrary `term()`: `eval_script` forwards it verbatim to
+    /// `init`, which stores it as the `ProvidedStatus` half of
+    /// `init:get_status/0` (documented `term()`). In practice `systools` only
+    /// emits atoms (`preloaded`, `kernel_load_completed`, `started`, and so
+    /// on), but a hand-written `.script` may carry any term, and
+    /// `get_status/0` must report it unchanged, so DREAM preserves the full
+    /// term rather than coercing it to an atom.
     Progress(EtfTerm),
 
-    /// `{path, [Dir]}` -- code path entries.
+    /// `{path, [Dir]}`: code path entries.
     ///
-    /// OTP: `init.erl:1323`. Passed to `erl_prim_loader:set_path/1`. D1
-    /// harvests these into the runtime code path (ADR 0010).
+    /// Passed to `erl_prim_loader:set_path/1`. Callers harvest these into the
+    /// runtime code path (see [`BootScript::resolved_path_dirs`]).
     Path(Vec<String>),
 
-    /// `{primLoad, [Module]}` -- load listed modules.
+    /// `{primLoad, [Module]}`: load listed modules.
     ///
-    /// OTP: `init.erl:1338`. DREAM triggers `BootContext::prim_load`.
+    /// DREAM triggers [`BootContext::prim_load`].
     PrimLoad(Vec<Atom>),
 
-    /// `{kernelProcess, Name, {Mod, Fun, Args}}` -- spawn a kernel process.
-    ///
-    /// OTP: `init.erl:1348`.
+    /// `{kernelProcess, Name, {Mod, Fun, Args}}`: spawn a kernel process.
     KernelProcess(KernelProcessEntry),
 
-    /// `{apply, {Mod, Fun, Args}}` -- invoke MFA synchronously.
-    ///
-    /// OTP: `init.erl:1352`.
+    /// `{apply, {Mod, Fun, Args}}`: invoke MFA synchronously.
     Apply(ApplyEntry),
 
-    /// `{kernel_load_completed}` -- transition from primLoad to code_server mode.
-    ///
-    /// OTP: `init.erl:1336`.
+    /// `{kernel_load_completed}`: transition from primLoad to code_server mode.
     KernelLoadCompleted,
 }
 
@@ -199,10 +172,10 @@ pub struct BootScript {
 impl BootScript {
     /// All directories named by `{path, [Dir]}` directives, in script order.
     ///
-    /// The dirs are *raw*: they may carry `$ROOT` / `$<Var>` placeholders
+    /// The dirs are raw: they may carry `$ROOT` / `$<Var>` placeholders
     /// that OTP expands at boot. Use [`resolved_path_dirs`](Self::resolved_path_dirs)
-    /// to feed `CodePathSources::boot_paths` -- it expands those placeholders
-    /// via erly's `resolve_path`.
+    /// to feed `CodePathSources::boot_paths`; it expands those placeholders via
+    /// erly's `resolve_path`.
     pub fn path_dirs(&self) -> Vec<String> {
         self.instructions
             .iter()
@@ -219,19 +192,24 @@ impl BootScript {
     /// [`CodePathSources::boot_paths`](crate::CodePathSources::boot_paths).
     ///
     /// OTP's boot scripts store path entries with a leading substitution
-    /// placeholder (`"$ROOT/lib/kernel-9.2/ebin"`, `"$RELEASE_LIB/myapp/ebin"`).
-    /// The running emulator expands them against the boot-var map -- `$ROOT`
-    /// is `code:root_dir()`, the rest come from `-boot_var Key Value` -- in
-    /// `init.erl::fix_path/2` -> `add_var/2`. This delegates that expansion to
-    /// [`erly_boot_script::resolve_path`] (byte-for-byte add_var parity: leading
-    /// `$` only, name up to the first `/`, `Value ++ "/" ++ Rest`), so DREAM
-    /// does not fork the substitution.
+    /// placeholder (`"$ROOT/lib/kernel-9.2/ebin"`,
+    /// `"$RELEASE_LIB/myapp/ebin"`). The running emulator expands them against
+    /// the boot-var map (`$ROOT` is `code:root_dir()`, the rest come from
+    /// `-boot_var Key Value`) in `init:fix_path/2`. This delegates that
+    /// expansion to [`erly_boot_script::resolve_path`] (byte-for-byte `add_var`
+    /// parity: leading `$` only, name up to the first `/`,
+    /// `Value ++ "/" ++ Rest`), so DREAM does not fork the substitution.
     ///
     /// `lookup` maps a variable name (no leading `$`) to its binding; supply at
     /// minimum a `ROOT` binding. The first unbound placeholder stops resolution
     /// with [`ResolveError`], mirroring OTP's boot-time
     /// `exit(cannot expand $Var in bootfile)`. Entries without a placeholder
     /// pass through unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResolveError::UnboundVariable`] for the first placeholder
+    /// whose variable name is not present in `lookup`.
     pub fn resolved_path_dirs<'a, F>(&self, lookup: F) -> Result<Vec<PathBuf>, ResolveError>
     where
         F: Fn(&str) -> Option<&'a str>,
@@ -251,10 +229,13 @@ impl BootScript {
 ///
 /// Delegates the ETF decode and grammar to `erly_boot_script::parse_bytes`,
 /// then projects the typed `erly_boot_script::BootScript` into DREAM's
-/// `BootScript`.
+/// [`BootScript`].
 ///
-/// OTP source: `systools.erl::make_boot/1` writes the script as a binary
-/// term; `init.erl::eval_script/2` (lines 1317-1358) interprets it.
+/// # Errors
+///
+/// Returns [`BootScriptError::EtfDecode`] when the bytes are not a valid
+/// OTP boot script (malformed top-level structure, an unrecognised
+/// instruction tag, a bad MFA shape, or a raw ETF decode failure).
 pub fn parse_boot_script(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
     let script = erly_boot_script::parse_bytes(bytes)
         .map_err(|e| BootScriptError::EtfDecode(e.to_string()))?;
@@ -338,13 +319,16 @@ pub trait BootContext {
     fn path(&mut self, _dirs: &[String]) {}
 }
 
-/// Interpret a parsed `BootScript` against a `BootContext`.
+/// Interpret a parsed [`BootScript`] against a [`BootContext`].
 ///
-/// Processes each instruction in order per `init.erl::eval_script/2`.
-/// Returns `Ok(())` on completion. `primLoad` / `apply` failures surface as
-/// `PrimLoadFailed` / `ApplyFailed`.
+/// Processes each instruction in order per OTP's `init:eval_script/2`.
+/// Returns `Ok(())` on completion.
 ///
-/// OTP source: `init.erl:1317-1358` -- `eval_script/2`.
+/// # Errors
+///
+/// Returns [`BootScriptError::PrimLoadFailed`] when a `primLoad` instruction
+/// fails to load one of its modules, and [`BootScriptError::ApplyFailed`]
+/// when an `apply` instruction raises.
 pub fn interpret_boot_script<C: BootContext>(
     script: &BootScript,
     ctx: &mut C,
@@ -574,8 +558,8 @@ mod tests {
     /// The story a real OTP `start.boot` tells: a `{path, [...]}` list whose
     /// entries are `$ROOT/lib/<app>-<vsn>/ebin`. `resolved_path_dirs` must
     /// expand `$ROOT` to the live install root (`code:root_dir()`) so the
-    /// entries name real ebin dirs the code path can load from -- matching
-    /// what OTP's `init.erl::fix_path/2` produces at boot.
+    /// entries name real ebin dirs the code path can load from, matching what
+    /// OTP's `init:fix_path/2` produces at boot.
     #[test]
     fn resolved_path_dirs_expands_root_and_boot_vars_to_real_dirs() {
         let root_dir_term = |dir: &str| EtfTerm::List {
@@ -615,7 +599,7 @@ mod tests {
     }
 
     /// An unbound placeholder stops resolution with a value error, mirroring
-    /// OTP's boot-time `exit(cannot expand $Var in bootfile)` -- the daemon
+    /// OTP's boot-time `exit(cannot expand $Var in bootfile)`: the daemon
     /// degrades gracefully rather than the VM crashing.
     #[test]
     fn resolved_path_dirs_surfaces_unbound_variable() {

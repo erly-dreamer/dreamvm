@@ -1,23 +1,12 @@
 //! Runtime code search path: resolve a module name to a `.beam` on disk.
 //!
-//! # What this module is
+//! The code search path is DREAM's equivalent of OTP's `code:get_path/0`: an
+//! ordered list of `ebin` directories scanned front-to-back, where the first
+//! directory holding `<module>.beam` resolves the module.
 //!
-//! DREAM's equivalent of OTP's code search path. Where C BEAM resolves a
-//! module name to a `.beam` file by scanning an ordered list of `ebin`
-//! directories (`code:get_path/0`), this module provides the same: an
-//! ordered list of directories and a `which` lookup that returns the first
-//! directory holding `<module>.beam`.
+//! # Path-source precedence
 //!
-//! Through v0.4 the code server's `{path, [Dir]}` boot directive was
-//! "informational" only -- no module was ever resolved from disk; every OTP
-//! module DREAM ran was a committed fixture loaded via `include_bytes!`. ADR
-//! 0010 turns that into real resolution: third-party `.beam` (OTP stdlib,
-//! Elixir stdlib, a Phoenix dependency tree) is loaded on demand from on-disk
-//! `ebin` directories, never vendored into version control.
-//!
-//! # Path-source precedence (BEAM-faithful)
-//!
-//! Highest precedence wins -- the FIRST directory in the path that holds
+//! Highest precedence wins: the first directory in the path that holds
 //! `<module>.beam` resolves the module. [`CodePath::from_sources`] assembles
 //! the path in this order:
 //!
@@ -28,34 +17,22 @@
 //! 4. The `.boot` / `.script` `{path, [Dir]}` directives.
 //! 5. `-pz` CLI flags (appended, in given order).
 //!
-//! This mirrors `code_server.erl::add_loader_path/2` (lines 513-535), whose
-//! final assembly is `add_pa_pz(Path, Pa, Pz)` = `Pa ++ Path ++ Pz`: the
-//! `-pa` directories sit at the front of the path and the `-pz` directories
-//! at the back, with `ERL_LIBS` (`get_user_lib_dirs/0`, line 127) and the
-//! boot/lib paths in between. `code:add_patha/1` prepends and
-//! `code:add_pathz/1` appends (`code.erl:1071,1106`); `-pa`/`-pz` map to
-//! those (`init` calls them at startup).
+//! This mirrors OTP's path assembly, whose final shape is `-pa` directories
+//! first, `-pz` directories last, with `ERL_LIBS` and the boot/lib paths in
+//! between. `code:add_patha/1` prepends and `code:add_pathz/1` appends at
+//! runtime; `-pa`/`-pz` map to those at startup.
 //!
-//! `which` returning the first match mirrors `code.erl::which/1` (line 1782)
-//! -> `where_is_file/2` (line 1817), which walks the path front-to-back and
-//! stops at the first directory that contains the file.
+//! `which` returning the first match mirrors OTP's `code:which/1`, which walks
+//! the path front-to-back through `where_is_file/2` and stops at the first
+//! directory that contains the file.
 //!
 //! # ERL_LIBS handling
 //!
-//! `ERL_LIBS` is a platform-separated list of *library* directories (`:` on
-//! Unix and `;` on Windows).
-//! Each entry is NOT itself an `ebin`; OTP scans each entry's immediate
-//! sub-directories and keeps only those whose basename is `ebin`
-//! (`code_server.erl::get_user_lib_dirs_1/1`, lines 141-151: "Only add paths
-//! trailing with ./ebin"). We mirror that: for each `ERL_LIBS` entry, every
+//! `ERL_LIBS` is a platform-separated list of library directories (`:` on Unix
+//! and `;` on Windows). Each entry is not itself an `ebin`; OTP scans each
+//! entry's immediate sub-directories and keeps only those whose basename is
+//! `ebin`. DREAM mirrors that: for each `ERL_LIBS` entry, every
 //! `<entry>/<app>/ebin` directory that exists is added to the path.
-//!
-//! # Layer
-//!
-//! Layer 7. The path resolver reads the filesystem (lazy on-disk module
-//! resolution). Per ADR 0002 the sans-io discipline applies to layers 4-6,
-//! not layer 7, so synchronous `std::fs` lookups here are fine; the async
-//! file-read step for the actual load lives in [`crate::async_loader`].
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -76,9 +53,6 @@ use dreamvm_boot_image::{
 use crate::ez_archive;
 
 /// The OTP object-file extension (`code:objfile_extension/0` -> `".beam"`).
-///
-/// OTP source: `init.erl::objfile_extension/0` (returns `".beam"`); surfaced
-/// via `code:objfile_extension/0` (`code.erl:541`).
 pub const OBJFILE_EXTENSION: &str = ".beam";
 
 /// The kind of backing source that failed while resolving a module.
@@ -389,16 +363,14 @@ impl ProcessExitCleanup for EmbeddedMaterializationStore {
 /// Module resolution walks the list front-to-back; the first directory that
 /// holds `<module>.beam` wins. Order encodes precedence (see module docs).
 ///
-/// Optionally holds a *primary archive*: the bytes of an escript ZIP file,
+/// Optionally holds a primary archive: the bytes of an escript ZIP file,
 /// together with the escript's absolute filesystem path. When set, any code
 /// path entry that starts with that path is resolved by reading from the
-/// in-memory zip rather than the filesystem.  This is the DREAM equivalent
-/// of `erl_prim_loader`'s `primary_archive` state.
-///
-/// OTP: `erl_prim_loader.erl::prim_set_primary_archive/5` stores the open
-/// `PrimZip` handle and the escript path in process dictionary; DREAM stores
-/// the raw bytes (the archive is small enough to hold in memory -- rebar3 is
-/// ~7 MB) and re-opens the zip reader per lookup.
+/// in-memory zip rather than the filesystem. This is the DREAM equivalent of
+/// `erl_prim_loader`'s `primary_archive` state: OTP stores the open `PrimZip`
+/// handle and the escript path in its process dictionary, while DREAM stores
+/// the raw bytes (the archive is small enough to hold in memory) and re-opens
+/// the zip reader per lookup.
 #[derive(Clone)]
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
@@ -506,14 +478,14 @@ impl CodePath {
         }
     }
 
-    /// Assemble a code path from the BEAM-faithful precedence of sources.
+    /// Assemble a code path from the OTP precedence of sources.
     ///
     /// Order: `-pa` ++ programmatic library directories (`*/ebin`) ++
     /// `ERL_LIBS` (`*/ebin`) ++ `dream.toml` ++ `.boot {path}` ++ `-pz`.
-    /// See module docs for the OTP citation.
+    /// See module docs for the precedence rationale.
     ///
     /// `ERL_LIBS` entries are expanded to their `<app>/ebin` children that
-    /// exist on disk (`code_server.erl::get_user_lib_dirs_1/1`).
+    /// exist on disk, matching OTP's `get_user_lib_dirs_1/1`.
     pub fn from_sources(sources: &CodePathSources) -> Self {
         let mut dirs: Vec<PathBuf> = Vec::new();
 
@@ -683,19 +655,19 @@ impl CodePath {
     ///
     /// `archive_path` is the absolute path to the escript file; `bytes` is the
     /// raw file content (which is a valid ZIP from the first `PK` signature
-    /// onward, preceded by the escript header).  The caller is responsible for
+    /// onward, preceded by the escript header). The caller is responsible for
     /// locating the ZIP start; this function stores the bytes as given.
     ///
-    /// OTP: `erl_prim_loader.erl::prim_set_primary_archive/5` -- stores the
-    /// open `PrimZip` handle keyed by the archive file path.
+    /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which stores
+    /// the open `PrimZip` handle keyed by the archive file path.
     pub fn set_primary_archive(&mut self, archive_path: PathBuf, bytes: Vec<u8>) {
         self.primary_archive = Some((archive_path, bytes));
     }
 
     /// Clear the primary archive (undo a previous `set_primary_archive`).
     ///
-    /// OTP: `prim_set_primary_archive/5` with `undefined` args closes the open
-    /// `PrimZip` and sets `primary_archive` to `undefined`.
+    /// Mirrors OTP's `prim_set_primary_archive/5` with `undefined` args, which
+    /// closes the open `PrimZip` and sets `primary_archive` to `undefined`.
     pub fn clear_primary_archive(&mut self) {
         self.primary_archive = None;
     }
@@ -709,11 +681,11 @@ impl CodePath {
     ///
     /// Scans the ZIP central directory for entries of the form `<app>/ebin/`
     /// (or `<app>/ebin/<anything>`) and collects the unique `<app>/ebin`
-    /// prefix strings.  The list is returned in sorted order (deterministic).
+    /// prefix strings. The list is returned in sorted order (deterministic).
     ///
-    /// OTP: `erl_prim_loader.erl::load_prim_archive/3` uses a fold over the
-    /// zip with `["", "nibe", RevApp]` component matching (reversed "ebin").
-    /// DREAM uses a forward string scan -- same semantics, different surface.
+    /// Mirrors OTP's `erl_prim_loader:load_prim_archive/3`, which uses a fold
+    /// over the zip with reversed-component matching. DREAM uses a forward
+    /// string scan with the same semantics.
     pub fn enumerate_archive_ebin_dirs(&self) -> Vec<String> {
         let Some((_, bytes)) = &self.primary_archive else {
             return Vec::new();
@@ -796,20 +768,17 @@ impl CodePath {
 
     /// The current code path as an ordered slice (front = highest precedence).
     ///
-    /// OTP: `code:get_path/0` (`code.erl:1065`).
+    /// Mirrors OTP's `code:get_path/0`.
     pub fn get_path(&self) -> &[PathBuf] {
         &self.dirs
     }
 
     /// Prepend a directory to the path (highest precedence).
     ///
-    /// OTP: `code:add_patha/1` (`code.erl:1106`) -- `-pa` maps here. If the
+    /// Mirrors OTP's `code:add_patha/1` (the `-pa` flag maps here). If the
     /// directory is already present elsewhere in the path, it is moved to the
-    /// front (matching OTP's `add_path` de-duplication intent: a directory
-    /// occurs at most once).
-    ///
-    /// OTP: `code_server.erl::add_pa/2` removes an existing occurrence before
-    /// prepending.
+    /// front, matching OTP's de-duplication intent that a directory occurs at
+    /// most once.
     pub fn add_patha(&mut self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
         self.dirs.retain(|d| d != &dir);
@@ -818,20 +787,18 @@ impl CodePath {
 
     /// Append a directory to the path (lowest precedence).
     ///
-    /// OTP: `code:add_pathz/1` (`code.erl:1082`) -- `-pz` and the default
-    /// `code:add_path/1` map here.
+    /// Mirrors OTP's `code:add_pathz/1` (the `-pz` flag and the default
+    /// `code:add_path/1` map here).
     ///
-    /// De-duplication is NOT symmetric with [`Self::add_patha`]. OTP's
-    /// `code_server:do_add(last, Dir, Path)` (`lib/kernel/src/code_server.erl`
-    /// 758-767) does `keyfind`: if `Dir` is already on the path it is left
-    /// **in place** (only its cache metadata is refreshed), and it is appended
-    /// only when absent. `do_add(first, ...)` instead `keytake`s the old copy
-    /// and moves it to the front. So `add_patha` re-prioritises an existing dir
-    /// to the front; `add_pathz` must NOT move one to the back. Moving it back
-    /// would let a boot-script `{path,...}` re-add of a kernel/stdlib ebin
-    /// (`apply_path_directives`) jump that ebin behind a `-pz` dir already on
-    /// the tail -- re-shadowing the real `global`/kernel module and wedging
-    /// kernel boot.
+    /// De-duplication is not symmetric with [`Self::add_patha`]. OTP's
+    /// `code_server:do_add(last, Dir, Path)` leaves an already-present
+    /// directory in place (only refreshing its cache metadata) and appends only
+    /// when it is absent; `do_add(first, ...)` instead removes the old copy and
+    /// moves it to the front. So `add_patha` re-prioritises an existing
+    /// directory to the front, while `add_pathz` must not move one to the back.
+    /// Moving it back would let a boot-script `{path,...}` re-add of a
+    /// kernel/stdlib ebin jump that ebin behind a `-pz` directory already on
+    /// the tail, re-shadowing the real kernel module and wedging kernel boot.
     pub fn add_pathz(&mut self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
         if !self.dirs.iter().any(|d| d == &dir) {
@@ -839,10 +806,9 @@ impl CodePath {
         }
     }
 
-    /// Append several directories, in order (OTP `code:add_paths/1`).
+    /// Append several directories, in order.
     ///
-    /// OTP: `code:add_paths/1` (`code.erl:1130`) delegates to `add_pathsz/1`
-    /// (append).
+    /// Mirrors OTP's `code:add_paths/1`, which delegates to append semantics.
     pub fn add_paths(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
         for dir in dirs {
             self.add_pathz(dir);
@@ -851,23 +817,22 @@ impl CodePath {
 
     /// Replace the entire path with `dirs`, in order (OTP `code:set_path/1`).
     ///
-    /// OTP: `code:set_path/1` (`code.erl:1022`).
+    /// Replace the entire path with `dirs`, in order.
+    ///
+    /// Mirrors OTP's `code:set_path/1`.
     pub fn set_path(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
         self.dirs = dirs.into_iter().collect();
     }
 
     /// Replace the directory of application `name` in the path with `new_dir`.
     ///
-    /// OTP's heuristic (`code_server.erl::replace_path1` + `get_name`): extract
-    /// the app name from each existing entry by taking the last directory
-    /// component (or its parent if the basename is `ebin`) and discarding
-    /// everything from the first hyphen onward. Replace the first matching
-    /// entry; if none match, append the new directory.
+    /// Mirrors OTP's heuristic: extract the app name from each existing entry
+    /// by taking the last directory component (or its parent if the basename is
+    /// `ebin`) and discarding everything from the first hyphen onward. Replace
+    /// the first matching entry; if none match, append the new directory.
     ///
     /// Returns `true` once the call is applied (matching OTP). Callers should
     /// validate `new_dir` exists before calling.
-    ///
-    /// OTP source: `lib/kernel/src/code_server.erl::replace_path1/7`.
     pub fn replace_path(&mut self, name: &str, new_dir: impl Into<PathBuf>) {
         let new_dir = new_dir.into();
         for entry in self.dirs.iter_mut() {
@@ -879,29 +844,26 @@ impl CodePath {
         self.dirs.push(new_dir);
     }
 
-    /// Remove a path entry by application name OR by exact directory.
+    /// Remove a path entry by application name or by exact directory.
     ///
-    /// OTP `code:del_path/1` (`code_server.erl::del_path1/5`) accepts either:
+    /// Mirrors OTP's `code:del_path/1`, which accepts either:
     ///   - an atom (or charlist that is an app name): the first entry whose
-    ///     `get_name/1` matches is removed (the app-name heuristic of
+    ///     app-name heuristic matches is removed (the heuristic of
     ///     [`Self::replace_path`]);
     ///   - a charlist that is a directory: the entry equal to that directory
     ///     is removed.
     ///
-    /// Returns `true` if an entry was removed, `false` if no entry matched (the
-    /// directory / app was not on the path) -- matching OTP's `true | false`
-    /// return. OTP's `{error, bad_name}` (the `filename:join` failing on a
-    /// malformed `Name`) is unreachable here: the caller has already validated
-    /// the argument shape.
+    /// Returns `true` if an entry was removed, `false` if no entry matched,
+    /// matching OTP's `true | false` return. OTP's `{error, bad_name}` (raised
+    /// when `filename:join` fails on a malformed name) is unreachable here: the
+    /// caller has already validated the argument shape.
     ///
-    /// `by_name` selects the form the caller parsed: an atom argument matches on
-    /// app name (`by_name = true`); a charlist argument matches the entry path
-    /// itself (`by_name = false`). This mirrors how OTP's `del_path/1` guard
-    /// (`is_atom(Name); is_list(Name)`) routes, with OTP additionally trying an
-    /// exact-path match for an app-name form -- DREAM keeps the two forms
-    /// distinct since that is how the `code:del_path/1` argument arrives.
-    ///
-    /// OTP source: `lib/kernel/src/code_server.erl::del_path1/5`.
+    /// `by_name` selects the form the caller parsed: an atom argument matches
+    /// on app name (`by_name = true`); a charlist argument matches the entry
+    /// path itself (`by_name = false`). This mirrors how OTP's `del_path/1`
+    /// guard (`is_atom(Name); is_list(Name)`) routes. OTP additionally tries an
+    /// exact-path match for an app-name form; DREAM keeps the two forms distinct
+    /// since that is how the `code:del_path/1` argument arrives.
     pub fn del_path(&mut self, target: &str, by_name: bool) -> bool {
         if let Some(pos) = self.dirs.iter().position(|entry| {
             if by_name {
@@ -922,16 +884,16 @@ impl CodePath {
     /// Walks the path front-to-back; returns the first `<dir>/<module>.beam`
     /// that exists. For regular directories this is a real filesystem path. For
     /// `.ez` archive entries (see `ez_archive`) the path may be a virtual path
-    /// like `/lib/app-1.0.ez/app-1.0/ebin` -- the archive is real, the
-    /// remainder is the in-archive prefix.  For primary-archive entries (escript
-    /// ZIP), the path is a virtual path under the escript file.
+    /// like `/lib/app-1.0.ez/app-1.0/ebin`: the archive is real, the remainder
+    /// is the in-archive prefix. For primary-archive entries (escript ZIP), the
+    /// path is a virtual path under the escript file.
     ///
     /// To read the bytes and resolved filename together, call
-    /// [`CodePath::resolve_module`]
-    /// instead of `std::fs::read`, as the latter will not handle archive entries.
+    /// [`CodePath::resolve_module`] instead of `std::fs::read`, as the latter
+    /// will not handle archive entries.
     ///
-    /// OTP: `code:which/1` (`code.erl:1782`) -> `where_is_file/2`
-    /// (`code.erl:1817`) -- first match in path order wins.
+    /// Mirrors OTP's `code:which/1`, which resolves through
+    /// `where_is_file/2`: first match in path order wins.
     pub fn which(&self, module: &Atom) -> Option<PathBuf> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         for dir in &self.dirs {
@@ -1107,8 +1069,8 @@ impl CodePath {
     /// (`code:where_is_file("foo.app")`), exactly as OTP's `application:load/1`
     /// does before it `file:consult`s the resource.
     ///
-    /// OTP: `code:where_is_file/1` (`code.erl:1817`) -- first match in path order
-    /// wins; the filename is taken verbatim (no extension appended).
+    /// Mirrors OTP's `code:where_is_file/1`: first match in path order wins;
+    /// the filename is taken verbatim (no extension appended).
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
         for dir in &self.dirs {
             let candidate = dir.join(filename);
@@ -1188,11 +1150,11 @@ impl CodePath {
 }
 
 /// Extract an application name from a code-path entry, matching OTP's
-/// `code_server.erl::get_name/1`.
+/// `code_server:get_name/1`.
 ///
 /// The heuristic: if the basename is `ebin`, take the parent's basename;
 /// otherwise take the entry's own basename. Then discard everything from
-/// the first hyphen onward (so `kernel-9.2` -> `kernel`).
+/// the first hyphen onward (so `kernel-9.2` becomes `kernel`).
 ///
 /// Returns an empty string if the entry has no recognisable name component.
 fn entry_app_name(entry: &Path) -> String {
@@ -1227,8 +1189,8 @@ fn is_or_contains_archive(dir: &Path) -> bool {
 ///
 /// `ERL_LIBS` uses the platform path separator. For each library directory,
 /// OTP keeps only the immediate children whose basename is `ebin`
-/// (`code_server.erl::get_user_lib_dirs_1/1`, lines 141-151). We mirror that:
-/// for `<lib>`, every `<lib>/<app>/ebin` that exists on disk is added.
+/// (`code_server:get_user_lib_dirs_1/1`). DREAM mirrors that: for `<lib>`,
+/// every `<lib>/<app>/ebin` that exists on disk is added.
 ///
 /// Entries that do not exist or are not directories are silently skipped, as
 /// OTP does (`list_dir` returns `error`, the entry is dropped).
@@ -1266,12 +1228,11 @@ where
 /// Enumerate unique `<app>/ebin` directory names inside a ZIP archive.
 ///
 /// Scans the ZIP central directory for entries whose path has `ebin` as the
-/// second component: `<app>/ebin/...`.  Returns the set of `<app>/ebin`
+/// second component: `<app>/ebin/...`. Returns the set of `<app>/ebin`
 /// strings in sorted order.
 ///
-/// This is the Rust equivalent of OTP's `load_prim_archive/3` fold which
-/// matches `["", "nibe", RevApp]` (reversed component path) to collect ebin
-/// directories.  OTP source: `erl_prim_loader.erl::load_prim_archive/3`.
+/// This is the Rust equivalent of OTP's `erl_prim_loader:load_prim_archive/3`
+/// fold, which matches reversed components to collect ebin directories.
 fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
     // Locate the ZIP signature -- escript files have a header before the ZIP.
     let start = find_zip_start(bytes).unwrap_or(0);

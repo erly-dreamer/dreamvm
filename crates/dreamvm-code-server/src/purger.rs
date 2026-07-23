@@ -1,42 +1,36 @@
 //! Finalization helpers for purge and `on_load` operations.
 //!
-//! # What this module is
-//!
 //! OTP's `erts_code_purger` system process serializes purge and `on_load`
 //! finalization requests. DREAM keeps the process-aware frame scan in
 //! `dreamvm-interp`, where process stacks are available, and keeps the
 //! decision-free registry transitions in this crate.
 //!
-//! # Protocol (OTP source: `erts_code_purger.erl:91-176`)
+//! # Protocol
 //!
-//! OTP's `erts_code_purger` handles three message types:
+//! OTP's `erts_code_purger` handles three message kinds:
 //!
-//! 1. `{purge, Mod, From, Ref}` -- hard purge (line 109):
-//!    calls `do_purge/2` which invokes `check_proc_code` with `Hard = true`.
-//!    Kills processes with frames in old `Mod`.
+//! 1. `{purge, Mod, From, Ref}` (hard purge): invokes `check_proc_code` with
+//!    `Hard = true`, kills processes with frames in old `Mod`.
+//! 2. `{soft_purge, Mod, From, Ref}` (soft purge): invokes `check_proc_code`
+//!    with `Hard = false`, returns `false` (does not purge) if running
+//!    consumers exist.
+//! 3. `{finish_after_on_load, {Mod, Keep}, From, Ref}`: finalizes an `on_load`
+//!    transaction; if `Keep = false`, purges the staging version.
 //!
-//! 2. `{soft_purge, Mod, From, Ref}` -- soft purge (line 136):
-//!    calls `do_soft_purge/2` which invokes `check_proc_code` with `Hard = false`.
-//!    Returns `false` (do not purge) if running consumers exist.
-//!
-//! 3. `{finish_after_on_load, {Mod, Keep}, From, Ref}` (line 154):
-//!    finalizes an on_load transaction; if `Keep = false`, purges the
-//!    on_load staging version.
-//!
-//! `PurgerState` provides the `on_load` finalization seam. The interpreter's
+//! [`PurgerState`] provides the `on_load` finalization seam. The interpreter's
 //! purge coordinator uses [`crate::registry::CodeServer::remove_old`] and
 //! [`crate::registry::kill_pids_in_old`] after completing its frame scan.
 //!
-//! # On_load finish semantics (OTP: `code_server.erl:1360`)
+//! # `on_load` finish semantics
 //!
 //! `finish_after_on_load(Mod, Keep)`:
-//! - `Keep = true`:  the on_load function returned `ok`; the module becomes
+//! - `Keep = true`: the `on_load` function returned `ok`; the module becomes
 //!   visible as current. No purge needed.
-//! - `Keep = false`: the on_load function returned something else; the module
-//!   never became visible. The staging version is purged.
+//! - `Keep = false`: the `on_load` function returned something else; the
+//!   module never became visible. The staging version is purged.
 //!
-//! DREAM maps this to `OnLoadResult::Ok` (Keep = true) and
-//! `OnLoadResult::Fail(reason)` (Keep = false) in `CodeServer`.
+//! DREAM maps this to [`OnLoadResult::Ok`] (Keep = true) and
+//! [`OnLoadResult::Fail`] (Keep = false).
 
 use erly_symbols::Atom;
 
@@ -48,9 +42,8 @@ use crate::registry::{CodeServer, PendingModuleError, StagedModuleToken};
 
 /// Outcome of a `PurgerState` purge operation.
 ///
-/// Maps to the OTP return tuple from `erts_code_purger`:
-/// `{WasOld, DidKill}` for hard purge (line 107);
-/// `true | false` for soft purge (line 132).
+/// Maps to the OTP return tuple from `erts_code_purger`: `{WasOld, DidKill}`
+/// for hard purge, and `true | false` for soft purge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeOutcome {
     /// Whether there was an old generation to purge.
@@ -63,7 +56,7 @@ pub struct PurgeOutcome {
 impl PurgeOutcome {
     /// Outcome when there was nothing to purge.
     ///
-    /// OTP: `{false, false}` -- no old module to purge.
+    /// Corresponds to OTP's `{false, false}`: no old module to purge.
     pub fn nothing() -> Self {
         Self {
             was_old: false,
@@ -73,7 +66,7 @@ impl PurgeOutcome {
 
     /// Outcome when old was purged cleanly (no processes killed).
     ///
-    /// OTP: `{true, false}` -- module purged, no process killed.
+    /// Corresponds to OTP's `{true, false}`: module purged, no process killed.
     pub fn purged_clean() -> Self {
         Self {
             was_old: true,
@@ -83,7 +76,8 @@ impl PurgeOutcome {
 
     /// Outcome when old was purged and processes were killed.
     ///
-    /// OTP: `{true, true}` -- module purged, at least one process killed.
+    /// Corresponds to OTP's `{true, true}`: module purged, at least one
+    /// process killed.
     pub fn purged_with_kills() -> Self {
         Self {
             was_old: true,
@@ -96,13 +90,11 @@ impl PurgeOutcome {
 // OnLoadResult
 // ---------------------------------------------------------------------------
 
-/// The result of an on_load hook function call.
+/// The result of an `on_load` hook function call.
 ///
-/// OTP: `code_server.erl:1360` -- `handle_loader({finish_on_load, ...})`:
-/// if the on_load function returns anything other than `ok`, `Keep = false`
-/// and the module is rejected.
-///
-/// The OTP quote: "if `OnLoadRes =:= ok` then `Keep = true` else `Keep = false`".
+/// Mirrors OTP's `handle_loader({finish_on_load, ...})`: if the `on_load`
+/// function returns anything other than `ok`, `Keep = false` and the module is
+/// rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnLoadResult {
     /// The on_load function returned `ok`; the module is accepted.
@@ -119,12 +111,9 @@ pub enum OnLoadResult {
 
 /// The `erts_code_purger` equivalent: serialized purge state.
 ///
-/// This is currently a zero-field type because `CodeServer` owns the generation
-/// state. Keeping the named type makes the OTP protocol boundary explicit and
-/// gives hook coordinators one place to finalize staged loads.
-///
-/// OTP source: `erts_code_purger.erl:36` -- `loop/1` entry point for the
-/// system process.
+/// This is currently a zero-field type because [`CodeServer`] owns the
+/// generation state. Keeping the named type makes the OTP protocol boundary
+/// explicit and gives hook coordinators one place to finalize staged loads.
 #[derive(Debug, Default)]
 pub struct PurgerState;
 
@@ -150,7 +139,7 @@ impl PurgerState {
     /// aborts it, leaving the previous current generation untouched; a failed
     /// first load therefore leaves the module unavailable.
     ///
-    /// OTP source: `erts_code_purger.erl:166` -- `do_finish_after_on_load/3`:
+    /// Mirrors OTP's `erts_code_purger` `do_finish_after_on_load/3`, which
     /// calls `erlang:finish_after_on_load(Mod, Keep)` and conditionally purges
     /// the staging version. The previous version stays current while the hook
     /// runs; on Keep=false, only the staging slot is discarded.
@@ -158,6 +147,12 @@ impl PurgerState {
     /// The token is consumed and checked against both the code-server instance
     /// and candidate generation. A late result from an earlier hook therefore
     /// cannot finalize a replacement candidate for the same module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PendingModuleError`] when the token is stale (belongs to
+    /// another code server or an earlier candidate), the candidate was already
+    /// finalized, or its NIF load is still in flight.
     pub fn finish_staged_after_on_load(
         &self,
         token: StagedModuleToken,
@@ -467,12 +462,12 @@ mod tests {
     // on_load rollback: BEAM-compat critical
     // -----------------------------------------------------------------------
 
-    /// OTP: when on_load fails on an upgrade (a previous version existed),
-    /// the previous version is restored as current. The module must remain
+    /// When `on_load` fails on an upgrade (a previous version existed), the
+    /// previous version is restored as current. The module must remain
     /// callable.
     ///
-    /// code_server.erl:1360 + erts_code_purger.erl:166: Keep=false discards
-    /// the staged (new) version; the previous current version stays active.
+    /// `Keep = false` discards the staged (new) version; the previous current
+    /// version stays active.
     #[test]
     fn on_load_fail_on_upgrade_restores_previous_version() {
         let purger = PurgerState::new();
@@ -518,11 +513,11 @@ mod tests {
         );
     }
 
-    /// OTP: when on_load fails on a fresh first load (no previous version),
-    /// the module is `undef`. A load that never succeeded leaves nothing callable.
+    /// When `on_load` fails on a fresh first load (no previous version), the
+    /// module is `undef`. A load that never succeeded leaves nothing callable.
     ///
-    /// code_server.erl:1360 + erts_code_purger.erl:166: Keep=false with no
-    /// previous curr means the module slot is cleared entirely.
+    /// `Keep = false` with no previous `curr` means the module slot is cleared
+    /// entirely.
     #[test]
     fn on_load_fail_on_fresh_load_leaves_module_undef() {
         let purger = PurgerState::new();

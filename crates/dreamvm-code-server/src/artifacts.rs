@@ -1,36 +1,20 @@
 //! OTP release-artifact ingestion: `.app`, `sys.config`, `vm.args`.
 //!
-//! # What this module is
+//! Thin DREAM-side adapters over the erly artifact parsers. DREAM consumes
+//! erly's typed parsers rather than reimplementing them, since erly's crates
+//! carry their own oracle and real-fixture coverage. These re-export the erly
+//! parsers and add the one DREAM-specific projection the code path needs:
+//! extracting `-pa` / `-pz` directories from a parsed `vm.args`.
 //!
-//! Thin DREAM-side adapters over the erly artifact parsers. ADR 0010 is
-//! explicit: DREAM **consumes** erly's parsers rather than hand-rolling its
-//! own. These were the parsers deferred at v0.3 ("`.app`, `sys.config`,
-//! `vm.args` parsers ... deferred to G1"); D1 lands them by re-exporting the
-//! erly crates and adding the one DREAM-specific projection the code path
-//! needs: extracting `-pa` / `-pz` directories from a parsed `vm.args`.
-//!
-//! - **`.app` / `.app.src`**: `erly_app_resource::from_source_bytes`
-//!   ([`parse_app_resource`]). Surfaces the `{application, Name, Properties}`
-//!   shape: modules, dependencies, the `mod` callback, env.
-//! - **`sys.config` / `app.config`**: `erly_config::parse_sys_config`
-//!   ([`parse_sys_config`]). Typed per-app environment with OTP last-wins
-//!   merge semantics.
-//! - **`vm.args`**: `erly_config::parse_vm_args` ([`parse_vm_args`]).
+//! - `.app` / `.app.src`: [`parse_app_resource`] (re-exports
+//!   `erly_app_resource::from_source_bytes`). Surfaces the
+//!   `{application, Name, Properties}` shape: modules, dependencies, the `mod`
+//!   callback, env.
+//! - `sys.config` / `app.config`: [`parse_sys_config`] (re-exports
+//!   `erly_config::parse_sys_config`). Typed per-app environment with OTP
+//!   last-wins merge semantics.
+//! - `vm.args`: [`parse_vm_args`] (re-exports `erly_config::parse_vm_args`).
 //!   Line-oriented BEAM startup flags.
-//!
-//! # Why these are re-exports, not reimplementations
-//!
-//! erly's crates carry their own oracle / real-fixture coverage (ADR 0010
-//! view-crate inheritance). Re-implementing the consult-style `sys.config`
-//! reader or the `.app` property catalogue here would duplicate wire-format
-//! knowledge that erly already ships verified, and would drift from OTP on
-//! the next OTP bump. The DREAM-specific logic is only the projection into
-//! the code path; everything else is erly's.
-//!
-//! OTP source for the code-path-relevant `vm.args` flags: `code.erl` doc
-//! header (lines 70-90) -- `-pa Dir` and `-pz Dir` flags map to
-//! `code:add_patha/1` / `code:add_pathz/1` at startup; `erlexec.c` tokenises
-//! them from `vm.args` / `-args_file`.
 
 use std::path::PathBuf;
 
@@ -43,9 +27,10 @@ pub use erly_config::{
 
 /// The `-pa` and `-pz` directories from a parsed `vm.args`, split by flag.
 ///
-/// Feeds `CodePathSources` (`-pa` -> `pa`, `-pz` -> `pz`) so a release's
-/// `vm.args` contributes to the runtime code path with BEAM-faithful
-/// precedence. Source order within each flag is preserved.
+/// Feeds [`CodePathSources`](crate::CodePathSources) (`-pa` to `pa`, `-pz` to
+/// `pz`) so a release's `vm.args` contributes to the runtime code path with
+/// the same precedence OTP applies. Source order within each flag is
+/// preserved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmArgsCodeDirs {
     /// Directories from `-pa` flags, in source order.
@@ -59,7 +44,7 @@ pub struct VmArgsCodeDirs {
 /// Each `-pa` / `-pz` flag may name several directories (whitespace
 /// separated); all are collected. Other flags are ignored.
 ///
-/// OTP: `erl(1)` documents `-pa Dir1 Dir2 ...` (prepend) and `-pz Dir1 ...`
+/// OTP's `erl(1)` documents `-pa Dir1 Dir2 ...` (prepend) and `-pz Dir1 ...`
 /// (append); `init` calls `code:add_patha/1` / `code:add_pathz/1` for each.
 pub fn vm_args_code_dirs(args: &VmArgs) -> VmArgsCodeDirs {
     let mut dirs = VmArgsCodeDirs::default();

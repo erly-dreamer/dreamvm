@@ -1,82 +1,77 @@
-//! `dreamvm-code-server`: module generations, code paths, embedded resources,
-//! and the code-management half of purge and `on_load`.
+//! Own the code available to one DREAM VM: the module registry, the runtime
+//! code search path, embedded application and runtime archives, OTP boot
+//! scripts, and the code-management half of purge and `on_load`.
 //!
-//! # What this crate is
+//! Most application authors do not use this crate directly. The embedding API
+//! called `Node` is provided by `dreamvm-native` and is obtained from
+//! `Vm::node()`. This crate is for runtime integrations that also own the
+//! scheduler drive loop, process table, and interpreter.
 //!
-//! DREAM's equivalent of OTP's `code_server` (`lib/kernel/src/code_server.erl`)
-//! and `erts_code_purger` (`erts/preloaded/src/erts_code_purger.erl`). Manages
-//! the runtime module registry with a two-version model (current + old), purge
-//! semantics with process-stack scanning, the `on_load` hook protocol, and
-//! boot-script interpretation for OTP `.boot` files.
+//! # Example
 //!
-//! ## Two-version module model
+//! Constructing a registry and a code path performs no I/O. Loading modules
+//! from disk happens lazily through [`CodePath::resolve_module`] and
+//! [`CodeServer::ensure_loaded`].
 //!
-//! OTP maintains up to two module versions at any time:
-//! - *current*: the active version, used for new calls.
-//! - *old*: the previous version, retained until no process is executing it.
+//! ```
+//! use dreamvm_code_server::{CodePath, CodeServer};
 //!
-//! A replacement can first be staged as a non-callable pending candidate. The
-//! previous current stays active while its `on_load` function runs. Success
-//! commits the candidate and moves the previous current to old; failure drops
-//! the candidate. An opaque, non-cloneable token binds finalization to the
-//! exact candidate, so a late hook result cannot affect a newer load. The
-//! immediate [`registry::CodeServer::load_module`] API remains available for
-//! callers that do not need a hook transaction.
+//! let path = CodePath::from_dirs([]);
+//! let server = CodeServer::new();
+//! assert!(path.is_empty());
+//! assert!(server.is_empty());
+//! ```
 //!
-//! OTP source: `code_server.erl::load_code` -- the "prepare_old" path.
+//! # Background: the `code_server`
 //!
-//! ## Soft purge (code:soft_purge/1)
+//! OTP's `code_server` keeps at most two versions of every module loaded at
+//! once: the *current* version used for new calls, and an *old* version
+//! retained while any process still has a frame executing in it. A hot reload
+//! stages a replacement as a non-callable candidate, runs the module's
+//! `on_load` hook against it, and on success moves the previous current to old
+//! before publishing the candidate as current. This is the foundation of
+//! Erlang's hot code reloading.
 //!
-//! Removes old if no process has a frame in old code. Returns `true` on
-//! success; `false` if old code has running consumers.
+//! Purging reclaims the old version. A *soft* purge (`code:soft_purge/1`)
+//! refuses and returns `false` if any process is still executing old code; a
+//! *hard* purge (`code:purge/1`) kills every such process and then removes
+//! old. The decision about which processes hold a live old frame belongs to
+//! the interpreter, where process stacks live; this crate owns the
+//! decision-free registry transitions and the `on_load` finalization seam.
 //!
-//! OTP source: `erts_code_purger.erl:144` -- `do_soft_purge/2`.
+//! # Main entry points
 //!
-//! ## Hard purge (code:purge/1)
+//! - [`CodeServer`]: the module registry with current, old, and pending
+//!   candidate generations.
+//! - [`CodePath`]: the ordered code search path, resolving a module name to
+//!   `.beam` bytes from the filesystem, `.ez` archives, escripts, and embedded
+//!   archives.
+//! - [`EmbeddedArchive`]: an immutable ZIP-backed file tree served from a
+//!   synthetic root.
+//! - [`RuntimeBundle`]: the selected OTP and Elixir runtime archives plus
+//!   assembled applications for one VM.
+//! - [`BootScript`]: a parsed OTP `.boot` file ready to interpret or harvest
+//!   path directives from.
+//! - [`purger::PurgerState`]: the `on_load` commit-or-rollback finalizer.
 //!
-//! Kills processes running old code (via Exit signal), waits until they have
-//! been reaped, then removes old. Always succeeds (returns whether any
-//! processes were killed).
+//! # Related crates
 //!
-//! OTP source: `erts_code_purger.erl:120` -- `do_purge/2`.
+//! Embedding applications use `dreamvm-native`, which assembles a `Vm` and
+//! exposes the `Node` surface. BEAM bytecode parsing lives in `dreamvm-loader`
+//! and executable IR lowering in `dreamvm-ir`; this crate resolves and reads
+//! bytes and then hands them to those crates. The scheduler (`dreamvm-sched`)
+//! drives the live `on_load` hook, dispatch tables, and purge orchestration
+//! against the registry primitives exposed here.
 //!
-//! ## on_load hook
+//! # Runtime stance
 //!
-//! The loader projects the compiler-emitted `on_load` marker into durable
-//! candidate metadata. This crate retains that metadata and finalizes the
-//! commit-or-rollback decision after the hook runs
-//! ([`purger::PurgerState::finish_staged_after_on_load`]). The hook is staged
-//! before the module becomes callable; if it returns `ok` the candidate is
-//! committed, otherwise it is discarded and the previous generation never
-//! moved (or the module stays `undef` on a fresh load). The side-effecting
-//! *execution* of the hook
-//! (spawning the process that calls the `on_load` function and awaiting its
-//! result) lives in the scheduler run loop (`dreamvm-sched`), which drives the
-//! metadata + finalization seam this crate exposes.
-//!
-//! OTP source: `code_server.erl:1351` -- `schedule_on_load/4`.
-//!
-//! ## Boot-script interpreter
-//!
-//! Parses OTP `.boot` files (ETF-encoded `.script` terms) and interprets
-//! instructions: `preLoaded`, `progress`, `path`, `primLoad`,
-//! `kernelProcess`, `apply`, `kernel_load_completed` (the OTP `init.erl`
-//! `eval_script/2` instruction set; there is no `stop` instruction).
-//!
-//! OTP source: `init.erl:1317` -- `eval_script/2`.
-//!
-//! ## Layer
-//!
-//! Layer 7. Depends on layer 6 crates (`dreamvm-loader`, `dreamvm-ir`,
-//! `dreamvm-process`, `dreamvm-persistent-term`) and layer 4/5 crates
-//! (`dreamvm-term`, `dreamvm-error`). The sync core (registry, two-version
-//! tracking, purge) carries no async. The one async seam is
-//! [`async_loader::load_beam_file`], which wraps the file read in `tokio::fs`
-//! so the scheduler hot path is not blocked during hot-reload I/O; ADR 0002's
-//! sans-io discipline binds the foundation layers (4-6), not this layer-7
-//! crate.
-//!
-//! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
+//! The registry, code path, purge primitives, and boot-script projection are
+//! synchronous and perform no allocation on the dispatch hot path: ordinary
+//! cross-module calls resolve through scheduler-owned snapshots, not through
+//! the registry. The single async seam is [`async_loader::load_beam_file`],
+//! which reads `.beam` bytes through `tokio::fs` so a hot reload does not
+//! block a scheduler worker. Feature flags are not exposed; runtime selection
+//! is fixed at build time through the embedded archives this crate consumes.
 
 pub mod application_bundle;
 pub mod artifacts;

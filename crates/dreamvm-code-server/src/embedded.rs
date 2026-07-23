@@ -40,13 +40,13 @@ pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 /// The sentinel virtual root for the embedded Elixir set.
 ///
 /// Elixir ships as a set of OTP applications (`elixir`, `eex`, `ex_unit`,
-/// `iex`, `logger`, `mix`) under `<install>/lib/<app>/ebin` -- the exact same
-/// layout as OTP's own `lib/`. The embedded Elixir blob therefore reuses
-/// [`EmbeddedArchive`] verbatim, distinguished only by this root: code-path entries
-/// and `-elixir_root`-expanded paths that begin with this prefix are served
-/// from the embedded Elixir ZIP. Kept disjoint from [`EMBEDDED_OTP_ROOT`] so a
-/// single [`CodePath`](crate::CodePath) can register both blobs and route each
-/// virtual path to the archive that owns it.
+/// `iex`, `logger`, `mix`) under `<install>/lib/<app>/ebin`, the same layout
+/// as OTP's own `lib/`. The embedded Elixir blob therefore reuses
+/// [`EmbeddedArchive`] verbatim, distinguished only by this root: code-path
+/// entries and `-elixir_root`-expanded paths that begin with this prefix are
+/// served from the embedded Elixir ZIP. Kept disjoint from [`EMBEDDED_OTP_ROOT`]
+/// so a single [`CodePath`](crate::CodePath) can register both blobs and route
+/// each virtual path to the archive that owns it.
 pub const EMBEDDED_ELIXIR_ROOT: &str = "/__dream_embedded_elixir__";
 
 /// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
@@ -133,18 +133,14 @@ pub struct EmbeddedArchive {
     /// clones. Boot-image admission consults this value for every selected
     /// module, so recomputing a whole-runtime digest per lookup is not viable.
     sha256: Arc<OnceLock<[u8; 32]>>,
-    /// The ZIP central directory, parsed ONCE and shared across clones.
+    /// The ZIP central directory, parsed once and shared across clones.
     ///
-    /// The previous design re-ran `ZipArchive::new` -- a full parse of the
-    /// ~1300-entry central directory -- on EVERY lookup, so a cold boot loading
-    /// ~150 modules re-parsed it ~150 times (measured ~12s in a debug build vs
-    /// ~0.9s on a disk OTP). Parse once here; decode each entry on demand. The
-    /// `Mutex` serializes reads (one entry inflate at a time) -- boot module
-    /// loads are effectively sequential and the lock is held only for the single
-    /// `read_to_end` of one entry. A parse failure is cached so typed module
-    /// resolution can report it without parsing the malformed blob again.
     /// Lazily initialized so construction stays cheap and a never-read handle
-    /// never parses.
+    /// never parses. The `Mutex` serialises reads (one entry inflate at a
+    /// time); boot module loads are effectively sequential and the lock is held
+    /// only for the single `read_to_end` of one entry. A parse failure is
+    /// cached so typed module resolution can report it without parsing the
+    /// malformed blob again.
     archive: Arc<
         std::sync::OnceLock<Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError>>,
     >,
@@ -202,7 +198,8 @@ impl PartialEq for EmbeddedArchive {
     /// `Arc` allocation. The embedded blob is process-global and never mutated,
     /// so pointer identity is the meaningful equality (and avoids comparing tens
     /// of megabytes). Distinct allocations carrying the same bytes compare
-    /// unequal -- acceptable, as the runtime constructs exactly one handle.
+    /// unequal, which is acceptable since the runtime constructs exactly one
+    /// handle.
     fn eq(&self, other: &Self) -> bool {
         self.root == other.root && Arc::ptr_eq(&self.blob, &other.blob)
     }
@@ -436,13 +433,12 @@ impl EmbeddedArchive {
         })
     }
 
-    /// Whether `<dir>/<module>.beam` EXISTS in the embedded set, WITHOUT inflating
-    /// it. `CodePath::which` checks module existence per code-path dir; using
-    /// `read_module_bytes(..).is_some()` there decompressed the whole module just
-    /// to discard it (~20% of a message-passing workload, since boot + lazy loads
-    /// probe every dir). `by_name` locates the entry via the parsed central
-    /// directory's O(1) name map and reads only its local header -- no payload
-    /// inflate.
+    /// Whether `<dir>/<module>.beam` exists in the embedded set, without
+    /// inflating it. `CodePath::which` checks module existence per code-path
+    /// dir; using `read_module_bytes(..).is_some()` there decompressed the
+    /// whole module just to discard it. `by_name` locates the entry via the
+    /// parsed central directory's name map and reads only its local header, with
+    /// no payload inflate.
     pub fn contains_module(&self, dir: &Path, module: &str) -> bool {
         let Some(entry) = self.module_entry_name(dir, module) else {
             return false;
@@ -640,10 +636,10 @@ mod tests {
     }
 
     /// The ZIP central directory is parsed exactly once and reused across
-    /// reads -- the regression guard for the per-lookup `ZipArchive::new`
-    /// re-parse that made embedded cold boot ~12s (a boot does hundreds of
-    /// reads). Deterministic: the lazy `OnceLock` is empty until the first
-    /// read, then populated, and a second read of a different entry reuses it.
+    /// reads (the regression guard for the per-lookup `ZipArchive::new`
+    /// re-parse that made embedded cold boot slow). Deterministic: the lazy
+    /// `OnceLock` is empty until the first read, then populated, and a second
+    /// read of a different entry reuses it.
     #[test]
     fn central_directory_is_parsed_once_and_cached() {
         let blob = make_zip(&[
@@ -779,7 +775,7 @@ mod tests {
     }
 
     /// An archive built under [`EMBEDDED_ELIXIR_ROOT`] serves its entries from
-    /// that prefix and disowns the OTP prefix -- so an OTP and an Elixir blob
+    /// that prefix and disowns the OTP prefix, so an OTP and an Elixir blob
     /// registered side by side never shadow each other.
     #[test]
     fn elixir_root_archive_owns_only_its_prefix() {

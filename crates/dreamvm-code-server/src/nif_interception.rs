@@ -27,17 +27,17 @@ use std::cmp::Ordering;
 /// How `erlang:load_nif/2` is answered for an intercepted package's `.so`.
 ///
 /// A VM that cannot load native code normally returns
-/// `{error, {load, not_supported}}` (the default for any basename NOT in the
+/// `{error, {load, not_supported}}` (the default for any basename not in the
 /// registry). An intercepted package needs one of these instead so its wrapper
 /// module commits with DREAM's native kernels live underneath.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeLoad {
-    /// Report `ok` -- the wrapper's `-on_load` treats the NIF as already
+    /// Report `ok`: the wrapper's `-on_load` treats the NIF as already
     /// installed and commits. Used by every package whose `on_load` returns (or
     /// bang-matches) the `load_nif` result (`crypto`, `zstd`, the password
     /// libs).
     AlreadyLoaded,
-    /// Report `{error, {reload, Module}}` -- the module's `load/0` has a second
+    /// Report `{error, {reload, Module}}`: the module's `load/0` has a second
     /// clause that matches a reload result and succeeds, leaving DREAM's native
     /// BIFs as the live implementation (`prim_tty`).
     Reload,
@@ -46,8 +46,8 @@ pub enum FakeLoad {
 /// The package version(s) an interception was validated against.
 ///
 /// `provenance` is the human-readable label a `native_info` surface shows
-/// (e.g. `"OTP 29.0.1"`, `"hex bcrypt_elixir 3.3.2"`). `min`/`max` bound the
-/// validated version range for the drift check; today each interception is
+/// (for example `"OTP 29.0.1"`, `"hex bcrypt_elixir 3.3.2"`). `min`/`max` bound
+/// the validated version range for the drift check; today each interception is
 /// pinned to a single validated version, so `min == max`, but the range shape
 /// is what the design commits to (packages get validated across a span over
 /// time).
@@ -62,13 +62,13 @@ pub struct VerifiedAgainst {
 }
 
 impl VerifiedAgainst {
-    /// Whether a loaded module's `vsn` sits OUTSIDE the validated range.
+    /// Whether a loaded module's `vsn` sits outside the validated range.
     ///
     /// Returns `false` (no drift verdict) when `loaded_vsn` is not a
-    /// dotted-numeric version -- the common case, since an OTP/Elixir module
-    /// with no explicit `-vsn` carries an MD5 fingerprint we cannot range-check.
-    /// A drift check we cannot make is not a drift: warn-not-fail, never a false
-    /// alarm.
+    /// dotted-numeric version, the common case, since an OTP/Elixir module
+    /// with no explicit `-vsn` carries an MD5 fingerprint that cannot be
+    /// range-checked. A drift check that cannot be made is not a drift:
+    /// warn-not-fail, never a false alarm.
     pub fn is_drift(&self, loaded_vsn: &str) -> bool {
         matches!(
             (
@@ -286,40 +286,40 @@ pub fn all() -> impl Iterator<Item = &'static NifInterception> {
         .chain(inventory::iter::<NifInterception>)
 }
 
-/// The interception for a `.so` basename, if any -- the `load_nif` lookup.
+/// The interception for a `.so` basename, if any: the `load_nif` lookup.
 pub fn by_basename(basename: &str) -> Option<&'static NifInterception> {
     all().find(|i| i.so_basename == basename)
 }
 
-/// The interception whose intercepted-module set contains `module`, if any --
-/// the boot-time collision + drift lookup.
+/// The interception whose intercepted-module set contains `module`, if any:
+/// the boot-time collision and drift lookup.
 pub fn by_module(module: &str) -> Option<&'static NifInterception> {
     all().find(|i| i.modules.contains(&module))
 }
 
-/// A module-keyed NIF interception -- the drop-in-shim counterpart to
+/// A module-keyed NIF interception: the drop-in-shim counterpart to
 /// [`NifInterception`].
 ///
 /// A basename-keyed [`NifInterception`] answers `load_nif` for a `.so` whose
-/// name AND full `#[bif]` function set are known at registration time: the
+/// name and full `#[bif]` function set are known at registration time: the
 /// curated OTP-NIF replacements, and `register_nif_interception!` declarations
 /// that list every generated `*_BIF`. The `rustler` drop-in shim can supply
-/// neither. `rustler::init!("Mod")` names only the BEAM module -- there is no
+/// neither. `rustler::init!("Mod")` names only the BEAM module; there is no
 /// `.so` basename (nothing is loaded) and no enumerated function list.
 ///
-/// So this variant keys purely on the MODULE. It is intentionally EXEMPT from
+/// So this variant keys purely on the module. It is intentionally exempt from
 /// the exact function-coverage check [`NifInterception`] undergoes
 /// (`validate_function_coverage`): the module's functions are the `#[bif]`s the
 /// shim's `#[nif]` lowering compiled into this DREAM build, discovered from the
 /// linked [`BifDeclaration`](dreamvm_error::BifDeclaration) inventory at load
 /// time (see [`module_has_owned_native_bifs`]) rather than enumerated here.
 ///
-/// ## Trust model (this is a trust-boundary decision)
+/// ## Trust model
 ///
-/// Faking module `M`'s `load_nif` is sound because `M`'s functions are natively
-/// registered `#[bif]`s compiled INTO this DREAM executable -- the developer's
-/// own code, confirmed present before the fake fires -- not an untrusted `.so`
-/// being loaded. Consequences:
+/// Faking module `M`'s `load_nif` is sound because `M`'s functions are
+/// natively registered `#[bif]`s compiled into this DREAM executable (the
+/// developer's own code, confirmed present before the fake fires), not an
+/// untrusted `.so` being loaded. Consequences:
 ///
 /// - No `.so` loads, so the `.so` basename is irrelevant (a curated
 ///   [`NifInterception`] keys on it precisely because a real `.so` exists on
@@ -327,11 +327,9 @@ pub fn by_module(module: &str) -> Option<&'static NifInterception> {
 /// - A permissive version range is correct: this is the user's own crate built
 ///   in the same compilation, not a curated stand-in for a third-party OTP NIF
 ///   whose ABI could drift, so there is no external version to range-check.
-/// - The fake is NARROWLY TRIGGERED: the declaring crate must link an owned
+/// - The fake is narrowly triggered: the declaring crate must link an owned
 ///   `#[bif]`, automatic resource declaration, or explicit load callback. A
 ///   bare empty `init!` gets the honest `{error, {load, not_supported}}`.
-///
-/// See `docs/stewardship/trust-model.md` ("Native Rust boundary").
 ///
 /// # Rustler compatibility only
 ///
@@ -647,10 +645,10 @@ fn validate_function_coverage(
 /// Extract a comparable version string from a module's `vsn` attribute.
 ///
 /// The Attr chunk is a `[{Key, Value}]` proplist. A `-vsn("1.2.3")` directive
-/// stores the value as a charlist directly (`{vsn, "1.2.3"}`, verified against
-/// OTP 29.0.1's Attr chunk); an implicit vsn (no `-vsn`) stores an MD5 integer
-/// (`{vsn, [MD5]}`), which is not a comparable version -- we return `None` and
-/// the drift check stays silent.
+/// stores the value as a charlist directly (`{vsn, "1.2.3"}`); an implicit
+/// vsn (no `-vsn`) stores an MD5 integer (`{vsn, [MD5]}`), which is not a
+/// comparable version, so this returns `None` and the drift check stays
+/// silent.
 pub fn vsn_from_attributes(attributes: Option<&dreamvm_term::Term>) -> Option<String> {
     use dreamvm_term::ReprView;
 
