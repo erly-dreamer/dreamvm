@@ -1,14 +1,65 @@
-//! Shared values for selective receive and self-mailbox sweeps.
+//! Value types for DREAM's selective-receive scan and self-mailbox sweep.
 //!
-//! The queue itself lives in `dreamvm-process::Inbox`. This crate keeps the
-//! values exchanged at that boundary small and pid-agnostic:
+//! This crate defines the small value types a process exchanges with its
+//! inbox during a `receive` scan or a synchronous sweep of its own mailbox.
+//! The queue itself, the selective-receive save pointer, signal
+//! interleaving, scheduling, and delivery belong to `dreamvm-process`; this
+//! crate stays pid-agnostic and carries no runtime state.
 //!
-//! - [`RecvResult`] reports whether a receive scan consumed a message.
-//! - [`SweepAction`] and [`SweepRemoval`] describe messages kept, removed, or
-//!   forwarded by a synchronous pass over the running process's own inbox.
+//! On the BEAM every process owns a mailbox: a FIFO queue of received
+//! messages. A `receive` expression scans that queue in arrival order for the
+//! first message matching a pattern, removes it, and binds the pattern
+//! variable; non-matching messages stay in place for a later scan. A sweep is
+//! the same ordered walk, used to relocate or drop buffered messages, such as
+//! forwarding them to a new controlling process during handoff.
 //!
-//! Queue order, the selective-receive save pointer, signal processing,
-//! scheduling, and delivery all remain the process runtime's responsibility.
+//! # Example
+//!
+//! The types are plain data and construct without a running VM:
+//!
+//! ```
+//! use dreamvm_mailbox::{RecvResult, SweepAction};
+//! use dreamvm_term::Term;
+//!
+//! // One receive scan reports whether it consumed a matching message.
+//! match RecvResult::Consumed(Term::int(42)) {
+//!     RecvResult::Consumed(msg) => { let _ = msg; }
+//!     RecvResult::NoMatch => { /* caller waits, or takes an immediate timeout */ }
+//! }
+//!
+//! // A sweep predicate picks one of three fates per visited message. The
+//! // crate is pid-agnostic, so the caller names the forward target type.
+//! let keep: SweepAction<u32> = SweepAction::Keep;
+//! let remove: SweepAction<u32> = SweepAction::Remove;
+//! let forward: SweepAction<u32> = SweepAction::Forward(7);
+//! assert_ne!(keep, remove);
+//! assert_ne!(remove, forward);
+//! ```
+//!
+//! # Main entry points
+//!
+//! - [`RecvResult`] reports whether a receive scan consumed a message or
+//!   found no match.
+//! - [`SweepAction`] describes the fate a sweep predicate chooses for one
+//!   message: keep it, remove it, or forward it to a target.
+//! - [`SweepRemoval`] carries a removed term together with the action a
+//!   sweep took for it, in receive order.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-process` owns the inbox queue plus the receive and sweep loops,
+//!   signal interleaving, and delivery.
+//! - `dreamvm-term` defines the [`Term`] a consumed or removed message carries.
+//! - `dreamvm-native` is the facade most application authors use instead of
+//!   reaching for this crate directly.
+//!
+//! # Runtime stance
+//!
+//! Pure data, no I/O, no async runtime. The crate is generic over the forward
+//! target type `F` so it never names a pid type itself. No mailbox capacity is
+//! imposed here; the optional `max_message_queue_len` limit is scheduler
+//! policy and defaults to off, preserving OTP's unbounded message-count
+//! behavior.
 
 use dreamvm_term::Term;
 
