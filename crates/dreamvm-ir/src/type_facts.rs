@@ -15,13 +15,12 @@
 //!
 //! The facts the JIT consumes are value-affecting, never
 //! memory-safety-affecting (eliding a fixnum tag guard turns into an in-bounds
-//! `sshr`, a wrong VALUE if the fact lied, never an out-of-bounds access). Under
-//! DREAM's single-tenant per-crate-tier trust model the `.beam` came from the
-//! user's own `erlc` (which ran `beam_validator`), so the facts are trusted
-//! exactly as OTP's own loader trusts them. Erly performs the corresponding
-//! structural load-time validation before this projection is built. An absent
-//! or unrecognized version produces an empty table and leaves runtime guards in
-//! place.
+//! `sshr`, a wrong value if the fact lied, never an out-of-bounds access). The
+//! `.beam` came from the user's own `erlc` (which ran `beam_validator`), so the
+//! facts are trusted exactly as OTP's own loader trusts them. The loader
+//! performs the corresponding structural validation before this projection is
+//! built. An absent or unrecognized version produces an empty table and leaves
+//! runtime guards in place.
 
 use erly_beam_disasm::{BeamType, BeamTypeBound, BeamTypeKind};
 use rustc_hash::FxHashMap;

@@ -1,25 +1,60 @@
-//! `dreamvm-ir`: DREAM's internal representation (fixed-size).
+//! Lower decoded BEAM bytecode into the typed instruction representation
+//! DREAM's interpreter and JIT execute.
 //!
-//! # What this crate is
+//! [`lower`] takes a `dreamvm_loader::ModuleRepr` (already decoded by
+//! `erly-beam-disasm`) and produces a [`DreamModule`] whose [`Instruction`]
+//! stream carries each operand as a typed Rust field. There is no
+//! variable-length operand vector to re-decode on the hot path.
 //!
-//! The IR lowering layer for DREAM. Accepts a [`dreamvm_loader::ModuleRepr`]
-//! (already decoded by `erly-beam-disasm`) and lowers it into a typed,
-//! fixed-size [`DreamModule`] ready for `dreamvm-interp` to execute.
+//! # Example
 //!
-//! Each [`Instruction`] variant carries its operands as typed fields rather
-//! than a variable-length operand list. This costs memory relative to a
-//! compact encoding but eliminates secondary dispatch in the interpreter's
-//! match arms.
+//! ```
+//! use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+//! use dreamvm_term::AtomIndex;
+//! use erly_symbols::Atom;
 //!
-//! # Sans-io
+//! let name = AtomIndex::pack("m".parse::<Atom>().unwrap(), 0, 0);
+//! let func_name = name.clone();
+//! let entry = Label(1);
+//! let mut label_offsets = LabelOffsets::new();
+//! label_offsets.insert(entry, 0);
+//! let module = DreamModule::with_defaults(
+//!     name,
+//!     vec![FunctionIr { name: func_name, arity: 0, entry }],
+//!     vec![Instruction::Label { n: 1 }, Instruction::Return],
+//!     label_offsets,
+//! );
+//! assert_eq!(module.instructions.len(), 2);
+//! ```
 //!
-//! Pure data transformation. No `async`, no I/O, no `tokio`. Per ADR 0002,
-//! IR/bytecode tier.
+//! Most callers do not build modules by hand: [`lower`] is the production
+//! path, driven by `dreamvm-loader` and the code server.
 //!
-//! # Layer
+//! # Main types
 //!
-//! Layer 6. Depends on lower VM crates (`dreamvm-loader`, `dreamvm-term`,
-//! `dreamvm-etf`) and erly foundation crates.
+//! - [`DreamModule`] is the lowered module: a flat instruction vector, a dense
+//!   [`LabelOffsets`] table, reflection metadata, and source-line mapping.
+//! - [`Instruction`] is the fixed-width instruction enum; one variant per
+//!   supported BEAM opcode.
+//! - [`Operand`], [`Register`], [`Label`], and [`FReg`] name instruction
+//!   sources and targets.
+//! - [`lower`] is the `ModuleRepr` to `DreamModule` transformation.
+//! - [`RelocatableCodecError`] and the `encode_relocatable_module` /
+//!   `decode_relocatable_module` pair form a versioned artifact boundary for
+//!   pre-compiled module images.
+//!
+//! # Related crates
+//!
+//! `dreamvm-loader` produces the `ModuleRepr` this crate consumes.
+//! `dreamvm-interp` and `dreamvm-jit-cranelift` execute the [`Instruction`]
+//! stream. Application code normally reaches modules through the
+//! `dreamvm-native` facade rather than this crate directly.
+//!
+//! # Runtime stance
+//!
+//! Pure data transformation. Lowering is synchronous, performs no I/O, and
+//! owns no scheduler, process, or socket. Atom interning is delegated to the
+//! [`AtomLowerer`] trait, so the caller chooses the atom table.
 
 mod lower;
 mod relocatable;
@@ -86,10 +121,6 @@ pub enum Register {
 /// never a GC root: the boxed result is materialised back into an X/Y register
 /// by `fmove` before any allocation point (the `test_heap` the compiler emits
 /// after the float ops).
-///
-/// OTP source: `erts/emulator/beam/emu/float_instrs.tab` (the `fr` operand of
-/// `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv`/`i_fnegate`/`fconv`/`fload`/`fstore`);
-/// the `fr` register decode lives in `beam_disasm.erl` `decode_fr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FReg(pub u32);
 
@@ -124,12 +155,12 @@ impl Label {
 /// BEAM labels are dense small integers assigned sequentially by the
 /// compiler (1..N per module). A `HashMap<Label, usize>` over a `u32` key
 /// runs SipHash on a 4-byte value for every jump / call / guard-branch /
-/// `select_val` -- ~3 lookups per call on a control-flow-bound workload
-/// like `fib`. SipHash on a `u32` is pure overhead when the keys are a
-/// dense, load-fixed integer range.
+/// `select_val` (about three lookups per call on a control-flow-bound
+/// workload like `fib`). SipHash on a `u32` is pure overhead when the keys
+/// are a dense, load-fixed integer range.
 ///
 /// `LabelOffsets` resolves a label with a single bounds-checked array index
-/// (`dense[label.0]`) -- no hashing, cache-friendly, O(1). The mapping is
+/// (`dense[label.0]`): no hashing, cache-friendly, O(1). The mapping is
 /// fixed once the module is lowered, so the dense table is built once and
 /// read-only thereafter.
 ///
@@ -360,23 +391,18 @@ impl ExtFunc {
 /// A per-callsite export-resolution cache slot.
 ///
 /// Stores the resolved target *entry offset* plus the `(code-epoch,
-/// module-table-snapshot)` pair it was resolved under -- all three plain
+/// module-table-snapshot)` pair it was resolved under: all three plain
 /// integers, no module reference. On a hit the caller re-derives the target
 /// `Arc<DreamModule>` from its own module-table snapshot: a snapshot-identity
 /// match guarantees the same table, hence the same target generation and a
 /// still-valid entry offset. Holding no module reference means the cache can
-/// never pin purged code -- the concern the earlier `Weak`-based entry existed
-/// to address is dissolved rather than managed.
+/// never pin purged code.
 ///
 /// The three payload words are published together under a seqlock so a reader
 /// never validates a fresh `(epoch, module_table_id)` against a stale
 /// `entry_ip` (a torn triple would dispatch to the wrong offset). Because the
 /// payload is POD, the torn-read hazard a seqlock cannot handle for smart
-/// pointers does not arise. This replaces a per-callsite `ArcSwapOption`: the
-/// old read paid an arc-swap `load_full` (debt slot + entry refcount) per
-/// cross-module call, and the old write allocated an `Arc` and drove
-/// `Debt::pay_all` across the global debt list -- the top row of the mix-compile
-/// profile, where per-module-load epoch bumps re-resolve every callsite.
+/// pointers does not arise.
 ///
 /// `seq` even == stable, odd == a writer is mid-update. An untouched slot has
 /// `module_table_id == 0`, which never matches a live table's pointer, so it
@@ -401,13 +427,13 @@ impl fmt::Debug for ExportCallCacheSlot {
 
 /// The boxed payload of [`Instruction::MakeFun3`].
 ///
-/// Closure construction carries the most metadata of any opcode -- two
-/// `AtomIndex` (24B each) plus the captured-environment `Vec` -- which made the
-/// inline variant 96B and set the width of the entire `Instruction` enum. It is
-/// also a COLD opcode (a `fun` expression, not a hot-loop instruction), so the
-/// payload lives behind a `Box`: the variant shrinks to a pointer and every
-/// other instruction gets denser, at the cost of one indirection on the rare
-/// `make_fun3` dispatch.
+/// Closure construction carries the most metadata of any opcode: two
+/// `AtomIndex` (24 bytes each) plus the captured-environment `Vec`. That made
+/// the inline variant 96 bytes and set the width of the entire `Instruction`
+/// enum. It is also a cold opcode (a `fun` expression, not a hot-loop
+/// instruction), so the payload lives behind a `Box`: the variant shrinks to a
+/// pointer and every other instruction gets denser, at the cost of one
+/// indirection on the rare `make_fun3` dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MakeFun3Args {
     /// The defining module atom index.
@@ -440,7 +466,7 @@ pub struct MakeFun3Args {
 /// Rust fields. There is no secondary dispatch on an operand list; the
 /// interpreter's match arms see the final typed values directly.
 ///
-/// Opcodes the lowerer does not yet handle surface as
+/// Opcodes without a complete lowering surface as
 /// [`IrError::UnsupportedOpcode`] at lowering time. They are never accepted as
 /// silent no-ops merely to let a module load.
 #[derive(Debug, Clone, PartialEq)]
@@ -500,17 +526,16 @@ pub enum Instruction {
     /// OTP opcode 179.
     NifStart,
 
-    /// `nif_start/0` with a resolved native BIF intercept -- emitted by the
-    /// IR lowerer when a function declared in `-nifs([...])` has a native
-    /// DREAM BIF registered for its `(module, function, arity)` triple.
+    /// `nif_start/0` with a resolved native BIF intercept: emitted by the IR
+    /// lowerer when a function declared in `-nifs([...])` has a native DREAM
+    /// BIF registered for its `(module, function, arity)` triple.
     ///
     /// Runtime: reads `x_regs[0..arity]`, dispatches the BIF, writes the
-    /// result into `x_regs[0]`, and tail-returns. Closes the
-    /// intra-module-call gap that the original `NifStart` (no-op) left
-    /// open for callers like `prim_tty:init/1 -> tty_create(...)` --
-    /// without the dispatch, the local call jumped past the marker into
-    /// the stub `erlang:nif_error(undef)` body even though
-    /// `prim_tty:tty_create/1` is a registered DREAM BIF.
+    /// result into `x_regs[0]`, and tail-returns. Closes the intra-module-call
+    /// gap that the plain [`Instruction::NifStart`] marker leaves open: without
+    /// the dispatch, a local `call`/`call_only` jumps past the marker into the
+    /// stub `erlang:nif_error(undef)` body even when the function's MFA is a
+    /// registered DREAM BIF.
     ///
     /// This is live in-memory state, not persistent identity. Relocatable IR
     /// encodes the same canonical marker as [`Instruction::NifStart`], then
@@ -712,9 +737,6 @@ pub enum Instruction {
     /// extends the BIF surface to the small number of 3-argument arithmetic /
     /// indexing primitives the compiler emits inside a guard, such as
     /// `binary_part/3` and some `element/3` shapes.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab i_gc_bif3` and
-    /// `genop.tab:152`.
     GcBif3 {
         /// Branch target on BIF failure (0 = no-fail / exception).
         fail: Label,
@@ -763,12 +785,9 @@ pub enum Instruction {
 
     /// `bif3 {fail, bif, a, b, c, dst}` -- non-GC 3-argument BIF call.
     ///
-    /// OTP opcode 185 (`bif3`, arity 6). Symmetric with `bif1`/`bif2`; the
-    /// third operand is the additional argument. Used by modern OTP modules
-    /// (`inet_db`, `rand`) for 3-arg ets / persistent_term / atomic calls
+    /// OTP opcode 185. Symmetric with `bif1`/`bif2`; the third operand is the
+    /// additional argument. Used by modern OTP modules for 3-argument calls
     /// that don't need the GC-safe variant.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab i_bif3`.
     Bif3 {
         /// Branch target on BIF failure.
         fail: Label,
@@ -795,7 +814,7 @@ pub enum Instruction {
     /// `ProcessBifTable` (process-aware BIFs like `self/0`) using the same
     /// fallback chain as `CallExt`. arity in `dest` is always 0.
     ///
-    /// OTP source: `beam_opcodes` opcode 9 (`bif0`, arity 2).
+    /// OTP opcode 9.
     Bif0 {
         /// The BIF MFA (module, function, arity=0).
         dest: ExtFunc,
@@ -904,9 +923,6 @@ pub enum Instruction {
     ///
     /// Succeeds only when `src` is a native-record term; otherwise branches to
     /// `fail`.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`,
-    /// `lib/compiler/src/genop.tab` opcode 186.
     IsAnyNativeRecord {
         /// Branch target on failure.
         fail: Label,
@@ -919,8 +935,6 @@ pub enum Instruction {
     ///
     /// Checks whether `rec` is the specific native record `name` defined in
     /// `module`.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 187.
     IsNativeRecord {
         /// Branch target on failure.
         fail: Label,
@@ -938,8 +952,6 @@ pub enum Instruction {
     /// Extracts the values of named fields from a native record into registers.
     /// If any field is absent, the operation branches without writing a partial
     /// result.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
     GetRecordElements {
         /// Branch target taken when any requested field is absent.
         fail: Label,
@@ -956,8 +968,6 @@ pub enum Instruction {
     ///
     /// Checks whether the fields of `rec` are accessible from the current
     /// module under the supplied scope.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 190.
     IsRecordAccessible {
         /// Branch target on failure.
         fail: Label,
@@ -973,8 +983,6 @@ pub enum Instruction {
     /// Extracts a single named field from a native record by field name and
     /// record identity. Guard contexts branch on a mismatch; a no-fail context
     /// raises the appropriate `badrecord` or `badfield` exception.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
     GetRecordField {
         /// Branch target on extraction failure. When `NO_FAIL` (`0`), a
         /// failure raises `error:{badrecord,_}` / `error:{badfield,_}` instead
@@ -1003,12 +1011,8 @@ pub enum Instruction {
     /// order, defaults, export visibility, and mandatory-field handling.
     /// Updates copy the existing self-describing record before applying the
     /// supplied values.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_record.c`
-    ///   `erl_create_local_native_record` / `erl_update_native_record`;
-    ///   `lib/compiler/src/genop.tab` opcode 189.
     PutRecord {
-        /// Fail label (must be 0 per genop.tab; reserved for future use).
+        /// Fail label (must be zero; the operand slot is unused by OTP).
         fail: Label,
         /// Record identity (atom for local records; `{Module, Name}` tuple
         /// literal for external records).
@@ -1484,15 +1488,11 @@ pub enum Instruction {
     /// The lambda metadata (module, function, arity, entry label, FunT index,
     /// old_uniq, num_free) comes from the `FunT` table resolved at load time.
     ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_make_fun3`.
-    /// Semantics: allocate `ErlFunThing` with `num_free` env slots from `X[0..]`.
-    ///
-    /// BOXED payload ([`MakeFun3Args`]): closure construction is RARE, but its
-    /// two `AtomIndex` (24B each) + env `Vec` made this the single 96B variant
-    /// that set `size_of::<Instruction>()` for the whole 592-variant enum. Boxing
-    /// the cold giant shrinks every instruction toward the common case (denser
-    /// instruction arrays -> better dispatch I-cache; the `Boxed`-shrink template
-    /// applied to the IR).
+    /// BOXED payload ([`MakeFun3Args`]): closure construction is rare, but its
+    /// two `AtomIndex` (24 bytes each) plus the env `Vec` made this the single
+    /// 96-byte variant that set `size_of::<Instruction>()` for the whole enum.
+    /// Boxing the cold giant shrinks every instruction toward the common case
+    /// (denser instruction arrays and better dispatch I-cache).
     MakeFun3(Box<MakeFun3Args>),
 
     /// `call_fun {arity}` -- call the fun in `X[arity]` with `X[0..arity-1]` as args.
@@ -1527,12 +1527,10 @@ pub enum Instruction {
     /// `X[arity]` with `X[0..arity-1]` as args, releasing `dealloc` Y-slots first.
     ///
     /// The fused last-call form of [`Instruction::CallFun`]. The C BEAM loader
-    /// collapses a `call_fun Arity | deallocate D | return` triple into a single
-    /// `i_call_fun_last Arity D` (`erts/emulator/beam/emu/ops.tab`); DREAM
-    /// mirrors that fusion so a fun call in tail position grows no stack frame
-    /// (O(1) tail loops) and leaves no caller frame in the callee's
-    /// stacktrace -- matching C BEAM. Without it, every `gen:do_for_proc/2`
-    /// (and any polymorphic tail fun call) leaves a stale frame on the stack.
+    /// collapses a `call_fun Arity | deallocate D | return` triple into a
+    /// single `i_call_fun_last Arity D`; DREAM mirrors that fusion so a fun
+    /// call in tail position grows no stack frame (O(1) tail loops) and leaves
+    /// no caller frame in the callee's stacktrace, matching C BEAM.
     CallFunLast {
         /// Arity of the call (also the X-register index holding the fun).
         arity: u32,
@@ -1542,10 +1540,6 @@ pub enum Instruction {
 
     /// `call_fun2 {tag, arity, fun_reg} | deallocate D | return` -- the fused
     /// last-call form of [`Instruction::CallFun2`].
-    ///
-    /// OTP source: `erts/emulator/beam/emu/ops.tab`
-    /// `call_fun2 Tag Arity Func | deallocate D | return =>
-    /// i_call_fun2_last Tag Arity Func D`.
     CallFun2Last {
         /// Arity of the call.
         arity: u32,
@@ -1792,18 +1786,9 @@ pub enum Instruction {
     /// The string operand comes from the BEAM `StrT` chunk via the disasm
     /// `Operand::String` upgrade. It is a flat byte buffer; OTP packs the
     /// `bits` value into whole bytes from MSB. Only byte-aligned `bits` are
-    /// implemented -- a sub-byte length raises `UnsupportedInstruction`.
-    /// (Now the LAST sub-byte residual in the bit-syntax surface: unaligned
-    /// `bs_get_integer2` and friends execute; see `docs/known-limitations.md`
-    /// "Non-byte-aligned bitstrings".)
+    /// implemented: a sub-byte length raises `UnsupportedInstruction`.
     ///
-    /// Phase 6.3 surface: `Elixir.Phoenix.Controller`'s Accept-header
-    /// parser uses bit-string matching over the request `Accept` value;
-    /// without this opcode the module fails to lower at autoload time.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/ops.tab:1305` (opcode 132 in the
-    /// `i_bs_match_string` family, lowered from the public `bs_match_string`
-    /// in `genop.tab`); body in `erts/emulator/beam/emu/bs_instrs.tab`.
+    /// OTP opcode 132.
     BsMatchString {
         /// Failure label (or `Label::NO_FAIL`).
         fail: Label,
@@ -1823,15 +1808,10 @@ pub enum Instruction {
     /// The legacy fixed-size integer-fetch opcode (OTP genop 117). `bs_match`
     /// (OTP 25+) folds most integer extractions into an `Integer` command in
     /// a command list, but the OTP 28 compiler still emits standalone
-    /// `bs_get_integer2` for cases the bs_match fold cannot consume -- the
-    /// Phase 5 surface was `Elixir.URI.beam`'s scheme parsing in OTP 27-
-    /// shape. Endianness + signedness live in `flags`; the size operand can
-    /// be a register or integer literal. On a length shortfall control
-    /// branches to `fail`. `live` is the GC-live-register hint (unused).
-    ///
-    /// OTP source: `erts/emulator/beam/emu/ops.tab:1163` (`bs_get_integer2`
-    /// rewriting into `i_bs_get_integer`); body at
-    /// `erts/emulator/beam/emu/bs_instrs.tab:285-353`.
+    /// `bs_get_integer2` for cases the bs_match fold cannot consume.
+    /// Endianness and signedness live in `flags`; the size operand can be a
+    /// register or integer literal. On a length shortfall control branches to
+    /// `fail`. `live` is the GC-live-register hint (unused).
     BsGetInteger2 {
         /// Failure label (or `Label::NO_FAIL`).
         fail: Label,
@@ -1857,11 +1837,8 @@ pub enum Instruction {
     /// the standalone opcode for any float pattern. `size * unit` must be 0,
     /// 16, 32, or 64 (the IEEE half/single/double widths); other sizes
     /// branch to `fail`. `live` is the GC-live-register hint (unused);
-    /// `flags` carries endianness (and `signed` which is ignored here --
+    /// `flags` carries endianness (and `signed`, which is ignored here since
     /// floats carry their own sign).
-    ///
-    /// OTP source: `erts/emulator/beam/emu/ops.tab:1180` (`bs_get_float2`);
-    /// body at `erts/emulator/beam/erl_bits.c:578` (`erts_bs_get_float_2`).
     BsGetFloat2 {
         /// Failure label (or `Label::NO_FAIL`).
         fail: Label,
@@ -1886,24 +1863,17 @@ pub enum Instruction {
     /// most binary extractions into a `Binary` command in a command list, but
     /// the OTP 28 compiler still emits standalone `bs_get_binary2` for the
     /// dynamic-size case where `size` is a register and for whole-binary
-    /// extracts (`size = all`). Verified against the shipped OTP 28.3
-    /// `peer.beam`, `prim_file.beam`, and `erlang.beam`, all of which carry
-    /// it -- `peer`'s use is what surfaced this gap during the Phase 3 boot.
+    /// extracts (`size = all`).
     ///
     /// When `size_all` is `true`, all remaining bits are extracted (the
     /// `i_bs_get_binary_all2` lowering); the tail length must be a multiple
     /// of `unit` or control branches to `fail`. Otherwise `size` resolves
     /// to a non-negative integer at runtime (a register read or an integer
     /// literal) and `size * unit` bits are extracted; on a length shortfall
-    /// control branches to `fail`. `flags` carries the BSF_* layout bits
-    /// (only endianness/signedness; for a binary extract these affect
-    /// nothing observable but are carried through for completeness).
-    /// `live` is the GC-live-register hint (unused).
-    ///
-    /// OTP source: `erts/emulator/beam/emu/ops.tab:1190` (`bs_get_binary2`),
-    /// lowered to `i_bs_get_binary2` / `i_bs_get_binary_imm2` /
-    /// `i_bs_get_binary_all2` per the size shape; bodies at
-    /// `erts/emulator/beam/emu/bs_instrs.tab:144-226`.
+    /// control branches to `fail`. `flags` carries the layout bits (only
+    /// endianness/signedness; for a binary extract these affect nothing
+    /// observable but are carried through for completeness). `live` is the
+    /// GC-live-register hint (unused).
     BsGetBinary2 {
         /// Failure label (or `Label::NO_FAIL`).
         fail: Label,
@@ -2562,12 +2532,11 @@ pub enum Instruction {
 /// a single instruction whose third operand is a list of these commands,
 /// executed left-to-right against the match context.
 ///
-/// The decode mirrors `resolve_bs_match_commands`
-/// (`lib/compiler/src/beam_disasm.erl:1462-1480`). Commands `utf8`/`utf16`/
-/// `utf32` do not appear in OTP 29 `bs_match` command lists -- UTF segments
-/// are emitted as standalone `bs_get_utf*` opcodes by the OTP 29 compiler.
-/// The variants are modelled here for completeness and forward-compat with
-/// compilers that may fold them into `bs_match` command lists.
+/// Commands `utf8`/`utf16`/`utf32` do not appear in OTP 29 `bs_match` command
+/// lists: UTF segments are emitted as standalone `bs_get_utf*` opcodes by the
+/// OTP 29 compiler. The variants are modelled here for completeness, so a
+/// future compiler that folds them into a command list lowers without a schema
+/// change.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BsMatchCommand {
     /// `{ensure_at_least, Size, Unit}` -- fail unless at least `size` bits
@@ -2688,9 +2657,8 @@ pub enum BsMatchCommand {
 
 /// Field flags for a `bs_match` integer/binary command.
 ///
-/// Decoded from the raw `BSF_*` bitfield. OTP source:
-/// `erts/emulator/beam/erl_bits.h:461-465`. Carried into the interpreter,
-/// which maps it onto `dreamvm_term::FieldFlags`.
+/// Decoded from the raw `BSF_*` bitfield. Carried into the interpreter, which
+/// maps it onto `dreamvm_term::FieldFlags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BsFieldFlags {
     /// Little-endian (`BSF_LITTLE`).
@@ -2719,24 +2687,23 @@ impl BsFieldFlags {
 /// One segment in a `bs_create_bin` construction list.
 ///
 /// Each segment contributes a field of bits to the binary under
-/// construction. The decode mirrors `resolve_bs_create_bin_list`
-/// (`lib/compiler/src/beam_disasm.erl:1444`): the op-list is a flat sequence
-/// of 6-operand groups `[Type, Seg, Unit, Flags, Val, Size]`, where `Type` is
-/// an atom selecting the variant below. `Unit`-vs-`Size` bookkeeping is folded
-/// into the typed fields here.
+/// construction. The op-list is a flat sequence of 6-operand groups
+/// `[Type, Seg, Unit, Flags, Val, Size]`, where `Type` is an atom selecting
+/// the variant below. `Unit`-vs-`Size` bookkeeping is folded into the typed
+/// fields here.
 ///
 /// `Seg` is the source-level segment number the compiler bakes into the
 /// instruction. It is preserved in [`Self::seg`] (rather than discarded)
-/// because OTP's `erl_erts_errors:format_bs_fail/2` reports it verbatim as the
-/// `Segment` field of the EEP-54 `cause` tuple
-/// (`{Segment, Type, Error, Value}`). The compiler merges adjacent literal
-/// segments (`<<"ab", 1, 2, X::binary>>` becomes one `string` then one
-/// `binary`), so a position computed from the post-merge segment list would
-/// under-count; the baked `Seg` carries the original source position.
+/// because OTP reports it verbatim as the `Segment` field of the EEP-54
+/// `cause` tuple (`{Segment, Type, Error, Value}`). The compiler merges
+/// adjacent literal segments (`<<"ab", 1, 2, X::binary>>` becomes one
+/// `string` then one `binary`), so a position computed from the post-merge
+/// segment list would under-count; the baked `Seg` carries the original
+/// source position.
 ///
 /// The `signed` flag is intentionally absent: it is meaningless for
 /// construction (two's-complement bit layout is identical) and the compiler
-/// drops it from `bs_create_bin` segments (`beam_ssa_codegen.erl` `bs_args`).
+/// drops it from `bs_create_bin` segments.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BsConstructSegment {
     /// `{integer, ...}` -- put `size * unit` bits of an integer value.
@@ -3067,16 +3034,14 @@ pub struct DreamModule {
     /// The cross-module dispatch family (`call_ext`, `call_ext_only`,
     /// `apply`, `apply_last`, `call_fun` on an external fun) must reach only
     /// EXPORTED functions, exactly as the C BEAM resolves a remote call
-    /// through the module's export table -- a private (non-exported) function
+    /// through the module's export table: a private (non-exported) function
     /// is reachable only via an intra-module `call`/`call_only` (label-based,
     /// never an MFA lookup). [`function_index`](Self::function_index) keys on
     /// every loaded function (it backs `function_at_ip` reflection and the
     /// local helpers), so resolving remote calls against it lets an external
-    /// caller reach a private function -- a silent BEAM-compat divergence
-    /// (real Elixir hits it: `Float.round/3` is a PRIVATE helper, so
-    /// `Float.round(x, p, mode)` raises `undef` on OTP but returned a value
-    /// on the pre-fix DREAM). This map is the export-gated sibling: it holds
-    /// only the `metadata.exports` subset. See
+    /// caller reach a private function, which diverges from BEAM semantics.
+    /// This map is the export-gated sibling: it holds only the
+    /// `metadata.exports` subset. See
     /// [`DreamModule::resolve_exported_function`].
     exported_function_index: OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
     /// Per-instruction export-entry cache for static external user calls.
@@ -3218,18 +3183,11 @@ impl DreamModule {
 
     /// Build a [`DreamModule`] with default (empty) reflection metadata.
     ///
-    /// Convenience constructor for hand-synthesised test modules that do
-    /// not need real `.beam`-sourced metadata (source identity / attributes /
-    /// compile info / md5 / exports). The real loader path goes through [`crate::lower`],
-    /// which populates [`ModuleMetadata`] from [`dreamvm_loader::ModuleRepr`].
-    ///
-    /// Why this exists: ~50 test sites across the workspace synthesise a
-    /// `DreamModule` by hand to exercise an opcode or scheduler path.
-    /// Before this builder, each call site repeated the struct literal
-    /// including the `metadata: ModuleMetadata::default()` line; future
-    /// field additions to `DreamModule` would ripple through every one.
-    /// This helper localises the default-construction shape so test sites
-    /// don't need updating when reflection metadata grows.
+    /// Convenience constructor for hand-synthesised test modules that do not
+    /// need real `.beam`-sourced metadata (source identity, attributes,
+    /// compile info, md5, exports). The production loader path goes through
+    /// [`lower`], which populates [`ModuleMetadata`] from
+    /// `dreamvm_loader::ModuleRepr`.
     pub fn with_defaults(
         name: AtomIndex,
         functions: Vec<FunctionIr>,
@@ -3417,17 +3375,16 @@ impl DreamModule {
     /// Resolve a target `(name, arity)` to its entry instruction offset.
     ///
     /// O(1) after the first call into this module: the first invocation
-    /// builds the private `function_index` cache (O(n) over
-    /// `functions`, paid once), every later one is a single hash probe.
-    /// Returns `None` when no function with that name/arity exists or its
-    /// entry label is absent from `label_offsets`.
+    /// builds the private `function_index` cache (O(n) over `functions`,
+    /// paid once); every later call is a single hash probe. Returns `None`
+    /// when no function with that name/arity exists or its entry label is
+    /// absent from `label_offsets`.
     ///
-    /// This is the single resolution point for all cross-module call
-    /// dispatch in the interpreter (`call_ext`, `call_ext_only`, `apply`,
-    /// `apply_last`, and the by-name lookup helpers), replacing the per-call
-    /// `functions.iter().find(...)` linear scan. Behaviour is identical to
-    /// the scan it replaces -- it matches the *first* function with the
-    /// given name/arity, same as `Iterator::find`.
+    /// This is the single resolution point for all call dispatch in the
+    /// interpreter (`call`, `call_only`, `call_ext`, `call_ext_only`,
+    /// `apply`, `apply_last`, and the by-name lookup helpers). When more
+    /// than one function shares a `(name, arity)`, the first in code order
+    /// wins, matching `Iterator::find`.
     pub fn resolve_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
         let index = self.function_index.get_or_init(|| {
             let mut map: FxHashMap<(AtomIndex, u32), usize> = FxHashMap::default();
@@ -3448,18 +3405,17 @@ impl DreamModule {
     }
 
     /// Resolve a target `(name, arity)` to its entry offset, gated on the
-    /// module's export table -- the resolver for CROSS-MODULE dispatch.
+    /// module's export table: the resolver for cross-module dispatch.
     ///
     /// In the C BEAM a remote call (`Mod:Fun(...)` / `apply/3` / the
     /// `call_ext` family) resolves through the module's export table, so it
     /// can reach only EXPORTED functions; a private function is reachable
     /// only via an intra-module `call`/`call_only` (label-based, no MFA
-    /// lookup). DREAM mirrors that: the cross-module sites call THIS method,
+    /// lookup). DREAM mirrors that: the cross-module sites call this method,
     /// not [`resolve_function`](Self::resolve_function) (which keys on every
     /// loaded function and backs reflection / local helpers). Without the
-    /// gate an external caller reached private functions -- e.g.
-    /// `Float.round/3` (a private helper) returned a value instead of the
-    /// `undef` OTP raises.
+    /// gate an external caller could reach a private function, diverging
+    /// from BEAM semantics.
     ///
     /// O(1) after the first cross-module call into the module: the first
     /// invocation builds the export-gated index (O(exports), paid once).
@@ -3499,20 +3455,20 @@ impl DreamModule {
     /// A `NEW_FUN_EXT` closure decoded off the wire (or via
     /// `binary_to_term`) carries the defining module, the `FunT` `index`, and
     /// the callable `arity`, but its `function` atom is a placeholder and its
-    /// `fun_label` is the `u32::MAX` "resolve at call time" sentinel -- the
+    /// `fun_label` is the `u32::MAX` "resolve at call time" sentinel: the
     /// lowered IR drops the lambda's function-name atom and entry label
     /// everywhere except the `MakeFun3` instructions that mint the closure
     /// locally. This recovers the real pair so the interpreter can apply the
     /// fun against this module's loaded code, the way OTP's
     /// `erts_fun_entry_get_or_make_stub` resolves a decoded fun against the
-    /// loaded module's `ErlFunEntry` table (`erl_fun.c` `fun_cmp` keys on
+    /// loaded module's `ErlFunEntry` table. OTP's `fun_cmp` keys on
     /// `(module, index, arity, md5_uniq)`; the MD5 is constant per loaded
-    /// module, so `(index, arity)` is the per-module discriminator).
+    /// module, so `(index, arity)` is the per-module discriminator.
     ///
     /// O(1) after the first call: the first invocation scans this module's
     /// `MakeFun3` instructions once (O(n)), every later one is a single hash
     /// probe. Returns `None` when no lambda with that `(index, arity)` exists
-    /// in this module (a stale or alien fun -- the caller raises `badfun`,
+    /// in this module (a stale or alien fun; the caller raises `badfun`,
     /// matching OTP).
     pub fn resolve_lambda(&self, index: u32, arity: u32) -> Option<(AtomIndex, u32)> {
         let table = self.lambda_index.get_or_init(|| {
@@ -3543,9 +3499,8 @@ impl DreamModule {
     /// Used by the stacktrace capture path in `dreamvm-interp` at exception
     /// raise time.
     ///
-    /// OTP equivalent: `erts_lookup_function_info` in
-    /// `erts/emulator/beam/beam_common.c` which walks the code index to map a
-    /// program counter back to `{Module, Function, Arity}`.
+    /// OTP equivalent: `erts_lookup_function_info`, which walks the code index
+    /// to map a program counter back to `{Module, Function, Arity}`.
     pub fn function_at_ip(&self, ip: usize) -> Option<&FunctionIr> {
         // FuncInfo fast path: when `ip` lands ON a `FuncInfo` opcode, that
         // opcode IS the function boundary marker -- name it directly via the
@@ -3620,9 +3575,8 @@ pub struct FunctionIr {
 /// A resolved `{file, line}` source location for a lowered instruction.
 ///
 /// The interpreter populates a stack frame's `Location` slot from this at
-/// exception-raise time, producing the OTP-faithful
-/// `{M, F, A, [{file, File}, {line, Line}]}` stacktrace shape
-/// (`erts_build_mfa_item`, `utils.c:3429`).
+/// exception-raise time, producing the `{M, F, A, [{file, File}, {line, Line}]}`
+/// stacktrace shape OTP emits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedLocation {
     /// Source file name (e.g. `"lists.erl"`). Carried as the literal string
@@ -3642,7 +3596,7 @@ pub struct ResolvedLocation {
 /// location stays in effect until the next `line` opcode. We record one
 /// entry per `line` instruction (its lowered IP plus the resolved location),
 /// sorted ascending by IP. [`Self::location_at_ip`] binary-searches for the
-/// largest entry whose IP is `<= ip` -- the active location for any
+/// largest entry whose IP is `<= ip`; that is the active location for any
 /// instruction between two `line` markers.
 ///
 /// File names are interned into the map's private `files` table so frames
@@ -3651,8 +3605,8 @@ pub struct ResolvedLocation {
 ///
 /// Empty when the module was compiled without a `Line` chunk (e.g. `+slim`),
 /// or hand-synthesised in a test. The interpreter then falls back to the
-/// DREAM-internal `[{ip, N}]` diagnostic (uncaught path) or `[]` (OTP-faithful
-/// caught path), matching the pre-line-info behaviour.
+/// DREAM-internal `[{ip, N}]` diagnostic (uncaught path) or `[]` (caught path
+/// matching OTP's no-line-info shape).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineMap {
     /// Interned file names; entries index into this vector.
@@ -3713,8 +3667,7 @@ impl LineMap {
 ///
 /// Implementors convert an `erly_symbols::Atom` reference into a DREAM
 /// `AtomIndex`. The canonical implementor is `dreamvm_atom_table::AtomTable`
-/// (via a wrapper); see the `[dev-dependencies]` section of this crate for
-/// the test-time adapter.
+/// via a wrapper.
 ///
 /// The lowering pass calls this for every atom operand it encounters.
 /// Implementations must be pure and deterministic: the same `Atom` always
@@ -3723,19 +3676,17 @@ impl LineMap {
 /// # Fallible vs infallible interning
 ///
 /// Two interning entry points exist, drawing the resilience boundary
-/// (`docs/stewardship/resilience.md`) between the *loader / user-bytecode*
-/// path and the *by-construction* runtime path:
+/// between the loader / user-bytecode path and the by-construction runtime
+/// path:
 ///
-/// - [`AtomLowerer::lower_atom`] is **infallible**. It is the right entry
-///   for callers whose `Atom`s come from already-validated in-VM
-///   construction, where an interning failure is a framework invariant
-///   violation (panic per resilience.md "panic only for invariant
-///   violations").
-/// - [`AtomLowerer::try_lower_atom`] is **fallible**. The IR-lowering pass
-///   ([`crate::lower`]) uses *only* this method, because it builds a
+/// - [`AtomLowerer::lower_atom`] is infallible. It is the right entry for
+///   callers whose `Atom`s come from already-validated in-VM construction,
+///   where an interning failure is a framework invariant violation.
+/// - [`AtomLowerer::try_lower_atom`] is fallible. The IR-lowering pass
+///   ([`crate::lower`]) uses only this method, because it builds a
 ///   [`DreamModule`] from a `.beam` that passed the loader's structural
-///   validation but could still carry a pathological atom table (e.g. an
-///   atom count that overflows the table cap, or a name exceeding OTP's
+///   validation but could still carry a pathological atom table (for example
+///   an atom count that overflows the table cap, or a name exceeding OTP's
 ///   255-codepoint limit). On that format boundary a crashing VM is worse
 ///   than a typed error, so the failure surfaces as
 ///   [`IrError::AtomLowering`] rather than a panic.
@@ -3743,7 +3694,7 @@ impl LineMap {
 /// The default `try_lower_atom` delegates to `lower_atom` (so existing
 /// infallible implementors keep working, treating any failure as a
 /// by-construction invariant). Implementors that wrap a real atom table on
-/// the loader path **override** `try_lower_atom` to surface the table's
+/// the loader path override `try_lower_atom` to surface the table's
 /// interning error instead of panicking.
 pub trait AtomLowerer {
     /// Intern `atom` and return its in-VM `AtomIndex`, panicking on failure.
@@ -3819,10 +3770,9 @@ pub enum IrError {
     ///
     /// Raised on the loader / user-bytecode path when a `.beam` that passed
     /// the loader's structural validation still carries an un-internable
-    /// atom -- e.g. the atom table overflows the table cap, or a name
-    /// exceeds OTP's 255-codepoint limit. Per `docs/stewardship/
-    /// resilience.md`, malformed user bytecode degrades to a typed error at
-    /// this format boundary rather than panicking the VM.
+    /// atom: the atom table overflows the table cap, or a name exceeds OTP's
+    /// 255-codepoint limit. Malformed user bytecode degrades to a typed
+    /// error at this format boundary rather than panicking the VM.
     #[error("could not lower atom {atom:?}: {reason}")]
     AtomLowering {
         /// The atom name that could not be interned.
@@ -3851,9 +3801,9 @@ pub enum IrError {
 
 /// Return the canonical name for a BEAM genop number.
 ///
-/// Names are sourced from OTP `lib/compiler/src/genop.tab` (opcodes 1-191).
-/// This table covers the opcodes that DREAM's interpreter raises
-/// `UnsupportedInstruction` for; unrecognised numbers return `"<unknown>"`.
+/// Names cover the opcodes DREAM's interpreter raises
+/// `UnsupportedInstruction` for (genops 1-191); unrecognised numbers return
+/// `"<unknown>"`.
 ///
 /// Opcode 0 is not a valid BEAM instruction (the table is 1-based). DREAM
 /// uses 0 as a sentinel for interpreter-internal errors that are not tied to

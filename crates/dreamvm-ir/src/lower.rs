@@ -32,11 +32,18 @@ use crate::{
 /// [`IrError::UnknownBif`]. The canonical implementor is
 /// `dreamvm_bif_erlang::BifTable`.
 ///
-/// Returns [`IrError::UnsupportedOpcode`] for an opcode with no complete
-/// DREAM lowering. Returns [`IrError::OperandMismatch`] when an operand list
-/// has the wrong shape (wrong count, wrong tag, out-of-range value).
-/// Returns [`IrError::LabelOutOfRange`] if any instruction refers to a
-/// label that was not defined in the module.
+/// # Errors
+///
+/// - [`IrError::UnsupportedOpcode`] for an opcode with no complete DREAM
+///   lowering.
+/// - [`IrError::OperandMismatch`] when an operand list has the wrong shape
+///   (wrong count, wrong tag, or out-of-range value).
+/// - [`IrError::UnknownBif`] for a BIF MFA the resolver does not recognise.
+/// - [`IrError::LabelOutOfRange`] if any instruction refers to a label that
+///   was not defined in the module.
+/// - [`IrError::AtomLowering`] if an atom cannot be interned.
+/// - [`IrError::Disasm`] for a disassembler failure.
+/// - [`IrError::ChunkDecode`] for malformed module-level ETF metadata.
 pub fn lower(
     module: &ModuleRepr,
     atom_table: &impl AtomLowerer,
@@ -343,12 +350,11 @@ pub fn lower(
 ///
 /// Mirrors OTP's own posture: OTP structurally validates and trusts the v3
 /// (OTP 27/28) and v4 (OTP 29) chunk formats, but discards the older v2 (OTP
-/// 26) format wholesale (`init_fallback_type_table`, `beam_file.c`) and never
-/// relies on it. `None` (no chunk, or a version this build never saw) is
-/// likewise untrusted. Trust is deliberately conservative: an untrusted module
-/// keeps NO facts and every JIT consumer falls back to its runtime guard, so a
-/// version we do not understand degrades to slower-but-correct, never to a
-/// wrong elision.
+/// 26) format wholesale and never relies on it. `None` (no chunk, or a
+/// version this build never saw) is likewise untrusted. Trust is deliberately
+/// conservative: an untrusted module keeps no facts and every JIT consumer
+/// falls back to its runtime guard, so a version we do not understand
+/// degrades to slower-but-correct, never to a wrong elision.
 ///
 /// `DREAM_JIT_NO_TYPE_FACTS` (any value) forces the untrusted path regardless
 /// of version. This provides a diagnostic and measurement control. It is read
@@ -405,15 +411,14 @@ fn lower_record_defs(
 /// `LineFile::Named` strings (`LineTable::files`); `default` is the implicit
 /// `<module>.erl`.
 ///
-/// The OTP rule (`beam_file.c::beamfile_read_line` +
-/// `utils.c::erts_build_mfa_item`):
+/// The OTP rule:
 ///
-///   * A NAMED entry's fname literal is emitted VERBATIM -- directory component
+///   * A NAMED entry's fname literal is emitted verbatim, directory component
 ///     intact. An escript header carrying `/tmp/foo.escript`, or an
 ///     absolute-path `erlc` build, reports `{file, "/tmp/foo.escript"}`.
 ///
 ///   * The module's own source (the `LineFile::Source` entry, wire fname index
-///     0) is ALWAYS the implicit `<module>.erl`; the `CInf` `source` path is
+///     0) is always the implicit `<module>.erl`; the `CInf` `source` path is
 ///     never consulted for the frame file. A `lists` module compiled from
 ///     `/buildroot/.../lists.erl` still reports `{file, "lists.erl"}`.
 ///
@@ -2990,8 +2995,6 @@ fn lower_bs_fail(op: Opcode, args: &[DisasmOperand], pos: usize) -> Result<Label
 ///
 /// The list is a flat operand sequence; each command begins with an atom
 /// selector that determines how many of the following operands it consumes.
-/// Mirrors `resolve_bs_match_commands`
-/// (`lib/compiler/src/beam_disasm.erl:1462-1480`).
 fn lower_bs_match_commands(
     op: Opcode,
     items: &[DisasmOperand],
@@ -3220,8 +3223,7 @@ fn bs_size_or_all(
 /// Decode a bs_match field-flags operand into [`BsFieldFlags`].
 ///
 /// The flags arrive as a literal list of flag atoms (`[signed]`, `[little]`,
-/// ...) or `[]` / nil for the default. OTP source:
-/// `lib/compiler/src/beam_disasm.erl:1483` (`resolve_bs_match_flags`).
+/// ...) or `[]` / nil for the default.
 fn bs_flags(
     op: Opcode,
     items: &[DisasmOperand],
@@ -3285,9 +3287,6 @@ fn collect_flag_atoms(term: &erly_etf::Term) -> Vec<String> {
 /// operand (already upgraded to `Operand::String` for `string` segments by
 /// the erly resolve pass); `Size` is a unit count, a register, or the atom
 /// `all` / `undefined`.
-///
-/// OTP source: `lib/compiler/src/beam_disasm.erl:1444`
-/// (`resolve_bs_create_bin_list`).
 fn lower_bs_create_bin_segments(
     op: Opcode,
     items: &[DisasmOperand],
@@ -3954,16 +3953,9 @@ fn lower_to_term(
 /// an arbitrary-precision integer: the SMALL_BIG_EXT / LARGE_BIG_EXT literal
 /// table (`erly_etf::Term::BigInt`) and the inline `i`-tag operand spill
 /// (`erly_beam_disasm::Operand::BigInteger`). OTP's decoder normalises a
-/// bignum that fits a fixnum back to a small term (`bytes_to_big` returns a
-/// small when the value fits), and the inline path mirrors it
-/// (`beam_disasm:decode_int` reconstructs the exact value, then the loader
-/// stores it as a fixnum when it fits). `Term::bigint` enforces that
-/// demote-when-fits invariant -- load-bearing for `=:=` and `Ord` consistency.
-///
-/// OTP source: `erts/emulator/beam/external.c:4441-4480` (SMALL_BIG_EXT /
-/// LARGE_BIG_EXT decode -> `bytes_to_big`); inline `i`-tag is arbitrary
-/// precision per `beam_asm:encode/2` (`to_bytes` / `negative_to_bytes`) and
-/// `beam_disasm:decode_int` (`build_arg` / `decode_negative`).
+/// bignum that fits a fixnum back to a small term, and the inline path
+/// mirrors it. `Term::bigint` enforces that demote-when-fits invariant,
+/// which is required for `=:=` and `Ord` consistency.
 fn bigint_to_term(b: &erly_etf::BigInt) -> Term {
     let sign = match b.sign {
         erly_etf::Sign::Negative => num_bigint::Sign::Minus,
@@ -3976,7 +3968,8 @@ fn bigint_to_term(b: &erly_etf::BigInt) -> Term {
 /// produce a context-appropriate [`IrError`] on an unsupported variant: an
 /// instruction-operand literal wraps as `OperandMismatch` (with its owning
 /// opcode); a whole-chunk literal (Attr / CInf) wraps as `ChunkDecode` (no
-/// opcode -- the chunk lives at the module level).
+/// opcode); a whole-chunk literal (Attr / CInf) wraps as `ChunkDecode` (no
+/// owning opcode, since the chunk lives at the module level).
 ///
 /// `Copy` so recursive descent through nested tuples / lists / maps can
 /// re-use the context without per-level cloning.
