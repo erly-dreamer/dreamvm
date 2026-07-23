@@ -23,8 +23,6 @@ precedence source and does not shadow the built-in default. The
 `[dist] epmd` key is also overridable at the CLI level via
 `--epmd-address`.
 
-Source: `crates/dreamvm-config/src/vm_config.rs`, `resolve()`.
-
 The logging level also accepts OTP's `kernel.logger_level` from `sys.config`
 as a compatibility fallback below `dream.toml` and above the built-in default.
 
@@ -63,9 +61,9 @@ default, matching OTP's behaviour.
 - **CLI override:** none (use `-pa` / `-pz` / `ERL_LIBS` at the CLI)
 
 Additional ebin directories the daemon's code server adds to the
-code path at boot. These sit at precedence rung 3 of the ADR 0010
-path order: below `-pa` / `ERL_LIBS` (CLI rung), above the `.boot`
-`{path,...}` entries. Relative paths are resolved relative to the
+code path at boot. They sit below `-pa` / `ERL_LIBS` (the CLI rung)
+and above the `.boot` `{path,...}` entries in the code-path
+precedence order. Relative paths are resolved relative to the
 daemon's working directory.
 
 Example:
@@ -98,11 +96,11 @@ backend or the process-global Rust subscriber.
 ### `[logging] ring_capacity`
 
 - **Type:** positive integer
-- **Default:** `1024` (mirrors `dreamvm-logging::ring::DEFAULT_CAPACITY`)
+- **Default:** `1024`
 - **Required:** no
 - **CLI override:** none (deployment tuning value)
 
-The recent-event ring-buffer capacity. No CLI or env rung -- this
+The recent-event ring-buffer capacity. It has no CLI or env rung; it
 is a deployment tuning value set in the file.
 
 ### `[logging] format`
@@ -128,13 +126,13 @@ prevents startup).
 Routes the Rust-side `tracing` log to a file (append-or-create, no
 ANSI) instead of stderr. The env rung `DREAM_LOG_FILE` overrides this
 (mirroring `DREAM_LOG` / `DREAM_LOG_FORMAT`). An unwritable path warns
-on stderr and falls back to stderr -- it never crashes or mutes the VM.
+on stderr and falls back to stderr, and never crashes or mutes the VM.
 Honoured on both `dreamvm run` and the `daemon` subcommand.
 
 ### `[logging] max_no_bytes` / `[logging] max_no_files`
 
 - **Type:** positive integers
-- **Default:** none (unbounded single file -- no rotation)
+- **Default:** none (unbounded single file, no rotation)
 - **Required:** no (file rung only; no CLI/env override)
 
 Optional size-based rotation for the file target, using OTP
@@ -215,12 +213,12 @@ is a loud parse error rather than a silent fall-back to plaintext.
 - **Default:** absent (ephemeral port chosen by OTP `inet_dist`)
 - **Required:** no, but `port_min` and `port_max` must both be present
   (or both absent); `port_min <= port_max` required.
-- **ADR:** no dedicated ADR; mirrors `inet_dist_listen_min/max`
 
-Pins the distribution listen port to a specific range. The
-acceptance harness uses `port_min = port_max = <port>` to assign
-a single deterministic port per daemon. A half-specified range (only
-`port_min` or only `port_max`) is a parse error.
+Pins the distribution listen port to a specific range, mirroring OTP's
+`inet_dist_listen_min` / `inet_dist_listen_max` kernel settings. Setting
+`port_min = port_max = <port>` assigns a single deterministic port per
+daemon. A half-specified range (only `port_min` or only `port_max`) is a
+parse error.
 
 ### `[dist] epmd`
 
@@ -231,10 +229,9 @@ a single deterministic port per daemon. A half-specified range (only
 - **CLI override:** `--epmd-address`
 
 The EPMD daemon address. A non-default value lets a node register
-with a private EPMD on an ephemeral port -- the knob the acceptance
-harness uses to avoid contending for the well-known port 4369 when
-running in parallel with other dist clusters. The CLI flag wins over
-this key.
+with a private EPMD on an ephemeral port, avoiding contention for the
+well-known port 4369 when running alongside other dist clusters. The
+CLI flag wins over this key.
 
 ### `[dist] tls_cert`
 
@@ -267,9 +264,9 @@ The CA bundle (PEM) used to verify the peer's certificate chain.
 - **Required:** no (but only valid when cert/key/CA are set)
 
 Verify posture for dist TLS:
-- `"mutual"` -- both ends present and verify certificates (mTLS).
+- `"mutual"`: both ends present and verify certificates (mTLS).
   The production clustered posture.
-- `"server"` -- the initiator verifies the acceptor's cert; the
+- `"server"`: the initiator verifies the acceptor's cert; the
   acceptor does not require a client cert.
 
 A `tls_verify` entry without `tls_cert`/`tls_key`/`tls_ca` is a
@@ -296,17 +293,12 @@ is dialed.
 - **Type:** array of OTP application name strings
 - **Default:** `[]`
 - **Required:** no
-- **ADR:** ADR 0012
 
 OTP application names the daemon boots via
 `application:ensure_all_started/1` after the `.boot` script (if
 any) completes. Executed in order; each call blocks until the
 application tree is fully started. An empty list is a no-op (apps
 must be started by the `.boot` script itself or over the wire).
-
-Note: the `controller` knob from ADR 0011's initial draft is
-removed (ADR 0012). The OTP application controller is the canonical
-and only boot path.
 
 ## `[health]` table
 
@@ -333,9 +325,9 @@ supplying `DREAM_HEALTH_BIND` / `--healthz-addr` implicitly enables it.
 
 The address the health probe listener binds. The listener serves:
 
-- `GET /healthz` -- 200 OK as soon as the listener is bound
+- `GET /healthz`: 200 OK as soon as the listener is bound
   (liveness: the daemon is alive and its network stack is ready).
-- `GET /readyz` -- 200 OK after all `[boot] start_apps` have reached
+- `GET /readyz`: 200 OK after all `[boot] start_apps` have reached
   the `running` state; 503 before that point (readiness).
 
 Precedence: `--healthz-addr` beats `DREAM_HEALTH_BIND` beats
@@ -367,7 +359,7 @@ Controls what happens when no cookie is supplied via `--cookie`,
 
 | Value | Behaviour |
 | ----- | --------- |
-| `"auto_mint"` | Call `erly_cookie::ensure_default` -- silently mint (or reuse) `~/.erlang.cookie`. Default; zero friction for development. |
+| `"auto_mint"` | Silently mint (or reuse) `~/.erlang.cookie`. Default; zero friction for development. |
 | `"warn_if_missing"` | Log a warning and continue with an empty-string cookie sentinel. Distribution rejects connections from peers with a real cookie set. |
 | `"fail_if_missing"` | Log an error and refuse to start. Use in production where a missing cookie is an operator error. |
 
