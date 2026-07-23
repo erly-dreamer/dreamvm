@@ -55,7 +55,9 @@ for the operator-facing behavior and compatibility boundary.
 `dreamvm-process` tests receive order, save-pointer behavior, interleaved
 signals, sweeps, forwarding, and GC root traversal. Scheduler integration tests
 cover `max_heap_size`, the opt-in mailbox cap, and the cap-off OTP-compatible
-path.
+path. The BEAM-ordering differential oracle (`gen-process-oracle`, real `.beam`
+execution) lives in `dreamvm-process`, which owns the queue and the
+selective-receive behavior this value crate is shared across.
 
 OTP's receive-queue mechanics live in
 `erts/emulator/beam/erl_proc_sig_queue.h` and the `loop_rec`,
