@@ -115,9 +115,9 @@ Calls use several native shapes:
 - eligible self-recursive, mutually recursive, and tail-cycle groups compile
   as a strongly connected component with explicit yield and unwind state;
 - a head-level cross-module `CallExt` or `CallExtOnly` resolves through a
-  versioned per-MFA dispatch slot (Gate-2 A0): the site emits the code-load
-  epoch guard, atomically loads one immutable native-target pointer, then calls
-  its entry with that same target's exact code context.
+  versioned per-MFA dispatch slot: the site emits the code-load epoch guard,
+  atomically loads one immutable native-target pointer, then calls its entry
+  with that same target's exact code context.
 
 Each dispatch slot is an address-stable `{target_pointer, generation}` pair
 owned by the hook's `DispatchTable` (inside its `JitCache`); slots are created
