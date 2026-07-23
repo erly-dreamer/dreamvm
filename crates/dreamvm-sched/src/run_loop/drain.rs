@@ -3935,7 +3935,7 @@ impl Scheduler {
     /// Deliver an eval runner's outcome `{Ref, Outcome}` through its channel
     /// alias to the waiting off-VM caller. Taking the channel alias is
     /// the unregister, so a runner that finishes after cancellation (which
-    /// already took the alias) drops silently -- BEAM-faithful reply-to-a-spent-
+    /// already took the alias) drops silently, matching BEAM's reply-to-a-spent
     /// alias hygiene. Clears the `eval_runners` bookkeeping for a normally
     /// completing runner (a no-op after a cancel already removed it).
     ///
@@ -4095,7 +4095,7 @@ impl Scheduler {
     /// `DOP_EXIT2` when this VM has distribution identity. This is the same
     /// distinction OTP makes in `send_exit_signal_bif`: target liveness is not
     /// an acknowledgement, but a runtime with no distribution carrier cannot
-    /// honestly accept a remote effect from the Rust API.
+    /// accept a remote effect from the Rust API.
     fn apply_process_exit(
         &mut self,
         from: &ErlPid,
@@ -4520,9 +4520,9 @@ impl Scheduler {
     ///
     /// OTP also has an async window between a peer sending `DEMONITOR_P` and
     /// the target draining the signal (demonitor is async at the target's
-    /// signal drain in OTP). DREAM-faithful: a spurious DOWN arriving in this
-    /// window is silently ignored by the local monitor-resolve logic (unknown
-    /// ref -> drop). Confirmed BEAM-compat.
+    /// signal drain in OTP). DREAM matches that: a spurious DOWN arriving in
+    /// this window is silently ignored by the local monitor-resolve logic
+    /// (unknown ref is dropped). Confirmed BEAM-compat.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
         use dreamvm_process::signal_queue::Signal;
@@ -7067,13 +7067,12 @@ impl Scheduler {
     /// `{error, _}` clause handles it without a special case.
     ///
     /// The abandon arm for a non-fatal DIRECT `exit/2` is a deliberate,
-    /// caller-visible deviation from OTP, stated under "Exit signals while trapped" in
-    /// `docs/design/native-boundary-substrate.md`: OTP
-    /// either delivers the real result later (dirty NIFs, yielding BIFs) or
-    /// never interrupts the blocking op at all (message-driven I/O like
-    /// `prim_inet` accept, where a survivor's `{'EXIT',..}` sits unmatched in
-    /// the mailbox while accept keeps blocking). DREAM chooses promptness: a
-    /// supervisor `exit(Pid, shutdown)` must reach a process blocked in
+    /// caller-visible deviation from OTP: OTP either delivers the real result
+    /// later (dirty NIFs, yielding BIFs) or never interrupts the blocking op at
+    /// all (message-driven I/O like `prim_inet` accept, where a survivor's
+    /// `{'EXIT',..}` sits unmatched in the mailbox while accept keeps blocking).
+    /// DREAM chooses promptness: a supervisor `exit(Pid, shutdown)` must reach
+    /// a process blocked in
     /// `gen_tcp:accept infinity`. Excluded from the differential suites.
     ///
     /// Either way the process re-enters its loop, hits its next `receive`, and
@@ -7462,7 +7461,7 @@ impl Scheduler {
     ///   removed). This is the common case for a clean child EOF.
     /// - **Non-trapping owner, abnormal reason**: the owner exits with that
     ///   reason. (Natural EOF only ever produces `normal`; the abnormal arm is
-    ///   here for faithfulness to the general port-exit contract, e.g. a future
+    ///   here to cover the general port-exit contract, e.g. a future
     ///   `driver_failure_atom` path.)
     pub(crate) fn deliver_port_exit_signal(
         &mut self,

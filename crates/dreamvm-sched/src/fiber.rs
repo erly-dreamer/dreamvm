@@ -1,21 +1,22 @@
-//! Fiber-tier scheduler support (v0.8 D3): the synthetic entry module and the
+//! Fiber-tier scheduler support: the synthetic entry module and the
 //! bootstrap-BIF registration that let a `FiberFuture` become a real BEAM
 //! process.
 //!
-//! A fiber process is an ordinary BEAM process whose SYNTHETIC entry
+//! A fiber process is an ordinary BEAM process whose synthetic entry
 //! (`dreamvm_fiber:boot/1`) calls the bootstrap BIF (`dreamvm_fiber:boot_trap/1`,
 //! [`dreamvm_fiber::fiber_bootstrap`]), which pops the deposited `FiberFuture`
-//! and returns it as `NativeOutcome::Trap` -- so the process parks
-//! `TrapWaiting` on its own body and exits through the SHIPPED bytecode-return
-//! path when the trap resolves (the composition the fiber-integration spike
-//! proved; ADR 0033). The scheduler drives the trap through the fiber-aware
-//! branch of `resume_completed_traps` (see `run_loop::drain`).
+//! and returns it as `NativeOutcome::Trap`. The process therefore parks in
+//! `TrapWaiting` on its own body and exits through the normal bytecode-return
+//! path when the trap resolves. The scheduler drives the trap through the
+//! fiber-aware branch of `resume_completed_traps` (see `run_loop::drain`).
 //!
-//! Wiring order (the production spawn factory + the crate tests both follow it):
-//! 1. [`register_fiber_bif`] on the `BifTable` BEFORE `Scheduler::new`.
+//! Wiring order (the production spawn factory and the crate tests both follow
+//! it):
+//!
+//! 1. [`register_fiber_bif`] on the `BifTable` before [`Scheduler::new`].
 //! 2. [`install_fiber_module`] after construction (needs the scheduler's atom
-//!    table) -- registers the synthetic module and returns it.
-//! 3. [`spawn_fiber`] per fiber: deposit + spawn on the synthetic module,
+//!    table); registers the synthetic module and returns it.
+//! 3. [`spawn_fiber`] per fiber: deposit and spawn on the synthetic module,
 //!    marking the process a fiber.
 
 use std::sync::Arc;
@@ -115,11 +116,11 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 /// Deposits the built `FiberFuture` under a one-shot token, spawns the process
 /// with that token as its entry argument, and marks it a fiber (so the
 /// scheduler drives its trap through the fiber-aware branch) with the
-/// `off_heap` message-queue mode the tier contract requires (03) so
+/// `off_heap` message-queue mode the fiber contract requires, so
 /// message-backed borrows stay sound across suspends.
 ///
-/// Deposit runs on THIS thread; the fiber then runs on this scheduler (it is
-/// R5-pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
+/// Deposit runs on this thread; the fiber then runs on this scheduler (it is
+/// pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
 /// deposit from the same thread-local registry. The synthetic module is
 /// retrieved from the registry rather than passed in, so an off-VM caller
 /// (`Node::spawn_process`) whose factory holds only `&mut Scheduler` can spawn a

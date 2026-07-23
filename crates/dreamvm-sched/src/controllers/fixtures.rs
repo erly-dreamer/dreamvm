@@ -21,8 +21,7 @@
 //! per-`Scheduler` because it embeds the caller's `atom_table` + `bif_table`
 //! references in the resulting `DreamModule`.
 //!
-//! The fixtures live with the OTP controllers they support; see
-//! `docs/design/sched-decomposition.md` for the scheduler crate layout.
+//! The fixtures live with the OTP controllers they support.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -53,11 +52,11 @@ pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_boot_
 /// `-noshell` compat modes, which spawns + registers a server under
 /// `standard_error` (output routed to host stderr) and, when no `user` is yet
 /// registered, under `user` (output to host stdout). The result:
-/// `whereis(standard_error)` + `whereis(user)` return live pids after boot --
+/// `whereis(standard_error)` + `whereis(user)` return live pids after boot,
 /// so `erl_compile`'s `group_leader(whereis(standard_error), self())` and
 /// every `io:format/2` route correctly without starting the interactive OTP
 /// `user_drv` + `group` + `prim_tty` stack. Interactive commands use that
-/// real stack separately; see `docs/design/interactive-erl-shell.md`.
+/// real stack separately.
 pub const USER_IO_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_user_io.beam");
 
 /// DREAM-shipped distributed-application controller skeleton

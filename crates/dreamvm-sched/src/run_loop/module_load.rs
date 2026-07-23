@@ -2,7 +2,7 @@
 //!
 //! Interpreter module misses use a VM-wide transaction and an ordinary hook
 //! process. `ensure_module_loaded` remains as a synchronous compatibility path
-//! for loader authorities listed in ADR 0034.
+//! for loader authorities that have not moved to the transaction.
 
 use std::sync::Arc;
 
@@ -603,8 +603,8 @@ impl Scheduler {
         );
     }
 
-    /// Synchronous compatibility loader for authorities not yet migrated to
-    /// the ADR 0034 transaction.
+    /// Synchronous compatibility loader for authorities not yet migrated to the
+    /// transactional module-miss path.
     ///
     /// It resolves `module` on the code path, parses and lowers the `.beam`, and
     /// registers it in the code server and scheduler dispatch. Interpreter
@@ -815,8 +815,9 @@ impl Scheduler {
     /// a crash) rolls back the load.
     ///
     /// This is the legacy synchronous runner used by compatibility loaders that
-    /// have not moved to the ADR 0034 transaction. Interpreter module misses do
-    /// not use it: their hook is an ordinary process and their caller parks.
+    /// have not moved to the transactional module-miss path. Interpreter module
+    /// misses do not use it: their hook is an ordinary process and their caller
+    /// parks.
     ///
     /// **Native-NIF short-circuit.** Modules whose entire NIF surface is
     /// provided natively by DREAM's BIF table (e.g. `prim_file`, `prim_buffer`)

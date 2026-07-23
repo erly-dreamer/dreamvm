@@ -13,8 +13,7 @@
 //! wraps it in the opaque [`MigrationPayload`] carried by the lower transport
 //! layer, and enqueues `CrossSchedSignal::Migrate` for the destination. The
 //! destination downcasts the payload and installs both records while it has
-//! exclusive access to its scheduler state. See "Migration handoff" in
-//! `docs/design/scheduler-migration.md`.
+//! exclusive access to its scheduler state.
 //!
 //! # Why a concrete payload behind a `dyn` trait object
 //!

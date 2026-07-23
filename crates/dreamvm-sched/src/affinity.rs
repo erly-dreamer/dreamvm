@@ -1,12 +1,10 @@
 //! Scheduler-thread CPU affinity (`+stbt` / `+sbt`).
 //!
-//! The observable side of the scheduler bind type landed earlier (#113): the
-//! bind-type atom is stored and read back by
-//! `erlang:system_info(scheduler_bind_type)`. This module is the REAL half
-//! (#158): when a bind type is set, each scheduler thread pins itself to a
-//! logical CPU as it starts, and records the pin so
-//! `erlang:system_info(scheduler_bindings)` reflects the actual placement
-//! rather than a stored intention.
+//! When a bind type is set, each scheduler thread pins itself to a logical CPU
+//! as it starts and records the realized placement so
+//! `erlang:system_info(scheduler_bind_type)` and
+//! `erlang:system_info(scheduler_bindings)` report the actual binding rather
+//! than a stored intention.
 //!
 //! # OTP model
 //!
@@ -19,26 +17,23 @@
 //! thread later pins itself to its `bind_id` and publishes the realized
 //! `bound_id`, which is what `scheduler_bindings` reports.
 //!
-//! # Hierarchy-aware spread ordering (#165)
+//! # Hierarchy-aware spread ordering
 //!
 //! OTP's bind types differ only in how they interleave the NUMA-node /
-//! processor / core / thread levels of the CPU topology. #158 landed real
-//! pinning over a FLAT `core_affinity::get_core_ids()` list, on which every
-//! spread comparator collapses to ascending id order. This module now consults
-//! the real topology probed from Linux sysfs
-//! (`dreamvm_interp::cpu_topology::detect`, the lower-tier shared core -- see
-//! its docs for the OTP faithfulness) so that scheduler `i` (1-based) takes the
-//! `i`-th logical CPU in the *bind type's* spread order, matching OTP's
-//! `write_schedulers_bind_change` walk rather than a flat ascending one.
+//! processor / core / thread levels of the CPU topology. This module consults
+//! the topology probed from Linux sysfs (`dreamvm_interp::cpu_topology::detect`)
+//! so that scheduler `i` (1-based) takes the `i`-th logical CPU in the bind
+//! type's spread order, matching OTP's `write_schedulers_bind_change` walk
+//! rather than a flat ascending one.
 //!
-//! When no topology can be probed (containers / non-Linux) the spread order
-//! degrades to the ascending cpuset list -- exactly the #158 flat-list
-//! behaviour, which is the honest realization of OTP's walk on a single-level
-//! topology (all comparators collapse). The binding is REAL either way; only
-//! the *order* gains hierarchy awareness when the hierarchy is knowable.
+//! When no topology can be probed (containers, non-Linux) the spread order
+//! degrades to the ascending cpuset list: every spread comparator collapses to
+//! ascending on a single-level topology, so OTP's walk produces the same order
+//! there. The binding still takes effect; only the ordering gains hierarchy
+//! awareness when the hierarchy is observable.
 //!
 //! The spread order is always computed over the full detected topology and then
-//! filtered to the cpuset-available cores, preserving order -- OTP's
+//! filtered to the cpuset-available cores, preserving order. OTP's
 //! `write_schedulers_bind_change` likewise walks the sorted full topology,
 //! skipping CPUs the process may not use (`erts_is_cpu_available`).
 
@@ -62,8 +57,8 @@ fn available_cores() -> Option<Vec<u32>> {
 /// The candidate logical CPUs for `bind_type`, in the order OTP assigns them to
 /// schedulers 1, 2, ...: the bind type's spread order over `topo`, filtered to
 /// the cpuset-available `available` set (order preserved). Falls back to
-/// ascending `available` when no topology was detected -- the flat-list
-/// realization where every bind type collapses to ascending (#158).
+/// ascending `available` when no topology was detected, which is where every
+/// bind type collapses to ascending order.
 fn spread_ordered_cores(
     bind_type: &str,
     topo: Option<&CpuTopology>,

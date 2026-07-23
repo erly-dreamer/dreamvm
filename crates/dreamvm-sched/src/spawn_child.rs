@@ -145,6 +145,10 @@ impl SpawnChildLease {
     }
 
     /// Borrow the child pid while the lease still owns cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lease has already been claimed via [`Self::claim`].
     #[must_use]
     pub fn pid(&self) -> &ErlPid {
         self.pid
@@ -153,6 +157,10 @@ impl SpawnChildLease {
     }
 
     /// Transfer ownership to the caller and disarm automatic cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once on the same lease.
     #[must_use]
     pub fn claim(mut self) -> ErlPid {
         self.pid

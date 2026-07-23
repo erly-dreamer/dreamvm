@@ -53,9 +53,6 @@
 //! must agree with the caller's initial placement. Only the owning scheduler may
 //! mutate a process or task; a missing owner, duplicate installation, or invalid
 //! handoff is an internal runtime error rather than a recoverable user failure.
-//!
-//! The maintained design is in `docs/design/multi-scheduler-runtime.md` and
-//! `docs/design/scheduler-migration.md`. ADR 0014 records the ownership choice.
 
 use std::sync::Arc;
 

@@ -4687,9 +4687,9 @@ mod same_process_continuation_tests {
     //!
     //! These drive one scheduler directly (no sibling threads): `set_scheduler_count(N)`
     //! makes this worker believe it is one of N, which is exactly the state the
-    //! relaxed gate must handle -- its predicate is a function of this worker's
-    //! own `pool`/`table`/`io` only, so a single instance is a faithful and
-    //! deterministic probe of the N>1 decision.
+    //! relaxed gate must handle: its predicate is a function of this worker's
+    //! own `pool`/`table`/`io` only, so a single instance is a deterministic
+    //! probe of the N>1 decision.
 
     use super::*;
     use dreamvm_atom_table::AtomTable;

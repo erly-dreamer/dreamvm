@@ -38,7 +38,7 @@ pub(crate) type DistInboxRoutes =
 /// channel pair, the idle-wake notify, pending noproc wire replies, and the
 /// pending halt code. Each scheduler owns its inboxes and port table.
 pub struct SchedulerIo {
-    /// Port ownership registry (post-mortem #4).
+    /// Port ownership registry.
     ///
     /// Tracks which ports are owned by which process. When a process exits,
     /// `run_one` closes any ports it owns via
@@ -47,7 +47,7 @@ pub struct SchedulerIo {
     /// `&mut PortTable` via `Scheduler::port_table_mut()`.
     pub port_table: PortTable,
 
-    /// Dist-to-scheduler event inbox -- producer half (task #5 chunk 3).
+    /// Dist-to-scheduler event inbox: producer half.
     ///
     /// The dist coordinator clones this sender and pushes [`dreamvm_resources::DistEvent`]s
     /// onto it without touching the `ProcessTable`. The scheduler drains the
@@ -56,7 +56,7 @@ pub struct SchedulerIo {
     /// from multiple dist threads to the single scheduler consumer.
     pub dist_inbox_tx: DistInboxSender,
 
-    /// Dist-to-scheduler event inbox -- consumer half (task #5 chunk 3).
+    /// Dist-to-scheduler event inbox: consumer half.
     ///
     /// Drained at slot entry by `drain_dist_inbox`, before `pool.dequeue`.
     /// Never blocks (uses `std::mem::take` under the lock).
@@ -67,7 +67,7 @@ pub struct SchedulerIo {
     /// event when its target migrated after the coordinator chose a shard.
     pub dist_inbox_routes: Option<DistInboxRoutes>,
 
-    /// Wake signal for the daemon's idle select (task #5 chunk 5).
+    /// Wake signal for the daemon's idle select.
     ///
     /// Callers (specifically the daemon loop) that push events onto the
     /// dist inbox signal this `Notify` so the idle wait unblocks immediately
@@ -76,17 +76,17 @@ pub struct SchedulerIo {
     /// awaiter arms still wakes it on the next `.notified()` call.
     ///
     /// Exposed via `Scheduler::dist_inbox_notify`. Lives in the scheduler
-    /// (layer 7) so `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
+    /// crate so `dreamvm-resources` stays sans-IO: the registry holds only a
+    /// type-erased `Fn()`.
     pub dist_inbox_notify: Arc<tokio::sync::Notify>,
 
-    /// Cross-scheduler signal inbox -- producer half (multi-scheduler R2).
+    /// Cross-scheduler signal inbox: producer half.
     ///
     /// A sibling scheduler routing a send/signal to a pid *this* scheduler owns
     /// holds a clone of this sender (via [`crate::Scheduler::cross_sched_inbox_sender`])
     /// and pushes a [`CrossSchedSignal`] onto it. The scheduler drains the
     /// receiver at slot entry via `drain_scheduler_inbox`, applying each signal
-    /// into its `&mut ProcessTable`. This is the H4 keystone transport (ADR 0014
-    /// /  `docs/design/multi-scheduler-runtime.md`), generalising the dist-inbox
+    /// into its `&mut ProcessTable`. This transport generalizes the dist-inbox
     /// pattern (`dist_inbox_tx`/`rx` above) to cross-scheduler delivery.
     ///
     /// The sender is held so the receiver outlives every sibling; at N=1 nothing
@@ -94,18 +94,18 @@ pub struct SchedulerIo {
     /// is a no-op and behaviour is byte-identical.
     pub sched_inbox_tx: CrossSchedSender<CrossSchedSignal>,
 
-    /// Cross-scheduler signal inbox -- consumer half (multi-scheduler R2).
+    /// Cross-scheduler signal inbox: consumer half.
     ///
     /// Drained at slot entry by `drain_scheduler_inbox`, ordered alongside
     /// `drain_dist_inbox` / `drain_host_ops` and before `pool.dequeue`.
     /// Non-blocking: `drain` is a single lock + `std::mem::take`, returning an
-    /// empty `Vec` when nothing is queued -- every slot at N=1.
+    /// empty `Vec` when nothing is queued (every slot at N=1).
     pub sched_inbox_rx: CrossSchedReceiver<CrossSchedSignal>,
 
     /// Wake signal for the daemon's idle select when a cross-scheduler signal
-    /// arrives (multi-scheduler R2). Mirrors `dist_inbox_notify`: a sibling that
-    /// enqueues onto `sched_inbox_tx` signals this `Notify` so an idle target
-    /// scheduler unblocks and drains. At N=1 nothing signals it.
+    /// arrives. Mirrors `dist_inbox_notify`: a sibling that enqueues onto
+    /// `sched_inbox_tx` signals this `Notify` so an idle target scheduler
+    /// unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
 
     /// Off-scheduler module preparation results, applied at slot boundaries.
@@ -135,8 +135,8 @@ pub struct SchedulerIo {
     /// handshakes). `notify_one` stores a permit, so a push arriving before the
     /// idle select arms still wakes it on the next `.notified()` call.
     ///
-    /// Lives in the scheduler (layer 7) so `dreamvm-resources` (layer 5) stays
-    /// sans-IO per ADR 0002; the registry holds only a type-erased `Fn()`.
+    /// Lives in the scheduler crate so `dreamvm-resources` stays sans-IO: the
+    /// registry holds only a type-erased `Fn()`.
     pub socket_delivery_notify: Arc<tokio::sync::Notify>,
 
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies.
@@ -146,7 +146,7 @@ pub struct SchedulerIo {
     /// requires an immediate noproc reply so the remote `erlang:monitor/2`
     /// resolves to `{'DOWN', Ref, process, Pid, noproc}` instead of hanging.
     ///
-    /// The scheduler cannot write to the wire (no socket handle at layer 7);
+    /// The scheduler cannot write to the wire (it holds no socket handle);
     /// its distribution service drains this queue once per loop iteration via
     /// `Scheduler::take_pending_dist_replies` and routes each entry through
     /// `DreamNode::send_monitor_p_exit_noproc`. Worker services publish the
@@ -384,9 +384,9 @@ impl SchedulerIo {
     }
 
     /// Raw-pointer read of the cross-scheduler / halt-drain quietness for the
-    /// JIT native-resume probe (#25). Reads ONLY the fields a running process's
-    /// `ProcessBifCtx` does NOT `&mut`-borrow -- the two inbox receivers, the
-    /// apply-result routes, and the halt drain -- via narrow `addr_of!`
+    /// JIT native-resume probe. Reads only the fields a running process's
+    /// `ProcessBifCtx` does not `&mut`-borrow (the two inbox receivers, the
+    /// apply-result routes, and the halt drain) via narrow `addr_of!`
     /// projections, never forming a
     /// `&SchedulerIo` that would overlap the ctx's `&mut self.io.port_table` /
     /// `&mut self.io.pending_halt`. The receivers are MPSC-safe to probe

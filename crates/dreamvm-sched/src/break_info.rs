@@ -1,26 +1,26 @@
 //! ERTS break-menu state-dump rendering (the `p`/`i`/`l`/`d`/`D`/`k` keys).
 //!
 //! The SIGINT/break handler (`dreamvm-cli`) runs on the tokio signal task,
-//! which under ADR 0014 does not own the `ProcessTable`, code server, or ETS
-//! registry -- those live on the scheduler thread. So the handler cannot
-//! snapshot live VM state directly. Instead it sends a
+//! which does not own the `ProcessTable`, code server, or ETS registry: those
+//! live on the scheduler thread, so the handler cannot snapshot live VM state
+//! directly. Instead it sends a
 //! [`dreamvm_node_substrate::SubstrateQuery::BreakInfo`] over the existing
 //! authoritative-read hatch (the same request/reply primitive `process_info`'s
-//! cross-thread `IsProcessAlive` / `Whereis` reads use, ADR 0015 C10) and
-//! blocks on a one-shot reply. `drain_substrate_queries` calls
+//! cross-thread `IsProcessAlive` / `Whereis` reads use) and blocks on a
+//! one-shot reply. `drain_substrate_queries` calls
 //! [`Scheduler::render_break_info`] here, on the scheduler thread, where the
 //! live tables are reachable under `&self`.
 //!
-//! # Faithful layout, DREAM-native numbers
+//! # Layout and DREAM-native numbers
 //!
 //! Each renderer emits the `erts/emulator/beam/break.c` layout (labels, field
 //! order, section markers) but fills it from DREAM's real live state. The
-//! absolute numbers it reports -- heap words, code sizes, ETS object counts --
-//! are DREAM's own internals and legitimately differ from C BEAM's (DREAM packs
-//! terms differently, estimates code size from the IR instruction count, etc.).
-//! This is the `statistics(io)` posture: a faithful dump of DREAM's internals
-//! is a better answer to "the operator pressed `i`" than a blank screen, and
-//! the numbers being DREAM-native is documented rather than papered over.
+//! absolute numbers it reports (heap words, code sizes, ETS object counts) are
+//! DREAM's own internals and legitimately differ from C BEAM's: DREAM packs
+//! terms differently and estimates code size from the IR instruction count.
+//! This matches the `statistics(io)` posture: a dump of DREAM's internals is a
+//! better answer to "the operator pressed `i`" than a blank screen, and the
+//! numbers being DREAM-native is documented rather than papered over.
 //!
 //! All renderers emit `\n` line endings; the break handler cooks them to
 //! `\r\n` for the raw tty (`prim_tty` clears `OPOST`).
@@ -215,13 +215,12 @@ impl Scheduler {
     /// `Name: <sysname>` (`dist.c:4871`).
     ///
     /// DREAM reads the connected-peer set from the daemon-pushed pool mirror in
-    /// `dreamvm-bif-erlang` (`connected_peers_snapshot`) -- the SAME store
+    /// `dreamvm-bif-erlang` (`connected_peers_snapshot`): the same store
     /// `erlang:nodes/{0,1,2}` read from, so the `d` dump and `nodes/0` never
     /// diverge. The scheduler thread cannot reach the daemon-owned `DreamNode`
-    /// directly (`dreamvm-node` is a higher layer, ADR 0014), but the daemon
-    /// already mirrors its connected-node table into that layer-6 store after
-    /// every `poll_all`, and `dreamvm-sched` depends on layer 6 -- so the read
-    /// is layer-clean and needs no round-trip back to the daemon.
+    /// directly (`dreamvm-node` is a higher layer), but the daemon already
+    /// mirrors its connected-node table into that store after every `poll_all`,
+    /// so the read needs no round-trip back to the daemon.
     ///
     /// DREAM-native numbers: OTP's channel number after `=visible_node:` is the
     /// dist entry's internal atom-table index (`dist_entry_channel_no`,
@@ -260,7 +259,7 @@ impl Scheduler {
     ///
     /// DREAM-native: `Words` (table memory) is not tracked in the ETS snapshot,
     /// so it is omitted rather than fabricated; the object count and type are
-    /// faithful.
+    /// accurate.
     fn render_break_db_tables(&self) -> String {
         self.render_break_db_table_entries()
             .into_iter()
@@ -302,9 +301,10 @@ impl Scheduler {
     /// reads a key: `k` sends a `kill` exit signal, `n` advances, anything else
     /// returns to the shell.
     ///
-    /// DREAM cannot run that interactive read on the scheduler thread -- the
-    /// keystrokes arrive on the SIGINT/break-handler thread (ADR 0014). So the
-    /// scheduler contributes one [`ProcessKillEntry`] per owned process here,
+    /// DREAM cannot run that interactive read on the scheduler thread: the
+    /// keystrokes arrive on the SIGINT/break-handler thread, not the scheduler
+    /// thread. So the scheduler contributes one [`ProcessKillEntry`] per owned
+    /// process here,
     /// carrying the resolved pid and its pre-rendered info block. The node-wide
     /// query aggregate orders the records before the break handler drives the
     /// navigation over the tty and routes a `k` back through
@@ -370,16 +370,16 @@ impl Scheduler {
     /// (`io.c:5134`). DREAM renders the same `=port:` per-port blocks from the
     /// scheduler's live `PortTable`.
     ///
-    /// Faithful DREAM-native subset of OTP's `print_port_info` layout: the
-    /// fields DREAM's port table actually holds -- `=port:<id>`, `Connected`
-    /// (the owner pid), the driver / program name, `OS pid`, `Input` /
-    /// `Output` byte counts, and the opaque `Port Data` slot when set. OTP's
-    /// per-port state-flag dump, task flags, slot index, links/monitors,
-    /// suspended list, and output-queue size have no DREAM analogue (DREAM has
-    /// no ERTS port state-flag word, no `erl_ioq`, and the port table holds no
-    /// link/monitor sets -- those live on the owning process), so they are
-    /// omitted rather than fabricated, the same posture as the `D` (ETS) and
-    /// `d` (distribution) renderers.
+    /// DREAM-native subset of OTP's `print_port_info` layout: the fields
+    /// DREAM's port table actually holds (`=port:<id>`, `Connected`, the owner
+    /// pid, the driver / program name, `OS pid`, `Input` / `Output` byte counts,
+    /// and the opaque `Port Data` slot when set). OTP's per-port state-flag
+    /// dump, task flags, slot index, links/monitors, suspended list, and
+    /// output-queue size have no DREAM analogue (DREAM has no ERTS port
+    /// state-flag word, no `erl_ioq`, and the port table holds no link/monitor
+    /// sets; those live on the owning process), so they are omitted rather than
+    /// fabricated, the same posture as the `D` (ETS) and `d` (distribution)
+    /// renderers.
     ///
     /// `ram_file` / IP-tracer ports (which live in separate backing maps with
     /// no spawn-`Port` record) render just the `=port:` marker + any port data:
@@ -450,12 +450,11 @@ mod tests {
 
     use crate::Scheduler;
 
-    /// A fresh scheduler is never empty: ADR 0012 keeps the
-    /// `application_controller` placeholder process registered, so the
-    /// state-dump renderers always have at least one process / the live tables
-    /// to walk. These tests prove the seam returns real OTP-layout text (not the
-    /// blank screen that the break menu showed before this lane), which is the
-    /// whole point: a faithful DREAM-native dump beats nothing.
+    /// A fresh scheduler is never empty: the `application_controller`
+    /// placeholder process is registered, so the state-dump renderers always
+    /// have at least one process and the live tables to walk. These tests prove
+    /// the seam returns real OTP-layout text rather than the blank screen the
+    /// break menu would otherwise show.
     fn scheduler() -> Scheduler {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
@@ -679,8 +678,8 @@ mod tests {
     /// `o` -- port info with a live spawn port. Opening a real `{spawn_executable,
     /// /bin/cat}` port must produce an OTP-layout `=port:` block carrying the
     /// live fields DREAM's port table holds: the `Connected` owner pid, the
-    /// program name, and the `Input` / `Output` byte counters. This is the whole
-    /// point of the `o` key -- a faithful per-port dump, not a blank screen.
+    /// program name, and the `Input` / `Output` byte counters. This is the point
+    /// of the `o` key: a per-port dump of live data, not a blank screen.
     #[test]
     fn port_info_renders_per_port_block_for_live_spawn_port() {
         use dreamvm_port::PortConfig;

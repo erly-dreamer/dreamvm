@@ -207,9 +207,10 @@ impl std::error::Error for ClockCapabilityError {}
 /// `live` hint observed from a BEAM op (`gc_bif1/2/3`, `allocate`, `test_heap`)
 /// and the size of the register file.
 ///
-/// `Some(live)` -- the narrowed BEAM-faithful extent: `min(live, x_reg_len)`.
-/// `None` -- fall back to scanning the full register file. Conservative but
-/// safe: over-traces dead slots without dropping live roots. This is the path
+/// `Some(live)`: the narrowed extent matching BEAM's live-register convention,
+/// `min(live, x_reg_len)`. `None`: fall back to scanning the full register
+/// file. Conservative but safe: over-traces dead slots without dropping live
+/// roots. This is the path
 /// taken on the first slot of a fresh process, after an exception unwind that
 /// did not pass through a live-bearing op, or in any other situation where the
 /// hint was never set.
@@ -1660,8 +1661,8 @@ impl Scheduler {
 
     /// Access the runtime code search path.
     ///
-    /// The daemon/`Vm` boot path sets this from the BEAM-faithful precedence
-    /// (`-pa` / `-pz` / `ERL_LIBS` / `dream.toml [code]` / `.boot {path}`) so
+    /// The daemon/`Vm` boot path sets this from the resolved code-path
+    /// precedence (`-pa` / `-pz` / `ERL_LIBS` / `dream.toml [code]` / `.boot {path}`) so
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
     pub fn code_path_mut(&self) -> RwLockWriteGuard<'_, CodePath> {
@@ -2352,7 +2353,7 @@ impl Scheduler {
     /// sink so a native caller with no device mailbox can receive the outcome.
     /// A consumer clones this at wiring time (as it clones `host_op_sender`) and
     /// hands it to the native op site. See `dreamvm-sched`'s `native_callback`
-    /// module and `docs/design/native-callback-into-beam.md`.
+    /// module.
     pub fn native_callback_handle(&self) -> NativeCallbackHandle {
         NativeCallbackHandle::new(
             self.host_op_sender(),
@@ -2410,19 +2411,18 @@ impl Scheduler {
     ///
     /// This is the generic seam; the `file_server_2`-specific wiring (build the
     /// `SupervisedFileHost`, `spawn_rust_process` it, register the name, start
-    /// the drive task, then `install_rust_host`) lives in `dreamvm-host-runtime`
-    /// (layer 8), which knows both the host adapter and the `Scheduler`.
+    /// the drive task, then `install_rust_host`) lives in `dreamvm-host-runtime`,
+    /// which knows both the host adapter and the `Scheduler`.
     ///
-    /// `native_type` is the native-tier kind atom -- `"gen_server"`,
+    /// `native_type` is the native-tier kind atom: `"gen_server"`,
     /// `"supervisor"`, `"async"`, `"thread"`, `"fiber"`, or a specific
     /// system-host name. Installation is the moment a native host becomes a
     /// scheduler-driven process, so it is where the native identity is stamped:
     /// `process_info(Pid, initial_call)` then answers
-    /// `{dreamvm_native, TypeName, 0}` (`docs/rust-interop/08-observability.md`)
-    /// through the ordinary layer-6 `initial_call` arm, with no upward
-    /// dependency on the scheduler. A native process carries no BEAM spawn MFA,
-    /// so `initial_call` is `None` until this stamp; overwriting is
-    /// deliberately guarded to that case.
+    /// `{dreamvm_native, TypeName, 0}` through the ordinary `initial_call` arm,
+    /// with no upward dependency on the scheduler. A native process carries no
+    /// BEAM spawn MFA, so `initial_call` is `None` until this stamp; overwriting
+    /// is deliberately guarded to that case.
     pub fn install_rust_host(
         &mut self,
         host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
@@ -2497,8 +2497,6 @@ impl Scheduler {
     /// [`VirtualClock`](dreamvm_timer::VirtualClock) into the `dreamvm-timer`
     /// thread-local, so a production VM that never calls this keeps its
     /// unchanged real-clock fast path and the surface stays absent.
-    ///
-    /// See `docs/design/testing-experience.md` pillar 3.
     pub fn enable_virtual_clock(&self) -> TestClock {
         self.env
             .vm_registries
@@ -2510,7 +2508,7 @@ impl Scheduler {
         }
     }
 
-    /// Record this VM's construction-time test capability tags (ADR 0036) on its
+    /// Record this VM's construction-time test capability tags on its
     /// registries, so introspection (`function_exported/3`, `is_builtin/3`)
     /// reports capability-gated BIFs as present only on a VM that enabled their
     /// tag. Call once at construction with the same set that built the BIF table.
@@ -2518,15 +2516,15 @@ impl Scheduler {
         self.env.vm_registries.set_test_capabilities(tags);
     }
 
-    /// Enable this VM's `dream_extensions` capability (ADR 0037).
+    /// Enable this VM's `dream_extensions` capability.
     ///
     /// Call this at VM construction. It sets the `dream_extensions` flag on the
-    /// VM's [`VmSettings`](dreamvm_resources::vm_settings::VmSettings) -- the
+    /// VM's [`VmSettings`](dreamvm_resources::vm_settings::VmSettings): the
     /// effect gate the extension BIF paths (e.g. the generic `aes_ofb` cipher
     /// alias) read to expose their BEAM-visible extras. A production/default VM
     /// never calls this, so its behaviour on pure-BEAM input matches the pinned
     /// OTP. This is the compatibility analogue of [`Self::enable_virtual_clock`]
-    /// for the test-veneer axis. See ADR 0037.
+    /// for the extension surface.
     pub fn enable_dream_extensions(&self) {
         self.env.vm_registries.settings.set_dream_extensions(true);
     }
@@ -3422,12 +3420,12 @@ impl Scheduler {
     /// `push_signal` on a target during a slot). This method exposes the same
     /// transition for integration tests that push signals directly via
     /// `process_table_mut().get_mut(pid).push_signal(...)` without an active
-    /// BIF slot -- INCLUDING the production drain's `TrapWaiting` arm: a
+    /// BIF slot, including the production drain's `TrapWaiting` arm: a
     /// trap-parked process with a fatal or direct exit is routed through
-    /// `interrupt_trap_with_exit_signal` (the A2 poll-once), exactly as the
-    /// in-slot drain routes it. Before that arm was mirrored here, this seam
-    /// silently no-oped for `TrapWaiting` targets -- a trap for test authors,
-    /// since `wake_eligible()` correctly refuses ordinary wakes for them.
+    /// `interrupt_trap_with_exit_signal`, exactly as the in-slot drain routes
+    /// it. Without that arm mirrored here, this call would silently no-op for
+    /// `TrapWaiting` targets, a trap for test authors, since `wake_eligible()`
+    /// correctly refuses ordinary wakes for them.
     ///
     /// No-op if the process is not parked, has no interrupting exit while
     /// trap-parked, or is not in the table.
@@ -3884,11 +3882,11 @@ mod tests {
     /// `Jump` costs 1, so each iteration burns 1+2+1+2+1 = 7 reductions.
     /// Because `SLOT_BUDGET` (4000 = 2^5 * 5^3) is not a multiple of 7, the
     /// final iteration of a slot charges a multi-cost op when fewer reductions
-    /// remain than the op spends, driving `fcalls` *negative* -- a
-    /// deterministic overshoot. Used to prove the R4 overshoot carry-forward
-    /// accounting (the per-process reduction tally must count the overshoot,
-    /// not clamp it at the budget). The loop never returns; the scheduler
-    /// preempts it at the reduction boundary.
+    /// remain than the op spends, driving `fcalls` *negative*, a deterministic
+    /// overshoot. It exercises the overshoot carry-forward accounting: the
+    /// per-process reduction tally must count the overshoot, not clamp it at
+    /// the budget. The loop never returns; the scheduler preempts it at the
+    /// reduction boundary.
     fn timestamp_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
         let os = atom_table.intern("os").unwrap();
         let timestamp_fn = atom_table.intern("timestamp").unwrap();
@@ -6019,8 +6017,8 @@ mod tests {
     /// `apply_dist_events` with `DistEvent::Unlink` (id != 0) pushes a
     /// `Signal::Unlink` onto the live target's signal queue and records a wakeup.
     ///
-    /// The UNLINK_ID_ACK reply is generated by the layer-8 `apply_events_to_table`
-    /// at chunk 2; the scheduler path silently omits the reply (chunk 4+).
+    /// The `UNLINK_ID_ACK` reply is generated by the host-runtime
+    /// `apply_events_to_table`; the scheduler path silently omits the reply.
     #[test]
     fn apply_unlink_live_target_pushes_signal() {
         use dreamvm_process::signal_queue::Signal;
@@ -6079,11 +6077,9 @@ mod tests {
 
     /// `apply_dist_events` with `DistEvent::NodeUp` delivers `{nodeup, Node}`
     /// to every process whose `monitor_nodes_count` is non-zero.
-    ///
-    /// Chunk-3b wiring: the node coordinator pushes `DistEvent::NodeUp` when a
-    /// peer joins; the scheduler delivers subscriber messages at slot entry via
-    /// `apply_nodeup_to_subscribers`. This is the T1 audit test for the new arm
-    /// (replaces the old `apply_node_up_down_are_noop` which asserted a no-op).
+    /// The node coordinator pushes `DistEvent::NodeUp` when a peer joins; the
+    /// scheduler delivers subscriber messages at slot entry via
+    /// `apply_nodeup_to_subscribers`.
     ///
     /// OTP: `net_kernel.erl::mark_nodeup_send`.
     #[test]
@@ -7471,10 +7467,9 @@ mod tests {
         );
     }
 
-    /// A `HostOp::Register` binds the name in the SCHEDULER's own name table so
-    /// `whereis_name` resolves it -- closing the disjoint-name-table gap that
-    /// motivated ADR 0015 (a host registering `file_server_2` must be visible
-    /// to a DREAM-local `gen_server:call(file_server_2, _)`).
+    /// A `HostOp::Register` binds the name in the scheduler's own name table so
+    /// `whereis_name` resolves it: a host registering `file_server_2` must be
+    /// visible to a DREAM-local `gen_server:call(file_server_2, _)`.
     #[test]
     fn host_op_register_binds_name_in_scheduler_table() {
         use dreamvm_node_substrate::HostOp;
@@ -7504,13 +7499,13 @@ mod tests {
         );
     }
 
-    /// P2 exit-to-peers (v0.8 A1): a `HostOp::TerminateLocal` carrying a
-    /// `Some({rust_panic, Msg})` reason exits the host pid ABNORMALLY, so a
-    /// linked trap_exit peer receives `{'EXIT', HostPid, {rust_panic, Msg}}` and
-    /// a monitoring peer receives `{'DOWN', Ref, process, HostPid, {rust_panic,
-    /// Msg}}`. This is the scheduler-side half of the panic-to-peers path (the
-    /// host-runtime watcher builds the op; here we prove the drain propagates
-    /// the reason to both link and monitor peers via `exit_process`).
+    /// A `HostOp::TerminateLocal` carrying a `Some({rust_panic, Msg})` reason
+    /// exits the host pid abnormally, so a linked trap_exit peer receives
+    /// `{'EXIT', HostPid, {rust_panic, Msg}}` and a monitoring peer receives
+    /// `{'DOWN', Ref, process, HostPid, {rust_panic, Msg}}`. This is the
+    /// scheduler-side half of the panic-to-peers path (the host-runtime watcher
+    /// builds the op; here we prove the drain propagates the reason to both link
+    /// and monitor peers via `exit_process`).
     #[test]
     fn host_op_terminate_with_reason_propagates_rust_panic_to_peers() {
         use dreamvm_node_substrate::HostOp;
@@ -7617,11 +7612,10 @@ mod tests {
         assert_rust_panic_reason(parts[4].view(), "monitor DOWN reason");
     }
 
-    /// A `HostOp::TerminateLocal` with `reason: None` exits the pid NORMALLY --
-    /// byte-identical to the pre-A1 behaviour: a non-trapping linked peer is
-    /// undisturbed (a `normal` link exit is silently absorbed). This guards the
-    /// orderly `terminate_local` teardown against an accidental abnormal-exit
-    /// regression.
+    /// A `HostOp::TerminateLocal` with `reason: None` exits the pid normally: a
+    /// non-trapping linked peer is undisturbed (a `normal` link exit is silently
+    /// absorbed). This guards the orderly `terminate_local` teardown against an
+    /// accidental abnormal-exit regression.
     #[test]
     fn host_op_terminate_without_reason_is_a_normal_exit() {
         use dreamvm_node_substrate::HostOp;
@@ -7860,14 +7854,13 @@ mod tests {
         );
     }
 
-    /// An installed supervised host (ADR 0015 host seam) has its `ProcessTable`
-    /// mailbox flushed through `handle_message` once per `run_one`.
+    /// An installed supervised host has its `ProcessTable` mailbox flushed
+    /// through `handle_message` once per `run_one`.
     ///
     /// This is the generic seam the `file_server_2` boot relies on: without the
     /// per-slot `drive_rust_hosts`, a `'$gen_call'` envelope a caller enqueued
-    /// into a host's mailbox would sit there forever. The concrete file host is
-    /// proven end-to-end in `crates/dreamvm/tests/file_server_2_boot_probe.rs`;
-    /// this asserts the scheduler-level wiring with a minimal recording host.
+    /// into a host's mailbox would sit there forever. This asserts the
+    /// scheduler-level wiring with a minimal recording host.
     #[test]
     fn installed_rust_host_mailbox_is_driven_each_slot() {
         use std::sync::Mutex;
@@ -7948,9 +7941,9 @@ mod tests {
     // R3 drive ledger: per-type timing + reduction attribution
     // -----------------------------------------------------------------------
 
-    /// A driven native host accumulates nonzero reductions AND wall time in the
-    /// R3 drive ledger, attributed to its concrete `RustProcess` type. One
-    /// reduction is charged per mailbox message dispatched, so N sends => N
+    /// A driven native host accumulates nonzero reductions and wall time in the
+    /// drive ledger, attributed to its concrete `RustProcess` type. One
+    /// reduction is charged per mailbox message dispatched, so N sends means N
     /// reductions under that type's key.
     #[test]
     fn drive_ledger_attributes_reductions_and_time_to_host_type() {
@@ -8103,9 +8096,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Pushing a dist event and calling `notify_one` wakes a concurrent
-    /// `notified()` awaiter within 100 ms -- the idle-sleep latency after
-    /// chunk 5 (was 50 ms worst case in the 50 ms polling loop, now
-    /// effectively zero for any dist push).
+    /// `notified()` awaiter within 100 ms. With the notify wired in, the
+    /// idle-sleep latency for a dist push is effectively zero rather than the
+    /// safety-net timeout.
     ///
     /// The test mirrors the daemon's idle-select arm: `dist_inbox_notify()`
     /// returns an `Arc<tokio::sync::Notify>`; the caller pushes events

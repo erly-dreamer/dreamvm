@@ -8,8 +8,8 @@
 //! The supported directives follow `init.erl::eval_script`:
 //!
 //! - `primLoad(mods)` -> `code:ensure_loaded/1` per module (intercepts into
-//!   [`Scheduler::ensure_module_loaded`], reading + parsing + lowering the
-//!   `.beam` off the runtime code path per ADR 0010).
+//!   [`Scheduler::ensure_module_loaded`], reading, parsing, and lowering the
+//!   `.beam` off the runtime code path).
 //! - `kernelProcess(name, mfa)` -> apply the start MFA and accept `{ok, Pid}`,
 //!   `{ok, Pid, _}`, a bare pid, or `ignore`, as
 //!   `init.erl::start_in_kernel/5` does. The started MFA owns registration.
@@ -17,10 +17,9 @@
 //!   `init.erl::eval_script` semantics.
 //!
 //! Once the script has started OTP's `application_controller` and the
-//! kernel/stdlib supervision tree, every
-//! subsequent `application:start/1` is an ordinary interpreted call. DREAM
-//! hosts those modules rather than reimplementing their controller behavior
-//! (ADR 0012).
+//! kernel/stdlib supervision tree, every subsequent `application:start/1` is an
+//! ordinary interpreted call. DREAM hosts those modules rather than
+//! reimplementing their controller behavior.
 //!
 //! Typed [`BootExecError`] variants are extracted from the driver's exit
 //! reason. Recognized BEAM failures retain detached, inspectable terms;

@@ -1,7 +1,6 @@
 //! Module-level helper functions for the scheduler run loop.
 //!
-//! These helpers support slot execution without owning scheduler state. See
-//! `docs/design/sched-decomposition.md` for the crate's ownership layout.
+//! These helpers support slot execution without owning scheduler state.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
@@ -560,7 +559,7 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
 ///     `{nodeup, Node, #{node_type => visible}}` and `monitor_nodes(true,
 ///     #{})` gets the empty `{nodeup, Node, #{}}`.
 ///
-/// The map shape is load-bearing: `global.erl:1433` matches
+/// The map shape matters: `global.erl:1433` matches
 /// `{nodeup, Node, #{connection_id := CId}}`, so without the `connection_id`
 /// key the cross-node `global` name registry never converges. The
 /// `connection_id` value is the node coordinator's per-peer id; `None`
@@ -1056,18 +1055,18 @@ pub(super) fn apply_nodedown_subscriber_messages(
 }
 
 /// Forward a dist node-up/down event into the `net_kernel` host's mailbox as a
-/// substrate-event sentinel (ADR 0015 C11).
+/// substrate-event sentinel.
 ///
-/// This is the C11 seam delta: the net_kernel host (a `NodeSubstrate` host,
-/// `dreamvm-host-runtime`) consumes the inbound `SubstrateEvent::NodeUp` /
-/// `NodeDown` surface. DREAM's dist layer detects node up/down at the
-/// connection / handshake / disconnect path and surfaces it as a
-/// `DistEvent::NodeUp` / `NodeDown`; the scheduler's slot-boundary drain already
-/// fans `{nodeup, Node}` / `{nodedown, Node}` to the EMULATOR `monitor_nodes`
-/// subscribers (the authoritative path, untouched). This forwards the SAME event
-/// the OTHER direction: into the registered `net_kernel` process's mailbox as a
-/// `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel, so the host
-/// lifts it to a `SubstrateEvent` and serves its own substrate-side subscribers.
+/// The net_kernel host (a `NodeSubstrate` host, `dreamvm-host-runtime`) consumes
+/// the inbound `SubstrateEvent::NodeUp` / `NodeDown` surface. DREAM's dist layer
+/// detects node up/down at the connection / handshake / disconnect path and
+/// surfaces it as a `DistEvent::NodeUp` / `NodeDown`; the scheduler's
+/// slot-boundary drain already fans `{nodeup, Node}` / `{nodedown, Node}` to the
+/// emulator `monitor_nodes` subscribers (the authoritative path, untouched).
+/// This forwards the same event the other direction: into the registered
+/// `net_kernel` process's mailbox as a `{'$nodeup', Node}` /
+/// `{'$nodedown', Node, Reason}` sentinel, so the host lifts it to a
+/// `SubstrateEvent` and serves its own substrate-side subscribers.
 ///
 /// The sentinel tags are the shared contract on the seam crate
 /// (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` /

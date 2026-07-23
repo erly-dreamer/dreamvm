@@ -267,8 +267,8 @@ pub struct Environment {
     ///   `first`, `next`) acquire a read lock; per-table data is protected
     ///   by the per-`Table` `Arc<RwLock<Table>>` layer inside `EtsRegistry`.
     ///
-    /// Lock ordering (per `docs/design/scheduler-environment-decomposition.md`):
-    ///   controllers → **ets_registry** → code_server → code_path → modules
+    /// Lock ordering:
+    ///   controllers -> **ets_registry** -> code_server -> code_path -> modules
     ///
     /// No lock is held across an ETS BIF dispatch call or across a fold
     /// snapshot; the read guard is dropped before re-entering the interpreter

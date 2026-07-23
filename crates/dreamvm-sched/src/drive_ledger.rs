@@ -2,29 +2,24 @@
 //! pass.
 //!
 //! `drive_rust_hosts` (`run_loop/drain.rs`) flushes every installed supervised
-//! host's mailbox once per slot. Before this ledger the pass had no timing and
+//! host's mailbox once per slot. Without this ledger the pass had no timing and
 //! no reduction accounting: native work was invisible to both the scheduler's
-//! fairness accounting and the observability tier. The ledger buys two things
-//! the v0.8 interop layer assumes:
+//! fairness accounting and the observability tier. The ledger provides two
+//! things the interop layer relies on:
 //!
-//! - **Attribution.** The future watchdog names a native TYPE, not just a pid,
-//!   when a native process monopolizes a scheduler
-//!   (`docs/rust-interop/08-observability.md`). That needs the drive pass to
-//!   know, per driven host, which native process type it is driving and to
-//!   accumulate work PER TYPE. `DriveRustProcess::type_name` recovers the type
-//!   key (erased by the `Box<dyn DriveRustProcess>` boxing); this ledger sums
-//!   time + reductions under it.
+//! - **Attribution.** When a native process monopolizes a scheduler, the future
+//!   watchdog names a native type, not just a pid.
+//!   `DriveRustProcess::type_name` recovers the type key (erased by the
+//!   `Box<dyn DriveRustProcess>` boxing); this ledger sums time and reductions
+//!   under it.
 //! - **In-slot yield.** Charging native work reductions (one per dispatched
-//!   mailbox message -- the native analog of an interpreter reduction) is the
-//!   raw material for a later in-slot yield decision. R3 only ACCUMULATES;
-//!   this increment is behavior-neutral (no scheduling decision reads the
-//!   ledger yet).
+//!   mailbox message, the native analog of an interpreter reduction) is the raw
+//!   material for a later in-slot yield decision. This ledger only accumulates;
+//!   no scheduling decision reads it yet.
 //!
 //! The ledger is per-scheduler (like `msacc_acc`): "which native type ran on
-//! MY slot" is a per-scheduler fact. It is a diagnostic seam, read through
-//! [`Scheduler::drive_ledger`](crate::Scheduler::drive_ledger); the public
-//! `dreamvm:native_info` surfaces that project it are increment E3, not this
-//! one.
+//! this scheduler's slot" is a per-scheduler fact. It is a diagnostic seam, read
+//! through [`Scheduler::drive_ledger`](crate::Scheduler::drive_ledger).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -45,20 +40,20 @@ pub struct DriveAttribution {
 }
 
 /// Per-scheduler timing + reduction attribution for the native-process drive
-/// pass (substrate delta R3).
+/// pass.
 ///
 /// Empty on any scheduler that installs no host, so the whole ledger is inert
-/// (never touched) on the byte-identical N=1 no-host path -- `drive_rust_hosts`
+/// (never touched) on the byte-identical N=1 no-host path: `drive_rust_hosts`
 /// early-returns before reaching it.
 #[derive(Debug, Default)]
 pub struct DriveLedger {
     /// Per-type attribution, keyed by the driven `RustProcess` type's
     /// `std::any::type_name` (a stable `&'static str`).
     by_type: HashMap<&'static str, DriveAttribution>,
-    /// Total wall spent in the drive pass across all passes -- the `Instant`
-    /// pair around the whole loop. Includes per-host `drive` time PLUS the
+    /// Total wall spent in the drive pass across all passes: the `Instant`
+    /// pair around the whole loop. Includes per-host `drive` time plus the
     /// loop's own overhead (reap, dispatch), so it is `>=` the sum of per-type
-    /// `wall` and is the honest "time this scheduler spent driving natives".
+    /// `wall` and represents the time this scheduler spent driving natives.
     total_wall: Duration,
     /// Drive passes that did real work (had at least one installed host). A
     /// pass that early-returns on an empty host set is NOT counted.

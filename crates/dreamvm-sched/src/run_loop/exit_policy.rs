@@ -1,7 +1,4 @@
 //! Application-exit policy: process exit cleanup and node teardown.
-//!
-//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
-//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
 
 use dreamvm_process::{ExitReason, ProcessStatus, RegName};
 use dreamvm_term::{ReprView, Term};
@@ -16,18 +13,18 @@ impl Scheduler {
     /// OTP analogue: `erts_do_exit_process` releases every port/driver/socket
     /// the dying process owns. DREAM mirrors that:
     ///
-    /// - **Ports** (post-mortem #4): `PortTable::close_ports_for_owner` closes
-    ///   each port where `port->connected == pid`.
-    /// - **Sockets/listeners** (task #63): `close_owned_sockets_for_owner`
-    ///   (inet + ssl) closes the fd, removes the resource-table entry, and
-    ///   deregisters active-mode delivery for every socket/listener whose
-    ///   recorded owner is `pid`. Without this a process that crashes holding a
-    ///   socket leaks the fd forever -- the resource table holds a `Resource<T>`
-    ///   clone that keeps the GC's last-reference drop hook from ever collecting
-    ///   it. A socket handed off via `controlling_process/2` is attributed to
-    ///   the new owner, so this does not tear down a live connection.
-    /// - **Trap** (K1): cancel any blocking-I/O BIF trap this process parked on.
-    ///   A process exits while parked on a trap only via a signal (an exit/kill
+    /// - **Ports:** `PortTable::close_ports_for_owner` closes each port where
+    ///   `port->connected == pid`.
+    /// - **Sockets/listeners:** `close_owned_sockets_for_owner` (inet + ssl)
+    ///   closes the fd, removes the resource-table entry, and deregisters
+    ///   active-mode delivery for every socket/listener whose recorded owner is
+    ///   `pid`. Without this a process that crashes holding a socket leaks the
+    ///   fd forever: the resource table holds a `Resource<T>` clone that keeps
+    ///   the GC's last-reference drop hook from ever collecting it. A socket
+    ///   handed off via `controlling_process/2` is attributed to the new owner,
+    ///   so this does not tear down a live connection.
+    /// - **Trap:** cancel any blocking-I/O BIF trap this process parked on. A
+    ///   process exits while parked on a trap only via a signal (an exit/kill
     ///   arriving while it waited on `accept`/`recv`); dropping the trap entry
     ///   means a late-completing driver task pushes its result onto a channel
     ///   nobody reads (harmless) rather than the scheduler later trying to
@@ -108,8 +105,7 @@ impl Scheduler {
     /// Without this call, a supervisor that creates a named ETS table during
     /// `init/1` and later dies (e.g. max_restarts exceeded) leaves the table
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
-    /// then raises `:badarg` and the cascade repeats. Phoenix.Tracker is the
-    /// load-bearing case at v0.5.
+    /// then raises `:badarg` and the cascade repeats.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
         // handle_owner_exit mutates the directory: write lock.
         let transfers = self
