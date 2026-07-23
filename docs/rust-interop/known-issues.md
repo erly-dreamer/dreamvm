@@ -1,4 +1,8 @@
+<!-- Maintainer-only internal record. Not part of the public learning path. -->
+
 # Rust interop issue register
+
+Maintainer-only internal record. Not part of the public learning path.
 
 This is the maintainer register for confirmed Rust interoperability defects,
 missing runtime mechanisms, and sharp edges. User-visible deployment limits are

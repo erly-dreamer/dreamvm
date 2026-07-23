@@ -1,4 +1,8 @@
+<!-- Maintainer-only internal record. Not part of the public learning path. -->
+
 # Public API contract review, 2026-07
+
+Maintainer-only internal record. Not part of the public learning path.
 
 A pre-1.0 whole-surface read of `dreamvm-native`: where the contracts did not
 compose, what was fixed outright, and the decisions that remain open. The

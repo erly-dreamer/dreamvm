@@ -1,4 +1,8 @@
+<!-- Maintainer-only internal record. Not part of the public learning path. -->
+
 # Rustler shim: roadmap for the remaining surface
+
+Maintainer-only internal record. Not part of the public learning path.
 
 This maintainer document maps the Rustler compatibility surface against what
 the `rustler`-named source shim actually delivers. It is the authoritative
