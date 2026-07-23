@@ -52,7 +52,7 @@ Layer + integrity gates (wired into `just gate`):
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
   the recorded hash; flag orphan provenance records.
 - `check-trace-oracle` -- OTP-free provenance check for the observability
-  O7 trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
+  trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
   the committed `[provenance].otp_version` matches the `mise.toml` pin,
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
   `events` block is empty. Mirrors `check-fixture-provenance`.
@@ -108,7 +108,7 @@ Oracle generation + verification (ADR 0008):
     reconstruct the call. Closing it needs the same interp-driven harness
     the lists `ho_only` entries also wait on.
 - `gen-trace-oracle` -- the systematized ADR-0008 trace differential
-  (observability O7). Runs a curated, extensible scenario set (call /
+  (observability). Runs a curated, extensible scenario set (call /
   return_trace / message / procs / the three timestamp variants /
   dbg-smoke) under the pinned OTP via an embedded escript, captures the
   exact tracer-message sequence, normalizes it (pids/refs ->
@@ -128,7 +128,7 @@ Oracle generation + verification (ADR 0008):
 - `gen-all-oracles` -- run every oracle command and aggregate
   pass/fail into one report. Verification-only: it never mutates a
   committed oracle (the asn1 entry runs in verify mode), so it leaves
-  the worktree clean. Useful for pre-tag verification (Z4) and CI.
+  the worktree clean. Useful for pre-tag verification and CI.
 
 Fixture management:
 
