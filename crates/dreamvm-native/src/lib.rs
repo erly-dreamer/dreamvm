@@ -178,6 +178,7 @@
 //! `experimental`; both may change before 1.0.
 //!
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]
 compile_error!("enable either the `native-processes` feature or the additive `beam` feature");
