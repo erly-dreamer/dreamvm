@@ -6,7 +6,7 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 Provides the three BIF entry points that OTP's `asn1rt_nif.so` NIF normally
 supplies. DER (Distinguished Encoding Rules) is used throughout TLS certificate
-handling, key storage, and the `:ssl` API surface that `dreamvm-bif-ssl` (C2)
+handling, key storage, and the `:ssl` API surface that `dreamvm-bif-ssl`
 builds on.
 
 The NIF surface (all three functions are in the `asn1rt_nif` Erlang module):
@@ -83,7 +83,7 @@ ASN.1 compiler-generated Erlang modules when encoding.
 - **BigInt decode for ASN.1 INTEGER.** The BIF layer returns INTEGER
   value bytes as `Repr::Binary` (matching OTP exactly). Higher-level OTP
   code converts the binary to a bignum via `erlang:binary_to_integer/2`.
-  Engineering reason: `Repr::BigInt` (P2) is available; the BIF's contract
+  Engineering reason: `Repr::BigInt` is available; the BIF's contract
   is to reproduce OTP's TLV term shape, not to interpret INTEGER semantics.
   A future chunk can add INTEGER -> bignum conversion at the OTP module
   level if needed.
@@ -93,7 +93,7 @@ ASN.1 compiler-generated Erlang modules when encoding.
 ### Out of domain
 
 - Public key cryptography operations (RSA sign/verify, EC operations).
-  Those live in `dreamvm-bif-crypto` (A2) or `dreamvm-bif-ssl` (C2).
+  Those live in `dreamvm-bif-crypto` or `dreamvm-bif-ssl`.
 - PEM parsing. Handled by pure-Erlang OTP stdlib code; DREAM runs that
   Erlang code natively.
 
