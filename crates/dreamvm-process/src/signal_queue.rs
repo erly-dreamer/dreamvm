@@ -12,10 +12,9 @@
 //! decision helpers in this module classify fatal and observable exits without
 //! owning a second queue.
 //!
-//! Signal shapes and conversion rules follow
-//! `erts/emulator/beam/erl_proc_sig_queue.{h,c}`. Distributed producers route
-//! the same typed values through scheduler and process-table seams; the network
-//! transport remains above this crate.
+//! Signal shapes and conversion rules follow OTP's `erl_proc_sig_queue`.
+//! Distributed producers route the same typed values through scheduler and
+//! process-table seams; the network transport remains above this crate.
 
 use dreamvm_term::{AtomIndex, Pid, Port, Ref, Term};
 use erly_symbols::Ref as ErlRef;
@@ -65,18 +64,18 @@ impl MonitorObject {
 /// executable variants here prevents an unknown request from reaching the
 /// target and being mistaken for completed work.
 ///
-/// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
-/// request tuple shapes from `erts/preloaded/src/erts_internal.erl`.
+/// OTP: `erts_proc_sig_send_rpc_request`; request tuple shapes from
+/// `erts_internal.erl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemTaskKind {
-    /// `{garbage_collect, RequestId, Type}` -- collect the target process.
+    /// `{garbage_collect, RequestId, Type}`: collect the target process.
     GarbageCollect {
         /// Whether OTP requested a minor collection hint or a full sweep.
         mode: crate::GcRequest,
     },
 
-    /// `{check_process_code, RequestId, Module}` -- check whether the
-    /// target process has stack frames in the old-code version of `Module`.
+    /// `{check_process_code, RequestId, Module}`: check whether the target
+    /// process has stack frames in the old-code version of `Module`.
     CheckProcessCode {
         /// The module whose old generation the target is scanned against.
         module: dreamvm_term::AtomIndex,
@@ -109,19 +108,17 @@ pub enum Signal {
     /// a `kill` from `exit/2` (`op == EXIT`) bypasses `trap_exit` and is
     /// rewritten to reason `killed`; a `kill` arriving via link propagation
     /// (`op == EXIT_LINKED`) is a trappable abnormal exit whose reason stays
-    /// `kill` (`erl_proc_sig_queue.c:4738`, `:4767`).
+    /// `kill`.
     ///
-    /// `normal_kills` mirrors the `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag
-    /// (`erl_proc_sig_queue.h:61`). It is set only by the `exit/2` self-exit
-    /// quirk: a process sending an exit signal with reason `normal` to itself
-    /// while not trapping exits terminates with reason `normal`
-    /// (`bif.c` `send_exit_signal_bif`, the `exit2_suicide` argument). Every
-    /// other producer (link propagation, `exit/2` to another process) leaves
-    /// it `false`, so a normal exit is silently consumed by a non-trapping
-    /// target.
+    /// `normal_kills` mirrors the `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag. It
+    /// is set only by the `exit/2` self-exit quirk: a process sending an exit
+    /// signal with reason `normal` to itself while not trapping exits terminates
+    /// with reason `normal` (the `exit2_suicide` argument of
+    /// `send_exit_signal_bif`). Every other producer (link propagation, `exit/2`
+    /// to another process) leaves it `false`, so a normal exit is silently
+    /// consumed by a non-trapping target.
     ///
-    /// OTP: `erl_proc_sig_queue.h:176` -- `ERTS_SIG_Q_OP_EXIT` (0) and
-    /// `ERTS_SIG_Q_OP_EXIT_LINKED` (1).
+    /// OTP: `ERTS_SIG_Q_OP_EXIT` (0) and `ERTS_SIG_Q_OP_EXIT_LINKED` (1).
     Exit {
         /// The PID that sent or originated the exit signal.
         from: Pid,
@@ -138,8 +135,8 @@ pub enum Signal {
         /// `None` for all local exits and non-TT dist exits. When the process
         /// traps exits and the signal is converted to a `{'EXIT', From, Reason}`
         /// message, this token is attached to the message envelope via
-        /// `push_with_token` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
-        /// `DOP_EXIT_TT` (dist.c:2764-2802; erl_proc_sig_queue.c:4742-4754).
+        /// `push_with_token`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
+        /// `DOP_EXIT_TT`.
         trace_token: Option<SeqTraceToken>,
         /// EEP-76 priority delivery flag. `true` only for a `[priority]` exit
         /// routed through an active *priority alias*
@@ -151,10 +148,9 @@ pub enum Signal {
         /// `false` for every ordinary exit source: a plain-pid `exit/2` (the
         /// receiver never reads `X_PRIO` for a bare `ERTS_SIG_Q_OP_EXIT`), a
         /// direct kill, and link propagation (a link-exit's priority is derived
-        /// at the receiver from its own `priority_links` -- see the
-        /// `link_exit` drain path -- not carried on the signal). OTP reads the
-        /// prio bit only in the alias-exit and link-exit branches
-        /// (`erl_proc_sig_queue.c:4670` / `:4711`); this field mirrors the
+        /// at the receiver from its own `priority_links`, see the `link_exit`
+        /// drain path, not carried on the signal). OTP reads the prio bit only
+        /// in the alias-exit and link-exit branches; this field mirrors the
         /// alias-exit leg, which the sender can resolve locally because the
         /// alias's priority-ness lives in the shared alias registry.
         priority: bool,
@@ -184,7 +180,7 @@ pub enum Signal {
     /// mailbox delivery for its local-name fast path; distributed name monitors
     /// use this explicit object.
     ///
-    /// OTP: `erl_proc_sig_queue.h:178` -- `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
+    /// OTP: `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
     Down {
         /// The monitor reference originally issued by `monitor/2`.
         ref_id: ErlRef,
@@ -198,7 +194,7 @@ pub enum Signal {
     ///
     /// When drained, the receiver records the monitor in `monitors_in`.
     ///
-    /// OTP: `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR` (3).
+    /// OTP: `ERTS_SIG_Q_OP_MONITOR` (3).
     Monitor {
         /// The monitor reference issued by the observer.
         ref_id: ErlRef,
@@ -216,11 +212,11 @@ pub enum Signal {
     /// This is the queued form of the cross-scheduler demonitor: the same-
     /// scheduler path mutates `monitors_in` directly under `&mut`, but a
     /// demonitor of a process homed on a *sibling* scheduler must ride the
-    /// receiver's `Inbox` (ADR 0022 decoupled delivery) so it stays in per-sender
-    /// arrival order behind the matching `Signal::Monitor` -- a split transport
-    /// could apply the demonitor before the monitor and strand a live entry.
+    /// receiver's `Inbox` (decoupled delivery) so it stays in per-sender arrival
+    /// order behind the matching `Signal::Monitor`; a split transport could
+    /// apply the demonitor before the monitor and strand a live entry.
     ///
-    /// OTP: `erl_proc_sig_queue.h` `ERTS_SIG_Q_OP_DEMONITOR`.
+    /// OTP: `ERTS_SIG_Q_OP_DEMONITOR`.
     Demonitor {
         /// The monitor reference being cancelled.
         ref_id: ErlRef,
@@ -230,7 +226,7 @@ pub enum Signal {
     ///
     /// When drained, the receiver inserts `from` into its `links` set.
     ///
-    /// OTP: `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK` (5).
+    /// OTP: `ERTS_SIG_Q_OP_LINK` (5).
     Link {
         /// The PID of the process requesting the link.
         from: Pid,
@@ -246,8 +242,7 @@ pub enum Signal {
     /// the initiator can correlate the ack with the pending `links_unlinking`
     /// entry and remove the target from its own link set.
     ///
-    /// OTP: `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK` (6).
-    /// `erts_proc_sig_send_unlink` in `erl_proc_sig_queue.c:2629`.
+    /// OTP: `ERTS_SIG_Q_OP_UNLINK` (6), sent by `erts_proc_sig_send_unlink`.
     Unlink {
         /// The PID of the process requesting the unlink.
         from: Pid,
@@ -262,8 +257,8 @@ pub enum Signal {
     /// `links_unlinking` entry. The ack arriving after the link was already
     /// removed (e.g. a concurrent exit) is silently ignored.
     ///
-    /// OTP: `erl_proc_sig_queue.h:193` -- `ERTS_SIG_Q_OP_UNLINK_ACK` (17).
-    /// `erts_proc_sig_send_unlink_ack` in `erl_proc_sig_queue.c:2673`.
+    /// OTP: `ERTS_SIG_Q_OP_UNLINK_ACK` (17), sent by
+    /// `erts_proc_sig_send_unlink_ack`.
     UnlinkAck {
         /// The PID of the process that was asked to unlink (the target).
         /// This is the process that sent the ack back to the initiator.
@@ -289,8 +284,8 @@ pub enum Signal {
     /// tasks that must run against the target's own state. The reply is sent
     /// only after the requested work has completed.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
-    /// `erts/preloaded/src/erts_internal.erl` `request_system_task/3,4`.
+    /// OTP: `erts_proc_sig_send_rpc_request` and the `request_system_task/3,4`
+    /// entry point in `erts_internal`.
     SystemTask {
         /// The request identifier (an opaque term, usually a `Ref`).
         request_id: Term,
@@ -304,7 +299,7 @@ pub enum Signal {
     /// `[alias|Ref]` reply target). The RECEIVER-SIDE half of DREAM's
     /// alias-message model: the alias-active decision is deferred to the
     /// owner's signal-queue conversion, in arrival order, exactly as OTP's
-    /// `handle_altact_msg` (`erl_proc_sig_queue.c:6012-6046`) does.
+    /// `handle_altact_msg` does.
     ///
     /// # Why this is a signal, not a committed mailbox message
     ///
@@ -330,9 +325,9 @@ pub enum Signal {
     ///   signal's arrival slot (OTP `convert_to_msg`, `*next_sig = msg`);
     /// - alias deactivated (a DOWN drained first) -> drop the message.
     ///
-    /// OTP: `erl_proc_sig_queue.c:6012` `handle_altact_msg` -- the alias state is
-    /// read from the receiver's own monitor tree at signal processing, and an
-    /// inactive alias drops the message (`remove_nm_sig` + `erts_cleanup_messages`).
+    /// OTP: `handle_altact_msg`. The alias state is read from the receiver's
+    /// own monitor tree at signal processing, and an inactive alias drops the
+    /// message (`remove_nm_sig` + `erts_cleanup_messages`).
     AliasMsg {
         /// The alias reference the message was sent to. Re-checked against the
         /// node-global alias table at drain to decide convert-or-drop.
@@ -444,11 +439,11 @@ impl Signal {
 /// *terminate* the owner, given its `trap_exit` flag.
 ///
 /// The shared decision table behind [`crate::inbox::Inbox::pending_fatal_exit`],
-/// which drives `is_process_alive/1`'s observed-liveness discipline
-/// (`erts/emulator/beam/erl_bif_info.c:4078`): when the inspected process has
-/// signals enqueued, OTP routes the alive-request *through* the signal queue so
-/// any earlier exit signal is processed first; if that exit kills the process,
-/// the alive-request observes a dead process and the BIF answers `false`. We
+/// which drives `is_process_alive/1`'s observed-liveness discipline: when the
+/// inspected process has signals enqueued, OTP routes the alive-request
+/// *through* the signal queue so any earlier exit signal is processed first;
+/// if that exit kills the process, the alive-request observes a dead process
+/// and the BIF answers `false`. We
 /// pre-compute that outcome here. Only the FIRST exit in drain order matters: a
 /// fatal one kills the process before any later signal is reached; a non-fatal
 /// exit (trapped, or a silently-consumed normal) is drained without dying, so
@@ -632,9 +627,8 @@ pub(crate) fn is_high_priority(signal: &Signal) -> bool {
 /// Build a `{'DOWN', Ref, process, Pid, Reason}` `Term` from the components
 /// carried in a `Signal::Down`.
 ///
-/// OTP: `erl_proc_sig_queue.c:1767`:
-/// `s_message = TUPLE5(hp, am_DOWN, s_ref, from_type, s_from, s_reason);`
-/// where `from_type = am_process`.
+/// OTP builds the DOWN message as `TUPLE5(hp, am_DOWN, s_ref, from_type,
+/// s_from, s_reason)` where `from_type = am_process`.
 ///
 /// Called by the interpreter's signal-drain loop when it converts a
 /// `Signal::Down` into a mailbox message.
@@ -652,13 +646,12 @@ pub fn down_message(
 ///
 /// The general form behind [`down_message`] (which passes the monitored pid as
 /// the object). A name-target monitor passes `{Name, node()}` as `object` so
-/// the DOWN names the registered name rather than the resolved pid (ADR 0015
-/// C10 / C5 GAP 2). Use [`name_node_object`] to build the `{Name, node()}`
-/// tuple.
+/// the DOWN names the registered name rather than the resolved pid. Use
+/// [`name_node_object`] to build the `{Name, node()}` tuple.
 ///
-/// OTP: `erl_proc_sig_queue.c:1767` `TUPLE5(am_DOWN, s_ref, am_process, object,
-/// s_reason)` -- `object` is the pid for a pid-target monitor or `{Name, Node}`
-/// for a name-target one.
+/// OTP builds `TUPLE5(am_DOWN, s_ref, am_process, object, s_reason)`:
+/// `object` is the pid for a pid-target monitor or `{Name, Node}` for a
+/// name-target one.
 pub fn down_message_with_object(
     ref_id: &ErlRef,
     object: Term,
@@ -703,7 +696,7 @@ pub fn down_message_with_object_tagged(
 }
 
 /// Build the `{Name, node()}` 2-tuple a name-target monitor's DOWN carries as
-/// its `Object` (ADR 0015 C10 / C5 GAP 2).
+/// its `Object`.
 ///
 /// `name` is the registered name atom (already interned, as an `AtomIndex`);
 /// `node` is the live node name atom. OTP delivers this exact 2-tuple as the

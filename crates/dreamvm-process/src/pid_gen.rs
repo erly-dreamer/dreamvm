@@ -5,12 +5,11 @@
 //! so a pid from an earlier node incarnation is not mistaken for a live local
 //! process.
 //!
-//! OTP citation: the internal pid number is 28 bits -- `_PID_NUM_SIZE` is `28`
-//! (`erl_term.h:646`) and `ERTS_MAX_INTERNAL_PID_NUMBER` is
-//! `(1 << _PID_NUM_SIZE) - 1` (`erl_node_container_utils.h:182`).
-//! `erl_process.c` -- `create_process` increments the per-node pid counter and
-//! wraps after exceeding the limit. DREAM uses a 28-bit `id` counter matching
-//! both the internal layout and `NEW_PID_EXT`'s `id` field range.
+//! OTP reference: the internal pid number field is 28 bits wide
+//! (`_PID_NUM_SIZE`), and `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`.
+//! `create_process` increments the per-node pid counter and wraps after
+//! exceeding the limit. DREAM uses a 28-bit `id` counter matching both the
+//! internal layout and the `NEW_PID_EXT` wire-format `id` field range.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -19,10 +18,9 @@ use erly_symbols::{Atom, Pid as ErlPid};
 /// Maximum pid id value before the counter wraps. BEAM's `NEW_PID_EXT` carries
 /// a 28-bit id field; we cap there to stay compatible with the wire format.
 ///
-/// OTP: the internal pid number field is 28 bits (`_PID_NUM_SIZE`,
-/// `erl_term.h:646`); `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`
-/// (`erl_node_container_utils.h:182`). `NEW_PID_EXT` (tag 88) carries the same
-/// 28-bit id on the wire.
+/// OTP: the internal pid number field is 28 bits (`_PID_NUM_SIZE`), and
+/// `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`. `NEW_PID_EXT` (tag 88)
+/// carries the same 28-bit id on the wire.
 const PID_ID_MAX: u32 = (1 << 28) - 1;
 
 /// Pack `(id, serial)` into the generator's counter word: `serial` high, `id`
@@ -48,19 +46,19 @@ const fn unpack_state(state: u64) -> (u32, u32) {
 /// PIDs are unique within a single node lifetime. The generator does NOT
 /// recycle `(id, serial)` pairs, so a PID is never reused during the node's
 /// uptime. After serial overflow (2^32 wraparounds of the 28-bit id space)
-/// the generator silently wraps -- this edge case does not arise in practice
+/// the generator silently wraps; this edge case does not arise in practice
 /// for processes that live shorter than years.
 ///
 /// # Node incarnation (creation)
 ///
-/// Each minted pid carries the running node's CREATION -- the incarnation
-/// value OTP keeps in `erts_this_node->creation` (`erl_node_tables.c`). A
-/// non-distributed node has creation `0` (matching `nonode@nohost`'s
-/// `am_Noname` / creation `0`); `setnode/2` adopts the EPMD-assigned value.
-/// The creation participates in pid IDENTITY: OTP resolves an incoming pid
-/// against the node table by `(sysname, creation)`, so a pid bearing this
-/// node's name but a DIFFERENT creation is a stale pid from a prior
-/// incarnation and is NOT local. The generator carries the live creation so
+/// Each minted pid carries the running node's CREATION, the incarnation
+/// value OTP keeps in `erts_this_node->creation`. A non-distributed node has
+/// creation `0` (matching `nonode@nohost`'s `am_Noname` / creation `0`);
+/// `setnode/2` adopts the EPMD-assigned value. The creation participates in
+/// pid IDENTITY: OTP resolves an incoming pid against the node table by
+/// `(sysname, creation)`, so a pid bearing this node's name but a DIFFERENT
+/// creation is a stale pid from a prior incarnation and is NOT local. The
+/// generator carries the live creation so
 /// [`is_local`](Self::is_local) can make that distinction.
 pub struct PidGenerator {
     /// The `(id, serial)` counter packed into a single word: `serial` in the
@@ -138,10 +136,10 @@ impl PidGenerator {
     }
 
     /// Adopt the node's live creation (incarnation), as `setnode/2` does in
-    /// OTP (`erts_set_this_node`, `dist.c:5036`). Called when distribution
-    /// starts and the EPMD-assigned creation becomes known; from that point
-    /// every minted pid carries it, and [`Self::is_local`] rejects pids from a
-    /// prior incarnation. Idempotent and safe to call on the shared `Arc`.
+    /// OTP (`erts_set_this_node`). Called when distribution starts and the
+    /// EPMD-assigned creation becomes known; from that point every minted pid
+    /// carries it, and [`Self::is_local`] rejects pids from a prior
+    /// incarnation. Idempotent and safe to call on the shared `Arc`.
     pub fn set_creation(&self, creation: u32) {
         self.creation.store(creation, Ordering::Relaxed);
     }
@@ -149,10 +147,10 @@ impl PidGenerator {
     /// Classify a pid as local to THIS node incarnation.
     ///
     /// A pid is local iff its node name AND its creation both match this
-    /// generator's -- OTP's identity rule (`is_internal_pid` resolves against
-    /// `erts_this_node`, which is keyed on `(sysname, creation)`,
-    /// `erl_node_tables.c`). A pid bearing this node's name but a DIFFERENT
-    /// creation is a stale pid from a prior incarnation and is NOT local.
+    /// generator's, by OTP's identity rule (`is_internal_pid` resolves against
+    /// `erts_this_node`, which is keyed on `(sysname, creation)`). A pid
+    /// bearing this node's name but a DIFFERENT creation is a stale pid from a
+    /// prior incarnation and is NOT local.
     pub fn is_local(&self, pid: &ErlPid) -> bool {
         pid.node() == &self.node && pid.creation() == self.creation()
     }
@@ -165,7 +163,7 @@ impl PidGenerator {
     /// `id_wrap_max`), and installs the successor. Only the caller that wins the
     /// CAS emits the pair it read; losers retry with the fresh value. Because the
     /// read-and-advance is indivisible, no two callers can ever observe or emit
-    /// the same `(id, serial)` -- including across the wrap boundary, where a
+    /// the same `(id, serial)`, including across the wrap boundary, where a
     /// split "reset id, then bump serial" would otherwise let a second thread
     /// mint a duplicate.
     ///

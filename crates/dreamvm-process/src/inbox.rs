@@ -27,8 +27,7 @@ use crate::signal_queue::{
 };
 use crate::signals::ExitReason;
 
-/// The outcome of a native selective-receive scan ([`Inbox::take_matching`],
-/// v0.8 A5).
+/// The outcome of a native selective-receive scan ([`Inbox::take_matching`]).
 #[derive(Debug)]
 pub enum TakeMatching {
     /// A message matched a watched ref at its fixed reply position and was
@@ -48,7 +47,7 @@ pub enum TakeMatching {
     },
 }
 
-/// Ref-equality shape-probe for [`Inbox::take_matching`] (v0.8 A5).
+/// Ref-equality shape-probe for [`Inbox::take_matching`].
 ///
 /// Matches a message term against the watched refs at the fixed OTP reply
 /// positions: element 0 of a 2-tuple (`{Ref, Reply}` -- gen_call's reply), and
@@ -530,22 +529,21 @@ impl StagedSignal {
 /// any scheduler can enqueue into WITHOUT `&mut` on the owning scheduler's
 /// `ProcessTable`.
 ///
-/// This is the ADR-0022 decoupling of message DELIVERY from scheduler
-/// PLACEMENT. The owning scheduler (the single consumer) folds the staged
-/// entries into the inner arrival-ordered deque via [`Inbox::ingest`] before
-/// each receive scan / signal drain; the handle (`Arc<InboxProducer>`) is
-/// STABLE across migration, so a sender holding a clone keeps enqueuing into the
-/// same buffer regardless of which scheduler currently owns the process. That
-/// stability is what makes cross-table migration FIFO-safe by construction: one
-/// ordered queue, one consumer, no second delivery path.
+/// This is the decoupling of message DELIVERY from scheduler PLACEMENT. The
+/// owning scheduler (the single consumer) folds the staged entries into the
+/// inner arrival-ordered deque via [`Inbox::ingest`] before each receive scan /
+/// signal drain; the handle (`Arc<InboxProducer>`) is STABLE across migration,
+/// so a sender holding a clone keeps enqueuing into the same buffer regardless
+/// of which scheduler currently owns the process. That stability is what makes
+/// cross-table migration FIFO-safe by construction: one ordered queue, one
+/// consumer, no second delivery path.
 ///
-/// First cut: `Mutex<Vec<InboxEntry>>` (the ADR-0022-sanctioned shape, mirroring
-/// the existing per-scheduler `cross_sched::Channel`). A lock-free MPSC swap
-/// behind this same boundary is a later, loom-gated change that needs no
-/// DREAM-side `unsafe`. The staging buffer is `Send + Sync` because every
-/// staged term is represented by [`dreamvm_term::OffHeapTerm`]; the consumer
-/// materializes raw process-local terms only after taking ownership on its
-/// scheduler thread.
+/// First cut: `Mutex<Vec<InboxEntry>>` (mirroring the existing per-scheduler
+/// `cross_sched::Channel`). A lock-free MPSC swap behind this same boundary is
+/// a later, loom-gated change that needs no DREAM-side `unsafe`. The staging
+/// buffer is `Send + Sync` because every staged term is represented by
+/// [`dreamvm_term::OffHeapTerm`]; the consumer materializes raw process-local
+/// terms only after taking ownership on its scheduler thread.
 ///
 /// Producers MUST off-heap-detach any heap-carried term BEFORE staging it (the
 /// same contract `ProcessTable`'s cross-sched send already honours), so the
@@ -557,9 +555,9 @@ pub struct InboxProducer {
     /// Count of staged entries, maintained UNDER `staged`'s lock and read
     /// lock-free by [`Self::take_staged`] so the nothing-staged path (every
     /// ingest at `+S 1`, and every ingest of a process no sibling is sending to)
-    /// is a single relaxed atomic load, never a lock. This is the ADR-0022 "the
-    /// new `ingest()` of an empty Vec is the only N=1 cost -- must not regress"
-    /// guard, and it mirrors [`crate::inbox_directory::InboxDirectory::len`]'s
+    /// is a single relaxed atomic load, never a lock. This guards the invariant
+    /// that a new `ingest()` of an empty Vec is the only `+S 1` cost, and it
+    /// mirrors [`crate::inbox_directory::InboxDirectory::len`]'s
     /// `is_empty` fast path exactly.
     staged_len: AtomicUsize,
     /// Staged messages awaiting the owning scheduler's next fold.
@@ -634,7 +632,7 @@ impl InboxProducer {
     /// Stage a message carrying the full three-state [`MsgToken`] (INSTALL /
     /// RESET / PRESERVE) with an explicit EEP-76 priority intent.
     ///
-    /// This is the token-faithful cross-scheduler staging door: unlike
+    /// This is the three-state-aware cross-scheduler staging door: unlike
     /// [`Self::stage_message`] (whose `Option<Box<SeqTraceToken>>` collapses a
     /// tokenless send to `am_undefined` / PRESERVE), it carries `MsgToken::Nil`
     /// (RESET) intact, so a tokenless USER send routed to a sibling scheduler
@@ -963,7 +961,7 @@ pub struct Inbox {
     /// it inserted. A debug reconciliation (`debug_assert_signal_floor`) runs
     /// in every scanner, mirroring the `signal_count` oracle.
     signal_floor: usize,
-    /// Monotone count of entries removed via [`Inbox::remove_entry`] (v0.8 A5).
+    /// Monotone count of entries removed via [`Inbox::remove_entry`].
     ///
     /// A native selective-receive (`NativeOutcome::AwaitMailbox`) holds a
     /// physical-index WATERMARK on its await state (outside this inbox, so the
@@ -976,10 +974,10 @@ pub struct Inbox {
     /// is parked on an await, so the direct message-consume paths never race a
     /// live watermark).
     removals: u64,
-    /// The thread-safe outer staging buffer (ADR 0022): any sender on any
-    /// scheduler stages into this; the owning scheduler folds it into `entries`
-    /// via [`Inbox::ingest`] before each scan. STABLE across migration once
-    /// created, and created lazily because `+S 1` never publishes producer
+    /// The thread-safe outer staging buffer: any sender on any scheduler stages
+    /// into this; the owning scheduler folds it into `entries` via
+    /// [`Inbox::ingest`] before each scan. STABLE across migration once created,
+    /// and created lazily because `+S 1` never publishes producer
     /// handles into the cross-scheduler inbox directory. If process closure
     /// wins before publication, the slot instead holds the shared inert closed
     /// producer so a later publication attempt cannot reopen admission.
@@ -1316,16 +1314,16 @@ impl Inbox {
     }
 
     /// Monotone count of entries removed via `Inbox::remove_entry` since this
-    /// inbox was created (v0.8 A5). A mailbox-await snapshots this so a removal
-    /// below its watermark forces a conservative full re-scan.
+    /// inbox was created. A mailbox-await snapshots this so a removal below its
+    /// watermark forces a conservative full re-scan.
     pub fn removals(&self) -> u64 {
         self.removals
     }
 
-    /// Native selective-receive scan ([`crate::MailboxAwaitState`], v0.8 A5):
+    /// Native selective-receive scan ([`crate::MailboxAwaitState`]):
     /// remove and return the first MESSAGE at or after `watermark` whose term
     /// carries one of `refs` at the fixed OTP reply position, leaving every other
-    /// entry -- and the selective-receive `save_ptr` position -- in place.
+    /// entry, and the selective-receive `save_ptr` position, in place.
     ///
     /// Unlike [`Inbox::try_receive`] this does NOT reset `save_ptr` to 0 on a
     /// hit: it removes through `Inbox::remove_entry`, whose only save-pointer
@@ -1945,7 +1943,7 @@ impl Inbox {
 
     /// Test-only: the arrival-ordered kinds of the inner deque entries (`'m'`
     /// message, `'s'` signal), so a MIXED message/signal fold order is directly
-    /// assertable in the ADR-0022 co-residency-flip regressions. Excludes the
+    /// assertable in the co-residency-flip regressions. Excludes the
     /// high-priority (kill) lane, which legitimately preempts.
     #[cfg(test)]
     pub(crate) fn entry_kinds(&self) -> Vec<char> {

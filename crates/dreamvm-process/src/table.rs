@@ -15,37 +15,37 @@
 //!
 //! # Exit propagation
 //!
-//! `exit_process` performs the full BEAM-faithful exit sequence:
+//! `exit_process` performs the full BEAM exit sequence:
 //!
 //! 1. Mark the process as `Exiting`.
 //! 2. For each linked PID: deliver an exit signal (BEAM semantics per
 //!    `SignalDispatch::deliver_exit_signal`).
 //! 3. For each monitor-in entry: deliver `{'DOWN', Ref, process, Pid, Reason}`
 //!    to the observer's mailbox.
-//! 4. Unregister any name and aliases held by the dying process (BEAM: the name is freed
-//!    when the owning process exits; OTP `register.c::erts_unregister_name`
-//!    clears `proc->common.u.alive.reg` on process cleanup).
+//! 4. Unregister any name and aliases held by the dying process (BEAM: the name
+//!    is freed when the owning process exits; `erts_unregister_name` clears
+//!    `proc->common.u.alive.reg` on process cleanup).
 //! 5. Mark the process as `Exited` and remove it from the table.
 //!
 //! # Registered names
 //!
 //! The local name registry (`name_to_id` / `id_to_name`) is the
-//! `erlang:register/2` / `erlang:whereis/1` registry -- entirely separate
-//! from the distributed REG_SEND routing in `dreamvm-node`. The two serve
-//! different purposes:
+//! `erlang:register/2` / `erlang:whereis/1` registry, entirely separate from
+//! the distributed REG_SEND routing in `dreamvm-node`. The two serve different
+//! purposes:
 //!
 //! - Local registry (this module): maps atom names to a local target
 //!   ([`RegName`], a pid OR a port) for `erlang:register/2`,
 //!   `erlang:whereis/1`, `erlang:unregister/1`, and `erlang:registered/0`.
-//!   BEAM semantics per OTP `erts/emulator/beam/register.c`, whose
-//!   `erts_register_name` accepts an internal pid OR an internal port.
+//!   BEAM semantics per OTP `erts_register_name`, which accepts an internal
+//!   pid OR an internal port.
 //! - Distribution routing maps remote registered names at the node and
 //!   connection layers.
 //!
 //! OTP invariant: a name may be held by at most one live target, and a
 //! target may hold at most one registered name at a time (enforced via the
-//! reverse lookup `id_to_name`). See `register.c::erts_register_name` for
-//! the `am_registered_name` guard.
+//! reverse lookup `id_to_name`). See `erts_register_name` for the
+//! `am_registered_name` guard.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -71,16 +71,16 @@ type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 /// the hook absent.
 pub type ReceiveTraceHook = fn(&mut ProcessTable, &ErlPid, &Term);
 
-/// Whether a [`CrossSchedSignal`] is a DELIVERY signal -- one that ends up in the
+/// Whether a [`CrossSchedSignal`] is a DELIVERY signal: one that ends up in the
 /// target process's `Inbox` (as a message or a drained signal) and is therefore
 /// subject to per-sender FIFO against the target's message stream.
 ///
-/// These are the signals ADR 0022 routes through the receiver's `InboxProducer`
-/// (the decoupled-delivery path). The COORDINATION signals -- `IntrospectRequest`
-/// / `IntrospectReply` / `CheckProcessCode` (act on the owning scheduler's live
-/// `Process`/table state, not a mailbox) and `MigrateRequest` / `Migrate` (the
-/// placement protocol itself), plus the `Wake` hint (the wakeup half of the
-/// split) -- are NOT mailbox-ordered and keep the per-scheduler-inbox transport.
+/// These are the signals routed through the receiver's `InboxProducer` (the
+/// decoupled-delivery path). The COORDINATION signals (`IntrospectRequest` /
+/// `IntrospectReply` / `CheckProcessCode`, which act on the owning scheduler's
+/// live `Process`/table state, not a mailbox; and `MigrateRequest` / `Migrate`,
+/// the placement protocol itself), plus the `Wake` hint (the wakeup half of the
+/// split), are NOT mailbox-ordered and keep the per-scheduler-inbox transport.
 fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
     matches!(
         signal,
@@ -167,16 +167,14 @@ impl std::error::Error for SpawnLimitError {}
 /// the two adapters in agreement -- they previously carried duplicated handler
 /// bodies that had diverged (different error atoms for the same failure).
 ///
-/// OTP citation: `erts/emulator/beam/erl_process.c::erl_create_process` (the
-/// child-creation + `SPO_LINK` dist-link insertion at ~13061 and the
-/// `SPO_MONITOR` dist-monitor insertion at ~13071) and
-/// `dist.c case DOP_SPAWN_REQUEST` (~2898). On success OTP replies with
-/// `{DOP_SPAWN_REPLY, Ref, To, Flags, Pid}` where `Flags` bit 0
-/// (`ERTS_DIST_SPAWN_FLAG_LINK`, `dist.h:185`) is set when the link was
-/// established and bit 1 (`ERTS_DIST_SPAWN_FLAG_MONITOR`, `dist.h:186`) when
-/// a monitor was established (`erl_process.c:13099-13103`). The only failure
-/// the receiver can hit after option parsing is `am_system_limit` from a
-/// failed `erl_create_process` (`dist.c:3003`).
+/// OTP: `erl_create_process` (the child-creation plus `SPO_LINK` dist-link
+/// insertion and the `SPO_MONITOR` dist-monitor insertion) and the
+/// `DOP_SPAWN_REQUEST` handling in the distribution layer. On success OTP
+/// replies with `{DOP_SPAWN_REPLY, Ref, To, Flags, Pid}` where `Flags` bit 0
+/// (`ERTS_DIST_SPAWN_FLAG_LINK`) is set when the link was established and bit 1
+/// (`ERTS_DIST_SPAWN_FLAG_MONITOR`) when a monitor was established. The only
+/// failure the receiver can hit after option parsing is `am_system_limit` from
+/// a failed `erl_create_process`.
 #[derive(Debug, Clone)]
 pub enum DistSpawnOutcome {
     /// The child was created locally. `link_setup` is `true` when the request
@@ -195,7 +193,7 @@ pub enum DistSpawnOutcome {
         monitor_setup: bool,
     },
     /// Spawn failed: the `+P` process-table limit was hit. The reply carries
-    /// `am_system_limit` (matching OTP `dist.c:3003`).
+    /// `am_system_limit`, matching OTP.
     Failed,
 }
 
@@ -207,11 +205,11 @@ pub enum DistSpawnOutcome {
 ///
 /// Produced by [`ProcessTable::process_snapshot`] and converted to
 /// `dreamvm_logging::crashdump::ProcessInfo` at the L9 capture site.
-/// Kept here at L6 to avoid a dep on `dreamvm-logging` (L7).
+/// Kept here to avoid a dependency on `dreamvm-logging`.
 ///
-/// Field semantics mirror OTP `erl_crash.dump` "Process Information" per
-/// `erts/emulator/beam/erl_crash_dump.c::print_process_info` (the writer
-/// that emits `=proc:<pid>` sections in OTP's text-format dump). The
+/// Field semantics mirror OTP `erl_crash.dump` "Process Information" per OTP's
+/// `print_process_info` (the writer that emits `=proc:<pid>` sections in OTP's
+/// text-format dump). The
 /// `spawned_as` field maps to OTP's "Spawned as" line; `reductions` to
 /// "Reductions"; `stack_heap_words` to "Stack+heap" (the combined word
 /// count of both heap generations, equivalent to OTP's
@@ -296,8 +294,7 @@ impl ExportLookup for EmptyExportLookup {
 
 /// Errors returned by `ProcessTable::register_name`.
 ///
-/// Matches the BEAM-observable badarg conditions from OTP
-/// `erts/emulator/beam/register.c::erts_register_name`.
+/// Matches the BEAM-observable badarg conditions from OTP `erts_register_name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameRegError {
     /// The name is already registered (by any process).
@@ -320,14 +317,13 @@ pub enum NameRegError {
 
 /// A target in the local name registry: a process OR a port.
 ///
-/// OTP `erts/emulator/beam/register.c::erts_register_name` accepts an
-/// internal pid OR an internal port (`is_not_internal_pid(id) &&
-/// is_not_internal_port(id)` rejects everything else), and
-/// `erts_whereis_name_to_id` returns either `rp->p->common.id` (a pid) or
-/// `rp->pt->common.id` (a port). The local registry therefore stores a
-/// pid-or-port identity rather than a bare pid.
+/// OTP `erts_register_name` accepts an internal pid OR an internal port
+/// (`is_not_internal_pid(id) && is_not_internal_port(id)` rejects everything
+/// else), and `erts_whereis_name_to_id` returns either `rp->p->common.id`
+/// (a pid) or `rp->pt->common.id` (a port). The local registry therefore stores
+/// a pid-or-port identity rather than a bare pid.
 ///
-/// Identity types are not forked here (ADR 0004): the variants wrap the
+/// Identity types are not forked here: the variants wrap the
 /// canonical `erly_symbols::{Pid, Port}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RegName {
@@ -375,10 +371,9 @@ pub enum DistSendTarget {
     /// instead (EEP-76). Without `DFLAG_ALTACT_SIG` the priority bit cannot
     /// be carried, so OTP falls back to the ordinary alias send.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:1642-1655`
-    /// (`erts_dsig_send_msg`: `(prio || is_external_ref(remote)) &&
+    /// OTP: `erts_dsig_send_msg` (`(prio || is_external_ref(remote)) &&
     /// DFLAG_ALTACT_SIG` selects `DOP_ALTACT_SIG_SEND`, else the
-    /// `DOP_ALIAS_SEND` emit path at `dist.c:1675-1681`).
+    /// `DOP_ALIAS_SEND` emit path).
     AliasRef {
         /// The remote alias reference (owns its node name).
         alias: ErlRef,
@@ -644,7 +639,7 @@ impl PendingDistDemonitor {
 /// method is async and lives at layer 9; BIFs live at layer 6 and only
 /// see ProcessTable).
 ///
-/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
+/// OTP: `erts_dsig_send_monitor`.
 #[derive(Debug, Clone)]
 pub struct PendingDistMonitor {
     /// The remote node's name (e.g. `"node@host"`). Resolved at drain
@@ -835,11 +830,11 @@ type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<ErlRef, InboundDistNameM
 /// process death) propagates the EXIT locally without any further bookkeeping.
 /// If the peer is unreachable at drain time, the daemon delivers an immediate
 /// local `noconnection` link-exit to the linker, matching OTP's
-/// `erts_proc_sig_send_link_exit_noconnection` (`bif.c:339`).
+/// `erts_proc_sig_send_link_exit_noconnection`.
 ///
-/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_link`
-/// (`{DOP_LINK, Local, Remote}`); the local-side link entry is created via
-/// `erts_link_external_tree_lookup_create` in `bif.c::link_opt`.
+/// OTP: `erts_dsig_send_link` (`{DOP_LINK, Local, Remote}`); the local-side
+/// link entry is created via `erts_link_external_tree_lookup_create` in
+/// `link_opt`.
 #[derive(Debug, Clone)]
 pub struct PendingDistLink {
     /// The remote node's name. Resolved at drain time against the peer pool.
@@ -867,12 +862,11 @@ impl PendingDistLink {
 /// remote process alias (a reference).
 ///
 /// OTP `exit/2` accepts an external pid *or* an external ref (a process alias)
-/// as its target (`bif.c::send_exit_signal_bif`: the `is_external_pid(id) ||
+/// as its target (`send_exit_signal_bif`: the `is_external_pid(id) ||
 /// is_external_ref(id)` arm both route through `erts_dsig_send_exit2`). The pid
 /// target ships as `{DOP_EXIT2, From, ToPid, Reason}` (or its payload variant);
 /// the alias target ships as a `DOP_ALTACT_SIG_SEND` exit signal whose `To` is
-/// the alias ref (`ERTS_DOP_ALTACT_SIG_FLG_EXIT | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`,
-/// `dist.c:1805-1822`).
+/// the alias ref (`ERTS_DOP_ALTACT_SIG_FLG_EXIT | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistExitTarget {
     /// A remote process pid -> `DOP_EXIT2`.
@@ -890,12 +884,11 @@ pub enum DistExitTarget {
 /// `DreamNode::send_exit2_alias` (alias target -> `DOP_ALTACT_SIG_SEND` exit).
 /// `exit/2` is NOT link-propagated and creates no
 /// local bookkeeping: the signal is one-directional, mirroring OTP's
-/// `erts_dsig_send_exit2` (`dist.c:1787`), which `exit_2` (`bif.c:1862`) routes
-/// through for an external pid. If the peer is unreachable the signal is
-/// silently dropped (OTP `exit/2` always returns `true`; remote delivery is
-/// best-effort).
+/// `erts_dsig_send_exit2`, which `exit_2` routes through for an external pid.
+/// If the peer is unreachable the signal is silently dropped (OTP `exit/2`
+/// always returns `true`; remote delivery is best-effort).
 ///
-/// OTP source: `erts/emulator/beam/bif.c::exit_2` -> `erts_dsig_send_exit2`.
+/// OTP: `exit_2` -> `erts_dsig_send_exit2`.
 #[derive(Debug, Clone)]
 pub struct PendingDistExit {
     /// The remote node's name. Resolved at drain time against the peer pool.
@@ -913,8 +906,7 @@ pub struct PendingDistExit {
     /// (that state lives on the owning node), so the bit is passed as-is and the
     /// receiver downgrades it if not. Always `false` for a `Pid` target (a plain
     /// remote `exit/2` is never delivered priority -- the receiver ignores the
-    /// prio bit for a bare EXIT signal). OTP: `erts_dsig_send_exit2`
-    /// (`dist.c:1815-1819`).
+    /// prio bit for a bare EXIT signal). OTP: `erts_dsig_send_exit2`.
     pub priority: bool,
 }
 
@@ -948,16 +940,16 @@ impl PendingDistExit {
 /// This is the LINK-death op (`DOP_EXIT`), distinct from `exit/2`'s
 /// [`PendingDistExit`] (`DOP_EXIT2`). C BEAM routes link-death through
 /// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`, which
-/// emits `{DOP_EXIT, Local, Remote, Reason}` (`dist.c:1745`); `exit/2` routes
-/// through `erts_dsig_send_exit2` -> `{DOP_EXIT2, ...}` (`dist.c:1787`). The two
-/// ops are NOT interchangeable: a peer keys the link teardown on `DOP_EXIT`.
+/// emits `{DOP_EXIT, Local, Remote, Reason}`; `exit/2` routes through
+/// `erts_dsig_send_exit2` -> `{DOP_EXIT2, ...}`. The two ops are NOT
+/// interchangeable: a peer keys the link teardown on `DOP_EXIT`.
 ///
 /// One entry per dying pid (not per link): the per-connection `dist_links`
 /// table is the authoritative set of remote linkers, so the daemon resolves the
 /// fan-out from `pid` + `reason` at drain time, mirroring `notify_local_exit`.
 ///
-/// OTP source: `erts/emulator/beam/erl_proc_sig_queue.c::erts_proc_exit_handle_link`
-/// -> `erts_proc_sig_send_dist_link_exit` -> `dist.c::erts_dsig_send_link_exit`.
+/// OTP: `erts_proc_exit_handle_link` -> `erts_proc_sig_send_dist_link_exit` ->
+/// `erts_dsig_send_link_exit`.
 #[derive(Debug, Clone)]
 pub struct PendingDistLinkExit {
     /// The dying local process whose death must back-propagate to remote linkers.
@@ -987,9 +979,8 @@ impl PendingDistLinkExit {
 /// exact records before the ordinary exit fanout so it can remove only the
 /// not-yet-established connection-table entry.
 ///
-/// OTP source: `erts_proc_sig_handle_exit` in
-/// `erts/emulator/beam/erl_proc_sig_queue.c` (the queued `MONITOR` and `LINK`
-/// arms), and the `DOP_LINK` / `DOP_MONITOR_P` handlers in `dist.c`.
+/// OTP: `erts_proc_sig_handle_exit` (the queued `MONITOR` and `LINK` arms) and
+/// the `DOP_LINK` / `DOP_MONITOR_P` handlers in the distribution layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingDistRelationshipNoproc {
     /// A remote process tried to link to the exiting local process.
@@ -1021,8 +1012,8 @@ pub enum PendingDistRelationshipNoproc {
 /// inbound `DOP_UNLINK_ID_ACK` arrives, so an exit from the peer in the
 /// meantime still propagates (OTP async-unlink protocol, OTP 23.1+).
 ///
-/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_unlink`
-/// (`{DOP_UNLINK_ID, Id, Local, Remote}`); `bif.c::unlink_1` (`bif.c:1213`).
+/// OTP: `erts_dsig_send_unlink` (`{DOP_UNLINK_ID, Id, Local, Remote}`) and
+/// `unlink_1`.
 #[derive(Debug, Clone)]
 pub struct PendingDistUnlink {
     /// The remote node's name. Resolved at drain time against the peer pool.
@@ -1057,7 +1048,7 @@ impl PendingDistUnlink {
 /// this queue via `flush_pending_dist_spawn_req_replies` and sends each reply
 /// over the appropriate peer connection.
 ///
-/// OTP citation: `erts/emulator/beam/dist.c` spawn-reply send path.
+/// OTP: the distribution-layer spawn-reply send path.
 #[derive(Debug, Clone)]
 pub struct PendingDistSpawnReply {
     /// The remote node that sent the spawn request (and must receive the reply).
@@ -1110,8 +1101,8 @@ impl PendingDistSpawnReply {
 /// The reply is delivered by the INCOMING `DOP_SPAWN_REPLY` handler in the
 /// router (`collect_dist_events` / `apply_events_to_table`).
 ///
-/// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`
-/// and `erts_internal:dist_spawn_request/4` (preloaded erlang.erl).
+/// OTP: `erts_dsig_send_spawn_request` and
+/// `erts_internal:dist_spawn_request/4`.
 #[derive(Debug, Clone)]
 pub struct PendingDistSpawnRequest {
     /// The target node name (e.g. `"node@host"`). Resolved at drain time.
@@ -1136,12 +1127,12 @@ pub struct PendingDistSpawnRequest {
     /// is generated by the BIF before queuing.
     pub request_ref: ErlRef,
     /// Whether the `link` spawn option was requested. Carried to the wire so
-    /// the target node links the new child to the requester (OTP
-    /// `am_link` -> `ERTS_ML_FLG_SPAWN_LINK`, `dist.c:5887`).
+    /// the target node links the new child to the requester (OTP `am_link` ->
+    /// `ERTS_ML_FLG_SPAWN_LINK`).
     pub link: bool,
     /// Whether the `monitor` spawn option was requested. Carried to the wire so
     /// the target node monitors the new child for the requester (OTP
-    /// `am_monitor` -> `ERTS_ML_FLG_SPAWN_MONITOR`, `dist.c:5890`).
+    /// `am_monitor` -> `ERTS_ML_FLG_SPAWN_MONITOR`).
     pub monitor: bool,
 }
 
@@ -1377,14 +1368,13 @@ impl Default for DistSpawnCleanupRegistry {
 ///
 /// OTP records the reply tag, the reply-mode flags (`SPAWN_NO_SMSG` /
 /// `SPAWN_NO_EMSG`), and the monitor tag on a *pending* `ERTS_MON_TYPE_DIST_PROC`
-/// monitor keyed on the spawn ref at request time (`dist.c:6092`
-/// `erts_monitor_create(..., tag, monitor_tag)` with `monitor_oflags`). When the
-/// `DOP_SPAWN_REPLY` arrives, `handle_dist_spawn_reply` patches the stored `tag`
-/// into the success/error message and suppresses it per the flags
-/// (`erl_proc_sig_queue.c:5784,5849`); on a monitored success the eventual DOWN
-/// carries the `monitor_tag`.
+/// monitor keyed on the spawn ref at request time (`erts_monitor_create(..., tag,
+/// monitor_tag)` with `monitor_oflags`). When the `DOP_SPAWN_REPLY` arrives,
+/// `handle_dist_spawn_reply` patches the stored `tag` into the success/error
+/// message and suppresses it per the flags; on a monitored success the eventual
+/// DOWN carries the `monitor_tag`.
 ///
-/// DREAM keeps the wire `DOP_SPAWN_REPLY` tag-free (matching OTP -- the tag is a
+/// DREAM keeps the wire `DOP_SPAWN_REPLY` tag-free (matching OTP; the tag is a
 /// purely local concern) and stores the per-ref state in the requesting
 /// process's cold state instead of widening the `DistEvent::SpawnReply` event.
 /// The initiating BIF (`erts_internal:dist_spawn_request/4`) records an entry;
@@ -1431,11 +1421,10 @@ pub struct DistSpawnReplyState {
 ///
 /// This exists because keying the local process table by the full
 /// `erly_symbols::Pid` SipHashed the pid's node `Atom` (an `Arc<str>`) on EVERY
-/// lookup -- ~5 lookups per scheduler slot, and ~45% of CPU on a message-passing
-/// workload (pingpong, the v0.7 exit-criterion class; `perf`-confirmed
-/// 2026-07-02). A packed `(id, serial)` key needs no node hash and no `Arc`
-/// touch, and its bits are already well-distributed (ids issue monotonically),
-/// so an identity hash gives good hashbrown probing.
+/// lookup (several lookups per scheduler slot, a measurable share of CPU on a
+/// message-passing workload). A packed `(id, serial)` key needs no node hash
+/// and no `Arc` touch, and its bits are already well-distributed (ids issue
+/// monotonically), so an identity hash gives good hashbrown probing.
 #[derive(Default)]
 struct LocalPidHasher(u64);
 
@@ -1684,13 +1673,12 @@ pub struct ProcessTable {
     ///
     /// Held as `Arc<PidGenerator>` so an in-process erly host (the
     /// `dreamvm-node-substrate` `DreamSubstrateTx`) mints its self-pids from
-    /// the SAME counter the table spawns from -- otherwise two independent
-    /// atomic counters starting at the same state would mint colliding
-    /// `ErlPid`s (ADR 0015 C6). `PidGenerator::next(&self)` is already atomic
-    /// (interior-mutable), so the `Arc` shares the counter lock-free with no
-    /// API change. This is the same status as the shared `Arc<AtomTable>`
-    /// below: a pure counter is not runtime state, so ADR 0014's
-    /// by-value-table rule is unaffected.
+    /// the SAME counter the table spawns from: otherwise two independent atomic
+    /// counters starting at the same state would mint colliding `ErlPid`s.
+    /// `PidGenerator::next(&self)` is already atomic (interior-mutable), so the
+    /// `Arc` shares the counter lock-free with no API change. This is the same
+    /// status as the shared `Arc<AtomTable>` below: a pure counter is not
+    /// runtime state, so the by-value-table rule is unaffected.
     pid_gen: Arc<PidGenerator>,
     /// Opaque identity shared by every table shard in this VM.
     ///
@@ -1766,8 +1754,8 @@ pub struct ProcessTable {
     /// When a peer's outbound queue crosses `+zdbbl`, [`Self::suspend_on_dist_port`]
     /// parks the sending process here; when the queue drains below `+zdbbl / 2`,
     /// [`Self::resume_dist_port`] resumes EVERY sender in the port's set at once
-    /// (OTP's `erts_resume_processes(get_suspended_on_de(dep))`, `dist.c:4720`).
-    /// The set-per-port shape is what makes the resume-all-on-drain O(parked)
+    /// (OTP's `erts_resume_processes(get_suspended_on_de(dep))`). The
+    /// set-per-port shape is what makes the resume-all-on-drain O(parked)
     /// rather than a full-table scan, and keeps the dist parks completely separate
     /// from the pid-keyed [`Process::suspenders`] (a synthetic port-derived
     /// suspender pid would collide with a real pid).
@@ -1786,10 +1774,9 @@ pub struct ProcessTable {
     ///
     /// Yielding here makes the slot-boundary GC run with the caller's live
     /// X-registers and Y-stack intact as roots, so frame-rooted heap data is
-    /// retained -- matching OTP's `erts_garbage_collect(BIF_P, 0, NULL, 0)`,
+    /// retained, matching OTP's `erts_garbage_collect(BIF_P, 0, NULL, 0)`,
     /// which collects SYNCHRONOUSLY in the BIF body with the caller's current
-    /// stack/registers as the root set (`erts/emulator/beam/bif.c`
-    /// `erts_internal_garbage_collect_1`).
+    /// stack/registers as the root set (`erts_internal_garbage_collect_1`).
     ///
     /// Drained by `dreamvm-interp` via [`ProcessTable::take_pending_self_gc`]
     /// after each instruction; the interp then returns `InterpError::Yielded`.
@@ -1824,9 +1811,9 @@ pub struct ProcessTable {
     /// Pending outbound distribution sends accumulated by `bif_send` /
     /// `bif_send_3` when the routed target lives on a remote node.
     ///
-    /// `erlang:send/2` on a remote pid silently dropped in v0.4 because the
-    /// local `ProcessTable::send` HashMap lookup missed -- a load-bearing gap
-    /// behind cross-node Phoenix.PubSub broadcast (PG2 adapter iterates
+    /// A send to a remote pid that the local `ProcessTable::send` HashMap lookup
+    /// missed would silently drop; this queue makes those routes explicit so the
+    /// daemon run loop hands them to the node driver (the PG2 adapter iterates
     /// remote pids and calls `Process.send/2` on each).
     ///
     /// Drain pattern mirrors `pending_wakeups`: BIF bodies push into the
@@ -1947,7 +1934,7 @@ pub struct ProcessTable {
     /// routes the owner pid through the chunk-5d cross-scheduler send seam so a
     /// sibling-owned owner still receives the message.
     ///
-    /// OTP citation: `erts/emulator/beam/erl_proc_sig_queue.c` alias handling;
+    /// OTP: OTP's `erl_proc_sig_queue` alias handling; the
     /// `ERTS_ML_FLG_SPAWN_LINK` / `alias` flag in `ErtsMonLnkNode`. BEAM's alias
     /// is node-global (the owner is identified by a node-wide pid).
     ///
@@ -1969,16 +1956,16 @@ pub struct ProcessTable {
     /// ripple through every producer/consumer); every DOWN-build site has the
     /// `ProcessTable` and looks the tag up here.
     ///
-    /// OTP: `erts/emulator/beam/erl_monitor_link.h` `ErtsMonitorDataExtended`
-    /// `u.refc` + the `tag` term; `erts_monitor_opts` `am_tag`.
+    /// OTP: `ErtsMonitorDataExtended` `u.refc` and the `tag` term; the
+    /// `erts_monitor_opts` `am_tag` option.
     pub monitor_tags: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
 
     /// Local name registry: atom name -> pid-or-port.
     ///
     /// Node-global registered-name registry backing `erlang:register/2`,
     /// `erlang:whereis/1`, `erlang:unregister/1`, and `erlang:registered/0`
-    /// per OTP `erts/emulator/beam/register.c`. OTP `erts_register_name`
-    /// accepts a pid OR a port, so values are [`RegName`], not bare pids.
+    /// per OTP `erts_register_name`, which accepts a pid OR a port, so values
+    /// are [`RegName`], not bare pids.
     ///
     /// Distinct from `dreamvm-node::reg_names`, which handles distributed
     /// REG_SEND routing.
@@ -2028,8 +2015,8 @@ pub struct ProcessTable {
     /// each fired timer's target mailbox and queues the target in
     /// `pending_wakeups`.
     ///
-    /// OTP: the C BEAM keeps a per-scheduler timer wheel + BIF-timer red-black
-    /// tree (`erts/emulator/beam/erl_hl_timer.c`). DREAM matches that sharding:
+    /// OTP: the C BEAM keeps a per-scheduler timer wheel and BIF-timer
+    /// red-black tree. DREAM matches that sharding:
     /// under the N=CPU multi-scheduler default each `Scheduler` owns its own
     /// `ProcessTable` and therefore its own `TimerWheel` (`new_sibling` builds a
     /// fresh wheel per sibling -- it is NOT `Arc`-shared like `name_registry` /
@@ -2053,19 +2040,18 @@ pub struct ProcessTable {
     /// Scheduler per process so this only mattered in multi-Vm test runs.
     export_lookup: Option<Arc<dyn ExportLookup>>,
 
-    /// This scheduler's native child-spawn seam (v0.8), installed at daemon boot
-    /// by `dreamvm-host-runtime`. `None` until then -- and on any node that
-    /// hosts no native processes, which is why `dreamvm:spawn_native` can answer
-    /// `notsup` instead of hanging.
+    /// This scheduler's native child-spawn seam, installed at daemon boot by
+    /// `dreamvm-host-runtime`. `None` until then, and on any node that hosts no
+    /// native processes, which is why `dreamvm:spawn_native` can answer `notsup`
+    /// instead of hanging.
     native_spawner: Option<Arc<dyn NativeSpawner>>,
 
     /// VM-wide admission shared by every sibling scheduler table.
     ///
-    /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES` in
-    /// `erts/emulator/beam/erl_process.h`). When the table reaches this count,
-    /// `try_spawn` / `try_spawn_link` return `Err(())`, and the BIF layer maps
-    /// that to `error:system_limit` (OTP source: `bif.c::spawn_3`,
-    /// `create_process` return value check).
+    /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES`). When the
+    /// table reaches this count, `try_spawn` / `try_spawn_link` return
+    /// `Err(())`, and the BIF layer maps that to `error:system_limit` (OTP:
+    /// `spawn_3`, `create_process` return value check).
     ///
     /// The un-guarded `spawn` method is kept for internal VM paths (setup,
     /// tests) that never hit the limit; it panics on overflow with an
@@ -2082,9 +2068,9 @@ pub struct ProcessTable {
     /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
     /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
     cross_sched: Option<CrossSchedOutbox>,
-    /// The shared `pid -> Arc<InboxProducer>` cross-scheduler addressing map
-    /// from ADR 0022. `None` at `+S 1` (the
-    /// resident `&mut` delivery path is authoritative -> zero population cost);
+    /// The shared `pid -> Arc<InboxProducer>` cross-scheduler addressing map.
+    /// `None` at `+S 1` (the resident `&mut` delivery path is authoritative,
+    /// zero population cost);
     /// `Some` when the `Environment` installs the shared directory at N>1. This
     /// table publishes its resident processes' producer handles here at spawn /
     /// `install_migrated` and scrubs them at exit, so any sender on any scheduler
@@ -2186,7 +2172,7 @@ pub struct CrossSchedOutbox {
     /// receiver's next bounded park expiry. The serving-IO chain (an acceptor
     /// handing a connection to a handler/supervisor process on a sibling) makes
     /// many such hops per request, so the per-hop park latency compounded into a
-    /// stall under load -- the multi-scheduler inbound-IO bug (ADR 0014).
+    /// stall under load (the multi-scheduler inbound-IO bug).
     wake_home: Option<Box<dyn Fn(usize) + Send + Sync>>,
     /// VM-wide generation advanced whenever this table routes work to a
     /// sibling. Quiescence fences use stable generations to detect causal work
@@ -2225,8 +2211,7 @@ impl ProcessTable {
     /// the same observable behaviour as the previous `None` sentinel).
     /// `Scheduler::new` overwrites the default with the live registry before
     /// any BEAM code runs.
-    /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES` in
-    /// `erts/emulator/beam/erl_process.h`).
+    /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES`).
     pub const DEFAULT_MAX_PROCESSES: u32 = crate::ProcessLimit::DEFAULT.get();
 
     /// Create an empty process table with a local PID generator (same as
@@ -2340,8 +2325,8 @@ impl ProcessTable {
     /// The `Arc` variant of [`Self::with_pid_gen`]: the caller keeps a clone
     /// of the same generator (via [`Self::arc_pid_gen`] or by constructing the
     /// `Arc` itself) so an in-process host mints self-pids from the same
-    /// counter the table spawns from (ADR 0015 C6). The timer wheel still
-    /// inherits the generator's node atom so timer refs carry the live name.
+    /// counter the table spawns from. The timer wheel still inherits the
+    /// generator's node atom so timer refs carry the live name.
     pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         Self::with_arc_pid_gen_and_defaults(
             pid_gen,
@@ -2498,7 +2483,7 @@ impl ProcessTable {
         self.export_lookup.as_ref()
     }
 
-    /// Install this scheduler's native child-spawn seam (v0.8: the reachability
+    /// Install this scheduler's native child-spawn seam (the reachability
     /// unblock). Called at daemon boot by `dreamvm-host-runtime`'s
     /// `install_native_spawner`, alongside the other native-host installs.
     ///
@@ -3636,10 +3621,10 @@ impl ProcessTable {
     /// [`AtomTable::by_index`].
     ///
     /// An `AtomIndex` reaching the dist-send queue carries a process-global
-    /// atom-registry index (immediate atoms, task #40), which is NOT a valid
-    /// index for any per-runtime scheduler `AtomTable`, while its canonical
-    /// `erly_symbols::Atom` identity is intact -- e.g. `node(RemotePid)` builds
-    /// its node atom via `Term::atom`. The daemon's outbound dist flush resolves
+    /// atom-registry index (an immediate atom), which is NOT a valid index for
+    /// any per-runtime scheduler `AtomTable`, while its canonical
+    /// `erly_symbols::Atom` identity is intact (e.g. `node(RemotePid)` builds
+    /// its node atom via `Term::atom`). The daemon's outbound dist flush resolves
     /// queued atoms with `by_index` (a per-table lookup), so a registry index
     /// silently drops. Interning by the canonical atom's name (insert-or-return)
     /// yields this table's index for the same identity.
@@ -3810,7 +3795,7 @@ impl ProcessTable {
     ///
     /// Returns `Ok(())` on a successful resolution (including silently-
     /// dropped sends to dead pids, unregistered names, demonitored
-    /// aliases, or unreachable peers -- all BEAM-faithful no-error
+    /// aliases, or unreachable peers, all matching BEAM no-error
     /// semantics). Returns `Err(SendError::BadTarget)` for badly-shaped
     /// targets so the caller can raise `badarg` (different exception
     /// shapes are needed in different sites; keeping the error opaque
@@ -4311,8 +4296,9 @@ impl ProcessTable {
     /// This is the alias-tagged sibling of [`Self::deliver_to_local_pid_routed`]:
     /// a resident owner takes the direct-push path (fold the migration-stable
     /// producer first, then `push_signal`); a sibling-owned or stolen-away owner
-    /// stages the signal DIRECTLY into that owner's producer (the ADR-0022 single
-    /// visibility point) and posts a payload-free `Wake` to its current home. It
+    /// stages the signal DIRECTLY into that owner's producer (the single
+    /// visibility point of decoupled delivery) and posts a payload-free `Wake`
+    /// to its current home. It
     /// funnels through the producer, NOT the per-scheduler channel, so the alias
     /// reply signal and the monitor DOWN (which rides the same producer at N>1,
     /// staged as `Signal::Down` by `deliver_cross_sched_via_producer`) share ONE
@@ -4527,17 +4513,15 @@ impl ProcessTable {
     /// message. This restores the table key.
     ///
     /// The rule mirrors OTP exactly: a *local* pid carries no creation in its
-    /// internal representation at all. `dec_pid` (`external.c:3125`) converts
-    /// an inbound external pid to an *internal* one via `make_internal_pid` --
-    /// dropping creation -- whenever `dec_is_this_node(sysname, cre)` holds
-    /// (`external.c:3107`: the node name matches `erts_this_node->sysname`),
-    /// and `_unchecked_internal_pid_node` is *always* `erts_this_node`
-    /// (`erl_term.h:660`), so an internal pid's identity is purely
-    /// `(num, ser)`. DREAM keys local processes by the full [`ErlPid`], so the
-    /// equivalent of "drop creation" is "rewrite creation to the generator's
-    /// local-key value" -- done here at the lookup boundary rather than at
-    /// decode time, the same shape as `normalize_timer_ref_for_lookup` in
-    /// `dreamvm-bif-erlang`.
+    /// internal representation at all. `dec_pid` converts an inbound external
+    /// pid to an *internal* one via `make_internal_pid` (dropping creation) whenever `dec_is_this_node(sysname, cre)` holds (the
+    /// node name matches `erts_this_node->sysname`), and
+    /// `_unchecked_internal_pid_node` is *always* `erts_this_node`, so an
+    /// internal pid's identity is purely `(num, ser)`. DREAM keys local
+    /// processes by the full [`ErlPid`], so the equivalent of "drop creation" is
+    /// "rewrite creation to the generator's local-key value", done here at the
+    /// lookup boundary rather than at decode time, the same shape as
+    /// `normalize_timer_ref_for_lookup` in `dreamvm-bif-erlang`.
     ///
     /// A pid naming a foreign node, or one whose creation already matches the
     /// generator's, is returned borrowed unchanged (no allocation on the hot
@@ -4609,7 +4593,7 @@ impl ProcessTable {
     ///
     /// The in-process erly host seam (`dreamvm-node-substrate`'s
     /// `DreamSubstrateTx`) feeds its `local_pid` ops from this so a host's
-    /// self-pid can never collide with a table-spawned pid (ADR 0015 C6).
+    /// self-pid can never collide with a table-spawned pid.
     /// Mirrors [`Self`]'s `Arc<AtomTable>` sharing and the scheduler's
     /// `arc_atom_table()` / `arc_pid_gen()` accessors.
     pub fn arc_pid_gen(&self) -> Arc<PidGenerator> {
@@ -4702,8 +4686,8 @@ impl ProcessTable {
         }
     }
 
-    /// Install the shared cross-scheduler inbox directory (decoupled-delivery,
-    /// ADR 0022). The `Environment` creates ONE `Arc<InboxDirectory>` and installs
+    /// Install the shared cross-scheduler inbox directory (the decoupled-delivery
+    /// path). The `Environment` creates ONE `Arc<InboxDirectory>` and installs
     /// a clone into every sibling table at N>1, so a sender on any scheduler can
     /// resolve a receiver's `Arc<InboxProducer>` without `&mut` on the owning
     /// table. Not installed at `+S 1` (the resident path is authoritative; no
@@ -4716,7 +4700,7 @@ impl ProcessTable {
 
     /// Whether a cross-scheduler inbox directory is installed (N>1). Callers on
     /// the resident signal-delivery path (the link/unlink/monitor/exit BIFs) use
-    /// this to gate the ADR-0022 ingest-before-push fold: at `+S 1` no producer is
+    /// this to gate the decoupled-delivery ingest-before-push fold: at `+S 1` no producer is
     /// ever staged into, so the fold is skipped and the path stays byte-identical.
     #[inline]
     pub fn inbox_directory_installed(&self) -> bool {
@@ -4907,7 +4891,7 @@ impl ProcessTable {
         false
     }
 
-    /// Deliver a sibling-owned DELIVERY signal by the ADR-0022 decoupled path:
+    /// Deliver a sibling-owned DELIVERY signal by the decoupled path:
     /// stage it into the receiver's migration-stable producer, then post a
     /// payload-free [`CrossSchedSignal::Wake`] to the receiver's current owning
     /// scheduler (`home`) so it ingests the producer + schedules the target.
@@ -5105,17 +5089,17 @@ impl ProcessTable {
     }
 
     /// Fold `pid`'s staged cross-scheduler entries into its `Inbox`, routing each
-    /// so the ADR-0022 decoupled-delivery path preserves the owning-scheduler-only
+    /// so the decoupled-delivery path preserves the owning-scheduler-only
     /// semantics the old cross-scheduler drain arms ran inline. This is the
-    /// CONSUMER end of decoupled delivery -- the owning scheduler is the single
+    /// CONSUMER end of decoupled delivery: the owning scheduler is the single
     /// consumer of the migration-stable producer.
     ///
     /// - A staged `{io_reply, Ref, Reply}` message hits the `io_reply_waiters`
     ///   trap-slot intercept (via [`Self::send_with_token`]) instead of the
     ///   mailbox. The intercept needs `&mut` table state (`demonitor`,
     ///   `pending_dist_demonitors`), so it MUST run HERE on the owning scheduler,
-    ///   not at the sender's stage point -- this is why the intercept moved from
-    ///   send-time to ingest-time under ADR 0022.
+    ///   not at the sender's stage point: this is why the intercept moved from
+    ///   send-time to ingest-time.
     /// - Every other message pushes in arrival order.
     /// - Signals fold verbatim (arrival-ordered against the messages).
     ///
@@ -5154,10 +5138,10 @@ impl ProcessTable {
     ///
     /// A fatal signal can leave later link/monitor operations in the same
     /// arrival-ordered inbox. OTP 29.0.1 handles those in
-    /// `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c:7245`): queued Monitor
-    /// and Link operations report `noproc` (`:7333-7353`), Unlink replies with
-    /// its correlated ack (`:7355-7371`), and Demonitor/UnlinkAck are released
-    /// (`:7342-7347`, `:7373-7377`). Process them in that order here rather than
+    /// `erts_proc_sig_handle_exit`: queued Monitor and Link operations report
+    /// `noproc`, Unlink replies with its correlated ack, and
+    /// Demonitor/UnlinkAck are released. Process them in that order here rather
+    /// than
     /// folding them into the exiting process's relationship snapshots.
     /// `Signal::Link` and `Signal::Monitor` carry no priority or registered-name
     /// metadata: priority state lives on the observer/source half, while named
@@ -5733,7 +5717,7 @@ impl ProcessTable {
     /// reached. BEAM code paths must use [`Self::try_spawn`] so they can map the
     /// typed error correctly.
     ///
-    /// # Spawn steps (BEAM-faithful)
+    /// # Spawn steps
     ///
     /// 1. Issue a new PID from the generator.
     /// 2. Allocate the `Process` struct with empty heap, mailbox, links,
@@ -5774,8 +5758,7 @@ impl ProcessTable {
     /// group / user_drv stack (the `dreamvm erl` shell hung on exactly
     /// this).
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c::erl_create_process`
-    /// (group-leader copy); `erts/emulator/beam/bif.c::spawn_3`.
+    /// OTP: `erl_create_process` (group-leader copy) and `spawn_3`.
     pub fn try_spawn_from(
         &mut self,
         parent_pid: &ErlPid,
@@ -5789,13 +5772,14 @@ impl ProcessTable {
     /// The link is established before either process runs, closing the
     /// spawn-link race that bare `spawn` + `link` has.
     ///
-    /// **Internal-use only.** This convenience panics when the `+P` process
-    /// limit is reached. Use [`Self::try_spawn_link`] to handle
-    /// [`SpawnLimitError`].
+    /// # Panics
     ///
-    /// OTP citation: `erlang:spawn_link/1,3` -- internally calls
-    /// `erts_internal:create_process` with the `link` flag set so the link
-    /// is established atomically at PCB creation time.
+    /// Panics when the `+P` process limit is reached. Use [`Self::try_spawn_link`]
+    /// to handle [`SpawnLimitError`].
+    ///
+    /// OTP: `erlang:spawn_link/1,3` internally calls `erts_internal:create_process`
+    /// with the `link` flag set so the link is established atomically at PCB
+    /// creation time.
     pub fn spawn_link(&mut self, parent_pid: &ErlPid, opts: SpawnOpts) -> Option<ErlPid> {
         if !self.processes.contains_key(parent_pid) {
             return None;
@@ -5849,11 +5833,11 @@ impl ProcessTable {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/erl_process.c::erl_create_process` -- on
-    /// `SPO_LINK` it calls `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC,
-    /// child_id, parent_id)`, inserts into the child's link tree
-    /// (`ERTS_P_LINKS(p)`) AND the dist link table (`erts_link_dist_insert`),
-    /// then replies with `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK` (~13061-13110).
+    /// `erl_create_process`: on `SPO_LINK` it calls
+    /// `erts_link_external_create(ERTS_LNK_TYPE_DIST_PROC, child_id,
+    /// parent_id)`, inserts into the child's link tree (`ERTS_P_LINKS(p)`) and
+    /// the dist link table (`erts_link_dist_insert`), then replies with
+    /// `dsflags |= ERTS_DIST_SPAWN_FLAG_LINK`.
     /// `dist.c case DOP_SPAWN_REQUEST` sets `so.parent_id = from` (the remote
     /// pid) and `so.group_leader = gl` from the wire (~2983-2999).
     ///
@@ -5863,11 +5847,11 @@ impl ProcessTable {
     /// monitors the new local child. OTP records this as an
     /// `ERTS_MON_TYPE_DIST_PROC` monitor keyed on the spawn ref, inserted into
     /// the child's `ERTS_P_MONITORS` (target side) AND the connection's monitor
-    /// table (`erl_process.c:13071-13083`). We mirror the target side: record
+    /// table. We mirror the target side: record
     /// `monitors_in[request_ref] = remote_watcher` so the child's exit walk
     /// emits a DOWN for the remote watcher. The caller inserts the parallel
     /// connection-level `dist_monitors` entry (which the process table cannot
-    /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire --
+    /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire,
     /// exactly the `dist_links` parallel for the link option.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_dist_spawn_request(
@@ -6151,8 +6135,7 @@ impl ProcessTable {
     /// DREAM's single `status` field approximates that by suspending only the
     /// schedulable states, which is the only case the debugger exercises).
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c`
-    /// `erts_internal_suspend_process_2` (origin monitor insert/increment +
+    /// OTP: `erts_internal_suspend_process_2` (origin monitor insert/increment +
     /// `suspend_process`).
     pub fn suspend_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> u32 {
         let total = {
@@ -6187,7 +6170,7 @@ impl ProcessTable {
     /// and pushed onto [`Self::pending_wakeups`] so the scheduler re-enqueues
     /// it. While other suspenders remain, the target stays suspended.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c` `resume_process_1`
+    /// OTP: `resume_process_1`
     /// (origin monitor decrement; delete + resume at zero).
     pub fn resume_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> Option<u32> {
         let (total, fully_clear) = {
@@ -6234,8 +6217,7 @@ impl ProcessTable {
     /// demonitoring the targets so an orphaned suspend cannot wedge a process
     /// off the run queue forever.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c`
-    /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
+    /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspends_by(&mut self, suspender: &ErlPid) {
         let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
             Some(proc) => proc.rare_mut().suspending.drain().collect(),
@@ -6260,8 +6242,7 @@ impl ProcessTable {
     /// co-resident arm of [`Self::release_remote_suspends_by`], and the
     /// [`CrossSchedSignal::ReleaseSuspend`] drain arm on the target's owner.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c`
-    /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
+    /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspend_of(&mut self, suspender: &ErlPid, target: &ErlPid) {
         if let Some(tproc) = self.processes.get_mut(target)
             && tproc
@@ -6332,9 +6313,9 @@ impl ProcessTable {
     /// `suspend_process` suspender or a park on another busy port) stays
     /// suspended; the park just adds a hold. A gone sender is a silent no-op.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c:3746`, where `erts_suspend`
-    /// suspends the sending process (`ctx->c_p`) on the busy up-crossing and adds
-    /// it to the distribution entry's suspended set.
+    /// OTP: `erts_suspend`, which suspends the sending process (`ctx->c_p`) on
+    /// the busy up-crossing and adds it to the distribution entry's suspended
+    /// set.
     pub fn suspend_on_dist_port(&mut self, sender: &ErlPid, dist_port: &ErlPort) {
         let newly = {
             let Some(proc) = self.processes.get_mut(sender) else {
@@ -6382,9 +6363,8 @@ impl ProcessTable {
     /// another still-busy port, stays suspended. Idempotent: a port with no
     /// parked senders is a no-op.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c:4718-4720`, where the queue
-    /// draining below `erts_dist_buf_busy_limit/2` triggers
-    /// `erts_resume_processes(get_suspended_on_de(dep))` -- resuming all senders
+    /// OTP: the queue draining below `erts_dist_buf_busy_limit/2` triggers
+    /// `erts_resume_processes(get_suspended_on_de(dep))`, resuming all senders
     /// suspended on the distribution entry in one shot.
     pub fn resume_dist_port(&mut self, dist_port: &ErlPort) {
         let Some(parked) = self.dist_port_suspends.remove(dist_port) else {
@@ -6443,9 +6423,8 @@ impl ProcessTable {
     /// is_process_alive, ...). OTP traps to a continuation that waits
     /// for the exit to complete and then reports the post-sync answer;
     /// DREAM has no trap-and-sync primitive at the BIF layer so we
-    /// short-circuit by treating `Exiting` as not-alive. See
-    /// `erts/emulator/beam/erl_bif_info.c::is_process_alive_1` and
-    /// `process_info_aux`.
+    /// short-circuit by treating `Exiting` as not-alive. See `is_process_alive_1`
+    /// and `process_info_aux`.
     ///
     /// New `ProcessStatus` variants force a deliberate decision: the
     /// exhaustive `match` below refuses to compile when a new variant is
@@ -6481,8 +6460,7 @@ impl ProcessTable {
     /// is otherwise alive but a queued exit would kill it on its next drain,
     /// report `false`.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_info.c:4078`
-    /// (`is_process_alive_1`, the `ERTS_PSFLG_SIG_Q` trap-out branch).
+    /// OTP: `is_process_alive_1` (the `ERTS_PSFLG_SIG_Q` trap-out branch).
     pub fn is_alive_observed(&self, pid: &ErlPid) -> bool {
         let Some(proc) = self.get(pid) else {
             // Not in THIS scheduler's table. At N>1 a genuinely-live process may
@@ -6809,7 +6787,7 @@ impl ProcessTable {
     /// Returns `false` if the target PID is unknown (dead/already exited).
     ///
     /// OTP analogue: `erts_queue_message` with `ERL_MESSAGE_TOKEN(mp)` set to
-    /// the sender's token copy (`erl_message.c:802`).
+    /// the sender's token copy.
     pub fn send_with_token(
         &mut self,
         target: &ErlPid,
@@ -7070,7 +7048,7 @@ impl ProcessTable {
     ///
     /// The port-exit hop. OTP's `erts_deliver_port_exit` -> `send_gen_exit_signal`
     /// is reached with `c_p == NULL`, so the exit signal's token is hard-coded
-    /// `NIL` and no seq_trace event fires (`io.c:3806`; `seq_trace == false`). On
+    /// `NIL` and no seq_trace event fires (`seq_trace == false`). On
     /// receiving the `{'EXIT', Port, Reason}` message, a token-owning port owner
     /// therefore RESETS its active token to `[]` (OTP `remove_message` `NIL`
     /// branch). Distinct from [`Self::send`] (which delivers `am_undefined` /
@@ -7125,17 +7103,16 @@ impl ProcessTable {
     /// `DOP_ALTACT_SIG_SEND` message form) to a local `target`, classifying the
     /// receiver's seq_trace-token action by the wire token's presence.
     ///
-    /// Unlike [`Self::deliver_external`] (a SYSTEM delivery -- `am_undefined` /
-    /// PRESERVE, for spawn replies, `nodeup`/`nodedown`, tracer messages), a plain
-    /// inbound user message has NO PRESERVE state: OTP's `dist.c` queues it via
-    /// `erts_queue_dist_message` with the control message's token slot, which is
-    /// `NIL` for a non-`_TT` opcode (`dist.c:2493`, `token = NIL`) and the live
-    /// 5-tuple for a `_TT` opcode. The receiver therefore RESETS its active token
-    /// to `[]` on a tokenless inbound user send, and INSTALLS the carried token on
-    /// a `_TT` send (`msg_instrs.tab` `remove_message`) -- never preserves. This
-    /// is the intent-carrying inbound-dist counterpart of the local
-    /// [`Self::deliver_send`] user-send reset (the #96a residual: DREAM previously
-    /// routed every tokenless inbound user send through the PRESERVE door).
+    /// Unlike [`Self::deliver_external`] (a SYSTEM delivery, `am_undefined` /
+    /// PRESERVE, for spawn replies, `nodeup`/`nodedown`, tracer messages), a
+    /// plain inbound user message has NO PRESERVE state: OTP queues it via
+    /// `erts_queue_dist_message` with the control message's token slot, which
+    /// is `NIL` for a non-`_TT` opcode (`token = NIL`) and the live 5-tuple for
+    /// a `_TT` opcode. The receiver therefore RESETS its active token to `[]`
+    /// on a tokenless inbound user send, and INSTALLS the carried token on a
+    /// `_TT` send (`remove_message`); it never preserves. This is the
+    /// intent-carrying inbound-dist counterpart of the local
+    /// [`Self::deliver_send`] user-send reset.
     ///
     /// `wire_token` is the raw ETF token term (a 5-tuple `{Flags, Label, Serial,
     /// Sender, LastCnt}`) when the opcode was a `_TT` variant, else `None`:
@@ -7143,10 +7120,10 @@ impl ProcessTable {
     /// - `Some(tuple)` that decodes -> `MsgToken::Token` (INSTALL).
     /// - `Some(tuple)` that fails to decode (a malformed token a real OTP peer
     ///   never emits) -> `MsgToken::Nil` (RESET), via [`MsgToken::from_user_send`]:
-    ///   a user message never preserves, so a reset is the faithful fallback, not
+    ///   a user message never preserves, so a reset is the correct fallback, not
     ///   a spurious PRESERVE.
     ///
-    /// Returns `false` when the target pid is unknown (dead / already exited) --
+    /// Returns `false` when the target pid is unknown (dead or already exited):
     /// the OTP silent drop for an inbound send to a gone process.
     pub fn deliver_external_user(
         &mut self,
@@ -7199,7 +7176,7 @@ impl ProcessTable {
     /// Priority is one-sided in OTP -- `ERTS_ML_FLG_PRIO_ML` sits on the
     /// receiver's own link (`bif.c::erts_link_opts`), and the receive-side gate
     /// reads it from the receiver's own link tree
-    /// (`erl_proc_sig_queue.c:4709`). A no-op if `linker` is absent.
+    /// (`erts_proc_sig_handle_exit`). A no-op if `linker` is absent.
     pub fn mark_link_priority(&mut self, linker: &ErlPid, peer: &ErlPid) {
         let peer = self
             .canonical_local_pid(peer)
@@ -7218,9 +7195,8 @@ impl ProcessTable {
     /// Additive companion to [`ProcessTable::monitor`]: the caller establishes
     /// the monitor first (minting `mref`), then marks it priority. Priority
     /// sits on the ORIGIN (observer) half in OTP
-    /// (`bif.c::erts_monitor_opts`); the DOWN's priority is decided from that
-    /// origin flag (`erl_proc_sig_queue.c:4874`). A no-op if `observer` is
-    /// absent.
+    /// (`erts_monitor_opts`); the DOWN's priority is decided from that
+    /// origin flag. A no-op if `observer` is absent.
     pub fn mark_monitor_priority(&mut self, observer: &ErlPid, mref: &ErlRef) {
         if let Some(proc) = self.processes.get_mut(observer) {
             proc.rare_mut().priority_monitors_out.insert(mref.clone());
@@ -7270,7 +7246,7 @@ impl ProcessTable {
     // -----------------------------------------------------------------------
 
     /// Place a monitor on a *registered name*, recording the name so the DOWN
-    /// object is `{Name, node()}` (ADR 0015 C10 / C5 GAP 2).
+    /// object is `{Name, node()}`.
     ///
     /// Resolves `name` to a live local pid and records a normal pid-keyed
     /// monitor (so demonitor + the exit-walk both work unchanged), PLUS a
@@ -7319,7 +7295,7 @@ impl ProcessTable {
     }
 
     /// Deliver a synchronous `{'DOWN', Ref, process, {Name, node()}, noproc}`
-    /// into `observer_pid`'s mailbox (ADR 0015 C10 / C5 GAP 2).
+    /// into `observer_pid`'s mailbox.
     ///
     /// The immediate-DOWN arm of a name-target monitor whose name does not
     /// resolve to a live pid: OTP delivers the noproc DOWN at monitor-creation
@@ -7578,8 +7554,7 @@ impl ProcessTable {
     /// monitored process already exited, the DOWN was converted into a
     /// mailbox message at the observer's last receive and
     /// `monitors_out[ref]` was removed (a fired monitor is deactivated).
-    /// OTP still flushes in that arm -- `demonitor_2`
-    /// (`erts/emulator/beam/bif.c:636-643`) traps to
+    /// OTP still flushes in that arm: `demonitor_2` traps to
     /// `erts_internal:flush_monitor_messages/3` unconditionally when
     /// `[flush]` was passed, including the `am_false` result path. Skipping
     /// it leaves a stale DOWN that surfaces as an unexpected message on the
@@ -7598,7 +7573,7 @@ impl ProcessTable {
     /// Exit a process: send the exit signal to `pid`, propagate to links,
     /// deliver DOWN to monitors, and remove from the table.
     ///
-    /// This implements the BEAM-faithful exit sequence:
+    /// This implements the BEAM exit sequence:
     ///
     /// 1. Mark the process `Exiting`.
     /// 2. Propagate exit signal along all links (BEAM semantics via
@@ -8584,9 +8559,9 @@ impl ProcessTable {
     /// `resume_args` must be the three argument terms from the interpreter's
     /// X-registers at the point of the `erlang:hibernate/3` call (Module,
     /// Function, Args). They are passed as live GC roots so they survive
-    /// the hibernate full-sweep GC, matching OTP `garbage_collect_hibernate`
-    /// (`erl_gc.c:1019`) which passes `p->arg_reg[0..arity]` to
-    /// `full_sweep_heaps`. Pass `&[]` when no resume context is needed
+    /// the hibernate full-sweep GC, matching OTP `garbage_collect_hibernate`,
+    /// which passes `p->arg_reg[0..arity]` to `full_sweep_heaps`. Pass `&[]`
+    /// when no resume context is needed
     /// (e.g. tests exercising the GC-shrink path in isolation).
     ///
     /// Returns `false` if the PID is not in the table.
@@ -8618,7 +8593,7 @@ impl ProcessTable {
     /// - The pid is not in the process table (process is not alive; OTP
     ///   sets `c_p->fvalue = am_notalive`).
     ///
-    /// OTP citation: `erts/emulator/beam/register.c::erts_register_name`.
+    /// OTP: `erts_register_name`.
     pub fn register_name(&mut self, name: AtomIndex, pid: ErlPid) -> Result<(), NameRegError> {
         if !self.processes.contains_key(&pid) {
             return Err(NameRegError::ProcessNotAlive);
@@ -8638,8 +8613,7 @@ impl ProcessTable {
     /// OTP's `erts_register_name` checks `r.pt->common.u.alive.reg` for the
     /// already-named guard and rejects a NULL `erts_id2port` lookup.
     ///
-    /// OTP citation: `erts/emulator/beam/register.c::erts_register_name`
-    /// (the `is_internal_port(id)` branch).
+    /// OTP: `erts_register_name` (the `is_internal_port(id)` branch).
     pub fn register_port(&mut self, name: AtomIndex, port: ErlPort) -> Result<(), NameRegError> {
         self.register_id(name, RegName::Port(port))
     }
@@ -8662,9 +8636,9 @@ impl ProcessTable {
     /// Returns `true` if the name was present and removed; `false` if the
     /// name was not registered.
     ///
-    /// OTP citation: `erts/emulator/beam/bif.c::unregister_1` -- raises
-    /// `badarg` when the name is not registered (the BIF layer, not this
-    /// method, is responsible for converting `false` to `badarg`).
+    /// OTP: `unregister_1`, which raises `badarg` when the name is not
+    /// registered (the BIF layer, not this method, is responsible for converting
+    /// `false` to `badarg`).
     pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
         self.name_registry
             .write()
@@ -8676,10 +8650,10 @@ impl ProcessTable {
     ///
     /// Returns `None` if the name is not registered.
     ///
-    /// OTP citation: `register.c::erts_whereis_name_to_id` -- returns either
+    /// OTP: `erts_whereis_name_to_id`, which returns either
     /// `rp->p->common.id` (a pid) or `rp->pt->common.id` (a port), and
     /// `am_undefined` when the name is not in the hash table. The BIF layer
-    /// (`bif.c::whereis_1`) converts `None` to the atom `undefined`.
+    /// (`whereis_1`) converts `None` to the atom `undefined`.
     pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
         self.name_registry
             .read()
@@ -8809,11 +8783,11 @@ impl ProcessTable {
     }
 
     /// Take the channel sender for `alias`, if it is a live *channel* alias,
-    /// unregistering it in the same step (v0.8 R1). A live `Pid` alias, or an
-    /// absent alias, is left untouched and answers `None` -- so the hot BEAM
-    /// send path (which resolves via [`Self::resolve_alias`]) never disturbs a
-    /// process alias here, and a late second reply to a spent channel alias
-    /// drops silently.
+    /// unregistering it in the same step. A live `Pid` alias, or an absent
+    /// alias, is left untouched and answers `None`, so the hot BEAM send path
+    /// (which resolves via [`Self::resolve_alias`]) never disturbs a process
+    /// alias here, and a late second reply to a spent channel alias drops
+    /// silently.
     pub fn take_channel_alias(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
         let alias = self.localize_ref_for_lookup(alias).into_owned();
         let sender = self
@@ -9100,8 +9074,8 @@ impl ProcessTable {
         &self.timers
     }
 
-    /// Arm a native one-shot timer owned by the executing process -- the
-    /// substrate op backing `Env::start_timer` / `Env::send_after` (v0.8 A6).
+    /// Arm a native one-shot timer owned by the executing process, the
+    /// substrate op backing `Env::start_timer` / `Env::send_after`.
     ///
     /// Validates `dest` (a local pid, or an atom naming a locally registered
     /// process, resolved to a live process at FIRE time; a remote pid or any
@@ -9488,9 +9462,8 @@ impl ProcessTable {
     /// expiry (handled in [`Self::expire_timers`]) resumes execution at the
     /// `timeout` opcode. No-op if the pid is not in the table.
     ///
-    /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`
-    /// (`emu/msg_instrs.tab`), which also stashes `$NEXT_INSTRUCTION` in
-    /// `c_p->def_arg_reg[0]`.
+    /// OTP: `erts_set_proc_timer_*` armed from `wait.src`/`wait.int`, which
+    /// also stashes `$NEXT_INSTRUCTION` in `c_p->def_arg_reg[0]`.
     pub fn arm_receive_timer(&mut self, pid: &ErlPid, deadline: u64, resume_ip: usize) {
         let pid_term = match self.processes.get(pid) {
             Some(proc) => Term::pid(proc.pid.clone()),
@@ -9517,7 +9490,7 @@ impl ProcessTable {
     }
 
     /// Arm a native selective-receive (`NativeOutcome::AwaitMailbox`) deadline
-    /// timer for `pid` and return its ref (v0.8 A5).
+    /// timer for `pid` and return its ref.
     ///
     /// Registers a [`dreamvm_timer::DeliveryKind::AwaitTimeout`] timer at
     /// `deadline` (absolute monotonic ms) targeting `pid`. Unlike
@@ -9574,7 +9547,7 @@ impl ProcessTable {
     /// `receive_timeout_resume_ip`. No-op if no timer is armed.
     ///
     /// OTP: `erts_cancel_proc_timer(c_p)` invoked when the receive completes
-    /// (the `remove_message` / `timeout` paths in `emu/msg_instrs.tab`).
+    /// (the `remove_message` / `timeout` paths).
     pub fn cancel_receive_timer(&mut self, pid: &ErlPid) {
         let armed_ref = self
             .processes
@@ -9883,11 +9856,11 @@ mod tests {
     /// `cons_alloc` dereferences the `*mut Region` installed at context-in for
     /// every cons allocation in the running process's slot. That
     /// pointer comes from `ProcessHeap::young_region_ptr`, and `Process` lives
-    /// by value, inline, in `ProcessTable.processes: HashMap<ErlPid, Process>`
-    /// (ADR 0014). A mid-slot `spawn` inserts into that `HashMap` synchronously
+    /// by value, inline, in `ProcessTable.processes: HashMap<ErlPid, Process>`.
+    /// A mid-slot `spawn` inserts into that `HashMap` synchronously
     /// (the spawn BIFs reach `processes.insert` inside the dispatch block), and
     /// an insert that crosses the load-factor threshold rehashes and *relocates
-    /// every entry* -- including the running `Process`.
+    /// every entry*, including the running `Process`.
     ///
     /// Storing the young `Region` inline would let a rehash
     /// dangle the installed pointer -- a use-after-move the very next
@@ -9947,8 +9920,8 @@ mod tests {
         );
     }
 
-    /// ADR 0015 C6: an in-process host minting self-pids from the table's
-    /// shared `Arc<PidGenerator>` must never collide with a table-spawned pid.
+    /// An in-process host minting self-pids from the table's shared
+    /// `Arc<PidGenerator>` must never collide with a table-spawned pid.
     ///
     /// This is the regression guard for the bug C6 fixes: before the field
     /// became `Arc<PidGenerator>`, the host's `DreamSubstrateTx` held a
@@ -10721,10 +10694,9 @@ mod tests {
         }
     }
 
-    /// R1 (v0.8): a reply sent to a *channel* alias -- the off-VM `call`/`eval`
-    /// reply route -- is handed to the waiting caller's channel and the alias
-    /// unregisters in the same step. A second reply to the same alias then finds
-    /// nothing and drops silently, exactly like a reply to a deactivated BEAM
+    /// A reply sent to a *channel* alias (the off-VM `call`/`eval` reply route)
+    /// is handed to the waiting caller's channel and the alias unregisters in
+    /// the same step. A second reply to the same alias then finds nothing and drops silently, exactly like a reply to a deactivated BEAM
     /// reply tag. The `Pid` send path
     /// (`deliver_send_local_alias_ref_delivers_locally`) is untouched: this arm
     /// only runs once `resolve_alias` has answered "no live pid alias".
@@ -11184,9 +11156,8 @@ mod tests {
     ///
     /// OTP reference: `dec_pid` converts an inbound external pid naming this
     /// node to an *internal* pid via `make_internal_pid`, dropping creation
-    /// (`external.c:3125`, gated on `dec_is_this_node`, `external.c:3107`);
-    /// an internal pid carries no creation (`erl_term.h:660`). DREAM does the
-    /// equivalent normalization at lookup time.
+    /// (gated on `dec_is_this_node`); an internal pid carries no creation.
+    /// DREAM does the equivalent normalization at lookup time.
     #[test]
     fn deliver_send_to_dist_round_tripped_local_pid_delivers() {
         let mut t = table();
@@ -11267,7 +11238,7 @@ mod tests {
     /// This is the process-registration half of the dialyzer `--build_plt`
     /// `exit(calling_self)` defect. OTP's `gen:call` does `Process = where(Name)`
     /// (i.e. `whereis(Name)`) then guards `Process =:= self() -> exit(calling_self)`
-    /// (`gen.erl:231`). The bug surfaced when a local pid that had round-tripped
+    /// in `gen:call`. The bug surfaced when a local pid that had round-tripped
     /// over distribution came back stamped with the live creation: keyed under
     /// the generator's creation (`0`), the stamped pid missed the
     /// `ProcessTable.processes` hash and a `Pid ! Msg` silently dropped. A
@@ -11280,9 +11251,9 @@ mod tests {
     ///   2. Routing to that resolved pid reaches the owner's mailbox under the
     ///      table key, regardless of the resolved pid's creation field.
     ///
-    /// OTP reference: `register.c::erts_whereis_name_to_id` (name -> owner id) +
-    /// `external.c:3107,3125` (`dec_pid` drops creation for a this-node pid, so
-    /// an internal pid's identity is `(num, ser)` only -- `erl_term.h:660`).
+    /// OTP reference: `erts_whereis_name_to_id` (name -> owner id) and
+    /// `dec_pid` (drops creation for a this-node pid, so an internal pid's
+    /// identity is `(num, ser)` only).
     #[test]
     fn whereis_resolves_to_owner_not_caller_under_creation_divergence() {
         let mut t = table();
@@ -11870,8 +11841,8 @@ mod tests {
     /// link-exit. After a linked parent exits abnormally, the child is still
     /// nominally `Runnable` (the kill is deferred to its next signal drain), so
     /// the raw `is_alive` flag reads `true`. OTP routes the alive-request
-    /// through the child's signal queue (`erl_bif_info.c:4078`), so the queued
-    /// fatal exit is processed first and the observer sees `false`.
+    /// through the child's signal queue, so the queued fatal exit is processed
+    /// first and the observer sees `false`.
     /// `is_alive_observed` must report that post-drain answer.
     ///
     /// Failing-first: before the fix, `is_process_alive/1` read `is_alive`
@@ -13823,7 +13794,7 @@ mod tests {
     /// A SPAWN_REQUEST carrying BOTH `link` and `monitor` records both: the
     /// remote parent in `links` AND the remote requester in `monitors_in`, and
     /// reports both flags set. OTP sets `SPO_LINK | SPO_MONITOR` and replies
-    /// with both bits (`erl_process.c:13099-13103`).
+    /// with both bits.
     #[test]
     fn apply_dist_spawn_request_with_link_and_monitor_records_both() {
         let mut t = table();
@@ -13911,7 +13882,7 @@ mod tests {
     /// surfaced `(child, remote_parent)` pair). This test only proves the local
     /// exit does not mishandle a remote link entry.
     ///
-    /// OTP: `erl_process.c:13065` `erts_link_dist_insert`; the reverse exit is
+    /// OTP: `erts_link_dist_insert`; the reverse exit is
     /// `erts_proc_sig_send_dist_link_exit` on local-process death.
     #[test]
     fn remote_linked_child_exit_is_clean_at_table_layer() {
@@ -14209,9 +14180,9 @@ mod tests {
         );
     }
 
-    /// With ADR 0022's `InboxDirectory` installed,
+    /// With the shared `InboxDirectory` installed,
     /// a cross-scheduler Send STAGES directly into the receiver's producer (not
-    /// onto the owning scheduler's inbox) and posts a payload-free `Wake` hint --
+    /// onto the owning scheduler's inbox) and posts a payload-free `Wake` hint,
     /// FIFO-safe by construction, migration-stable.
     #[test]
     fn cross_scheduler_send_stages_into_producer_and_wakes_with_directory() {
@@ -14757,7 +14728,7 @@ mod tests {
         }
     }
 
-    /// ADR 0022 point 4 guards against the dual-path FIFO hazard:
+    /// Decoupled delivery guards against the dual-path FIFO hazard:
     /// a sender that reached the receiver CROSS-SCHEDULER (staged an un-ingested
     /// message into its producer) and then became CO-RESIDENT via migration must
     /// keep its per-sender send order. The later same-scheduler send goes through
@@ -14822,7 +14793,7 @@ mod tests {
         );
     }
 
-    /// ADR 0022 point 4, the SIGNAL path (the exit-walk monitor-DOWN site): a
+    /// Decoupled delivery, the SIGNAL path (the exit-walk monitor-DOWN site): a
     /// sender's message and its later signal share ONE per-sender arrival stream
     /// in BEAM, so a monitor-DOWN delivered to an observer that has an earlier
     /// still-staged message must land BEHIND that message. Without the
@@ -15006,11 +14977,11 @@ mod tests {
         );
     }
 
-    /// M1 + ADR 0014 invariant #5 ("trap futures never cross schedulers"): a
-    /// trap-parked process is refused by `pack_for_migration`, so its in-flight
-    /// async-BIF future -- `handle.spawn`ed and polled only by its current
-    /// scheduler via `Scheduler::resume_completed_traps` -- is never yanked to a
-    /// sibling. `Process::is_migratable` is the predicate; this pins that the
+    /// Trap futures never cross schedulers: a trap-parked process is refused by
+    /// `pack_for_migration`, so its in-flight async-BIF future
+    /// (`handle.spawn`ed and polled only by its current scheduler via
+    /// `Scheduler::resume_completed_traps`) is never yanked to a sibling.
+    /// `Process::is_migratable` is the predicate; this pins that the
     /// pack ENTRY POINT honours it for a genuinely trap-parked record (status
     /// `TrapWaiting` + a live `pending_trap`), which is the trap-future-
     /// preservation guarantee at the migration seam. The sibling test

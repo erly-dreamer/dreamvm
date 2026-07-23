@@ -6,24 +6,24 @@
 //! helpers here operate synchronously once the owning scheduler has selected a
 //! signal for delivery.
 //!
-//! # BEAM-compat citation
+//! # BEAM reference
 //!
-//! EXIT message shape: `{'EXIT', From, Reason}` -- `erl_proc_sig_queue.c:1762`:
+//! EXIT message shape: `{'EXIT', From, Reason}`:
 //! ```c
 //! s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);
 //! ```
 //!
-//! DOWN message shape: `{'DOWN', Ref, process, From, Reason}` -- line 1767:
+//! DOWN message shape: `{'DOWN', Ref, process, From, Reason}`:
 //! ```c
 //! s_message = TUPLE5(hp, am_DOWN, s_ref, from_type, s_from, s_reason);
 //! ```
 //!
-//! trap_exit flag: `erl_process.h:1643`:
+//! trap_exit flag:
 //! ```c
 //! #define F_TRAP_EXIT (1 << 22) /* Trapping exit */
 //! ```
 //!
-//! Normal exit propagation rule (from `handle_exit_signal`, line 4758):
+//! Normal exit propagation rule (OTP `handle_exit_signal`):
 //! - If reason == normal AND target is NOT trap_exit AND the
 //!   `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is clear: signal is silently
 //!   consumed (the linked process does NOT die and does NOT receive a message).
@@ -39,9 +39,8 @@
 //! bypasses trap_exit and cannot be caught, and the recipient exits with
 //! reason `killed` (not `kill`). A `kill` arriving via LINK propagation
 //! (`op == EXIT_LINKED`) is an ordinary trappable abnormal exit whose reason
-//! stays `kill` -- the trap-exit bypass and the kill->killed rewrite are both
-//! guarded by `op == EXIT` (`erl_proc_sig_queue.c:4738`, `:4767`). See
-//! `deliver_exit_signal` for the full table.
+//! stays `kill`; the trap-exit bypass and the kill-to-killed rewrite are both
+//! guarded by `op == EXIT`. See `deliver_exit_signal` for the full table.
 
 use std::sync::OnceLock;
 
@@ -205,8 +204,8 @@ impl MonitorRef {
 
 /// Build an `{'EXIT', From, Reason}` term for the mailbox.
 ///
-/// OTP: `erl_proc_sig_queue.c:1762`:
-/// `s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);`
+/// OTP builds the EXIT message as
+/// `s_message = TUPLE3(hp, am_EXIT, s_from, s_reason);`.
 fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
     let exit_atom_idx = atom_table.intern("EXIT").expect("atom table cap exceeded");
     Term::tuple(vec![
@@ -298,8 +297,8 @@ impl SignalDispatch {
     ///
     /// Idempotent: calling `unlink` on processes that are not linked is safe.
     ///
-    /// OTP citation: `erl_process.c::erts_link_tree_delete` -- both sides'
-    /// link trees are updated atomically.
+    /// OTP: `erts_link_tree_delete`. Both sides' link trees are updated
+    /// atomically.
     pub fn unlink(a: &mut Process, b: &mut Process) {
         let a_pid = a.canonical_pid().clone();
         let b_pid = b.canonical_pid().clone();
@@ -329,8 +328,8 @@ impl SignalDispatch {
     ///   The target records that it is being monitored (so it can deliver
     ///   DOWN on exit) but is not affected by the observer's death.
     ///
-    /// OTP citation: `erl_process.c::erts_monitor_create` -- the monitor ref
-    /// is added to both the observer's and the target's monitor tables.
+    /// OTP: `erts_monitor_create`. The monitor ref is added to both the
+    /// observer's and the target's monitor tables.
     pub fn monitor(
         observer: &mut Process,
         target: &mut Process,
@@ -360,7 +359,7 @@ impl SignalDispatch {
     /// If `flush = true`, removes any pending `{'DOWN', Ref, ...}` message
     /// from the observer's mailbox matching the cancelled ref.
     ///
-    /// OTP citation: `demonitor/1,2` BIF -- removes the monitor from both
+    /// OTP: the `demonitor/1,2` BIF, which removes the monitor from both
     /// sides' tables. With `flush`, scans the mailbox for any already-queued
     /// DOWN and removes it.
     pub fn demonitor(observer: &mut Process, target: &mut Process, mref: &MonitorRef, flush: bool) {
@@ -427,7 +426,7 @@ impl SignalDispatch {
 
     /// Deliver an exit signal to `target` from `from_pid`.
     ///
-    /// Applies BEAM-faithful signal routing. `link_exit` is `true` when the
+    /// Applies BEAM signal routing. `link_exit` is `true` when the
     /// signal originated from link propagation (`ERTS_SIG_Q_OP_EXIT_LINKED`)
     /// and `false` for a direct `exit/2` BIF call (`ERTS_SIG_Q_OP_EXIT`).
     /// `normal_kills` is the `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag: it is set
@@ -444,21 +443,20 @@ impl SignalDispatch {
     /// | abnormal | n/a       | false     | process transitions to `Exiting(reason)`           |
     /// | abnormal | n/a       | true      | `{'EXIT', From, Reason}` into mailbox              |
     ///
-    /// The kill rows encode OTP `handle_exit_signal`
-    /// (`erl_proc_sig_queue.c:4738-4769`):
+    /// The kill rows encode OTP `handle_exit_signal`:
     ///
     /// - The trap-exit conversion guard is
-    ///   `(op != ERTS_SIG_Q_OP_EXIT || reason != am_kill) && trap_exit`
-    ///   (line 4738). A `kill` only bypasses `trap_exit` when `op == EXIT`
-    ///   (a direct `exit/2`); a `kill` arriving via link propagation
+    ///   `(op != ERTS_SIG_Q_OP_EXIT || reason != am_kill) && trap_exit`.
+    ///   A `kill` only bypasses `trap_exit` when `op == EXIT` (a direct
+    ///   `exit/2`); a `kill` arriving via link propagation
     ///   (`op == EXIT_LINKED`) is a trappable abnormal exit.
-    /// - The `kill` -> `killed` reason rewrite is guarded by
-    ///   `if (op == ERTS_SIG_Q_OP_EXIT && reason == am_kill)` (line 4767), so
-    ///   a link-propagated `kill` keeps the reason `kill`.
+    /// - The `kill` to `killed` reason rewrite is guarded by
+    ///   `if (op == ERTS_SIG_Q_OP_EXIT && reason == am_kill)`, so a
+    ///   link-propagated `kill` keeps the reason `kill`.
     /// - The normal-exit silent-consume guard is
-    ///   `reason == am_normal && !(flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS)`
-    ///   (line 4758): a normal exit terminates a non-trapping target only when
-    ///   `normal_kills` is set (the `exit(self(), normal)` quirk).
+    ///   `reason == am_normal && !(flags & ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS)`:
+    ///   a normal exit terminates a non-trapping target only when `normal_kills`
+    ///   is set (the `exit(self(), normal)` quirk).
     ///
     /// Returns `true` if the process is now dying (status set to `Exiting`);
     /// `false` if the signal was absorbed (normal/silenced or mailbox delivery).
@@ -486,12 +484,12 @@ impl SignalDispatch {
     ///
     /// When `trace_token` is `Some` and the target process traps exits, the
     /// token is attached to the `{'EXIT', From, Reason}` message envelope via
-    /// `push_with_token` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
-    /// `DOP_EXIT_TT` (`dist.c:2764-2802`; `erl_proc_sig_queue.c:4742-4754`).
+    /// `push_with_token`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
+    /// `DOP_EXIT_TT`.
     ///
-    /// OTP op 13 wire shape: `{13, FromPid, ToPid, TraceToken, Reason}` (5-tuple);
-    /// token position confirmed from `dist.c:2764`: `token = tuple[4]`,
-    /// `reason = tuple[5]` (`dist.h` op 13 = `DOP_EXIT_TT`).
+    /// OTP op 13 wire shape: `{13, FromPid, ToPid, TraceToken, Reason}`
+    /// (5-tuple); `token = tuple[4]`, `reason = tuple[5]` (op 13 =
+    /// `DOP_EXIT_TT`).
     pub fn deliver_exit_signal_with_token(
         target: &mut Process,
         from_pid: &Pid,
@@ -541,12 +539,10 @@ impl SignalDispatch {
     ///   (`op == EXIT_LINKED`) is a trappable abnormal exit whose reason stays
     ///   `kill`; it falls through to the abnormal arm.
     /// - A `normal` exit is silently consumed unless trap_exit is set, or the
-    ///   `normal_kills` flag (the `exit(self(), normal)` self-exit quirk,
-    ///   `erl_proc_sig_queue.c:4758-4763`) demands termination with reason
-    ///   `normal`.
+    ///   `normal_kills` flag (the `exit(self(), normal)` self-exit quirk)
+    ///   demands termination with reason `normal`.
     /// - A link-propagated `Kill` reason converts to the atom `kill`, NOT
-    ///   `killed`: the kill->killed rewrite is guarded by `op == EXIT`
-    ///   (`erl_proc_sig_queue.c:4767`).
+    ///   `killed`: the kill-to-killed rewrite is guarded by `op == EXIT`.
     ///
     /// Returns the [`ExitDelivery`] the caller acts on.
     pub fn classify_exit_signal(
@@ -689,7 +685,7 @@ impl SignalDispatch {
     ///
     /// ## GC roots: resume args must be passed in
     ///
-    /// OTP `garbage_collect_hibernate` (`erl_gc.c:1019`) calls
+    /// OTP `garbage_collect_hibernate` calls
     /// `full_sweep_heaps(p, ..., p->arg_reg, p->arity)`: the resume MFA's
     /// argument registers are live roots during the hibernate GC. Omitting
     /// them causes the GC to collect the resume args, corrupting the resume
@@ -702,9 +698,9 @@ impl SignalDispatch {
     /// resume context (e.g. unit tests exercising the GC-shrink behaviour)
     /// may pass `&[]`.
     ///
-    /// OTP citation: `erlang:hibernate/3` -- `erts_hibernate` in
-    /// `erl_process.c` routes through `garbage_collect_hibernate` which runs
-    /// a full sweep (`erl_gc.c:1019`), then deschedules the process.
+    /// OTP: `erlang:hibernate/3` (`erts_hibernate`) routes through
+    /// `garbage_collect_hibernate`, which runs a full sweep, then deschedules
+    /// the process.
     ///
     /// DREAM: we run `ProcessHeap::hibernate` (which is the full-GC +
     /// shrink path) and set status to `Hibernated`.

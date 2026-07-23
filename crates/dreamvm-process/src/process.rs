@@ -1,4 +1,4 @@
-//! `Process` -- the per-process lifecycle struct.
+//! `Process`, the per-process lifecycle struct.
 //!
 //! Holds all BEAM-observable process state except for the interpreter's
 //! execution registers (those live in `dreamvm_interp::ProcessImpl<P>`).
@@ -6,7 +6,7 @@
 //!
 //! # Field notes
 //!
-//! - `pid`: identity via `dreamvm_term::Pid` (wraps `erly_symbols::Pid`, ADR 0004).
+//! - `pid`: identity via `dreamvm_term::Pid` (wraps `erly_symbols::Pid`).
 //! - `parent`: the spawning process; `None` for the first process.
 //! - `heap`: per-process generational heap from `dreamvm-gc`.
 //! - `inbox`: arrival-ordered messages and typed process signals.
@@ -347,15 +347,11 @@ pub enum FiberDeliver {
 
 /// A BIF future parked on a process while its async work is in flight.
 ///
-/// Replaces the global `async_bif::Registry` (Mutex<HashMap<Pid, PendingTrap>>)
-/// per task #4 (`docs/process/trap-state-on-process-design.md`). The trap's
-/// future lives on `Process::pending_trap`; the scheduler polls it at slot
-/// entry (`resume_completed_traps`) using a no-op `Waker`.
+/// The trap's future lives on [`Process::pending_trap`]; the scheduler polls it
+/// at slot entry (`resume_completed_traps`) using a no-op `Waker`.
 ///
 /// The `Result<Term, Exception>` resolution lets an async BIF inject an
-/// exception at resume -- something the old `TrapResult = Term` channel
-/// could not express (pg encoded `PgClientError` as a term to work around
-/// this; see commit `aaf436d`).
+/// exception at resume, which a plain term channel could not express.
 pub type TrapFuture = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
 
 /// A `TrapFuture` wrapped so that it satisfies `Debug` bounds.
@@ -478,12 +474,11 @@ impl PendingApplyFun {
     }
 }
 
-/// A parked cross-process introspection request (ADR 0016 and
-/// `docs/design/observability-o4-introspection.md`).
+/// A parked cross-process introspection request.
 ///
 /// `process_info(OtherPid, Key)` for a snapshot key (`current_stacktrace`, ...)
 /// cannot be answered where it is requested: the value lives in the *target's*
-/// layer-7 `ProcessImpl` (`call_stack` / `pdict` / `ip`), reachable only while
+/// execution state (`call_stack` / `pdict` / `ip`), reachable only while
 /// the interpreter runs the target's slot. So the requester parks one of these
 /// onto the target `Process` (this field's vec) and traps; the interpreter
 /// drains it at the target's next slot, snapshots the target's own execution
@@ -652,24 +647,24 @@ pub enum PurgeReturnShape {
 /// `process_info(Pid, garbage_collection_info)`.
 ///
 /// OTP serves `garbage_collection_info` as an 11-key proplist computed in one
-/// `erts_process_gc_info` pass (`erl_gc.c:3627-3695`). Five of the eleven keys
+/// `erts_process_gc_info` pass. Five of the eleven keys
 /// (`heap_block_size`, `old_heap_block_size`, `recent_size`, `old_heap_size`,
-/// `heap_size`) read the layer-6 [`ProcessHeap`]; one (`stack_size`) reads the
-/// layer-7 interp Y-stack; the remaining five are binary-vheap / message-buffer
+/// `heap_size`) read the [`ProcessHeap`]; one (`stack_size`) reads the
+/// interpreter Y-stack; the remaining five are binary-vheap / message-buffer
 /// counters DREAM does not separately track. Because one element (`stack_size`)
 /// is only reachable from the target's own dispatch context, the whole key is
 /// served through one owner-routed introspection snapshot for a consistent
 /// point-in-time view. This struct carries the heap-derived values gathered at
-/// the serve point, where the layer-6 `Process` is in hand; the interpreter
+/// the serve point, where the `Process` is in hand; the interpreter
 /// threads `y_top` alongside for the `stack_size` element.
 ///
 /// # Necessarily-approximate values (flagged, never silently wrong)
 ///
 /// DREAM's `ProcessHeap` is a generational `Vec` model, not OTP's contiguous
-/// word arena, so several OTP counters have no exact DREAM analogue. Each maps to
-/// the closest faithful DREAM value; the differential oracle pins the 11 KEYS +
-/// fixed order and integer types, not the allocator-dependent exact counts. The
-/// approximations are:
+/// word arena, so several OTP counters have no exact DREAM analogue. Each maps
+/// to the closest DREAM analogue; the differential oracle pins the 11 keys and
+/// their fixed order and integer types, not the allocator-dependent exact
+/// counts. The approximations are:
 ///
 /// - `mbuf_size` -> `0`: DREAM has no off-heap message-buffer (`MBUF`) chain.
 /// - `recent_size` -> `young_len`: DREAM has no `HIGH_WATER` mark; the young
@@ -678,14 +673,14 @@ pub enum PurgeReturnShape {
 ///   `bin_old_vheap_block_size` -> `0`: DREAM does not track a separate binary
 ///   virtual heap; refc-binary accounting is not split into vheap generations.
 /// - `bin_vheap_block_size` -> `min_bin_vheap_size`: the configured floor is the
-///   closest faithful "block size" DREAM can report.
+///   closest "block size" DREAM can report.
 ///
 /// The exact-analogue values: `heap_block_size` = young capacity,
 /// `old_heap_block_size` = old capacity, `heap_size` = young length,
 /// `old_heap_size` = old length, `stack_size` = `y_top` (threaded by the interp).
 #[derive(Debug, Clone, Copy)]
 pub struct GcInfoSnapshot {
-    /// Old-generation capacity (OTP `OLD_HEND - OLD_HEAP`): `heap.old_limit()`.
+    /// Old-generation capacity (OTP `OLD_Hend - OLD_HEAP`): `heap.old_limit()`.
     pub old_heap_block_size: usize,
     /// Young-generation capacity (OTP `HEAP_SIZE`): `heap.young_limit()`.
     pub heap_block_size: usize,
@@ -698,8 +693,8 @@ pub struct GcInfoSnapshot {
     /// Young-generation live word count (OTP `HEAP_TOP - HEAP_START`):
     /// `heap.young_len()`.
     pub heap_size: usize,
-    /// Configured minimum binary virtual-heap size, the closest faithful
-    /// "block size" DREAM reports for `bin_vheap_block_size`.
+    /// Configured minimum binary virtual-heap size, the closest "block size"
+    /// DREAM reports for `bin_vheap_block_size`.
     pub min_bin_vheap_size: usize,
 }
 
@@ -771,9 +766,8 @@ pub enum ProcessStatus {
     /// monitor per suspender; DREAM folds the schedulable run states into this
     /// single status while the count map carries the per-suspender accounting.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.c`
-    /// `erts_internal_suspend_process_2` / `resume_process_1`;
-    /// `ERTS_PSFLG_SUSPENDED` in `erl_process.h`.
+    /// OTP: `erts_internal_suspend_process_2` / `resume_process_1` and the
+    /// `ERTS_PSFLG_SUSPENDED` flag.
     Suspended,
     /// Exit has been initiated; cleanup (link/monitor notification) in progress.
     Exiting(ExitStatusReason),
@@ -821,56 +815,54 @@ pub struct ExitStatusReason {
 /// OTP tracks each `monitor_nodes` subscription independently: every
 /// `process_flag({monitor_nodes, MapOpts}, true)` call inserts a nodes-monitor
 /// keyed by the normalised option bitmask, and `send_nodes_mon_msgs` emits ONE
-/// message per live subscription (`erts/emulator/beam/dist.c`). A process that
+/// message per live subscription. A process that
 /// holds two subscriptions with different option maps therefore receives two
-/// DISTINCT Info shapes on a single nodeup/nodedown -- the counter model that
+/// DISTINCT Info shapes on a single nodeup/nodedown; the counter model that
 /// preceded this type could not represent that (it only knew aggregate counts,
 /// so it could not tell `#{connection_id => true}` + `#{node_type => all}` apart
 /// from one subscription carrying both keys).
 ///
-/// Empirically pinned against OTP 29.0.1 (ADR 0008 differential):
+/// Empirically pinned against OTP 29.0.1:
 ///   * two subscriptions with the *same* opts -> two messages (one per call);
 ///   * `monitor_nodes(false, Opts)` removes exactly one matching subscription;
 ///   * delivery order follows subscription order within a process.
 ///
 /// This mirrors the emulator's `ERTS_NODES_MON_OPT_*` bitmask exactly. OTP gates
-/// the message shape on `!opts` (`dist.c::send_nodes_mon_msgs`): when the whole
+/// the message shape on `!opts` (`send_nodes_mon_msgs`): when the whole
 /// bitmask is zero the message is the bare 2-tuple `{nodeup|nodedown, Node}`;
 /// otherwise it is the 3-tuple `{..., Info}`. Crucially, the `INFO_MAP` bit
 /// counts toward "non-zero", so an EMPTY map subscription
 /// (`monitor_nodes(true, #{})`) yields `{nodeup, Node, #{}}` (3-tuple, empty
 /// map) while an EMPTY list subscription (`monitor_nodes(true, [])`, which
-/// net_kernel normalises to `#{list => true}` -- a marker that only clears
+/// net_kernel normalises to `#{list => true}`, a marker that only clears
 /// `INFO_MAP` and sets no opts bit) collapses to opts=0 and yields the bare
-/// 2-tuple. This is verified differentially against OTP 29.0.1 (ADR 0008).
+/// 2-tuple. This is verified differentially against OTP 29.0.1.
 ///
 /// `info_map` is the `INFO_MAP` bit (flat-map Info vs legacy proplist Info).
 /// When `info_map` is clear and any other key is set, Info is a proplist.
 ///
-/// OTP source: `erts/emulator/beam/dist.c::erts_monitor_nodes` (option parse,
-/// the `ERTS_NODES_MON_OPT_*` bits) and `send_nodes_mon_msgs` (per-subscription
-/// emit, the `!opts` 2-tuple test).
+/// OTP: `erts_monitor_nodes` (option parse, the `ERTS_NODES_MON_OPT_*` bits) and
+/// `send_nodes_mon_msgs` (per-subscription emit, the `!opts` 2-tuple test).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MonitorNodesOpts {
     /// `ERTS_NODES_MON_OPT_INFO_MAP`. Set => flat-map Info `#{...}`; clear (with
     /// some other bit set) => legacy proplist Info `[{...}, ...]`. A subscription
     /// with `info_map` set but no other bit still emits a 3-tuple with an empty
-    /// map `#{}` -- OTP's `!opts` test treats `INFO_MAP` as non-zero.
+    /// map `#{}`; OTP's `!opts` test treats `INFO_MAP` as non-zero.
     pub info_map: bool,
-    /// `ERTS_NODES_MON_OPT_CONN_ID` (`connection_id => true`) -- include the
+    /// `ERTS_NODES_MON_OPT_CONN_ID` (`connection_id => true`): include the
     /// `connection_id` association.
     pub conn_id: bool,
-    /// The `node_type => visible|hidden|all` selection -- one of the
+    /// The `node_type => visible|hidden|all` selection, one of the
     /// `ERTS_NODES_MON_OPT_TYPE_*` bit combinations. Drives BOTH the
     /// per-event delivery filter (a `Visible` subscriber must not see a hidden
     /// node up/down, and vice versa) AND whether the `node_type` association is
     /// included in the Info term (`None` => omit the key).
     ///
-    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the
-    /// per-subscription `type` filter, lines 6961-6979) +
+    /// OTP: `send_nodes_mon_msgs` (the per-subscription `type` filter) and
     /// `erts_monitor_nodes` option parse (`am_visible|am_hidden|am_all`).
     pub node_type: NodeTypeOpt,
-    /// `ERTS_NODES_MON_OPT_DOWN_REASON` (`nodedown_reason => true`) -- include
+    /// `ERTS_NODES_MON_OPT_DOWN_REASON` (`nodedown_reason => true`): include
     /// `{nodedown_reason, Reason}` on nodedown only.
     pub reason: bool,
 }
@@ -882,20 +874,20 @@ pub struct MonitorNodesOpts {
 /// = no `node_type` option at all (which OTP treats as visible-only for the
 /// delivery filter but omits the `node_type` key from the Info term).
 ///
-/// OTP source: `erts/emulator/beam/dist.c` lines 6697-6704 (the bit defs) +
-/// 6961-6979 (the filter) + 7129-7135 (the reported `type` atom).
+/// OTP: the `ERTS_NODES_MON_OPT_TYPE_*` bit definitions, the per-subscription
+/// type filter, and the reported `type` atom in `send_nodes_mon_msgs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NodeTypeOpt {
-    /// No `node_type` option -- OTP delivers to this subscription only for
+    /// No `node_type` option. OTP delivers to this subscription only for
     /// VISIBLE nodes (the `if (!opts) { if (type != am_visible) continue; }`
     /// and `am_visible` default arms), and omits the `node_type` Info key.
     #[default]
     None,
-    /// `node_type => visible` -- visible nodes only; Info key `visible`.
+    /// `node_type => visible`: visible nodes only; Info key `visible`.
     Visible,
-    /// `node_type => hidden` -- hidden nodes only; Info key `hidden`.
+    /// `node_type => hidden`: hidden nodes only; Info key `hidden`.
     Hidden,
-    /// `node_type => all` -- both visible and hidden; Info key carries the
+    /// `node_type => all`: both visible and hidden; Info key carries the
     /// node's actual type.
     All,
 }
@@ -905,7 +897,7 @@ impl NodeTypeOpt {
     /// node of the given visibility (`is_hidden`). Mirrors OTP's
     /// `send_nodes_mon_msgs` per-subscription type switch.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` 6961-6979.
+    /// OTP: the `send_nodes_mon_msgs` per-subscription type filter.
     pub fn admits(self, is_hidden: bool) -> bool {
         match self {
             // No option -> visible nodes only (the `if (!opts)` arm requires
@@ -936,7 +928,7 @@ impl MonitorNodesOpts {
         reason: false,
     };
 
-    /// The subscription the native `Env::monitor_nodes` verb installs (v0.8 C7):
+    /// The subscription the native `Env::monitor_nodes` verb installs:
     /// the legacy proplist Info form with every association visible
     /// (`connection_id` + `node_type` for both visible and hidden peers +
     /// `nodedown_reason`), so a native subscriber's `Delivery::NodeUp` /
@@ -950,10 +942,10 @@ impl MonitorNodesOpts {
         reason: true,
     };
 
-    /// True when the whole opts bitmask is zero -- OTP's `!opts` test that
+    /// True when the whole opts bitmask is zero, OTP's `!opts` test that
     /// selects the bare 2-tuple `{nodeup|nodedown, Node}` shape.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (`if (!opts)`).
+    /// OTP: the `send_nodes_mon_msgs` `if (!opts)` test.
     pub fn is_bare(&self) -> bool {
         !self.info_map && !self.conn_id && self.node_type == NodeTypeOpt::None && !self.reason
     }
@@ -965,8 +957,8 @@ impl MonitorNodesOpts {
 
 /// Per-process behavioural flags.
 ///
-/// Set by `process_flag/2`. The flags are BEAM-faithful; `priority` drives the
-/// scheduler's four-level priority run queue (`dreamvm-sched::queue`).
+/// Set by `process_flag/2`. `priority` drives the scheduler's four-level
+/// priority run queue (`dreamvm-sched::queue`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessFlags {
     /// Whether this process traps exit signals as messages.
@@ -976,7 +968,7 @@ pub struct ProcessFlags {
     /// Normal exits (`reason = normal`) always deliver a message when
     /// `trap_exit = true`.
     ///
-    /// OTP citation: `erl_process.h` line 1643: `#define F_TRAP_EXIT (1 << 22)`.
+    /// OTP: `F_TRAP_EXIT` (`1 << 22`).
     pub trap_exit: bool,
 
     /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
@@ -989,7 +981,7 @@ pub struct ProcessFlags {
     ///
     /// Honored by the scheduler: it is mirrored into `Task.priority` (synced
     /// from this field at each re-enqueue) which selects the lane in
-    /// `dreamvm-sched::queue::PriorityQueue` -- strict `Max`/`High`, plus the
+    /// `dreamvm-sched::queue::PriorityQueue`, with strict `Max`/`High` plus the
     /// BEAM 1:8 `Normal`/`Low` fairness ratio. A change via
     /// `process_flag(priority, P)` takes effect at the process's next
     /// scheduling decision, matching OTP `erts_set_process_priority`.
@@ -999,13 +991,13 @@ pub struct ProcessFlags {
     ///
     /// APPLIED: when set, a distributed send over a busy (`+zdbbl`-crossed)
     /// connection does NOT suspend the sender. OTP sets `ctx->ignore_busy` for a
-    /// process with `F_ASYNC_DIST` (`dist.c:3273`), skipping the `!ctx->ignore_busy`
-    /// suspend at `dist.c:3685`. DREAM honors it at
-    /// [`crate::ProcessTable::suspend_on_dist_port`] (the busy-dist-port park seam):
-    /// an `async_dist` sender is never parked off the run queue.
+    /// process with `F_ASYNC_DIST`, skipping the busy-port suspend. DREAM
+    /// honors it at [`crate::ProcessTable::suspend_on_dist_port`] (the
+    /// busy-dist-port park seam): an `async_dist` sender is never parked off
+    /// the run queue.
     ///
-    /// OTP source: `erl_process.h::F_ASYNC_DIST` (`1 << 28`),
-    /// `bif.c::process_flag_2` `am_async_dist` arm.
+    /// OTP: `F_ASYNC_DIST` (`1 << 28`) and the `process_flag_2`
+    /// `am_async_dist` arm.
     pub async_dist: bool,
 
     /// `process_flag(sensitive, Bool)` per-process flag.
@@ -1019,44 +1011,35 @@ pub struct ProcessFlags {
     /// - `process_info(P, messages)` -> `{messages, []}`;
     ///   `process_info(P, dictionary)` -> `{dictionary, []}`;
     ///   `process_info(P, {dictionary, Key})` -> `undefined`
-    ///   (`erl_bif_info.c` `ERTS_IS_PROC_SENSITIVE(rp)` guards). `mq_len` is not
-    ///   scrubbed. Crashdumps carry no message/stack/dictionary payloads in DREAM,
-    ///   so OTP's crashdump payload-scrub has no DREAM analogue to apply.
+    ///   (the `ERTS_IS_PROC_SENSITIVE` guards). `mq_len` is not scrubbed.
+    ///   Crashdumps carry no message/stack/dictionary payloads in DREAM, so
+    ///   OTP's crashdump payload-scrub has no DREAM analogue to apply.
     ///
-    /// OTP source: `erl_process.h::F_SENSITIVE`,
-    /// `bif.c::process_flag_2` `am_sensitive` arm.
+    /// OTP: `F_SENSITIVE` and the `process_flag_2` `am_sensitive` arm.
     pub sensitive: bool,
 
     /// Subscription counter for the `monitor_nodes` per-process flag
-    /// (`process_flag(monitor_nodes, true | false)` -- the legacy
-    /// per-process node-monitor surface that
-    /// `net_kernel:monitor_nodes/{1,2}` wraps). OTP stores this on the
-    /// process control block as `MONITOR_NODES(c_p)`; `process_flag` returns
-    /// the PRIOR count as an integer, which is load-bearing for
+    /// (`process_flag(monitor_nodes, true | false)`, the legacy per-process
+    /// node-monitor surface that `net_kernel:monitor_nodes/{1,2}` wraps). OTP
+    /// stores this on the process control block as `MONITOR_NODES(c_p)`;
+    /// `process_flag` returns the PRIOR count as an integer, which
     /// `net_kernel:monitor_nodes/1`'s guard `case ... of N when
-    /// is_integer(N) -> ok end`. The integer-vs-atom bug behind that guard
-    /// was the iter-49 25-GiB spawn-loop crash; this field is the
-    /// architectural fix queued in the post-iter-52 issues queue.
+    /// is_integer(N) -> ok end` relies on. `true` increments, `false`
+    /// decrements (saturating at 0). Reading back returns the value that was
+    /// current *before* the increment / decrement, matching OTP's prior-value
+    /// semantics.
     ///
-    /// Iter 49 returned a hardcoded `0`; iter 56 wires the real counter.
-    /// `true` increments, `false` decrements (saturating at 0). Reading
-    /// back returns the value that was current *before* the increment /
-    /// decrement, matching OTP's prior-value semantics.
-    ///
-    /// OTP source: `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes`
-    /// arm and `erts/emulator/beam/erl_process.h::MONITOR_NODES`.
+    /// OTP: the `process_flag_2` `am_monitor_nodes` arm and `MONITOR_NODES`.
     /// The live `net_kernel:monitor_nodes/{1,2}` subscriptions held by this
     /// process, as an ordered multiset of option sets.
     ///
     /// OTP tracks each `monitor_nodes(true, Opts)` call as an independent
     /// nodes-monitor and emits ONE message per live subscription on each
-    /// nodeup/nodedown (`erts/emulator/beam/dist.c::send_nodes_mon_msgs`). This
-    /// replaces the earlier aggregate-counter model, which could not represent a
-    /// process holding two subscriptions with *different* option maps: the
-    /// counters knew "1 conn_id, 1 node_type" but not whether that was one
-    /// subscription wanting both keys or two subscriptions wanting one key each.
-    /// OTP delivers two distinct Info shapes in the latter case (verified
-    /// differentially against OTP 29.0.1, ADR 0008).
+    /// nodeup/nodedown (`send_nodes_mon_msgs`). OTP delivers two distinct Info
+    /// shapes when a process holds two subscriptions with *different* option
+    /// maps (verified differentially against OTP 29.0.1); an aggregate counter
+    /// cannot distinguish one subscription wanting both keys from two
+    /// subscriptions wanting one key each.
     ///
     /// Subscribe (`true`) pushes; unsubscribe (`false`) removes the first
     /// matching entry. The vec is empty for the overwhelming common case (no
@@ -1065,16 +1048,15 @@ pub struct ProcessFlags {
     /// monitor list and which the nodeup/nodedown fan-out replays.
     ///
     /// `process_flag(monitor_nodes, _)` returns the PRIOR subscription count as
-    /// an integer (load-bearing for `net_kernel:monitor_nodes/1`'s
-    /// `is_integer(N)` guard); that count is `self.monitor_nodes.len()`.
+    /// an integer (the count `net_kernel:monitor_nodes/1`'s `is_integer(N)`
+    /// guard requires); that count is `self.monitor_nodes.len()`.
     ///
-    /// OTP source: `erts/emulator/beam/dist.c::erts_monitor_nodes`
-    /// (per-subscription tree) + `send_nodes_mon_msgs` (per-subscription emit);
-    /// `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes` arm
-    /// (prior-count return).
+    /// OTP: `erts_monitor_nodes` (per-subscription tree) and
+    /// `send_nodes_mon_msgs` (per-subscription emit); the `process_flag_2`
+    /// `am_monitor_nodes` arm (prior-count return).
     pub monitor_nodes: Vec<MonitorNodesOpts>,
 
-    /// The kernel-event sources this process has opted into (v0.8 C7).
+    /// The kernel-event sources this process has opted into.
     ///
     /// One bit per source (OS signals / node topology / pg membership), set by
     /// the native `Env` verbs (`trap_signal` / `monitor_nodes` / `pg_monitor`).
@@ -1093,8 +1075,8 @@ pub struct ProcessFlags {
     /// Tracks which trace event classes are active for this process.
     /// When non-zero, the tracer field below holds the tracer PID.
     ///
-    /// OTP source: `erl_process.h::F_TRACE_*` flag constants.
-    /// DREAM uses a plain u32 bitmask mirroring OTP's layout.
+    /// OTP: the `F_TRACE_*` flag constants. DREAM uses a plain u32 bitmask
+    /// mirroring OTP's layout.
     pub trace_flags: u32,
 
     /// The tracer PID receiving trace events for this process.
@@ -1102,12 +1084,12 @@ pub struct ProcessFlags {
     /// `None` when `trace_flags == 0` or when no tracer was supplied.
     /// When `None` and trace_flags is non-zero, the calling process
     /// (the one that issued `erlang:trace/3`) acts as the tracer
-    /// (OTP's "no tracer specified -> caller" rule).
+    /// (OTP's "no tracer specified, use caller" rule).
     ///
-    /// OTP source: `erl_process.h::ErtsTracer` on the process PCB.
+    /// OTP: `ErtsTracer` on the process PCB.
     pub tracer: Option<ErlPid>,
 
-    /// `process_flag(error_handler, Module)` -- the module to call when an
+    /// `process_flag(error_handler, Module)`: the module to call when an
     /// undefined function is invoked on this process.
     ///
     /// Default: `error_handler` (the OTP stdlib module `error_handler.erl`,
@@ -1124,11 +1106,10 @@ pub struct ProcessFlags {
     ///
     /// `None` means "use the default `error_handler` module".
     ///
-    /// OTP source: `erl_process.h::F_TRAP_EXIT` neighbour, set in
-    /// `bif.c::process_flag_2` `am_error_handler` arm.
+    /// OTP: set by the `process_flag_2` `am_error_handler` arm.
     pub error_handler: Option<AtomIndex>,
 
-    /// `process_flag(max_heap_size, Size)` -- maximum total heap in words.
+    /// `process_flag(max_heap_size, Size)`: maximum total heap in words.
     ///
     /// When the GC determines that the total live heap (young + old) after
     /// collection exceeds this limit, it kills the process with reason
@@ -1136,36 +1117,35 @@ pub struct ProcessFlags {
     ///
     /// `None` means "no limit" (default).
     ///
-    /// OTP source: `erl_process.h::max_heap_size` on the process control
-    /// block; enforced in `erl_gc.c::need_fullsweep` + `erts_garbage_collect`.
-    /// BEAM's `process_flag/2` `am_max_heap_size` arm parses the value as
-    /// either an integer or a map `#{ size => N, kill => bool, error_logger => bool }`.
-    /// DREAM accepts the integer form; the map form is deferred (no consumer).
+    /// OTP: `max_heap_size` on the process control block, enforced by
+    /// `need_fullsweep` and `erts_garbage_collect`. BEAM's `process_flag/2`
+    /// `am_max_heap_size` arm parses the value as either an integer or a map
+    /// `#{ size => N, kill => bool, error_logger => bool }`. DREAM accepts the
+    /// integer form; the map form is deferred (no consumer).
     pub max_heap_size: Option<usize>,
 
     /// Whether to kill the process when `max_heap_size` is exceeded.
     ///
-    /// OTP source: the `kill` key in the `max_heap_size` map option; stored
-    /// in `ERTS_PROC_SET_MAX_HEAP_SIZE` flags (`MAX_HEAP_SIZE_KILL`).
-    /// When false, the GC logs a warning (if `error_logger` is set) but does
-    /// not kill. Default: true (kill on exceed).
+    /// OTP: the `kill` key in the `max_heap_size` map option, stored in the
+    /// `MAX_HEAP_SIZE_KILL` flag. When false, the GC logs a warning (if
+    /// `error_logger` is set) but does not kill. Default: true (kill on
+    /// exceed).
     ///
-    /// OTP source: `erl_process.h::MAX_HEAP_SIZE_KILL`; `erl_gc.c::reached_max_heap_size`.
+    /// OTP: `MAX_HEAP_SIZE_KILL` and `reached_max_heap_size`.
     pub max_heap_size_kill: bool,
 
     /// Whether to emit an error-logger message when `max_heap_size` is exceeded.
     ///
-    /// OTP source: the `error_logger` key in the `max_heap_size` map option;
-    /// stored in the `MAX_HEAP_SIZE_LOG` bit of `MAX_HEAP_SIZE_FLAGS_GET(p)`.
-    /// When true, a `heap_size_limit_reached` diagnostic is logged regardless
-    /// of whether the process is also killed. Default: true (log on exceed).
+    /// OTP: the `error_logger` key in the `max_heap_size` map option, stored in
+    /// the `MAX_HEAP_SIZE_LOG` bit. When true, a `heap_size_limit_reached`
+    /// diagnostic is logged regardless of whether the process is also killed.
+    /// Default: true (log on exceed).
     ///
-    /// OTP source: `erl_process.h::MAX_HEAP_SIZE_LOG`;
-    /// `erl_gc.c::reached_max_heap_size` `MAX_HEAP_SIZE_LOG` branch;
-    /// `bif.c::erts_max_heap_size` `am_error_logger` key.
+    /// OTP: `MAX_HEAP_SIZE_LOG` and the `reached_max_heap_size`
+    /// `MAX_HEAP_SIZE_LOG` branch.
     pub max_heap_size_error_logger: bool,
 
-    /// `process_flag(fullsweep_after, N)` -- major GC after N minor GCs.
+    /// `process_flag(fullsweep_after, N)`: major GC after N minor GCs.
     ///
     /// Wired to `ProcessHeap::set_max_minor_gcs(N as u16)` so the GC crate
     /// auto-escalates to a major (full-sweep) collection after exactly N
@@ -1173,20 +1153,19 @@ pub struct ProcessFlags {
     ///
     /// `None` means "use the heap's current `max_minor_gcs`" (unset / default).
     ///
-    /// OTP source: `bif.c::process_flag_2` `am_fullsweep_after` arm;
-    /// `erl_gc.c::MAX_GEN_GCS` / `erts_set_gc_state`.
+    /// OTP: the `process_flag_2` `am_fullsweep_after` arm and `MAX_GEN_GCS` /
+    /// `erts_set_gc_state`.
     pub fullsweep_after: Option<u32>,
 
-    /// `process_flag(min_bin_vheap_size, N)` -- minimum binary virtual heap size.
+    /// `process_flag(min_bin_vheap_size, N)`: minimum binary virtual heap size.
     ///
     /// In BEAM, binaries larger than 64 bytes live on a shared binary heap
     /// (the "binary vheap") and are reference-counted; the virtual heap size
     /// tracks how much binary data the process references. DREAM does not
-    /// have a separate binary vheap at v0.6 (all terms including binaries
-    /// live on the process heap as `Repr::Binary`). This flag is stored for
-    /// honest read-back but has no GC effect at v0.6.
+    /// maintain a separate binary vheap; this flag is stored for read-back but
+    /// has no GC effect.
     ///
-    /// OTP source: `erl_process.h::min_vheap_size`.
+    /// OTP: `min_vheap_size`.
     pub min_bin_vheap_size: usize,
 
     /// `process_flag(message_queue_data, Mode)` -- mailbox storage policy.
@@ -1250,15 +1229,14 @@ pub struct ProcessFlags {
     /// System processes are spawned by `erts_internal:spawn_system_process/3`
     /// and are used for kernel-internal init work (e.g. `prim_file`,
     /// `prim_socket`). The flag is analogous to OTP's `ERTS_STC_FLG_SYSTEM_PROC`
-    /// on `p->static_flags` (set via `SPO_SYSTEM_PROC` in `erl_spawn_system_process`
-    /// in `erts/emulator/beam/erl_init.c`).
+    /// on `p->static_flags` (set via `SPO_SYSTEM_PROC` in
+    /// `erl_spawn_system_process`).
     ///
     /// In DREAM, "static" (immutable after spawn) and "process_flag-settable"
     /// flags live together in `ProcessFlags`; the distinction is enforced by
-    /// convention -- `system_process` is only written by the spawn path.
+    /// convention: `system_process` is only written by the spawn path.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.h::ERTS_STC_FLG_SYSTEM_PROC`;
-    /// `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
+    /// OTP: `ERTS_STC_FLG_SYSTEM_PROC` and `erts_internal_is_system_process_1`.
     pub system_process: bool,
 
     /// Per-process seq_trace token.
@@ -1266,11 +1244,10 @@ pub struct ProcessFlags {
     /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
     /// queried component in that state. `Some(token)` carries the live token
     /// state set via `seq_trace/2`. The token is propagated through local-node
-    /// send/receive automatically at v0.6 (see `ProcessTable::deliver_send`
-    /// and `Process::apply_inbound_seq_trace_token`).
+    /// send/receive automatically (see `ProcessTable::deliver_send` and
+    /// `Process::apply_inbound_seq_trace_token`).
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN(c_p)`;
-    /// `erts/emulator/beam/bif.c::seq_trace_2`.
+    /// OTP: `SEQ_TRACE_TOKEN(c_p)` and `seq_trace_2`.
     pub seq_trace_token: Option<SeqTraceToken>,
 
     /// `system_monitor({long_message_queue, {Off, On}})` armed-HIGH edge flag.
@@ -1279,11 +1256,10 @@ pub struct ProcessFlags {
     /// long_message_queue, true}` the next time its mailbox length is observed
     /// at or above the `On` (high) limit. Firing flips the process to armed-LOW
     /// (`msgq_mon_high = false`, `msgq_mon_low = true`) so the `true` edge fires
-    /// exactly once per up-crossing -- the OTP edge-trigger semantics.
+    /// exactly once per up-crossing, the OTP edge-trigger semantics.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.h:1662`
-    /// `FS_MON_MSGQ_LEN_HIGH (1 << 12)`; the toggle lives in
-    /// `erl_trace.c::monitor_long_msgq_on`.
+    /// OTP: `FS_MON_MSGQ_LEN_HIGH` (`1 << 12`); the toggle lives in
+    /// `monitor_long_msgq_on`.
     pub msgq_mon_high: bool,
 
     /// `system_monitor({long_message_queue, {Off, On}})` armed-LOW edge flag.
@@ -1293,37 +1269,37 @@ pub struct ProcessFlags {
     /// at or below the `Off` (low) limit. Firing flips the process back to
     /// armed-HIGH so the `false` edge fires exactly once per down-crossing.
     ///
-    /// OTP source: `erts/emulator/beam/erl_process.h:1663`
-    /// `FS_MON_MSGQ_LEN_LOW (1 << 13)`; the toggle lives in
-    /// `erl_trace.c::monitor_long_msgq_off`.
+    /// OTP: `FS_MON_MSGQ_LEN_LOW` (`1 << 13`); the toggle lives in
+    /// `monitor_long_msgq_off`.
     pub msgq_mon_low: bool,
 
-    /// Pin this process to its current scheduler -- steal-on-idle / spawn-placement
-    /// must never migrate it (multi-scheduler K-A). Distinct from `system_process`:
+    /// Pin this process to its current scheduler: steal-on-idle and
+    /// spawn-placement must never migrate it. Distinct from `system_process`:
     /// it carries the same migration pin WITHOUT the `is_system_process/1`
-    /// observability (so a pinned process stays a plain user process to BEAM code).
+    /// observability (so a pinned process stays a plain user process to BEAM
+    /// code).
     ///
-    /// Set on the boot-executor's `-eval`/`-run`/`-s` DRIVER process: that process
-    /// is the boot driver's `target`, whose terminal state the synchronous
-    /// `drive_until_exit` loop tracks on the driving (primary) scheduler. If steal
-    /// re-homed it onto a sibling, the primary's drive loop could no longer observe
-    /// its exit and would spuriously declare a wedge. Pinning keeps the coordinator
-    /// on the primary while its spawned compute children are freely stolen across
-    /// siblings (the K-A parallel-compute win). No OTP analogue (OTP's init/boot
-    /// process is likewise scheduler-stable); inert at N=1 (no migration path).
+    /// Set on the boot-executor's `-eval`/`-run`/`-s` driver process: that
+    /// process is the boot driver's `target`, whose terminal state the
+    /// synchronous `drive_until_exit` loop tracks on the driving (primary)
+    /// scheduler. If steal re-homed it onto a sibling, the primary's drive loop
+    /// could no longer observe its exit and would spuriously declare a wedge.
+    /// Pinning keeps the coordinator on the primary while its spawned compute
+    /// children are freely stolen across siblings. No OTP analogue (OTP's
+    /// init/boot process is likewise scheduler-stable); inert at `+S 1` (no
+    /// migration path).
     pub migration_pinned: bool,
 
-    /// This process is a FIBER (v0.8 D3): its entire execution is one
-    /// `FiberFuture` in `pending_trap`, and the scheduler resumes it through
-    /// the fiber-aware branch of `resume_completed_traps` (reading
-    /// `Process::fiber_park`), never through the bytecode dispatch loop.
+    /// This process is a fiber: its entire execution is one `FiberFuture` in
+    /// `pending_trap`, and the scheduler resumes it through the fiber-aware
+    /// branch of `resume_completed_traps` (reading [`Process::fiber_park`]),
+    /// never through the bytecode dispatch loop.
     ///
-    /// Gates that branch with ZERO overhead on the non-fiber trap path (a
-    /// bool read), and marks the process as the R5 fiber pin. (The R5
-    /// "never migrate a fiber" invariant is already structural -- a fiber is
-    /// permanently `TrapWaiting`, so `is_migratable()` returns false and a
-    /// steal candidate drawn from a run queue is never a fiber; this flag
-    /// plus `migration_pinned` are belt-and-braces.)
+    /// Gates that branch with zero overhead on the non-fiber trap path (a
+    /// bool read). A fiber is permanently `TrapWaiting`, so `is_migratable()`
+    /// returns false and a steal candidate drawn from a run queue is never a
+    /// fiber; this flag plus `migration_pinned` make that rule explicit at the
+    /// record level.
     pub is_fiber: bool,
 }
 
@@ -1333,20 +1309,19 @@ pub struct ProcessFlags {
 /// directly here; consumers go through `seq_trace/2`/`seq_trace_info/1` BIFs
 /// rather than touching the struct.
 ///
-/// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN_*` macros,
-/// `bif.c::seq_trace_2` and `seq_trace_info_1`.
+/// OTP: the `SEQ_TRACE_TOKEN_*` macros, `seq_trace_2`, and `seq_trace_info_1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqTraceToken {
-    /// `label` -- an arbitrary term (OTP 21+ allows any term, not just an
+    /// `label`, an arbitrary term (OTP 21+ allows any term, not just an
     /// integer). OTP stores `SEQ_TRACE_TOKEN_LABEL(p) = arg2` verbatim
-    /// (`erl_bif_trace.c::erts_seq_trace`), so the label rides the events and
-    /// the dist wire as whatever term the caller set. The default token's label
-    /// is the small integer `0` (`new_seq_trace_token` seeds `make_small(0)`).
+    /// (`erts_seq_trace`), so the label rides the events and the dist wire as
+    /// whatever term the caller set. The default token's label is the small
+    /// integer `0` (`new_seq_trace_token` seeds `make_small(0)`).
     ///
-    /// Flip note: when this token is embedded in a message and crosses into a
-    /// receiver's arena (or to the system seq tracer), the label term is
-    /// detached off-heap alongside the message in `Process::push_with_token`,
-    /// so a heap-resident label never dangles after the sender GCs.
+    /// When this token is embedded in a message and crosses into a receiver's
+    /// arena (or to the system seq tracer), the label term is detached
+    /// off-heap alongside the message in `Process::push_with_token`, so a
+    /// heap-resident label never dangles after the sender GCs.
     pub label: Term,
 
     /// Previous serial value in the `{Previous, Current}` pair.
@@ -1425,7 +1400,7 @@ impl SeqTraceToken {
     /// `SEQ_TRACE_TOKEN_SENDER` field on every send so the seq_trace SEND /
     /// RECEIVE events (and the dist-wire `Sender` slot) report the originator.
     ///
-    /// OTP source: `erts/emulator/beam/erl_trace.c:920` `seq_trace_update_serial`.
+    /// OTP: `seq_trace_update_serial`.
     pub fn update_serial_for_send(&mut self, sender: &Pid) {
         self.serial_prev = self.serial_curr;
         self.serial_curr = self.serial_curr.saturating_add(1);
@@ -1452,14 +1427,14 @@ impl SeqTraceToken {
     }
 
     /// Encode the token as the BEAM `{Flags, Label, Serial, Sender, LastCnt}`
-    /// 5-tuple -- the single canonical term form OTP stores in
+    /// 5-tuple, the single canonical term form OTP stores in
     /// `SEQ_TRACE_TOKEN(p)`.
     ///
     /// Two callers share this one shape because OTP uses one object for both:
     /// it is the 5-tuple embedded in `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` /
-    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire
-    /// (`dist.c`), AND the value `process_info(P, sequential_trace_token)` /
-    /// `seq_trace:get_token/0` reports (`erl_bif_info.c` does a `copy_struct` of
+    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire, AND
+    /// the value `process_info(P, sequential_trace_token)` /
+    /// `seq_trace:get_token/0` reports (a `copy_struct` of
     /// `rp->seq_trace_token` verbatim).
     ///
     /// OTP's encoder writes the sender's `p->common.id` into position 4
@@ -1468,7 +1443,7 @@ impl SeqTraceToken {
     /// process's own pid as the initial `From`, so a freshly
     /// `seq_trace(label, ...)`-set token reads `From = self()`.
     ///
-    /// Flag bit layout (OTP `erl_process.h:1811-1820`):
+    /// Flag bit layout:
     /// - bit 0 (`0x01`): `SEQ_TRACE_SEND`
     /// - bit 1 (`0x02`): `SEQ_TRACE_RECEIVE`
     /// - bit 2 (`0x04`): `SEQ_TRACE_PRINT`
@@ -1477,10 +1452,8 @@ impl SeqTraceToken {
     ///   `0x20` = `SEQ_TRACE_MON_TS` (monotonic). These are mutually exclusive
     ///   values in the 3-bit field; each is `ERTS_TRACE_FLG_* << 3`.
     ///
-    /// OTP reference: `erl_process.h:1811-1820` flag bits;
-    /// `erl_trace.h:32-34` `ERTS_TRACE_FLG_*` base values;
-    /// `dist.c:1643-1693` emit path for `_TT` opcodes;
-    /// `erl_process.h:1443-1447` `SEQ_TRACE_T_*` accessor macros.
+    /// OTP: the `SEQ_TRACE_T_*` accessor macros, the `ERTS_TRACE_FLG_*` base
+    /// values, and the `_TT` opcode emit path on the distribution wire.
     pub fn to_token_tuple(&self, owner_pid: &Pid) -> dreamvm_term::Term {
         let ts_bits: i64 = if self.timestamp {
             0x08 // SEQ_TRACE_NOW_TS
@@ -1511,14 +1484,13 @@ impl SeqTraceToken {
 
     /// Decode from the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
     ///
-    /// Mirrors OTP's inbound decode in `dist.c` for `DOP_SEND_TT` /
-    /// `DOP_SEND_SENDER_TT`: `token = tuple[4]`, then
-    /// `erts_queue_dist_message` stores the raw token in the message's
-    /// `ERL_MESSAGE_TOKEN` slot. The receiver installs it on
-    /// `remove_message` (`msg_instrs.tab:179`: `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
+    /// Mirrors OTP's inbound decode for `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`:
+    /// `token = tuple[4]`, then `erts_queue_dist_message` stores the raw token
+    /// in the message's `ERL_MESSAGE_TOKEN` slot. The receiver installs it on
+    /// `remove_message` (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
     ///
     /// We decode the numeric fields; the `Sender` pid at index 4 is ignored
-    /// (DREAM does not store the per-token sender pid -- the receiver becomes
+    /// (DREAM does not store the per-token sender pid; the receiver becomes
     /// the new sender for subsequent sends when it calls `update_serial_for_send`).
     ///
     /// Returns `None` if the term is not a well-formed 5-tuple with integer
@@ -1526,8 +1498,7 @@ impl SeqTraceToken {
     /// per the resilience policy for user-supplied bytecode: the token is
     /// optional tracing metadata, not message content).
     ///
-    /// OTP reference: `erl_process.h:1443-1447` `SEQ_TRACE_T_*` macros;
-    /// `erl_process.h:1811-1820` flag bits.
+    /// OTP: the `SEQ_TRACE_T_*` accessor macros and the flag-bit layout.
     pub fn try_from_dist_term(term: &dreamvm_term::Term) -> Option<SeqTraceToken> {
         let ReprView::Tuple(fields) = term.view() else {
             return None;
@@ -1579,9 +1550,9 @@ impl SeqTraceToken {
 }
 
 /// Three-state seq_trace token carried on an inbox message, mirroring OTP's
-/// tri-state `ERL_MESSAGE_TOKEN` (`erl_message.h`): a message's token is one of
+/// tri-state `ERL_MESSAGE_TOKEN`: a message's token is one of
 /// `am_undefined`, `NIL`, or a live 5-tuple. On receive, `remove_message`
-/// (`emu/msg_instrs.tab`) branches on that state:
+/// branches on that state:
 ///
 /// - [`MsgToken::Undefined`] (`am_undefined`): PRESERVE the receiver's active
 ///   token. This is the state of system-generated deliveries (monitor `DOWN`,
@@ -1647,10 +1618,9 @@ impl MsgToken {
     }
 
     /// Classify a plain USER send's (`!` / `erlang:send`) optional token. OTP's
-    /// `erts_send_message` (`erl_message.c:706,869`) initialises the message
-    /// token to `NIL` and overwrites it with the sender's live token only when
-    /// the sender HAS one, so a tokenless `!` attaches `NIL` -- the receiver
-    /// RESETS its active token to `[]` on receive. This is the intent-carrying
+    /// `erts_send_message` initialises the message token to `NIL` and
+    /// overwrites it with the sender's live token only when the sender HAS one,
+    /// so a tokenless `!` attaches `NIL`: the receiver RESETS its active token to `[]` on receive. This is the intent-carrying
     /// counterpart of [`Self::from_opt`]: a user send RESETS when tokenless,
     /// whereas a system delivery (`erts_queue_message`, `am_undefined`)
     /// PRESERVES. The tri-state mapping happens to coincide with
@@ -1824,7 +1794,7 @@ impl ProcessFlags {
     }
 
     /// Arm a kernel-event source: set its [`KernelMask`] bit so the native
-    /// receive machinery classifies that source's wire shape (v0.8 C7).
+    /// receive machinery classifies that source's wire shape.
     pub fn arm_kernel(&mut self, source: KernelMask) {
         self.kernel_mask = self.kernel_mask.with(source);
     }
@@ -1920,9 +1890,9 @@ pub struct SpawnOpts {
 /// in one VM shares that store, while independently constructed VMs own
 /// different stores.
 ///
-/// OTP source: `erts/emulator/beam/bif.c::system_flag_2` stores into
-/// `erts_max_gen_gcs`, `H_MIN_SIZE`, `BIN_VH_MIN_SIZE`,
-/// `erts_backtrace_depth`, and the multi-scheduling suspend machinery.
+/// OTP: `system_flag_2` stores into `erts_max_gen_gcs`, `H_MIN_SIZE`,
+/// `BIN_VH_MIN_SIZE`, `erts_backtrace_depth`, and the multi-scheduling suspend
+/// machinery.
 #[derive(Debug, Clone)]
 pub struct SpawnDefaults {
     /// Default `fullsweep_after` (major-GC trigger after N minor GCs).
@@ -2409,7 +2379,7 @@ pub enum SpawnIntent {
     /// Spawn intent recorded by the legacy two-tuple `spawn({M, F})` /
     /// `spawn_opt({M, F}, _)` form. OTP lowers `spawn({M,F}=MF) when
     /// is_atom(M), is_atom(F)` to `erlang:spawn(erlang, apply, [MF, []])`
-    /// (`erts/preloaded/src/erlang.erl`), so the child runs
+    /// in `erlang.erl`, so the child runs
     /// `erlang:apply({M,F}, [])`. A 2-tuple is not a fun, so `apply/2`
     /// raises `error:{badfun, {M,F}}`. The scheduler dispatches the child
     /// to exit with `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` on its
@@ -2484,12 +2454,12 @@ impl SpawnIntent {
 /// in whether a delivered reply ALSO deactivates it. `explicit_unalias` aliases
 /// are not demonitor-class and are absent from that map entirely.
 ///
-/// Mirrors OTP's `ERTS_ML_STATE_ALIAS_*` states (`erl_monitor_link.h:488-495`).
+/// Mirrors OTP's `ERTS_ML_STATE_ALIAS_*` states.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AliasMonitorMode {
-    /// `ERTS_ML_STATE_ALIAS_DEMONITOR` -- what `gen:call/3` mints. The alias
+    /// `ERTS_ML_STATE_ALIAS_DEMONITOR`, what `gen:call/3` mints. The alias
     /// deactivates (and the monitor is removed) only when the monitor fires its
-    /// DOWN (`erl_proc_sig_queue.c:6476-6483`).
+    /// DOWN.
     Demonitor,
     /// `ERTS_ML_STATE_ALIAS_ONCE` (`{alias, reply_demonitor}`). The alias
     /// deactivates AND the monitor is auto-removed on whichever comes first: the
@@ -2651,23 +2621,21 @@ pub struct ProcessRareState {
     /// `monitors_in`.
     pub monitors_in: HashMap<ErlRef, ErlPid>,
 
-    /// Registered-name override for the DOWN `Object` of a name-target monitor
-    /// (ADR 0015 C10 / C5 GAP 2). A subset of [`Self::monitors_in`]'s keys.
-    /// Hoisted twin of the former inline `name_monitors_in`.
+    /// Registered-name override for the DOWN `Object` of a name-target monitor.
+    /// A subset of [`Self::monitors_in`]'s keys. Hoisted twin of the former
+    /// inline `name_monitors_in`.
     pub name_monitors_in: HashMap<ErlRef, AtomIndex>,
 
     /// Pending unlink operations initiated by this process (async unlink
     /// protocol). Maps `Target -> unlink_id`; the link is removed from this
-    /// side only on receipt of `Signal::UnlinkAck`. OTP:
-    /// `ErtsILink::unlinking` (`erl_proc_sig_queue.h`), set in
-    /// `bif.c::unlink_1`; cleared in `handle_unlink_ack`
-    /// (`erl_proc_sig_queue.c:6719`).
+    /// side only on receipt of `Signal::UnlinkAck`. OTP: `ErtsILink::unlinking`,
+    /// set in `unlink_1` and cleared in `handle_unlink_ack`.
     pub links_unlinking: HashMap<ErlPid, u64>,
 
     /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
     /// Non-empty iff this process is scheduler-suspended. OTP:
-    /// `erl_process.c::erts_internal_suspend_process_2` /
-    /// `resume_process_1` (the `ErtsMonitorSuspend` per-origin tree).
+    /// `erts_internal_suspend_process_2` / `resume_process_1` (the
+    /// `ErtsMonitorSuspend` per-origin tree).
     pub suspenders: HashMap<ErlPid, u32>,
 
     /// Origin-side mirror of `suspenders`: targets this process is currently
@@ -2682,13 +2650,13 @@ pub struct ProcessRareState {
 
     /// Distribution controller ports this process is parked on because it
     /// drove a peer's outbound queue over the `+zdbbl` busy limit
-    /// (`busy_dist_port` back-pressure). OTP: `dist.c:3746` / `:4720`.
+    /// (`busy_dist_port` back-pressure). OTP: the busy-dist-port suspend and
+    /// resume sites.
     pub dist_busy_ports: HashSet<ErlPort>,
 
     /// Per-process IO-server option storage for `io:setopts/{1,2}` /
-    /// `io:getopts/{0,1}` (v0.5 Phase 4). Stored on the calling process as a
-    /// divergence from OTP (opts live on the io_server); see the field note in
-    /// `docs/crates/dreamvm-process.md`.
+    /// `io:getopts/{0,1}`. Stored on the calling process as a divergence from
+    /// OTP (opts live on the io_server).
     pub io_opts: HashMap<AtomIndex, Term>,
 
     /// Pending `io_reply` waiters registered by the synchronous
@@ -2712,8 +2680,7 @@ pub struct ProcessRareState {
 
     /// Per-process PRNG state for `rand:*`. `None` until the first `rand:*`
     /// draw lazily seeds from system time + the pid hash. The boxed-slice
-    /// length encodes the algorithm family (4 or 18 words). See the layout
-    /// note in `docs/crates/dreamvm-process.md`.
+    /// length encodes the algorithm family (4 or 18 words).
     pub rand_state: Option<Box<[u64]>>,
 
     /// Deferred pdict writes produced by `rand:*` BIFs.
@@ -2737,13 +2704,12 @@ pub struct ProcessRareState {
     /// System-task code checks waiting for this process's interpreter slot.
     pub pending_system_code_checks: Vec<PendingSystemCodeCheck>,
 
-    /// The park state a suspended FIBER (v0.8 D3) is waiting on across trap
+    /// The park state a suspended FIBER is waiting on across trap
     /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
-    /// which is a rare subset -- so it lives in the cold cluster and does not
+    /// which is a rare subset, so it lives in the cold cluster and does not
     /// tax the hot `Process` record. Accessed through
     /// [`Process::fiber_park`] / [`Process::set_fiber_park`] /
-    /// [`Process::take_fiber_park`]. See [`FiberPark`] and
-    /// `docs/crates/dreamvm-fiber.md`.
+    /// [`Process::take_fiber_park`]. See [`FiberPark`].
     pub fiber_park: Option<FiberPark>,
 
     /// Timer-wheel ref that wakes an event-driven fiber park, if one is armed.
@@ -2766,12 +2732,10 @@ pub struct ProcessRareState {
 ///
 /// ## Design decision: separate struct, not merged with ProcessImpl
 ///
-/// `dreamvm-process` is layer 6; `dreamvm-interp` is layer 7. Merging
-/// lifecycle state into `ProcessImpl<P>` would require `dreamvm-interp`
-/// to import `dreamvm-process` (layer 6 -> layer 6: fine) OR require
-/// `dreamvm-process` to import `dreamvm-interp` (layer 6 -> layer 7:
-/// a layer violation per ADR 0001). Keeping them separate lets the
-/// scheduler compose both at layer 7 without any layer violation.
+/// Merging lifecycle state into the interpreter's `ProcessImpl<P>` would
+/// require the interpreter crate to import this crate (fine) or require this
+/// crate to import the interpreter (a layer violation). Keeping them separate
+/// lets the scheduler compose both without any layer violation.
 ///
 /// ## Monitor table representation
 ///
@@ -2781,10 +2745,10 @@ pub struct ProcessRareState {
 ///
 /// `monitors_in` is keyed by the monitor `ErlRef`: when this process
 /// exits it walks monitors_in to deliver DOWN to each observer.
-/// One entry per active monitor ref -- supports multiple monitors from
+/// One entry per active monitor ref, supports multiple monitors from
 /// the same observer (each with a distinct ref), matching BEAM semantics.
 pub struct Process {
-    /// This process's canonical PID (wraps `erly_symbols::Pid` per ADR 0004).
+    /// This process's canonical PID (wraps `erly_symbols::Pid`).
     pub pid: Pid,
 
     /// The spawning process's canonical PID. `None` for the root process.
@@ -2827,8 +2791,8 @@ pub struct Process {
     /// [`Process::next_unlink_id`]; an `&self` read cannot materialise the rare
     /// box, and the 8-byte cost is not worth a signature churn to `&mut self`.
     ///
-    /// OTP: `erts_proc_sig_new_unlink_id` in `erl_proc_sig_queue.c:1908`
-    /// uses an `AtomicU64` on the sender's `ErtsPTabElementCommon`.
+    /// OTP: `erts_proc_sig_new_unlink_id` uses an `AtomicU64` on the sender's
+    /// `ErtsPTabElementCommon`.
     pub unlink_id_counter: AtomicU64,
 
     /// Process behavioural flags.
@@ -2862,7 +2826,7 @@ pub struct Process {
     ///
     /// OTP: `c_p`'s proc timer set by `erts_set_proc_timer_*`; cancelled by
     /// `erts_cancel_proc_timer` when the receive matches a message
-    /// (`emu/msg_instrs.tab` `remove_message` / `timeout`).
+    /// (`remove_message` / `timeout`).
     pub receive_timer: Option<ErlRef>,
 
     /// The post-receive resume IP recorded while a `ReceiveTimeout` timer is
@@ -2875,7 +2839,7 @@ pub struct Process {
     ///
     /// OTP: `c_p->def_arg_reg[0]` holds `$NEXT_INSTRUCTION` (the instruction
     /// after `wait_timeout`); the proc-timer callback writes it back to
-    /// `c_p->i` (`wait.src`/`wait.int` in `emu/msg_instrs.tab`).
+    /// `c_p->i` (`wait.src`/`wait.int`).
     pub receive_timeout_ip: Option<usize>,
 
     /// Absolute monotonic-ms deadline of the armed `receive ... after` timer,
@@ -2903,7 +2867,7 @@ pub struct Process {
     /// the woken process.
     pub receive_timed_out: Option<usize>,
 
-    /// Cross-node hot-reload canary pin (v0.5 D3). ADDITIVE single field.
+    /// Cross-node hot-reload canary pin onto a module's old generation.
     ///
     /// When a hot reload swaps a module to a new generation while this process
     /// is mid-execution in the old generation, BEAM keeps the process running
@@ -2924,20 +2888,20 @@ pub struct Process {
     /// initialisation in `Process::new`; the two reconcile mechanically at merge.
     pub pinned_code_gen: Option<CodePin>,
 
-    /// The group leader PID for this process (v0.5 Phase 2).
+    /// The group leader PID for this process.
     ///
     /// OTP: every process has a group leader (`c_p->group_leader`) used for
     /// I/O redirection -- all `io:format` output is sent to the GL instead of
     /// directly to a port. `erlang:group_leader/0` returns this field;
     /// `erlang:group_leader/2` sets it.
     ///
-    /// `None` means "inherit self as GL" (the OTP-faithful default: a root
-    /// process that has never had its GL explicitly set is its own GL, per
-    /// `erl_process.c` -- new processes inherit the parent's GL at creation).
-    /// `erlang:group_leader/0` returns `self()` when this is `None`.
+    /// `None` means "inherit self as GL" (the OTP default: a root process that
+    /// has never had its GL explicitly set is its own GL; new processes inherit
+    /// the parent's GL at creation). `erlang:group_leader/0` returns `self()`
+    /// when this is `None`.
     ///
-    /// OTP source: `erts/emulator/beam/bif.c` `group_leader_0` reads
-    /// `BIF_P->group_leader`; `group_leader_2` sets `rp->group_leader`.
+    /// OTP: `group_leader_0` reads `BIF_P->group_leader`; `group_leader_2` sets
+    /// `rp->group_leader`.
     pub group_leader: Option<ErlPid>,
 
     // `io_opts`, `io_reply_waiters`, and `introspect_reply_waiters` (the
@@ -2952,9 +2916,9 @@ pub struct Process {
     /// fibers leave the publication set after recording a park desire and are
     /// republished by the matching mailbox or timer event.
     ///
-    /// Replaces the global `async_bif::Registry` per task #4. The per-process
-    /// slot is the multi-scheduler-ready shape: each scheduler polls only the
-    /// futures on processes it owns, with no cross-scheduler lock.
+    /// The per-process slot is the multi-scheduler-ready shape: each scheduler
+    /// polls only the futures on processes it owns, with no cross-scheduler
+    /// lock.
     ///
     /// The `Result<Term, Exception>` lets an async BIF inject an exception at
     /// resume (the old `TrapResult = Term` channel could only return a value).
@@ -3018,19 +2982,18 @@ pub struct Process {
     // [`Process::rare_opt_mut`].
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
-    /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
-    /// which is set by `erts_proc_set_init_call_info` at spawn time. DREAM
-    /// records the `SpawnIntent::Mfa` fields here so the layer-6 BIF can
-    /// return `{initial_call, {M, F, A}}` without accessing the layer-7
+    /// OTP: `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial` which is set by
+    /// `erts_proc_set_init_call_info` at spawn time. DREAM records the
+    /// `SpawnIntent::Mfa` fields here so the BIF can return
+    /// `{initial_call, {M, F, A}}` without accessing the interpreter's
     /// `ProcessImpl`.
     ///
     /// `None` for the root/init process (spawned directly by the scheduler,
     /// not via `erlang:spawn/3`). `process_info` returns `undefined` in that
-    /// case, which is OTP-faithful: the root process has no recorded initial
-    /// call in the same sense.
+    /// case, which matches OTP: the root process has no recorded initial call
+    /// in the same sense.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_info.c`
-    /// `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
+    /// OTP: `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
     pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
 
     /// Cumulative reductions consumed by this process.
@@ -3041,12 +3004,12 @@ pub struct Process {
     /// as instructions execute; reductions consumed = budget spent = how far
     /// `fcalls` fell.
     ///
-    /// Exposed via `process_info(Pid, reductions)` at the layer-6 BIF level.
+    /// Exposed via `process_info(Pid, reductions)` at the BIF level.
     /// The `self()` case uses the live `fcalls` value from `ProcessImpl` (via
     /// the interpreter intercept) so it reflects the current slot's partial
     /// spend; cross-process reads use the last-slot snapshot here.
     ///
-    /// OTP source: `erl_bif_info.c` `ERTS_PI_IX_REDUCTIONS` reads
+    /// OTP: `ERTS_PI_IX_REDUCTIONS` reads
     /// `rp->reds + erts_current_reductions(c_p, rp)`. `rp->reds` is the
     /// cumulative counter; `erts_current_reductions` adds the in-flight slot
     /// delta.  DREAM's split mirrors this: `Process::reductions` is `rp->reds`;
@@ -3065,7 +3028,7 @@ pub struct Process {
     pub rare: Option<Box<ProcessRareState>>,
 }
 
-/// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
+/// A per-process canary pin onto the OLD generation of a module.
 ///
 /// See [`Process::pinned_code_gen`]. Holding only the module atom is sufficient:
 /// a pin is always onto the old generation (a reload never pins a process
@@ -3096,9 +3059,9 @@ impl Process {
         self.status = ProcessStatus::Exited;
     }
 
-    /// Approximate total bytes this process holds -- the heap arenas plus the
-    /// message queue -- matching `process_info(Pid, memory)`
-    /// (`erl_bif_info.c` `ERTS_PI_IX_MEMORY` -> `erts_process_memory`).
+    /// Approximate total bytes this process holds, the heap arenas plus the
+    /// message queue, matching `process_info(Pid, memory)`
+    /// (`ERTS_PI_IX_MEMORY` -> `erts_process_memory`).
     ///
     /// DREAM's approximation: `(young_limit + old_limit)` heap words plus the
     /// message-queue length, each at the OTP 64-bit slot size (8 bytes). The
@@ -3124,10 +3087,10 @@ impl Process {
     ///   other `erts_internal:spawn_system_process/3`-spawned processes stay on
     ///   their home scheduler (the primary). OTP's `SPO_SYSTEM_PROC` pin.
     /// - **Not trap-parked.** A `TrapWaiting` process's trap future was
-    ///   `handle.spawn`ed and is polled only by its current scheduler (ADR 0014
-    ///   invariant #5: "Trap futures never cross schedulers"). It is never in a
-    ///   run queue, so a steal candidate (drawn from the run queue) is never
-    ///   `TrapWaiting` -- this is belt-and-braces.
+    ///   `handle.spawn`ed and is polled only by its current scheduler (trap
+    ///   futures never cross schedulers). It is never in a run queue, so a
+    ///   steal candidate (drawn from the run queue) is never `TrapWaiting`;
+    ///   this check is belt-and-braces.
     /// - **Not resolving a native mailbox await.** The initial scan runs while
     ///   the process is runnable, but its optional timeout is still owned by
     ///   this scheduler's timer wheel. Once the await resolves, the state is
@@ -3165,11 +3128,11 @@ impl Process {
     ///   arrival wakes it (BEAM `Waiting -> Runnable` at the `LoopRec`
     ///   boundary).
     /// - [`ProcessStatus::TrapWaiting`] with [`Process::trap_wants_mailbox`] set
-    ///   -- a native selective receive or fiber park that asked to wake on an
+    ///   a native selective receive or fiber park that asked to wake on an
     ///   arrival.
     ///
     /// A plain I/O `TrapWaiting` (no `trap_wants_mailbox`) stays NON-eligible:
-    /// only `Scheduler::resume_completed_traps` wakes it (ADR 0014). Likewise
+    /// only `Scheduler::resume_completed_traps` wakes it. Likewise
     /// `Hibernated`, `Suspended`, `Created`, `Running`, `Exiting`, `Exited` are
     /// never wake-eligible here.
     ///
@@ -3503,7 +3466,7 @@ impl Process {
         &mut self.rare_mut().pending_pdict_writes
     }
 
-    /// The fiber park state, without materialising the cold cluster (v0.8 D3).
+    /// The fiber park state, without materialising the cold cluster.
     /// `None` for every non-fiber process (and for a fiber not currently
     /// parked). See [`FiberPark`] and `ProcessRareState::fiber_park`.
     #[inline]
@@ -3512,7 +3475,7 @@ impl Process {
     }
 
     /// Take (removing) the fiber park state without materialising the cold
-    /// cluster (v0.8 D3).
+    /// cluster.
     #[inline]
     pub fn take_fiber_park(&mut self) -> Option<FiberPark> {
         self.rare_opt_mut().and_then(|r| r.fiber_park.take())
@@ -3749,7 +3712,7 @@ impl Process {
     /// in `Signal::Unlink { id, .. }` to the target; the target echoes it in
     /// `Signal::UnlinkAck { id, .. }` so the originator can correlate the ack.
     ///
-    /// OTP: `erts_proc_sig_new_unlink_id` (`erl_proc_sig_queue.c:1908`).
+    /// OTP: `erts_proc_sig_new_unlink_id`.
     pub fn next_unlink_id(&self) -> u64 {
         self.unlink_id_counter.fetch_add(1, Ordering::Relaxed)
     }
@@ -3857,8 +3820,8 @@ impl Process {
     /// (remote sends, system messages, timer messages, etc.).
     ///
     /// OTP analogue: `erts_queue_message` attaches `ERL_MESSAGE_TOKEN(mp)` to
-    /// the `ErlMessage` struct (`erl_message.c:802`); DREAM uses a parallel
-    /// `VecDeque` for the same purpose.
+    /// the `ErlMessage` struct; DREAM uses a parallel `VecDeque` for the same
+    /// purpose.
     pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
         self.push_msg_token(msg, MsgToken::from_opt(token));
     }
@@ -3871,9 +3834,9 @@ impl Process {
     /// token label) into this process's arena exactly as an ordinary push does,
     /// then inserts it at the tail of the priority prefix rather than the mailbox
     /// tail (`Inbox::push_priority_message`). Ordinary FIFO is unaffected. A
-    /// tokenless priority USER send arrives as [`MsgToken::Nil`] (RESET) -- OTP's
-    /// `erts_proc_sig_send_altact_msg` (`erl_proc_sig_queue.c:2147`) attaches
-    /// `NIL` for a tokenless priority send exactly as the ordinary send path does.
+    /// tokenless priority USER send arrives as [`MsgToken::Nil`] (RESET): OTP's
+    /// `erts_proc_sig_send_altact_msg` attaches `NIL` for a tokenless priority
+    /// send exactly as the ordinary send path does.
     pub fn push_priority_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
         self.push_priority_msg_token_ref(&msg, token);
     }
@@ -3967,9 +3930,9 @@ impl Process {
     ///   a GC root and counts toward the heap (and `max_heap_size`), matching
     ///   OTP's on-heap msgq.
     /// - OFF-HEAP msgq: the message lives in its OWN fragment, NOT the process
-    ///   heap (`erl_message.c:667-686`), and is never folded into
-    ///   `total_heap_size` / `max_heap_size`. So copy into the heap-
-    ///   independent off-heap `Box`-RAII form -- a victim flooded with
+    ///   heap, and is never folded into `total_heap_size` / `max_heap_size`. So
+    ///   copy into the heap-independent off-heap `Box`-RAII form: a victim
+    ///   flooded with
     ///   off-heap messages must NOT have them inflate its `Region` (which
     ///   would wrongly trip `max_heap_size`).
     ///
@@ -4074,12 +4037,11 @@ impl Process {
     /// # OTP semantics
     ///
     /// OTP's `remove_message` peeks the matched message at the save pointer
-    /// (`msgp = erts_msgq_peek_msg(c_p)` -> `*c_p->sig_qs.save`,
-    /// `erl_proc_sig_queue.h:2302-2306`) and reads the token from *that*
-    /// message (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`,
-    /// `emu/msg_instrs.tab:179`) -- the token is inline on the `ERL_MESSAGE` at
-    /// the save pointer, never the queue head. DREAM's `InboxEntry::Message`
-    /// carries the token inline the same way.
+    /// (`msgp = erts_msgq_peek_msg(c_p)` -> `*c_p->sig_qs.save`) and reads the
+    /// token from *that* message (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`):
+    /// the token is inline on the `ERL_MESSAGE` at the save pointer, never the
+    /// queue head. DREAM's `InboxEntry::Message` carries the token inline the
+    /// same way.
     ///
     /// Returns `None` when there is no current message.
     pub fn consume_current_message_token(&mut self) -> Option<SeqTraceToken> {
@@ -4132,14 +4094,12 @@ impl Process {
     ///
     /// 1. The receiver's seq_trace token is replaced by the inbound token.
     /// 2. `serial_prev` is set to the token's `serial_curr` (OTP:
-    ///    `c_p->seq_trace_lastcnt = unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`
-    ///    at `msg_instrs.tab:195`).
+    ///    `c_p->seq_trace_lastcnt = unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`).
     /// 3. If the token's `serial_curr` > receiver's current `serial_curr`,
     ///    the receiver's `serial_curr` is advanced (OTP:
-    ///    `if (c_p->seq_trace_clock < ...) c_p->seq_trace_clock = ...`
-    ///    at `msg_instrs.tab:196-198`).
+    ///    `if (c_p->seq_trace_clock < ...) c_p->seq_trace_clock = ...`).
     ///
-    /// OTP source: `emu/msg_instrs.tab:179-199`.
+    /// OTP: the `remove_message` instruction's token-install logic.
     pub fn apply_inbound_seq_trace_token(&mut self, mut token: SeqTraceToken) {
         // OTP `msg_instrs.tab:195`: lastcnt <- serial of the arriving token.
         // In DREAM terms: serial_prev <- token.serial_curr (the sender's final
@@ -4506,9 +4466,8 @@ mod tests {
     /// non-default value, newly spawned processes must have their heap's
     /// `max_minor_gcs` initialised to N.
     ///
-    /// OTP source: `erl_process.c:12247` (`so->max_gen_gcs` from
-    /// `erts_max_gen_gcs`) and `erl_process.c:12564` (`p->max_gen_gcs =
-    /// so->max_gen_gcs`).
+    /// OTP: spawn initialises the heap's `max_minor_gcs` from the live
+    /// `erts_max_gen_gcs` (`so->max_gen_gcs`).
     #[test]
     fn process_new_inherits_fullsweep_after_from_spawn_defaults() {
         let store = SpawnDefaultsStore::new();
@@ -4604,10 +4563,10 @@ mod tests {
         );
     }
 
-    /// D3 R5 (ADR 0033): a fiber-carrying process is NEVER migration-eligible.
-    /// The invariant is STRUCTURAL (a fiber is permanently `TrapWaiting`, which
-    /// `is_migratable` already pins -- the arm the test above covers), and the
-    /// spawn-set `migration_pinned` flag is the belt-and-braces second lock:
+    /// A fiber-carrying process is NEVER migration-eligible. The invariant is
+    /// structural (a fiber is permanently `TrapWaiting`, which `is_migratable`
+    /// already pins, the arm the test above covers), and the spawn-set
+    /// `migration_pinned` flag is the belt-and-braces second lock:
     /// even a hypothetically-runnable fiber (a future refactor that changes the
     /// trap-status shape) stays pinned by the flag ALONE. Both migration exits
     /// (`grant_migration` pull + `try_push_rebalance` push) route through

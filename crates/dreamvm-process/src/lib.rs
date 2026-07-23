@@ -1,53 +1,91 @@
 //! BEAM process lifecycle and process-to-process coordination.
 //!
-//! # What this crate is
+//! This crate owns each process's lifecycle record, heap, unified inbox,
+//! flags, links, monitors, timers, and native park state, and provides the
+//! per-scheduler [`ProcessTable`] that coordinates spawn, message delivery,
+//! migration, registered names, aliases, and exit cleanup.
 //!
-//! This crate owns each process's lifecycle record, heap, unified inbox, flags,
-//! links, monitors, timers, and native park state. It also provides the
-//! per-scheduler [`ProcessTable`] that coordinates spawn, delivery, migration,
-//! names, aliases, and exit cleanup.
+//! Most application authors do not use this crate directly. The application
+//! API called `Node` is provided by `dreamvm-native` and is obtained from
+//! `Vm::node()`. `dreamvm-process` is for runtime integrations that also own
+//! the scheduler drive loop and the interpreter; the stock `dreamvm`
+//! executable is currently that integration.
 //!
-//! # Architecture
+//! # Example
 //!
-//! Each scheduler owns one process table containing the [`Process`] records
-//! resident on that scheduler. Sibling tables share node-wide registries and a
-//! stable inbox directory, while mutable lifecycle state stays with its owning
-//! scheduler. Migration moves a process record by value between tables.
+//! A process table is the per-scheduler home for resident processes.
+//! Constructing one performs no I/O; spawn, send, link, monitor, and exit
+//! run through it as synchronous table operations.
 //!
-//! Interpreter registers, instruction pointers, and call stacks live in
-//! `dreamvm-interp`; run queues and asynchronous drivers live in
-//! `dreamvm-sched`. Keeping those concerns above this sans-I/O layer also lets
-//! the native-process runtime reuse the same process ownership model.
+//! ```no_run
+//! use std::sync::Arc;
 //!
-//! # Signal handling
+//! use dreamvm_atom_table::AtomTable;
+//! use dreamvm_process::{ProcessTable, SpawnOpts};
 //!
-//! Each [`Process`] carries a single arrival-ordered [`Inbox`] (`inbox` module)
-//! holding messages and typed signals (`Exit`, `Down`, `Monitor`, `Link`,
-//! `Unlink`) in one queue. Signals arrive via `Process::push_signal` and are
-//! drained preemptively by the interpreter at `LoopRec` dispatch boundaries
-//! before the message scan, folding a converted signal-message in at its
-//! arrival slot (not the tail) so signals and messages interleave in arrival
-//! order -- matching OTP's single outer queue. Signal conversion rules (EXIT
-//! message construction, DOWN delivery, monitor/link table updates) are
-//! applied per `erl_proc_sig_queue.c`. The [`Signal`] enum and its drain decision
-//! tables live in the `signal_queue` module.
+//! let atoms = Arc::new(AtomTable::default());
+//! let mut table = ProcessTable::new(atoms);
 //!
-//! PID and reference identity comes from `erly-symbols`; `dreamvm-term` supplies
-//! the packed in-VM representation. DREAM does not define parallel identity
-//! types (ADR 0004).
+//! // Spawn installs the lifecycle record and returns the new pid. The
+//! // owning scheduler then creates the run-queue task for it.
+//! let _child = table.spawn(SpawnOpts::default());
+//! ```
 //!
-//! # BEAM-compat citation
+//! # Background
 //!
-//! Link/monitor signal semantics are modelled on OTP's
-//! `erts/emulator/beam/erl_proc_sig_queue.c`:
-//! - `handle_exit_signal` (line 4633) -- trap_exit flag check, EXIT message
-//!   construction `{EXIT, From, Reason}` (line 1762), DOWN message construction
-//!   `{DOWN, Ref, process, From, Reason}` (line 1767).
-//! - `F_TRAP_EXIT` flag definition -- `erl_process.h` line 1643.
+//! A BEAM process is a lightweight, isolated task with its own heap and a
+//! mailbox. Processes coordinate purely by sending messages and by forming
+//! links and monitors that propagate exit conditions. `dreamvm-process`
+//! holds the data that makes that work, the lifecycle record and the
+//! arrival-ordered [`Inbox`], but it does not execute bytecode and does not
+//! own run queues. The interpreter (`dreamvm-interp`) owns registers,
+//! instruction pointers, and call stacks; the scheduler (`dreamvm-sched`)
+//! composes that execution state with the lifecycle record here and decides
+//! when a process runs. Keeping execution above this layer also lets the
+//! native-process runtime reuse the same process ownership model.
 //!
-//! # Scope doc
+//! Each [`Process`] carries a single arrival-ordered [`Inbox`] holding
+//! messages and typed signals (`Exit`, `Down`, `Monitor`, `Link`, `Unlink`)
+//! in one queue. Signals are drained before the message scan and a converted
+//! signal-message folds in at its arrival slot, not the tail, so signals and
+//! messages interleave in arrival order, matching OTP's single outer queue.
+//! Signal conversion rules and drain decision tables live in the
+//! `signal_queue` module.
 //!
-//! `docs/crates/dreamvm-process.md`.
+//! # Main entry points
+//!
+//! - [`ProcessTable`]: the per-scheduler lifecycle coordinator (spawn, send,
+//!   link, monitor, exit, names, aliases, timers, migration).
+//! - [`Process`]: the per-process lifecycle record (heap, inbox, flags,
+//!   links, monitors, status).
+//! - [`Inbox`]: the arrival-ordered message and signal queue.
+//! - [`PidGenerator`]: thread-safe local pid allocation with node creation.
+//! - [`Signal`]: the typed process-signal enum and drain decisions.
+//! - [`NameRegistry`] / [`AliasRegistry`] / [`LiveSet`]: the node-wide
+//!   shared registries installed across sibling tables.
+//!
+//! # Related crates
+//!
+//! Identity types (`Pid`, `Ref`, `Port`, `Atom`) are canonical in
+//! `erly-symbols`; `dreamvm-term` supplies the packed in-VM representation,
+//! and this crate wraps them rather than defining parallel identity types.
+//! Execution lives in `dreamvm-interp`; scheduling and async drivers in
+//! `dreamvm-sched`; the embedding facade in `dreamvm-native`.
+//!
+//! # Runtime stance and limitations
+//!
+//! This crate is sans-I/O and has no Tokio dependency. Synchronization is
+//! limited to the shared registries, atomics, and staged-delivery structures
+//! needed by sibling scheduler owners. Async runtimes, transport drivers, run
+//! queues, and interpreter execution stay above this layer.
+//!
+//! Feature flags:
+//!
+//! - `unsafe-arena` forwards opt-in arena implementations used by the GC,
+//!   mailbox, and error layers. It is off by default and does not change
+//!   public semantics. Without it, the crate forbids unsafe Rust.
+//! - `fault-inject` enables test hooks for forcing narrow race windows. It is
+//!   not a production behavior switch.
 
 #![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
 
