@@ -3,22 +3,21 @@
 How to tune DREAM for production workloads using `vm.args` flags and
 `dream.toml` knobs. Each flag is marked with DREAM's level of support:
 
-- **HONORED** -- the flag is parsed and applied; the VM behaves differently
+- **HONORED.** The flag is parsed and applied; the VM behaves differently
   when it is set.
-- **STORED** -- the flag is parsed, validated, and stored; readable via
+- **STORED.** The flag is parsed, validated, and stored; readable via
   `erlang:system_info/1`, but the underlying subsystem does not yet act
   on the value (the OTP-compatible surface is there, the depth is not).
-- **IGNORED** -- the flag is accepted (no warning) because it is harmless
+- **IGNORED.** The flag is accepted (no warning) because it is harmless
   or superseded by DREAM's architecture, but has no effect.
 
 Unrecognised `+`-prefixed flags are accepted-and-warned in normal mode and
-rejected in strict mode (`DREAM_STRICT_VM_FLAGS=1`). See the
-`report_unrecognized_vm_flags` contract in `crates/dreamvm-config/src/vm_args.rs`.
+rejected in strict mode (`DREAM_STRICT_VM_FLAGS=1`).
 
 Cross-references:
-- `docs/dream-toml-schema.md` -- full `dream.toml` schema
-- `docs/dreamvm-cli-help.md` -- CLI flag inventory for `dreamvm daemon`
-- `docs/deploy-guide.md` -- systemd/k8s deployment patterns
+- `docs/dream-toml-schema.md`: full `dream.toml` schema
+- `docs/dreamvm-cli-help.md`: CLI flag inventory for `dreamvm daemon`
+- `docs/deploy-guide.md`: systemd/k8s deployment patterns
 
 ---
 
@@ -43,13 +42,13 @@ Cross-references:
 
 ## 1. Process limits
 
-### `+P N` -- maximum process count
+### `+P N`: maximum process count
 
 **Support: HONORED**
 
 OTP semantics: sets the maximum number of simultaneously existing Erlang
-processes. OTP default: 1 048 576 (2^20). Valid range: 1 024 -- 134 217 727
-(2^7 -- 2^27); OTP rounds up to the next power-of-two boundary minus one.
+processes. OTP default: 1 048 576 (2^20). Valid range: 1 024 to 134 217 727
+(2^7 to 2^27); OTP rounds up to the next power-of-two boundary minus one.
 
 DREAM: parsed and wired into the process table cap. The stored value is
 readable via `erlang:system_info(process_limit)`.
@@ -71,7 +70,7 @@ logical rung; `vm.args` has higher precedence when both are supplied
 
 The OTP default (1 048 576) covers most workloads. Raise only when
 `erlang:system_info(process_count)` approaches the limit under steady-state
-load -- a sign that either a supervisor is not cleaning up terminated
+load, a sign that either a supervisor is not cleaning up terminated
 workers, or the workload genuinely spawns at that scale.
 
 For a large Phoenix/LiveView node receiving many concurrent WebSocket
@@ -92,13 +91,13 @@ headroom:
 
 ## 2. Port limits
 
-### `+Q N` -- maximum port count
+### `+Q N`: maximum port count
 
 **Support: HONORED**
 
 OTP semantics: sets the maximum number of simultaneously open ports
 (network sockets, file descriptors, external programs). OTP default:
-65 536. Valid range: 1 024 -- 134 217 727.
+65 536. Valid range: 1 024 to 134 217 727.
 
 DREAM: parsed and applied to the port-table cap. The active limit is readable
 through `erlang:system_info(port_limit)`.
@@ -129,7 +128,7 @@ Set `LimitNOFILE=131072` (or higher) in the systemd unit to match.
 
 ## 3. Scheduler count
 
-### `+S N` (or `+S N:M`) -- scheduler thread count
+### `+S N` (or `+S N:M`): scheduler thread count
 
 **Support: HONORED**
 
@@ -182,7 +181,7 @@ channel needs scheduling headroom separate from user-process work).
 
 ## 4. Atom table size
 
-### `+t N` -- atom table capacity
+### `+t N`: atom table capacity
 
 **Support: HONORED**
 
@@ -190,7 +189,7 @@ OTP semantics: the maximum number of atoms the atom table can hold. OTP
 default: 1 048 576. Atoms are never garbage-collected; exhausting the table
 is fatal (`system_limit` exception on `binary_to_atom/2` and friends).
 
-DREAM: parsed and wired into `dreamvm-atom-table`'s hard cap at boot (pre-
+DREAM: parsed and wired into the atom table's hard cap at boot (pre-
 boot only; changing the cap after the table is initialised has no effect).
 Values outside `8 192..=16 777 216` are rejected. Without an explicit `+t`, a
 cgroup memory advisory may select a smaller default before construction.
@@ -226,7 +225,7 @@ sufficient:
 
 ## 5. Break / signal mode
 
-### `+Bd` / `+Bi` / `+Bc` -- Ctrl-C / break-handler mode
+### `+Bd` / `+Bi` / `+Bc`: Ctrl-C / break-handler mode
 
 **Support: STORED**
 
@@ -261,7 +260,7 @@ not ordinary managed daemons.
 
 ## 6. Distribution buffer busy limit
 
-### `+zdbbl N` -- dist port busy limit (kilobytes)
+### `+zdbbl N`: dist port busy limit (kilobytes)
 
 **Support: HONORED**
 
@@ -296,7 +295,7 @@ traffic bursts:
 
     +zdbbl 8192
 
-Do not raise blindly -- larger buffers mask backpressure problems.
+Do not raise blindly; larger buffers mask backpressure problems.
 Better to fix the root cause (slow consumer, network congestion) than to
 add more buffering.
 
@@ -304,7 +303,7 @@ add more buffering.
 
 ## 7. Async thread pool size
 
-### `+A N` -- async thread pool size
+### `+A N`: async thread pool size
 
 **Support: HONORED**
 
@@ -336,7 +335,7 @@ async runtime work rather than only driver callbacks.
 
 ## 8. Legacy warning mapping
 
-### `+W i|w|e` -- `error_logger` warning mapping
+### `+W i|w|e`: `error_logger` warning mapping
 
 **Support: HONORED**
 
@@ -372,7 +371,7 @@ info. Neither mode changes whether the underlying operation succeeds.
 
 ## 9. Shutdown deadline
 
-### `-shutdown_time N` -- graceful shutdown deadline (milliseconds)
+### `-shutdown_time N`: graceful shutdown deadline (milliseconds)
 
 **Support: HONORED**
 
@@ -415,7 +414,7 @@ For a node with heavy streaming I/O, consider up to 60 seconds. The systemd
 
 ## 10. Code-loading mode
 
-### `-mode embedded|interactive` -- code-loading mode
+### `-mode embedded|interactive`: code-loading mode
 
 **Support: HONORED**
 
@@ -453,7 +452,7 @@ server never needs to search the disk at runtime. Benefits:
   path typo).
 
 For development or exploratory nodes, `interactive` (the default) is more
-convenient -- modules load on first use without an explicit preload step.
+convenient, as modules load on first use without an explicit preload step.
 
 When using `embedded` mode, ensure every module the application references
 is included in the `.boot` script's preload list. A missing module causes
@@ -463,7 +462,7 @@ a `undef` at runtime that is harder to diagnose than a boot failure.
 
 ## 11. sys.config stack
 
-### `-config path` -- sys.config inclusion
+### `-config path`: sys.config inclusion
 
 **Support: HONORED**
 
@@ -507,7 +506,7 @@ Entries in `prod.config` override `base.config` for the same app+key.
 
 ## 12. Node naming
 
-### `-sname name` / `-name name@host` -- node name
+### `-sname name` / `-name name@host`: node name
 
 **Support: HONORED**
 
@@ -586,7 +585,7 @@ Full precedence chain (highest wins):
     CLI flags  >  env vars  >  dream.toml  >  built-in defaults
 
 vm.args entries feed the CLI rung (via `--vm-args`); explicit CLI flags
-win over them via `CliOverrides::merge_over`.
+win over them.
 
 ---
 
