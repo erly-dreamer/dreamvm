@@ -7,11 +7,11 @@
 //! `erly_etf::Term` tree.
 //!
 //! No `AtomTable` is threaded through: an `AtomIndex` carries its canonical
-//! `erly_symbols::Atom` (ADR 0004), so encoding reads the atom name straight
-//! from the term and decoding rebuilds atoms from their canonical identity
-//! (`AtomIndex::pack(a, 0, 0)`). Atom equality, ordering, and MFA dispatch all
-//! key off the canonical `Atom`, so a decoded atom behaves identically to a
-//! table-interned one. This is what lets the codec run inside the plain
+//! `erly_symbols::Atom`, so encoding reads the atom name straight from the
+//! term and decoding rebuilds atoms from their canonical identity
+//! (`AtomIndex::pack(a, 0, 0)`). Atom equality, ordering, and MFA dispatch
+//! all key off the canonical `Atom`, so a decoded atom behaves identically to
+//! a table-interned one. This is what lets the codec run inside the plain
 //! `BifFn` shim (which has no atom table in scope).
 //!
 //! Option-aware validation uses a separate explicit-frame structural scanner.
@@ -569,6 +569,13 @@ fn inflate_compressed_payload(
 /// The building block for `erlang:term_to_binary/1,2`. Compression is not
 /// applied here; `dreamvm-bif-erlang` applies the requested compression and
 /// falls back to this uncompressed form when compression would not shrink it.
+///
+/// # Errors
+///
+/// Returns [`EtfError::UnsupportedTermShape`] for terms ETF cannot carry
+/// (non-finite floats, resource records, internal sentinels) and
+/// [`EtfError::WireLimitExceeded`] when a count or byte length does not fit
+/// its wire field.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `erts_term_to_binary_int` ->
 /// `enc_term`, prefixed with `VERSION_MAGIC` (131).

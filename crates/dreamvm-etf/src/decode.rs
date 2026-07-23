@@ -5,9 +5,7 @@
 //! because it must resolve connection-local atom-cache references first.
 //! Validation follows OTP's `erts/emulator/beam/external.c` `dec_term` and
 //! `decoded_size` paths. Containers are assembled by an explicit frame/value
-//! machine, so wire nesting does not consume the Rust call stack. The public
-//! entry points still retain their legacy construction-depth policy while the
-//! remaining deep `Term` operations are made iterative.
+//! machine, so wire nesting does not consume the Rust call stack.
 
 use std::collections::HashSet;
 use std::io::Read as _;

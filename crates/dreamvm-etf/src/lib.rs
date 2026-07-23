@@ -1,9 +1,21 @@
-//! Erlang external term format support for DREAM terms.
+#![warn(missing_docs)]
+
+//! Encode and decode DREAM terms in Erlang's external term format (ETF).
 //!
-//! Use [`term_to_binary`] and [`binary_to_term`] for the common 131-prefixed
-//! wire format. The option-aware decoders add safe atom checking and explicit
-//! resource limits. Distribution code can use [`dream_to_etf`] and
-//! [`etf_to_dream`] when it needs an `erly_etf::Term` tree.
+//! [`term_to_binary`] and [`binary_to_term`] move directly between
+//! `dreamvm_term::Term` and the `131`-prefixed wire bytes used by
+//! `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2`. The
+//! option-aware decoders add safe atom checking and explicit depth and size
+//! limits. Distribution code that needs the generic `erly_etf::Term` tree uses
+//! [`dream_to_etf`] and [`etf_to_dream`].
+//!
+//! This crate wraps `erly-etf`; it does not fork it. `erly-etf` owns the
+//! generic wire representation (tags, tree types, and the low-level
+//! encode/decode of each term). `dreamvm-etf` owns the bridge to DREAM's
+//! `Term`, the direct codec that skips the intermediate tree, safe atom
+//! admission, and the typed [`EtfError`] surface.
+//!
+//! # Example
 //!
 //! ```
 //! use dreamvm_etf::{binary_to_term, term_to_binary};
@@ -14,6 +26,42 @@
 //! assert_eq!(binary_to_term(&bytes)?, original);
 //! # Ok::<(), dreamvm_etf::EtfError>(())
 //! ```
+//!
+//! # Background
+//!
+//! ETF is the self-describing binary format OTP uses to serialise terms across
+//! process, node, and persistence boundaries. A payload begins with the `131`
+//! version byte followed by one tagged term. Atoms, pids, ports, and refs
+//! carry the identity types defined in `erly-symbols`; maps are emitted in
+//! BEAM term order so output is stable across processes and node restarts.
+//!
+//! # Main entry points
+//!
+//! - [`term_to_binary`] / [`term_to_binary_opts`] encode a term to ETF bytes.
+//! - [`binary_to_term`] decodes the first term; [`binary_to_term_used`] also
+//!   reports bytes consumed; the `_with_opts` forms add safe atom checking and
+//!   limits.
+//! - [`dream_to_etf`] / [`etf_to_dream`] convert between `dreamvm_term::Term`
+//!   and the generic `erly_etf::Term` tree.
+//! - [`DecodeLimits`] bounds depth and size during option-aware decoding.
+//! - [`EtfError`] is the typed failure surface.
+//!
+//! # Related crates
+//!
+//! `erly-etf` owns the generic wire representation this crate wraps.
+//! `dreamvm-term` supplies `Term`, and `dreamvm-atom-table` supplies the node
+//! atom table used by the table-aware converters. Compression option handling
+//! belongs to the Erlang BIF layer.
+//!
+//! # Runtime stance
+//!
+//! This crate is synchronous and performs no I/O; it transforms terms and
+//! scans byte slices only. Malformed or truncated input returns [`EtfError`]
+//! rather than panicking. DREAM-native resource records and internal sentinels
+//! are not serialisable: a Rustler resource projects as a magic reference that
+//! preserves reference identity but not the opaque payload. `LOCAL_EXT`
+//! (tag 121) is not supported, since it requires VM-local identity
+//! reconstruction rather than a portable-tag fallback.
 
 mod codec;
 mod conv;

@@ -28,10 +28,10 @@ use crate::error::EtfError;
 ///   be resolvable via `AtomTable::by_index`).
 /// - [`etf_to_dream_unindexed`] builds the atom directly from its canonical
 ///   `erly_symbols::Atom` with a zero table index (`AtomIndex::pack(a, 0, 0)`).
-///   Atom identity is the canonical `Atom` (ADR 0004), so equality, ordering,
-///   and MFA dispatch all behave identically; only `by_index` lookup is
-///   meaningless. `binary_to_term` uses this because the plain `BifFn` shim
-///   has no `AtomTable` in scope.
+///   Atom identity is the canonical `Atom`, so equality, ordering, and MFA
+///   dispatch all behave identically; only `by_index` lookup is meaningless.
+///   `binary_to_term` uses this because the plain `BifFn` shim has no
+///   `AtomTable` in scope.
 fn intern_into(atom_table: &AtomTable) -> impl Fn(&ErlAtom) -> Result<AtomIndex, EtfError> + '_ {
     move |a| {
         atom_table.intern(a.as_str()).map_err(|e| match e {
@@ -288,9 +288,9 @@ fn etf_to_dream_with(
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.
 ///
 /// Encoding does not need an atom table. An `AtomIndex` carries its canonical
-/// `erly_symbols::Atom` identity (ADR 0004), so the encoder reads the atom name
-/// directly from the term. Returns [`EtfError::UnsupportedTermShape`] for
-/// shapes DREAM cannot serialise.
+/// `erly_symbols::Atom` identity, so the encoder reads the atom name directly
+/// from the term. Returns [`EtfError::UnsupportedTermShape`] for shapes DREAM
+/// cannot serialise.
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
 }
@@ -600,11 +600,11 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
 /// carries. The generic `erly_etf::Export` representation narrows arity to
 /// `u8`, however, so an OTP-accepted wide external arity must use DREAM's
 /// direct codec instead. Local closures need the 16-byte MD5 `uniq`
-/// (`FunClosure.new_uniq`) and the creator pid (`FunClosure.creator`) for a
-/// faithful NEW_FUN_EXT; a closure missing either cannot be encoded without
-/// fabricating identity bytes, which would make the re-decoded fun fail to
-/// match the loaded module's fun entry on the receiving node, so we return an
-/// error rather than emit a divergent term.
+/// (`FunClosure.new_uniq`) and the creator pid (`FunClosure.creator`) to build a
+/// `NEW_FUN_EXT` the receiving node can match against its fun table; a closure
+/// missing either cannot be encoded without fabricating identity bytes, which
+/// would make the re-decoded fun fail to match the loaded module's fun entry on
+/// the receiving node, so we return an error rather than emit a divergent term.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT /
 /// EXPORT_EXT paths; `erl_fun.c` (the `uniq` MD5 is the fun-entry identity key).
@@ -659,8 +659,8 @@ fn fun_to_etf(closure: &FunClosure) -> Result<EtfTerm, EtfError> {
 /// last-write-wins.
 ///
 /// This mirrors `dreamvm-bif-maps::make_map_from_unsorted`, reimplemented here
-/// because that helper lives at layer 6 (above this crate). The sort key is
-/// `Term`'s `Ord`, which is BEAM term order defined in `dreamvm-term` (layer 4).
+/// because that helper lives in a higher layer. The sort key is `Term`'s `Ord`,
+/// which is BEAM term order defined in `dreamvm-term`.
 ///
 /// OTP source: `erl_map.c` `flatmap_from_validated_list` -- duplicate keys keep
 /// the last value; decode of MAP_EXT preserves wire pair order, but DREAM
