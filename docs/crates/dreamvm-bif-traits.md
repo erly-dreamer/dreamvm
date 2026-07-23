@@ -133,14 +133,14 @@ environment-aware declarations were linked without invoking a body. This crate
 owns only the one inventory pole; it does not compose the executable-wide
 census.
 
-`apply_fun` (added at v0.4 P3) is the trait indirection that lets
+`apply_fun` (added at v0.4) is the trait indirection that lets
 layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
 `foldl/3`/`foldr/3`) invoke user-supplied fun values without
 depending on `dreamvm-interp` (which would be a layer-6 -> layer-7
 inversion). `dreamvm-interp::ProcessImpl<P>` provides the concrete
 implementation.
 
-### The `Ctx` generic associated type (F.3)
+### The `Ctx` generic associated type
 
 `apply_fun` carries an `Option<&mut Self::Ctx<'_>>`. The interpreter
 sets `type Ctx<'a> = ProcessBifCtx<'a>`, the per-process context that
@@ -153,7 +153,7 @@ recovered the `&mut ProcessBifCtx<'_>` from it inside an `unsafe` block.
 The erasure existed only because layer 5 could not name the layer-7
 `ProcessBifCtx<'a>` and `Any` requires `'static` (the `'a` ruled it
 out). That was the ADR 0009 feature-gated-unsafe deviation for this
-crate's consumers. F.3 replaces it with the `Ctx<'a>` generic
+crate's consumers. The GAT refactor replaces it with the `Ctx<'a>` generic
 associated type: layer 5 names the layer-7 context through the GAT, the
 HO BIF crates thread `Option<&mut P::Ctx<'_>>` generically, and the
 interpreter's `dreamvm-interp` crate is back to `#![forbid(unsafe_code)]`.
@@ -218,7 +218,7 @@ timers. Rustler's `enif_make_ref` requires an Env, not a caller pid. Ordinary
 calls route it through `BifProcess`/`EnvOps`; initialization uses
 `NifReferenceMint`. Future dirty support needs that narrow allocator plus an
 appropriate term arena instead of fabricated process identity. This is the
-same layering trick as the F.3 GAT: layer 5 names the
+same layering trick as the GAT: layer 5 names the
 layer-7 effect surface through the trait without a layer inversion. The shape
 was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
 two-lifetime `apply` split) before it shipped here.
@@ -266,10 +266,10 @@ the host-runtime registration adapter owns that policy.
 
 #### Deferred
 
-- **Additional trait surface for process BIFs.** B3c (process BIFs)
+- **Additional trait surface for process BIFs.** The process-BIF work
   may need methods on `BifProcess` for mailbox push, link table
   mutation, monitor table mutation, etc. The exact surface is
-  decided in B3c when the consumers exist; v0.2 lands the minimal
+  decided when the consumers exist; v0.2 lands the minimal
   set the macro currently emits against.
 
 - **Reduction-cost model (engineering reason: cross-crate sub-project).**
@@ -389,22 +389,22 @@ hooks; the impls are runtime crates that have their own I/O posture.
 
 ## Open questions
 
-- **Trait surface evolution** -- B3c shipped; `BifProcess` grew the
-  `apply_fun` surface at P3 (v0.4). Further growth (e.g. `charge_bif_call_base`
-  for the deferred reduction-cost model) lands per-method when a consumer
-  surfaces. See the reduction-cost deferred section above for the v0.6
-  sub-project target.
+- **Trait surface evolution** -- the process BIFs shipped; `BifProcess` grew the
+  `apply_fun` surface at v0.4. Further growth (e.g. `charge_bif_call_base`
+  for the deferred reduction-cost model) lands per-method as part of the
+  v0.6 reduction-cost sub-project. See the reduction-cost deferred section
+  above for the target.
 
 ## Definition of done
 
-ADR 0005's 7-item checklist: Z3 walk clean.
+ADR 0005's 7-item checklist: release-readiness walk clean.
 v0.2 ship criteria:
 
 - Traits defined with the shape above (`ExportLookup`, `BifProcess`,
   `SchedulingPolicy`).
-- `dreamvm-interp::ProcessImpl<P>` impls `BifProcess` (lands with B3a).
+- `dreamvm-interp::ProcessImpl<P>` impls `BifProcess` (lands with the interpreter impl).
 - `dreamvm-bif-erlang` BIFs wear real `#[bif]` and their process-aware paths
-  compile against the trait bounds (lands with B3b).
+  compile against the trait bounds (lands with the BIF migration).
 - `cargo xtask check-layers` clean.
 - BIF differential oracle (`crates/dreamvm-bif-erlang/tests/oracles/
   bif_oracle.toml`) passes with no value drift.
