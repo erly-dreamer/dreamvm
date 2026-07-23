@@ -1,14 +1,53 @@
-//! `dreamvm-cli`: the DREAM command-line entry point.
+//! Run BEAM code and assemble DREAM executables from the command line.
 //!
 //! `dreamvm run factorial.beam factorial:fact/1 20` prints
-//! `2432902008176640000` and exits 0. The binary also ships the
-//! operator/runtime surface: the `daemon` node-runner (erl-style
-//! flag parsing, sys.config/vm.args ingestion, release-layout discovery,
-//! dist/TLS, signal handling), the `erl` interactive-shell alias, the
-//! `cluster` and `doctor` probes, `crashdump` inspection, and `argv[0]`-aware
-//! OTP-shim dispatch (`erl`/`iex`/`elixir`/`mix` executable entries).
+//! `2432902008176640000` and exits 0. The `dreamvm` binary also drives the
+//! operator surface: the `daemon` node runner (erl-style flag parsing,
+//! `sys.config` and `vm.args` ingestion, release-layout discovery,
+//! distribution and TLS, signal handling), the `erl` interactive shell, the
+//! `cluster` and `doctor` probes, `crashdump` decoding, and `argv[0]`-aware
+//! dispatch for the OTP and Elixir tool entries (`erl`, `erlc`, `escript`,
+//! `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`).
 //!
-//! See `docs/crates/dreamvm-cli.md` for scope and design rationale.
+//! ```no_run
+//! // Run an exported function from a .beam file and print the returned term:
+//! // $ dreamvm run factorial.beam factorial:fact/1 20
+//! // 2432902008176640000
+//! let _ = dreamvm_cli::run;
+//! ```
+//!
+//! Most application authors embed the VM through `dreamvm-native` rather than
+//! this crate. The library target exists so that `dreamvm build` can generate
+//! an application binary that links its own native crates and delegates
+//! command parsing and process-level composition to the same entry points.
+//!
+//! # Main entry points
+//!
+//! - [`run`] runs the stock `dreamvm` executable.
+//! - [`run_with_bundle`] runs with an explicit immutable runtime payload, the
+//!   form a `dreamvm build` output binary calls.
+//! - [`dispatch_compat_tool_with_bundle`] routes an OTP or Elixir tool selected
+//!   by `argv[0]` when the executable is started through a compatibility entry.
+//! - [`compiled_runtime_bundle`] binds a runtime profile to the OTP and Elixir
+//!   archives compiled into this executable.
+//! - [`register_build_info`] stamps build provenance for `dreamvm:build_info/0`.
+//! - [`build_bif_table`] returns the BIF table the shipped binary runs.
+//!
+//! # Related crates
+//!
+//! Application authoring belongs in `dreamvm-native`; direct VM embedding
+//! belongs in the `dreamvm` crate. Configuration parsing and precedence live
+//! in `dreamvm-config`, and runtime archive handling lives in
+//! `dreamvm-code-server`.
+//!
+//! # Runtime stance
+//!
+//! The library is pure glue: it owns argument parsing and process-level
+//! composition and forwards VM work to the runtime crates. It declares no
+//! unsafe code of its own; the unsafe arena, JIT, and global-allocator
+//! features forward to their owning crates. `alloc-mimalloc` and
+//! `alloc-jemalloc` are mutually exclusive global-allocator choices, and
+//! enabling both is a compile error.
 
 // The CLI is pure-safe glue over the runtime crates; no `unsafe` is permitted
 // here (the Definition of Done in the scope doc requires this). `missing_docs`
@@ -16,19 +55,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-// ---------------------------------------------------------------------------
-// Global-allocator experiment (task #27)
-// ---------------------------------------------------------------------------
-// The process-row profiles (docs/perf/runs/msgcopy-alloc-2026-07-10.md) pin the
-// dominant residual to fixed-size `Rc<Boxed>` alloc/free churn on the global
-// allocator -- exactly the fixed-block traffic a per-thread pooling allocator
-// (mimalloc / jemalloc) is built to recycle. These two DEFAULT-OFF, mutually
-// exclusive features swap `#[global_allocator]` so the swap can be A/B'd against
-// the default system allocator WITHOUT touching the term layer. This is an
-// EXPERIMENT build: adoption (a default flip) is a separate decision that needs
-// the ADR 0021 necessary-FFI adjudication (both allocators build vendored C) and
-// the ADR 0009 acceptance-battery evidence. See
-// docs/perf/runs/allocator-experiment-2026-07-10.md.
+// Global allocator selection. `alloc-mimalloc` and `alloc-jemalloc` are
+// mutually exclusive; enabling both is a compile error. Each swaps the
+// process-wide allocator for a per-thread pooling allocator without touching
+// the term layer.
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
@@ -103,12 +133,11 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// bundle-aware launcher.
 const OTP_SHIM_NAMES: &[&str] = &["erl"];
 
-/// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
-/// OTP's own `erl_compile.beam` rather than reimplementing the compiler
-/// (ADR 0012).
+/// Assemble the `erl_flags` vector for an `erlc` invocation, consuming OTP's
+/// own `erl_compile.beam` rather than reimplementing the compiler.
 ///
-/// Mirrors `erts/etc/common/erlc.c`, which is a thin C front-end that execs
-/// the emulator with a fixed prefix and the user's `erlc` args after `-extra`:
+/// OTP's `erlc` C front-end execs the emulator with a fixed prefix and the
+/// user's `erlc` args after `-extra`:
 ///
 /// ```c
 /// PUSH("+sbtu"); PUSH("+A0");
@@ -121,19 +150,18 @@ const OTP_SHIM_NAMES: &[&str] = &["erl"];
 /// /* ... then every erlc arg (source files, -o/-I/-D/-W, +term) ... */
 /// ```
 ///
-/// DREAM drops the scheduler/memory `+`-tuning flags (`+sbtu`/`+A0`/`+P`/`+Q`
-/// and the `+S1` single-scheduler unshift) -- those are emulator-internal
-/// performance knobs the C BEAM passes for `make -j`-style parallel builds,
-/// not part of the compile *contract*. `-mode minimal -boot no_dot_erlang -s
-/// erl_compile compile_cmdline` is the load-bearing prefix: it boots the
-/// compiler entry point with no `.erlang` evaluation, and everything after
-/// `-extra` reaches `init:get_plain_arguments/0`, which `erl_compile:
-/// compile_cmdline/0` reads.
+/// DREAM drops the scheduler and memory `+`-tuning flags (`+sbtu`, `+A0`,
+/// `+P`, `+Q`, and the `+S1` single-scheduler unshift). Those are
+/// emulator-internal performance knobs the C BEAM passes for `make -j`-style
+/// parallel builds, not part of the compile contract. `-mode minimal -boot
+/// no_dot_erlang -s erl_compile compile_cmdline` is the prefix that matters:
+/// it boots the compiler entry point with no `.erlang` evaluation, and
+/// everything after `-extra` reaches `init:get_plain_arguments/0`, which
+/// `erl_compile:compile_cmdline/0` reads.
 ///
-/// `-noinput` (not `-noshell`): `erlc.c` pushes `-noinput`, which suppresses
-/// both the shell and stdin -- a batch compile takes no terminal input.
-///
-/// Reference: `erts/etc/common/erlc.c:307-311`.
+/// `-noinput` (not `-noshell`): the C front-end pushes `-noinput`, which
+/// suppresses both the shell and stdin, since a batch compile takes no
+/// terminal input.
 fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut flags = vec![
         "-noinput".to_string(),
@@ -150,12 +178,11 @@ fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-/// CB-2: assemble the `erl_flags` vector for an `escript` invocation, consuming
-/// OTP's own `escript.beam` rather than reimplementing the escript runtime
-/// (ADR 0012).
+/// Assemble the `erl_flags` vector for an `escript` invocation, consuming
+/// OTP's own `escript.beam` rather than reimplementing the escript runtime.
 ///
-/// Mirrors `erts/etc/common/escript.c`, the thin C front-end that execs the
-/// emulator with a fixed prefix and the script name + user args after `-extra`:
+/// OTP's `escript` C front-end execs the emulator with a fixed prefix and the
+/// script name plus user args after `-extra`:
 ///
 /// ```c
 /// PUSH(emulator);
@@ -170,40 +197,37 @@ fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// /* ... then every arg following the script name ... */
 /// ```
 ///
-/// Reference: `erts/etc/common/escript.c:511-545`.
-///
-/// DREAM faithfully reproduces the load-bearing prefix:
+/// DREAM reproduces the prefix that matters:
 ///
 /// - `-noshell`: escript is non-interactive but DOES read stdin (a script may
-///   read from `standard_io`), so it is `-noshell`, *not* `-noinput` (contrast
-///   `erlc`, which is `-noinput`). `escript.c:515` pushes `-noshell`.
-/// - `-boot no_dot_erlang`: boot the emulator with no `.erlang` evaluation. The
-///   C front-end passes `$ROOT/no_dot_erlang`; DREAM passes the bare basename
-///   because `resolve_boot_value` already resolves `no_dot_erlang` to
-///   `$ROOT/bin/no_dot_erlang.boot` via the named-boot fallback (CB-0). Passing
-///   the bare name avoids depending on a discoverable `$ROOT` when the script is
-///   run from a non-release CWD; the resolution result is identical.
+///   read from `standard_io`), so it is `-noshell`, not `-noinput` (contrast
+///   `erlc`, which is `-noinput`).
+/// - `-boot no_dot_erlang`: boot the emulator with no `.erlang` evaluation.
+///   The C front-end passes `$ROOT/no_dot_erlang`; DREAM passes the bare
+///   basename because the named-boot resolver maps `no_dot_erlang` to
+///   `$ROOT/bin/no_dot_erlang.boot`. Passing the bare name avoids depending
+///   on a discoverable `$ROOT` when the script runs from a non-release CWD;
+///   the resolution result is identical.
 /// - `-run escript start`: invoke `escript:start/0`, the runtime entry point.
 ///   `start/0` reads `init:get_plain_arguments/0` to recover `[File | Args]`
-///   from the `-extra` tail (`escript.erl:413-425`), classifies the script
-///   (source / precompiled-`.beam` / archive), loads it, and calls
-///   `Module:main(Args)`.
+///   from the `-extra` tail, classifies the script (source, precompiled
+///   `.beam`, or archive), loads it, and calls `Module:main(Args)`.
 /// - everything after `-extra` is the script name followed by the user's args,
 ///   reaching `init:get_plain_arguments/0` verbatim.
 ///
-/// The `%%!` shebang-arg splice IS load-bearing and is reproduced: the args on
-/// the `%%!` row land *before* `-run escript start`, so they reach the emulator
-/// and `init`. Crucially, `-escript main <Module>` on the `%%!` row is how an
-/// *archive* escript names its main module: `escript.erl::parse_archive/2` reads
-/// `init:get_argument(escript)` for `{ok, [["main", M]]}` and falls back to the
-/// script basename otherwise (`lib/stdlib/src/escript.erl:704-716`). Without the
-/// splice, `init` never sees that flag and an archive whose module name differs
-/// from the script basename fails with `undefined function <basename>:main/1`.
-/// The splice also carries any emulator flags a script sets (`+S3`, `-pa ...`).
+/// The `%%!` shebang-arg splice is reproduced: the args on the `%%!` row land
+/// before `-run escript start`, so they reach the emulator and `init`.
+/// `-escript main <Module>` on the `%%!` row is how an archive escript names
+/// its main module: `escript:parse_archive/2` reads `init:get_argument(escript)`
+/// for `{ok, [["main", M]]}` and falls back to the script basename otherwise.
+/// Without the splice, `init` never sees that flag and an archive whose module
+/// name differs from the script basename fails with
+/// `undefined function <basename>:main/1`. The splice also carries any
+/// emulator flags a script sets (`+S3`, `-pa ...`).
 ///
-/// DREAM drops only `+B` (the C emulator's BREAK/signal-handling knob -- not
-/// part of the escript *contract*; it governs Ctrl-C/Ctrl-G handling, which the
-/// DREAM daemon owns directly).
+/// DREAM drops only `+B`, the C emulator's BREAK and signal-handling knob. It
+/// governs Ctrl-C and Ctrl-G handling, which the DREAM daemon owns directly
+/// and is not part of the escript contract.
 fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let split = split_escript_args(&user_args);
     let mut flags = vec![
@@ -256,25 +280,25 @@ fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<
 }
 
 /// Parse the `%%!` emu-args row of an escript and return its whitespace-split
-/// tokens, mirroring `escript.c::append_shebang_args`.
+/// tokens, mirroring OTP's `append_shebang_args` in the `escript` C front-end.
 ///
 /// OTP's C front-end reads the script's first line (the `#!` shebang), then
 /// checks line 2 and line 3 for a leading `%%!`. The first such line found has
 /// everything after the `%%!` split on spaces, each token pushed as an arg
-/// before `-run escript start` (so the tokens reach the emulator + `init`).
+/// before `-run escript start` (so the tokens reach the emulator and `init`).
 /// A script with no `%%!` row yields no extra args.
 ///
 /// Failure to open or read the script is non-fatal here (returns no args): the
-/// downstream `escript:start/0` will report the missing/unreadable file with
+/// downstream `escript:start/0` reports the missing or unreadable file with
 /// OTP's own diagnostic, so a duplicate hard error in the launcher would only
-/// diverge from OTP. Reference: `erts/etc/common/escript.c::append_shebang_args`.
+/// diverge from OTP.
 ///
 /// The header is read line-by-line from raw bytes rather than via
-/// `read_to_string`: an *archive* escript is a binary ZIP after its text
-/// header, so a UTF-8 decode of the whole file would fail and silently drop the
-/// `%%!` row -- exactly the `-escript main <Module>` line archives depend on.
-/// Only the first three lines are inspected (shebang + the two candidate `%%!`
-/// rows), so the binary body is never decoded.
+/// `read_to_string`: an archive escript is a binary ZIP after its text header,
+/// so a UTF-8 decode of the whole file would fail and silently drop the `%%!`
+/// row, which is the `-escript main <Module>` line archives depend on. Only
+/// the first three lines are inspected (the shebang plus the two candidate
+/// `%%!` rows), so the binary body is never decoded.
 fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
     use std::io::BufRead;
     let Ok(file) = std::fs::File::open(script_path) else {
@@ -302,44 +326,44 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
     Vec::new()
 }
 
-/// CB-3: assemble the `erl_flags` vector for an `elixir` invocation, consuming
-/// Elixir's own `.beam` set (`elixir.beam` + the `eex`/`ex_unit`/`iex`/`logger`/
-/// `mix` app ebins) rather than reimplementing the Elixir runtime (ADR 0012).
+/// Assemble the `erl_flags` vector for an `elixir` invocation, consuming
+/// Elixir's own `.beam` set (`elixir.beam` plus the `eex`, `ex_unit`, `iex`,
+/// `logger`, and `mix` app ebins) rather than reimplementing the Elixir
+/// runtime.
 ///
-/// Mirrors the `bin/elixir` shell launcher, whose load-bearing `exec` line
-/// (verified via `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`) is:
+/// Mirrors the `bin/elixir` shell launcher, whose `exec` line (verified via
+/// `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`) is:
 ///
 /// ```text
 /// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
 ///     -s elixir start_cli -extra <user args>
 /// ```
 ///
-/// The load-bearing pieces DREAM reproduces:
+/// The pieces DREAM reproduces:
 ///
-/// - `-noshell`: Elixir is non-interactive by default and drives its own IO; the
-///   shim already classifies this as shell-suppressed
+/// - `-noshell`: Elixir is non-interactive by default and drives its own IO;
+///   the shim already classifies this as shell-suppressed
 ///   (`erl_shim_wants_shell`).
-/// - `-elixir_root <ROOT>/lib`: read by `elixir:start/2` (the `:elixir` app start
-///   callback) via `init:get_argument(elixir_root)`, which then
+/// - `-elixir_root <ROOT>/lib`: read by `elixir:start/2` (the `:elixir` app
+///   start callback) via `init:get_argument(elixir_root)`, which then
 ///   `code:add_pathsa/2`s the sibling app ebins (`eex`, `ex_unit`, `iex`,
 ///   `logger`, `mix`, `elixir`). DREAM honours the flag through the
 ///   `init:get_argument/1` intercept, and `application:ensure_all_started(elixir)`
-///   (driven by `start_cli/0`) runs that callback -- so the sibling ebins join
-///   the path at boot without the launcher enumerating them. Reference:
-///   `lib/elixir/src/elixir.erl:40-49`.
+///   (driven by `start_cli/0`) runs that callback, so the sibling ebins join
+///   the path at boot without the launcher enumerating them.
 /// - `-pa <ROOT>/lib/elixir/ebin`: the `:elixir` app's own ebin, needed before
 ///   `-s elixir start_cli` can resolve `elixir:start_cli/0`. DREAM's
 ///   `configure_code_path` consumes `-pa` from the forward-compat flag stream.
 /// - `-s elixir start_cli`: `elixir:start_cli/0` does
 ///   `application:ensure_all_started(elixir)` then dispatches the post-`-extra`
-///   argv (`-e`, `-r`, a script, ...). Reference: `lib/elixir/src/elixir.erl:187`.
+///   argv (`-e`, `-r`, a script, ...).
 /// - everything after `-extra` is the user's Elixir CLI args, reaching
 ///   `init:get_plain_arguments/0` which `:elixir`'s CLI parser reads.
 ///
 /// `discover_elixir_root` resolves `<ROOT>` (`DREAM_ELIXIR_ROOT`, else the
-/// `elixir`/`iex` on PATH walked to its install root). When no Elixir install is
-/// found, the prefix is assembled without `-elixir_root`/`-pa` and the run will
-/// fail loudly at `elixir:start_cli/0` resolution -- matching OTP's behaviour
+/// `elixir`/`iex` on PATH walked to its install root). When no Elixir install
+/// is found, the prefix is assembled without `-elixir_root`/`-pa` and the run
+/// fails loudly at `elixir:start_cli/0` resolution, matching OTP's behaviour
 /// when its own ebins are absent, with a diagnostic emitted by the resolver.
 ///
 /// ## `-boot no_dot_erlang` (the application_controller prerequisite)
@@ -352,7 +376,7 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
 /// runs. DREAM therefore injects `-boot no_dot_erlang`: its boot script starts
 /// kernel (including `application_controller`) the same way `start.boot` does,
 /// without `.erlang` evaluation (which Elixir does not want anyway). The
-/// named-boot resolver (CB-0) maps the bare name to `$ROOT/bin/no_dot_erlang.boot`.
+/// named-boot resolver maps the bare name to `$ROOT/bin/no_dot_erlang.boot`.
 #[cfg(test)]
 fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
     assemble_elixir_launcher(user_args, true)
@@ -362,13 +386,13 @@ fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -
     assemble_elixir_launcher(user_args, bundle.has_elixir())
 }
 
-/// CB-3: assemble the `erl_flags` vector for an `elixirc` invocation -- the
+/// Assemble the `erl_flags` vector for an `elixirc` invocation, the
 /// batch-compiler variant of `elixir`.
 ///
 /// `bin/elixirc` is literally `exec elixir +elixirc "$@"`: the `+elixirc` mode
-/// word switches `bin/elixir`'s `MODE` to the compiler, then the user's compiler
-/// switches and `.ex` files follow. Verified against the real launcher's
-/// `ELIXIR_CLI_DRY_RUN=1` output:
+/// word switches `bin/elixir`'s `MODE` to the compiler, then the user's
+/// compiler switches and `.ex` files follow. Verified against the real
+/// launcher's `ELIXIR_CLI_DRY_RUN=1` output:
 ///
 /// ```text
 /// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
@@ -376,8 +400,8 @@ fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -
 /// ```
 ///
 /// So this is `elixir_erl_flags` with `+elixirc` prepended to the user args
-/// (`+elixirc` lands after `-extra` as a plain arg the `:elixir` CLI reads; the
-/// flag parser already classifies it C=1, mode word, copied).
+/// (`+elixirc` lands after `-extra` as a plain arg the `:elixir` CLI reads;
+/// the flag parser already classifies it as a mode word and copies it).
 #[cfg(test)]
 fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut args = vec!["+elixirc".to_string()];
@@ -391,13 +415,13 @@ fn elixirc_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) 
     assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
-/// CB-3: assemble the `erl_flags` vector for an `iex` invocation -- the
-/// interactive-shell variant of `elixir` (ADR 0012, consume Elixir's `.beam`).
+/// Assemble the `erl_flags` vector for an `iex` invocation, the
+/// interactive-shell variant of `elixir`.
 ///
 /// Mirrors `bin/iex`, which is literally `elixir --no-halt --erl "-user elixir"
 /// +iex "$@"`. Because `+iex` sets the launcher's `MODE=iex`, the `bin/elixir`
 /// script does NOT prepend `-s elixir start_cli`; instead the `-user elixir`
-/// user process + the `+iex` plain-arg drive IEx startup. The verified
+/// user process and the `+iex` plain arg drive IEx startup. The verified
 /// dry-run `exec` line is:
 ///
 /// ```text
@@ -408,8 +432,8 @@ fn elixirc_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) 
 /// `-user elixir` installs Elixir's user process (so `iex` opens IEx, not the
 /// Erlang shell); the shim classifies `-user <Mod>` as shell-suppressed, so the
 /// Erlang shell stays off. `--no-halt` and `+iex` land after `-extra` as plain
-/// args the `:elixir` CLI reads. Note: IEx is genuinely interactive -- a
-/// non-interactive smoke uses `elixir -e`, not `iex`.
+/// args the `:elixir` CLI reads. IEx is genuinely interactive; a non-interactive
+/// smoke uses `elixir -e`, not `iex`.
 ///
 /// Like `elixir_erl_flags`, `-boot no_dot_erlang` is injected so the
 /// `application_controller` is up before `application:ensure_all_started(elixir)`
@@ -513,9 +537,9 @@ struct ElixirLauncherArgs {
     iex_mode: bool,
 }
 
-/// Faithful port of the `bin/elixir` shell launcher's argument parser
-/// (the `while` loop over `$@`), verified switch-for-switch against the real
-/// launcher via `ELIXIR_CLI_DRY_RUN=1`.
+/// A switch-for-switch port of the `bin/elixir` shell launcher's argument
+/// parser (the `while` loop over `$@`), verified against the real launcher
+/// via `ELIXIR_CLI_DRY_RUN=1`.
 ///
 /// Three buckets, mirroring the shell's `C` (copy past `-extra`), `$ERL`
 /// (raw erl passthrough, before `-extra`) and `erl_set` (translated erl flags,
@@ -540,11 +564,11 @@ struct ElixirLauncherArgs {
 /// | `--rpc-eval N C`                      | flag + 2 args copied verbatim        | post     |
 ///
 /// `--logger-*` only emit when the value is exactly `true`/`false` (the shell
-/// guards on it). The final `*` default case is load-bearing: the first
-/// unrecognised token (a script path, a bare value, an unknown `--flag`)
-/// terminates the loop and copies *all* remaining args past `-extra`, so e.g.
-/// `elixir foo.exs --name x` leaves `--name x` as script arguments -- matching
-/// OTP exactly.
+/// guards on it). The final `*` default case is the one that matters: the
+/// first unrecognised token (a script path, a bare value, an unknown
+/// `--flag`) terminates the loop and copies *all* remaining args past
+/// `-extra`, so e.g. `elixir foo.exs --name x` leaves `--name x` as script
+/// arguments, matching OTP exactly.
 ///
 /// `--pipe-to` is consumed, validated, and removed by [`extract_pipe_to`]
 /// before this parser runs. Seeing it here therefore means a caller bypassed
@@ -691,11 +715,11 @@ fn push_erl_set(
 ///
 /// - `-boot no_dot_erlang` is injected (right after `-noshell`) so the
 ///   `application_controller` is up before `application:ensure_all_started(elixir)`
-///   runs -- the real `bin/elixir` relies on `erlexec`'s default `start.boot`,
-///   which DREAM's no-`-boot` path does not start (see `elixir_erl_flags`). This
-///   injection *yields* to a user-supplied boot: when the parsed `erl_pre` (from
-///   `--boot` or `--erl "-boot ..."`) already carries a `-boot`, DREAM emits no
-///   default, matching OTP (which never adds its own `-boot` either).
+///   runs. The real `bin/elixir` relies on `erlexec`'s default `start.boot`,
+///   which DREAM's no-`-boot` path does not start (see `elixir_erl_flags`).
+///   This injection *yields* to a user-supplied boot: when the parsed `erl_pre`
+///   (from `--boot` or `--erl "-boot ..."`) already carries a `-boot`, DREAM
+///   emits no default, matching OTP (which never adds its own `-boot` either).
 /// - in `iex` MODE (`+iex` seen), `-s elixir start_cli` is omitted; IEx is driven
 ///   by the `-user elixir` pair (which arrives via `--erl "-user elixir"`).
 fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -> Vec<String> {
@@ -888,20 +912,22 @@ fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
 /// un-expanded `<root>/bin/../lib` shape the real `bin/elixir` launcher uses
 /// (`SCRIPT_PATH=dirname(readlink_f bin/elixir)`, then `$SCRIPT_PATH/../lib`).
 ///
-/// The `bin/..` prefix is load-bearing, not cosmetic. `elixir:start/2` adds the
-/// sibling app ebins (`eex`, `ex_unit`, `iex`, `logger`, `mix`, `elixir`) to the
-/// code path as `<elixir_root>/<app>/ebin` -- so with this shape they are stored
-/// verbatim as `.../bin/../lib/<app>/ebin`. Mix's `compile.all` prunes "non
-/// builtin" paths via `Code.delete_paths/1`, which `Path.expand`s each target to
-/// `.../lib/<app>/ebin` (collapsing the `..`) before `code:del_path/1`. Because
-/// `code:del_path/1` matches a stored entry only by exact string OR by extracted
-/// app-name, the expanded `.../lib/eex/ebin` does NOT match the stored
-/// `.../bin/../lib/eex/ebin`, so `eex` (which is not in Mix's builtin set)
-/// survives the prune -- exactly as on C BEAM. Collapsing the root to a bare
-/// `<root>/lib` here makes the stored and expanded forms identical, so Mix's
-/// prune wrongly deletes `eex/ebin`, breaking `mix release` (whose CLI template
-/// calls `EEx.Engine.fetch_assign!/2`). Verified against
-/// `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`, whose `-elixir_root` is `<root>/bin/../lib`.
+/// The `bin/..` prefix matters, it is not cosmetic. `elixir:start/2` adds the
+/// sibling app ebins (`eex`, `ex_unit`, `iex`, `logger`, `mix`, `elixir`) to
+/// the code path as `<elixir_root>/<app>/ebin`, so with this shape they are
+/// stored verbatim as `.../bin/../lib/<app>/ebin`. Mix's `compile.all` prunes
+/// "non builtin" paths via `Code.delete_paths/1`, which `Path.expand`s each
+/// target to `.../lib/<app>/ebin` (collapsing the `..`) before
+/// `code:del_path/1`. Because `code:del_path/1` matches a stored entry only
+/// by exact string or by extracted app name, the expanded `.../lib/eex/ebin`
+/// does NOT match the stored `.../bin/../lib/eex/ebin`, so `eex` (which is
+/// not in Mix's builtin set) survives the prune, exactly as on C BEAM.
+/// Collapsing the root to a bare `<root>/lib` here makes the stored and
+/// expanded forms identical, so Mix's prune wrongly deletes `eex/ebin`,
+/// breaking `mix release` (whose CLI template calls
+/// `EEx.Engine.fetch_assign!/2`). Verified against
+/// `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`, whose `-elixir_root` is
+/// `<root>/bin/../lib`.
 fn elixir_root_lib(root: &Path) -> PathBuf {
     root.join("bin").join("..").join("lib")
 }
@@ -916,11 +942,12 @@ fn elixir_root_lib(root: &Path) -> PathBuf {
 /// resolved `bin/elixir` up to `<root>` and re-joins `lib` at use sites so the
 /// `$ROOT`-shaped layout is explicit.
 ///
-/// Returns `None` when no on-disk install is found, rather than guessing -- a
+/// Returns `None` when no on-disk install is found, rather than guessing: a
 /// wrong root would load a mismatched Elixir against the OTP. The "no Elixir
-/// found" diagnostic is left to [`elixir_root_flags`], which prints it only when
-/// the build also carries no embedded Elixir stdlib (an explicit but invalid
-/// `DREAM_ELIXIR_ROOT` still warns here, since the user named a bad root).
+/// found" diagnostic is left to [`elixir_root_flags`], which prints it only
+/// when the build also carries no embedded Elixir stdlib (an explicit but
+/// invalid `DREAM_ELIXIR_ROOT` still warns here, since the user named a bad
+/// root).
 fn discover_elixir_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
         let p = PathBuf::from(root);
@@ -966,59 +993,55 @@ fn path_candidates(name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// DT-CT-1: assemble the `erl_flags` vector for a `ct_run` invocation, consuming
-/// OTP's own `ct_run.beam` and the whole `common_test` OTP app (~80 modules,
-/// `test_server*` folded in) rather than reimplementing common_test (ADR 0012).
+/// Assemble the `erl_flags` vector for a `ct_run` invocation, consuming OTP's
+/// own `ct_run.beam` and the whole `common_test` OTP app (about 80 modules,
+/// with `test_server*` folded in) rather than reimplementing common_test.
 ///
-/// Mirrors `erts/etc/common/ct_run.c`, the thin C front-end that assembles an
-/// `erl` argv and `exec`s it. Unlike erlc/escript/dialyzer/typer it dispatches
-/// via `-s` (not `-run`) and does NOT push `-boot no_dot_erlang`; it always
-/// boots a distributed node (`-sname ct` by default). The NORMAL_MODE argv,
-/// verified against the source (`ct_run.c:267-302`):
+/// OTP's `ct_run` C front-end assembles an `erl` argv and `exec`s it. Unlike
+/// the erlc, escript, dialyzer, and typer launchers it dispatches via `-s`
+/// (not `-run`) and does NOT push `-boot no_dot_erlang`; it always boots a
+/// distributed node (`-sname ct` by default). The NORMAL_MODE argv is:
 ///
 /// ```text
 /// erl -sname ct -s ct_run script_start -s erlang halt <translated user flags>
 /// ```
 ///
-/// The load-bearing pieces DREAM reproduces:
+/// The pieces DREAM reproduces:
 ///
 /// - `-sname ct` (default) or `-name <n>`/`-sname <n>` if the user gave one.
-///   `ct_run` always boots distributed, even for a local single-suite run
-///   (`ct_run.c:196-220`). DREAM's dist self-node is already up (v0.5 cluster
-///   work), so the self-node is free.
-/// - `-s ct_run script_start` -- the entry (`ct_run.c:276`); with no trailing
-///   args this is `apply(ct_run, script_start, [])`, i.e.
-///   `ct_run:script_start/0`, which reads its flags from `init:get_arguments/0`.
-/// - `-s erlang halt` appended in NORMAL_MODE (`ct_run.c:277`) as the
-///   belt-and-suspenders terminator (`script_start/1` also halts itself with the
-///   exit-status code via `halt(ExitStatus, [{flush,false}])`).
+///   `ct_run` always boots distributed, even for a local single-suite run.
+///   DREAM's distribution self-node is already up, so the self-node is free.
+/// - `-s ct_run script_start`: the entry point. With no trailing args this is
+///   `apply(ct_run, script_start, [])`, i.e. `ct_run:script_start/0`, which
+///   reads its flags from `init:get_arguments/0`.
+/// - `-s erlang halt` appended in NORMAL_MODE as a redundant terminator
+///   (`script_start/1` also halts itself with the exit-status code via
+///   `halt(ExitStatus, [{flush,false}])`).
 ///
-/// The **flag-rename pass** (`ct_run.c:281-302`) is the one place ct_run differs
-/// materially from the erlc/dialyzer launchers. ct_run renames three user flags
-/// so they reach `init` without colliding with `erl`'s own flags, consumes the
-/// `-sname`/`-name` it already turned into the node flag, and passes everything
-/// else through verbatim:
+/// The flag-rename pass is the one place `ct_run` differs materially from the
+/// erlc and dialyzer launchers. `ct_run` renames three user flags so they
+/// reach `init` without colliding with `erl`'s own flags, consumes the
+/// `-sname`/`-name` it already turned into the node flag, and passes
+/// everything else through verbatim:
 ///
-/// | User flag        | Pushed to erl as                       | Evidence            |
-/// |------------------|----------------------------------------|---------------------|
-/// | `-config <f>`    | `-ct_config <f>`                       | `ct_run.c:289-290`  |
-/// | `-decrypt_key`   | `-ct_decrypt_key`                      | `ct_run.c:291-292`  |
-/// | `-decrypt_file`  | `-ct_decrypt_file`                     | `ct_run.c:293-294`  |
-/// | `-erl_args`      | `-ct_erl_args` (marker; rest stays raw) | `ct_run.c:282-283` |
-/// | `-sname`/`-name` | consumed into the node flag            | `ct_run.c:285-287`  |
-/// | everything else  | passed through unchanged               | `ct_run.c:295-300`  |
+/// | User flag        | Pushed to erl as                        |
+/// |------------------|-----------------------------------------|
+/// | `-config <f>`    | `-ct_config <f>`                        |
+/// | `-decrypt_key`   | `-ct_decrypt_key`                       |
+/// | `-decrypt_file`  | `-ct_decrypt_file`                      |
+/// | `-erl_args`      | `-ct_erl_args` (marker; rest stays raw) |
+/// | `-sname`/`-name` | consumed into the node flag             |
+/// | everything else  | passed through unchanged                |
 ///
-/// The CT control flags (`-dir`, `-suite`, `-group`, `-case`, `-logdir`, `-pa`,
-/// `-ct_config`, ...) land as ordinary `erl` flags (NOT after `-extra`), so they
-/// reach `init:get_arguments/0` -- exactly where `script_start/0` reads them.
-/// `-erl_args` is the split point: everything after the `-ct_erl_args` marker is
-/// for the emulator, not CT, so the rename pass stops at it.
+/// The CT control flags (`-dir`, `-suite`, `-group`, `-case`, `-logdir`,
+/// `-pa`, `-ct_config`, ...) land as ordinary `erl` flags (NOT after
+/// `-extra`), so they reach `init:get_arguments/0`, where `script_start/0`
+/// reads them. `-erl_args` is the split point: everything after the
+/// `-ct_erl_args` marker is for the emulator, not CT, so the rename pass
+/// stops at it.
 ///
-/// Non-NORMAL modes (`-shell`/`-vts`/`-ctmaster`/`-ctname`) are deferred to
-/// DT-CT-6; this launcher implements only NORMAL_MODE.
-///
-/// Reference: `erts/etc/common/ct_run.c:174-302`,
-/// `lib/common_test/src/ct_run.erl:46-48,83-229`.
+/// This launcher implements only NORMAL_MODE. The non-normal modes
+/// (`-shell`, `-vts`, `-ctmaster`, `-ctname`) are not implemented here.
 fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
     // First pass: consume any user-supplied `-name <n>` / `-sname <n>` into the
     // node flag (the user's choice overrides the default `-sname ct`,
@@ -1078,12 +1101,12 @@ fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-/// DT-1: assemble the `erl_flags` vector for a `dialyzer` invocation, consuming
-/// OTP's own `dialyzer.beam` (and the ~25 modules of the `dialyzer` app) rather
-/// than reimplementing the analyzer (ADR 0012).
+/// Assemble the `erl_flags` vector for a `dialyzer` invocation, consuming
+/// OTP's own `dialyzer.beam` (and the roughly 25 modules of the `dialyzer`
+/// app) rather than reimplementing the analyzer.
 ///
-/// Mirrors `erts/etc/common/dialyzer.c`, the thin C front-end that execs the
-/// emulator with a fixed prefix and the user's dialyzer args after `-extra`:
+/// OTP's `dialyzer` C front-end execs the emulator with a fixed prefix and
+/// the user's dialyzer args after `-extra`:
 ///
 /// ```c
 /// PUSH("+B");
@@ -1094,37 +1117,35 @@ fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// if (!need_shell) UNSHIFT("-noinput");   /* `--shell` sets need_shell=1 */
 /// ```
 ///
-/// Reference: `erts/etc/common/dialyzer.c:254-274`.
+/// The prefix DREAM reproduces:
 ///
-/// The load-bearing prefix DREAM reproduces:
-///
-/// - `-boot no_dot_erlang`: boot with no `.erlang` evaluation. The bare basename
-///   resolves to `$ROOT/bin/no_dot_erlang.boot` via the named-boot fallback
-///   (CB-0), identical to the `$ROOT/no_dot_erlang` the C front-end passes.
+/// - `-boot no_dot_erlang`: boot with no `.erlang` evaluation. The bare
+///   basename resolves to `$ROOT/bin/no_dot_erlang.boot` via the named-boot
+///   fallback, identical to the `$ROOT/no_dot_erlang` the C front-end passes.
 /// - `-run dialyzer plain_cl`: invoke `dialyzer:plain_cl/0`, the entry point
-///   "to be used ONLY by the dialyzer C program" (`dialyzer.erl:457`). It reads
-///   the post-`-extra` argv via `init:get_plain_arguments/0`, parses it
-///   (`dialyzer_cl_parse`), runs the analysis, and `cl_halt`s with the fixed
-///   return code (0 clean / 2 discrepancies / 1 internal -- `dialyzer.hrl:33-35`).
+///   the C program uses. It reads the post-`-extra` argv via
+///   `init:get_plain_arguments/0`, parses it (`dialyzer_cl_parse`), runs the
+///   analysis, and `cl_halt`s with the fixed return code (0 clean, 2
+///   discrepancies, 1 internal).
 /// - `-noinput` unless `--shell`: dialyzer is non-interactive (it reads no
-///   terminal input), so `-noinput` is prepended exactly as `dialyzer.c:272-274`
-///   does. The `--shell` flag, which opts into an interactive session, is
-///   dropped from the args (it is an emulator-level directive, not a dialyzer
-///   option) and suppresses the `-noinput` prepend.
+///   terminal input), so `-noinput` is prepended. The `--shell` flag, which
+///   opts into an interactive session, is dropped from the args (it is an
+///   emulator-level directive, not a dialyzer option) and suppresses the
+///   `-noinput` prepend.
 ///
-/// DREAM drops only `+B` (the C emulator's BREAK/signal-handling knob -- not part
-/// of the dialyzer *contract*; the DREAM daemon owns Ctrl-C handling directly),
-/// matching the `erlc`/`escript` launchers.
+/// DREAM drops only `+B`, the C emulator's BREAK and signal-handling knob.
+/// It is not part of the dialyzer contract; the DREAM daemon owns Ctrl-C
+/// handling directly. This matches the `erlc` and `escript` launchers.
 fn dialyzer_erl_flags(user_args: Vec<String>) -> Vec<String> {
     tool_run_erl_flags("dialyzer", "plain_cl", user_args)
 }
 
-/// DT-1: assemble the `erl_flags` vector for a `typer` invocation, consuming
-/// OTP's own `typer.beam` / `typer_core.beam` (folded into the `dialyzer` app in
-/// OTP 29) rather than reimplementing the type annotator (ADR 0012).
+/// Assemble the `erl_flags` vector for a `typer` invocation, consuming OTP's
+/// own `typer.beam` and `typer_core.beam` (folded into the `dialyzer` app in
+/// OTP 29) rather than reimplementing the type annotator.
 ///
-/// Mirrors `erts/etc/common/typer.c`, structurally identical to `dialyzer.c`
-/// but invoking `typer:start/0`:
+/// Structurally identical to the `dialyzer` launcher but invoking
+/// `typer:start/0`:
 ///
 /// ```c
 /// PUSH("+B");
@@ -1135,25 +1156,19 @@ fn dialyzer_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// if (!need_shell) UNSHIFT("-noinput");
 /// ```
 ///
-/// Reference: `erts/etc/common/typer.c:181-200`.
-///
-/// `typer:start/0` (`typer.erl:54-60`) reads `init:get_plain_arguments/0`, runs
-/// `typer_core`, and `halt(0)`s. typer analyzes `.erl` *source* (its per-file
-/// path is `dialyzer_utils:get_core_from_src/2`), so it pulls the full
-/// source-compile surface -- the DT-5 differential is what proves that path.
-/// The launcher itself is identical in shape to dialyzer's.
+/// `typer:start/0` reads `init:get_plain_arguments/0`, runs `typer_core`, and
+/// `halt(0)`s. typer analyzes `.erl` source (its per-file path is
+/// `dialyzer_utils:get_core_from_src/2`), so it pulls the full source-compile
+/// surface. The launcher itself is identical in shape to dialyzer's.
 fn typer_erl_flags(user_args: Vec<String>) -> Vec<String> {
     tool_run_erl_flags("typer", "start", user_args)
 }
 
-/// Shared assembler for the dialyzer/typer launchers: both C front-ends
-/// (`dialyzer.c` / `typer.c`) build the identical argv shape
+/// Shared assembler for the dialyzer and typer launchers. Both C front-ends
+/// build the identical argv shape
 /// `[-noinput?] -boot no_dot_erlang -run <module> <function> -extra <args>`,
 /// where `-noinput` is prepended unless the user passed `--shell` (which is
 /// itself dropped from the forwarded args).
-///
-/// Reference: `erts/etc/common/dialyzer.c:254-274`,
-/// `erts/etc/common/typer.c:181-200`.
 fn tool_run_erl_flags(module: &str, function: &str, user_args: Vec<String>) -> Vec<String> {
     // `--shell` opts into an interactive session: it is consumed here (not
     // forwarded to the tool) and suppresses the `-noinput` prepend, matching
@@ -1193,22 +1208,18 @@ fn argv0_basename(argv0: &str) -> &str {
 ///
 /// `peer:command_line/2` re-executes the emulator with an argv that ends in the
 /// pair `["-user", atom_to_list(peer)]` so the child installs `peer`'s custom
-/// user/io_server for the stdio control channel (OTP `lib/stdlib/src/peer.erl`,
-/// `command_line/2` -> `StartCmd = ["-user", atom_to_list(?MODULE)]` for the
-/// `standard_io` clause, and `["-user", atom_to_list(?MODULE), "-origin", ...]`
-/// for the distribution clauses). The child carries NO clap subcommand token --
-/// the argv leads with an OTP flag (`-sname`/`-name`/`-user`), because
-/// `peer:command_line/2` assembles `NameArg ++ CmdOpts ++ StartCmd` and never a
-/// subcommand word. Without routing, that argv falls into clap parsing and dies
-/// with a usage error, so the child never writes `{started, node()}` back and
-/// `peer:start` ends in `timeout`.
+/// user and io_server for the stdio control channel. The child carries NO clap
+/// subcommand token: the argv leads with an OTP flag (`-sname`/`-name`/`-user`),
+/// because `peer:command_line/2` assembles `NameArg ++ CmdOpts ++ StartCmd` and
+/// never a subcommand word. Without routing, that argv falls into clap parsing
+/// and dies with a usage error, so the child never writes `{started, node()}`
+/// back and `peer:start` ends in `timeout`.
 ///
 /// The gate is the adjacent `-user peer` pair *and* a leading OTP flag (`args`
 /// begins with `-`). Both halves keep it inert for every existing path:
-/// - `dreamvm daemon ... -name X` (forward-compat) and ct_run's `-sname ct` carry
-///   a bare `-name`/`-sname` but never `-user peer`, so gating on the pair (not
-///   on bare name flags) does not touch them. A prior attempt gated on
-///   `argv[0]==self && any -name/-sname`, which mis-routed both -- reverted.
+/// - `dreamvm daemon ... -name X` (forward-compat) and ct_run's `-sname ct`
+///   carry a bare `-name`/`-sname` but never `-user peer`, so gating on the
+///   pair (not on bare name flags) does not touch them.
 /// - the `iex`/`elixir` launchers pass `-user elixir` and `dreamvm erl` passes
 ///   `-user dreamvm_user_io`; the value is not `peer`, so the pair never
 ///   matches.
@@ -1477,13 +1488,12 @@ enum InspectWhat {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// The `dreamvm` entry point: composition-root wiring, `argv[0]`-aware OTP-compat
-/// dispatch, and clap subcommand routing.
+/// The `dreamvm` entry point: composition-root wiring, `argv[0]`-aware
+/// OTP-compat dispatch, and clap subcommand routing.
 ///
 /// The `dreamvm` binary is a three-line shim over this function; a `dreamvm
 /// build` output is the same shim plus `use <native_crate> as _;` link lines
-/// and a `dreamvm_cli::register_build_info` stamp (E1 assembly,
-/// `docs/rust-interop/07-assembly.md`).
+/// and a [`register_build_info`] stamp.
 pub fn run() -> ExitCode {
     if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
         return exit;
@@ -1510,9 +1520,14 @@ pub fn run() -> ExitCode {
 
 /// Bind a profile to the runtime archives compiled into this executable.
 ///
-/// The deterministic sibling BootImage remains carried for maintainer
-/// comparison, but production bundles use the measured raw-archive path and
-/// do not attach it automatically.
+/// The deterministic sibling BootImage is carried for maintainer comparison,
+/// but production bundles use the raw-archive path and do not attach it
+/// automatically.
+///
+/// # Errors
+///
+/// Returns a [`RuntimeBundleError`] when the selected profile, archive layout,
+/// paths, or size bounds are rejected during bundle construction.
 pub fn compiled_runtime_bundle(
     profile: RuntimeProfile,
     applications: ApplicationBundle,
@@ -1906,7 +1921,7 @@ fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
 
 /// Parse a CLI string argument as a `dreamvm::Term`.
 ///
-/// v0.1 coverage:
+/// Supported forms:
 /// - Integers: `20`, `-1`, `0`
 /// - Atoms: `ok`, `error`, `'My Atom'`
 /// - Lists: `[1,2,3]`, `[]`
@@ -1982,10 +1997,11 @@ fn make_atom_term(
 /// quoted atoms.
 ///
 /// Commas inside `'quoted atoms'` are literal atom-name characters, not
-/// element separators -- the splitter must skip them. OTP's term reader
+/// element separators, so the splitter must skip them. OTP's term reader
 /// treats a single-quoted region as opaque until the closing quote (with `\'`
-/// as an escaped quote inside the atom). Tracking only bracket depth split
-/// `{'a,b'}` into `'a` and `b'`, rejecting a valid two-character atom literal.
+/// as an escaped quote inside the atom). Tracking only bracket depth would
+/// split `{'a,b'}` into `'a` and `b'`, rejecting a valid two-character atom
+/// literal.
 fn split_elements(s: &str) -> Vec<String> {
     let mut elems = Vec::new();
     let mut depth = 0i32;
@@ -2074,26 +2090,24 @@ fn parse_tuple(
 // cmd_run
 // ---------------------------------------------------------------------------
 
-/// Build the runtime code search path from CLI flags, the environment, and the
+/// Build the `run` code path's non-`-pz` portion (`-pa`, `ERL_LIBS`, and
+/// `dream.toml [code] paths`) from CLI flags, the environment, and the
 /// resolved `dream.toml` config.
 ///
-/// Precedence (BEAM-faithful, ADR 0010, highest first): `-pa` (prepend), then
-/// `ERL_LIBS` (`<lib>/<app>/ebin`), then `dream.toml [code] paths`
-/// (`VmConfig::code_paths`, supplied by B2's resolver), then the `.boot {path}`
-/// directives (not parsed by the single-shot `run` mode). `dreamvm-config`
-/// owns the `dream.toml` parse + precedence; the CLI just forwards the parsed
-/// path list into the one code-server resolver, so every source lands in the
-/// ADR-0010 order.
-/// Assemble the `run` code path's non-`-pz` portion: `-pa`, `ERL_LIBS`, and
-/// `dream.toml` `[code] paths`.
+/// Precedence (highest first): `-pa` (prepend), then `ERL_LIBS`
+/// (`<lib>/<app>/ebin`), then `dream.toml [code] paths`
+/// (`VmConfig::code_paths`), then the `.boot {path}` directives (not parsed by
+/// the single-shot `run` mode). `dreamvm-config` owns the `dream.toml` parse
+/// and precedence; the CLI forwards the parsed path list into the one
+/// code-server resolver, so every source lands in the same order.
 ///
 /// `-pz` is deliberately NOT included here. The caller appends the OTP
-/// kernel/stdlib ebins (`augment_run_code_path_with_otp_libs`) after this
-/// returns, then appends `-pz` strictly last -- matching OTP's
-/// `code_server:add_pa_pz/3` (`lib/kernel/src/code_server.erl` 608-616), where
-/// `-pz` lands after every boot/lib ebin so a `-pz` dir cannot shadow a
-/// kernel/stdlib module. Folding `-pz` in here would place it ahead of the
-/// later-appended OTP ebins and let a `-pz` stub shadow the real module.
+/// kernel and stdlib ebins (`augment_run_code_path_with_otp_libs`) after this
+/// returns, then appends `-pz` strictly last, matching OTP's
+/// `code_server:add_pa_pz/3`, where `-pz` lands after every boot and lib ebin
+/// so a `-pz` dir cannot shadow a kernel or stdlib module. Folding `-pz` in
+/// here would place it ahead of the later-appended OTP ebins and let a `-pz`
+/// stub shadow the real module.
 fn build_code_path(
     pa: Vec<PathBuf>,
     dream_toml_paths: Vec<PathBuf>,
@@ -2169,10 +2183,10 @@ pub(crate) fn logging_file_target(
 
 /// Resolve the `run` target to a concrete `.beam` file path.
 ///
-/// If `arg` names an existing file, it is used directly (the v0.1 behaviour).
-/// Otherwise `arg` is treated as a module name and resolved against `path`
-/// the way `code:which/1` does -- the first `ebin` on the path holding
-/// `<module>.beam` wins. Returns `None` if neither resolves.
+/// If `arg` names an existing file, it is used directly. Otherwise `arg` is
+/// treated as a module name and resolved against `path` the way
+/// `code:which/1` does: the first `ebin` on the path holding `<module>.beam`
+/// wins. Returns `None` if neither resolves.
 fn resolve_run_target(arg: &Path, path: &dreamvm_code_server::CodePath) -> Option<PathBuf> {
     if arg.is_file() {
         return Some(arg.to_path_buf());
