@@ -6,15 +6,15 @@ Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
 
 The cross-node hot code reload coordinator: a two-phase-commit (2PC) protocol
 that turns DREAM's per-node atomic module swap into a cluster-wide *eventual*
-one. This is the v0.5 D2 chunk and the substrate the headline acceptance
-("deploy new code across 3 nodes without dropping active LiveView sessions")
-sits on.
+one. This is the v0.5 cluster code-reload chunk and the substrate the headline
+acceptance ("deploy new code across 3 nodes without dropping active LiveView
+sessions") sits on.
 
 DREAM v0.4 ships single-node hot reload: load a new module version into the
 two-version registry (`dreamvm-code-server`, L7) and drive the sys-protocol
-`code_change/3` chain on affected gen_servers (the G3 path). This crate
-coordinates that same upgrade across every node in the cluster so they all swap
-to the new version, rather than one node drifting ahead.
+`code_change/3` chain on affected gen_servers (the `code_change/3` path). This
+crate coordinates that same upgrade across every node in the cluster so they
+all swap to the new version, rather than one node drifting ahead.
 
 It is `code:load_file`-style reload, NOT relup / `release_handler` (that is off
 the v0.5 critical path).
@@ -29,8 +29,8 @@ the v0.5 critical path).
 1. **Prepare (distribute + stage).** A *coordinator* (any node, exactly one per
    update, which serialises concurrent updates) gossips
    `{hot_reload_prepare, UpdateId, Module, Bytecode, MigrationFn}` to every node
-   via the C3 broadcast fan-out (`DreamNode::broadcast`). Each *participant*
-   validates the bytecode locally (decode to IR via D1's loader,
+   via the broadcast fan-out (`DreamNode::broadcast`). Each *participant*
+   validates the bytecode locally (decode to IR via the loader,
    `dreamvm_loader::parse_beam`), stages it (holds the parsed candidate; it does
    NOT touch the live registry yet), and replies
    `{hot_reload_prepared, UpdateId, FromNode, ok | {error, Reason}}` directed
@@ -41,10 +41,10 @@ the v0.5 critical path).
    `CodeServer::load_module` swap, after the driver lowers the staged
    `ModuleRepr` to IR) and then drives the sys-protocol
    `{system, From, {change_code, Mod, OldVsn, Extra}}` on affected gen_server /
-   supervisor / gen_statem processes -- the G3 `code_change/3` chain, now driven
-   cluster-wide.
+   supervisor / gen_statem processes (the `code_change/3` chain, now driven
+   cluster-wide).
 3. **Abort.** Any participant `{error, _}` on prepare, or a coordinator / peer
-   loss (the C4 nodedown signal), gossips `{hot_reload_abort, UpdateId}` and
+   loss (the nodedown signal), gossips `{hot_reload_abort, UpdateId}` and
    every node rolls back its staging.
 4. **Bounded-prepare safety net.** A participant that reported `prepared` arms a
    deadline (`ClusterReloadConfig::prepare_timeout`, default 60 s). If neither a
@@ -82,7 +82,8 @@ instance itself never self-stages -- it only tallies replies. Therefore:
 - `expected` is the set of participant NODES the coordinator collects a
   `prepared` from. When the coordinator node also runs the new code (the usual
   case), it IS in `expected`: its own copy is staged + committed by a SEPARATE
-  participant `ClusterReload` instance that the G1 driver runs locally on that
+  participant `ClusterReload` instance that the cluster-server driver runs
+  locally on that
   node, fed the same `prepare`/`commit`/`abort` it sends peers over the wire, and
   that local instance replies `prepared` just like a remote one. The integration
   test models exactly this: `coord` (coordinating) + `part_a` (the coordinator
@@ -105,7 +106,7 @@ This crate's *own* Cargo dependencies top out at `dreamvm-code-server` (L7) plus
 `dreamvm-loader` (L4) -- it has ZERO dependency on `dreamvm-node`. It is a pure
 sans-io state machine; it names neither the transport nor the nodedown signal as
 a type. The layer-9 placement is about where it *sits in the architecture*, not
-a dependency edge: it is the protocol brain for a driver (the G1 cluster-server
+a dependency edge: it is the protocol brain for a driver (the cluster-server
 loop) that *will* own `dreamvm-node` (L9, the gossip transport + the nodedown
 abort signal) and `dreamvm-code-server` (L7, the registry). The crate is pinned
 at L9 so it lives alongside that driver, above everything it and the driver
@@ -113,14 +114,15 @@ touch downward.
 
 - **No same-layer edge today:** because there is no `dreamvm-node` dependency,
   the same-layer-acyclicity question (ADR 0001) does not even arise for this
-  crate at D2. The check-layers Kahn sort places it at L9 with edges only to L7
-  and L4. The `dreamvm-node` need belongs to the future G1 driver, not here.
+  crate today. The check-layers Kahn sort places it at L9 with edges only to L7
+  and L4. The `dreamvm-node` need belongs to the future cluster-server driver,
+  not here.
 - **New crate vs folding into `dreamvm-node`:** a separate crate keeps the 2PC
   state machine pure and unit-testable without standing up real sockets, gives
   it its own scope doc (ADR 0005), and keeps the already-large node coordinator
   focused on the pool + routing. The transport (`broadcast` / `send_reg`) and
-  the abort trigger (`nodedown`) stay in `dreamvm-node`; the G1 driver wires
-  them onto this protocol brain.
+  the abort trigger (`nodedown`) stay in `dreamvm-node`; the cluster-server
+  driver wires them onto this protocol brain.
 
 ## Scope
 
@@ -135,13 +137,13 @@ touch downward.
 - The `ClusterReloadAction` vocabulary the L9 driver executes against
   `DreamNode` + `CodeServer`.
 
-### D3 surface (canary + rollback + reverse-migration enforcement)
+### Canary, rollback, and reverse-migration enforcement
 
 - **Purge-state gate at prepare (`SlotStatus`).** `on_message` takes a
   `SlotStatus` the driver derives from its `CodeServer`. A forward prepare on a
   `Blocked` slot votes `{error, not_purged}` before staging; this is what makes a
-  `prepared` vote imply can-commit (closes D2's `NotPurged` partial-commit hole --
-  see "Resolved in D3").
+  `prepared` vote imply can-commit (closes the prior commit-time `NotPurged`
+  partial-commit hole; see the resolved entry below).
 - **Canary routing / per-process version pin.** Expressed through the existing
   two-version generation model: the registry retains the `old` generation across a
   commit, so a process mid-execution that the driver pins to the old generation
@@ -166,8 +168,8 @@ touch downward.
   doc a non-reverse-migratable downgrade fails loud rather than silently leaving a
   half-rolled-back cluster. The `code_change/3` rejection itself (the callback
   returning anything other than `{ok, NewState}`) is driven + surfaced by the
-  driver during `DriveCodeChange(Down)`; D3 enforces the structural precondition
-  in the machine.
+  driver during `DriveCodeChange(Down)`; the machine itself enforces the
+  structural precondition.
 - **Registry support (`dreamvm-code-server`, L7).** `CodeServer::can_load` (the
   prepare purge-state probe) and `CodeServer::rollback_to_old` (the reverse swap,
   returning `RollbackResult::{RolledBack, NoPriorGeneration}`).
@@ -176,56 +178,60 @@ touch downward.
 
 ### Out of domain
 
-- **The transport.** `DreamNode::broadcast` / `send_reg` (C3) carry the gossip;
+- **The transport.** `DreamNode::broadcast` / `send_reg` carry the gossip;
   this crate emits the intent, the node executes it.
-- **The two-version swap + purge.** `dreamvm-code-server` (D1/G3) owns
+- **The two-version swap + purge.** `dreamvm-code-server` owns
   `load_module`, soft/hard purge, and the single-node `code_change/3` chain.
   This crate sequences them cluster-wide; it does not reimplement them.
 - **IR lowering.** `dreamvm-ir::lower` lowers the staged `ModuleRepr`; the driver
   threads the atom table + BIF resolver, since those live above this crate.
 
-### Resolved in D3
+### Resolved (canary and rollback)
 
 - **Commit-time `NotPurged` -> partial commit (the 2PC "prepared implies
-  can-commit" gap). CLOSED.** D2 deferred this: prepare-side validation only
-  decoded the candidate, so a node whose `old` slot was still occupied would
-  `NotPurged` at COMMIT time and silently stay on v1 (a partial commit). D3 closes
-  it by threading the driver's per-node code-slot status into `on_message` as
-  `SlotStatus` (`Ready` / `Blocked`). On a forward prepare, a `Blocked` slot
-  (`CodeServer::can_load` false -- both `curr` and `old` occupied) votes
-  `{error, not_purged}` BEFORE staging, so a `prepared` vote now genuinely implies
-  the per-node commit can install. The driver computes `SlotStatus` from its
-  `CodeServer` (`can_load` for forward, the presence of an `old` generation for a
-  rollback). The sans-io purity is preserved: the machine still holds no
-  `CodeServer` reference; the status is an injected input, not a dependency edge.
-  Tested in `machine::tests::prepare_on_blocked_slot_votes_not_purged_without_staging`.
+  can-commit" gap). CLOSED.** The initial implementation deferred this:
+  prepare-side validation only decoded the candidate, so a node whose `old` slot
+  was still occupied would `NotPurged` at COMMIT time and silently stay on v1
+  (a partial commit). The canary work closes it by threading the driver's
+  per-node code-slot status into `on_message` as `SlotStatus` (`Ready` /
+  `Blocked`). On a forward prepare, a `Blocked` slot (`CodeServer::can_load`
+  false (both `curr` and `old` occupied) votes `{error, not_purged}` BEFORE
+  staging, so a `prepared` vote now genuinely implies the per-node commit can
+  install. The driver computes `SlotStatus` from its `CodeServer` (`can_load`
+  for forward, the presence of an `old` generation for a rollback). The sans-io
+  purity is preserved: the machine still holds no `CodeServer` reference; the
+  status is an injected input, not a dependency edge. Tested in
+  `machine::tests::prepare_on_blocked_slot_votes_not_purged_without_staging`.
 
-- **Canary routing + reverse-migration rollback (D3). SHIPPED.** See the D3
-  surface in [Scope](#scope) below. Canary routing is expressed through the
-  existing two-version generation model (the registry retains `old` across a
-  commit so an in-flight process pinned to it keeps running old code) plus the
-  additive `dreamvm_process::Process::pinned_code_gen` field; rollback is a reverse
-  2PC (`submit_rollback` -> `RollbackCommit` re-promotes `old` -> `curr` via
-  `CodeServer::rollback_to_old`); reverse-migration enforcement fails loud
-  (`ReverseMigrationFailed` + an error vote) when a node has no prior generation to
-  revert to. The remaining LiveView-sessions-survive live assertion (an active
-  session across a real rolling reload) is G1's, since it needs 3 real OS
-  processes + a real LiveView WebSocket.
+- **Canary routing + reverse-migration rollback. SHIPPED.** See the canary
+  and rollback surface in [Scope](#scope) below. Canary routing is expressed
+  through the existing two-version generation model (the registry retains `old`
+  across a commit so an in-flight process pinned to it keeps running old code)
+  plus the additive `dreamvm_process::Process::pinned_code_gen` field; rollback
+  is a reverse 2PC (`submit_rollback` -> `RollbackCommit` re-promotes `old` ->
+  `curr` via `CodeServer::rollback_to_old`); reverse-migration enforcement fails
+  loud (`ReverseMigrationFailed` + an error vote) when a node has no prior
+  generation to revert to. The remaining LiveView-sessions-survive live
+  assertion (an active session across a real rolling reload) belongs to the
+  cluster-server driver, since it needs 3 real OS processes + a real LiveView
+  WebSocket.
 
 ### Deferred (with engineering reason)
 
 - **Coordinator-side prepare timeout.** The bounded-prepare net is on the
   *participant* side, which is where a stuck `prepared` is dangerous (it holds a
   module slot). A coordinator that never reaches all-prepared simply never
-  commits; D3 can add a coordinator-side deadline if a real need surfaces.
-- **Driver wiring onto a live multi-process cluster.** D2 ships the state
-  machine, the codec, and the per-node commit semantics, plus tests that drive
-  the protocol with a constructed second participant. The live `DreamNode`
-  transport itself (`broadcast` / `send_reg`) and the inbound REG_SEND ->
-  `on_message` routing live in `dreamvm-node` / the driver, NOT in this sans-io
-  crate (which has no `dreamvm-node` dependency); wiring the driver loop (a
-  registered cluster-server process that pumps `on_message` from its mailbox and
-  executes actions) onto a live 3-node cluster is G1's acceptance-harness job.
+  commits; a future revision can add a coordinator-side deadline if a real
+  need surfaces.
+- **Driver wiring onto a live multi-process cluster.** The initial
+  implementation ships the state machine, the codec, and the per-node commit
+  semantics, plus tests that drive the protocol with a constructed second
+  participant. The live `DreamNode` transport itself (`broadcast` / `send_reg`)
+  and the inbound REG_SEND -> `on_message` routing live in `dreamvm-node` / the
+  driver, NOT in this sans-io crate (which has no `dreamvm-node` dependency);
+  wiring the driver loop (a registered cluster-server process that pumps
+  `on_message` from its mailbox and executes actions) onto a live 3-node cluster
+  is the cluster-server driver's acceptance-harness job.
   See the test strategy.
 
 ## Definition of done
@@ -237,7 +243,8 @@ touch downward.
 - [x] Per-node atomic commit: `Commit` action carries the validated `ModuleRepr`
       for the driver to lower + `CodeServer::load_module` (the two-version swap).
 - [x] Cluster-wide `code_change` drive: `DriveCodeChange` emitted after commit,
-      carrying the module + migration tag (the G3 chain fanned out).
+      carrying the module + migration tag (the `code_change/3` chain fanned
+      out).
 - [x] Bounded-prepare self-abort (`tick`) with a configurable deadline.
 - [x] Abort path: prepare error (`on_prepared`), coordinator/peer loss
       (`on_nodedown`), and explicit `{hot_reload_abort, _}` all roll back.
@@ -246,11 +253,11 @@ touch downward.
 - [x] `ReplyToCoordinator` action for the participant's `prepared` reply (the
       directed-reply intent). The driver maps it onto `DreamNode::send_reg` (a
       directed REG_SEND to the coordinator's registered cluster-server name); the
-      `send_reg` transport itself lives in `dreamvm-node`, not in this sans-io
-      crate, and is exercised by the live driver path (G1), not here.
+  `send_reg` transport itself lives in `dreamvm-node`, not in this sans-io
+  crate, and is exercised by the live driver path, not here.
 - [x] Tests: 33 unit tests (codec round-trips incl. rollback shapes + the
       malformed-error-Reason reject + coordinator state machine + empty-`expected`
-      immediate commit + same-id prepare-replay idempotency + the D3 purge-state
+      immediate commit + same-id prepare-replay idempotency + the purge-state
       gate + rollback/reverse-migration paths)
       + 10 integration tests (9 active + 1 ignored live-cluster walk): 7 in
       `tests/two_pc.rs` drive the full two-participant 2PC with a constructed
@@ -260,45 +267,48 @@ touch downward.
       `tests/rolling_upgrade_2pc.rs` extend the same machinery to a three-node
       rolling upgrade (happy-path atomic commit, prepare-failure abort-all, and
       the `#[ignore]`d live-cluster walk).
-- [x] **D3 purge-state gate (`SlotStatus`):** a `Blocked` forward prepare votes
+- [x] **Purge-state gate (`SlotStatus`):** a `Blocked` forward prepare votes
       `{error, not_purged}` before staging; `prepared` implies can-commit. Closes
-      D2's commit-time `NotPurged` partial-commit hole.
-- [x] **D3 canary / per-process pin:** the two-version registry retains `old`
+      the prior commit-time `NotPurged` partial-commit hole.
+- [x] **Canary / per-process pin:** the two-version registry retains `old`
       across a commit; the additive `Process::pinned_code_gen` field records the
       pin onto the old generation. Proven here: after a forward commit the prior
       generation is still resolvable (`in_flight_process_stays_on_old_generation_across_a_reload`).
-- [x] **D3 rollback (reverse 2PC):** `submit_rollback` -> `RollbackCommit`
+- [x] **Rollback (reverse 2PC):** `submit_rollback` -> `RollbackCommit`
       re-promotes `old` -> `curr` via `CodeServer::rollback_to_old`, paired with a
       `DriveCodeChange(Down)`. Proven against a REAL `CodeServer`
       (`full_rollback_re_promotes_the_prior_generation`).
-- [x] **D3 reverse-migration enforcement (fail loud):** a rollback with no prior
+- [x] **Reverse-migration enforcement (fail loud):** a rollback with no prior
       generation emits `ReverseMigrationFailed` + votes error
       (`rollback_with_no_prior_generation_fails_loud`).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [ ] Live driver wiring + the 3-node rolling-reload-no-dropped-session
       assertion (the LiveView-sessions-survive bar with an ACTIVE session across a
-      real rolling reload) -- deferred to G1 (the acceptance harness). Engineering
-      reason: requires 3 real DREAM OS processes + EPMD + a LiveView WebSocket,
-      which is G1's deliverable. D2 proves the forward protocol and D3 proves the
-      canary/rollback/reverse-migration mechanics against a constructed participant
-      + a real registry; G1 wires the driver loop (computing `SlotStatus` from its
-      `CodeServer`, setting/clearing `pinned_code_gen` on affected processes, and
-      driving the `code_change(Down)` callbacks) onto the live cluster.
+      real rolling reload), deferred to the cluster-server driver (the
+      acceptance harness). Engineering reason: requires 3 real DREAM OS processes
+      + EPMD + a LiveView WebSocket, which is the cluster-server driver's
+      deliverable. This crate proves the forward protocol and the canary work
+      proves the canary/rollback/reverse-migration mechanics against a constructed
+      participant + a real registry; the cluster-server driver wires the loop
+      (computing `SlotStatus` from its `CodeServer`, setting/clearing
+      `pinned_code_gen` on affected processes, and driving the `code_change(Down)`
+      callbacks) onto the live cluster.
 
 ## Test strategy
 
-- **Constructed second participant (the D2 proof).** `tests/two_pc.rs` drives
-  the coordinator and a constructed second participant through prepare -> commit,
-  asserting the commit installs the new module version into a REAL `CodeServer`
-  (not a mock), using the REAL G3 `code_change/3` `.beam` fixture as the
-  candidate bytecode. The message hops are the term-encoded 2PC control messages
-  the C3 broadcast / `send_reg` path would carry, each round-tripped through the
-  codec (`encode_message` -> `decode_message`) so the proof covers protocol +
-  serialisation. It does NOT exercise the live `DreamNode` send/route path: this
-  crate has no `dreamvm-node` dependency, so the messages are handed directly
-  between state machines. The live `DreamNode` send/route + inbound-routing
-  assertion is left to G1 (see the `#[ignore]`d `rolling_upgrade_live_cluster`,
-  which documents the four missing driver-wiring pieces).
+- **Constructed second participant (the protocol proof).** `tests/two_pc.rs`
+  drives the coordinator and a constructed second participant through prepare ->
+  commit, asserting the commit installs the new module version into a REAL
+  `CodeServer` (not a mock), using the REAL `code_change/3` `.beam` fixture as
+  the candidate bytecode. The message hops are the term-encoded 2PC control
+  messages the broadcast / `send_reg` path would carry, each round-tripped
+  through the codec (`encode_message` -> `decode_message`) so the proof covers
+  protocol + serialisation. It does NOT exercise the live `DreamNode` send/route
+  path: this crate has no `dreamvm-node` dependency, so the messages are handed
+  directly between state machines. The live `DreamNode` send/route +
+  inbound-routing assertion is left to the cluster-server driver (see the
+  `#[ignore]`d `rolling_upgrade_live_cluster`, which documents the four missing
+  driver-wiring pieces).
 - **Abort + self-abort.** The prepare-error abort path and the bounded-prepare
   self-abort are exercised end to end (a prepared participant with no commit/abort
   rolls back on `tick` past its deadline; a late commit after self-abort is a
@@ -306,23 +316,25 @@ touch downward.
 - **Coordinator state machine units.** Submit, all-prepared->commit, duplicate
   prepared, stale-update replies, nodedown-of-expected-node abort, and
   nodedown-of-unrelated-node ignore.
-- **D3 canary / pin (the registry mechanic).**
+- **Canary / pin (the registry mechanic).**
   `in_flight_process_stays_on_old_generation_across_a_reload` drives a forward
   commit and asserts the prior generation is STILL present (`old`) afterward, so
-  a process pinned to it is not purged out from under -- the per-node half of the
-  LiveView-sessions-survive bar. The live active-session assertion is G1's.
-- **D3 rollback (reverse 2PC).** `full_rollback_re_promotes_the_prior_generation`
+  a process pinned to it is not purged out from under, the per-node half of the
+  LiveView-sessions-survive bar. The live active-session assertion is the
+  cluster-server driver's.
+- **Rollback (reverse 2PC).** `full_rollback_re_promotes_the_prior_generation`
   drives forward commit then a rollback through the codec + a real `CodeServer`,
   asserting `RollbackCommit` + `DriveCodeChange(Down)` and that
   `rollback_to_old` restores v1 as `curr`.
-- **D3 reverse-migration enforcement.**
+- **Reverse-migration enforcement.**
   `rollback_with_no_prior_generation_fails_loud` proves a rollback with no `old`
   generation emits `ReverseMigrationFailed`, votes error, and leaves the registry
   untouched (no silent corruption).
-- **D3 purge-state gate.** `prepare_on_blocked_slot_votes_not_purged_without_staging`
+- **Purge-state gate.** `prepare_on_blocked_slot_votes_not_purged_without_staging`
   proves a `Blocked` slot is rejected before staging.
-- **Real fixtures, not mocks.** The candidate bytecode is the committed G3
-  fixture (`g3_code_change_test.beam`); the registry is a real `CodeServer`.
+- **Real fixtures, not mocks.** The candidate bytecode is the committed
+  `code_change/3` fixture (`g3_code_change_test.beam`); the registry is a real
+  `CodeServer`.
 
 ## Runtime stance
 
@@ -339,25 +351,27 @@ Pure sans-io state machine: no async, no I/O, no sockets. The driver (which owns
   `load_module`).
 - `erly-symbols` (workspace dep) -- atom identity.
 - `thiserror` (workspace dep) -- `ClusterReloadError`.
-- dev: `dreamvm-test-fixtures` (the G3 candidate), `dreamvm-ir` +
+- dev: `dreamvm-test-fixtures` (the candidate), `dreamvm-ir` +
   `dreamvm-bif-erlang` (the commit-leg IR lowerer in the integration test).
 
 ## Open questions
 
 - **Inbound remote code-server gen_calls (`erly-node-tokio` `MailboxEvent::GenCall`,
-  ERLY-3) -- NOT needed for D2.** The 2PC control messages travel as plain
-  REG_SEND casts (`DreamNode::broadcast` / `send_reg` -> `DistMessage::RegSend`),
-  delivered to the cluster-server's mailbox and decoded by the driver. They are
-  fire-and-forget gossip with explicit reply messages (`prepared`), not
-  synchronous `gen_server:call`s. So D2 does not require a `GenCall` mailbox
-  event; the existing REG_SEND inbound path (`router::route_message`) suffices.
-  If a future chunk wants the cluster-server reachable by synchronous
-  `gen_server:call` from BEAM code (e.g. a `code:load_file_cluster/1` BIF that
-  blocks for the cluster result), THAT would motivate ERLY-3 -- but D2 and the
-  G1 acceptance path use the async gossip shape.
+  ERLY-3), NOT needed for the initial protocol.** The 2PC control messages
+  travel as plain REG_SEND casts (`DreamNode::broadcast` / `send_reg` ->
+  `DistMessage::RegSend`), delivered to the cluster-server's mailbox and decoded
+  by the driver. They are fire-and-forget gossip with explicit reply messages
+  (`prepared`), not synchronous `gen_server:call`s. So the initial protocol does
+  not require a `GenCall` mailbox event; the existing REG_SEND inbound path
+  (`router::route_message`) suffices. If a future chunk wants the cluster-server
+  reachable by synchronous `gen_server:call` from BEAM code (e.g. a
+  `code:load_file_cluster/1` BIF that blocks for the cluster result), THAT would
+  motivate ERLY-3, but the protocol and the cluster-server driver's acceptance
+  path use the async gossip shape.
 - **Presumed-abort on nodedown of an already-prepared node.** A coordinator aborts
   the whole update if ANY expected node goes down, even one that already prepared
-  (presumed abort, the safe default). D3 deliberately KEEPS presumed-abort: its
+  (presumed abort, the safe default). The canary work deliberately KEEPS
+  presumed-abort: its
   canary work is the per-process pin onto the old generation (a process is not
   force-migrated), not partial-cluster commit. "Commit the survivors" -- letting a
   subset of nodes run the new version while a partitioned node stays behind -- is a
