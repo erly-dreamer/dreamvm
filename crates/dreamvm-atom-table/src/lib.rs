@@ -1,24 +1,67 @@
-//! `dreamvm-atom-table`: in-VM atom table for DREAM.
+//! Intern atom names into per-VM tables and resolve them by index.
 //!
-//! Owns each VM's admitted atom set and configurable creation limit. The
-//! process-wide registry in `dreamvm-term` supplies the packed index used by
-//! immediate terms; this table decides which of those identities belong to a
-//! particular VM.
+//! Each DREAM VM owns an [`AtomTable`] that records the atom names it has
+//! admitted and enforces a configurable cap on how many it will accept.
+//! [`AtomTable::intern`] returns the canonical [`AtomIndex`] for a name,
+//! creating it on first use, so the same name always resolves to the same
+//! index for the life of the process. Atoms name tags, modules, functions,
+//! and map keys throughout the VM; interning them once and referring to them
+//! by a compact index keeps term storage small and comparison cheap.
 //!
-//! Sits at layer 5, above `dreamvm-term` (layer 4), which owns the
-//! `AtomIndex` packed in-VM shape and allocates its process-wide indices.
+//! # Example
 //!
-//! ## Sans-io
+//! ```
+//! use dreamvm_atom_table::{AtomLimit, AtomTable};
 //!
-//! Pure data and algorithms. No async, no I/O, no runtime dependencies.
-//! Per ADR 0002, foundation tier (layers 4-5).
+//! let table = AtomTable::default();
+//! let ok = table.intern("ok").unwrap();
+//! let also_ok = table.intern("ok").unwrap();
+//! assert_eq!(ok, also_ok); // same name resolves to the same index
+//! assert_eq!(table.len(), 1); // intern is idempotent
+//! assert_eq!(table.by_name("ok"), Some(ok));
 //!
-//! ## Shard layout
+//! // A checked limit mirrors OTP's `+t` configuration domain.
+//! let small = AtomLimit::new(8_192).unwrap();
+//! let bounded = AtomTable::with_limit(small);
+//! assert_eq!(bounded.capacity(), 8_192);
+//! ```
 //!
-//! 16 shards. Shard selection: `hash(name) & 0xF`. Each shard holds a
-//! name-to-index map protected by one `RwLock`. Indices are dense,
-//! process-wide, and append-only, matching the representation used by atom
-//! terms. Atoms themselves are never garbage-collected, as on OTP.
+//! # Background: why the VM interns atoms
+//!
+//! On the BEAM an atom is a named constant with process-wide identity: the
+//! literal `ok` means the same thing in every process on a node. Rather than
+//! copying and comparing the string `"ok"` at every use, the runtime stores
+//! each name once and hands out a small integer index. DREAM does the same:
+//! the process-wide [`atom_registry`] in `dreamvm-term` holds the name-to-index
+//! map, and this crate records which of those identities a single VM is
+//! allowed to use. [`AtomIndex`] is the handle a term carries; it is cheap to
+//! copy and compares by identity.
+//!
+//! # Main types
+//!
+//! - [`AtomTable`] is the per-VM interned-string store. All of its methods
+//!   take `&self`; it is `Send + Sync` and safe to share across scheduler
+//!   threads.
+//! - [`AtomLimit`] checks a VM-level atom cap against OTP's `+t` contract
+//!   (8,192 through 16,777,216).
+//! - [`AtomTableError`] and [`AtomTableConfigError`] report a full table, an
+//!   overlong name, or an out-of-range capacity.
+//!
+//! # Related crates
+//!
+//! - [`dreamvm_term`] defines [`AtomIndex`] and the process-wide
+//!   [`atom_registry`] that backs every immediate atom term.
+//! - `erly-symbols` owns the canonical [`Atom`] identity; DREAM wraps it and
+//!   does not fork it.
+//!
+//! # Runtime stance and limitations
+//!
+//! This crate is pure data: no I/O, no async runtime, no scheduler. State is
+//! held in sharded `RwLock`s so reads and writes from multiple threads stay
+//! consistent. Atoms are append-only and are never garbage-collected, matching
+//! OTP. The table does not isolate hostile tenants: co-resident VMs share one
+//! process-wide registry, so a VM that admits many disjoint names can exhaust
+//! that shared representation independently of its own cap.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -187,10 +230,10 @@ pub enum AtomTableError {
     },
     /// The atom name exceeds the BEAM maximum of 255 characters.
     ///
-    /// OTP's cap is `MAX_ATOM_CHARACTERS = 255` *Unicode codepoints*, not
-    /// bytes (`erts/emulator/beam/atom.h:29`); a multi-byte name can be far
-    /// longer than 255 bytes and still be a valid atom. This variant surfaces
-    /// that rejection separately from table-level resource exhaustion.
+    /// OTP's cap is `MAX_ATOM_CHARACTERS = 255` Unicode codepoints, not
+    /// bytes; a multi-byte name can be far longer than 255 bytes and still
+    /// be a valid atom. This variant surfaces that rejection separately from
+    /// table-level resource exhaustion.
     NameTooLong {
         /// The codepoint count of the rejected name (same unit as `max`).
         len: usize,
@@ -295,6 +338,12 @@ impl AtomTable {
     }
 
     /// Fallibly constructs an atom table with the requested capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AtomTableConfigError::CapacityTooLarge`] when `capacity`
+    /// exceeds the 24-bit index range ([`MAX_CAPACITY`]). Values up to and
+    /// including [`MAX_CAPACITY`] are accepted, including zero.
     pub fn try_new(capacity: u32) -> Result<Self, AtomTableConfigError> {
         if capacity > MAX_CAPACITY {
             return Err(AtomTableConfigError::CapacityTooLarge {
@@ -311,13 +360,21 @@ impl AtomTable {
         })
     }
 
-    /// Returns the canonical `AtomIndex` for `name`, interning if absent.
+    /// Returns the canonical [`AtomIndex`] for `name`, interning it if absent.
     ///
-    /// O(1) average on the read path; acquires a write lock on the relevant
-    /// shard only on first intern. Concurrent calls with the same `name`
-    /// return the same `AtomIndex`.
+    /// Repeated calls with the same `name` return the same [`AtomIndex`].
+    /// The read path takes a shared shard lock and only escalates to a write
+    /// lock on first intern, so existing-name lookup stays cheap under
+    /// concurrency.
     ///
-    /// Returns `Err(CapExceeded)` if the table is at its cap and `name` is new.
+    /// # Errors
+    ///
+    /// - [`AtomTableError::NameTooLong`] if `name` exceeds 255 Unicode
+    ///   codepoints, matching OTP's `MAX_ATOM_CHARACTERS`.
+    /// - [`AtomTableError::CapExceeded`] if this VM's table is at its cap and
+    ///   `name` has not been interned before.
+    /// - [`AtomTableError::ProcessCapacityExceeded`] if the shared
+    ///   process-wide registry that backs immediate atom terms is full.
     pub fn intern(&self, name: &str) -> Result<AtomIndex, AtomTableError> {
         // Length guard before any table mutation. OTP caps atom names at 255
         // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h:29);
@@ -394,22 +451,17 @@ impl AtomTable {
         Ok(index)
     }
 
-    /// OTP `erts_atom_get` -- the existence predicate behind
-    /// `list_to_existing_atom/1` and `binary_to_existing_atom/{1,2}`.
+    /// The existence predicate behind `list_to_existing_atom/1` and
+    /// `binary_to_existing_atom/{1,2}` (OTP's `erts_atom_get`).
     ///
-    /// Returns the `AtomIndex` for `name` if it was previously interned into
-    /// this node table, `None` otherwise. Read-only: never inserts, so an
-    /// absent name stays absent (unlike [`intern`](Self::intern), which is
-    /// insert-or-return).
+    /// Returns the [`AtomIndex`] for `name` if it was previously interned
+    /// into this table, `None` otherwise. This method is read-only: it never
+    /// inserts, so an absent name stays absent, unlike
+    /// [`intern`](Self::intern) which creates on miss.
     ///
-    /// OTP's `list_to_existing_atom_1` early-outs on over-length names before
-    /// the table lookup (`erts_atom_get` is never called for them); a name
-    /// longer than `MAX_ATOM_CHARACTERS` (255 codepoints) could never have
-    /// been interned, so the answer is `None` regardless. This early-out
-    /// mirrors that and avoids hashing a pathologically long string.
-    ///
-    /// OTP source: `erts/emulator/beam/atom.c:381` (`erts_atom_get`) reached
-    /// from `bif.c::list_to_existing_atom_1`.
+    /// A name longer than 255 codepoints could never have been interned, so
+    /// it returns `None` without hashing the string, matching OTP's early-out
+    /// in `list_to_existing_atom/1`.
     pub fn existing(&self, name: &str) -> Option<AtomIndex> {
         // An over-length name cannot have been interned (intern rejects it),
         // so skip the hash and report absent directly. Matches OTP's order:
@@ -460,18 +512,14 @@ impl AtomTable {
     /// Returns the admitted name for a process-wide raw atom index.
     ///
     /// Used by `erlang:list_to_ref/1` and `erlang:list_to_port/1` when parsing
-    /// the numeric channel-number slot in `"#Ref<N.X.Y.Z>"` format.  The
-    /// channel number is a raw atom-table index (matching OTP's `atom_val` /
-    /// `erts_channel_no_to_dist_entry` convention); no `AtomIndex` ABA guard is
-    /// appropriate here because atoms are append-only and the caller obtained
-    /// `N` from a string rather than a live term.
+    /// the numeric channel slot in `"#Ref<N.X.Y.Z>"` form. The channel number
+    /// is a raw atom-table index (OTP's `atomval` /
+    /// `erts_channel_no_to_dist_entry` convention); the generation field of an
+    /// [`AtomIndex`] is not checked here because atoms are append-only and the
+    /// caller obtained `N` from a string rather than a live term.
     ///
     /// Returns `None` if `raw` is unassigned process-wide or its atom was not
     /// admitted by this VM.
-    ///
-    /// OTP analogue: `erts_channel_no_to_dist_entry` (`erl_node_tables.c:316`)
-    /// calls `make_atom(cno)` then `find_dist_entry`; this method is the
-    /// equivalent raw index-to-name lookup on the DREAM atom table.
     pub fn by_raw_index(&self, raw: u32) -> Option<Arc<str>> {
         let entry = atom_registry::resolve(raw)?;
         self.admitted_name_at(entry.name(), raw, 0)
@@ -488,17 +536,20 @@ impl AtomTable {
         atom_registry::global().ord0(idx.index())
     }
 
-    /// Latin-1 intern path.
+    /// Decodes `bytes` as Latin-1 (ISO 8859-1) and interns the resulting name.
     ///
-    /// Decodes `bytes` as Latin-1 (ISO 8859-1) and interns the resulting
-    /// UTF-8 string. Canonicalizes to the same `AtomIndex` as the UTF-8
-    /// path for atoms whose names fit in 7-bit ASCII; for bytes 0x80-0xFF
-    /// the canonical UTF-8 form (2-byte sequences) is used, matching BEAM's
-    /// `hashpjw` Latin-1 clutch.
+    /// For names that fit in 7-bit ASCII this returns the same [`AtomIndex`]
+    /// as [`intern`](Self::intern); for bytes `0x80..=0xFF` the canonical
+    /// two-byte UTF-8 form is stored, matching OTP's Latin-1 atom handling.
     ///
-    /// Returns `Err(NameTooLong)` if `bytes` exceeds 255 codepoints (the BEAM
-    /// atom length limit). Returns `Err(CapExceeded)` if the table is at its
-    /// cap and the decoded name is new.
+    /// # Errors
+    ///
+    /// - [`AtomTableError::NameTooLong`] if the decoded name exceeds 255
+    ///   codepoints (one byte is one codepoint under Latin-1).
+    /// - [`AtomTableError::CapExceeded`] if this VM's table is at its cap and
+    ///   the decoded name is new.
+    /// - [`AtomTableError::ProcessCapacityExceeded`] if the shared
+    ///   process-wide registry is full.
     pub fn intern_latin1(&self, bytes: &[u8]) -> Result<AtomIndex, AtomTableError> {
         // `decode_latin1` handles the Latin-1 -> UTF-8 decoding and the
         // 255-character cap validation; for over-length input it yields the
