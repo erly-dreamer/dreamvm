@@ -6,7 +6,7 @@
 //! `CatchFrame` and jumps to the recorded resume label.
 //!
 //! This crate owns the data shape; the unwinding logic lives in
-//! `dreamvm-interp` (per the scope doc's out-of-domain section).
+//! `dreamvm-interp`.
 
 /// Data pushed to the virtual stack at a `try` / `catch` entry.
 ///

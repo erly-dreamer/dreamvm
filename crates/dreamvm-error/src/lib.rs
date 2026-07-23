@@ -1,13 +1,14 @@
+#![warn(missing_docs)]
+
 //! BEAM exceptions and the control values shared across native dispatch.
 //!
 //! [`Exception`] carries an `error`, `exit`, or `throw` reason through the
-//! interpreter. Its constructors preserve OTP's reason shapes and `freason`
-//! metadata, while [`OffHeapException`] provides the owned form needed when an
-//! exception crosses a process-heap boundary.
+//! interpreter, and [`OffHeapException`] is the owned form used when an
+//! exception crosses a process-heap boundary. The crate also defines the
+//! internal [`NativeOutcome`] dispatch protocol and the continuation data
+//! shared by the BIF, process, interpreter, and scheduler crates.
 //!
-//! The crate also contains the internal [`NativeOutcome`] protocol and the
-//! continuation data shared by BIF, process, interpreter, and scheduler
-//! crates. It is synchronous and performs no I/O.
+//! # Example
 //!
 //! ```
 //! use dreamvm_error::{Class, Exception};
@@ -16,6 +17,44 @@
 //! assert_eq!(exception.class, Class::Error);
 //! assert_eq!(exception.flags.reason_code_index(), 3);
 //! ```
+//!
+//! # Background
+//!
+//! A BEAM process raises one of three exception classes: `error` for
+//! programming faults, `exit` for explicit termination, and `throw` for
+//! non-local control flow. Each carries a reason term and, for `error`, a
+//! stack trace. OTP packs the class, flags, and a prebuilt reason-code index
+//! into a single `freason` integer on the process struct. The named
+//! constructors here reproduce both the reason shape and that index, so a
+//! caught exception is indistinguishable from one OTP raised itself.
+//!
+//! # Main types
+//!
+//! - [`Exception`] is the process-local raised value: class, `freason` flags,
+//!   reason term, and stack trace.
+//! - [`OffHeapException`] owns a detached copy for cross-thread transfer.
+//! - [`Class`], [`ExceptionFlags`], [`StackTrace`], [`StackFrame`], and
+//!   [`Location`] expose the exception's components.
+//! - [`NativeOutcome`] is the internal BIF dispatch protocol (return, raise,
+//!   trap, yield, mailbox await, higher-order resume); application code does
+//!   not match it directly.
+//! - [`CatchFrame`] records the label and watermarks a `try`/`catch` needs.
+//!
+//! # Related crates
+//!
+//! Reason and stack-trace terms use `dreamvm_term::Term`; the identity types
+//! they carry (`Atom`, `Pid`, `Ref`) come from `erly-symbols`. The interpreter
+//! unwinds through `CatchFrame`s and materialises stack traces, and the
+//! scheduler drives `NativeOutcome` traps and continuations. Those crates are
+//! runtime-bound; this one is pure data.
+//!
+//! # Runtime stance
+//!
+//! This crate is synchronous and performs no I/O. It owns the data shapes and
+//! constructors; unwinding, scheduling, and mailbox execution live in the
+//! runtime crates. The `unsafe-arena` feature enables the helpers that detach
+//! an escaping exception's terms from a process arena before that arena is
+//! reclaimed.
 
 mod app_env;
 mod catch_frame;
@@ -140,10 +179,10 @@ pub enum SortPost {
 /// Typed continuation for a higher-order BIF that has called `apply_fun` and
 /// needs to resume after the closure parks (receive / yield / async trap).
 ///
-/// Lives in `dreamvm-error` (alongside `NativeOutcome`) so both `dreamvm-process`
-/// (layer 6, carries the continuation on `PendingApplyFun`) and
-/// `dreamvm-interp` (layer 7, installs and consumes it at the dispatch sites)
-/// can name the type without a same-layer cycle. `dreamvm-bif-traits` already
+/// Lives in `dreamvm-error` (alongside `NativeOutcome`) so both
+/// `dreamvm-process` (which carries the continuation on `PendingApplyFun`) and
+/// `dreamvm-interp` (which installs and consumes it at the dispatch sites) can
+/// name the type without a same-layer cycle. `dreamvm-bif-traits` already
 /// depends on `dreamvm-error`, so placing the enum here avoids that cycle.
 ///
 /// Each variant names the state needed to resume one family of higher-order
@@ -510,8 +549,8 @@ impl ApplyFunContinuation {
 /// future that is not `Debug`. The type deliberately does not implement
 /// `Clone` because a trap future is live, single-owner state.
 ///
-/// The type remains `pub` because dispatch crosses crate boundaries, but ADR
-/// 0029 keeps it out of the application facade and stability inventory.
+/// The type remains `pub` because dispatch crosses crate boundaries, but it is
+/// kept out of the application facade and stability inventory.
 #[doc(hidden)]
 pub enum NativeOutcome {
     /// BIF produced a value normally.
@@ -565,8 +604,7 @@ pub enum NativeOutcome {
     /// `X[0]`. The await is state on the process, not a boxed future: a
     /// `Send + 'static` trap future cannot borrow the process's `Inbox` (owned
     /// by the table, polled under a `&mut proc` borrow), so the outer `Trap`
-    /// sketch cannot be literal for a mailbox scan. See
-    /// `docs/design/native-boundary-substrate.md` and ADR 0031.
+    /// sketch cannot be literal for a mailbox scan.
     AwaitMailbox(MailboxAwait),
 }
 
@@ -882,9 +920,13 @@ impl NativeOutcome {
     ///
     /// Convenience for callers (chiefly tests and the differential oracle
     /// harness) that dispatch a known-synchronous BIF and want the classic
-    /// value-or-raise shape. Panics on yielding, parking, or higher-order
-    /// outcomes: those have no synchronous value, so reaching one here is a
-    /// test/harness bug (the BIF under test is not synchronous).
+    /// value-or-raise shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics on yielding, parking, or higher-order outcomes. Those have no
+    /// synchronous value, so reaching one here is a test or harness bug (the
+    /// BIF under test is not synchronous).
     pub fn into_sync_result(self) -> Result<dreamvm_term::Term, Exception> {
         match self {
             NativeOutcome::Return(t) => Ok(t),
@@ -992,20 +1034,19 @@ impl std::fmt::Debug for BifCostModel {
 }
 
 /// Signature for a user-registered Rust "double" callable from BEAM through
-/// `dreamvm_test:rust(Name, Args)` (testing-experience pillar 9,
-/// `docs/design/beam-test-veneer.md`). The double receives the call's argument
+/// `dreamvm_test:rust(Name, Args)`. The double receives the call's argument
 /// terms and returns a term or raises an [`Exception`]. Raw terms in / out: the
 /// registration stays free of the SDK codec so the low-level `dreamvm_test:rust`
 /// dispatch (in `dreamvm-bif-erlang`) can iterate and call it; a codec-typed
 /// ergonomic wrapper is a separate layer above this.
 pub type RustDoubleFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, Exception>;
 
-/// One user-registered Rust double (testing-experience pillar 9): a name BEAM
-/// code addresses it by, plus the erased term-in/term-out callback. Collected
-/// via `inventory` exactly like [`BifRegistration`], so a double registered in
-/// any linked crate is reachable from `dreamvm_test:rust/2`. That verb is
-/// capability-gated on `doubles` (ADR 0036), so the doubles are callable only
-/// on a VM constructed with the capability -- absent on a production VM.
+/// One user-registered Rust double: a name BEAM code addresses it by, plus the
+/// erased term-in/term-out callback. Collected via `inventory` exactly like
+/// [`BifRegistration`], so a double registered in any linked crate is reachable
+/// from `dreamvm_test:rust/2`. That verb is capability-gated on `doubles`, so
+/// the doubles are callable only on a VM constructed with the capability --
+/// absent on a production VM.
 pub struct RustDoubleRegistration {
     /// The name BEAM addresses this double by in `dreamvm_test:rust(Name, Args)`.
     pub name: &'static str,
@@ -1019,9 +1060,8 @@ inventory::collect!(RustDoubleRegistration);
 /// from any consumer crate without a direct `inventory` dependency.
 pub use inventory;
 
-/// Register a Rust double under `name` for `dreamvm_test:rust(name, args)`
-/// (testing-experience pillar 9). `call` is a
-/// `fn(&[Term]) -> Result<Term, Exception>`. Link-time registration
+/// Register a Rust double under `name` for `dreamvm_test:rust(name, args)`.
+/// `call` is a `fn(&[Term]) -> Result<Term, Exception>`. Link-time registration
 /// (`inventory`), like `register_live_view!`; the double is callable only on a
 /// VM with the `doubles` test capability.
 ///
@@ -1093,11 +1133,11 @@ pub struct BifRegistration {
     /// charge, and the scheduling class so audit tools do not have to infer
     /// them from BIF bodies.
     pub cost_metadata: BifCostMetadata,
-    /// Optional capability tag (ADR 0036). `None` (the default for every BIF)
-    /// means the registration is unconditional and enters every VM's table.
-    /// `Some(tag)` means the BIF enters a VM's table only when `tag` is in the
-    /// VM's construction-time capability set (`BifTable::with_capabilities`);
-    /// on a VM without it the BIF is structurally absent -- invisible to
+    /// Optional capability tag. `None` (the default for every BIF) means the
+    /// registration is unconditional and enters every VM's table. `Some(tag)`
+    /// means the BIF enters a VM's table only when `tag` is in the VM's
+    /// construction-time capability set (`BifTable::with_capabilities`); on a
+    /// VM without it the BIF is structurally absent -- invisible to
     /// `function_exported/3`, `call_ext` lowering, and dynamic dispatch. This
     /// is how the `dreamvm_test` veneer stays absent on a production VM.
     pub capability: Option<&'static str>,
@@ -1225,6 +1265,11 @@ impl EmbeddedBifCostOverlay {
     /// An overlay is reviewed framework configuration, so ambiguity is an
     /// invariant violation rather than a user-input error. Validation is
     /// construction-only and deliberately absent from dispatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two rows share the exact pole, MFA, native package, and Rust
+    /// origin.
     pub fn validate(self) {
         for (index, row) in self.entries.iter().enumerate() {
             for duplicate in &self.entries[index + 1..] {
