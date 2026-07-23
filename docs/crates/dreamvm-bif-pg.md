@@ -8,7 +8,7 @@ Provides the BIF surface for OTP's `:pg` (process groups) module,
 consuming `erly-pg-tokio` for the pg query protocol. At v0.4 the scope is
 client-side, read-only: DREAM queries pg groups hosted on a C BEAM peer.
 
-## Scope confirmation (C3 buildout)
+## Scope confirmation (v0.4 buildout)
 
 **Client-only against a C BEAM pg host is the correct v0.4 scope.**
 
@@ -25,7 +25,7 @@ remote host. DREAM cannot implement these without hosting a local pg scope
 process, which is the v0.5 host-side scope work. The deferral is principled,
 not a "we'll get to it later" deferral.
 
-## Scope (v0.4 deliverable -- shipped at C3)
+## Scope (v0.4 deliverable -- shipped)
 
 ### BIFs shipped
 
@@ -70,9 +70,9 @@ use the free-function model; pg is the single principled holdout. See
 
 ### Test approach
 
-The client surface (v0.4 C3) uses `MockAsyncAdapter` from `erly-otp-harness`
+The client surface (v0.4) uses `MockAsyncAdapter` from `erly-otp-harness`
 to drive `PgClient` through the BIF term-conversion wiring without a live
-C BEAM peer (`tests/bif_dispatch.rs`). The host surface (v0.5 C7) drives
+C BEAM peer (`tests/bif_dispatch.rs`). The host surface (v0.5) drives
 `PgHostBifDispatch` against a *real* supervised pg host (a spawned
 `PgHostHandle` -- no mocking of the host, `tests/host_bif_dispatch.rs`).
 Across the suite the coverage is:
@@ -96,23 +96,24 @@ the `erly-pg-tokio` client is already tested against the real OTP wire in its
 own integration tests, so `dreamvm-bif-pg`'s responsibility is the
 DREAM-term-conversion and dispatch wiring covered here.
 
-## Host-side pg BIFs (v0.5 C7 -- shipped)
+## Host-side pg BIFs (v0.5 -- shipped)
 
-The v0.4 deferral of the mutating BIFs is **lifted at C7**: DREAM now hosts a
+The v0.4 deferral of the mutating BIFs is **lifted at v0.5**: DREAM now hosts a
 local pg scope process (`dreamvm-host-runtime`'s supervised
-`erly-pg-host-tokio` task, C6), so the local operations OTP's `pg` keeps
+`erly-pg-host-tokio` task), so the local operations OTP's `pg` keeps
 node-local are implementable. The host-side surface lives in
 `host_dispatch::PgHostBifDispatch`, backed by a `PgHostHandle` + the atom table
 (kept separate from the client `PgBifDispatch<A>` so the v0.4 client surface
 stays untouched and no adapter generic threads through the host path).
 
-### BIFs shipped at C7
+### BIFs shipped (host-side)
 
 - `pg:join/3` (Scope, Group, Pid | [Pid]) -- add local pid(s) via a single
   atomic `PgHost::join_many`. A non-pid/non-list arg misses the join/3 head
   guard -> `error:function_clause`; the FIRST element (in list order) that is
   non-pid OR non-local -> `error:{nolocal, Bad}`, matching OTP `ensure_local/1`'s
-  `lists:foreach` first-failure reporting. H1 fixed these reasons (they were
+  `lists:foreach` first-failure reporting. A follow-up correctness pass fixed
+  these reasons (they were
   `badarg`). The BIF validates locality itself, in list order, against the node
   name held in `PgHostBifDispatch` (so the `Bad` element matches OTP even when a
   non-local pid precedes a non-pid); the host's `ensure_local` is a redundant
@@ -131,13 +132,13 @@ stays untouched and no adapter generic threads through the host path).
   -- return the **merged overlay** (local + every connected peer's
   contribution), which is what OTP's `get_members` reflects.
 
-### Cross-node wiring (C7)
+### Cross-node wiring
 
 The pg scope is a registered process; cross-node sync rides over DREAM's
 distribution as a REG_SEND to the scope name on the peer (NOT the host's own
 Mode-A erly node, which has no transport):
 
-- **Scope registration + `enable_peer_broadcast`:** at host start, C7's wiring
+- **Scope registration + `enable_peer_broadcast`:** at host start, the wiring
   registers the scope name -> the `SupervisedPgHost` process pid in the
   `ProcessTable` and calls `PgHostHandle::enable_peer_broadcast`.
 - **Inbound:** an inbound REG_SEND to the scope name is resolved by
@@ -156,11 +157,11 @@ Mode-A erly node, which has no transport):
   `Node::enable_outbound_capture` seam, surfaced to the coordinator as
   `PgOutbound`s (`dreamvm-host-runtime`'s `PgOutboundEvents`), and re-emitted by
   `DreamNode` as REG_SENDs to the scope name on the peer in its drive paths
-  (`connect` / `accept*` / `poll_all`). This is the leg C7 left dropping
-  silently; it now closes the loop.
+  (`connect` / `accept*` / `poll_all`). This is the leg the host surface left
+  dropping silently; it now closes the loop.
 - **Peer lifecycle:** `DreamNode` (L9) owns an optional `PgHostHandle` and
   drives `peer_connected` on dial/accept and `peer_disconnected` on nodedown
-  (the C4 seam), downward L9 -> L8.
+  (the nodedown seam), downward L9 -> L8.
 
 ### Two-live-DREAM-node convergence (closed, ERLY-4)
 
@@ -183,10 +184,11 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   error shapes (non-atom Scope: `[]` for the members BIFs, `function_clause` for
   `which_groups`; unknown scope on the client path: `badarg`). The `erly-pg-tokio`
   oracle separately covers the client RPC wire behaviour against a real OTP peer.
-- **v0.5 Z3 coverage + H1: two former DREAM-vs-OTP divergences FIXED.** The
+- **v0.5 oracle coverage and correctness pass: two former DREAM-vs-OTP divergences FIXED.** The
   oracle pins the `join/3` argument-validation error reasons, the `leave/3`
   `ok | not_joined` shape, and the `demonitor/2` always-`ok` shape (live against
-  OTP 29.0.1). Two genuine divergences surfaced at Z3 and were fixed in H1; the
+  OTP 29.0.1). Two genuine divergences surfaced during oracle coverage and were
+  fixed in a correctness pass; the
   `host_bif_dispatch.rs` reason-checking tests are now active guards (no longer
   `#[ignore]`d):
   - `join(Scope, Group, NonPidNonList)` (e.g. an atom): now
@@ -198,13 +200,13 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
     `HostRuntimeError::PidNotLocal { pid }` (the task identifies the first
     non-local pid via the node identity), a non-pid list element through
     `PgBifError::NotLocal(elem)` (`ensure_local/1`, `pg.erl` lines 657-668). The
-    string-match on `.contains("local")` the Z3 review flagged is gone.
+    string-match on `.contains("local")` the earlier review flagged is gone.
   - `demonitor/2` always returns `ok` in OTP 29.0.1: `data_publisher:
     unsubscribe/2` is idempotent and `flush/1` always returns `ok` (`pg.erl`
     lines 350-352, 672-678). The OTP-28 `ok | false` shape no longer applies.
-- **Deferred (deliberate Z3 boundary):** the dist-acceptor-wire oracle and any
-  cross-node hot-reload oracle are NOT in Z3 -- they defer to a follow-on
-  mini-pass once C5 (TLS dist) and D3 (canary/rollback) land, since their wire/
+- **Deferred (deliberate scope boundary):** the dist-acceptor-wire oracle and any
+  cross-node hot-reload oracle are not in the current oracle -- they defer to a follow-on
+  mini-pass once the TLS dist and canary/rollback work land, since their wire/
   coordinator surface is in flight on the same workspace and not yet
   merged-and-stable. This is a scope boundary, not an omission.
 
@@ -235,7 +237,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   pid and removes it from all its groups on the member's `{'DOWN', ...}`
   (`pg.erl::handle_info({'DOWN', ...})`). On single-node DREAM the host's own
   erly node never observes a DREAM process exit -- a member is a scheduler
-  process, not an erly-node mailbox, so `Node::monitor` on its pid records but
+  process, not an erly distribution-node mailbox, so `Node::monitor` on its pid records but
   never fires (`erly-node-tokio` `core.rs::monitor`, local-pid arm). The
   mechanism is now in `dreamvm-host-runtime`: `PgHostHandle::member_down(pid)`
   -> `HostCommand::MemberDown` reaps the pid from every group in every scope
@@ -259,7 +261,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `dreamvm-resources` (workspace, layer 5). Shared native trap completion.
 - `dreamvm-distribution` (workspace, layer 8). Term conversion helpers.
 - `dreamvm-host-runtime` (workspace, layer 8). `PgHostHandle` -- the supervised
-  host-side pg scope server backing the v0.5 C7 host BIFs.
+  host-side pg scope server backing the v0.5 host BIFs.
 - `erly-symbols` (workspace). `Atom`, `Pid` identity types.
 - `erly-etf` (workspace). `Term` (wire-level ETF term).
 - `erly-pg-tokio` (workspace). `PgClient` async query surface.
@@ -306,7 +308,7 @@ adapter crate.
 
 ## Definition of done
 
-### v0.4 C3 (client-side, complete)
+### v0.4 client-side (complete)
 
 - [x] `pg:which_groups/1`, `pg:get_members/2`, `pg:get_local_members/2`
       implemented via `PgBifDispatch` (client RPC, `BifReturn::Trap`).
@@ -315,7 +317,7 @@ adapter crate.
 - [x] Scope confirmation: client-only is correct for v0.4; join/leave/monitor
       deferred to v0.5 with principled engineering reasons documented above.
 
-### v0.5 C7 (host-side, complete)
+### v0.5 host-side (complete)
 
 - [x] `pg:join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2`
       and the host-backed read BIFs implemented via `PgHostBifDispatch` against
