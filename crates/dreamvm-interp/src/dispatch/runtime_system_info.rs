@@ -43,13 +43,13 @@ pub(crate) const PINNED_ERTS_VERSION: &str = "17.0.1";
 /// The driver ABI version, reported by `system_info(driver_version)` as a
 /// charlist `"MAJOR.MINOR"`. Tracks ERTS, not OTP: OTP 29 pins
 /// `ERL_DRV_EXTENDED_{MAJOR,MINOR}_VERSION = 3.3`
-/// (`erts/emulator/beam/erl_driver.h:71-72`). Bump with the OTP version
+/// (`erl_driver.h`). Bump with the OTP version
 /// when `mise.toml` moves.
 const DRIVER_VERSION: &str = "3.3";
 
 /// The NIF ABI version, reported by `system_info(nif_version)` as a charlist
 /// `"MAJOR.MINOR"`. OTP 29 pins `ERL_NIF_{MAJOR,MINOR}_VERSION = 2.18`
-/// (`erts/emulator/beam/erl_nif.h:67-68`). Bump with the OTP version.
+/// (`erl_nif.h`). Bump with the OTP version.
 const NIF_VERSION: &str = "2.18";
 
 /// Build a charlist (proper list of code points) from a Rust `&str`.
@@ -118,7 +118,7 @@ fn read_nofile_limit() -> Option<i64> {
 /// Fields DREAM omits relative to a full OTP crashdump (heap-fragment data,
 /// OldHeap sizes, BinVHeap counters, Memory, stack dump, link list, Internal
 /// State) are left out with a `(not available)` sentinel so the overall shape
-/// remains recognisably the OTP format while being honest about DREAM's
+/// remains recognisably the OTP format while accurately reflecting DREAM's
 /// introspection depth.
 fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8> {
     use std::io::Write;
@@ -219,14 +219,14 @@ fn format_atom_ptt(name: &str) -> String {
 /// Only modules that carry code (a current or old generation) get a line -- OTP
 /// skips entries where both `curr.code_length` and `old.code_length` are 0.
 ///
-/// DREAM's sizes are its OWN honest measurement of its OWN code representation
+/// DREAM's sizes are its OWN measurement of its OWN code representation
 /// (`ModuleSnapshot::current_size_bytes` = IR-instruction-count * word-size),
 /// exactly the same "report DREAM's real numbers in OTP's format" posture as
-/// `system_info(procs)` -- NOT a byte-match to OTP's in-memory `code_size` (a
+/// `system_info(procs)`: NOT a byte-match to OTP's in-memory `code_size` (a
 /// different VM's different layout). The module NAMES are exact; the sizes are
 /// DREAM's real, non-fabricated relative-size signal. Natively-dispatched
 /// preloaded modules that carry no loaded IR simply have no line (they have no
-/// DREAM code size to report -- omitting them is honest, and mirrors OTP's own
+/// DREAM code size to report, and omitting them mirrors OTP's own
 /// "skip no-code modules" rule rather than faking a size). The `%T` module-name
 /// rendering matches ERTS via [`format_atom_ptt`].
 fn build_loaded_binary(snapshots: &[dreamvm_code_server::ModuleSnapshot]) -> Vec<u8> {
@@ -286,7 +286,7 @@ fn build_loaded_binary(snapshots: &[dreamvm_code_server::ModuleSnapshot]) -> Vec
 /// (`dreamvm-sched::break_info::render_break_distribution`). OTP's per-entry
 /// `Controller` pid, the referred-node refc dump (`erts_print_node_info`), and
 /// the monitor / link lists have no DREAM pool-store analogue, so they are
-/// omitted rather than fabricated -- the same faithful-subset posture as
+/// omitted rather than fabricated, the same subset posture as
 /// `system_info(procs)` (which omits link lists / stack traces). OTP's channel
 /// number is an ERTS-internal atom-table index with no cross-VM meaning; DREAM
 /// emits its per-peer `connection_id` there instead (its own channel analogue).
@@ -407,7 +407,7 @@ fn build_info_binary(ctx: &ProcessBifCtx<'_>) -> Vec<u8> {
 /// `lists:sum([]) = 0`, causing a `badarith` (0/0) crash in `memory(usage)`.
 ///
 /// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1);
-/// `erl_bif_info.c:3039`.
+/// `erl_bif_info.c`.
 pub(crate) const ALLOC_UTIL_NAMES: [&str; 10] = [
     "temp_alloc",
     "sl_alloc",

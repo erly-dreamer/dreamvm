@@ -99,7 +99,7 @@ fn pn_cmp(x: &CpuCoord, y: &CpuCoord) -> Ordering {
 /// node is present AND a single package spans several nodes, OTP demotes the
 /// package's `node` into `processor_node` (a processor-local NUMA node) and
 /// clears `node`. A no-op for the common single-node and node-per-package
-/// layouts; ported for faithfulness on exotic hardware.
+/// layouts; ported to match OTP on exotic hardware.
 fn adjust_processor_nodes(coords: &mut [CpuCoord], no_nodes: usize) {
     if no_nodes <= 1 || coords.is_empty() {
         return;

@@ -27,7 +27,7 @@ use crate::{
 /// The `words` are the OTP shallow heap-word cost of the allocation just made
 /// (the NEW cell only -- sub-terms were charged when they were built), so the
 /// cumulative total mirrors OTP's `htop` advance: a cons is 2 words, a tuple of
-/// arity N is N+1 (arity word + N element slots). See `beam_bp.c:989`
+/// arity N is N+1 (arity word + N element slots). See `beam_bp.c`
 /// (`get_allocated_words`) for the OTP quantity this feeds.
 #[inline(always)]
 fn charge_alloc_words<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, words: u64) {

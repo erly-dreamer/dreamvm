@@ -13,7 +13,7 @@ use dreamvm_term::{ReprView, Term};
 ///
 /// Pure function: takes the requested module atom, the resolved module, the
 /// arity (1 = full proplist, 2 = single-key value), and the optional Key
-/// argument for /2. Returns the BEAM-faithful answer or a `badarg` exception
+/// argument for /2. Returns the BEAM answer or a `badarg` exception
 /// on invalid Key shape or unknown Key (for /2).
 ///
 /// Data sources:
@@ -26,16 +26,15 @@ use dreamvm_term::{ReprView, Term};
 ///   distinction.
 /// - `attributes`: `module.metadata.attributes` -- the lowered Attr-chunk
 ///   term. `None` (chunk absent / stripped) maps to `[]`, which is the
-///   OTP-faithful answer for a stripped module.
-/// - `compile`: `module.metadata.compile` -- same shape as `attributes`,
-///   from the CInf chunk. Lifted from `ParsedBeam::compile_info()`
-///   during Phase 3 once `get_module_info` surfaced as a real consumer.
+///   the OTP answer for a stripped module.
+/// - `compile`: `module.metadata.compile`, same shape as `attributes`,
+///   from the CInf chunk. Lifted from `ParsedBeam::compile_info()`.
 /// - `md5`: `module.metadata.md5` -- the `beam_lib:md5/1` digest from
 ///   the loader. 16-zero-byte `[u8; 16]` if the module was hand-
 ///   synthesised without a loader pass (rare; only test modules).
-/// - `native`: always `false` -- DREAM has no native (HiPE / JIT-ahead)
-///   modules at v0.5.
-/// - `nifs` / `deprecated`: empty list -- no NIFs at v0.5; deprecated
+/// - `native`: always `false`: DREAM has no native (HiPE or JIT-ahead)
+///   modules.
+/// - `nifs` / `deprecated`: empty list; no NIFs. Deprecated
 ///   attribute decode is a separate concern that runs off `attributes`.
 ///
 /// Unknown Key on /2 raises `badarg` (BEAM-compat: OTP's

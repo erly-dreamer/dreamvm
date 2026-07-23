@@ -1,22 +1,77 @@
-//! DREAM's BEAM bytecode interpreter.
+//! Execute BEAM bytecode for one process at a time.
 //!
-//! This crate executes lowered [`DreamModule`] instructions for one process
-//! slot. It owns register and call-stack state, bytecode control flow,
-//! exception unwinding, reduction charging, and the typed outcomes that return
-//! control to the scheduler.
+//! This crate is the interpreter: it reduces lowered `DreamModule` instructions
+//! against a process's registers and call stack, charging reductions and
+//! returning a typed outcome when the process finishes, yields, parks, traps,
+//! or raises. The scheduler drives the dispatcher and acts on each outcome.
 //!
-//! [`ProcessImpl`] holds the execution state of a BEAM process. [`Dispatcher`]
-//! drives it until the process returns, raises, yields, parks on a mailbox or
-//! timer, traps on asynchronous work, hibernates, or asks the scheduler to load
-//! code. [`ProcessBifCtx`] lends the current slot access to VM-owned services
-//! such as the process table, code server, ETS, ports, timers, and tracing.
+//! Most application authors do not use this crate directly. The embedding API
+//! lives in `dreamvm-native` (`Vm`, `Node`); the scheduler that owns run queues
+//! and process lifecycle lives in `dreamvm-sched`. This crate is for runtime
+//! integrations that drive the instruction loop themselves, and for focused
+//! tools and tests that run a single function without a full scheduler.
 //!
-//! `dreamvm-sched` owns run queues and lifecycle. `dreamvm-loader` and
-//! `dreamvm-ir` own parsing and lowering. The optional JIT may execute eligible
-//! regions, but returns here for unsupported operations and observable paths.
+//! # Example
 //!
-//! See `docs/crates/dreamvm-interp.md` for the maintainer guide and verification
-//! map.
+//! [`call_function`] runs one function to completion with no scheduler. It is
+//! useful for focused tests and tooling; application embedding should use `Vm`
+//! from `dreamvm-native`.
+//!
+//! ```no_run
+//! # use dreamvm_ir::DreamModule;
+//! # use dreamvm_term::{AtomIndex, Term};
+//! # use dreamvm_bif_erlang::BifTable;
+//! use dreamvm_interp::call_function;
+//!
+//! # fn run(module: &DreamModule, name: AtomIndex, bif_table: &BifTable) -> Result<(), Box<dyn std::error::Error>> {
+//! let result = call_function(module, name, &[Term::int(42)], bif_table)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Background: the BEAM dispatch loop
+//!
+//! BEAM code is a flat stream of instructions operating on a fixed set of
+//! registers per process. The interpreter fetches each instruction, reads and
+//! writes registers and the call stack, and advances the instruction pointer.
+//! A reduction budget bounds how long a process may run before it yields back
+//! to the scheduler. Operations that cannot complete synchronously (mailbox
+//! waits, asynchronous BIFs, code loading) return a typed outcome that parks
+//! the process until the scheduler can resume it.
+//!
+//! # Main entry points
+//!
+//! - [`ProcessImpl`] (aliased as [`Process`]): the execution state of one BEAM
+//!   process: registers, call stack, catch frames, mailbox cursor, and
+//!   reduction counter.
+//! - [`Dispatcher`]: drives the instruction loop for a process slot and returns
+//!   a [`DispatchStep`] outcome each time the process leaves the loop.
+//! - [`ProcessBifCtx`]: the scheduler-owned VM services (process table, code
+//!   server, ETS, ports, timers, tracing) lent to the slot for one drive.
+//! - [`call_function`] and [`run`]: standalone entries that run one function
+//!   without installing a scheduler.
+//! - [`InterpError`]: the typed error at the public boundary.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-native`: the public embedding API (`Vm`, `Node`).
+//! - `dreamvm-sched`: owns run queues, process lifecycle, and the scheduler
+//!   drive loop that invokes [`Dispatcher`].
+//! - `dreamvm-ir`: defines the instruction set this crate executes.
+//! - `dreamvm-loader`: parses and validates `.beam` files into modules.
+//! - `dreamvm-gc`: collects garbage at the heap-handoff points the dispatcher
+//!   yields to.
+//! - `dreamvm-jit-cranelift`: the optional native-code backend; returns here
+//!   for unsupported instructions and observable paths.
+//!
+//! # Runtime stance
+//!
+//! The interpreter is safe Rust (`unsafe_code = "forbid"`) and runs on the
+//! scheduler thread. It is not sans-io: it mutates process state and calls into
+//! scheduler-owned services through [`ProcessBifCtx`]. The `unsafe-jit` feature
+//! exposes an inversion point for the optional JIT backend without adding a
+//! dependency on it; the `unsafe-arena` feature selects a performance-oriented
+//! term representation.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -240,7 +295,7 @@ pub fn build_updated_record(
 /// `caller_pid` the env already threads for `{self}` / `{node}`.
 ///
 /// OTP: `matchCaller` reads `c_p->stop[0]` and `matchProcessDump` dumps `c_p`,
-/// both off the running process's own stack (`erl_db_util.c:2756`/`:2879`).
+/// both off the running process's own stack (`erl_db_util.c`).
 struct TraceCallerContext<'a> {
     /// The module of the frame making the traced call (OTP's running `c_p` PC).
     cur_module: &'a DreamModule,
@@ -290,7 +345,6 @@ impl TraceCallerContext<'_> {
 /// borrow-checker-constrained contexts where `self` is already borrowed.
 ///
 /// OTP: `erts_trace_call` in `erl_trace.c`.
-/// DREAM: Chain B part (f) -- call event emission.
 fn maybe_emit_call_trace(
     table: &mut ProcessTable,
     current_pid: &erly_symbols::Pid,
@@ -500,7 +554,7 @@ fn maybe_emit_call_trace(
 /// line. OTP semantics: everything after the first `-extra` token is
 /// treated as a plain argument; multiple `-extra` occurrences accumulate
 /// their tokens in order; the full list is what `init:get_plain_arguments/0`
-/// returns (`erts/preloaded/src/init.erl:344-347`, `parse_boot_args/1`).
+/// returns (`init.erl`, `parse_boot_args/1`).
 ///
 /// Constructed by the CLI from the parsed `erly_config::VmArgs` and
 /// threaded through the scheduler into each slot's [`ProcessBifCtx`]. A
@@ -766,17 +820,6 @@ impl Wake {
 /// slot services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>`
 /// so callers that do not need process BIFs (e.g. unit tests,
 /// `call_function`) can pass `None` and pay no overhead.
-///
-/// ## v0.2 design note
-///
-/// At v0.2, process BIFs are hand-written (not `#[bif]`-decorated) because
-/// the `#[bif]` macro cannot yet thread process-table access through the BIF
-/// body. The `#[bif(wants_process = true)]` extension is documented as an
-/// open question for v0.3.
-///
-/// At v0.3+ the scheduler will use a single-threaded `RefCell<ProcessTable>`
-/// or an `Arc<Mutex<ProcessTable>>`; for v0.2 the `&mut ProcessTable`
-/// reference is held exclusively on the scheduler thread, so no lock is needed.
 pub struct ProcessBifCtx<'a> {
     /// The `ProcessTable` for the current scheduler.
     pub table: &'a mut ProcessTable,
@@ -1061,7 +1104,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for ProcessBifCtx<'_> {
     }
 }
 
-/// Per-VM scheduler info for `erlang:system_info/1` (Chain S Phase 1).
+/// Per-VM scheduler info for `erlang:system_info/1`.
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerInfo {
     /// Total scheduler count (`system_info(schedulers)`), fixed at pool startup.
@@ -1344,6 +1387,11 @@ pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
 /// arrivals are ingested, signals are drained, and the message at the current
 /// save pointer is cloned without consuming it. Pattern tests remain in the
 /// generated body; `remove_message` or `loop_rec_end` settles the slot later.
+///
+/// # Errors
+///
+/// Returns [`InterpError::UnsupportedInstruction`] when called outside a
+/// scheduler slot (no current process).
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<Term>, InterpError> {
     let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
@@ -1360,6 +1408,11 @@ pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<T
 ///
 /// This is the mailbox side of `loop_rec_end`. Reduction charging stays with
 /// generated code because native regions own their own `fcalls` accounting.
+///
+/// # Errors
+///
+/// Returns [`InterpError::UnsupportedInstruction`] when called outside a
+/// scheduler slot (no current process).
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
     let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
@@ -1577,9 +1630,8 @@ pub trait YieldStrategy: Send + Sync + 'static {
 
 /// Placeholder GC strategy associated type.
 ///
-/// Full `GcStrategy` trait and implementations land with `dreamvm-gc` at v0.2.
-/// This marker keeps the `SchedulingPolicy` shape stable so downstream v0.2
-/// crates can bind `type GcStrategy = DefaultGc` without an API change.
+/// This marker keeps the `SchedulingPolicy` shape stable so downstream crates
+/// can bind `type GcStrategy = DefaultGc` without an API change.
 pub trait GcStrategy: Send + Sync + 'static {}
 
 /// The complete per-pool scheduling policy.
@@ -1598,8 +1650,8 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     /// `ALLOW_PREEMPTION = false`.
     type YieldStrategy: YieldStrategy;
 
-    /// GC strategy for processes on this pool. Placeholder until `dreamvm-gc`
-    /// lands; bind to [`DefaultGc`] for the standard generational collector.
+    /// GC strategy for processes on this pool. Bind to [`DefaultGc`] for the
+    /// standard generational collector.
     type GcStrategy: GcStrategy;
 
     /// Initial reduction budget per scheduler slot.
@@ -1645,22 +1697,20 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 
 /// Standard uniform-cost model: every instruction costs 1 reduction.
 ///
-/// v0.1 uses uniform cost throughout. The per-instruction cost table and
-/// per-BIF annotation path land with the `#[bif]` macro at v0.2 (A3).
+/// Uses uniform cost throughout.
 pub struct StandardCost;
 
 impl CostModel for StandardCost {
-    /// BEAM-faithful per-instruction reduction cost.
+    /// Per-instruction reduction cost.
     ///
     /// Guard-test instructions (`is_integer`, `is_atom`, `is_nil`, etc.) and
     /// comparison guards (`is_eq_exact`, `is_lt`, `is_ge`, `is_ne_exact`,
     /// `is_eq`, `is_ne`) are zero-cost in OTP's reduction model.
     ///
-    /// OTP source: `erts/emulator/beam/beam_emu.c` -- guard-test opcodes are
+    /// OTP source: `erts/emulator/beam/beam_emu.c`. Guard-test opcodes are
     /// not charged in `c_p->fcalls` (they decrement only by the instruction
     /// overhead which the BEAM ignores for these). The BEAM Compiler Summary
-    /// (beam_emu.h) lists guard BIFs as cost-free instructions. Guard-BIF
-    /// zero-cost is the K3 reduction-cost model cluster backlog item.
+    /// lists guard BIFs as cost-free instructions.
     #[inline(always)]
     fn cost(op: &Instruction) -> u32 {
         match op {
@@ -1759,7 +1809,7 @@ impl YieldStrategy for NoYield {
 
 /// Default generational copying collector.
 ///
-/// Placeholder until `dreamvm-gc` lands at v0.2. `LatencyPolicy` binds this.
+/// `LatencyPolicy` binds this.
 pub struct DefaultGc;
 impl GcStrategy for DefaultGc {}
 
@@ -1769,15 +1819,13 @@ impl GcStrategy for DefaultGc {}
 
 /// BEAM-compatible latency policy.
 ///
-/// - Slot budget: 4000 (matches `CONTEXT_REDS` in `erl_vm.h:53`).
+/// - Slot budget: 4000 (matches `CONTEXT_REDS` in `erl_vm.h`).
 /// - Yield at every call boundary.
 /// - Async preemption: on.
 /// - BIF cost scaling: 1/1 (identity).
 /// - OS threads: no (M:N green threads).
 ///
-/// This is the default pool policy. All v0.1 code runs on this policy.
-/// The monomorphized dispatcher for `LatencyPolicy` generates code identical
-/// to the v0.1 hand-written single-policy version.
+/// This is the default pool policy.
 pub struct LatencyPolicy;
 
 impl SchedulingPolicy for LatencyPolicy {
@@ -2219,7 +2267,7 @@ pub enum InterpError {
 ///
 /// The enum is deliberately payload-free (every variant is a plain
 /// discriminant or carries only `Copy` scalars), so it is `Copy` and has NO
-/// drop glue. That is load-bearing for the hot loop: a `DispatchStep` local
+/// drop glue. That is required for the hot loop: a `DispatchStep` local
 /// going out of scope on the common `Continue` path compiles to nothing,
 /// where a `Term`/`Vec`-carrying variant forces a `drop_in_place` call on
 /// every opcode. Profiling interpreted workloads measured that drop path at
@@ -2313,7 +2361,7 @@ pub const APPLY_FUN_RETURN_SENTINEL: usize = usize::MAX;
 /// hang the [`ReturnTraceMark`] that fires `return_from` on the callee's
 /// return. OTP grows the stack with a `return_trace` continuation pointer at
 /// exactly this seam (`erts_call_trace` -> the BEAM `return_trace` trampoline,
-/// counted by `p->return_trace_frames`, `erl_trace.c:1062`). DREAM mirrors it:
+/// counted by `p->return_trace_frames`, `erl_trace.c`). DREAM mirrors it:
 /// the tail-call site pushes a frame carrying ONLY the mark with this sentinel
 /// `return_ip`. On `Return` (and the BIF-tail `tail_return_step`), the
 /// dispatcher fires `return_from` from the mark, then immediately re-returns
@@ -2424,7 +2472,7 @@ pub struct ReturnFrame {
 /// `{exception_trace}` match-spec action.
 ///
 /// OTP: the per-frame return-trace state threaded through
-/// `erts_trace_return` / `erts_trace_exception` (`erl_trace.c:1062/1131`).
+/// `erts_trace_return` / `erts_trace_exception` (`erl_trace.c`).
 #[derive(Debug, Clone)]
 pub struct ReturnTraceMark {
     /// Callee module name (the function being returned FROM).
@@ -2486,17 +2534,15 @@ pub struct PendingExceptionFrom {
 
 /// Per-process interpreter state, generic over the pool's scheduling policy.
 ///
-/// v0.2 substrate: `ProcessImpl<P>` carries a `PhantomData<P>` so the
-/// monomorphized dispatcher can specialize per policy without any runtime cost.
-/// The policy type is a zero-sized marker; no policy data is stored in the
-/// process.
+/// `ProcessImpl<P>` carries a `PhantomData<P>` so the monomorphized dispatcher
+/// can specialize per policy without runtime cost. The policy type is a
+/// zero-sized marker; no policy data is stored in the process.
 ///
-/// For the v0.1 public surface, use the [`Process`] type alias instead.
+/// For most uses, prefer the [`Process`] type alias instead.
 pub struct ProcessImpl<P: SchedulingPolicy> {
     /// X-register file.
     ///
-    /// Fixed 1024-slot allocation matching BEAM's register count. See
-    /// `docs/crates/dreamvm-interp.md`.
+    /// Fixed 1024-slot allocation matching BEAM's register count.
     pub x_regs: Vec<Term>,
     /// Y-register stack (stack-frame locals; Allocate pushes, Deallocate pops).
     ///
@@ -3024,31 +3070,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
 /// Maximum nesting depth for `BifProcess::apply_fun` re-entry.
 ///
-/// # Chunk 7 (#54) decision: keep the cap
-///
-/// The `#[54]` chunk 7 spec asked whether this cap was still load-bearing after
-/// chunks 4-5 removed the recursive `dispatch_loop` call from the migrated HO
-/// BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`).  Investigation shows
-/// it is still load-bearing for the synchronous fallback path:
-///
-/// `apply_fun_inner` still calls `dispatch_loop` recursively for:
-///
-/// - **External funs** (`fun M:F/A`): `setup_closure_entry` returns `Ok(None)`
-///   for these (no label to set up asynchronously); `apply_fun_inner` drives
-///   them via a recursive `dispatch_loop` call.
-/// - **Any unmigrated HO BIF**: the current set is fully migrated at v0.5, but
-///   future BIFs that call `process.apply_fun(...)` directly (before migration)
-///   would recurse.
-///
-/// Removing the cap entirely would leave the external-fun path unguarded.
-/// Reducing the cap below 256 would be premature: external-fun chains are rare
-/// but legitimate (e.g., deeply nested `fun M:F/A` invocations in metaprogramming
-/// patterns), and the release profile gives ~968 levels before stack overflow.
-///
-/// **Decision: keep the cap at 256.**  The migrated HO BIFs bypass it
-/// (they use `setup_closure_entry` + `ApplyFunCall`, not `apply_fun_inner`),
-/// so the cap no longer bounds ETS-fold or maps-update-with depth.  It does
-/// still bound the synchronous external-fun and legacy-BIF paths.
+/// `apply_fun_inner` calls `dispatch_loop` recursively for external funs
+/// (`fun M:F/A`), which have no label to set up asynchronously. This cap
+/// guards that path against unbounded native-stack growth.
 ///
 /// # Stack budget
 ///
@@ -3061,12 +3085,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 /// - release: ~8.5 KB/level  (overflows ~968 levels on 8 MB)
 /// - debug:   ~88  KB/level  (overflows  ~91 levels on 8 MB)
 ///
-/// Production runs the release profile, where 256 levels is ~2.2 MB -- about
+/// Production runs the release profile, where 256 levels is ~2.2 MB, about
 /// 27% of an 8 MB stack, leaving generous headroom for the rest of the VM's
 /// native call graph. 256 is also far beyond any realistic Phoenix
 /// request-handler nesting (a handful of `Enum`/`lists` HO calls deep), so
 /// legitimate code never trips the guard. The cap is deliberately set from the
-/// *release* budget: the debug profile is dev-only, and a debug VM that wants
+/// release budget: the debug profile is dev-only, and a debug VM that wants
 /// to exercise this path can raise its OS thread stack.
 ///
 /// This converts a segfault into a catchable `error:system_limit`.
@@ -3090,7 +3114,7 @@ fn vec_to_list_term(args: Vec<Term>) -> Term {
     list
 }
 
-/// Build an OTP-faithful args list term from a register slice.
+/// Build an OTP args list term from a register slice.
 ///
 /// Used by `undef` raise sites to materialise the actual args at the top
 /// frame rather than the integer arity, so OTP pattern-matchers that
@@ -3105,13 +3129,13 @@ fn args_list_from_slice(regs: &[Term]) -> Term {
 
 /// Build the `error:badarg` exception OTP raises for `Dest ! Msg` (and
 /// `erlang:send/2,3`) when `Dest` is a bare atom with no registered process or
-/// port -- with the OTP-faithful top stack frame.
+/// port -- with the OTP top stack frame.
 ///
 /// The `!` operator lowers to `erlang:send/2` semantics: OTP's `do_send`
 /// (`erts/emulator/beam/bif.c::do_send` -> `SEND_BADARG` at the
 /// `is_not_internal_pid/port` + unresolved-name branch) raises `badarg`, and
-/// `save_stacktrace` (`beam_common.c:880-1003`) names the BIF MFA -- `{erlang,
-/// send, [Name, Msg], _}` -- as the top frame with `error_info` `#{module =>
+/// `save_stacktrace` (`beam_common.c`) names the BIF MFA `{erlang,
+/// send, [Name, Msg], _}` as the top frame with `error_info` `#{module =>
 /// erl_erts_errors}` (the `erlang` module's `format_module`). The `!` opcode
 /// path and the `erlang:send/2,3` BIF path therefore MUST produce a
 /// byte-identical stacktrace.
@@ -3140,7 +3164,7 @@ fn send_badarg(to_term: &Term, msg_term: &Term) -> dreamvm_error::Exception {
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
 /// into the faulting BIF frame's `error_info` (`#{module => FormatModule}`).
 ///
-/// Verbatim from `erts/emulator/beam/beam_common.c:937-988` (OTP 29.0.1). The
+/// Verbatim from `beam_common.c` (OTP 29.0.1). The
 /// `format_module` is the EEP-54 module whose `format_error/2` callback
 /// `erl_error:format_exception/3` invokes to print the `*** argument N: ...`
 /// hint. A module NOT in this list hits OTP's `default:` arm -- the BIF frame is
@@ -3365,8 +3389,7 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
-/// The catchable fault for a suspend inside synchronous inline apply
-/// ([ADR 0029](../../../docs/decisions/0029-rust-interop-architecture.md)).
+/// The catchable fault for a suspend inside synchronous inline apply.
 ///
 /// A non-`Exception` `InterpError` (a `Trapped` / `WaitingForMessage` /
 /// `AwaitingMailbox` / `ApplyFunRequested` control signal) escaping the
@@ -3701,12 +3724,12 @@ impl Default for InitStartedGate {
 /// before kernel, registered under its own atom, and serving requests like
 /// `get_argument`, `get_arguments`, `script_id`, `boot/restart/stop`
 /// through `init ! {self(),Req}, receive {init,Rep} -> Rep end`
-/// (`erts/preloaded/src/init.erl:484`). DREAM has no init process: the
+/// (`init.erl`). DREAM has no init process: the
 /// Rust scheduler drives boot directly, and there is no place for that
 /// registered name to point at, so any call that auto-loaded `init.beam`
 /// and tried to run its request loop would hang or crash on the unregistered
-/// name. We intercept here at the dispatch level -- the same shape iter 13
-/// used for `application_controller:set_env/4 + unset_env/3`.
+/// name. We intercept here at the dispatch level, the same shape used for
+/// `application_controller:set_env/4` and `unset_env/3`.
 ///
 /// `get_argument/1` is the first request the OTP boot trips on (from
 /// `peer:supervision_child_spec/0`, asking whether the kernel was started
@@ -4249,7 +4272,7 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 /// Compute `init:get_argument(Flag)`'s answer.
 ///
 /// Returns `Some(atom("error"))` for an unknown atom flag (matching OTP's
-/// `init.erl:391` "flag not set" return) and `None` for non-atom inputs so
+/// `init.erl` "flag not set" return) and `None` for non-atom inputs so
 /// the caller falls through to the regular module-dispatch path.
 ///
 /// Special-cased flags:
@@ -4260,10 +4283,10 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 ///   falls back to `{ok, [["dreamvm_user_io"]]}` -- directs `user_sup` to
 ///   call `dreamvm_user_io:start/0`, which registers a lightweight io_server
 ///   as `user`. Interactive boots leave the flag unset so OTP starts its real
-///   `user_drv` stack; see `docs/design/interactive-erl-shell.md`.
+///   `user_drv` stack.
 ///
-/// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
-/// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
+/// `None` (fall-through) on a non-atom input mirrors OTP's behaviour:
+/// in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
 /// received by init's request loop but matches no clause; the caller
 /// blocks forever on `receive {init, Rep}`. We can't replicate the
 /// indefinite-block exactly, but autoload-then-undef is a more useful
@@ -4426,7 +4449,7 @@ fn init_get_argument_answer(
 /// runs on the panicking thread *before* the stack unwinds into that
 /// `catch_unwind` -- that this panic is being isolated, so it stays quiet and
 /// does not overwrite the crash dump or spam stderr with a banner meant for a
-/// genuine VM crash (P6, `docs/stewardship/resilience.md`). The guard is a
+/// genuine VM crash. The guard is a
 /// re-entrant depth counter, so it nests with the `RustProcessHost::drive`
 /// guard and with itself.
 ///
@@ -4455,8 +4478,8 @@ fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
 /// OTP runs `erl_prim_loader` as a named process spawned at emulator startup;
 /// every call in `erl_prim_loader.beam` is a request/reply against that
 /// process. DREAM doesn't run it, so the API is intercepted at the dispatch
-/// layer (same pattern as `init:*` from iter 18, `application_controller:*`
-/// from B1, and `code:*` from D1b).
+/// layer, the same pattern as `init:*`, `application_controller:*`, and
+/// `code:*`.
 ///
 /// Returns `Some(Term)` for handled functions, `None` to fall through (the
 /// regular dispatch chain then autoloads erl_prim_loader.beam and either
@@ -4465,8 +4488,8 @@ fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// Currently handled:
 ///
-/// - `get_path/0` -> `{ok, [Charlist...]}` -- the same paths
-///   `code:get_path/0` returns. `code_server.erl:104-114` (the embedded
+/// - `get_path/0` -> `{ok, [Charlist...]}`: the same paths
+///   `code:get_path/0` returns. `code_server.erl` (the embedded
 ///   Mode init path) and a few sibling boot paths read this.
 ///
 /// - `set_primary_archive/4` -> `{ok, [EbinDirCharlist...]}` -- registers
@@ -5143,17 +5166,14 @@ fn dispatch_file_bif(
 /// Compute `init:fetch_loaded/0`'s answer -- the list of loaded modules in
 /// the OTP shape `[{Mod, File}]`.
 ///
-/// `code_server.erl:100-102` uses this only to populate its `?moddb` ETS
+/// `code_server.erl` uses this only to populate its `?moddb` ETS
 /// table; once populated, `code_server` queries it via `is_loaded(Mod)` to
 /// short-circuit `code:ensure_loaded`. DREAM autoloads on demand through
 /// its own code-server registry, so the `moddb` is a redundant cache.
 /// Returning `[]` keeps `moddb` empty and `is_loaded/1` returning `false`
-/// for every module -- which is correct: every code:* path
-/// will then fall through to DREAM's autoload, matching the v0.5
-/// "code:ensure_loaded routes through CodeServer" semantics.
-///
-/// A meaningful list becomes interesting once code:ensure_loaded honours
-/// the moddb cache (v0.6+ hot-code-loading optimisation).
+/// for every module, which is correct: every `code:*` path then falls
+/// through to DREAM's autoload, which routes `code:ensure_loaded` through
+/// the code server.
 fn init_fetch_loaded_answer() -> Term {
     Term::nil()
 }
@@ -5301,7 +5321,7 @@ fn charlist_from_str(s: &str) -> Term {
 /// A path becomes a charlist; an atom filename (e.g. the `cover` tool's
 /// `cover_compiled`) becomes that atom verbatim. OTP stores `File` unchanged in
 /// `?moddb` and surfaces it with its original term type
-/// (`lib/kernel/src/code_server.erl:55`); preserving the atom is what lets
+/// (`code_server.erl`); preserving the atom is what lets
 /// `cover:modules/0` and `cover:is_compiled/1` recognise their compiled modules
 /// (they filter on `code:which(Module) =:= cover_compiled`).
 fn loaded_filename_to_term(filename: &dreamvm_code_server::LoadedFilename) -> Term {
@@ -5356,7 +5376,7 @@ fn is_prim_file_descriptor_term(t: &Term) -> bool {
     }
 }
 
-/// `lib/kernel/src/file.erl:2272-2283` -- `consult/1` + `consult_stream/1`.
+/// `file.erl`: `consult/1` and `consult_stream/1`.
 enum EmbeddedConsultBytes {
     NotOwned,
     Missing,
@@ -5544,7 +5564,7 @@ fn is_bare_filename(term: &Term) -> bool {
 /// handle; `None` when `code` is not configured or the function is unrecognised
 /// (the dispatch loop then falls through -- which, for an unrecognised `code:*`,
 /// raises `undef` via the auto-load hook attempting and failing to find
-/// `code.beam`, the OTP-faithful "unknown function" outcome).
+/// `code.beam`, the OTP "unknown function" outcome).
 ///
 /// OTP runs `code` as the `code_server` gen_server (`lib/kernel/src/code.erl`
 /// delegates to `code_server.erl`); DREAM serves the same API natively over the
@@ -7543,8 +7563,6 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
 ///   4. Current working directory -- last resort; avoids a crash when neither
 ///      env var is set nor the code path has an OTP-layout entry. This happens
 ///      with `cargo run` and ad-hoc test invocations.
-///
-/// See `docs/crates/dreamvm-code-server.md`.
 fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> String {
     // Priority 1: explicit DREAM root override.
     if let Ok(root) = std::env::var("DREAM_ROOT")
@@ -7584,10 +7602,10 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
 /// - `"modified"` -- module is loaded, a `.beam` file exists on the path, but
 ///   its MD5 differs from the loaded generation's MD5.
 ///
-/// OTP source: `lib/kernel/src/code.erl:2093-2119` (`module_status/2`, the
+/// OTP source: `code.erl` (`module_status/2`, the
 /// inner 2-arg helper called by both `module_status/0` and `module_status/1`).
 ///
-/// Status rules (OTP-faithful, `lib/kernel/src/code.erl:module_status/2`):
+/// Status rules (OTP parity, `code.erl:module_status/2`):
 ///
 /// 1. `is_loaded(M) == false`        -> `not_loaded`
 /// 2. `{file, preloaded}`            -> `loaded` (no recorded filename)
@@ -7731,11 +7749,10 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// dispatch loop falls through to the pure `BifTable` (which is where the
 /// many bread-and-butter `erlang:*` BIFs live).
 ///
-/// This is the v0.5 Phase 2 (batch 2) analogue of [`dispatch_code_bif`] and the
-/// narrow application-controller fallback for `erlang:*` and `erts_internal:*`
-/// boot primitives the survey at `docs/process/phase2-bif-survey.md` named
-/// as P0/P1. New scheduler-state-aware BIFs land here so the per-arm dispatch
-/// in the call sites stays a single match.
+/// This is the analogue of [`dispatch_code_bif`] for `erlang:*` and
+/// `erts_internal:*` boot primitives that need scheduler-state access. New
+/// scheduler-state-aware BIFs land here so the per-arm dispatch in the call
+/// sites stays a single match.
 ///
 /// `bif_resolver` is needed by the code-loading arms (`finish_loading/1`) to
 /// lower a freshly-parsed `ModuleRepr` to a `DreamModule` -- the same lowering
@@ -8321,8 +8338,7 @@ fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
 
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
 ///
-/// This alias preserves the v0.1 public surface: all existing code that
-/// names `Process` continues to compile unchanged.
+/// The conventional process type for application and test code.
 pub type Process = ProcessImpl<LatencyPolicy>;
 
 /// X-register file logical size. 1024 slots matches BEAM's register count --
@@ -8362,8 +8378,7 @@ pub const X_REG_INITIAL: usize = 16;
 /// Returns `None` when the opcode has no compiler-supplied bound. The snapshot
 /// collector may use this hint; the arena collector deliberately roots the full
 /// allocated X bank because a prior resume-op approximation omitted live values
-/// at some suspension points. See the root contract in
-/// `docs/crates/dreamvm-gc.md`.
+/// at some suspension points.
 #[inline]
 pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     let x_index_plus_one = |r: &Register| match r {
@@ -8790,8 +8805,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// rootset) then share ONE `Arc` count: when either drops the boxed
     /// interior the `Arc` frees while the other still references it, and the
     /// next GC scan of the survivor's off-heap cons reaches the freed box via
-    /// `visit_boxed_interior_slots` -> `boxed_mut` -- the GAP-9 use-after-free
-    /// (`docs/crates/dreamvm-term.md`). `copy_into`
+    /// `visit_boxed_interior_slots` -> `boxed_mut`, the use-after-free
+    /// hazard. `copy_into`
     /// rebuilds the spine into a fresh off-heap graph and `deep_copy_word`s
     /// each boxed interior into its own allocation, so the child's count is
     /// independent and the word-ownership invariant (one live boxed word slot
@@ -10670,7 +10685,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 /// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so without this
 /// the stale body would keep running: a silent wrong-answer BEAM-compat forbids.
 ///
-/// The Acquire/Release pairing is load-bearing: the bump is RELEASE-ordered and
+/// The Acquire/Release pairing is required: the bump is RELEASE-ordered and
 /// happens AFTER the module_table `Arc` swap, so a reader that observes the new
 /// epoch (Acquire) is guaranteed to also observe the installed new code -- an
 /// early bump could let a reader deopt-to-old.
@@ -11053,11 +11068,10 @@ fn splice_autoloaded_module(
 /// whether they push a return frame (CallExt -- non-tail) or tail-call
 /// directly (CallExtOnly).
 ///
-/// ## Iter 39: external-fun -> BIF priority
+/// ## External-fun BIF priority
 ///
 /// For an external fun (`closure.fun_label == u32::MAX`) whose `(module,
-/// function, arity)` maps to a registered native BIF, the Phase 0
-/// BEAM-faithful BIF priority (task #71) dictates that the native body
+/// function, arity)` maps to a registered native BIF, the native body
 /// wins over the user module's auto-loaded `.beam` body (which for C-BIF
 /// declarations is just an `erlang:nif_error(undef)` stub). The
 /// [`BifResult`](Self::BifResult) variant carries the already-dispatched
@@ -11742,11 +11756,10 @@ fn scaled_process_bif_cost<P: SchedulingPolicy>(
 
 /// Per-slot bytecode dispatcher, generic over [`SchedulingPolicy`].
 ///
-/// At Stage 1 (iter 42) this holds the mutable execution context for one
-/// scheduler slot so the giant opcode match can live in [`dispatch_instr`]
-/// without threading every field as a function argument. Stage 2 will
-/// extract per-opcode helpers; the public surface (`new` / `with_preemptible`
-/// / `run`) is the stable API the scheduler and tests see.
+/// Holds the mutable execution context for one scheduler slot so the giant
+/// opcode match can live in [`dispatch_instr`] without threading every field
+/// as a function argument. The public surface (`new` / `with_preemptible` /
+/// `run`) is the stable API the scheduler and tests see.
 ///
 /// [`dispatch_instr`]: Dispatcher::dispatch_instr
 /// The dispatch site that resolved an MFA into [`Dispatcher::dispatch_resolved_mfa`].
@@ -11851,7 +11864,7 @@ enum MfaDispatchOutcome {
 // ===========================================================================
 
 /// The three outcomes of asking the leaf JIT to run a call. Distinguishing the
-/// two negative cases is load-bearing for the admission fast-path: a `NotCompiled`
+/// two negative cases is required for the admission fast-path: a `NotCompiled`
 /// callee may still become hot and compile (keep asking), but an `InterpreterOnly`
 /// callee never will (recursion / an unsupported or looping op / too small to beat
 /// the call seam), so the interpreter records its call site and STOPS invoking the
@@ -12239,8 +12252,8 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
 ///   deque and the MPSC inboxes (both concurrency-safe), never the plain
 ///   `in_queue` set this reads.
 ///
-/// This lives behind the `unsafe-jit` feature (default-on, ADR 0024) as part of
-/// the JIT hook path; ADR 0009's per-crate gate is satisfied by that feature.
+/// This lives behind the `unsafe-jit` feature (default-on) as part of the JIT
+/// hook path; the per-crate gate is satisfied by that feature.
 /// The actual `unsafe` (the raw-pointer deref) lives in the `dreamvm-sched`
 /// reader that populates `reader` -- this crate (`dreamvm-interp`) forbids
 /// `unsafe_code`, so it only STORES the pointer + safe callback and never
@@ -28589,9 +28602,9 @@ pub fn call_function(
 
 /// Run a function by name and arity using a caller-specified policy.
 ///
-/// Policy-generic companion to [`call_function`]. Used by v0.2+ pools
-/// (`dreamvm-sched`'s `Pool<P>`) to invoke functions without going through the
-/// `LatencyPolicy`-fixed convenience entry.
+/// Policy-generic companion to [`call_function`]. `dreamvm-sched`'s `Pool<P>`
+/// uses it to invoke functions without going through the `LatencyPolicy`-fixed
+/// convenience entry.
 ///
 /// No cross-module resolution context is seeded, so a body that calls or
 /// applies into another loaded module cannot resolve it (a cross-module closure
@@ -28817,8 +28830,7 @@ fn call_function_inner<P: SchedulingPolicy>(
 /// everything else discards the vacated slot ([`Process::discard_signal_slot`]).
 /// Keeping the take (in [`Process::take_next_queued_signal`]) and this single
 /// settle separate is what makes the in-place fold a true positional swap with
-/// no save-pointer double-adjust -- see
-/// `docs/design/signal-message-arrival-ordering.md` section D.
+/// no save-pointer double-adjust.
 enum DrainOutcome {
     /// Fold a converted Exit/Down message into the signal's arrival slot.
     Convert {
@@ -28846,7 +28858,7 @@ enum DrainOutcome {
 ///
 ///   1. `LoopRec` (receive): OTP drains the middle queue at the `loop_rec__`
 ///      entry point before scanning the mailbox.
-///   2. The reduction boundary (A.15): OTP calls `erts_proc_sig_handle_incoming`
+///   2. The reduction boundary: OTP calls `erts_proc_sig_handle_incoming`
 ///      from the scheduler's reduction accounting, not only at receive. A
 ///      non-`trap_exit` process carrying a queued abnormal-`Exit` signal must
 ///      therefore terminate even while running a long non-receiving loop, not
@@ -28861,7 +28873,7 @@ enum DrainOutcome {
 ///     `normal`-reason exit to a non-trap process is silently consumed). When
 ///     it reports the process died, this returns `Err(Exception::exit(reason))`
 ///     carrying the actual exit reason (`kill` mapped to `killed`, matching
-///     `erl_proc_sig_queue.c:4768-4779`), so the caller propagates the
+///     `erl_proc_sig_queue.c`), so the caller propagates the
 ///     termination via the normal exception path. The scheduler reads the
 ///     recorded exit reason from process status; link/monitor observers read
 ///     this term.
@@ -29723,10 +29735,10 @@ fn drain_signals(
 /// `proc_ctx` carries the process table and the process-aware BIF table.
 /// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
 /// the main `BifTable` has no match for an MFA. When `None`, an unmatched
-/// external call returns `UnsupportedInstruction` (same as v0.1 behaviour).
+/// external call returns `UnsupportedInstruction`.
 ///
-/// Preemption (A.3 / A.15): the top-level invocation (the one the scheduler
-/// drives per slot) honours the reduction boundary -- it yields and handles
+/// Preemption: the top-level invocation (the one the scheduler
+/// drives per slot) honours the reduction boundary; it yields and handles
 /// signals when the budget is exhausted. Nested invocations (the recursive
 /// call from [`ProcessImpl::apply_fun`] driving a higher-order BIF's fun
 /// argument) pass `preemptible = false`: a BIF is not preempted mid-execution
@@ -29734,7 +29746,7 @@ fn drain_signals(
 /// BIF returns), and `apply_fun` cannot resume a parked/yielded closure body --
 /// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
 /// So a long HO-BIF callback runs to completion within the slot, which is the
-/// BEAM-faithful behaviour (a BIF may overrun the reduction boundary).
+/// BEAM behaviour (a BIF may overrun the reduction boundary).
 /// Whether the C9 `DREAMVM_GC_LEAK_POISON` cons-ownership diagnostic is enabled.
 ///
 /// Reads the env var ONCE into a process-lifetime cache. The diagnostic itself
@@ -29812,8 +29824,8 @@ fn eval_register<P: SchedulingPolicy>(
 /// Evaluate a source operand to its current `Term` value.
 ///
 /// Returns [`InterpError::RegisterOutOfBounds`] for any out-of-range register
-/// access. Per `docs/stewardship/resilience.md`: fail-fast at framework
-/// invariants -- a correct IR never references a register outside the
+/// access. An out-of-range register is a framework invariant violation;
+/// a correct IR never references a register outside the
 /// allocated file.
 fn eval_operand<P: SchedulingPolicy>(
     op: &Operand,
@@ -29957,7 +29969,7 @@ fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>)
 /// Write `v` into a destination register.
 ///
 /// Returns [`InterpError::RegisterOutOfBounds`] for any out-of-range write.
-/// Per `docs/stewardship/resilience.md`: fail-fast at framework invariants --
+/// An out-of-range write is a framework invariant violation;
 /// a correct IR never writes to a register outside the allocated file.
 fn store_register<P: SchedulingPolicy>(
     reg: Register,
@@ -30001,8 +30013,8 @@ fn store_register<P: SchedulingPolicy>(
 /// a direct `&mut Term` into the X/Y file so a caller can inspect and mutate the
 /// stored term in place (the binary-match in-place context advance). Returns:
 /// - `Ok(Some(slot))` for a live, allocated register slot;
-/// - `Ok(None)` for a valid-but-never-written X index (`>= len`, `< X_REG_COUNT`)
-///   -- a logical nil the caller cannot mutate in place (it is not yet backed);
+/// - `Ok(None)` for a valid-but-never-written X index (`>= len`, `< X_REG_COUNT`),
+///   a logical nil the caller cannot mutate in place (not backed);
 ///   the caller falls through to its clone/store path;
 /// - `Err(RegisterOutOfBounds)` for a genuinely out-of-range register, matching
 ///   `eval_operand`'s bounds semantics exactly.
@@ -30067,7 +30079,7 @@ fn read_freg<P: SchedulingPolicy>(process: &ProcessImpl<P>, fr: FReg) -> f64 {
 ///
 /// The bank grows to `fr + 1` slots, zero-filling any gap. The modern OTP
 /// compiler addresses float registers densely from `FR0`, so growth is
-/// monotone and small (the v0.5 fixtures touch FR0/FR1).
+/// monotone and small.
 fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value: f64) {
     let idx = fr.0 as usize;
     if idx >= process.fr_regs.len() {
@@ -30120,7 +30132,7 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 /// so the by-name lookup lives in exactly one place.
 /// Cached `AtomIndex` for the `error_handler` module name (the breakpoint
 /// reroute target). `AtomIndex` equality + hashing key on the canonical atom
-/// only (ADR 0004), so a `pack(atom, 0, 0)` value is a valid module-table key.
+/// only (the canonical atom), so a `pack(atom, 0, 0)` value is a valid module-table key.
 fn error_handler_atom_index() -> dreamvm_term::AtomIndex {
     use std::sync::OnceLock;
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
@@ -30207,19 +30219,17 @@ fn find_function_entry_ip(
 /// One builder serves the `process_info(P, backtrace)` self-intercept and the
 /// `{process_dump}` trace match-spec action. Both reach the
 /// running process's live call stack at a yield-safe / call-dispatch point and
-/// want the same dump shape, so the formatting lives here -- mirroring OTP,
+/// want the same dump shape, so the formatting lives here, mirroring OTP,
 /// where `process_info`'s `backtrace` item and the `process_dump` match-spec
 /// action both funnel through the same stack-dump printer.
 ///
-/// DREAM emits `Mod:Fun/Arity` lines (no source locations -- DREAM has none at
-/// v0.6); OTP's dump is a richer crash-dump block, but the observable contract
-/// the oracle pins is "a non-empty binary containing the live frames' MFA
+/// DREAM emits `Mod:Fun/Arity` lines with no source locations; OTP's dump is
+/// a richer crash-dump block, but the observable contract the oracle pins is "a non-empty binary containing the live frames' MFA
 /// names" (the backtrace text is a debug dump, allocator/layout-flavoured, so
-/// it is matched by content rather than byte-for-byte; see
-/// `docs/design/observability-o4-introspection.md`).
+/// it is matched by content rather than byte-for-byte).
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
-/// (`erts_print_stack`) and `erts/emulator/beam/erl_db_util.c:2756`
+/// OTP source: `erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
+/// (`erts_print_stack`) and `erl_db_util.c`
 /// `matchProcessDump` (`print_process_info`).
 fn build_backtrace_text(
     cur_module: &DreamModule,
@@ -30295,7 +30305,7 @@ fn build_backtrace_text(
 /// ([`dreamvm_error::Exception::top_frame_args`]). When `Some`, the innermost
 /// (raise-site) frame reports the materialised argument LIST as its third
 /// element instead of the function arity, matching OTP `build_stacktrace`
-/// (`beam_common.c:1247-1252`): `get_args_from_exc` returns the saved arglist
+/// (`beam_common.c`): `get_args_from_exc` returns the saved arglist
 /// when `EXF_ARGLIST` is set. Only the top frame is affected; deeper frames
 /// always report arity.
 ///
@@ -30304,23 +30314,23 @@ fn build_backtrace_text(
 /// top frame's Extra proplist (4th element) is `[{error_info, Map}]` rather
 /// than `[]`. Only the top frame is augmented; deeper frames always see `[]`.
 ///
-/// OTP source: `beam_common.c::build_stacktrace` -- iterates `s->trace[]`
+/// OTP source: `beam_common.c`'s `build_stacktrace` iterates `s->trace[]`
 /// (saved continuation pointers) and calls `erts_lookup_function_info`
 /// on each, building `{Mod, Fun, Arity, Loc}` tuples via `erts_build_mfa_item`,
 /// with `args` and the error_info-derived `loc` supplied for the topmost item.
-/// Specifically, `save_stacktrace` (beam_common.c:1030-1051) stores the error_info
+/// Specifically, `save_stacktrace` (`beam_common.c`) stores the error_info
 /// as `[{error_info, Map}]` in `c_p->ftrace`, and `build_stacktrace`
-/// (beam_common.c:1253,1285) passes it to `erts_build_mfa_item` as the `loc`
+/// (`beam_common.c`) passes it to `erts_build_mfa_item` as the `loc`
 /// argument for the top frame.
 ///
 /// Prepend `{file, FileCharlist}` and `{line, Line}` to a stack frame's Loc
 /// proplist when the frame's module carries source-line info for `ip`.
 ///
 /// Returns `[{file, File}, {line, Line} | base_loc]` (file first, matching
-/// OTP `erts_build_mfa_item`, `utils.c:3437-3444`, which cons'es `{line,_}`
+/// OTP `erts_build_mfa_item`, `utils.c`, which cons'es `{line,_}`
 /// then `{file,_}` onto `loc` so file ends up at the head). Returns
 /// `base_loc` unchanged when the module has no `Line` chunk or `ip` precedes
-/// the first `line` marker -- the OTP-faithful no-location case.
+/// the first `line` marker; the OTP no-location case.
 ///
 /// The file term is a charlist (string), matching OTP, where the line
 /// table's fname entries are the file-name string literals from the `.beam`.
@@ -30345,7 +30355,7 @@ fn prepend_file_line(m: &DreamModule, ip: usize, base_loc: Term) -> Term {
 }
 
 /// Truncate a caller-supplied `raise/3` stacktrace list to the VM's
-/// configured `backtrace_depth`, matching OTP `raise_3` (`bif.c:1617-1627`):
+/// configured `backtrace_depth`, matching OTP `raise_3` (`bif.c`):
 /// a supplied trace deeper than `erts_backtrace_depth` is copied up to the
 /// cap (with a floor of one element when the cap is 0). A trace at or below
 /// the cap is returned unchanged so the verbatim round-trip is exact.
@@ -31036,7 +31046,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
 /// instance of a module for `soft_purge` and `check_process_code`.
 ///
 /// This is the DREAM analogue of OTP's `check_process_code`
-/// (`beam_bif_load.c:1149-1217`): it answers "does this process hold a live
+/// (`beam_bif_load.c`): it answers "does this process hold a live
 /// frame into `old`?" by walking the same continuation-pointer surface OTP's
 /// `is_CP` loop walks. OTP compares each on-stack CP against the old module's
 /// code area (`mod_start` / `mod_size`); DREAM has no flat code area, so the
@@ -31048,7 +31058,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
 ///
 /// The CP surface scanned, mapped onto OTP's `check_process_code`:
 /// - `cur_module` -- the running module the dispatch loop is executing
-///   (OTP's `rp->i`, the current PC: `beam_bif_load.c:1166`).
+///   (OTP's `rp->i`, the current PC in `beam_bif_load.c`).
 /// - `dispatch_module` -- the redirected execution target when a process was
 ///   re-pointed mid-call (also a live PC into that module).
 /// - every `call_stack[i].return_module` -- the cross-module return addresses
@@ -31363,7 +31373,7 @@ fn key_term_to_snapshot_item(
 ///   transiently `running` (it is being scheduled to service the request), so a
 ///   layer-6 `status` read here would wrongly report `running` instead of the
 ///   parked `waiting`. OTP makes the identical correction in
-///   `erl_bif_info.c:1665-1685` (request-for-other `running` -> `waiting`).
+///   `erl_bif_info.c` (request-for-other `running` -> `waiting`).
 ///
 /// `ERTS_PI_FLAG_ALWAYS_WRAP` is enforced upstream (both the snapshot builder
 /// and the requester's layer-6 resolution wrap every entry), so e.g.
@@ -31622,7 +31632,7 @@ fn stage_exception_from<P: SchedulingPolicy>(
 ///
 /// ## Register layout on handler entry
 ///
-/// Per OTP `beam_common.c:524-545`:
+/// Per OTP `beam_common.c`:
 ///
 /// - X[0] = `NON_VALUE` sentinel (signals "exception path" to `catch_end`/`try_case`)
 /// - X[1] = exception reason term (the `fvalue`)

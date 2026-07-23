@@ -1,7 +1,7 @@
 //! `erlang:statistics/1` BIF handler.
 //!
 //! Provides `statistics_value` which maps an `erlang:statistics/1` key to its
-//! BEAM-faithful value and reports any scheduler-proportional work performed
+//! BEAM-accurate value and reports any scheduler-proportional work performed
 //! while building it. VM totals, epochs, and destructive last-call state are
 //! owned by the current VM's typed `RuntimeMetrics`.
 

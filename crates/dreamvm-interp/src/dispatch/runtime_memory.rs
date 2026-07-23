@@ -38,7 +38,7 @@ pub(crate) const MEMORY_CATEGORIES: &[&str] = &[
 /// - `processes` / `processes_used`: walk `ProcessTable`, sum
 ///   `heap.young_len() + heap.old_len()` per process and multiply by the
 ///   host word size. `processes` = capacity; `processes_used` = same (DREAM
-///   does not yet track the used/capacity split inside each generation).
+///   does not track the used/capacity split inside each generation).
 /// - `atom` / `atom_used`: `AtomTable::len()` * average-atom-bytes estimate
 ///   (16 bytes: 8-byte header + ~8 chars average). `atom_used` == `atom`.
 /// - `binary`: no refc binary allocator exists yet; returns 0.

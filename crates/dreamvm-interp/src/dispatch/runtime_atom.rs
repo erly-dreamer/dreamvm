@@ -21,7 +21,7 @@
 //! interp dispatch context, so the handlers live here -- intercept-only, the
 //! same pattern as `erlang:system_info/1` and `erlang:memory/0`.
 //!
-//! ## Identity stays canonical (ADR 0004)
+//! ## Identity stays canonical
 //!
 //! The atom table is a DREAM runtime subsystem (the observed-set + in-VM
 //! packing); atom IDENTITY still lives in `erly_symbols::Atom`. Interning here

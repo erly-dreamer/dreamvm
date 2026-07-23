@@ -26,10 +26,10 @@
 //! by running the command list against a *clone* of the context and only
 //! writing it back (plus the extracted register values) on full success.
 //!
-//! OTP source: `erts/emulator/beam/erl_bits.c` (`erts_bs_start_match_3:81`,
-//! `erts_bs_get_integer_2:170`, `erts_bs_get_binary_2:401`),
-//! `erts/emulator/beam/emu/ops.tab:1102` (`bs_match`), and
-//! `erts/emulator/beam/erl_bits.c` (`erts_bs_put_integer:1019` et al.) for the
+//! OTP source: `erl_bits.c` (`erts_bs_start_match_3`,
+//! `erts_bs_get_integer_2`, `erts_bs_get_binary_2`),
+//! `ops.tab` (`bs_match`), and
+//! `erl_bits.c` (`erts_bs_put_integer` et al.) for the
 //! construction side.
 
 use dreamvm_ir::{
@@ -347,7 +347,7 @@ enum CommandOutcome {
 /// Execute a single `bs_match` command against the working context.
 ///
 /// `NotEnoughBits` maps to a match failure (branch). A non-byte-aligned
-/// binary/tail result is no longer an error: chunk 2's `slice_bits` returns a
+/// binary/tail result is no longer an error: `slice_bits` returns a
 /// sub-byte `Repr::BitBinary` for it (demoting a byte-aligned result back to
 /// `Repr::Binary`), so the only remaining bit-extraction failure here is the
 /// length shortfall.
@@ -520,12 +520,12 @@ fn run_command(
 /// must leave that register's position untouched. Two pitfalls combine here:
 ///
 /// 1. Writing the advanced context back to `src` (the obvious bug).
-/// 2. The `unsafe-arena` flip (ADR 0009, default-ON) makes a boxed `Term`
+/// 2. The `unsafe-arena` flip (default-ON) makes a boxed `Term`
 ///    clone an `Arc<Boxed>` strong-count bump that SHARES the payload
 ///    (`tagged.rs::clone_word`). So advancing the context behind a mut borrow
 ///    of an `eval_operand` clone mutates the *register's* context IN PLACE,
 ///    corrupting it even without a write-back. (Flip-OFF clones deep-copy the
-///    box, so the aliasing does not occur there -- but the fix must be correct
+///    box, so the aliasing does not occur there, but the fix must be correct
 ///    in both states.)
 ///
 /// We therefore take an INDEPENDENT owned context via `into_repr_owned`
@@ -645,7 +645,7 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
 /// or, when `fail == Label::NO_FAIL`, raises the corresponding exception. A
 /// genuinely non-byte-aligned result (e.g. `<<1:1>>`) now materialises as a
 /// `Repr::BitBinary`; a byte-aligned result demotes to `Repr::Binary`
-/// (chunk 3 -- see [`BinaryBuilder::finish`]).
+/// (see [`BinaryBuilder::finish`]).
 ///
 /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_integer:1019`,
 /// `erts_new_bs_put_binary`, `erts_bs_put_utf8:1330`, `erts_bs_put_utf16`,
@@ -695,7 +695,7 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
 /// `flags` is carried for completeness; a binary segment has no signed or
 /// endianness interpretation (only integer/float segments do), so the flags
 /// have no observable effect on the extracted bytes. A non-byte-aligned size
-/// or offset now yields a sub-byte `Repr::BitBinary` (chunk 2) rather than an
+/// or offset now yields a sub-byte `Repr::BitBinary` rather than an
 /// error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_binary2<P: SchedulingPolicy>(
@@ -775,7 +775,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
 /// Mirrors `get_binary2`'s commit-on-success discipline: the advanced
 /// context is written back to its register only after a successful read.
 /// On a length shortfall or invalid-size operand control branches to
-/// `fail`. v0.5 Phase 5 iter 8 -- Elixir.URI.beam surfaced this.
+/// `fail`. Elixir.URI.beam surfaced this.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_integer2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -935,7 +935,7 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
 /// `.beam` files compiled by OTP <= 24.
 ///
 /// Semantics (from `emit_bs_test_tail2` in OTP's x86 JIT,
-/// `erts/emulator/beam/jit/x86/instr_bs.cpp:379`):
+/// `instr_bs.cpp`):
 ///   if bits_remaining(ms) != bits { jump fail } else { fall through }
 ///
 /// The context position is unchanged on both paths -- this is a pure read.
@@ -969,7 +969,7 @@ pub(crate) fn test_tail2<P: SchedulingPolicy>(
 /// OTP's MSB-first packing). On match, advances the position; on
 /// mismatch or insufficient bits, branches to `fail`.
 ///
-/// Phase 6.3 surface: `Elixir.Phoenix.Controller`'s Accept-header
+/// `Elixir.Phoenix.Controller`'s Accept-header
 /// parser uses bit-string matching.
 pub(crate) fn match_string<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -1004,8 +1004,8 @@ pub(crate) fn match_string<P: SchedulingPolicy>(
 /// match context in `ms` and bind it as a small integer in `dst`.
 ///
 /// Failure shape mirrors OTP's `i_bs_get_utf8`
-/// (`bs_instrs.tab:948-981`, body in `erts_bs_get_utf8` at
-/// `erl_bits.c:2115`): a truncated buffer or a malformed sequence (bad lead,
+/// (`bs_instrs.tab`, body in `erts_bs_get_utf8` in
+/// `erl_bits.c`): a truncated buffer or a malformed sequence (bad lead,
 /// bad continuation, overlong, surrogate, or > 0x10FFFF) branches to `fail`
 /// without committing -- the advanced context is written back only when the
 /// decode succeeds.
@@ -1050,7 +1050,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
 ///
 /// Mirrors `get_utf8` but does not store a destination -- the
 /// `bs_skip_utf*` family discards the decoded code point per OTP's
-/// `bs_instrs.tab:1287` (which routes through `i_bs_get_utf8` with the
+/// `bs_instrs.tab` (which routes through `i_bs_get_utf8` with the
 /// scratch X register as the destination).
 pub(crate) fn skip_utf8<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -1090,11 +1090,11 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
 /// or an invalid sequence control branches to `fail` without committing.
 ///
 /// Mirrors `get_utf16` but does not store a destination -- the OTP rewrite
-/// at `ops.tab:1292` is `bs_get_utf16 Fail Ms Unit Flags x` (scratch X
+/// at `ops.tab` is `bs_get_utf16 Fail Ms Unit Flags x` (scratch X
 /// destination). Endianness comes from `flags.little`/`native`.
 ///
-/// OTP source: `erts/emulator/beam/emu/ops.tab:1292` and the
-/// `erts_bs_get_utf16` body at `erts/emulator/beam/erl_bits.c:2210`.
+/// OTP source: `ops.tab` and the
+/// `erts_bs_get_utf16` body in `erl_bits.c`.
 pub(crate) fn skip_utf16<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -1133,11 +1133,11 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
 /// or an invalid codepoint control branches to `fail` without committing.
 ///
 /// Mirrors `get_utf32` but does not store a destination -- the OTP rewrite
-/// at `ops.tab:1305` is a two-step `bs_get_integer2 + i_bs_validate_unicode_retract`
+/// at `ops.tab` is a two-step `bs_get_integer2 + i_bs_validate_unicode_retract`
 /// pair. DREAM folds read + validate into one commit-on-success step (same
 /// as `BsGetUtf32`). Endianness comes from `flags.little`/`native`.
 ///
-/// OTP source: `erts/emulator/beam/emu/ops.tab:1305` and the
+/// OTP source: `ops.tab` and the
 /// `erts_bs_get_utf32`/`validate_unicode_retract` bodies at
 /// `erts/emulator/beam/erl_bits.c`.
 pub(crate) fn skip_utf32<P: SchedulingPolicy>(
@@ -1177,7 +1177,7 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
 /// integer in `dst`. The endianness comes from `flags.little`/`native`.
 ///
 /// Failure shape mirrors OTP's `erts_bs_get_utf16`
-/// (`erl_bits.c:2210`): truncated input, an isolated low surrogate as the
+/// (`erl_bits.c`): truncated input, an isolated low surrogate as the
 /// lead word, or a high surrogate not followed by a valid low surrogate
 /// branches to `fail` without committing.
 pub(crate) fn get_utf16<P: SchedulingPolicy>(
@@ -1219,7 +1219,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
 /// in `dst`. Endianness comes from `flags.little`/`native`.
 ///
 /// OTP composes this opcode from `bs_get_integer2` + `validate_unicode_retract`
-/// (`ops.tab:1296`); DREAM does it in one pass with commit-on-success on the
+/// (`ops.tab`); DREAM does it in one pass with commit-on-success on the
 /// match-context register. Truncation or a value outside `0..=0x10FFFF` or
 /// in the surrogate range `0xD800..=0xDFFF` branches to `fail`.
 pub(crate) fn get_utf32<P: SchedulingPolicy>(
@@ -1261,7 +1261,7 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose
 /// `orig_size` is rounded up from the size hint in X(0); the buffer is then
 /// destructively appended into by later `bs_create_bin` segments tagged
-/// `private_append` (`erl_bits.c:2007`, `bs_instrs.tab:285`). DREAM's
+/// `private_append` (`erl_bits.c`, `bs_instrs.tab`). DREAM's
 /// `Repr::Binary` is immutable, so the in-place mutation cannot be replicated
 /// at the `Repr` level.
 ///
@@ -1275,8 +1275,8 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
 /// Observable BEAM semantics are unchanged: X(0) becomes an empty binary on
 /// return (apparent size 0, same as C BEAM's `erts_bs_init_writable`).
 ///
-/// OTP source: `erts/emulator/beam/emu/ops.tab:1321` (`bs_init_writable`),
-/// `bs_instrs.tab:285` (emulator body, `erts_bs_init_writable`).
+/// OTP source: `ops.tab` (`bs_init_writable`),
+/// `bs_instrs.tab` (emulator body, `erts_bs_init_writable`).
 pub(crate) fn init_writable<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
 ) -> Result<(), InterpError> {
@@ -1340,7 +1340,7 @@ fn take_register<P: SchedulingPolicy>(
 
 /// Whether a sub-byte source of `bit_len` bits may seed an `append` segment of
 /// the given `unit`. OTP's `erts_bs_append` requires the source bit length to
-/// be a multiple of the unit (erl_bits.c:1297); a unit of 0 or 1 imposes no
+/// be a multiple of the unit (`erl_bits.c`); a unit of 0 or 1 imposes no
 /// constraint (`<<Acc/bitstring, ...>>`). Mirrors the `EnsureAtLeast` /
 /// `put_binary_all` unit checks elsewhere in this module.
 fn bitstring_fits_unit(bit_len: u64, unit: u32) -> bool {
