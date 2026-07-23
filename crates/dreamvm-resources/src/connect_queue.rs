@@ -1,33 +1,35 @@
-//! BEAM-triggered outbound-connect queue (shared lower home for the connect
-//! request/response state).
+//! BEAM-triggered outbound-connect queue, shared between the connect request
+//! and response state.
 //!
-//! DREAM owns its distribution transport OUTSIDE the BEAM `net_kernel`
-//! gen_server, so a BEAM process that wants to DIAL a peer
+//! DREAM owns its distribution transport outside the BEAM `net_kernel`
+//! gen_server, so a BEAM process that wants to dial a peer
 //! (`net_kernel:connect_node/1`, the `gen:call` auto-connect leg) cannot reach
-//! the node coordinator (layer 9) from where it runs. Two layers need to park a
-//! dial here:
+//! the node coordinator from where it runs. Two producers need to park a dial
+//! here:
 //!
-//!   * the BIF surface (`dreamvm-bif-erlang`, layer 6) -- the
-//!     `dreamvm_internal:connect_node/1` BIF trap + the monitor auto-connect hook;
-//!   * the native `net_kernel` host (`dreamvm-host-runtime`, layer 8) -- the
+//!   * the BIF surface (`dreamvm-bif-erlang`), for the
+//!     `dreamvm_internal:connect_node/1` BIF trap plus the monitor auto-connect
+//!     hook;
+//!   * the native `net_kernel` host (`dreamvm-host-runtime`), for the
 //!     `{connect, _, Node}` `'$gen_call'` it serves when the scripted-boot path
 //!     gives it the registered `net_kernel` name.
 //!
-//! Both producers and the daemon serve-loop consumer (`dreamvm-cli`, layer 9)
-//! depend on THIS crate (layer 5), so the queue lives here -- a shared lower
-//! home that neither producer reaches through a new upward dep edge. The daemon
-//! drains it once per serve-loop iteration, dials each peer via
-//! `DreamNode::connect`, and answers any [`ConnectReq::reply`] callback.
+//! Both producers and the daemon serve-loop consumer (`dreamvm-cli`) depend on
+//! this crate, so the queue lives here as a shared lower home that neither
+//! producer reaches through a new upward dependency edge. The daemon drains it
+//! once per serve-loop iteration, dials each peer via `DreamNode::connect`, and
+//! answers any [`ConnectReq::reply`] callback.
 //!
 //! # Why a type-erased reply callback (not a `tokio::oneshot`)
 //!
-//! A `connect_node/1` request must report a `true`/`false` RESULT to its caller;
-//! an auto-connect (the `net_adm:ping` leg) wants none. The result delivery
-//! mechanism differs per producer -- the BIF trap awaits a `tokio::oneshot`, the
-//! native host replies a `'$gen_call'` via the substrate -- so the producer
-//! supplies a `FnOnce(bool)` closure that performs ITS reply. This keeps this
-//! crate `tokio`-free (the deliberate layer-5 discipline -- see `dist_inbox`),
-//! while letting each producer correlate the result however it must.
+//! A `connect_node/1` request must report a `true`/`false` result to its
+//! caller; an auto-connect (the `net_adm:ping` leg) wants none. The result
+//! delivery mechanism differs per producer: the BIF trap awaits a
+//! `tokio::oneshot`, the native host replies a `'$gen_call'` via the substrate.
+//! The producer therefore supplies a `FnOnce(bool)` closure that performs its
+//! reply. This keeps this crate free of a `tokio` dependency (see
+//! [`crate::dist_inbox`] for the same discipline), while letting each producer
+//! correlate the result however it must.
 
 use erly_symbols::NodeName;
 use std::collections::HashSet;
@@ -35,18 +37,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Hard cap on the number of BEAM-triggered connect requests that may sit
-/// undrained in the queue at once (resilience bound, item #203).
+/// undrained in the queue at once.
 ///
-/// This is a *correctness bound*, not a resource quota: it exists so that a
+/// This is a correctness bound, not a resource quota: it exists so that a
 /// process spraying `net_kernel:connect_node/1` (or a storm of remote-name
 /// references driving auto-connects) cannot grow the queue without limit while
 /// the daemon serve loop is between drains. A real cluster never has anywhere
-/// near this many distinct dials pending simultaneously -- OTP nodes number in
-/// the tens-to-hundreds -- so a legitimate workload never touches the cap.
+/// near this many distinct dials pending simultaneously (OTP nodes number in the
+/// tens to hundreds), so a legitimate workload never touches the cap.
 ///
 /// The over-cap policy is defined in [`ConnectState::push`]: a request that
-/// arrives while the queue is full is DROPPED (reject-newest), and the drop is
-/// safe for both request shapes -- see that function's docs.
+/// arrives while the queue is full is dropped (reject-newest), and the drop is
+/// safe for both request shapes. See that function's docs.
 pub const CONNECT_QUEUE_CAP: usize = 1024;
 
 /// A type-erased reply for a BEAM-triggered connect.
@@ -60,9 +62,10 @@ pub type ConnectReply = Box<dyn FnOnce(bool) + Send>;
 /// A pending BEAM-triggered connect request queued for the daemon's serve loop.
 ///
 /// A `connect_node/1` request carries a [`ConnectReply`] the daemon invokes with
-/// the dial outcome. An AUTO-connect request (the implicit connect a `gen:call`
-/// to a remote registered name performs -- the `net_adm:ping` leg) wants no
-/// reply (the monitor/send it rides reports the result), so `reply` is `None`.
+/// the dial outcome. An auto-connect request (the implicit connect a `gen:call`
+/// to a remote registered name performs, the `net_adm:ping` leg) wants no
+/// reply (the monitor or send it rides reports the result), so `reply` is
+/// `None`.
 pub struct ConnectReq {
     /// The peer node name to dial (`name@host`).
     pub node: NodeName,
@@ -106,31 +109,33 @@ impl ConnectState {
     /// No liveness gate here (that belongs at the producer's front door); the daemon
     /// dials each entry and the dial fails gracefully if distribution is not up.
     ///
-    /// # Over-cap policy (resilience bound, item #203)
+    /// # Over-cap policy
     ///
     /// The queue is capped at [`CONNECT_QUEUE_CAP`]. When a request arrives while
-    /// the queue is already at the cap it is DROPPED (reject-newest) and
+    /// the queue is already at the cap it is dropped (reject-newest) and
     /// the state's dropped counter is bumped. Reject-newest is chosen because both
-    /// request shapes degrade gracefully when dropped -- no hang, no wire
-    /// corruption:
+    /// request shapes degrade gracefully when dropped (no hang, no wire
+    /// corruption):
     ///
     /// - A `connect_node/1` request (`reply: Some(_)`) owns the `tokio::oneshot`
     ///   sender inside its reply closure. Dropping the `ConnectReq` drops that
-    ///   closure, which drops the sender, which closes the caller's receiver -- the
-    ///   BIF trap's `rx.await.unwrap_or(false)` then resolves the call to `false`.
-    ///   The caller gets a definitive "could not connect" under overload rather
-    ///   than blocking forever. We deliberately do NOT invoke the reply inline: it
-    ///   must run on the daemon serve-loop thread, not on this producer thread.
-    /// - An auto-connect (`reply: None`) is best-effort. Dropping it means no dial
-    ///   right now, but the caller has already marked the node pending
-    ///   ([`ConnectState::mark_pending`]); left as-is the dedup set would wedge (the
-    ///   daemon never drains it, so it is never cleared, so a future reference
-    ///   never re-queues). So a dropped auto-connect clears its pending mark here,
-    ///   letting the next reference re-trigger the dial once the queue drains.
+    ///   closure, which drops the sender, which closes the caller's receiver, so
+    ///   the BIF trap's `rx.await.unwrap_or(false)` then resolves the call to
+    ///   `false`. The caller gets a definitive "could not connect" under overload
+    ///   rather than blocking forever. The reply is deliberately not invoked
+    ///   inline: it must run on the daemon serve-loop thread, not on this
+    ///   producer thread.
+    /// - An auto-connect (`reply: None`) is best-effort. Dropping it means no
+    ///   dial right now, but the caller has already marked the node pending
+    ///   ([`ConnectState::mark_pending`]); left as-is the dedup set would wedge
+    ///   (the daemon never drains it, so it is never cleared, so a future
+    ///   reference never re-queues). A dropped auto-connect therefore clears its
+    ///   pending mark here, letting the next reference re-trigger the dial once
+    ///   the queue drains.
     ///
-    /// The producer thread never blocks and the reply is never called cross-thread,
-    /// so this cannot deadlock regardless of whether the caller runs under the
-    /// multi-thread daemon or the synchronous no-runtime path.
+    /// The producer thread never blocks and the reply is never called
+    /// cross-thread, so this cannot deadlock regardless of whether the caller
+    /// runs under the multi-thread daemon or the synchronous no-runtime path.
     pub fn push(&self, req: ConnectReq) {
         if let Ok(mut q) = self.queue.lock() {
             if q.len() >= CONNECT_QUEUE_CAP {

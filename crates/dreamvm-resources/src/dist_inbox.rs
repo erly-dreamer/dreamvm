@@ -6,31 +6,30 @@
 //! `&mut ProcessTable` so the dist coordinator can live on its own
 //! thread without holding a `Mutex<Scheduler>`.
 //!
-//! # Layer placement
+//! # Placement
 //!
-//! `dreamvm-resources` (layer 5) is the lowest layer that both the dist
-//! side (layer 8/9) and the scheduler (layer 7) already depend on.
-//! Placing `DistEvent` here lets both sides reach down without creating
-//! an inverted edge. The same placement logic applies as
+//! This crate is the lowest shared home of both the distribution side and the
+//! scheduler. Placing `DistEvent` here lets both sides reach it without creating
+//! an inverted dependency edge. The same placement logic applies as
 //! [`crate::socket_delivery`] and [`crate::async_bif`].
 //!
 //! # Payloads
 //!
 //! - [`DistEvent::Exit`] / [`DistEvent::MonitorPExit`] carry a detached
 //!   [`OffHeapTerm`] for the exit reason rather than `dreamvm-process`'s
-//!   `ExitReason`. That type lives at layer 6; pulling it here would create a
-//!   layer cycle. The scheduler materializes a process-local term and converts
-//!   it to `ExitReason` before writing to `ProcessTable`.
+//!   `ExitReason`, which lives in a higher crate. The scheduler materializes a
+//!   process-local term and converts it to `ExitReason` before writing to
+//!   `ProcessTable`.
 //!
-//! - Pids / refs use the in-VM wrappers [`dreamvm_term::Pid`] /
-//!   [`dreamvm_term::Ref`] -- `erly_symbols` canonical types wrapped per
-//!   ADR 0004. No layer issue: `dreamvm-term` is at layer 4.
+//! - Pids and refs use the in-VM wrappers [`dreamvm_term::Pid`] /
+//!   [`dreamvm_term::Ref`], the canonical `erly_symbols` types wrapped for
+//!   in-VM use.
 //!
 //! - [`DistInboxNodeDownCause`] is a small local enum that mirrors the
-//!   four variants of `dreamvm_distribution::NodeDownCause` (layer 8).
-//!   Depending on that crate directly would introduce an upward edge
-//!   from layer 5 to layer 8. The variants are stable (each maps to an
-//!   OTP `nodedown_reason` atom); they are reproduced here by value.
+//!   four variants of `dreamvm_distribution::NodeDownCause`. Depending on that
+//!   crate directly would introduce an upward edge. The variants are stable
+//!   (each maps to an OTP `nodedown_reason` atom) and are reproduced here by
+//!   value.
 //!
 //! [`DistInboxRouter`] routes targeted events to a scheduler shard. `NodeDown`
 //! keeps its connection snapshot on the primary shard and sends a lightweight
@@ -38,8 +37,7 @@
 //!
 //! # Sans-IO
 //!
-//! This module stays within the layer-5 sans-IO constraint (ADR 0002):
-//! `std::sync::Mutex` and `Arc` only. No tokio, no `.await`.
+//! `std::sync::Mutex` and `Arc` only. No Tokio, no `.await`.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,10 +56,10 @@ use erly_symbols::NodeName;
 /// drain can be the same thread. The inbox therefore remains unbounded but
 /// observed: it records a high-water gauge and counts every push that lands at
 /// or over this depth, so an operator (or a future flow-control gate) can see
-/// the backlog. A true hard bound belongs upstream as inbound TCP flow control --
-/// the dist frame reader stops reading (closing the peer's send window) when
-/// [`DistInboxReceiver::depth`] is over the cap -- which is a distribution-layer
-/// change beyond this event-inbox seam.
+/// the backlog. A true hard bound belongs upstream as inbound TCP flow control,
+/// where the dist frame reader stops reading (closing the peer's send window)
+/// when [`DistInboxReceiver::depth`] is over the cap; that is a
+/// distribution-layer change beyond this event-inbox seam.
 pub const DIST_INBOX_SOFT_CAP: usize = 8192;
 
 /// Shared inner storage plus the resilience depth metrics.
@@ -108,22 +106,22 @@ pub enum DistMonitorRecipient {
     ChannelAlias,
 }
 
-/// The cause of a remote node going down, at layer-5 resolution.
+/// The cause of a remote node going down, at this crate's resolution.
 ///
-/// Mirrors `dreamvm_distribution::NodeDownCause` (layer 8) without
-/// depending on it. Two distinct atoms hang off each variant:
+/// Mirrors `dreamvm_distribution::NodeDownCause` without depending on it. Two
+/// distinct atoms hang off each variant:
 ///
 /// - The **local link/monitor exit reason** ([`exit_reason_atom`]),
 ///   delivered as `{'EXIT', Pid, Reason}` / `{'DOWN', ..., Reason}`
 ///   to processes linked to / monitoring a pid on the dead peer.
 ///   OTP `erts_do_net_exits` uses `net_tick_timeout` for a tick
-///   timeout and `noconnection` for *every other* cause -- including
-///   a forced `disconnect`. This atom does NOT distinguish an
+///   timeout and `noconnection` for every other cause, including
+///   a forced `disconnect`. This atom does not distinguish an
 ///   explicit disconnect from a passive drop.
 ///
 /// - The **`monitor_nodes` `nodedown_reason` info-field**
 ///   ([`nodedown_reason_atom`]), delivered inside `{nodedown, Node,
-///   Info}` to subscribers who asked for it. Here OTP DOES
+///   Info}` to subscribers who asked for it. Here OTP does
 ///   distinguish: `disconnect` for an operator-forced
 ///   `erlang:disconnect_node/1`, `connection_closed` for a passive
 ///   drop, `net_tick_timeout` / `send_net_tick_failed` for the tick
@@ -137,11 +135,10 @@ pub enum DistMonitorRecipient {
 /// | `SendNetTickFailed`| `noconnection`     | `send_net_tick_failed`|
 /// | `BadFrame`         | `noconnection`     | `connection_closed`  |
 ///
-/// OTP citation: `lib/kernel/src/net_kernel.erl`
-/// `m:net_kernel#nodedown_reasons` (`disconnect` = "forced from the
-/// current node", `connection_closed` = passive close) and
-/// `disconnect_ctrlr` (`exit(Ctrlr, disconnect)`);
-/// `erts/emulator/beam/dist.c` `erts_do_net_exits`.
+/// OTP references: the `net_kernel` `nodedown_reasons` documentation
+/// (`disconnect` for forced close, `connection_closed` for a passive close)
+/// and `disconnect_ctrlr` (`exit(Ctrlr, disconnect)`), plus the
+/// `erts_do_net_exits` link/monitor exit handling.
 ///
 /// [`exit_reason_atom`]: Self::exit_reason_atom
 /// [`nodedown_reason_atom`]: Self::nodedown_reason_atom
@@ -203,12 +200,13 @@ impl DistInboxNodeDownCause {
 
 /// An inbound event queued by the dist coordinator for the scheduler to apply.
 ///
-/// ETF -> DREAM term conversion and `strip_creation` normalization happen
+/// ETF to DREAM term conversion and `strip_creation` normalization happen
 /// on the dist side before push; the scheduler receives ready-to-apply values.
 ///
 /// Term payloads are detached before enqueue and materialized by the receiving
-/// scheduler. Exit reasons are then converted to process-layer `ExitReason`.
-/// This keeps `DistEvent` at layer 5, free of any layer-6 dependency.
+/// scheduler. Exit reasons are then converted to the process layer's
+/// `ExitReason`, keeping `DistEvent` free of any dependency on that higher
+/// crate.
 #[derive(Debug, Clone)]
 pub enum DistEvent {
     /// A message sent to a local process from a remote peer.
@@ -217,17 +215,17 @@ pub enum DistEvent {
     /// `DOP_SEND_SENDER_TT` (the token-carrying variants). The apply
     /// path (`apply_events_to_table`) attaches it to the message envelope
     /// via `deliver_external_with_token` so the receiver can install it
-    /// on `remove_message` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism.
+    /// on `remove_message`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism.
     ///
     /// Carried as a detached DREAM term (a 5-tuple `{Flags, Label, Serial,
-    /// Sender, LastCnt}`) rather than the layer-6 `SeqTraceToken` type
-    /// to avoid an upward layer dependency. The apply path at layer 6+
-    /// converts it via `SeqTraceToken::try_from_term`. This mirrors the
-    /// pattern for exit reasons in [`DistEvent::Exit`].
+    /// Sender, LastCnt}`) rather than the process layer's `SeqTraceToken`
+    /// type to avoid an upward dependency. The apply path converts it via
+    /// `SeqTraceToken::try_from_term`. This mirrors the pattern for exit
+    /// reasons in [`DistEvent::Exit`].
     ///
-    /// OTP reference: `dist.c` case `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`
-    /// at decode time: `token = tuple[4]` then passed to
-    /// `erts_queue_dist_message` as the `token` arg.
+    /// OTP reference: the `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` decode path
+    /// reads `token = tuple[4]` and passes it to `erts_queue_dist_message` as
+    /// the `token` argument.
     Send {
         /// The local destination pid.
         to: ErlPid,
@@ -244,14 +242,14 @@ pub enum DistEvent {
     ///
     /// `trace_token` is `Some` when the wire opcode was `DOP_EXIT_TT` (op 13)
     /// or `DOP_EXIT2_TT` (op 18). Carried as a detached DREAM term (a 5-tuple
-    /// `{Flags, Label, Serial, Sender, LastCnt}`) for the same layer-separation
+    /// `{Flags, Label, Serial, Sender, LastCnt}`) for the same separation
     /// reason as [`DistEvent::Send::trace_token`].
     ///
-    /// OTP reference: `dist.c` case `DOP_EXIT_TT` (op 13): `token = tuple[4]`,
-    /// `reason = tuple[5]` (5-tuple `{13, From, To, Token, Reason}`).
-    /// The token is installed on the receiving process when the exit signal
-    /// is converted to a `{'EXIT', From, Reason}` message (trap_exit processes
-    /// only) -- matching `erl_proc_sig_queue.c:4742-4754`.
+    /// OTP reference: the `DOP_EXIT_TT` (op 13) decode reads `token = tuple[4]`
+    /// and `reason = tuple[5]` (5-tuple `{13, From, To, Token, Reason}`). The
+    /// token is installed on the receiving process when the exit signal is
+    /// converted to a `{'EXIT', From, Reason}` message (trap_exit processes
+    /// only), matching the `ERL_MESSAGE_TOKEN` install path.
     Exit {
         /// The local target pid.
         to: ErlPid,
@@ -289,8 +287,8 @@ pub enum DistEvent {
     /// `Signal::UnlinkAck`, which removes `from` from its `links` set iff the
     /// `id` matches the pending `links_unlinking` entry.
     ///
-    /// OTP reference: `dist.c` case `DOP_UNLINK_ID_ACK`; the initiator-side
-    /// removal is `erl_proc_sig_queue.c:6752`.
+    /// OTP reference: the `DOP_UNLINK_ID_ACK` decode path; the initiator-side
+    /// removal runs in the unlink-ack signal handling.
     UnlinkAck {
         /// The local pid that initiated the unlink (receives the ack).
         to: ErlPid,
@@ -338,17 +336,17 @@ pub enum DistEvent {
     /// Carries the registered name as a raw string so the scheduler can look
     /// it up in its `AtomTable` + `ProcessTable` without requiring a
     /// pre-interned `AtomIndex`. The scheduler resolves the name, finds the
-    /// local pid, and delivers the message -- matching OTP's
-    /// `erts_whereis_process` path in `dist.c case DOP_REG_SEND`.
+    /// local pid, and delivers the message, matching OTP's
+    /// `erts_whereis_process` path in the `DOP_REG_SEND` handler.
     ///
     /// `trace_token` is `Some` when the sender used `DOP_REG_SEND_TT` (op 16,
     /// the token-carrying variant). The apply path attaches it to the message
-    /// envelope via `deliver_external_with_token` -- matching OTP's
-    /// `erts_queue_dist_message(..., token, ...)` call in
-    /// `dist.c case DOP_REG_SEND_TT`: `token = tuple[5]`.
+    /// envelope via `deliver_external_with_token`, matching OTP's
+    /// `erts_queue_dist_message(..., token, ...)` call in the `DOP_REG_SEND_TT`
+    /// handler: `token = tuple[5]`.
     ///
     /// Carried as a detached DREAM term (a 5-tuple `{Flags, Label, Serial,
-    /// Sender, LastCnt}`) for the same layer-separation reason as
+    /// Sender, LastCnt}`) for the same separation reason as
     /// [`DistEvent::Send::trace_token`].
     ///
     /// A name that does not resolve to a live process is silently dropped per
@@ -361,8 +359,8 @@ pub enum DistEvent {
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
         ///
         /// `Some` when the wire opcode was `DOP_REG_SEND_TT` (op 16); `None`
-        /// for plain `DOP_REG_SEND` (op 6). OTP reference: `dist.c` case
-        /// `DOP_REG_SEND_TT`: `token = tuple[5]`, then passed to
+        /// for plain `DOP_REG_SEND` (op 6). OTP reference: the `DOP_REG_SEND_TT`
+        /// handler reads `token = tuple[5]`, then passes it to
         /// `erts_queue_dist_message`.
         trace_token: Option<OffHeapTerm>,
     },
@@ -374,21 +372,21 @@ pub enum DistEvent {
         ///
         /// OTP's `monitor_nodes` MAP subscribers receive a `connection_id`
         /// key in the nodeup Info map (`#{connection_id => CId, ...}`); the
-        /// emulator sources it from `dep->connection_id`
-        /// (`dist.c::send_nodes_mon_msgs`). DREAM threads the node
+        /// emulator sources it from `dep->connection_id` via
+        /// `send_nodes_mon_msgs`. DREAM threads the node
         /// coordinator's per-peer `connection_id` through here so the
         /// scheduler drain can populate that key. `None` maps to OTP's
-        /// `am_undefined` (the emulator uses `~0` -> `undefined` when no
+        /// `am_undefined` (the emulator uses `~0` mapped to `undefined` when no
         /// connection id is available), which keeps the test producers and
         /// host-runtime synthetic events honest.
         connection_id: Option<u64>,
         /// Whether the peer connected as a HIDDEN node (did not negotiate
         /// `DFLAG_PUBLISHED`). Drives the `monitor_nodes` per-subscription
-        /// `node_type` filter + the reported `node_type` Info value: a
+        /// `node_type` filter and the reported `node_type` Info value: a
         /// `visible`-only subscriber must not see a hidden node's nodeup, and
         /// an `all` subscriber's Info reports `hidden` for it. OTP source:
-        /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the `type` arg is
-        /// `am_visible` / `am_hidden` per the peer's dist entry).
+        /// `send_nodes_mon_msgs`, where the `type` argument is `am_visible` or
+        /// `am_hidden` per the peer's dist entry.
         is_hidden: bool,
     },
 
@@ -413,8 +411,8 @@ pub enum DistEvent {
     /// event is silently dropped (matching OTP's `erts_proc_sig_send_group_leader`
     /// which enqueues the signal and discards it when the target process is gone).
     ///
-    /// OTP citation: `dist.c:2871-2882` (`DOP_GROUP_LEADER` handler --
-    /// `from = tuple[2]` is the leader, `to = tuple[3]` is the member).
+    /// OTP reference: the `DOP_GROUP_LEADER` handler, where `from = tuple[2]`
+    /// is the leader and `to = tuple[3]` is the member.
     SetGroupLeader {
         /// The local process whose group leader is being updated.
         to: ErlPid,
@@ -431,8 +429,7 @@ pub enum DistEvent {
     /// either delivers `Signal::Monitor` to the found pid or synthesises a
     /// `noproc` reply.
     ///
-    /// OTP citation: `dist.c:2340-2412` (`DOP_MONITOR_P` handler, the
-    /// `is_atom(watched)` branch).
+    /// OTP reference: the `DOP_MONITOR_P` handler, `is_atom(watched)` branch.
     MonitorPName {
         /// The registered name to resolve (atom string).
         name: String,
@@ -443,23 +440,24 @@ pub enum DistEvent {
     },
 
     /// An exit signal targeting a *registered name* on the local node, carried
-    /// over `DOP_ALTACT_SIG_SEND` (opcode 37) with the `EXIT` + `NAME` flag bits
-    /// (OTP 28+, `DFLAG_ALTACT_SIG`).
+    /// over `DOP_ALTACT_SIG_SEND` (opcode 37) with the `EXIT` and `NAME` flag
+    /// bits (OTP 28+, `DFLAG_ALTACT_SIG`).
     ///
     /// `collect_dist_events` cannot resolve the name because it has no access to
     /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
     /// and, if it names a live local pid, pushes a direct (`exit/2`-style, not
     /// link-propagated) `Signal::Exit`.  If the name does not resolve to a live
-    /// local pid the signal is silently dropped -- matching OTP, which resolves
+    /// local pid the signal is silently dropped, matching OTP, which resolves
     /// the name with `erts_whereis_name_to_id` and drops the message when the
     /// result is not an internal pid (no noproc reply for an ALTACT name exit).
     ///
     /// `reason` is detached after conversion from ETF at collect time;
     /// the scheduler converts it to `ExitReason` before applying.
     ///
-    /// OTP citation: `dist.c:2654-2683` (`DOP_ALTACT_SIG_SEND`,
-    /// `ERTS_DOP_ALTACT_SIG_FLG_NAME` -> `erts_whereis_name_to_id`, then the
-    /// `ERTS_DOP_ALTACT_SIG_FLG_EXIT` branch -> `erts_proc_sig_send_dist_exit`).
+    /// OTP reference: the `DOP_ALTACT_SIG_SEND` handler,
+    /// `ERTS_DOP_ALTACT_SIG_FLG_NAME` routes to `erts_whereis_name_to_id`, then
+    /// the `ERTS_DOP_ALTACT_SIG_FLG_EXIT` branch routes to
+    /// `erts_proc_sig_send_dist_exit`.
     RegExit {
         /// The registered name to resolve (atom string).
         name: String,
@@ -476,15 +474,16 @@ pub enum DistEvent {
     /// `collect_dist_events` carries the alias `ErlRef` through; the scheduler
     /// drain resolves it in `ProcessTable::alias_table` to the owning pid and
     /// pushes a direct (not link-propagated) `Signal::Exit`.  A deregistered /
-    /// unaliased ref is a no-op, matching OTP -- which passes the ref to
+    /// unaliased ref is a no-op, matching OTP, which passes the ref to
     /// `erts_proc_sig_send_dist_exit` and resolves the owner at delivery time.
     ///
     /// `reason` is detached after conversion from ETF at collect time;
     /// the scheduler converts it to `ExitReason` before applying.
     ///
-    /// OTP citation: `dist.c:2649-2683` (`DOP_ALTACT_SIG_SEND`,
-    /// `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` keeps `to` a ref; the `EXIT` branch ->
-    /// `erts_proc_sig_send_dist_exit`, which resolves the alias owner).
+    /// OTP reference: the `DOP_ALTACT_SIG_SEND` handler,
+    /// `ERTS_DOP_ALTACT_SIG_FLG_ALIAS` keeps `to` a ref; the `EXIT` branch
+    /// routes to `erts_proc_sig_send_dist_exit`, which resolves the alias
+    /// owner.
     AliasExit {
         /// The process alias reference on the local node.
         alias: ErlRef,
@@ -495,9 +494,9 @@ pub enum DistEvent {
         /// EEP-76 wire priority flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`), carried
         /// verbatim from the inbound `DOP_ALTACT_SIG_SEND` exit. The drain
         /// honours it only when the resolved alias is itself an active priority
-        /// alias -- OTP's receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate
-        /// (`erl_proc_sig_queue.c:4670`), the exit-signal analogue of the
-        /// [`DistEvent::AliasSend`] `priority` field.
+        /// alias (OTP's receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate),
+        /// the exit-signal analogue of the [`DistEvent::AliasSend`] `priority`
+        /// field.
         priority: bool,
     },
 
@@ -507,11 +506,11 @@ pub enum DistEvent {
     /// `collect_dist_events` cannot resolve the name because it has no access to
     /// `ProcessTable`.  The scheduler drain resolves `name` via `whereis_name`
     /// and, if it names a live local pid, removes the matching `monitors_in`
-    /// entry (keyed by `ref`) on that process -- the same removal the pid-target
+    /// entry (keyed by `ref`) on that process, the same removal the pid-target
     /// [`DistEvent::DemonitorP`] performs.  An unresolved name is a no-op.
     ///
-    /// OTP citation: `dist.c:2440-2456` (`DOP_DEMONITOR_P`, the `is_atom(watched)`
-    /// branch -- looks up the name-keyed monitor by ref and deletes it).
+    /// OTP reference: the `DOP_DEMONITOR_P` handler, `is_atom(watched)` branch,
+    /// which looks up the name-keyed monitor by ref and deletes it.
     DemonitorPName {
         /// The registered name to resolve (atom string).
         name: String,
@@ -526,11 +525,11 @@ pub enum DistEvent {
     /// `ProcessTable::alias_table` by `erlang:alias/1` or `erlang:monitor/3`
     /// with the `{alias, ...}` option (OTP 24+).  At apply time the ref is
     /// resolved to the owning pid and the message is delivered.  If no alias
-    /// entry is found (alias was demonitored / unaliased) the message is
+    /// entry is found (alias was demonitored or unaliased) the message is
     /// silently dropped, matching OTP `erts_proc_sig_send_alias_msg` behaviour.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:2555-2576` (receive handler).
-    /// Wire shape (op 33): `{33, FromPid, AliasRef}` + payload.
+    /// OTP reference: the `DOP_ALIAS_SEND` receive handler.
+    /// Wire shape (op 33): `{33, FromPid, AliasRef}` plus payload.
     AliasSend {
         /// The process alias reference on the local node.
         alias: ErlRef,
@@ -540,10 +539,10 @@ pub enum DistEvent {
         /// `DOP_ALTACT_SIG_SEND` (op 37) with the `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
         /// bit set. The apply site delivers it as a priority message only when
         /// the resolved alias is also an active priority alias
-        /// (`erlang:alias([priority])`) -- matching OTP's receiver-side gate
-        /// `prio & (flags & ERTS_ML_FLG_PRIO_ALIAS)` in
-        /// `erl_proc_sig_queue.c`. Always `false` for the legacy `DOP_ALIAS_SEND`
-        /// (op 33/34), which has no priority form on the wire.
+        /// (`erlang:alias([priority])`), matching OTP's receiver-side gate
+        /// `prio & (flags & ERTS_ML_FLG_PRIO_ALIAS)` in `erl_proc_sig_queue`.
+        /// Always `false` for the legacy `DOP_ALIAS_SEND` (op 33/34), which has
+        /// no priority form on the wire.
         priority: bool,
     },
 
@@ -554,7 +553,7 @@ pub enum DistEvent {
     /// which spawns the process and parks a `DOP_SPAWN_REPLY` in
     /// `ApplyOutcome::replies`.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c` `DOP_SPAWN_REQUEST` receive path.
+    /// OTP reference: the `DOP_SPAWN_REQUEST` receive path.
     SpawnRequest {
         /// Correlation reference to include in the reply.
         request_id: ErlRef,
@@ -572,16 +571,16 @@ pub enum DistEvent {
         args: OffHeapTerm,
         /// Whether a link should be established (from the Opts list).
         ///
-        /// OTP: `SpawnOption::Link` -> `SPO_LINK`; the reply sets
-        /// `ERTS_DIST_SPAWN_FLAG_LINK` (`dist.h:185`, bit 0).
+        /// OTP: `SpawnOption::Link` maps to `SPO_LINK`; the reply sets
+        /// `ERTS_DIST_SPAWN_FLAG_LINK` (bit 0).
         link: bool,
         /// Whether a monitor (remote requester watching the new local child)
         /// should be established (from the Opts list).
         ///
-        /// OTP: `SpawnOption::Monitor` -> `SPO_MONITOR`;
+        /// OTP: `SpawnOption::Monitor` maps to `SPO_MONITOR`;
         /// `erl_create_process` creates an `ERTS_MON_TYPE_DIST_PROC` monitor
-        /// keyed on the spawn ref (`erl_process.c:13071`) and the reply sets
-        /// `ERTS_DIST_SPAWN_FLAG_MONITOR` (`dist.h:186`, bit 1).
+        /// keyed on the spawn ref and the reply sets
+        /// `ERTS_DIST_SPAWN_FLAG_MONITOR` (bit 1).
         monitor: bool,
     },
 
@@ -591,7 +590,7 @@ pub enum DistEvent {
     /// Reason}` to the waiting local process. Produced by
     /// `collect_dist_events`; consumed by `apply_events_to_table`.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c` `DOP_SPAWN_REPLY` receive path.
+    /// OTP reference: the `DOP_SPAWN_REPLY` receive path.
     SpawnReply {
         /// The local process that is waiting for the reply.
         to: ErlPid,
@@ -612,9 +611,9 @@ pub enum DistEvent {
         /// The initiator uses this to install the local origin monitor
         /// (`monitors_out[spawn_ref] = child`) that the reverse
         /// `DOP_MONITOR_P_EXIT` Down is gated on. OTP creates this monitor
-        /// optimistically at `dist_spawn_request` time (`dist.c:6107`,
-        /// `am_pending`) and the spawn_reply confirms/points it at the child;
-        /// DREAM installs it on the confirming reply. Bit 1 per `dist.h:186`.
+        /// optimistically at `dist_spawn_request` time (as `am_pending`) and the
+        /// spawn_reply confirms or points it at the child; DREAM installs it on
+        /// the confirming reply. Bit 1 of the spawn flags.
         monitor: bool,
     },
 
@@ -648,14 +647,13 @@ pub enum DistEvent {
     /// peer's outbound queue over `erlang:system_info(dist_buf_busy_limit)`
     /// (`+zdbbl`). The scheduler's `apply_dist_events` delivers `{monitor,
     /// SusPid, busy_dist_port, DistPort}` to the `system_monitor` process when
-    /// the `busy_dist_port` flag is set -- mirroring the `busy_port` (local port)
+    /// the `busy_dist_port` flag is set, mirroring the `busy_port` (local port)
     /// drain that fires from `PortTable::take_busy_suspends`.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:3746` / `:3771`
-    /// (`monitor_busy_dist_port(ctx->c_p, cid)` on the busy up-crossing), and
-    /// `erl_trace.c:1942-1948` (`monitor_generic(p, am_busy_dist_port, spec)` ->
-    /// `TUPLE4(am_monitor, p->common.id, am_busy_dist_port, cid)`), where `cid`
-    /// is the distribution controller port (`DistPort`).
+    /// OTP reference: `monitor_busy_dist_port(ctx->c_p, cid)` on the busy
+    /// up-crossing, and `monitor_generic(p, am_busy_dist_port, spec)` which
+    /// builds `TUPLE4(am_monitor, p->common.id, am_busy_dist_port, cid)`, where
+    /// `cid` is the distribution controller port (`DistPort`).
     BusyDistPort {
         /// The local process that crossed the busy limit (`ctx->c_p`).
         sus_pid: ErlPid,
@@ -685,8 +683,8 @@ pub enum DistEvent {
     /// send) fires the monitor but must NOT park a sender that nothing would ever
     /// resume.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:3746`, where `erts_suspend`
-    /// suspends the sending process on the busy up-crossing.
+    /// OTP reference: `erts_suspend` suspends the sending process on the busy
+    /// up-crossing.
     SuspendDistSender {
         /// The local process to suspend (`ctx->c_p`).
         sus_pid: ErlPid,
@@ -703,9 +701,8 @@ pub enum DistEvent {
     /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
     /// which returns EVERY sender parked on that port to the run queue at once.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:4718-4720`, where `qsize <
-    /// erts_dist_buf_busy_limit/2` triggers
-    /// `erts_resume_processes(get_suspended_on_de(dep))`.
+    /// OTP reference: when `qsize < erts_dist_buf_busy_limit/2` the emulator
+    /// calls `erts_resume_processes(get_suspended_on_de(dep))`.
     ResumeDistSenders {
         /// The peer's distribution controller port whose parked senders resume.
         dist_port: ErlPort,
@@ -724,8 +721,8 @@ pub enum DistEvent {
         cause: DistInboxNodeDownCause,
         /// Whether the peer was a HIDDEN node (did not negotiate
         /// `DFLAG_PUBLISHED`). Drives the `monitor_nodes` per-subscription
-        /// `node_type` filter + reported `node_type` Info on nodedown, mirroring
-        /// the `NodeUp` field. OTP source: `dist.c::send_nodes_mon_msgs`.
+        /// `node_type` filter and reported `node_type` Info on nodedown,
+        /// mirroring the `NodeUp` field. OTP source: `send_nodes_mon_msgs`.
         is_hidden: bool,
         /// Whether node observers should receive an externally visible
         /// nodedown notification. Physical connection replacement uses
@@ -786,9 +783,9 @@ impl DistEvent {
 
 /// The pid-or-registered-name object carried by a distributed process monitor.
 ///
-/// Kept in the layer-5 inbox rather than using the wire crate's
-/// `MonitorTarget`, so scheduler delivery does not introduce an upward
-/// dependency on `dreamvm-distribution`.
+/// Kept in this inbox rather than using the wire crate's `MonitorTarget`, so
+/// scheduler delivery does not introduce an upward dependency on
+/// `dreamvm-distribution`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistMonitorObject {
     /// A process monitor placed directly on a pid.

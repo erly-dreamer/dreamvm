@@ -1,49 +1,106 @@
-//! Native resource lifecycles and VM-owned coordination primitives.
+//! Wrap Rust values as opaque handles that BEAM terms carry by reference, plus
+//! the queues, registries, and policy stores DREAM's runtime layers share.
 //!
-//! # What this crate is
-//!
-//! [`Resource<T>`](Resource) lets Rust values enter the BEAM term universe as
-//! opaque, reference-counted handles. The crate also provides sans-I/O queues,
-//! registries, counters, and policy stores shared by higher runtime layers.
-//!
-//! # Design
-//!
-//! BEAM resources are opaque handles allocated by native code and carried by
-//! terms. [`Resource<T>`](Resource) keeps the typed value in a system-allocated
-//! `Arc`; [`ResourceRef`] is the type-erased handle stored by `dreamvm-term`.
-//! Explicit close drops the value immediately, while natural collection drops
+//! [`Resource<T>`] is the typed, reference-counted handle around any
+//! `Send + Sync + 'static` value. [`ResourceRef`] (defined in `dreamvm-term` and
+//! re-exported here) is the type-erased handle a BEAM term actually stores.
+//! Explicit close drops the wrapped value immediately; natural collection drops
 //! it when the last typed or erased handle disappears.
 //!
-//! Explicit close releases scarce handles without waiting for GC. Remaining
-//! typed and erased clones observe a closed tombstone; typed access through
-//! [`Resource::with_value`] returns [`ResourceError::AlreadyClosed`].
+//! Most application authors do not use this crate directly. The resource and
+//! owner-tracking types are consumed by the embedding facade (`dreamvm-native`)
+//! and by BIF, scheduler, and distribution crates. This crate is for runtime
+//! integrations that also own the scheduler drive loop and process table. The
+//! remaining modules are sans-I/O coordination state shared by those layers.
 //!
-//! Linked compatibility resources use a separate, workspace-internal
-//! [`NativeResourceArc`] allocation. It provides stable borrowed access and
-//! destroys its value only after the final typed or erased owner; it never
-//! inherits `Resource<T>`'s explicit-close or tombstone behavior.
+//! # Example
 //!
-//! [`NifResource`] adds registered, host-process-wide per-type live counts.
-//! [`Resource::new`] is the ordinary constructor for a registered resource.
-//! [`OnOwnerDown`] is a separate opt-in lifecycle callback fired by the
-//! scheduler through [`ResourceOwner`]. The capability binds a pid to its VM
-//! registry and holds that registry weakly, so tracking never pins a resource
-//! against collection or retains its VM. Closing a resource or dropping its
-//! last handle removes the owner registration immediately.
+//! A registered resource participates in the host-process-wide
+//! `dreamvm:resource_info` live counts. `#[resource]` (in `dreamvm-nif-derive`)
+//! generates the trait impl and the type registration; the shape below is what
+//! it expands to.
 //!
-//! # Sans-IO
+//! ```no_run
+//! use std::sync::atomic::AtomicUsize;
 //!
-//! No direct I/O. Producers and consumers above this layer use its typed stores
-//! and queues. The workspace-internal native-trap seam may launch
-//! caller-supplied work on an entered Tokio runtime, while drivers,
-//! operation-specific results, and process heaps remain in their owning crates.
-//! `blocking_pool` bounds Tokio admission per VM and owns the bounded standard
-//! fallback used when no Tokio runtime exists. Cross-thread term payloads must
-//! stay detached until they reach the owning scheduler.
+//! use dreamvm_resources::{NifResource, Resource};
 //!
-//! # Scope doc
+//! struct Cursor { bytes: Vec<u8> }
 //!
-//! `docs/crates/dreamvm-resources.md`.
+//! static CURSOR_COUNT: AtomicUsize = AtomicUsize::new(0);
+//!
+//! impl NifResource for Cursor {
+//!     const RESOURCE_NAME: &'static str = "cursor";
+//!     fn live_count() -> &'static AtomicUsize { &CURSOR_COUNT }
+//! }
+//!
+//! let cursor = Resource::new(Cursor { bytes: vec![0, 1, 2] });
+//! assert!(!cursor.is_closed());
+//!
+//! // Borrow the wrapped value under the resource's internal lock.
+//! let len = cursor.with_value(|c| c.bytes.len()).expect("resource is live");
+//! assert_eq!(len, 3);
+//!
+//! // Produce the type-erased handle a BEAM term carries.
+//! let _handle = cursor.as_resource_ref();
+//!
+//! // Release the wrapped value now instead of waiting for GC. Surviving
+//! // handles observe ResourceError::AlreadyClosed.
+//! cursor.close();
+//! ```
+//!
+//! # Background: what a BEAM resource is
+//!
+//! In OTP, an Erlang NIF resource is an opaque allocation owned by native code
+//! that BEAM code holds by reference inside a term. The process-heap garbage
+//! collector traces the reference but not the allocation's contents; when the
+//! last term referring to it is collected, the native destructor runs. DREAM
+//! follows the same boundary: [`Resource<T>`] keeps the typed value in a
+//! reference-counted allocation on the system heap, and [`ResourceRef`] is what
+//! a process-heap term owns. This keeps resource lifetime independent of moving
+//! process arenas while still letting BEAM collection determine the natural
+//! lifetime of a handle.
+//!
+//! # Main entry points
+//!
+//! - [`Resource<T>`]: typed, cloneable handle with explicit close and borrowed
+//!   access.
+//! - [`ResourceRef`]: type-erased handle stored in a BEAM term.
+//! - [`NifResource`] and [`OnOwnerDown`]: traits a resource type opts into for
+//!   live counting and owner-exit cleanup.
+//! - [`ResourceOwner`]: VM-scoped process identity captured for owner-tracked
+//!   resources.
+//! - [`ResourceError`]: typed failures for closed, mismatched, or poisoned
+//!   access.
+//!
+//! The remaining modules ([`blocking_pool`], [`dist_inbox`], [`cross_sched`],
+//! [`socket_delivery`], [`runtime_metrics`], [`vm_settings`], and siblings) are
+//! sans-I/O stores and queues whose producers and consumers live in different
+//! higher-level crates.
+//!
+//! # Related crates
+//!
+//! [`ResourceRef`] and the erased resource contract live in `dreamvm-term`; this
+//! crate implements and re-exports them. The `#[resource]` derive lives in
+//! `dreamvm-nif-derive`. The embedding facade in `dreamvm-native` is what most
+//! applications depend on instead of this crate directly.
+//!
+//! # Runtime stance and limitations
+//!
+//! Sans-I/O: no sockets, files, scheduling, or `.await`. The crate holds
+//! `Mutex`, `Arc`, atomics, and bounded channels only. A workspace-internal
+//! native-trap seam may launch a caller-supplied future or blocking closure on
+//! an entered Tokio runtime, and [`blocking_pool`] bounds that admission per VM
+//! with a bounded standard-worker fallback when no runtime is entered; all
+//! drivers, operation-specific results, and process heaps stay in their owning
+//! crates.
+//!
+//! Feature flags:
+//!
+//! - `fault-inject`: test-only race-window hooks, off by default.
+//! - `alias-trace`: targeted alias-reply timeline capture, off by default.
+//!
+//! Both compile away from production hot paths when disabled.
 
 pub mod alias_trace;
 pub mod async_bif;

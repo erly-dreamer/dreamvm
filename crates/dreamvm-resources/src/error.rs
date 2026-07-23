@@ -1,4 +1,4 @@
-//! `ResourceError` -- error type for resource operations.
+//! The error type for resource operations.
 
 use std::fmt;
 

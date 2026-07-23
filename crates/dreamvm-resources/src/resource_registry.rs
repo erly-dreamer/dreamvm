@@ -2,8 +2,8 @@
 //!
 //! Maps an owning process's [`Pid`] to the [`OnOwnerDown`](crate::OnOwnerDown)
 //! resources it created, so the scheduler can fire each resource's owner-down
-//! hook when that process exits -- the generic analog of
-//! `close_owned_sockets_for_owner` (which special-cases sockets).
+//! hook when that process exits. This is the generic analog of
+//! `close_owned_sockets_for_owner`, which special-cases sockets.
 //!
 //! ## Weak, not strong
 //!
@@ -22,7 +22,7 @@
 //! The registry reference is weak, so the capability cannot keep a stopped VM
 //! alive. Process exit revokes the capability under the registration lock.
 //!
-//! Sans-IO: `Mutex`, `HashMap`, `Weak` only -- no async, no tokio.
+//! Sans-IO: `Mutex`, `HashMap`, and `Weak` only. No async, no Tokio.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

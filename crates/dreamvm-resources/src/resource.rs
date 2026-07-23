@@ -1,4 +1,4 @@
-//! `Resource<T>` -- the typed, reference-counted resource wrapper.
+//! The typed, reference-counted resource wrapper.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -194,9 +194,9 @@ fn drop_caught<T: Send + 'static>(taken: Option<T>) {
 ///   close, all clones observe `ResourceError::AlreadyClosed`.
 ///
 /// The inner value lives on the system heap and is not traced by the VM's
-/// process-heap GC. Its `Drop`
-/// runs when the last `Arc` reference is dropped -- either at explicit-close
-/// time or when the last `ResourceRef` is collected by the GC.
+/// process-heap GC. Its `Drop` runs when the last `Arc` reference is dropped,
+/// either at explicit-close time or when the last `ResourceRef` is collected by
+/// the GC.
 pub struct Resource<T: ResourceState> {
     inner: Arc<ResourceInner<T>>,
 }

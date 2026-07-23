@@ -10,9 +10,9 @@
 //! add/delete protocol.
 //!
 //! The mechanism is shape-agnostic (a destination plus a term delivered
-//! verbatim), and `prim_tty`'s select watcher (`dreamvm-bif-erlang::
-//! prim_tty::arm_select_watcher`) rides the same channel for its
-//! `{select, TTY, Ref, ready_input}` notifications -- the `enif_select`
+//! verbatim), and `prim_tty`'s select watcher
+//! (`dreamvm-bif-erlang::prim_tty::arm_select_watcher`) rides the same channel
+//! for its `{select, TTY, Ref, ready_input}` notifications, the `enif_select`
 //! equivalent.
 //!
 //! # Ownership and routing
@@ -28,29 +28,27 @@
 //! installation. Off-slot callers use a per-thread fallback so isolated tests
 //! do not share message state.
 //!
-//! # Why it lives here (layer placement)
+//! # Placement
 //!
-//! The producer is a tokio task spawned inside `dreamvm-bif-inet` (layer 6)
-//! when `prim_inet:async_accept/2` is called. The consumer is the scheduler
-//! (`dreamvm-sched`, layer 7). Both sides already depend on
-//! `dreamvm-resources` (layer 5); placing this module here avoids any
-//! inverted edge, matching the same rationale as [`crate::socket_delivery`]
-//! and [`crate::dist_inbox`].
+//! The producer is a tokio task spawned inside `dreamvm-bif-inet` when
+//! `prim_inet:async_accept/2` is called. The consumer is the scheduler
+//! (`dreamvm-sched`). Both sides already depend on this crate; placing this
+//! module here avoids any inverted edge, matching the same rationale as
+//! [`crate::socket_delivery`] and [`crate::dist_inbox`].
 //!
 //! # Sans-IO
 //!
-//! No async, no I/O. Only `std::sync::Mutex` and `Arc`. Per ADR 0002 the
-//! layer-5 crates are foundation tier.
+//! No async, no I/O. Only `std::sync::Mutex` and `Arc`.
 //!
 //! # OTP shape
 //!
 //! `prim_inet:async_accept/2` calls `ctl_cmd(L, ?INET_REQ_ACCEPT, ...)`.
 //! The C driver posts `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket}}`
 //! (on success) or `{inet_async, ListenSocket, Ref, {error, Reason}}` (on
-//! failure) to the caller's mailbox (`async_reply` in `inet_drv.c`).
+//! failure) to the caller's mailbox via `async_reply`.
 //!
-//! OTP source: `erts/emulator/drivers/common/inet_drv.c` `async_reply`;
-//! `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
+//! OTP reference: `prim_inet:async_accept/2` and the `async_reply` delivery
+//! path.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

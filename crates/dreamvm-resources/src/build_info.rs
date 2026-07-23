@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 /// One native crate compiled into the binary, as declared in the build
 /// manifest.
 ///
-/// `source` is the human-readable provenance the manifest carried -- a
-/// registry version (`"1.3.0"`) or a git pin (`"git:<url>#<rev>"`) -- rendered
+/// `source` is the human-readable provenance the manifest carried, a
+/// registry version (`"1.3.0"`) or a git pin (`"git:<url>#<rev>"`), rendered
 /// as a single string for display. The exact spelling is the generator's
 /// concern; the registry stores whatever it was handed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub struct BuildInfo {
     /// from.
     pub manifest_sha256: String,
     /// SHA-256 (lowercase hex) of the `Cargo.lock` committed beside the
-    /// manifest -- the exact dependency closure that was compiled.
+    /// manifest: the exact dependency closure that was compiled.
     pub lockfile_sha256: String,
     /// Ordered application payload provenance matching code-path order.
     pub applications: Vec<ApplicationBuildInfo>,

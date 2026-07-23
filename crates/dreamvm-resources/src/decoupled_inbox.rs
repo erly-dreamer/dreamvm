@@ -1,41 +1,41 @@
-//! Loom model of the outer/inner `Inbox` split from ADR 0022.
+//! Loom model of the outer/inner `Inbox` split.
 //!
 //! # What this is, and is not
 //!
-//! The real `Inbox` lives in `dreamvm-process`, a higher layer that cannot build
+//! The real `Inbox` lives in `dreamvm-process`, a higher crate that cannot build
 //! under `--cfg loom` because it pulls Tokio transitively. This module is a
 //! self-contained model of the concurrency-sensitive boundary: splitting the
 //! single-threaded arrival-ordered deque into an outer thread-safe producer end
-//! plus the existing inner consumer deque, joined by an [`DecoupledInbox::ingest`]
+//! plus the existing inner consumer deque, joined by [`DecoupledInbox::ingest`]
 //! that folds the outer buffer onto the inner tail before each receive scan.
 //!
-//! It is NOT wired into the real VM and reroutes nothing. Its job is to let
-//! loom harness #1 (`tests/loom_decoupled_inbox.rs`) explore every interleaving
-//! of concurrent producers against a consumer that ingests + runs a selective
-//! receive. It checks that `ingest()` preserves the in-place signal-to-message
-//! arrival fold and the `save_ptr` selective-receive invariants under concurrent
-//! enqueue.
+//! It is not wired into the real VM and reroutes nothing. Its job is to let the
+//! `loom_decoupled_inbox` harness explore every interleaving of concurrent
+//! producers against a consumer that ingests and runs a selective receive. It
+//! checks that `ingest()` preserves the in-place signal-to-message arrival fold
+//! and the `save_ptr` selective-receive invariants under concurrent enqueue.
 //!
-//! # Faithfulness to the real `Inbox`
+//! # Relation to the real `Inbox`
 //!
-//! The inner deque here reproduces `dreamvm-process/src/inbox.rs`'s arithmetic
-//! verbatim -- same `save_ptr` park-on-miss / reset-on-consume, same
-//! `first_message_index_from` scan that skips signal entries, same
+//! The inner deque here reproduces the `dreamvm-process` `Inbox` arithmetic:
+//! the same `save_ptr` park-on-miss and reset-on-consume, the same
+//! `first_message_index_from` scan that skips signal entries, and the same
 //! `take_next_queued_signal` (plain remove, no save-pointer adjust) paired with
 //! `convert_signal_in_place` (insert at the same index) for the in-place fold,
-//! and `discard_signal_slot` for the deferred save-pointer settle. The payloads
-//! are minimal stand-ins (`producer`/`seq` markers instead of `Term`s) because
-//! loom executes no bytecode; the markers are what make per-producer FIFO and
-//! arrival position observable in the assertions.
+//! plus `discard_signal_slot` for the deferred save-pointer settle. The payloads
+//! are minimal stand-ins (`producer` and `seq` markers instead of `Term`s)
+//! because loom executes no bytecode; the markers are what make per-producer FIFO
+//! and arrival position observable in the assertions.
 //!
-//! The structural claim under test is that all cross-thread concurrency is confined
-//! to the outer `Arc<Mutex<Vec<Entry>>>` (the same `Channel`-grade transport
-//! already loom-proven in `cross_sched`). `ingest()` is the single point that
-//! moves entries outer -> inner, and it only ever appends at the inner tail. The
-//! `save_ptr` arithmetic and the signal->message fold operate on the inner deque
-//! after ingest and are therefore strictly single-threaded -- byte-identical to
-//! today. If that claim holds, loom finds no losing/duplicating/reordering
-//! interleaving. If it does not, loom surfaces the exact one.
+//! The structural claim under test is that all cross-thread concurrency is
+//! confined to the outer `Arc<Mutex<Vec<Entry>>>` (the same `Channel`-grade
+//! transport already model-checked in [`crate::cross_sched`]). `ingest()` is the
+//! single point that moves entries from outer to inner, and it only ever appends
+//! at the inner tail. The `save_ptr` arithmetic and the signal-to-message fold
+//! operate on the inner deque after ingest and are therefore strictly
+//! single-threaded, byte-identical to the resident path. If that claim holds,
+//! loom finds no losing, duplicating, or reordering interleaving; if it does
+//! not, loom surfaces the exact one.
 
 use std::collections::VecDeque;
 

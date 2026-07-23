@@ -148,12 +148,11 @@ pub fn current_vm_state() -> Option<Arc<AsyncBifVmState>> {
 /// Per-thread fallback used by off-slot BIF callers (unit tests that
 /// exercise BIFs without spinning up a Scheduler).
 ///
-/// Cross-VM isolation still holds *between schedulers*: schedulers each carry
+/// Cross-VM isolation still holds between schedulers: schedulers each carry
 /// their own `Arc` and install it; only off-slot legacy paths touch the
-/// fallback.  The fallback is **per OS thread** rather than process-wide so
-/// parallel cargo-test threads don't interfere with each other's
-/// `set_current_pid` / `clear_current_pid` -- preserving the implicit
-/// isolation the old bare `thread_local! CURRENT_PID` gave us.
+/// fallback. The fallback is per OS thread rather than process-wide so
+/// parallel cargo-test threads do not interfere with each other's
+/// `set_current_pid` / `clear_current_pid`, preserving per-thread isolation.
 ///
 /// Off-slot callers on the same OS thread share the fallback, so it is not an
 /// embedding or isolation boundary.
@@ -255,10 +254,9 @@ pub fn current_pid() -> Option<Pid> {
 /// The pid of the process whose socket resources are being attributed.
 ///
 /// Attribution-only surface for [`current_pid`]. It must not be used for trap
-/// arming. Its sole purpose is recording socket/TLS handle ownership at
-/// resource-construction time
-/// (e.g. `tcp.rs:340`, `tls.rs:419`), so that `close_owned_sockets_for_owner`
-/// can clean up on process exit. `None` when called off a scheduler slot
+/// arming. Its sole purpose is recording socket and TLS handle ownership at
+/// resource-construction time, so that `close_owned_sockets_for_owner` can
+/// clean up on process exit. Returns `None` when called off a scheduler slot
 /// (unit tests, HO-BIF re-entries), in which case resource attribution is
 /// skipped.
 pub fn owning_pid_attribution() -> Option<Pid> {

@@ -4,10 +4,10 @@
 //!
 //! A blocking BIF offloads its work to a worker and parks the calling process
 //! on a trap (`NativeOutcome::Trap`, held in `Process.pending_trap`). When the
-//! process is killed -- an `exit(Pid, kill)`, a `max_heap_size` kill, or a
-//! supervisor shutdown routed through `interrupt_trap_with_exit_signal` -- the
+//! process is killed (an `exit(Pid, kill)`, a `max_heap_size` kill, or a
+//! supervisor shutdown routed through `interrupt_trap_with_exit_signal`) the
 //! scheduler drops `pending_trap`. Dropping the trap future detaches its worker,
-//! but a closure that has already begun still runs to its **natural completion**:
+//! but a closure that has already begun still runs to its natural completion:
 //! dropping a Tokio task or fallback-task handle does not interrupt it. A
 //! short file syscall usually finishes quickly, but a long dirty-CPU closure
 //! can occupy a worker for its whole duration after its owner is already dead.
@@ -16,13 +16,13 @@
 //!
 //! # The mechanism
 //!
-//! Cancellation is necessarily **cooperative**: there is no safe way to abort a
+//! Cancellation is necessarily cooperative: there is no safe way to abort a
 //! running native closure mid-flight, so a checkpointable dirty closure polls a
 //! shared flag and returns early when it is set. [`CancelToken`] is
 //! that flag ([`Arc`]-shared `AtomicBool`). [`CancelOnDrop`] is the RAII half:
-//! the trap future owns one, so *dropping the trap future sets the flag*. The
+//! the trap future owns one, so dropping the trap future sets the flag. The
 //! existing teardown (`pending_trap = None`) therefore drives cancellation with
-//! no new scheduler wiring -- the drop that already fires on kill is the signal.
+//! no new scheduler wiring; the drop that already fires on kill is the signal.
 //!
 //! ```text
 //! process killed  ->  pending_trap = None  ->  trap future dropped
@@ -34,17 +34,16 @@
 //!
 //! A purely CPU-bound closure that never checks the token cannot be
 //! interrupted; it still runs to completion. The token narrows the worker-use window
-//! to "one checkpoint interval," it does not eliminate it for a non-cooperating
+//! to one checkpoint interval; it does not eliminate it for a non-cooperating
 //! closure. Author-visible dirty closures are expected to checkpoint; the
 //! kill-storm correctness gate uses checkpointing closures.
 //!
-//! # Layer
+//! # Stance
 //!
-//! std-only (an `Arc<AtomicBool>` and a `Drop` impl). No tokio, no async: ADR
-//! 0002 keeps this layer-5 crate sans-IO. The glue that spawns the blocking
-//! closure and builds the guarded trap future lives at the BIF tier
-//! (`dreamvm-bif-file`'s `trap_io_cancellable`), where runtime-specific work is
-//! permitted.
+//! std-only (an `Arc<AtomicBool>` and a `Drop` impl). No Tokio, no async: this
+//! crate stays sans-I/O. The glue that spawns the blocking closure and builds
+//! the guarded trap future lives at the BIF tier (`dreamvm-bif-file`'s
+//! `trap_io_cancellable`), where runtime-specific work is permitted.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,11 +70,11 @@ impl CancelToken {
 
     /// A token that will never be cancelled.
     ///
-    /// Handed to a closure that runs **synchronously** off the scheduler (unit
+    /// Handed to a closure that runs synchronously off the scheduler (unit
     /// tests, off-slot BIF calls): there is no trap future and therefore no
     /// [`CancelOnDrop`] guard, so the flag can never flip. Semantically distinct
     /// from [`new`](Self::new) at the call site even though the value is the
-    /// same -- the intent is "no cancellation possible here."
+    /// same; the intent is "no cancellation possible here."
     pub fn never() -> Self {
         Self::new()
     }
@@ -108,15 +107,15 @@ impl Default for CancelToken {
 
 /// RAII guard that requests cancellation of its [`CancelToken`] when dropped.
 ///
-/// The dirty-scheduler trap future owns one. Dropping the trap future -- which
-/// the scheduler does on kill / exit-signal interrupt by setting
-/// `pending_trap = None` -- drops this guard, which flips the token so the
+/// The dirty-scheduler trap future owns one. Dropping the trap future, which
+/// the scheduler does on kill or exit-signal interrupt by setting
+/// `pending_trap = None`, drops this guard, which flips the token so the
 /// still-running blocking closure bails at its next checkpoint instead of
 /// occupying a worker until natural completion.
 ///
 /// A normal completion also drops the guard (the future resolved), which flips
-/// a flag nothing reads anymore -- a harmless no-op, since the closure has
-/// already finished. Correctness depends only on the *kill* drop happening; the
+/// a flag nothing reads anymore, a harmless no-op since the closure has
+/// already finished. Correctness depends only on the kill drop happening; the
 /// success drop is inert.
 pub struct CancelOnDrop {
     token: CancelToken,

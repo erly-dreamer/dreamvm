@@ -2,27 +2,26 @@
 //!
 //! # Why this exists
 //!
-//! The multi-scheduler serving-stall investigation needed to distinguish a real
-//! timing race from behavior already ruled out by strand tests and `loom`
-//! models. This module names the cross-scheduler stage/wake, migration-transit,
-//! and status/wake seams so a real-thread stress test can widen them without
-//! changing control flow. The serving incident ultimately came from monitor
-//! routing, but these hooks remain useful guards for the nearby ordering rules.
+//! This module names the cross-scheduler stage/wake, migration-transit, and
+//! status/wake seams so a real-thread stress test can widen them without
+//! changing control flow. The hooks let a test prove a real timing race is, or
+//! is not, the cause of an observed anomaly that strand tests and `loom` models
+//! already rule out.
 //!
 //! # Zero-cost when off
 //!
 //! Every production call site is `fault_inject::point(Point::X)`. When no test has
 //! armed anything, [`ARMED`] is `false` and `point` is a single relaxed atomic
-//! load and a predictable-not-taken branch -- no measurable cost on the hot path.
-//! Only a test (which calls [`arm`]) ever flips `ARMED`, and only the arming test
-//! thread and its siblings observe delays. Nothing here is reachable from a
-//! shipped binary because nothing outside a test ever calls [`arm`].
+//! load and a predictable-not-taken branch, with no measurable cost on the hot
+//! path. Only a test (which calls [`arm`]) ever flips `ARMED`, and only the
+//! arming test thread and its siblings observe delays. Nothing here is reachable
+//! from a shipped binary because nothing outside a test ever calls [`arm`].
 //!
-//! # It is a *delay*, not a *reorder*
+//! # It is a delay, not a reorder
 //!
-//! An injection point only ever *stalls* the calling thread (busy-spin +
+//! An injection point only ever stalls the calling thread (busy-spin with
 //! `yield_now`). It never changes control flow, drops work, or reorders anything
-//! by itself -- it only stretches the window during which a *different* thread can
+//! by itself; it only stretches the window during which a different thread can
 //! interleave. A correct implementation must be robust to arbitrary delays at
 //! these points; if a delay makes an orphan appear, the delay revealed a real
 //! ordering bug, it did not create one.

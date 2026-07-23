@@ -3,11 +3,11 @@
 //! Two traits sit on top of the generic [`Resource<T>`](crate::Resource)
 //! substrate:
 //!
-//! - [`NifResource`] -- the mechanical marker a resource type opts into to be
+//! - [`NifResource`]: the mechanical marker a resource type opts into to be
 //!   *counted* by `dreamvm:resource_info`. It carries the reported name and the
 //!   per-type live-instance counter. Generate it with `#[resource]`
 //!   (`dreamvm-nif-derive`) or hand-write it.
-//! - [`OnOwnerDown`] -- an *opt-in* behavioural trait (`: NifResource`) that a
+//! - [`OnOwnerDown`]: an *opt-in* behavioural trait (`: NifResource`) that a
 //!   resource implements when it must run cleanup as its owning process exits.
 //!   Only `OnOwnerDown` resources are tracked by the owner-down registry.
 //!
@@ -49,19 +49,20 @@ pub trait NifResource: Send + Sync + 'static {
 /// [`Resource::new_owned`](crate::Resource::new_owned) and a captured
 /// [`ResourceOwner`](crate::ResourceOwner). When the owning process exits,
 /// [`on_owner_down`](Self::on_owner_down) fires once on the scheduler thread
-/// during the exit sweep, **before** the GC-driven force-close.
+/// during the exit sweep, before the GC-driven force-close.
 ///
 /// ## Contract
 ///
 /// - **Threading**: `on_owner_down` runs on a scheduler thread (it has table
 ///   access). By contrast `T::drop` may run on *any* thread (a message send can
 ///   move the last handle across processes / pools), so a `Drop` impl must not
-///   touch `Env` / scheduler state -- put owner-visible teardown here, not in
+///   touch `Env` / scheduler state. Put owner-visible teardown here, not in
 ///   `Drop`.
 /// - **Idempotency**: `on_owner_down` fires at most once (the registry entry is
 ///   drained), then force-close and eventually `Drop` run. Make the effects
-///   idempotent so "owner-down then GC-close" does not double-fire (aborting an
-///   already-aborted task, flushing an already-flushed buffer, ...).
+///   idempotent so an owner-down followed by GC-close does not double-fire
+///   (aborting an already-aborted task, flushing an already-flushed buffer,
+///   and so on).
 /// - **Panics** are caught: a panicking hook is contained and does not
 ///   unwind into the exit sweep; the resource proceeds to normal teardown.
 /// - **Locking**: the resource stays locked while the hook runs. Do not reenter

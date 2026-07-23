@@ -87,13 +87,14 @@ pub struct VmSettings {
     printable_range: AtomicU8,
     warning_map: AtomicU8,
     format_depth: Mutex<ErrorLoggerFormatDepth>,
-    /// Whether this VM was constructed with the `dream_extensions` capability
-    /// (ADR 0037). Default `false`, so a production/default VM is OTP-faithful:
-    /// every BEAM-visible surface that diverges-from-or-exceeds the pinned OTP
-    /// stays off. Set once at construction (never inferred from live state) and
-    /// read on the cold BIF paths that expose an extension -- the effect gate
-    /// for the `dream_extensions` tag, the exact analogue of the `clock` tag
-    /// installing the virtual clock (ADR 0036).
+    /// Whether this VM was constructed with the `dream_extensions` capability.
+    ///
+    /// Default `false`, so a default VM matches the pinned OTP: every
+    /// BEAM-visible surface that diverges from or exceeds OTP stays off. Set
+    /// once at construction (never inferred from live state) and read on the
+    /// cold BIF paths that expose an extension. It is the effect gate for the
+    /// `dream_extensions` tag, the analogue of the `clock` tag that installs the
+    /// virtual clock.
     dream_extensions: AtomicBool,
 }
 
@@ -224,17 +225,17 @@ impl VmSettings {
             .clone()
     }
 
-    /// Enable or disable the `dream_extensions` capability for this VM (ADR
-    /// 0037). Set once at VM construction; a production/default VM leaves it
-    /// `false` so its observable behaviour on pure-BEAM input matches OTP.
+    /// Enable or disable the `dream_extensions` capability for this VM. Set
+    /// once at VM construction; a default VM leaves it `false` so its
+    /// observable behaviour on pure-BEAM input matches OTP.
     pub fn set_dream_extensions(&self, enabled: bool) {
         self.dream_extensions.store(enabled, Ordering::Relaxed);
     }
 
     #[must_use]
-    /// Whether the `dream_extensions` capability is enabled on this VM (ADR
-    /// 0037). Read by the BIF paths that expose a BEAM-visible DREAM extension
-    /// (e.g. the generic `aes_ofb` cipher alias) to gate it off by default.
+    /// Whether the `dream_extensions` capability is enabled on this VM. Read by
+    /// the BIF paths that expose a BEAM-visible DREAM extension (for example the
+    /// generic `aes_ofb` cipher alias) to gate it off by default.
     pub fn dream_extensions_enabled(&self) -> bool {
         self.dream_extensions.load(Ordering::Relaxed)
     }

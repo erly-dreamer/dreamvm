@@ -1,8 +1,7 @@
 //! Native panic containment primitives.
 //!
-//! The native panic contract (`docs/stewardship/resilience.md`) turns a Rust
-//! `panic!` inside DREAM's native surface into a *contained, typed* fault rather
-//! than a VM crash. This module provides the two pieces that synchronous native
+//! The native panic contract turns a Rust `panic!` inside DREAM's native surface
+//! into a contained, typed fault rather than a VM crash. This module provides the two pieces that synchronous native
 //! catch sites and the daemon panic hook must agree on:
 //!
 //! - [`rust_panic_reason`] turns a caught native-process panic into the BEAM
@@ -63,7 +62,7 @@ pub fn rust_panic_reason(msg: &str) -> Term {
 thread_local! {
     /// Nesting depth of active [`CaughtDispatch`] guards on this thread. `> 0`
     /// means a synchronous native catch_unwind is in progress, so a panic on
-    /// this thread is about to be isolated -- the daemon panic hook must stay
+    /// this thread is about to be isolated; the daemon panic hook must stay
     /// quiet and skip the crash dump.
     static CAUGHT_DEPTH: Cell<usize> = const { Cell::new(0) };
 }

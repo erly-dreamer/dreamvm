@@ -14,34 +14,33 @@
 //! messages, and never cross-deliver. Off-slot callers use a per-thread
 //! fallback.
 //!
-//! # Layer placement
+//! # Placement
 //!
-//! Active-mode delivery has two ends in different layers:
+//! Active-mode delivery has two ends in different crates:
 //!
 //! - The **producer** is a tokio reader task spawned by `inet:setopts` /
-//!   `ssl:setopts` (layer 6 / layer 7) when `{active, once | true | N}` is set.
+//!   `ssl:setopts` when `{active, once | true | N}` is set.
 //!   It reads the socket's read half and pushes [`SocketMessage`] values onto a
 //!   channel.
-//! - The **consumer** is the scheduler's `run_one` (layer 7), which drains the
+//! - The **consumer** is the scheduler's `run_one`, which drains the
 //!   channel, converts each message to a BEAM mailbox term
 //!   (`{tcp, Socket, Data}`, ...), enqueues it to the owner's mailbox, and wakes
 //!   a parked owner.
 //!
 //! The producer and consumer crates cannot depend on each other:
-//! `dreamvm-bif-inet` (6) cannot depend on `dreamvm-sched` (7), and the
+//! `dreamvm-bif-inet` cannot depend on `dreamvm-sched`, and the
 //! scheduler should not pull `tokio-rustls` in by depending on
-//! `dreamvm-bif-ssl`. `dreamvm-resources` (layer 5) is the lowest crate both
-//! sides already depend on. A socket is a long-lived
+//! `dreamvm-bif-ssl`. This crate is the lowest shared home both sides already
+//! depend on. A socket is a long-lived
 //! `Resource<T>` whose async lifecycle this crate already exists to coordinate
-//! (see the crate-level docs on the explicit-close / Drop hook). The registry
-//! is therefore the layer-correct shared home: producers (6/7) and the consumer
-//! (7) all reach it downward, with no inverted edge.
+//! (see the crate-level docs on the explicit-close and `Drop` hook). The
+//! registry is therefore the natural shared home: producers and the consumer
+//! all reach it downward, with no inverted edge.
 //!
 //! # Sans-IO
 //!
-//! This module stays within the layer-5 sans-IO constraint (crate docs / ADR
-//! 0002): it holds a `std::sync::mpsc::Receiver` and an active-mode state
-//! machine. No tokio, no sockets, no `.await`. The tokio reader task that feeds
+//! This module holds a `std::sync::mpsc::Receiver` and an active-mode state
+//! machine. No Tokio, no sockets, no `.await`. The tokio reader task that feeds
 //! the channel lives in the socket BIF crates; the `std::sync::mpsc::Sender` it
 //! holds is `Send` and works unchanged inside a spawned tokio task.
 //!
@@ -56,10 +55,8 @@
 //!   `{tcp_passive, S}` / `{ssl_passive, S}` notification.
 //! - `True`: deliver continuously; never reverts.
 //!
-//! OTP: `INET_CHECK_ACTIVE_TO_PASSIVE` in
-//! `erts/emulator/drivers/common/inet_drv.c:1552` decrements the active state on
-//! each delivered data message; `INET_ONCE`/`INET_MULTI`/`INET_ACTIVE` constants
-//! at `inet_drv.c:786-789`.
+//! OTP: `INET_CHECK_ACTIVE_TO_PASSIVE` decrements the active state on
+//! each delivered data message.
 
 #[cfg(not(loom))]
 use std::cell::RefCell;
@@ -90,12 +87,11 @@ use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 /// selected by the registration's [`SocketKind`], so one type serves both
 /// `dreamvm-bif-inet` and `dreamvm-bif-ssl`.
 ///
-/// OTP shapes (`inet_drv.c`): `{tcp, S, Data}` (`tcp_message`,
-/// `inet_drv.c:3966`), `{tcp_closed, S}` (`tcp_closed_message`,
-/// `inet_drv.c:4037`), `{tcp_error, S, Reason}` (`tcp_error_message`,
-/// `inet_drv.c:4058`). SSL mirrors these as `{ssl, S, Data}` /
-/// `{ssl_closed, S}` / `{ssl_error, S, Reason}` (`lib/ssl/src/ssl_gen_statem.erl`).
-/// UDP delivers `{udp, S, IP, Port, Data}` (`gen_udp.erl` active-mode shape).
+/// OTP shapes: `{tcp, S, Data}` (`tcp_message`),
+/// `{tcp_closed, S}` (`tcp_closed_message`), `{tcp_error, S, Reason}`
+/// (`tcp_error_message`). SSL mirrors these as `{ssl, S, Data}` /
+/// `{ssl_closed, S}` / `{ssl_error, S, Reason}`. UDP delivers
+/// `{udp, S, IP, Port, Data}` (the `gen_udp` active-mode shape).
 #[derive(Debug, Clone)]
 pub enum SocketMessage {
     /// Inbound bytes arrived from the peer (TCP / SSL).
@@ -136,7 +132,7 @@ pub enum SocketMessage {
     /// analogue of the [`Self::FramedList`] list-mode leak. `http_bin` payloads
     /// are binaries and were already leak-safe, and use [`message_term`]'s direct
     /// path. The bounded charlist builder wraps as `{http, Socket, _}`
-    /// (`{https, ...}` for SSL), OTP `http_request_inetdrv` (`inet_drv.c:2925`).
+    /// (`{https, ...}` for SSL), matching OTP's `http_request_inetdrv`.
     /// Spends one active-mode credit exactly like `Framed` / `Data`.
     FramedHttp {
         /// The parsed HTTP line (raw byte slices, mode-agnostic).
@@ -244,9 +240,9 @@ impl ActiveMode {
     /// `Passive` just emitted a passive notification (only the `Multi(1) -> 0`
     /// edge does, matching `packet_passive_message`).
     ///
-    /// OTP: `inet_drv.c:1554` -- `INET_ONCE` drops straight to `INET_PASSIVE`
-    /// with no message; `INET_MULTI` decrements and, on reaching zero, reverts
-    /// to passive AND calls `packet_passive_message` (`{tcp_passive, S}`).
+    /// OTP: `INET_ONCE` drops straight to `INET_PASSIVE` with no message;
+    /// `INET_MULTI` decrements and, on reaching zero, reverts to passive and
+    /// calls `packet_passive_message` (`{tcp_passive, S}`).
     fn consume_one(&mut self) -> bool {
         match self {
             ActiveMode::Once => {
@@ -304,25 +300,24 @@ pub struct PendingDelivery {
 /// A tokio-free wakeup callback the scheduler installs so a reader-task push
 /// can promptly wake a parked scheduler (the active-mode delivery wakeup seam).
 ///
-/// # Why type-erased (layer placement)
+/// # Why type-erased
 ///
-/// The producer side (a socket reader task in `dreamvm-bif-inet`, layer 6)
-/// pushes a [`SocketMessage`] onto the per-registration channel, and the
-/// consumer (the scheduler, layer 7) drains it at slot entry. When the
-/// scheduler has gone idle -- parked in `park_for_io` / the daemon idle-select,
-/// a bounded notify-wait -- a freshly-pushed message has no deterministic wake:
-/// it sits buffered until the next bounded re-poll, which under timing-sensitive
-/// protocols (ssh `{active, once}` handshakes) stalls or mis-sequences the
-/// exchange. This callback closes that seam: the reader fires it after each push
-/// so the parked scheduler unblocks and drains within one loop trip.
+/// The producer side (a socket reader task in `dreamvm-bif-inet`) pushes a
+/// [`SocketMessage`] onto the per-registration channel, and the consumer (the
+/// scheduler) drains it at slot entry. When the scheduler has gone idle (parked
+/// in `park_for_io` or the daemon idle-select, a bounded notify-wait), a
+/// freshly-pushed message has no deterministic wake: it sits buffered until the
+/// next bounded re-poll, which under timing-sensitive protocols (ssh
+/// `{active, once}` handshakes) stalls or mis-sequences the exchange. This
+/// callback closes that seam: the reader fires it after each push so the parked
+/// scheduler unblocks and drains within one loop trip.
 ///
-/// The wake mechanism is a `tokio::sync::Notify::notify_one` (a layer-7 type),
-/// but `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002. So the
-/// scheduler installs a *type-erased* closure -- the same discipline by which
-/// `dreamvm_process::ProcessTable::set_cross_sched_waker` wraps a
-/// `sched_inbox_notify` poke, and by which `PortTable::data_notify` exposes the
-/// analogous port-reader wakeup. The registry holds only `Fn()`; it never names
-/// tokio.
+/// The wake mechanism is a `tokio::sync::Notify::notify_one`, but this crate
+/// stays sans-IO. The scheduler therefore installs a type-erased closure, the
+/// same discipline by which `dreamvm_process::ProcessTable::set_cross_sched_waker`
+/// wraps a `sched_inbox_notify` poke, and by which `PortTable::data_notify`
+/// exposes the analogous port-reader wakeup. The registry holds only `Fn()`; it
+/// never names tokio.
 pub type SocketDeliveryWakeFn = Arc<dyn Fn() + Send + Sync>;
 
 /// A cheap, `Clone + Send + Sync` fan-out handle a socket reader task fires
@@ -443,11 +438,11 @@ impl SocketDeliveryRegistry {
     /// Install a scheduler wakeup callback (the active-mode delivery wakeup
     /// seam).
     ///
-    /// The scheduler (layer 7) calls this once at construction with a closure
-    /// that pokes its idle-park `Notify`. A reader task that pushes a
-    /// [`SocketMessage`] fires every installed callback via [`Self::waker`], so
-    /// a parked scheduler wakes and drains the delivery within one loop trip
-    /// instead of waiting out its bounded re-poll. See [`SocketDeliveryWaker`].
+    /// The scheduler calls this once at construction with a closure that pokes
+    /// its idle-park `Notify`. A reader task that pushes a [`SocketMessage`]
+    /// fires every installed callback via [`Self::waker`], so a parked scheduler
+    /// wakes and drains the delivery within one loop trip instead of waiting out
+    /// its bounded re-poll. See [`SocketDeliveryWaker`].
     pub fn register_waker(&self, wake: SocketDeliveryWakeFn) {
         self.wakers
             .lock()

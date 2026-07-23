@@ -1,36 +1,35 @@
 //! Parsed-HTTP delivery model for the `{packet, http | http_bin}` inet modes.
 //!
-//! A socket in `http`/`http_bin` mode parses one HTTP line per packet into a
+//! A socket in `http` or `http_bin` mode parses one HTTP line per packet into a
 //! [`HttpParsed`] structure (raw byte slices, mode-agnostic) and then renders it
-//! as the Erlang tuple `gen_tcp:recv` / active `{http, S, _}` delivers. The
-//! parser itself lives in `dreamvm-bif-inet` (`http_parser.rs`, a faithful port
-//! of OTP's `packet_parse_http`); this module owns just the parsed *data model*
-//! and the term *build* (`http_*_inetdrv` shapes,
-//! `erts/emulator/drivers/common/inet_drv.c`).
+//! as the Erlang tuple `gen_tcp:recv` or the active `{http, S, _}` message
+//! delivers. The parser itself lives in `dreamvm-bif-inet`, a port of OTP's
+//! `packet_parse_http`; this module owns just the parsed data model and the term
+//! build (the `http_*_inetdrv` shapes built by OTP's `inet_drv.c`).
 //!
-//! # Layer placement
+//! # Placement
 //!
 //! These types cross the active-mode reader-task boundary inside a
 //! [`crate::socket_delivery::SocketMessage::FramedHttp`]: the reader task
-//! (`dreamvm-bif-inet`, layer 6) parses each line but ships the `HttpParsed`
-//! structure as raw data. [`crate::socket_delivery::message_term`] builds the
-//! `{http_request, ...}` tuple on the scheduler thread while the owner process's
-//! young `Region` is installed. Building its charlist fields in the reader task
-//! would allocate outside the process arena, where the Cheney collector could
-//! not reclaim them.
+//! (`dreamvm-bif-inet`) parses each line but ships the `HttpParsed` structure as
+//! raw data. [`crate::socket_delivery::message_term`] builds the
+//! `{http_request, ...}` tuple on the scheduler thread while the owner
+//! process's young `Region` is installed. Building its charlist fields in the
+//! reader task would allocate outside the process arena, where the Cheney
+//! collector could not reclaim them.
 //!
-//! `dreamvm-resources` (layer 5) is the lowest crate the producer (bif-inet,
-//! layer 6) and the consumer (`dreamvm-sched`, layer 7) both already depend on,
-//! so it is the layer-correct home for the shared delivery model -- the same
-//! rationale that places [`crate::socket_delivery::SocketMessage`] here. The
-//! atoms are built content-addressed via `erly_symbols::Atom` (ADR 0004), the
-//! same interner-free pattern the async-BIF trap registry uses for its
-//! `{error, closed}` resume term, so this module needs no VM atom table.
+//! This crate is the lowest shared home of the producer (`dreamvm-bif-inet`)
+//! and the consumer (`dreamvm-sched`), so it is the natural home for the shared
+//! delivery model, by the same rationale that places
+//! [`crate::socket_delivery::SocketMessage`] here. The atoms are built
+//! content-addressed via `erly_symbols::Atom`, the same interner-free pattern the
+//! async-BIF trap registry uses for its `{error, closed}` resume term, so this
+//! module needs no VM atom table.
 //!
-//! `http` vs `http_bin` differ only in how string fields render: `http`
-//! produces charlists, `http_bin` produces binaries (OTP `http_load_string`,
-//! `inet_drv.c:2798`). The parser hands back raw byte slices; the
-//! binary-vs-charlist choice lives here, at [`http_parsed_to_term`].
+//! `http` and `http_bin` differ only in how string fields render: `http`
+//! produces charlists, `http_bin` produces binaries (OTP `http_load_string`).
+//! The parser hands back raw byte slices; the binary-versus-charlist choice
+//! lives here, at [`http_parsed_to_term`].
 
 use dreamvm_error::{DeferredMessageBuildStep, DeferredMessageBuilder};
 use dreamvm_term::Term;
@@ -54,27 +53,28 @@ pub struct HttpVersion {
 }
 
 /// A parsed request-URI, mirroring OTP's `PacketHttpURI` cases and the tuple
-/// shapes built by `http_load_uri` (`inet_drv.c:2856`). String fields hold raw
-/// byte slices so the term-build site can render them as charlist or binary.
+/// shapes built by `http_load_uri`. String fields hold raw byte slices so the
+/// term-build site can render them as charlist or binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpUri {
-    /// `'*'` -- the asterisk-form request target.
+    /// `'*'`: the asterisk-form request target.
     Star,
     /// `{abs_path, Path}`.
     AbsPath(Vec<u8>),
     /// `{absoluteURI, Scheme, Host, Port, Path}` where `Scheme` is `http` or
-    /// `https` and `Port` is `Some(n)` or `None` (=> `undefined`).
+    /// `https` and `Port` is `Some(n)` or `None` (mapped to `undefined`).
     AbsoluteUri {
         /// `true` for `https://`, `false` for `http://`.
         https: bool,
         /// Host portion (may be a bracketed IPv6 literal).
         host: Vec<u8>,
-        /// Port, or `None` when absent / non-numeric / zero (=> `undefined`).
+        /// Port, or `None` when absent, non-numeric, or zero (mapped to
+        /// `undefined`).
         port: Option<u32>,
         /// Path portion (defaults to `/` when the URI has none).
         path: Vec<u8>,
     },
-    /// `{scheme, Scheme, String}` -- a `scheme:rest` target that is not http(s).
+    /// `{scheme, Scheme, String}`: a `scheme:rest` target that is not http(s).
     Scheme {
         /// The scheme bytes before the `:`.
         scheme: Vec<u8>,

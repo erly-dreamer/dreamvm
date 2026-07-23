@@ -11,10 +11,10 @@
 //! Gated on the `DREAM_ALIAS_TRACE` environment variable, read once into a
 //! relaxed atomic at
 //! [`init_from_env`] (called from daemon boot). Every production call site is
-//! `if alias_trace::enabled() { ... }` -- a single relaxed load and a
-//! predictable-not-taken branch when disabled; the timeline key/event are never
-//! even constructed. Nothing here is reachable unless the operator sets the env
-//! variable, so a normal build pays only for the branch.
+//! `if alias_trace::enabled() { ... }`: a single relaxed load and a
+//! predictable-not-taken branch when disabled; the timeline key and event are
+//! never even constructed. Nothing here is reachable unless the operator sets
+//! the env variable, so a normal build pays only for the branch.
 //!
 //! # Sink
 //!
