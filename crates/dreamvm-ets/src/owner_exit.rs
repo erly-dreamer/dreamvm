@@ -1,28 +1,14 @@
 //! Owner-exit hook for ETS table cleanup.
 //!
-//! When a DREAM process exits, any ETS tables it owns must be either
-//! destroyed or transferred to their heir. The `EtsOwnerExitHook` struct
-//! records the owner's PID so that `EtsRegistry::handle_owner_exit` can
-//! be called with it.
+//! When a DREAM process exits, any ETS tables it owns must be either destroyed
+//! or transferred to their heir. [`EtsOwnerExitHook`] records the owner's PID
+//! so that [`EtsRegistry::handle_owner_exit`] can be called with it.
 //!
-//! # Integration pattern
-//!
-//! `dreamvm-ets` is at layer 7; `dreamvm-process` is at layer 6. To avoid
-//! a circular dependency, the hook is defined here as a plain struct with the
-//! owner PID. The scheduler (layer 7, `dreamvm-sched`) holds both an
-//! `EtsRegistry` and a `ProcessTable` and is responsible for calling
-//! `EtsRegistry::handle_owner_exit` when a process exits, then delivering
-//! the heir transfer messages via `ProcessTable::send`.
-//!
-//! This is the same pattern used by `dreamvm-process`'s signal queue: the
-//! process crate defines the data structure; the scheduler drives the
-//! integration.
-//!
-//! # OTP citation
-//!
-//! `erts/emulator/beam/erl_db.c::db_proc_dead` (lines 1550-1650) is called
-//! from the process exit path in `erts/emulator/beam/erl_process.c`. In DREAM,
-//! the equivalent call site is the scheduler's process-exit handler.
+//! The scheduler holds both an [`EtsRegistry`] and a process table, so it is
+//! responsible for calling `handle_owner_exit` when a process exits and then
+//! delivering the heir-transfer messages via the mailbox API. The hook is a
+//! plain struct carrying the PID rather than a trait object, which keeps this
+//! crate from depending on the process layer.
 
 use erly_symbols::Pid as ErlPid;
 
@@ -31,18 +17,6 @@ use erly_symbols::Pid as ErlPid;
 /// The scheduler holds this per-process and calls
 /// `EtsRegistry::handle_owner_exit(&hook.owner)` when the process exits,
 /// delivering any heir-transfer messages via the mailbox API.
-///
-/// # Why not a trait object?
-///
-/// A `dyn EtsExitHook` trait would require `dreamvm-ets` to be visible to
-/// `dreamvm-process` at layer 6, creating a circular dependency. Using a
-/// plain struct with the PID and having the scheduler drive the call keeps
-/// the dependency graph clean: `dreamvm-process` (layer 6) does not need to
-/// know anything about `dreamvm-ets` (layer 7).
-///
-/// OTP analogy: `erl_process.c` calls `erts_db_process_exiting` with the
-/// process pointer; DREAM calls `EtsRegistry::handle_owner_exit` with the
-/// PID -- same pattern, no circular dep.
 #[derive(Debug, Clone)]
 pub struct EtsOwnerExitHook {
     /// The PID of the process that is exiting.

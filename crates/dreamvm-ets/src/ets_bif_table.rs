@@ -1,29 +1,14 @@
 //! ETS BIF dispatch table.
 //!
-//! [`EtsBifTable`] wires the `ets:*` BIF surface into DREAM's interpreter
-//! dispatch loop as a context-bearing fallback (analogous to
-//! `ProcessBifTable` for process BIFs). The dispatch function type carries
-//! a `&mut EtsRegistry` so BIFs can mutate ETS state at call time.
-//!
-//! # Why this table carries context
-//!
-//! ETS operations require mutable access to the per-VM `EtsRegistry`. The
-//! pure `BifFn = fn(&[Term]) -> Result<Term, Exception>` type does not carry
-//! context. Rather than encoding ETS registry access through global state,
-//! `EtsBifFn` carries an explicit `&mut EtsRegistry` parameter, matching the
-//! pattern established by `ProcessBifTable` for `ProcessTable`-dependent BIFs.
-//!
-//! # MFA surface
+//! [`EtsBifTable`] wires the `ets:*` BIF surface into the interpreter dispatch
+//! loop. The dispatch function type carries a `&mut EtsRegistry` so each BIF
+//! can mutate ETS state at call time, rather than encoding registry access
+//! through global state; this mirrors how process BIFs carry their context.
 //!
 //! [`ETS_BIF_REGISTRY`] and [`ETS_HO_BIF_REGISTRY`] are the exact static
-//! inventories. The compatibility matrix checks them against the declared OTP
-//! surface, avoiding a second hand-maintained list in rustdoc. Individual
-//! implementations cite their OTP source in `registry`.
-//!
-//! # Layer
-//!
-//! This module lives in `dreamvm-ets` (layer 7). It is consumed by
-//! `dreamvm-interp` (layer 7) via the same-layer DAG rule (ADR 0001).
+//! inventories of `ets:*/N` functions. The compatibility matrix checks them
+//! against the declared OTP surface, so this rustdoc does not keep a parallel
+//! hand-maintained list.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -2116,24 +2101,22 @@ impl EtsHoBifTable {
 
     /// Fold a pre-computed object snapshot, calling `Fun(Object, Acc)`.
     ///
-    /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
+    /// `args` is the original `[Fun, Acc0, TableId]` slice and `objects` is the
     /// snapshot the caller took via `EtsRegistry::snapshot_foldl` /
     /// `snapshot_foldr` (matching the entry's [`FoldKind`]). Splitting the
     /// snapshot from the fold lets the caller drop its `&EtsRegistry` borrow
-    /// before the fold fun runs, so the fun can re-enter the dispatch loop
-    /// with the full `ProcessBifCtx` (the `BifProcess::Ctx` GAT) and reach
-    /// `spawn`/`send`/`self`/other ETS ops without aliasing the table.
+    /// before the fold fun runs, so the fun can re-enter the dispatch loop and
+    /// reach `spawn`/`send`/`self`/other ETS ops without aliasing the table.
+    /// `fold_kind` is the traversal direction (from the registry entry's
+    /// [`FoldKind`], mapped to `EtsFoldKind` for the continuation).
     ///
     /// Generic over `P` (not `dyn`) because naming `P::Ctx<'_>` requires the
-    /// concrete process type; the `#[bif]` dispatch path monomorphizes this
-    /// at the interp call site where `P` is known.
-    /// Returns `NativeOutcome::ApplyFunCall { cont }` when running
-    /// inside a real interpreter (trap+resume path), or `NativeOutcome::Return(acc)`
-    /// when all objects have been processed synchronously by a test adapter.
+    /// concrete process type; the dispatch path monomorphizes this at the call
+    /// site where `P` is known.
     ///
-    /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
-    /// pre-ordered snapshot; `fold_kind` is the traversal direction (from the
-    /// registry entry's `FoldKind`, mapped to `EtsFoldKind` for the continuation).
+    /// Returns [`NativeOutcome::ApplyFunCall`] when running inside a real
+    /// interpreter (the trap-and-resume path), or [`NativeOutcome::Return`]
+    /// when all objects have been processed synchronously by a test adapter.
     pub fn fold<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,

@@ -1,7 +1,5 @@
 //! Match-spec compiler and interpreter for ETS.
 //!
-//! # What this module is
-//!
 //! Implements the match-spec format used by `ets:select/2`, `ets:match/2`,
 //! and `ets:match_object/2`. A match spec is a list of clauses:
 //!
@@ -9,22 +7,14 @@
 //! [{MatchHead, [Guard...], [ResultExpr]}]
 //! ```
 //!
-//! This module compiles match specs into a Rust IR (`MatchSpec`) and
+//! This module compiles match specs into a Rust IR ([`MatchSpec`]) and
 //! interprets them against candidate objects.
-//!
-//! # OTP citation
-//!
-//! Match specs are defined in `erts/emulator/beam/erl_db_util.c`:
-//! - `db_match_compile` (line 1000+): compiles a list of match-spec clauses.
-//! - `db_prog_match` (line 1300+): runs a compiled match-spec program.
-//! - Guard language: `erts/emulator/beam/erl_db_util.h`, `DMC_*` opcodes.
-//! - `guard_tab[]` (line 572): the full table of BIFs valid in match-spec guards.
 //!
 //! # Supported match-spec language
 //!
 //! The interpreter covers the subset used by gen_server / supervisor /
 //! Phoenix.PubSub / Phoenix.Tracker, plus the `ets:match`/`match_object`/
-//! `match_delete` family and `ets:select/{1,2,3}` batched traversal (B5).
+//! `match_delete` family and `ets:select/{1,2,3}` batched traversal.
 //!
 //! ## Match head patterns
 //! - Atom `'_'` (wildcard): matches any term, no binding.
@@ -763,26 +753,21 @@ pub enum Expr {
     ProcessDump,
 
     /// A body sequence `[E1, E2, ..., EN]` that evaluates every element in
-    /// order and returns the LAST value. DREAM-internal; emitted only for a
-    /// multi-element TRACE body so the side effects of intermediate trace
-    /// forms (`{return_trace}`, `{message,_}`) fire while only `EN`'s value
-    /// becomes the pam_result.
-    ///
-    /// OTP: `compile_guard_expr` emits `matchWaste` for E1..E(N-1) and
-    /// `matchReturn` for EN (`erl_db_util.c:5663`) -- the action opcodes
-    /// inside the wasted elements still execute on the match stack.
+    /// order and returns the last value. Emitted only for a multi-element trace
+    /// body so the side effects of intermediate trace forms (`{return_trace}`,
+    /// `{message,_}`) fire while only `EN`'s value becomes the result. The
+    /// action forms inside the wasted elements still execute on the match
+    /// stack.
     Seq(Vec<Expr>),
 }
 
 /// Side effects a trace match-spec body requests while it evaluates.
 ///
-/// OTP threads these through `db_prog_match`'s `*return_flags` out-parameter
-/// (`erl_db_util.c:1166`) plus the direct `F_TRACE_SILENT` toggle the
-/// `matchSilent` opcode performs on the process. DREAM collects them here and
-/// the trace dispatch site (interpreter) applies them after the match decision.
+/// The match engine collects these here and the trace dispatch site (in the
+/// interpreter) applies them after the match decision.
 ///
-/// `message`/`true`/`false`/`[]` are NOT actions: the body's return value *is*
-/// the match-spec result (OTP's `pam_result`), so they are carried by
+/// `message`/`true`/`false`/`[]` are not actions: the body's return value is
+/// the match-spec result, so they are carried by
 /// [`TraceMatchResult::message`], not this struct.
 #[derive(Debug, Clone, Default)]
 pub struct TraceActions {
@@ -804,13 +789,10 @@ pub struct TraceActions {
 ///
 /// The match-spec engine records the evaluated operand terms here (the flag
 /// atom and the optional target process spec) without interpreting them; the
-/// interpreter resolves the flag atom to a `trace_flags` bit (via the canonical
-/// flag table) and applies the set/clear to the target PCB. This keeps
-/// `dreamvm-ets` free of trace-flag-table knowledge, mirroring how `{caller}` /
-/// `{process_dump}` carry pre-resolved terms across the layer boundary.
-///
-/// OTP: `matchEnableTrace` / `matchDisableTrace` (+ the `2` variants) in
-/// `erl_db_util.c:2824-2879`.
+/// interpreter resolves the flag atom to a trace-flag bit and applies the
+/// set or clear to the target process. This keeps `dreamvm-ets` free of
+/// trace-flag-table knowledge, mirroring how `{caller}` and `{process_dump}`
+/// carry pre-resolved terms across the layer boundary.
 #[derive(Debug, Clone)]
 pub struct TraceFlagAction {
     /// `true` for `enable_trace` (set the bit), `false` for `disable_trace`.
@@ -823,16 +805,14 @@ pub struct TraceFlagAction {
 }
 
 /// The outcome of running a trace match-spec against a traced call's argument
-/// list. Mirrors OTP's `erts_match_set_run_trace` contract
-/// (`erl_trace.c:1266`): a `pam_result` term plus a `return_flags` bitmask.
+/// list: a match-spec result term plus the requested trace actions.
 #[derive(Debug, Clone)]
 pub struct TraceMatchResult {
-    /// The body's return value -- OTP's `pam_result`. `am_true` means "emit the
-    /// trace message unchanged"; `am_false` means "suppress" (no trace
-    /// message); any other term is appended to the trace tuple as the
-    /// `match_spec_result` element (the `{message, X}` path,
-    /// `erl_tracer_nif.c:206`). `None` when no clause head matched the args
-    /// (also "suppress", same as `am_false`).
+    /// The body's return value. `true` means emit the trace message unchanged;
+    /// `false` means suppress (no trace message); any other term is appended to
+    /// the trace tuple as the `match_spec_result` element (the `{message, X}`
+    /// path). `None` when no clause head matched the args (also suppress, same
+    /// as `false`).
     pub message: Option<Term>,
     /// The trace actions the matching clause requested.
     pub actions: TraceActions,
@@ -841,8 +821,8 @@ pub struct TraceMatchResult {
 impl TraceMatchResult {
     /// `true` when a trace `call` message should be emitted for this call.
     ///
-    /// OTP: `pam_result != am_false` (`erl_trace.c:1295`). A head mismatch
-    /// (`message == None`) and an explicit `false` body both suppress.
+    /// A head mismatch (`message == None`) and an explicit `false` body both
+    /// suppress.
     pub fn should_emit(&self) -> bool {
         match self.message.as_ref().map(|t| t.view()) {
             None => false,
@@ -870,15 +850,13 @@ impl TraceMatchResult {
 // ---------------------------------------------------------------------------
 
 /// A single compiled match-spec clause: `{MatchHead, [Guards], ResultExpr}`.
-///
-/// OTP: `MatchProg` struct in `erl_db_util.h`.
 #[derive(Debug, Clone)]
 pub struct MatchSpecClause {
     /// Compiled match-head pattern.
     pub head: Pattern,
-    /// Compiled guard conjunction. Each element is an EXPRESSION; the row
+    /// Compiled guard conjunction. Each element is an expression; the row
     /// passes only when every element evaluates to exactly the atom `true`
-    /// (OTP `matchTrue` semantics -- see [`MatchSpec::run`]).
+    /// (see [`MatchSpec::run`]).
     pub guards: Vec<Expr>,
     /// Compiled result expression.
     pub result: Expr,
@@ -1012,51 +990,39 @@ impl MatchSpec {
 
 /// Process context for evaluating a match spec.
 ///
-/// A few `guard_tab[]` BIFs depend on *who* is running the match rather than
-/// the matched object alone:
+/// A few match-spec guards depend on who is running the match rather than the
+/// matched object alone:
 ///
-/// - `self/0` (a `dmc_self` special form, not a `guard_tab[]` BIF) pushes the
-///   running process's pid: `matchSelf` emits `self->common.id`
-///   (`erl_db_util.c:2747`). In an `ets:select` the running process is the
-///   caller, so DREAM threads the caller's pid here.
-/// - `node/0` returns the local node's sysname (`node_0`, `dist.c:6229`). The
-///   caller is a local process, so its pid's node atom IS the local node
-///   (`nonode@nohost` when not distributed). We derive `node/0` from the same
-///   caller pid -- no separate node-table read, and correct under distribution.
+/// - `self/0` pushes the running process's pid. In an `ets:select` the running
+///   process is the caller, so DREAM threads the caller's pid here.
+/// - `node/0` returns the local node's sysname. The caller is a local process,
+///   so its pid's node atom is the local node (`nonode@nohost` when not
+///   distributed). DREAM derives `node/0` from the same caller pid, with no
+///   separate node-table read.
 ///
-/// `node/1` extracts the node atom from its OWN argument (a pid/port/ref term),
+/// `node/1` extracts the node atom from its own argument (a pid/port/ref term),
 /// so it needs no env. When the match runs with no process context
 /// ([`MatchEnv::detached`]), `self/0` and `node/0` guard-fail because no process
-/// identity is available. BEAM-facing select paths provide a caller.
+/// identity is available. BEAM-facing select paths always provide a caller.
 #[derive(Debug, Clone, Default)]
 pub struct MatchEnv {
     /// The pid of the process running the match, as a `Term`. `None` when the
     /// match runs detached from any process (internal `match_delete` callers).
     caller_pid: Option<Term>,
-    /// The `{M, F, Arity}` of the function that CALLED the traced function, or
-    /// the atom `undefined` -- pre-resolved by the interpreter at the trace
-    /// dispatch site for the `{caller}` trace action. `None` here means
-    /// "no trace context" (an ETS `select`, a detached run): `{caller}` then
+    /// The `{M, F, Arity}` of the function that called the traced function, or
+    /// the atom `undefined`, pre-resolved by the interpreter at the trace
+    /// dispatch site for the `{caller}` trace action. `None` here means no
+    /// trace context (an ETS `select`, a detached run): `{caller}` then
     /// guard-fails, but `{caller}` is a trace-dialect-only form so it never
     /// reaches an ETS run.
     ///
-    /// OTP threads this implicitly: `matchCaller` reads `c_p->stop[0]` (the
-    /// caller's return-address CP) live off the running process's own stack
-    /// (`erl_db_util.c:2879`). DREAM cannot reach the interpreter's call stack
-    /// from `dreamvm-ets` (layer boundary), so the interpreter resolves the
-    /// caller MFA term in-hand and threads it here -- a pre-resolved value,
-    /// exactly as `caller_pid` is pre-resolved for `self/0`.
+    /// The interpreter resolves the caller MFA term in-hand and threads it
+    /// here, exactly as `caller_pid` is pre-resolved for `self/0`.
     caller_mfa: Option<Term>,
     /// The text backtrace binary for the `{process_dump}` trace action,
     /// pre-built by the interpreter from the running process's live call stack
-    /// via the same builder `process_info(P, backtrace)` uses. `None`
-    /// when there is no trace context.
-    ///
-    /// OTP's `matchProcessDump` (`erl_db_util.c:2756`) calls
-    /// `print_process_info` on `c_p` (the running process dumping itself) and
-    /// pushes the resulting binary. DREAM builds the equivalent text off the
-    /// interpreter's call stack and threads it here, same layer-boundary reason
-    /// as `caller_mfa`.
+    /// via the same builder `process_info(P, backtrace)` uses. `None` when
+    /// there is no trace context.
     process_dump: Option<Term>,
 }
 
@@ -1130,12 +1096,8 @@ impl MatchSpec {
     /// Run this match spec against a candidate object with no process context.
     ///
     /// Equivalent to [`MatchSpec::run_with_env`] under [`MatchEnv::detached`]:
-    /// `self/0` and `node/0` guards fail. Used by the many call sites (and
-    /// tests) that do not need process-context guards.
-    ///
-    /// OTP source: `erl_db_util.c::db_prog_match` (line 1300+). The DREAM
-    /// interpreter mirrors the BEAM DMC opcode semantics for the supported
-    /// guard subset.
+    /// `self/0` and `node/0` guards fail. Used by the call sites and tests that
+    /// do not need process-context guards.
     pub fn run(&self, obj: &Term) -> Option<Term> {
         self.run_with_env(obj, &MatchEnv::detached())
     }
@@ -1259,14 +1221,15 @@ fn trace_dialect() -> bool {
     TRACE_DIALECT.with(|c| c.get())
 }
 
-/// Compile a TRACE-dialect match specification (`erlang:trace_pattern/3,4`).
+/// Compile a trace-dialect match specification (`erlang:trace_pattern/3,4`).
 ///
 /// Identical to [`compile_match_spec`] except the trace special forms
 /// (`{message, X}`, `{return_trace}`, `{exception_trace}`, `{silent, Bool}`)
 /// are accepted in body position. Run the result with [`MatchSpec::run_trace`].
 ///
-/// OTP source: `erl_db_util.c::db_match_compile` with `DCOMP_TRACE`
-/// (`erts_bif_trace_pattern_helper` -> `erts_match_set_compile_trace`).
+/// # Errors
+///
+/// Returns `Err(String)` under the same conditions as [`compile_match_spec`].
 pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
     with_trace_dialect(|| compile_match_spec(spec))
 }
@@ -1279,10 +1242,10 @@ pub fn compile_trace_match_spec(spec: &Term) -> Result<MatchSpec, String> {
 ///
 /// The input `spec` is a BEAM list of clauses: `[{Head, Guards, Body}]`.
 ///
-/// Returns `Err(String)` with a human-readable description if the match spec
-/// is malformed.
+/// # Errors
 ///
-/// OTP source: `erl_db_util.c::db_match_compile` (line 1000+).
+/// Returns `Err(String)` when the spec is not a list, a clause is not a
+/// 3-tuple, or a head, guard, or body expression fails to compile.
 pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
     let clauses_raw = term_to_list(spec).ok_or("match spec must be a list")?;
     let mut clauses = Vec::with_capacity(clauses_raw.len());

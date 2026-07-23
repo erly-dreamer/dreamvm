@@ -1,8 +1,8 @@
 //! ETS table type definitions, options, and storage backends.
 //!
-//! # Table types (OTP citation)
+//! # Table types
 //!
-//! OTP defines four table types in `lib/stdlib/src/ets.erl`:
+//! ETS defines four table types:
 //!
 //! - `set` -- unique key; one entry per key. Backed by `HashMap<Term, Term>`.
 //! - `bag` -- multiple entries per key; identical objects deduplicated.
@@ -12,19 +12,11 @@
 //! - `ordered_set` -- like `set` but iteration order is key-ordered.
 //!   Backed by `BTreeMap<Term, Term>`.
 //!
-//! OTP source: `erts/emulator/beam/erl_db.c::erts_db_new_table` lines 1000-1050;
-//! `DbTableCommon.type` field; `DB_SET`, `DB_BAG`, `DB_DUPLICATE_BAG`,
-//! `DB_ORDERED_SET` constants in `erl_db.h`.
+//! # Access control
 //!
-//! # Access control (OTP citation)
-//!
-//! OTP access model from `erl_db.h::DbTableCommon.protection`:
 //! - `public`  -- any process can read/write.
 //! - `protected` -- owner can read/write; others can read.
 //! - `private` -- only the owner can read/write.
-//!
-//! OTP source: `erl_db.c::is_tab_prot_lock_allowed` and the protection
-//! constants `DB_PROTECTED`, `DB_PUBLIC`, `DB_PRIVATE`.
 //!
 //! # Storage
 //!
@@ -32,8 +24,7 @@
 //! - `HashMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
 //!   `bag`, and `duplicate_bag`.
 //! - `BTreeMap<Term, Vec<Term>>` for `ordered_set` (Vec always has 0 or 1
-//!   entries; `BTreeMap` provides sorted-by-key iteration matching the
-//!   observable behavior of OTP's `erl_db_tree.c` backend).
+//!   entries; `BTreeMap` provides sorted-by-key iteration).
 //!
 //! The `Vec<Term>` for set/ordered_set is bounded to 1 element by the insert
 //! logic. Using the same `Vec<Term>` container across table types simplifies
@@ -46,7 +37,7 @@
 //! 16-shard hash or ordered storage, allowing keyed operations on different
 //! shards to proceed independently. `write_concurrency` and
 //! `decentralized_counters` are retained for compatibility and introspection
-//! but do not yet select different implementations.
+//! but do not select different implementations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
@@ -158,26 +149,15 @@ fn counter_term_is_negative(t: &Term) -> bool {
 /// Controls uniqueness and deduplication semantics for objects stored in the
 /// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
 /// use `HashMap`; `ordered_set` uses `BTreeMap`.
-///
-/// OTP source: `erts/emulator/beam/erl_db.h` -- `DB_SET`, `DB_BAG`,
-/// `DB_DUPLICATE_BAG`, `DB_ORDERED_SET` constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     /// Unique key; one entry per key. Unordered.
-    ///
-    /// OTP: `DB_SET (1)` in `erl_db.h`.
     Set,
     /// Multiple entries per key; identical objects (via `==`) deduplicated.
-    ///
-    /// OTP: `DB_BAG (2)` in `erl_db.h`.
     Bag,
     /// Multiple entries per key; no deduplication.
-    ///
-    /// OTP: `DB_DUPLICATE_BAG (4)` in `erl_db.h`.
     DuplicateBag,
     /// Unique key; one entry per key. Ordered by BEAM term ordering.
-    ///
-    /// OTP: `DB_ORDERED_SET (6)` in `erl_db.h`.
     OrderedSet,
 }
 
@@ -205,22 +185,14 @@ impl TableType {
 /// ETS table access mode.
 ///
 /// Controls which processes may read from or write to the table.
-///
-/// OTP source: `erts/emulator/beam/erl_db.h` -- `DB_PROTECTED`, `DB_PUBLIC`,
-/// `DB_PRIVATE` constants; `is_tab_prot_lock_allowed` in `erl_db.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
     /// Any process may read and write.
-    ///
-    /// OTP: `DB_PUBLIC (0)`.
     Public,
-    /// Owner may read and write; all other processes may read.
-    ///
-    /// OTP: `DB_PROTECTED (1)` (the default in OTP 29.0.1).
+    /// Owner may read and write; all other processes may read. This is the
+    /// default.
     Protected,
     /// Only the owner may read or write.
-    ///
-    /// OTP: `DB_PRIVATE (2)`.
     Private,
 }
 
@@ -257,24 +229,20 @@ impl AccessMode {
 /// the floor, for an explicit-granularity hash table's lock count.
 pub(crate) const NLOCKS_WITH_ITEM_COUNTERS: u32 = 64;
 
-/// The `write_concurrency` table option in the tri-state (plus lock count) shape
-/// OTP needs to reproduce `ets:info(T, write_concurrency)`.
+/// The `write_concurrency` table option in the tri-state (plus lock count)
+/// shape needed to reproduce `ets:info(T, write_concurrency)`.
 ///
-/// OTP records the requested form into per-table status flags at creation
-/// (`erl_db.c::ets_new_2`, lines 2619-2657: `is_fine_locked`,
-/// `is_write_concurrency_auto`, `is_explicit_lock_granularity`,
-/// `number_of_locks`) and derives the introspection term from the resulting
-/// flags (`erl_db.c::db_table_info`, lines 5483-5496). DREAM does not implement
-/// per-lock sharding, but it retains enough to reproduce OTP's return exactly;
-/// see [`effective_write_concurrency`] for the `(type, access, option)`
-/// derivation.
+/// OTP records the requested form into per-table status flags at creation and
+/// derives the introspection term from the resulting flags. DREAM does not
+/// implement per-lock sharding, but it retains enough to reproduce OTP's
+/// return exactly; see [`effective_write_concurrency`] for the
+/// `(type, access, option)` derivation.
 ///
-/// The [`ExplicitLocks`](Self::ExplicitLocks) count is stored already reduced to
-/// the hash backend's actual `tb->hash.nlocks`, not the raw request: OTP rounds
-/// the requested value down to the nearest power of two, then clamps up to a
-/// floor of 64 (`erl_db_hash.c` table init, lines 1044-1049). So `N in {1, 2,
-/// 100}` all report `64`, and `ets:info/2` echoes what the running table would
-/// report. See `WriteConcurrency::explicit_nlocks`.
+/// The [`ExplicitLocks`](Self::ExplicitLocks) count is stored already reduced
+/// to the hash backend's actual lock count, not the raw request: the requested
+/// value is rounded down to the nearest power of two, then clamped up to a
+/// floor of 64. So `N` in `{1, 2, 100}` all report `64`, and `ets:info/2`
+/// echoes what the running table would report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteConcurrency {
     /// `{write_concurrency, false}`, also the `ets:new/2` default. No
@@ -289,7 +257,7 @@ pub enum WriteConcurrency {
     Auto,
     /// `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`. Hash tables
     /// only (an `ordered_set` request raises `badarg` at creation). The stored
-    /// count is OTP's reduced `nlocks` (see the type doc), so `ets:info/2`
+    /// count is the reduced lock count (see the type doc), so `ets:info/2`
     /// reports `{debug_hash_fixed_number_of_locks, nlocks}`.
     ExplicitLocks(u32),
 }
@@ -317,17 +285,13 @@ impl WriteConcurrency {
 }
 
 /// Compute the `ets:info(T, write_concurrency)` value from the table's type,
-/// access mode, and requested option -- a pure function mirroring OTP's
+/// access mode, and requested option, a pure function mirroring OTP's
 /// status-flag derivation.
 ///
-/// OTP sets the fine-lock status flags only for non-`private` tables
-/// (`erl_db.c::ets_new_2` lines 2717 and 2743 both gate on `!(status &
-/// DB_PRIVATE)`), so a `private` table always reports `false` regardless of the
-/// requested option. Otherwise the requested form is reflected verbatim. The
-/// `ExplicitLocks` tuple is hash-only: an `ordered_set` request raises `badarg`
-/// at creation (line 2726 / the tree-table `else` branch line 2755), so that
-/// combination never reaches here. Return term per `erl_db.c::db_table_info`
-/// lines 5483-5496.
+/// A `private` table always reports `false` regardless of the requested option.
+/// Otherwise the requested form is reflected verbatim. The `ExplicitLocks`
+/// tuple is hash-only: an `ordered_set` request raises `badarg` at creation, so
+/// that combination never reaches here.
 pub fn effective_write_concurrency(
     table_type: TableType,
     access: AccessMode,
@@ -367,9 +331,6 @@ pub(crate) fn write_concurrency_term(wc: WriteConcurrency) -> Term {
 ///
 /// When a table owner exits, the table is either transferred to the heir
 /// (if configured) or destroyed.
-///
-/// OTP source: `erts/emulator/beam/erl_db.c::db_heir` and the `heir_data`
-/// / `heir_ref` fields of `DbTableCommon` (lines 250-260 in `erl_db.h`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeirConfig {
     /// No heir. Table is destroyed on owner exit.
@@ -383,12 +344,11 @@ pub enum HeirConfig {
     Pid {
         /// The PID of the heir process.
         pid: ErlPid,
-        /// The data term passed to the heir in the transfer message. A
-        /// [`Stored`] so it is GUARANTEED off-heap: the heir config is retained
-        /// in the table independent of the setting process's GC and read into
-        /// the `{'ETS-TRANSFER', ...}` message on owner exit, so a collectable
-        /// cell here would dangle (the use-after-free class). The `Stored` type
-        /// makes the off-heap detach unskippable at compile time.
+        /// The data term passed to the heir in the transfer message. A [`Stored`]
+        /// so it is guaranteed off-heap: the heir config is retained in the table
+        /// independent of the setting process's garbage collection and read into the
+        /// `{'ETS-TRANSFER', ...}` message on owner exit. The `Stored` type makes
+        /// the off-heap detach unskippable at compile time.
         data: Stored,
     },
 }
@@ -399,12 +359,8 @@ pub enum HeirConfig {
 
 /// Options supplied to `ets:new/2`.
 ///
-/// # OTP option parsing
-///
 /// Options are parsed left-to-right; later options override earlier ones.
 /// Unknown options raise `error:badarg`.
-///
-/// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` lines 1100-1200.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableOptions {
     /// The table type (default: `set`).
@@ -454,9 +410,6 @@ pub struct TableOptions {
     /// DREAM keeps a single exact table object counter. This option has no
     /// structural effect yet, but it is stored for honest read-back via
     /// `ets:info/2`.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` around
-    /// `am_decentralized_counters`; `erl_db.c::ets_info_2` at line 5512.
     pub decentralized_counters: bool,
 }
 
@@ -488,36 +441,21 @@ impl Default for TableOptions {
 /// OTP source: `erl_db_hash.c` (Hash backend) and `erl_db_tree.c`
 /// (AVL/BTreeMap backend for `ordered_set`).
 ///
-/// # Key type
+/// A table-owned stored object: a [`Term`] guaranteed to live off-heap
+/// (table-owned storage, not any process's collectable heap).
 ///
-/// Keys are `Term` values. `Term` implements `Ord` (BEAM term ordering),
-/// `Eq`, and `Hash`, so it can be used directly in both `HashMap` and
-/// `BTreeMap`.
+/// This is the compile-time half of the ownership boundary between process
+/// heaps and table storage. The table backend stores `Vec<Stored>`, and a
+/// `Stored` can only be produced by the `pub(crate)` constructors that detach
+/// the term into the off-heap arena, so there is no way to put a
+/// process-collectable cell into the table without going through a detach.
+/// `Deref<Target = Term>` lets every read site treat a `&Stored` as a `&Term`
+/// unchanged (copy-out, match-spec, comparison); only the write sites name
+/// `Stored` directly.
 ///
-/// A table-owned stored object: a [`Term`] that is GUARANTEED off-heap
-/// (table-owned `Box`-RAII / literal cells, not any process's collectable young
-/// `Region`).
-///
-/// This is the compile-time half of the ownership-boundary escape guard (the
-/// audit's guard 2; [`Term::debug_assert_off_heap`] is the runtime half). The
-/// table backend stores `Vec<Stored>`, and a `Stored` can ONLY be produced by
-/// [`Stored::detach`] (which `copy_into`s the off-heap arena) or mutated by
-/// [`Stored::set_tuple_element`] (which detaches the new element) -- there is no
-/// way to put a process-collectable cell into the table without going through a
-/// detach. That makes the use-after-free class (a write storing a shared
-/// `clone` that dangles after the writer GCs) a *type error*, not a runtime
-/// hazard. `Deref<Target = Term>` lets every read site treat a `&Stored` as a
-/// `&Term` unchanged (copy-out, match-spec, comparison); only the few write
-/// sites name `Stored`.
-// `pub` to match `HeirConfig` (which carries a `Stored`); the constructors
-// (`detach` / `set_tuple_element`) stay `pub(crate)`, so an external holder can
-// only `Deref` a `Stored` to `&Term`, never build or mutate one that bypasses
-// the off-heap detach.
-///
-/// Thin wrapper over the shared [`dreamvm_term::OffHeapTerm`] primitive (the same
-/// detach the persistent_term store and the timer wheel use); `Stored` exists as
-/// a distinct type so the ETS-specific constructors stay `pub(crate)` while the
-/// `Deref` read surface is shared.
+/// `pub` so it can appear as a field of [`HeirConfig`]; the constructors stay
+/// `pub(crate)`, so an external holder can only deref a `Stored` to `&Term`,
+/// never build or mutate one that bypasses the off-heap detach.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stored(OffHeapTerm);
 
@@ -1213,9 +1151,6 @@ impl Ord for OrderedKey {
 ///   `setopts` / one-shot registry-mint paths.
 /// - `storage`: the private table backend, with each variant carrying its own
 ///   locks.
-///
-/// OTP source: `erl_db.c` -- per-table `DbTable.rwlock` field used by
-/// `db_lock_take` and `db_lock_release`.
 pub struct Table {
     /// Opaque numeric table identifier.
     ///

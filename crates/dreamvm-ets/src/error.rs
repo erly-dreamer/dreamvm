@@ -1,37 +1,31 @@
 //! ETS error types.
 //!
-//! # OTP error model
-//!
 //! OTP's ETS raises `error:badarg` for most bad-argument conditions.
-//! `ets:lookup_element/3` raises `error:badarg` when the element index is
-//! out of bounds. Access violations raise `error:badarg` as well per OTP
-//! 29.0.1 behaviour.
-//!
-//! OTP source: `erts/emulator/beam/erl_db.c` -- each BIF entry function
-//! returns `DB_ERROR_*` codes that the top-level dispatcher maps to BEAM
-//! exceptions (lines 3000-3050 in OTP 29.0.1). See `db_lock_take` and
-//! `erts_db_process2tab`.
+//! `ets:lookup_element/3` raises `error:badarg` when the element index is out
+//! of bounds, and access violations raise `error:badarg`. Each `ets:*` BIF
+//! returns an internal error code that the top-level dispatcher maps to the
+//! BEAM exception shape; [`EtsError`] is the Rust boundary type for those
+//! codes.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 /// EEP-54 `error_info` `cause` sub-key values for faulting `ets:*` BIFs.
 ///
-/// OTP 29.0.1 attaches `#{cause => <Cause>, module => erl_stdlib_errors}` to
-/// the top stacktrace frame of a faulting ETS BIF, where `<Cause>` is one of
-/// the atoms below. The C source defines these as `EXI_*` macros aliasing
-/// `am_*` atoms in `erts/emulator/beam/erl_db.c` (lines 53-62 in OTP 29.0.1):
+/// OTP attaches `#{cause => <Cause>, module => erl_stdlib_errors}` to the top
+/// stacktrace frame of a faulting ETS BIF, where `<Cause>` is one of the atoms
+/// below:
 ///
-/// ```c
-/// #define EXI_TYPE     am_type        /* The type is wrong (or TRAP). */
-/// #define EXI_ID       am_id          /* The table identifier is invalid. */
-/// #define EXI_ACCESS   am_access      /* Insufficient access rights. */
-/// #define EXI_TAB_TYPE am_table_type  /* Unsupported table type for op. */
-/// #define EXI_BAD_KEY  am_badkey      /* No such key exists in the table. */
-/// #define EXI_KEY_POS  am_keypos      /* The element to update is the key. */
-/// #define EXI_POSITION am_position    /* The position is out of range. */
-/// #define EXI_OWNER    am_owner       /* Receiver is already the owner. */
-/// #define EXI_ALREADY_EXISTS am_already_exists /* The table id already exists. */
+/// ```text
+/// type        The type is wrong (or the call traps).
+/// id          The table identifier is invalid.
+/// access     Insufficient access rights.
+/// table_type Unsupported table type for the operation.
+/// badkey     No such key exists in the table.
+/// keypos     The element to update is the key.
+/// position   The position is out of range.
+/// owner      Receiver is already the owner.
+/// already_exists  The table id already exists.
 /// ```
 ///
 /// Not every ETS error condition carries a cause: many generic `badarg` paths
@@ -91,101 +85,85 @@ impl EtsCause {
 pub enum EtsError {
     /// The table identifier does not refer to a live table.
     ///
-    /// OTP: returned as `error:badarg` by all BIFs when the table is
-    /// not found (`erts_db_table_get` returns NULL in `erl_db.c`). Cause: `id`.
+    /// Returned as `error:badarg` by all BIFs when the table is not found.
+    /// Cause: `id`.
     NoSuchTable,
 
     /// The calling process does not have permission to access the table.
     ///
-    /// OTP: `erl_db.c` -- access check returns `DB_ERROR_BADPARAM` when
-    /// `is_tab_prot_lock_allowed` is false. Cause: `access`.
+    /// Cause: `access`.
     AccessDenied,
 
     /// A generic bad-argument condition (e.g. malformed match-spec, bad option
     /// list, non-integer counter field).
     ///
-    /// OTP: `DB_ERROR_BADPARAM` mapped to `error:badarg` with NO `cause`
-    /// sub-key -- just `#{module => erl_stdlib_errors}`.
+    /// Maps to `error:badarg` with no `cause` sub-key, just
+    /// `#{module => erl_stdlib_errors}`.
     BadArg,
 
     /// The key position (`keypos`) option is out of range, or an insert object
     /// is shorter than the table's keypos.
     ///
-    /// OTP: `ets:new/2` with a bad `{keypos, _}` raises plain `badarg` with NO
-    /// `cause`; an insert object shorter than keypos likewise has no cause.
-    /// Source: `erl_db.c::ets_new_2`, `db_put_*`.
+    /// `ets:new/2` with a bad `{keypos, _}` raises plain `badarg` with no
+    /// cause; an insert object shorter than keypos likewise carries no cause.
     BadKeyPos,
 
     /// A named table already exists with the given name.
     ///
-    /// OTP: `ets:new/2` raises `error:badarg` when `named_table` is given and
-    /// the name is already registered. Source: `erl_db.c::ets_new_2`.
-    /// Cause: `already_exists`.
+    /// `ets:new/2` raises `error:badarg` when `named_table` is given and the
+    /// name is already registered. Cause: `already_exists`.
     AlreadyExists,
 
     /// The object supplied to insert/delete_object is not a tuple.
     ///
-    /// OTP: objects must be tuples; `ets:insert/2` on a non-tuple raises badarg
-    /// with NO `cause`. Source: `erl_db_hash.c::db_put_hash` and
-    /// `erl_db_tree.c::db_put_tree`.
+    /// Objects must be tuples; `ets:insert/2` on a non-tuple raises `badarg`
+    /// with no cause.
     NotATuple,
 
     /// `lookup_element/3`: the element position is out of range in the matched
     /// object (or `pos == 0`).
     ///
-    /// OTP: raises `error:badarg` with NO `cause` -- just
-    /// `#{module => erl_stdlib_errors}`. (A *missing key* is a distinct
-    /// condition with cause `badkey`: see [`Self::BadKey`].)
-    /// Source: `erl_db.c::ets_lookup_element_3`.
+    /// Raises `error:badarg` with no cause. A missing key is a distinct
+    /// condition with cause `badkey` (see [`Self::BadKey`]).
     ElementNotFound,
 
     /// No object matches the key for a key-required operation
     /// (`lookup_element/3`, `update_counter/3`).
     ///
-    /// OTP: `error:badarg` with cause `badkey`. Source: `erl_db.c`
-    /// (`EXI_BAD_KEY`, lines 1534 and the `do_update_counter` key-not-found
-    /// path).
+    /// `error:badarg` with cause `badkey`.
     BadKey,
 
     /// The operation is unsupported for this table type (e.g.
     /// `update_counter` on a `bag`/`duplicate_bag`).
     ///
-    /// OTP: `error:badarg` with cause `table_type`. Source: `erl_db.c`
-    /// (`EXI_TAB_TYPE`, line 1515 for `do_update_counter`).
+    /// `error:badarg` with cause `table_type`.
     WrongTableType,
 
     /// The update position coincides with the key position.
     ///
-    /// OTP: `error:badarg` with cause `keypos`. Source: `erl_db.c`
-    /// (`EXI_KEY_POS`, the `position == keypos` check in `do_update_counter`
-    /// and `do_update_element`).
+    /// `error:badarg` with cause `keypos`.
     KeyPos,
 
     /// The update position is out of range (`< 1` or `> tuple arity`).
     ///
-    /// OTP: `error:badarg` with cause `position`. Source: `erl_db.c`
-    /// (`EXI_POSITION`, the bounds check in `do_update_counter` /
-    /// `do_update_element`).
+    /// `error:badarg` with cause `position`.
     BadPosition,
 
     /// `give_away/3` to the process that already owns the table.
     ///
-    /// OTP: `error:badarg` with cause `owner`. Source: `erl_db.c`
-    /// (`EXI_OWNER`, `ets_give_away_3` line 3121).
+    /// `error:badarg` with cause `owner`.
     Owner,
 
     /// `give_away/3` invoked by a process that does not own the table.
     ///
-    /// OTP: `error:badarg` with cause `not_owner` -- distinct from the generic
-    /// `access` cause other ops use for a protection violation. Source:
-    /// `erl_db.c` (`EXI_NOT_OWNER`, `ets_give_away_3` line 3115).
+    /// `error:badarg` with cause `not_owner`, distinct from the generic
+    /// `access` cause other operations use for a protection violation.
     NotOwner,
 
     /// The VM-wide ETS table limit (`+e`) has been reached.
     ///
-    /// OTP: `ets:new/2` raises `error:system_limit` when the table count
-    /// exceeds `db_max_tabs`. Source: `erl_db.c::ets_new_2` checks
-    /// `erts_no_of_ets_tables >= db_max_tabs`.
+    /// `ets:new/2` raises `error:system_limit` when the live table count reaches
+    /// the configured limit.
     SystemLimit,
 }
 
@@ -193,9 +171,8 @@ impl EtsError {
     /// The EEP-54 `cause` sub-key for this error, or `None` when OTP emits no
     /// `cause` (just `#{module => erl_stdlib_errors}`).
     ///
-    /// Each mapping is verified against the live OTP 29.0.1 oracle (see the
-    /// differential tests in `tests/oracle.rs`); see [`EtsCause`] for the C
-    /// source citations.
+    /// Each mapping is verified against the live OTP oracle in the
+    /// differential test suite.
     pub fn cause(&self) -> Option<EtsCause> {
         match self {
             Self::NoSuchTable => Some(EtsCause::Id),
@@ -218,16 +195,14 @@ impl EtsError {
 
     /// Convert this error into a BEAM exception.
     ///
-    /// Most ETS errors surface as `error:badarg`. `SystemLimit` surfaces as
-    /// `error:system_limit`, matching OTP's `ets:new/2` behaviour when the
-    /// table cap is hit (`erl_db.c::ets_new_2` -> `BIF_ERROR(EXC_SYSTEM_LIMIT)`).
+    /// Most ETS errors surface as `error:badarg`. [`Self::SystemLimit`] surfaces
+    /// as `error:system_limit`, matching `ets:new/2` when the table cap is hit.
     ///
     /// The exception carries the EEP-54 top-frame `error_info` map OTP attaches
     /// to a faulting ETS BIF: `#{cause => <Cause>, module => erl_stdlib_errors}`
     /// when [`Self::cause`] is `Some`, else `#{module => erl_stdlib_errors}`.
-    /// The interpreter's BIF intercept honours this map verbatim (it does not
-    /// re-stamp `module` when the BIF supplied its own `error_info`), so the
-    /// full map must be built here.
+    /// The interpreter's BIF intercept honours this map verbatim, so the full
+    /// map is built here rather than re-stamped upstream.
     pub fn into_exception(self) -> Exception {
         let base = match self {
             Self::SystemLimit => Exception::system_limit_no_interner(),

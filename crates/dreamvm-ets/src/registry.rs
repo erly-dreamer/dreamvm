@@ -1,22 +1,17 @@
 //! ETS table registry: creation, lookup by id/name, destruction, and BIF dispatch.
 //!
-//! `EtsRegistry` is the per-VM-node table of all live ETS tables. It owns:
-//! - Table creation (`new` / `ets:new/2` semantics).
-//! - Table lookup by `TableId` (numeric) or by name atom (for named tables).
-//! - Table destruction (`ets:delete/1`).
-//! - BIF implementations for `insert`, `lookup`, `delete`, `member`, `info`,
-//!   `select`, `match_object`, `give_away`, and friends.
+//! [`EtsRegistry`] is the per-VM-node table of all live ETS tables. It owns:
+//! - table creation (`new` / `ets:new/2` semantics);
+//! - table lookup by [`TableId`] (numeric) or by name atom (for named tables);
+//! - table destruction (`ets:delete/1`); and
+//! - the BIF implementations for `insert`, `lookup`, `delete`, `member`,
+//!   `info`, `select`, `match_object`, `give_away`, and friends.
 //!
-//! # Design
-//!
-//! `EtsRegistry` holds `Arc<Table>` entries. A `Table` carries its mutable
+//! `EtsRegistry` holds `Arc<Table>` entries. A [`Table`] carries its mutable
 //! state in interior-mutable cells (`access` atomic, `owner`/`name`/`heir`/
 //! `tid_ref` `RwLock`s) and its storage in per-variant locks, so callers deref
 //! the `Arc` directly; there is no outer table-wide `RwLock`. Reads therefore
 //! take only the relevant storage lock after resolving the table.
-//!
-//! OTP source: `erts/emulator/beam/erl_db.c` -- `erts_db_table_alloc` (new),
-//! `erts_db_table_get` (lookup), `erts_db_table_free` (delete).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,11 +82,8 @@ pub struct Tab2FileMeta {
 /// A plain-data snapshot of one ETS table, suitable for inclusion in a
 /// crashdump.
 ///
-/// Produced by [`EtsRegistry::ets_snapshot`] and converted to
-/// `dreamvm_logging::crashdump::EtsTableInfo` at the L9 capture site
-/// (`daemon_cmd.rs`). Kept here at L7 to avoid a dep-upward violation
-/// (dreamvm-ets -> dreamvm-logging would be a same-layer DAG edge, which ADR
-/// 0001 allows but is unnecessary; the conversion is one-liner at L9).
+/// Produced by [`EtsRegistry::ets_snapshot`] and converted to the logging
+/// layer's crashdump type at the capture site.
 #[derive(Debug, Clone)]
 pub struct EtsTableSnapshot {
     /// The owning PID formatted as `<N.N.N>`.
@@ -141,15 +133,12 @@ impl TableId {
 /// Mint a fresh node-local Erlang reference from the VM-wide ref counter.
 ///
 /// Used for the ETS tid (`ets:new/2`) and the compiled match-spec handle
-/// (`ets:match_spec_compile/1`), both of which OTP represents as references
-/// (a magic ref in C BEAM). The node slot is the `nonode@nohost` boot
-/// sentinel: an ETS tid / compiled-MS ref is a node-local identity that never
-/// legitimately crosses the wire as a usable handle, and a creation-0 local
-/// ref renders its channel slot as `0` (local) regardless of the node atom --
-/// the same convention `make_ref/0` / `fresh_ref` use.
-///
-/// OTP source: `erl_db.c::make_tid` (a small magic ref) and
-/// `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
+/// (`ets:match_spec_compile/1`), both of which OTP represents as references.
+/// The node slot is the `nonode@nohost` boot sentinel: an ETS tid or
+/// compiled-MS ref is a node-local identity that never legitimately crosses the
+/// wire as a usable handle, and a creation-0 local ref renders its channel slot
+/// as `0` (local) regardless of the node atom, the same convention `make_ref/0`
+/// uses.
 fn mint_local_ref() -> ErlRef {
     let counter = next_ref_counter();
     let (lo, hi) = ref_counter_words(counter);
@@ -179,7 +168,7 @@ pub struct EtsRegistry {
     /// table at creation. This is the value `ets:new/2` returns to user code
     /// (`is_reference(Tid)` is `true`, matching OTP 27+); `tid_term_for`
     /// hands it back to BIF shims and the `ets:all/0` / `whereis` / ETS-TRANSFER
-    /// surfaces. N5 (ADR 0013 section 3); OTP `erl_db.c::make_tid`.
+    /// surfaces.
     tid_refs: HashMap<TableId, dreamvm_term::OffHeapTerm>,
     /// Reverse index: the minted tid ref -> `TableId`, keyed on the canonical
     /// `erly_symbols::Ref` (creation-free local identity). `resolve` consults
@@ -187,23 +176,20 @@ pub struct EtsRegistry {
     /// form (`TableId::to_term`) remains accepted as an internal round-trip
     /// shim for in-VM controllers that hold a `TableId` directly.
     ref_to_id: HashMap<ErlRef, TableId>,
-    /// Compiled match-spec store: a minted reference (`ets:match_spec_compile/1`)
-    /// -> the source spec it was compiled from. The reference is opaque and
-    /// `is_reference`-true like OTP's magic ref; `match_spec_run/2` and
-    /// `is_compiled_ms/1` resolve it here. N5 (ADR 0013 section 3); OTP
-    /// `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
+    /// Compiled match-spec store: a minted reference
+    /// (`ets:match_spec_compile/1`) -> the source spec it was compiled from.
+    /// The reference is opaque and `is_reference`-true like OTP's magic ref;
+    /// `match_spec_run/2` and `is_compiled_ms/1` resolve it here.
     compiled_ms: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
     /// Monotonically increasing ID counter.
     next_id: u64,
     /// Maximum number of simultaneously existing tables (`+e`).
     ///
-    /// OTP 29 defaults to 8 192 (`DB_DEF_MAX_TABS` in `erl_db.h`) and clamps a
-    /// smaller `+e` value back to that default during ETS initialization.
-    /// When the table count reaches this limit, `new_table` returns
-    /// `Err(EtsError::SystemLimit)`.
+    /// Maximum number of simultaneously existing tables (`+e`).
     ///
-    /// OTP source: `erl_db.c::ets_new_2` checks
-    /// `erts_no_of_ets_tables >= db_max_tabs`.
+    /// OTP defaults to 8 192 and clamps a smaller `+e` value back to that
+    /// default during ETS initialization. When the table count reaches this
+    /// limit, `new_table` returns `Err(EtsError::SystemLimit)`.
     max_tables: u32,
 }
 
@@ -239,8 +225,6 @@ impl EtsRegistry {
     /// Number of live ETS tables in this registry.
     ///
     /// Used by `erlang:system_info(ets_count)` and `erlang:memory(ets)`.
-    /// OTP source: `erl_bif_info.c::system_info_1` `am_ets_count` reads
-    /// the ERTS-internal table counter `erts_no_of_ets_tables`.
     pub fn table_count(&self) -> usize {
         self.tables.len()
     }
@@ -251,14 +235,19 @@ impl EtsRegistry {
 
     /// Create a new ETS table.
     ///
-    /// `name` is the atom name of the table (always required by OTP `ets:new/2`;
+    /// `name` is the atom name of the table (always required by `ets:new/2`;
     /// the name is used as the identifier only if `named_table` is in `opts`).
     ///
-    /// Returns the `TableId` on success. Returns `Err(EtsError::SystemLimit)`
-    /// when the VM-wide table count has reached `max_tables`.
+    /// Returns the [`TableId`] on success. Returns
+    /// [`Err(EtsError::SystemLimit)`](EtsError::SystemLimit) when the VM-wide
+    /// table count has reached `max_tables`.
     ///
-    /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` (lines 1100-1200);
-    /// limit check: `erts_no_of_ets_tables >= db_max_tabs`.
+    /// # Errors
+    ///
+    /// - [`EtsError::SystemLimit`] if the table count is at the limit.
+    /// - [`EtsError::AlreadyExists`] if `named_table` is set and a table with
+    ///   that name already exists.
+    /// - [`EtsError::BadArg`] if the name is not an atom.
     pub fn new_table(
         &mut self,
         name: Term,
@@ -335,8 +324,8 @@ impl EtsRegistry {
     /// The externally-visible tid term (an Erlang reference) for a table.
     ///
     /// This is the value `ets:new/2` returns to user code for an anonymous
-    /// table, and what `ets:all/0` / `ets:whereis/1` / the ETS-TRANSFER message
-    /// report. `None` only for an unknown id. N5 (ADR 0013 section 3).
+    /// table, and what `ets:all/0`, `ets:whereis/1`, and the ETS-TRANSFER
+    /// message report. `None` only for an unknown id.
     pub fn tid_term_for(&self, id: TableId) -> Option<Term> {
         self.tid_refs.get(&id).map(|term| term.as_term().clone())
     }
@@ -345,9 +334,7 @@ impl EtsRegistry {
     // Lookup by ID or name
     // -----------------------------------------------------------------------
 
-    /// Look up a table by `TableId`.
-    ///
-    /// OTP source: `erts_db_table_get` in `erl_db.c`.
+    /// Look up a table by [`TableId`].
     pub fn get_by_id(&self, id: TableId) -> Option<Arc<Table>> {
         self.tables.get(&id).cloned()
     }

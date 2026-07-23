@@ -1,41 +1,102 @@
-//! Erlang Term Storage for DREAM.
+//! Erlang Term Storage for a DREAM VM.
 //!
-//! # What this crate is
+//! Provide VM-scoped ETS tables, ownership and heir transfer, match
+//! specifications, snapshot I/O, and the `ets:*` BIF dispatch tables that the
+//! interpreter calls into. Each VM owns one [`EtsRegistry`] as its table
+//! directory; tables are shared as `Arc<Table>` and each table synchronizes
+//! its own metadata and storage independently.
 //!
-//! This crate implements VM-scoped ETS tables, ownership and heir behavior,
-//! match specifications, snapshot I/O, and the context-bearing BIF dispatch
-//! tables consumed by the interpreter. [`EtsRegistry`] is the node-local table
-//! directory; it shares live tables as `Arc<Table>`, while each [`Table`]
-//! synchronizes its own metadata and storage.
+//! Most application authors do not use this crate directly. BEAM code reaches
+//! ETS through the `ets:*` BIFs, which the interpreter routes to the
+//! [`ETS_BIF_REGISTRY`] dispatch table. Runtime integrations that own the
+//! scheduler drive loop construct an [`EtsRegistry`] and call
+//! [`EtsRegistry::handle_owner_exit`] on process exit via [`EtsOwnerExitHook`].
+//!
+//! # Example
+//!
+//! Creating a named table, inserting an object, and reading it back. The
+//! registry is shared across scheduler threads behind a `RwLock`:
+//!
+//! ```no_run
+//! use std::sync::{Arc, RwLock};
+//!
+//! use dreamvm_ets::{EtsRegistry, TableOptions};
+//! use dreamvm_term::Term;
+//! use erly_symbols::Pid as ErlPid;
+//!
+//! let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+//! let caller = ErlPid::new("nonode@nohost".parse().unwrap(), 1, 0, 0);
+//! let name: erly_symbols::Atom = "scores".parse().unwrap();
+//!
+//! // A named table is reachable by its atom name from any process.
+//! registry.write().unwrap().new_table(
+//!     Term::atom(name.clone()),
+//!     TableOptions { named_table: true, ..Default::default() },
+//!     caller.clone(),
+//! )?;
+//!
+//! let tid = Term::atom(name);
+//! registry.read().unwrap().insert(
+//!     &tid,
+//!     &caller,
+//!     Term::tuple(vec![Term::int(1), Term::int(100)]),
+//! )?;
+//!
+//! // Each object-returning read copies terms into the caller's arena, so a
+//! // later mutation cannot change what was read here.
+//! let rows = registry.read().unwrap().lookup(&tid, &caller, Term::int(1))?;
+//! # Ok::<(), dreamvm_ets::EtsError>(())
+//! ```
+//!
+//! # Background: ETS for Rust readers
+//!
+//! Erlang Term Storage (ETS) is the BEAM's shared in-memory key-value store.
+//! Unlike a Rust `HashMap`, an ETS table outlives the process that created it:
+//! each table has one owner process, and when that process exits the table is
+//! either destroyed or transferred to a configured heir process. Tables come in
+//! four kinds (`set`, `ordered_set`, `bag`, `duplicate_bag`) with three access
+//! modes (`public`, `protected`, `private`).
 //!
 //! Objects cross an explicit ownership boundary. Writes detach terms into
 //! table-owned off-heap storage, and object-returning reads copy terms into the
-//! caller's current arena. This prevents process collection from invalidating
-//! table data and prevents later table mutation from changing an earlier read.
+//! caller's current arena. This keeps process garbage collection from
+//! invalidating table data, and keeps a later table mutation from changing an
+//! earlier read.
 //!
-//! `{read_concurrency, true}` selects sharded storage. The
-//! `write_concurrency` and `decentralized_counters` options are preserved and
-//! reported but do not yet select distinct implementations.
+//! # Main entry points
 //!
-//! # OTP compatibility
+//! - [`EtsRegistry`] owns the per-VM table directory: creation, lookup by id
+//!   or name, destruction, and every `ets:*` operation.
+//! - [`Table`] is a single table, resolved as `Arc<Table>` from the registry
+//!   and locked at the storage level rather than around the whole table.
+//! - [`TableOptions`] captures the `ets:new/2` options (type, access, keypos,
+//!   named table, heir, read and write concurrency).
+//! - [`compile_match_spec`] and [`MatchSpec`] compile the match-spec programs
+//!   used by `ets:select/2`, `ets:match/2`, and tracing.
+//! - [`ETS_BIF_REGISTRY`] and [`ETS_HO_BIF_REGISTRY`] are the static dispatch
+//!   tables the interpreter consults for every `ets:*/N` call.
+//! - [`EtsOwnerExitHook`] carries the owner PID the scheduler passes to
+//!   [`EtsRegistry::handle_owner_exit`] on process exit.
 //!
-//! Table semantics follow the pinned OTP release. The primary sources are:
+//! # Related crates
 //!
-//! - Top-level dispatch: `erts/emulator/beam/erl_db.c`
-//! - Hash backend: `erts/emulator/beam/erl_db_hash.c`
-//! - Ordered backend: `erts/emulator/beam/erl_db_tree.c`
-//! - Match specifications: `erts/emulator/beam/erl_db_util.c`
-//! - User-facing module: `lib/stdlib/src/ets.erl`
+//! Application authors use the facade crate `dreamvm-native`, which exposes ETS
+//! through the BEAM BIF surface driven by the `dreamvm-interp` interpreter. The
+//! `erly-ets-snapshot` and `erly-disk-log` format crates own the on-disk
+//! representation used by `ets:tab2file` and `ets:file2tab`.
 //!
-//! # Layer
+//! # Runtime stance and limitations
 //!
-//! Layer 7. The interpreter consumes this crate's dispatch tables; the
-//! scheduler owns the registry and invokes [`EtsOwnerExitHook`] when a process
-//! exits. This crate does not depend upward on either layer.
+//! `dreamvm-ets` is runtime-bound: it owns mutable table state and uses
+//! `std::sync` locks (`RwLock`, atomics) rather than async primitives. The
+//! scheduler is responsible for wrapping the registry in an `RwLock` and for
+//! invoking the owner-exit hook; the crate does not pick an async runtime.
 //!
-//! # Scope doc
-//!
-//! `docs/crates/dreamvm-ets.md`.
+//! `{read_concurrency, true}` selects sharded storage for keyed read scaling.
+//! The `write_concurrency` and `decentralized_counters` options are parsed,
+//! retained, restored from snapshots, and reported by `ets:info/2`, but they do
+//! not select distinct storage or counter implementations. The table count
+//! limit defaults to OTP's 8 192 and is raised with the `+e` flag.
 
 #![forbid(unsafe_code)]
 
