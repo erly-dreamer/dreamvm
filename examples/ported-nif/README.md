@@ -1,37 +1,28 @@
 # Check Rustler source compatibility and a DREAM-native port
 
 This example checks the Rustler source subset used by one Elixir NIF wrapper
-and shows the corresponding hand-written DREAM port. It runs the same corpus
-three ways (binaries, signed lists, UTF-8 strings, tuples, integers, atoms,
-pids, references, options, tagged results, maps, ranges, paths, truthiness,
-Erlang-style options, list/tuple/map/binary/iodata helpers, double-ended map
-iteration, term inspection, a
-call-scoped mutable `NewBinary`, a custom codec, product and enum derives,
-semantic return and error variants, aliases, bad arguments, decode/body/encode
-panics, a nested direct-Term round trip, and normal/dirty timeslice
-observations). The dirty path additionally covers call-scoped terms, binaries,
-references, a borrowed application decoder, atom-independent serde, fallible
-success/`BadArg` and raised term payloads, and panic containment. It also checks
-normal-process Env caller/liveness, remote-pid rejection, Latin-1 atom creation
-and existing-only lookup, atom text conversion,
-`error_tuple`, process lookup by direct pid or registered name, fresh call-scoped
-references, and OTP's serial-before-number local-pid ordering:
+and shows the corresponding hand-written DREAM port. The same corpus runs three
+ways and produces byte-identical ETF: on stock BEAM with Rustler, as a
+hand-written DREAM `#[bif]` port, and with the unchanged Rustler crate built
+through the DREAM compatibility shim.
 
-The Rustler-only comparison additionally checks
-`thread::is_scheduler_thread()` in normal, dirty CPU, dirty I/O, and module-load
-callback contexts. A child host thread spawned inside dirty work reports false,
-showing that scheduler context does not leak through thread creation.
-It also checks the feature-gated high-level Serde surface across a load-callback
-binary, borrowed text, an Elixir struct, maps, lists, options, every enum
-variant shape, and non-finite-float rejection. The non-finite rows call real
-generated NIFs and pin Rustler/OTP's exact asymmetry: `SerdeTerm<f32>` raises
-`badarg`, while `SerdeTerm<f64>` panics during wrapper encoding and raises
-`nif_panicked`. A generated precedence row discards the pending `f32` badarg
-and then raises `after_nonfinite`, proving that an explicit later exception
-wins on both runtimes.
-The lifecycle comparison also retains a resource term across module deletion,
-purge, and a fresh load: the term remains an opaque reference, the new exact
-resource type rejects it with `badarg`, and a newly allocated resource works.
+From the DREAM repository root, run:
+
+```console
+just ported-nif
+```
+
+The check builds and runs the Rustler library with the pinned OTP and Elixir
+toolchain, records its corpus, removes the shared library, then assembles two
+DREAM executables (the hand-written port and the unmodified Rustler crate
+through the shim), copies each alone to a clean directory, and runs the same
+corpus. The check finishes with:
+
+```text
+check-ported-nif: ok
+```
+
+## The three legs of the check
 
 1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle,
    meaning the trusted baseline whose observable result DREAM must match.
@@ -57,9 +48,7 @@ The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
 upstream dependency requirement for the `.so` leg, not a change to DREAM's
 workspace or source-shim MSRV.
 
-The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
-uses this fixture as the Rustler door and explains when to keep the shim path
-or choose the DREAM-native door.
+## Source files
 
 Start with these files:
 
@@ -78,23 +67,42 @@ Start with these files:
   [`dream.build.rustler.toml`](dream.build.rustler.toml) assembles the
   unmodified Rustler crate (`rustler_shim = true` injects the shim `[patch]`).
 
-From the DREAM repository root, run:
-
-```console
-just ported-nif
-```
-
-The check builds and runs the Rustler library with the pinned OTP and Elixir
-toolchain, records its corpus, removes the shared library, then assembles two
-DREAM executables (the hand-written port and the unmodified Rustler crate
-through the shim), copies each alone to a clean directory, and runs the same
-corpus. The check finishes with:
-
-```text
-check-ported-nif: ok
-```
+The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
+uses this fixture as the Rustler door and explains when to keep the shim path
+or choose the DREAM-native door.
 
 ## What this fixture checks
+
+The corpus runs on all three legs: binaries, signed lists, UTF-8 strings,
+tuples, integers, atoms, pids, references, options, tagged results, maps,
+ranges, paths, truthiness, Erlang-style options, list/tuple/map/binary/iodata
+helpers, double-ended map iteration, term inspection, a call-scoped mutable
+`NewBinary`, a custom codec, product and enum derives, semantic return and
+error variants, aliases, bad arguments, decode/body/encode panics, a nested
+direct-Term round trip, and normal/dirty timeslice observations. The dirty
+path additionally covers call-scoped terms, binaries, references, a borrowed
+application decoder, atom-independent serde, fallible success/`BadArg` and
+raised term payloads, and panic containment. It also checks normal-process Env
+caller/liveness, remote-pid rejection, Latin-1 atom creation and existing-only
+lookup, atom text conversion, `error_tuple`, process lookup by direct pid or
+registered name, fresh call-scoped references, and OTP's serial-before-number
+local-pid ordering.
+
+The Rustler-only comparison additionally checks `thread::is_scheduler_thread()`
+in normal, dirty CPU, dirty I/O, and module-load callback contexts. A child
+host thread spawned inside dirty work reports false, showing that scheduler
+context does not leak through thread creation. It also checks the feature-gated
+high-level Serde surface across a load-callback binary, borrowed text, an
+Elixir struct, maps, lists, options, every enum variant shape, and
+non-finite-float rejection. The non-finite rows call real generated NIFs and
+pin Rustler/OTP's exact asymmetry: `SerdeTerm<f32>` raises `badarg`, while
+`SerdeTerm<f64>` panics during wrapper encoding and raises `nif_panicked`. A
+generated precedence row discards the pending `f32` badarg and then raises
+`after_nonfinite`, proving that an explicit later exception wins on both
+runtimes. The lifecycle comparison also retains a resource term across module
+deletion, purge, and a fresh load: the term remains an opaque reference, the
+new exact resource type rejects it with `badarg`, and a newly allocated
+resource works.
 
 The shim path and the hand-written port are different migration choices:
 
