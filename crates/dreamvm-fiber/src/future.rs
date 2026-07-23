@@ -23,7 +23,7 @@
 //! same-thread teardown still runs those destructors. An unpolled coroutine has
 //! no live user stack and records its thread when first polled.
 //! Thread pinning is required because a stackful body may hold `!Send` values,
-//! such as `Rc`, across a suspension. ADR 0033 records the decision.
+//! such as `Rc`, across a suspension.
 #![allow(unsafe_code)]
 
 use std::future::Future;
@@ -56,7 +56,7 @@ pub type FiberOutcome = Result<Term, Exception>;
 
 /// The coroutine shape: resume/yield payloads travel over the ambient
 /// per-poll channel (`crate::channel`), so the corosensei generics stay
-/// unit -- the yield is just "I parked; the desire is in the channel".
+/// unit; the yield is just "I parked; the desire is in the channel".
 type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
 
 /// A raw coroutine body for scheduler integration tests.
@@ -82,6 +82,16 @@ impl TestCoroutine {
 ///
 /// Runtime code installs this value as a process's pending trap. The scheduler
 /// polls it with the ambient resume channel installed.
+///
+/// # Cancellation
+///
+/// Dropping a parked `FiberFuture` is the cancellation path. On its owning
+/// scheduler thread, drop force-unwinds the suspended coroutine so Rust
+/// destructors run, and any in-flight remote call is removed from the
+/// distribution monitor and request queues; once a call has been sent,
+/// ordinary process-exit cleanup demonitors the target. A wrong-thread drop
+/// (a safe-caller lifecycle violation) deliberately leaks the coroutine stack
+/// rather than run thread-affine destructors on the wrong thread.
 pub struct FiberFuture {
     /// `Option` lets `Drop` take and leak a suspended coroutine if a safe caller
     /// violates the runtime's thread-home lifecycle. It is `Some` for every
@@ -138,20 +148,22 @@ impl FiberFuture {
         }
     }
 
-    /// Wrap a fiber BODY (`FnOnce(&mut Fiber) -> FiberOutcome`) as the trap
+    /// Wrap a fiber body (`FnOnce(&mut Fiber) -> FiberOutcome`) as the trap
     /// future: build its coroutine on a `stack_bytes` stack, and on the first
     /// resume construct the [`Fiber`] handle (carrying the init-ack hook) and
-    /// run the body. Confines `corosensei` to this crate -- the host tier hands
-    /// in a plain body closure and never names the coroutine.
+    /// run the body. This confines `corosensei` to the crate: the host tier
+    /// hands in a plain body closure and never names the coroutine.
     ///
     /// The body itself maps its `Result<(), ExitReason>` onto a [`FiberOutcome`]
     /// (host-side, since `ExitReason` is above this layer): `Ok` -> a normal
     /// result term, `Err`/verb-error -> the exit exception. A panic inside the
-    /// body is caught by [`poll`](Future::poll) as `{rust_panic, Msg}` (and
+    /// body is caught by [`poll`](Future::poll) as `{rust_panic, Msg}`, and
     /// invokes the configured pre-ack fault hook if initialization has not yet
-    /// been acknowledged).
+    /// been acknowledged.
     ///
-    /// Fails only if the stack allocation fails (`DefaultStack::new`).
+    /// # Errors
+    ///
+    /// Returns `Err` only if the coroutine stack allocation fails.
     pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Fiber) -> FiberOutcome + Send + 'static,

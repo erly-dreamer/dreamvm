@@ -1,36 +1,83 @@
-//! Blocking-style Rust processes on VM-owned coroutine stacks.
+//! Run blocking-style Rust process bodies on VM-owned coroutine stacks.
 //!
-//! A fiber has a BEAM pid and mailbox. Its body calls methods on [`Fiber`] to
-//! receive, sleep, send, or call. Those methods yield the coroutine; the
+//! A *fiber* is a cooperative, stackful coroutine: a Rust process body that
+//! writes ordinary straight-line code (receive, sleep, send, call) but parks
+//! its coroutine at each such operation instead of holding an OS thread. The
 //! scheduler performs the requested effect and later resumes the same Rust
-//! stack. The coroutine never holds direct process-table access.
+//! stack on the same OS thread. Many fibers share one scheduler thread.
 //!
-//! Received deliveries own detached term storage, so a parked fiber does not
-//! retain a borrow into a movable process heap. Fibers are pinned to the
-//! scheduler thread that first polls them, which permits ordinary `!Send`
-//! locals inside the body. The narrow `unsafe impl Send` used to hand the
-//! wrapper to its scheduler is audited in [`future`]. Polling enforces the
-//! scheduler-thread pin, while a wrong-thread drop contains the violation
-//! without touching thread-affine stack state.
+//! Each fiber has a normal BEAM pid and mailbox, so it joins links, monitors,
+//! distribution, and tracing like any other process. The body never holds
+//! direct process-table access: it calls methods on [`Fiber`] to receive,
+//! sleep, send, or call; those methods record a [`Desire`] on a per-poll
+//! channel, yield the coroutine, and read the scheduler's result on resume.
 //!
-//! Process bodies normally receive a [`Fiber`] through
-//! `dreamvm_native::process::ProcessSpec::fiber`. The handle can also be used
-//! in runtime integrations that define the body elsewhere:
+//! # Quick start
+//!
+//! A process body receives `&mut Fiber` and drives its mailbox and effects
+//! through it. This compiles against the crate as written:
 //!
 //! ```
 //! use dreamvm_fiber::Fiber;
 //! use dreamvm_messaging::Delivery;
 //!
-//! fn receive_one(fiber: &mut Fiber<'_>) {
-//!     match fiber.recv::<u64>() {
-//!         Delivery::Call { .. } | Delivery::Cast(_) | Delivery::Info(_) => {}
-//!         _ => {}
+//! fn worker(fiber: &mut Fiber<'_>) {
+//!     loop {
+//!         match fiber.recv::<u64>() {
+//!             Delivery::Info(0) => break,
+//!             Delivery::Info(_) | Delivery::Cast(_) | Delivery::Call { .. } => {}
+//!             _ => {}
+//!         }
 //!     }
 //! }
 //! ```
 //!
-//! See `docs/crates/dreamvm-fiber.md` for the crate contract and
-//! `docs/rust-interop/03-env-and-suspend.md` for author guidance.
+//! Application code normally reaches this type through
+//! `dreamvm_native::process::ProcessSpec::fiber`, which wraps the body as a
+//! [`FiberFuture`] and spawns the process.
+//!
+//! # Background
+//!
+//! A fiber is the Rust analogue of a green thread or goroutine. Unlike a
+//! Tokio task, the body is stackful: local variables, borrows, and destructors
+//! live across a suspension, so the body may use ordinary `!Send` values such
+//! as `Rc`. That is sound only because a fiber is permanently pinned to the
+//! scheduler thread that first polls it; it never migrates.
+//!
+//! Messages delivered to a body are detached values, so a parked fiber does
+//! not retain a borrow into a movable process heap. Fiber processes also use
+//! off-heap message queues for the same ownership reason.
+//!
+//! # Main entry points
+//!
+//! - [`Fiber`]: the body's handle for mailbox receives and VM effects.
+//! - [`FiberFuture`], [`FiberBuild`], [`FiberOutcome`]: the trap future the
+//!   scheduler polls, plus its construction and result types.
+//! - [`Desire`], [`Resume`]: the per-poll request and result protocol between a
+//!   suspending method and the scheduler.
+//! - [`fiber_bootstrap`]: the synthetic entry BIF that turns a deposited
+//!   [`FiberFuture`] into a process trap.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-native` exposes `ProcessSpec::fiber`, the public spawn path most
+//!   authors use.
+//! - `dreamvm-host-runtime` constructs fibers through the process tier.
+//! - `dreamvm-sched` owns the process-table effects, mailbox wakeups, timers,
+//!   and distribution queues that the desires resolve against.
+//!
+//! # Runtime stance and limitations
+//!
+//! Fibers are cooperative and thread-pinned, not a standalone async runtime.
+//! The crate contains one audited `unsafe impl Send` on [`FiberFuture`],
+//! justified by thread pinning plus a wrong-thread drop that leaks the
+//! coroutine rather than run thread-affine destructors; see the safety
+//! discussion on [`FiberFuture`].
+//!
+//! This tier is experimental. The process and safety semantics are settled,
+//! but parts of the effect surface and idle scheduling are still maturing. The
+//! crate is not a general-purpose green-thread library: it provides no detached
+//! fibers and no scheduler of its own.
 
 // The only unsafe code is the pinning-justified `Send` implementation on the
 // fiber-future wrapper. `future.rs` documents the invariant, enforces thread

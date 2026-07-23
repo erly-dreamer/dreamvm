@@ -40,8 +40,8 @@ pub enum Resume {
     /// First poll: no verb is parked; the body (or its next segment) just runs.
     Start,
     /// A mailbox await resolved: the message the scheduler's slot-entry
-    /// `take_matching` removed from the inbox (ADR 0031), already detached
-    /// (the fiber tier spawns with `message_queue_data = off_heap`).
+    /// `take_matching` removed from the inbox, already detached (the fiber
+    /// tier spawns with `message_queue_data = off_heap`).
     Message(Term),
     /// A deadline-bearing await expired with no match.
     TimedOut,
@@ -106,11 +106,11 @@ pub enum Resume {
 ///
 /// The two mailbox forms have intentionally different behavior:
 ///
-/// - [`MailboxAny`](Self::MailboxAny) -- the plain `receive Msg -> Msg end`:
-///   take the head of the queue regardless of shape. `Inbox::try_receive`
+/// - [`MailboxAny`](Self::MailboxAny): the plain `receive Msg -> Msg end`,
+///   taking the head of the queue regardless of shape. `Inbox::try_receive`
 ///   provides this head-of-queue FIFO behavior.
-/// - [`MailboxRefs`](Self::MailboxRefs) -- `recv_refs` / the gen_call reply
-///   await: take the first message carrying one of `refs` at the fixed OTP
+/// - [`MailboxRefs`](Self::MailboxRefs): `recv_refs`, the gen_call reply
+///   await, taking the first message carrying one of `refs` at the fixed OTP
 ///   reply position. This uses `MailboxAwait::take_matching`; the fiber
 ///   boundary unwraps its `{ok, Msg}` result.
 #[derive(Debug)]
@@ -291,9 +291,14 @@ struct ChannelState {
 }
 
 /// Poller side: install the channel with the resume payload for this poll.
+///
 /// Call immediately before polling a fiber-carrying trap, on the owning
-/// scheduler thread. Panics if a channel is already installed (nested fiber
-/// polls cannot happen: one scheduler thread polls one trap at a time).
+/// scheduler thread.
+///
+/// # Panics
+///
+/// Panics if a channel is already installed. Nested fiber polls cannot happen
+/// by construction: one scheduler thread polls one trap at a time.
 pub fn install(resume: Resume) {
     install_inner(resume, None);
 }
@@ -344,11 +349,16 @@ pub fn take_down() -> Option<Desire> {
     FIBER_CHANNEL.with(|c| c.borrow_mut().take().and_then(|s| s.desire))
 }
 
-/// Verb side (inside the poll, on the coroutine stack; the `Fiber` handle
-/// consumes these -- public so the handle and the crate integration tests
-/// share one surface): take this resume's
-/// completion payload. Panics outside an installed channel -- a suspend verb
-/// running outside a fiber poll is a wiring bug, never user error.
+/// Verb side: take this resume's completion payload.
+///
+/// Called inside the poll, on the coroutine stack. Public so the `Fiber`
+/// handle and the crate integration tests share one surface.
+///
+/// # Panics
+///
+/// Panics outside an installed channel, or if the resume payload was already
+/// taken this poll. A suspend verb running outside a fiber poll is a wiring
+/// bug, never user error.
 pub fn take_resume() -> Resume {
     FIBER_CHANNEL.with(|c| {
         c.borrow_mut()
@@ -361,8 +371,12 @@ pub fn take_resume() -> Resume {
 }
 
 /// Verb side: record the park desire for the poller to apply, then the verb
-/// yields. Panics outside an installed channel (wiring bug) or if a desire
-/// was already recorded this poll (one park per poll by construction).
+/// yields.
+///
+/// # Panics
+///
+/// Panics outside an installed channel (a wiring bug), or if a desire was
+/// already recorded this poll. One park per poll by construction.
 pub fn record_desire(desire: Desire) {
     FIBER_CHANNEL.with(|c| {
         let mut slot = c.borrow_mut();

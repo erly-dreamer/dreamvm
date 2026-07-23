@@ -30,10 +30,9 @@
 //! [`Delivery::PgJoin`]/`PgLeave` rather than `Foreign`. The mask is mirrored
 //! fiber-local (only this fiber's own verbs arm it).
 //!
-//! `send` and the first `self_pid` query are immediate operations in BEAM code,
-//! but currently park the fiber for a scheduler slot so the poller can perform
-//! them. Callers should treat every effect method as a cooperative scheduling
-//! point rather than depend on its current poll count.
+//! `send` and the first `self_pid` query park the fiber for a scheduler slot
+//! so the poller can perform them. Treat every effect method as a cooperative
+//! scheduling point rather than depending on its current poll count.
 
 use corosensei::Yielder;
 use dreamvm_error::Exception;
@@ -76,7 +75,7 @@ impl Timeout {
         Self(None)
     }
 
-    /// The relative timeout in ms, or `None` for `infinity` -- the shape the
+    /// The relative timeout in ms, or `None` for `infinity`: the shape the
     /// [`Desire`] carries.
     fn as_relative_ms(self) -> Option<u64> {
         self.0.map(duration_to_relative_ms)
@@ -102,10 +101,10 @@ fn duration_to_relative_ms(duration: Duration) -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
-/// The deadline of a [`Fiber::recv_timeout`] / [`Fiber::recv_refs`] elapsed with no
-/// matching message. (A fiber's mailbox never "closes" -- the fiber IS the
-/// process -- so a timeout is the only non-delivery outcome, unlike the
-/// channel-backed async/thread tiers whose `RecvTimeout` also carries `Closed`.)
+/// The deadline of a [`Fiber::recv_timeout`] / [`Fiber::recv_refs`] elapsed
+/// with no matching message. A fiber's mailbox never "closes" (the fiber is
+/// the process), so a timeout is the only non-delivery outcome, unlike the
+/// channel-backed async/thread tiers whose `RecvTimeout` also carries `Closed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvTimeout;
 
@@ -144,8 +143,8 @@ pub enum CallError {
     /// The server could not be monitored (`noproc` or `noconnection`), or it
     /// exited mid-call carrying `reason` (the gen_call `DOWN`).
     ServerDown(OwnedTerm),
-    /// The reply arrived but did not decode into `R::Reply` (a protocol
-    /// mismatch -- the server answered a shape the caller does not expect).
+    /// The reply arrived but did not decode into `R::Reply`: a protocol
+    /// mismatch where the server answered a shape the caller does not expect.
     Decode(dreamvm_nif::ConvError),
     /// The reply did not have the protocol shape required by the operation.
     InvalidReply,
@@ -285,20 +284,20 @@ pub struct Fiber<'y> {
     /// The coroutine yield handle: a suspend verb parks by `yielder.suspend(())`.
     yielder: &'y Yielder<(), ()>,
     /// Fired once, at the first receive verb: the init-handshake ack. `None`
-    /// for a fiber spawned without a handshake. A `sleep` does not fire it
-    /// because a body sleeping during initialization is not yet
-    /// "ready"), which is what lets a finite init-timeout be observed.
+    /// for a fiber spawned without a handshake. A `sleep` does not fire it,
+    /// because a body sleeping during initialization is not yet "ready", which
+    /// is what lets a finite init-timeout be observed.
     on_init_ack: Option<Box<dyn FnOnce() + Send>>,
     /// The fiber's own pid, cached after the first [`self_pid`](Fiber::self_pid)
     /// query (the poller resolves it once; subsequent queries are free).
     self_pid_cache: Option<Pid>,
     /// This fiber's kernel-event subscription mask, mirrored fiber-local (the
-    /// poller sets the matching bit on `ProcessFlags` when the arming Desire
-    /// resolves). The receive verbs classify WITH it, so a `{Ref, join, Group,
+    /// poller sets the matching bit on `ProcessFlags` when the arming desire
+    /// resolves). The receive verbs classify with it, so a `{Ref, join, Group,
     /// Pids}` pg delta becomes [`Delivery::PgJoin`] once
-    /// [`pg_monitor`](Fiber::pg_monitor) armed [`KernelMask::PG`] -- not
-    /// `Foreign`. Only fiber verbs arm this fiber's mask, so the local mirror is
-    /// authoritative for classification.
+    /// [`pg_monitor`](Fiber::pg_monitor) armed [`KernelMask::PG`], not
+    /// `Foreign`. Only fiber verbs arm this fiber's mask, so the local mirror
+    /// is authoritative for classification.
     kernel_mask: KernelMask,
     /// Installed by the scheduler after it mints this fiber's pid and before
     /// the first poll enters the body.
@@ -339,9 +338,12 @@ impl<'y> Fiber<'y> {
     /// process exit, so a clone retained by detached work cannot register a
     /// resource behind cleanup.
     ///
-    /// Process bodies created with `ProcessSpec::fiber` always have an owner.
-    /// A runtime integration that constructs `FiberFuture` directly must
-    /// install one through the future's hidden runtime seam before polling.
+    /// # Panics
+    ///
+    /// Panics if no owner is installed. Process bodies created with
+    /// `ProcessSpec::fiber` always have one; a runtime integration that
+    /// constructs [`FiberFuture`](crate::FiberFuture) directly must install it
+    /// through the future's hidden runtime seam before polling.
     pub fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
         self.resource_owner
             .get()
@@ -373,10 +375,10 @@ impl<'y> Fiber<'y> {
     /// new one, else `None`. The first `try_recv` acks init.
     ///
     /// "Without blocking" is resolved at the next scheduler poll (the fiber
-    /// yields once so the poller can inspect the mailbox on its behalf -- the
-    /// body has no direct mailbox access): a zero-length deadline that resolves
-    /// to the head message if one is queued, or `None` otherwise. It never waits
-    /// for a message that is not already there.
+    /// yields once so the poller can inspect the mailbox on its behalf, since
+    /// the body has no direct mailbox access): a zero-length deadline that
+    /// resolves to the head message if one is queued, or `None` otherwise. It
+    /// never waits for a message that is not already there.
     pub fn try_recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack_init();
         channel::record_desire(Desire::MailboxAny {
@@ -703,18 +705,17 @@ impl<'y> Fiber<'y> {
     /// Issue a typed gen_call to `dest` and park for the typed reply. This is
     /// the fiber counterpart of `gen_server:call`.
     ///
-    /// The gen_call wire-out (mint the correlation ref, monitor the server, send
-    /// the `{'$gen_call', {self, Mref}, Req}` envelope -- OTP's local-infinity
-    /// plain-ref From) and the reply await both resolve scheduler-side on the
-    /// same selective mailbox machinery as `recv_refs`. A dead or
-    /// unmonitorable server is
-    /// [`CallError::ServerDown`] (via the monitor `DOWN`), not a hang; the
-    /// timeout arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
-    /// and the remote exit reason are preserved in `ServerDown`. A local
-    /// `{name, node}` resolves through the same registry as a bare local name.
-    /// Remote registered-name calls use a name-target distribution monitor.
-    /// A native-only runtime returns [`CallError::Unroutable`] because it has no
-    /// distribution driver.
+    /// The gen_call wire-out (mint the correlation ref, monitor the server, and
+    /// send the `{'$gen_call', {self, Mref}, Req}` envelope using OTP's
+    /// local-infinity plain-ref From) and the reply await both resolve
+    /// scheduler-side on the same selective mailbox machinery as `recv_refs`. A
+    /// dead or unmonitorable server is [`CallError::ServerDown`] (via the
+    /// monitor `DOWN`), not a hang; the timeout arm is [`CallError::Timeout`].
+    /// For a remote pid, `noconnection` and the remote exit reason are
+    /// preserved in `ServerDown`. A local `{name, node}` resolves through the
+    /// same registry as a bare local name. Remote registered-name calls use a
+    /// name-target distribution monitor. A native-only runtime returns
+    /// [`CallError::Unroutable`] because it has no distribution driver.
     ///
     /// # Cancellation
     ///
@@ -897,6 +898,11 @@ impl<'y> Fiber<'y> {
     /// calling fiber. Module and function names are validated as BEAM atoms;
     /// invalid names are returned without parking the fiber. Native-only
     /// runtimes return [`EvalError::Unavailable`].
+    ///
+    /// # Cancellation
+    ///
+    /// If the containing fiber is dropped while parked, the transient runner is
+    /// killed, so its abandoned work does not survive the owner.
     pub fn eval<T: Decode, A: Encode>(
         &mut self,
         module: &str,
