@@ -1,49 +1,75 @@
-//! A flat, copyable type lattice for DREAM's JIT guards.
+//! Classify runtime BEAM values into a flat, copyable type lattice for
+//! JIT guard tables.
 //!
-//! ## What this crate is
+//! Each [`Type`] is a small `Copy` descriptor a compiled guard can store
+//! directly. [`classify`] maps a `Term` to the most precise descriptor this
+//! lattice can express; [`satisfies`] tests membership; [`meet`] intersects
+//! two descriptors; [`join`] widens to the smallest descriptor that covers
+//! both.
 //!
-//! The lattice bridges `dreamvm-term`'s runtime representations to the type
-//! information consumed by `dreamvm-jit-cranelift`. It exports four operations:
+//! # Example
 //!
-//! - [`classify`] -- maps a runtime `Term` to its most precise [`Type`].
-//! - [`meet`] -- type intersection (narrows to the more specific).
-//! - [`join`] -- type union (widens to the smallest covering type).
-//! - [`satisfies`] -- membership test: does a `Term` inhabit a `Type`?
+//! ```
+//! use dreamvm_term::Term;
+//! use dreamvm_types::{Type, classify, satisfies};
 //!
-//! The type lattice is flat and [`Copy`]-friendly by design: a JIT guard
-//! table stores [`Type`] entries directly and compares them without an
-//! arena. This is the key difference from erly-types' BDD-based lattice
-//! (which uses an arena index): erly-types is right for a full
-//! set-theoretic type inference pass; this crate is right for per-call
-//! JIT specialization guards. The crate does not depend on erly-types at
-//! runtime.
+//! let value = Term::from(42i64);
+//! let ty = classify(&value);
+//! assert_eq!(ty, Type::Integer { min: 42, max: 42 });
+//! assert!(satisfies(&value, &ty));
+//! ```
 //!
-//! ## Lattice summary
+//! # Background
+//!
+//! A BEAM runtime dispatches on a value's representation, but a JIT
+//! specializing one call site only needs a few coarse facts: is this an
+//! integer in a known range, an atom with a known identity, a tuple of a
+//! fixed arity? This crate distills those facts into one `Copy` value so a
+//! guard table can compare descriptors without an arena, a lifetime, or a
+//! separate inference pass.
+//!
+//! # Main types
+//!
+//! - [`Type`]: the descriptor enum. [`Type::Any`] is the top of the lattice
+//!   (every value satisfies it); [`Type::None`] is the bottom (no value
+//!   satisfies it). The remaining variants are the concrete BEAM value
+//!   categories.
+//! - [`classify`]: derive the most precise [`Type`] for a `Term`.
+//! - [`satisfies`]: test whether a `Term` inhabits a [`Type`].
+//! - [`meet`] and [`join`]: intersect or widen two types.
+//!
+//! # Lattice rules
 //!
 //! ```text
 //!   Any
 //!    |
-//!   (concrete types: Integer, BigInt, Atom, Float, Tuple, ...)
+//!   (concrete categories: Integer, BigInt, Atom, Float, Tuple, ...)
 //!    |
-//!   None  (bottom -- the empty type; no value inhabits it)
+//!   None
 //! ```
 //!
-//! - [`meet`] (intersection): `meet(Any, X) = X`;
-//!   `meet(None, X) = None`; overlapping integer ranges merge;
-//!   disjoint integer ranges yield `None`.
-//! - [`join`] (union): `join(None, X) = X`; `join(Any, X) = Any`;
-//!   integer ranges cover; incompatible concrete types widen to `Any`.
-//! - [`satisfies`]: `satisfies(term, Any) = true`;
-//!   `satisfies(term, None) = false`.
+//! - [`meet`] (intersection): `meet(Any, X) = X`; `meet(None, X) = None`;
+//!   overlapping integer ranges merge; disjoint integer ranges yield
+//!   [`Type::None`].
+//! - [`join`] (union): `join(None, X) = X`; `join(Any, X) = Any`; integer
+//!   ranges cover; incompatible concrete categories widen to [`Type::Any`].
+//! - [`satisfies`]: `satisfies(_, Any) = true`; `satisfies(_, None) = false`.
 //!
-//! ## Layer
+//! # Related crates
 //!
-//! Layer 6. Depends on `dreamvm-term` (layer 4). Does not depend on
-//! `dreamvm-interp`, `dreamvm-sched`, or any crate above layer 6.
+//! - `dreamvm-term` supplies `Term`, the runtime value this lattice
+//!   classifies, and is the only production dependency.
+//! - `dreamvm-jit-cranelift` consumes `Type` entries in its guard tables and
+//!   owns guard placement, profiling, and deoptimization.
 //!
-//! ## Runtime stance
+//! # Runtime stance and limitations
 //!
-//! Pure data adapter; no I/O, no async. Per ADR 0002.
+//! Pure data and computation: no I/O, no async runtime, no scheduler, and no
+//! VM-owned mutable state. The lattice is intentionally flat and cannot
+//! represent arbitrary union types. Joining two incompatible concrete
+//! categories widens to [`Type::Any`], so a guard that fails to narrow falls
+//! back to the generic code path. Native records (OTP typed records) classify
+//! as [`Type::Any`] so the JIT makes no assumptions about them.
 
 #![forbid(unsafe_code)]
 
@@ -55,17 +81,13 @@ use dreamvm_term::{ReprView, Term};
 
 /// A flat, `Copy` type descriptor for the DREAM JIT's type-guard machinery.
 ///
-/// Each variant covers one shape in the BEAM term universe, at the
-/// granularity the JIT needs to emit specialised code paths. The enum is
-/// `Copy` so it can be stored directly in guard tables without boxing.
+/// Each variant covers one shape in the BEAM term universe, at the granularity
+/// the JIT needs to emit specialised code paths. The enum is `Copy` so it can
+/// be stored directly in guard tables without boxing.
 ///
-/// ## Design note
-///
-/// This enum is NOT a re-export of erly-types' `Type`/`TypeCtx`. Those
-/// are arena-indexed BDD nodes designed for set-theoretic type inference.
-/// This enum is designed for JIT guard tables -- flat, `Copy`, cheaply
-/// comparable -- at the cost of not representing arbitrary union types
-/// (a failed narrowing falls back to `Any` and the generic code path).
+/// The lattice is flat: it does not represent arbitrary union types. When
+/// narrowing cannot stay within one concrete category, a descriptor widens to
+/// [`Type::Any`] and the guard falls back to the generic code path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     /// Top of the lattice. Every BEAM value satisfies `Any`.
@@ -85,9 +107,9 @@ pub enum Type {
     },
     /// A bignum integer (outside the `i64` range). BEAM's `Repr::BigInt`.
     ///
-    /// The JIT does not currently specialise on bignum ranges; this tag
-    /// is present so [`classify`] is total and
-    /// `satisfies(bignum, Type::Integer{...})` correctly returns `false`.
+    /// The JIT does not specialise on bignum ranges; this tag is present so
+    /// [`classify`] is total and `satisfies(bignum, Type::Integer{...})`
+    /// correctly returns `false`.
     BigInt,
     /// An IEEE 754 double. BEAM's `Repr::Float`.
     Float,
