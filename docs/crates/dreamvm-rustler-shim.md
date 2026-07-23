@@ -174,7 +174,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
   `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
   the env-free `Atom::from_name`.
-- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs and D1 dirty codecs
+- `Error`, `NifResult`, and `Return<'call>` -- normal NIFs and dirty codecs
   match Rustler's semantic `NifReturnable` outcomes. `BadArg` raises `error:badarg`; `Atom`
   returns the named atom; `RaiseAtom` raises it; `RaiseTerm(Box<dyn Encoder>)`
   raises the encoded payload; and `Term(Box<dyn Encoder>)` returns
@@ -243,7 +243,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   complete high-level conversion table for normal calls, including borrowed
   strings/bytes, detailed errors, and exact wrapper panic behavior. Dirty
   `SerdeTerm` supports atom-independent shapes in the worker arena; shapes that
-  require atom creation/lookup remain loudly D2-gated. Direct initialization
+  require atom creation/lookup remain loudly gated. Direct initialization
   conversion likewise supports only shapes that do not require process atom
   authority.
   The version spellings are compatibility/minimum markers, not selectors for
@@ -269,7 +269,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   raised term payloads. `NifResult` paths that name/encode atoms currently fail
   loudly as `nif_panicked`; this includes `Error::Term`, whose return tuple
   needs the fixed `error` atom. Dirty `Atom` arguments/results and direct
-  Rustler `Error` returns are a separate D2 gate on an owned dirty VM
+  Rustler `Error` returns are a separate gate on an owned dirty VM
   atom-admission capability. This avoids bypassing the selected VM's atom quota
   with an environment-free canonical identity. After resolving overrides, the actual
   exported NIF name (or the Rust function identifier by default) must contain
