@@ -180,11 +180,9 @@ pub enum CastFailure {
     /// requires `DFLAG_SPAWN` at the underlying handshake.
     SpawnNotNegotiated,
     /// The adapter rejected the send. Carries the resolved nodedown
-    /// reason (the same value the driver emits on the events channel),
-    /// so the caller's `NodeDown` error names the real close cause
-    /// instead of a hardcoded `ConnectionClosed`. The driver loop is
-    /// being torn down; subsequent commands will surface as
-    /// `DriverGone`.
+    /// reason, so the caller's `NodeDown` error names the real close
+    /// cause. The driver loop is being torn down; subsequent commands
+    /// will surface as `DriverGone`.
     NotSent(ClosedReason),
 }
 
