@@ -1,42 +1,73 @@
-//! Rust implementations for the Tokenboard example's `ex_tokenize` package.
+//! Native Rust services and NIF interception behind the Tokenboard reference
+//! application, a clustered Phoenix LiveView demo assembled and driven entirely
+//! through public DREAM interfaces.
 //!
-//! `ex_tokenize` has the ordinary shape of a Hex package: an Elixir wrapper
-//! module that can also run on stock BEAM (an `@on_load` callback that calls
-//! `:erlang.load_nif/2`, and function bodies that are nothing but
-//! `:erlang.nif_error/1` stubs), plus a Rust half that supplies the real
-//! implementations. Stock BEAM loads the Rust code from a shared library;
-//! DREAM links this crate into the application binary. The Elixir wrapper does
-//! not need a DREAM-specific branch.
+//! Tokenboard shows Rust and BEAM code sharing ordinary OTP protocols: an Elixir
+//! supervisor starts native processes, `GenServer.call/2` crosses the language
+//! boundary, Rust calls back into live Elixir policy, and native work runs on
+//! DREAM's scheduler with cooperative cancellation. This crate is the Rust half;
+//! the Phoenix application lives in `acceptance/phoenix_app/`.
 //!
-//! ## How dispatch works
+//! It is a reference implementation, not a library to depend on. Read it to see
+//! how a real Phoenix application embeds native Rust services through the public
+//! SDK, then adapt the patterns to your own application.
 //!
-//! 1. **The `load_nif/2` request.** `ex_tokenize`'s `@on_load` calls
-//!    `:erlang.load_nif(".../ex_tokenize", 0)`. DREAM has no `.so` to load, so
-//!    the [`dreamvm_code_server::register_nif_interception`] declaration below
-//!    tells the interpreter to answer `ok` for this library. Without it, `@on_load`
-//!    returns `{error, {load, not_supported}}` and the module is rolled back
-//!    (`undef`), just as it would be after any failed `on_load` callback.
+//! # Quick start
 //!
-//! 2. **The MFA dispatch.** Every function below registers as a `#[bif]` under
-//!    the module name `Elixir.ExTokenize`. The loader resolves a cross-module
-//!    `call_ext` to a `BifRef` at IR-lowering time, so when the Tokenboard
-//!    LiveView calls `ExTokenize.tokenize/1` the native body runs and the
-//!    `nif_error` stub in the wrapper is never reached.
+//! The crate is not called directly. It is linked into an assembled application
+//! executable (selected by a build manifest) and started from an Elixir
+//! supervision tree, where a native service is indistinguishable from a
+//! `GenServer`:
 //!
-//! ## Scheduling and cancellation
+//! ```elixir
+//! %{id: :pool_manager,
+//!   start: {:dreamvm, :spawn_native, [:pool_manager, 2, :pool_manager]},
+//!   restart: :permanent}
+//! ```
 //!
-//! Tokenizing a multi-megabyte document is unbounded CPU work: run it on a
-//! scheduler thread and every other BEAM process on that scheduler stalls.
-//! `schedule = "dirty_cpu"` moves the body onto the blocking pool behind a
-//! cancellable trap, making the work observable:
-//! `dreamvm:blocking_pool_info/0` reports the in-flight count while the job
-//! runs, and killing the calling process mid-flight frees the pool thread.
+//! # Background
 //!
-//! Cancellation is cooperative. Killing the caller drops the trap future,
-//! which drops the `CancelOnDrop` guard and flips the
-//! token. A closure that never looks at its token still runs to completion. So
-//! both heavy bodies check `token.is_cancelled()` after every
-//! [`CANCEL_CHECK_BYTES`] bytes of input.
+//! `ExTokenize` is an ordinary NIF-shaped Elixir package: an `@on_load` callback
+//! calls `:erlang.load_nif/2`, and each function body is a `:erlang.nif_error/1`
+//! stub. On stock BEAM the stubs are backed by a compiled shared library. DREAM
+//! instead links this crate into the application binary and answers the
+//! `load_nif/2` request itself, so the same Elixir wrapper runs unchanged on
+//! either runtime. Each declared Rust body replaces its stub through a
+//! cross-module call resolved at IR-lowering time.
+//!
+//! # Main entry points
+//!
+//! - [`PoolManager`]: a native gen server the Elixir supervisor starts and
+//!   LiveView calls through `GenServer.call/2`.
+//! - [`DocWatcher`]: a native fiber process started from the same supervision
+//!   tree, demonstrating straight-line Rust on a VM-owned coroutine.
+//! - [`PoolCall`] and [`PoolReply`]: the typed request and reply protocol for
+//!   the pool manager.
+//! - [`WatchCall`] and [`WatchReply`]: the protocol for the document watcher.
+//! - [`BifEntry`] and [`BIF_REGISTRY`]: the manifest of `Elixir.ExTokenize` BIFs.
+//! - [`VERSION`] and [`CANCEL_CHECK_BYTES`]: the build's tokenizer rule and the
+//!   cancellation check cadence.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-tokenboard-liveview`: the LiveView-side companion to this crate.
+//! - `dreamvm-liveview`: the LiveView runtime support both consume.
+//! - `dreamvm-native`: the public SDK facade that assembles applications like
+//!   Tokenboard, and the primary crate external applications depend on.
+//!
+//! # Runtime stance and limitations
+//!
+//! Runtime-bound: every service runs on DREAM's scheduler, mailboxes, and timer
+//! wheel, with no standalone core. The `rule-v1-3` Cargo feature selects the
+//! next tokenizer rule, producing a separately linked executable for the
+//! process-level rollout scenario. Heavy tokenization runs as dirty-CPU work on
+//! the blocking pool behind a cooperatively cancellable trap, so killing the
+//! calling process frees its pool thread.
+//!
+//! Both supervised Rust services use fixed registered names, so a second
+//! Tokenboard application instance inside one `Vm` is not supported. Incarnation
+//! counters survive a child restart but are scoped to the owning `Vm`;
+//! independent `Vm` instances do not share a sequence.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -111,7 +142,7 @@ static CANCELLED_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// `HTTP`, `Response`).
 ///
 /// Returns `None` if `token` was cancelled at a chunk boundary, in which case
-/// the partial work is discarded -- the caller is being killed and its return
+/// the partial work is discarded: the caller is being killed and its return
 /// value goes nowhere.
 fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
     let mut tokens = Vec::new();
@@ -167,11 +198,11 @@ fn camel_case_boundary(doc: &[u8], index: usize) -> bool {
                 .is_some_and(|next| next.is_ascii_lowercase()))
 }
 
-/// `ExTokenize.tokenize/1` -- split a document into a list of token binaries.
+/// `ExTokenize.tokenize/1`: split a document into a list of token binaries.
 ///
-/// The package's main call, and the one whose output changes across the
-/// 1.2 -> 1.3 roll. Dirty-CPU because a document is however large the caller
-/// says it is.
+/// The package's main call, and the one whose output changes between rule 1.2
+/// and rule 1.3. Dirty-CPU because a document is however large the caller says
+/// it is.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "tokenize",
@@ -191,13 +222,12 @@ fn tokenize(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
     Ok(list)
 }
 
-/// `ExTokenize.term_frequency/1` -- token -> occurrence count, case-folded.
+/// `ExTokenize.term_frequency/1`: occurrence count per token, case-folded.
 ///
-/// The example's large-document path. It is suitable for a heavy
-/// tokenizer job: compute scales with the document, but the result is small (a
-/// map of distinct terms), so a multi-megabyte request does not also mint
-/// millions of terms on the caller's heap. This is the call the demo kills
-/// mid-flight.
+/// The example's large-document path, suitable for a heavy tokenizer job:
+/// compute scales with the document, but the result is small (a map of distinct
+/// terms), so a multi-megabyte request does not also mint millions of terms on
+/// the caller's heap. This is the call the demo kills mid-flight.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "term_frequency",
@@ -229,7 +259,7 @@ fn term_frequency(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
     Ok(Term::map_from_pairs(pairs))
 }
 
-/// `ExTokenize.version/0` -- the tokenization rule this node carries.
+/// `ExTokenize.version/0`: the tokenization rule this node carries.
 ///
 /// Cheap and bounded, so it is a regular BIF.
 #[bif(module = "Elixir.ExTokenize", name = "version", arity = 0, cost = 1)]
@@ -237,7 +267,7 @@ fn version() -> Term {
     Term::binary(VERSION.as_bytes().to_vec())
 }
 
-/// `ExTokenize.cancelled_jobs/0` -- how many tokenizations have bailed on their
+/// `ExTokenize.cancelled_jobs/0`: how many tokenizations have bailed on their
 /// cancel token since boot.
 ///
 /// The demo's own instrumentation, not part of the package's real API. It exists

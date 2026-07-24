@@ -16,7 +16,7 @@
 //! # Suspended inline calls
 //!
 //! An inline callee runs on the caller's own stack, so it has nowhere to park:
-//! a `receive` (or any trap) inside it is a genuine, catchable user error --
+//! a `receive` (or any trap) inside it is a genuine, catchable user error,
 //! `error:{inline_apply_suspended, {M, F, A}}`. The
 //! `EnvImportHost` recognises that reason structurally and hands the Rust caller
 //! [`ImportError::InlineSuspended`], whose message says what to do about it
@@ -51,7 +51,7 @@ mod policy {
     pub(super) fn suspending_weight(token: dreamvm_nif::Bytes) -> i64;
 }
 
-/// `ExTokenize.score/1` -- score a document by summing its tokens' weights.
+/// `ExTokenize.score/1`: score a document by summing its tokens' weights.
 ///
 /// Tokenizes natively, then calls the Elixir scoring policy once per token
 /// through an `#[import(inline)]`. A stock BEAM NIF cannot call back into Erlang
@@ -59,6 +59,13 @@ mod policy {
 /// process.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
+///
+/// # Errors
+///
+/// Returns `badarg` if `doc` is not a binary. If the Elixir policy call fails
+/// the import boundary (the module was reloaded without the export, the callee
+/// crashed, or the callee suspended), the failure is raised as the matching
+/// exception: `undef`, `inline_apply_suspended`, `timeout`, or `import_failed`.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "score",
@@ -91,7 +98,7 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
     Ok(Term::int(total))
 }
 
-/// `ExTokenize.score_suspending/1` -- demonstrate an inline call that suspends.
+/// `ExTokenize.score_suspending/1`: demonstrate an inline call that suspends.
 ///
 /// Identical to [`score`] except that it imports the Elixir weight function that
 /// blocks in a `receive`. An inline callee has nowhere to park, so the
@@ -103,6 +110,12 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
 /// example can show that the fault is catchable and named.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
+///
+/// # Errors
+///
+/// Returns `badarg` if `doc` is not a binary. A non-suspension import failure is
+/// raised as the matching exception, like [`score`]. The inline-suspension case
+/// itself is returned as `{error, inline_apply_suspended}`, not raised.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "score_suspending",

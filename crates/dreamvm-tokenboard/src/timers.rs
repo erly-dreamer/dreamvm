@@ -34,21 +34,25 @@ fn reap_message() -> Term {
     Term::atom(erly_symbols::Atom::known("reap"))
 }
 
-/// `ExTokenize.arm_reap/2` -- arm a reap timer against `dest`, from Rust.
+/// `ExTokenize.arm_reap/2`: arm a reap timer against `dest`, from Rust.
 ///
 /// `dest` is any `erlang:send/2` target (the demo passes the registered atom
 /// `:pool_manager`); `delay_ms` is a non-negative millisecond delay. Returns the
 /// timer reference, exactly as `erlang:send_after/3` does, so the caller can
-/// `erlang:cancel_timer/1` it -- the reference is a real wheel entry, not a
-/// token this module minted.
+/// `erlang:cancel_timer/1` it: the reference is a real wheel entry, not a token
+/// this module minted.
 ///
-/// The `wants_env` option makes this possible: a plain `#[bif]` body has
-/// no `Env`, and therefore no way to reach the VM's timer wheel. It is also the
+/// The `wants_env` option makes this possible: a plain `#[bif]` body has no
+/// `Env`, and therefore no way to reach the VM's timer wheel. It is also the
 /// option's limit: a BIF may not suspend, and arming a timer does not. It
 /// returns immediately with the reference and the message arrives later, in the
 /// target's mailbox, like every other BEAM timer.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
+///
+/// # Errors
+///
+/// Returns `badarg` if `delay_ms` is not a non-negative integer.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "arm_reap",

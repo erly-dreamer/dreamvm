@@ -47,10 +47,10 @@ use erly_etf::Term as EtfTerm;
 /// count, long enough that an idle daemon is not spinning.
 pub const SWEEP_MS: u64 = 250;
 
-/// The request protocol. Wire shapes are what an Elixir caller writes:
+/// The request protocol, with the wire shapes an Elixir caller writes:
 ///
-/// - `{:note, bytes}` -- record that a document of `bytes` was seen.
-/// - `:stats` -- read the counters.
+/// - `{:note, bytes}`: record that a document of `bytes` was seen.
+/// - `:stats`: read the counters.
 #[derive(Encode, Decode, Request, Clone)]
 #[reply(WatchReply)]
 pub enum WatchCall {
@@ -63,7 +63,7 @@ pub enum WatchCall {
 /// The reply protocol.
 #[derive(Encode, Decode, Clone)]
 pub enum WatchReply {
-    /// `{:noted, docs_seen}` -- the document was recorded.
+    /// `{:noted, docs_seen}`: the document was recorded.
     Noted(i64),
     /// `{:stats, docs_seen, bytes_seen, sweeps, incarnation}`.
     ///

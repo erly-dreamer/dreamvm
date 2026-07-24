@@ -21,10 +21,10 @@
 //! taken. The capacity arrives as the init argument from the Elixir child spec.
 //!
 //! A VM-owned incarnation counter is bumped during initialization. Every start
-//! of the service -- the first one, and every supervisor restart -- increments
+//! of the service, whether the first one or a supervisor restart, increments
 //! it, and [`PoolReply::Stats`] reports the value. This lets callers distinguish
-//! a fresh service from simple name re-registration. A second `Vm` in the
-//! same host gets its own sequence.
+//! a fresh service from simple name re-registration. A second `Vm` in the same
+//! host gets its own sequence.
 //!
 //! ## Message types
 //!
@@ -55,11 +55,11 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Requests accepted by the pool manager.
 ///
-/// Wire shapes, which are what an Elixir caller actually writes:
+/// The wire shapes an Elixir caller actually writes:
 ///
-/// - `{:reserve, bytes}` -- ask for an admission slot for a document.
-/// - `:release` -- hand a slot back.
-/// - `:stats` -- read the counters.
+/// - `{:reserve, bytes}`: ask for an admission slot for a document.
+/// - `:release`: hand a slot back.
+/// - `:stats`: read the counters.
 #[derive(Encode, Decode, Request, Clone)]
 #[reply(PoolReply)]
 pub enum PoolCall {
@@ -69,25 +69,24 @@ pub enum PoolCall {
     Release,
     /// Read the counters.
     Stats,
-    /// `:timers` -- read how many
-    /// slots a Rust-armed reap timer reclaimed, and how many receive-timeouts
-    /// fired.
+    /// `:timers`: read how many slots a Rust-armed reap timer reclaimed, and how
+    /// many receive timeouts fired.
     Timers,
 }
 
 /// The reply protocol. Encoded back through the envelope by the typed layer.
 #[derive(Encode, Decode, Clone)]
 pub enum PoolReply {
-    /// `{:reserved, slots_in_use}` -- admitted; the job may start.
+    /// `{:reserved, slots_in_use}`: admitted; the job may start.
     Reserved(i64),
-    /// `:at_capacity` -- refused. The caller must not start the job.
+    /// `:at_capacity`: refused. The caller must not start the job.
     AtCapacity,
-    /// `{:released, slots_in_use}` -- the slot is back.
+    /// `{:released, slots_in_use}`: the slot is back.
     Released(i64),
     /// `{:stats, in_use, capacity, jobs_admitted, incarnation}`.
     Stats(i64, i64, i64, i64),
-    /// `{:timers, reaped, idle_timeouts}` -- `reaped` counts slots reclaimed by
-    /// a Rust `Env`-armed `send_after` (`ExTokenize.arm_reap/2`), and
+    /// `{:timers, reaped, idle_timeouts}`: `reaped` counts slots reclaimed by a
+    /// `send_after` armed from Rust (`ExTokenize.arm_reap/2`), and
     /// `idle_timeouts` counts receive timeouts. Both counters move when the
     /// corresponding timer fires.
     Timers(i64, i64),
@@ -107,14 +106,14 @@ pub enum PoolCast {
 pub enum PoolInfo {
     /// A liveness poke; ignored.
     Ping,
-    /// `:reap` -- a Rust-armed `send_after` fired (`ExTokenize.arm_reap/2`).
-    /// Reclaim the leaked admission slot.
+    /// `:reap`: a `send_after` armed from Rust fired
+    /// (`ExTokenize.arm_reap/2`). Reclaim the leaked admission slot.
     Reap,
-    /// `timeout` -- the erly-core receive-timeout fired: no message reached the
-    /// service for [`IDLE_TIMEOUT`] after it armed `{noreply, State, Timeout}`.
-    /// The atom is synthesised by the gen_server home, exactly as OTP's
-    /// `gen_server` does, so this variant is decoded from the same wire an
-    /// Elixir `handle_info(:timeout, state)` clause matches.
+    /// `timeout`: the receive-timeout fired, no message reached the service for
+    /// [`IDLE_TIMEOUT`] after it armed `{noreply, State, Timeout}`. The atom is
+    /// synthesised by the gen_server home exactly as OTP's `gen_server` does, so
+    /// this variant decodes from the same wire an Elixir
+    /// `handle_info(:timeout, state)` clause matches.
     Timeout,
 }
 

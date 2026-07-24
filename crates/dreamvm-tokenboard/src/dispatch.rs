@@ -31,7 +31,7 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-/// The `ex_tokenize` native surface -- the MFAs the Elixir wrapper declares as
+/// The `ex_tokenize` native surface: the MFAs the Elixir wrapper declares as
 /// NIF stubs.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {

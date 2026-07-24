@@ -3,8 +3,8 @@
 //! 1. [`gen_call_send`] mints the correlation ref, monitors the server, and
 //!    emits OTP's local-infinity plain-ref envelope
 //!    `{'$gen_call', {self(), Mref}, Req}`. The server is an ordinary Elixir
-//!    `GenServer` (`DreamAcceptance.ConfigServer`) -- it has no idea its caller
-//!    is Rust, and it replies with a plain `{:reply, Value, state}`.
+//!    `GenServer` (`DreamAcceptance.ConfigServer`); it has no idea its caller is
+//!    Rust, and it replies with a plain `{:reply, Value, state}`.
 //! 2. The BIF returns [`NativeOutcome::AwaitMailbox`]. The calling process parks
 //!    `TrapWaiting` on that ref with a deadline. No scheduler thread is blocked,
 //!    and the inbox scan only compares refs at OTP's fixed reply positions.
@@ -19,21 +19,21 @@ use dreamvm_messaging::{Dest, GenCallError, Request, gen_call_send};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_term::{ReprView, Term};
 
-/// The config server's request protocol. The Elixir server
-/// on the other end reads exactly the wire it produces: `{:get, <<"key">>}`.
+/// The config server's request protocol. The Elixir server on the other end
+/// reads exactly the wire this produces: `{:get, <<"key">>}`.
 ///
 /// The declared `Reply` is `i64` because the server answers a plain integer.
 #[derive(Encode, Decode, Request, Clone)]
 #[reply(i64)]
 pub enum ConfigCall {
-    /// `{:get, Key}` -- read a configuration value by key.
+    /// `{:get, Key}`: read a configuration value by key.
     Get(Bytes),
 }
 
 /// The registered name of the config server the specialist calls.
 const CONFIG_SERVER: &str = "config_server";
 
-/// `ExTokenize.config_fetch/2` -- fetch a config value from the config server.
+/// `ExTokenize.config_fetch/2`: fetch a config value from the config server.
 ///
 /// The call waits like `GenServer.call/3` from BEAM's point of view, but parks
 /// the calling process instead of blocking the scheduler thread.
@@ -41,15 +41,21 @@ const CONFIG_SERVER: &str = "config_server";
 /// `key` is a binary; `timeout_ms` is a non-negative integer deadline or the
 /// atom `infinity`. Returns:
 ///
-/// - `{ok, Value}` -- the server replied and the Rust continuation decoded it.
-/// - `{error, Reason}` -- the monitored server stopped before replying.
-/// - `timeout` -- the deadline elapsed with no matching reply.
-/// - `interrupted` -- a trapped exit interrupted the wait.
+/// - `{ok, Value}`: the server replied and the Rust continuation decoded it.
+/// - `{error, Reason}`: the monitored server stopped before replying.
+/// - `timeout`: the deadline elapsed with no matching reply.
+/// - `interrupted`: a trapped exit interrupted the wait.
 ///
 /// A missing config server is `error:noproc`, the same error
 /// `gen_server:call/2` raises.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
+///
+/// # Errors
+///
+/// Returns `noproc` if no process is registered under the config-server name, or
+/// it exits between the `whereis` and the monitor, and `badarg` if `key` is not
+/// a binary or `timeout_ms` is neither a non-negative integer nor `infinity`.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "config_fetch",
@@ -121,7 +127,7 @@ fn atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::known(name))
 }
 
-/// `error:noproc` -- a call to a name nothing is registered under.
+/// `error:noproc`: a call to a name nothing is registered under.
 fn noproc() -> Exception {
     Exception::noproc()
 }
