@@ -9,6 +9,9 @@ example. From here, choose the kind of help you need:
   native-code mental models behind those tasks.
 - [Reference](reference/README.md) gives exact commands, configuration,
   compatibility, support, and operational contracts.
+- [What works end-to-end today](what-works.md) lists the verified scenarios
+  (Phoenix LiveView cluster, Mix release, Rust and BEAM interop) and the test
+  or example that proves each.
 
 The [Rust and BEAM interoperability guide](rust-interop/README.md) is the
 full public path for mixed-language applications. Its

@@ -174,6 +174,9 @@ also has unresolved compatibility, packaging, performance, and Rust interop
 work. Treat it as a project to evaluate and pilot, not a drop-in production
 default.
 
+For the verified end-to-end scenarios and the test or example that proves each,
+see [What works end-to-end today](docs/what-works.md).
+
 Read [known limitations](docs/known-limitations.md) before evaluating DREAM for
 a real deployment. Compatibility claims should be backed by a differential or
 acceptance test; differences from the pinned OTP behavior are bugs unless they
