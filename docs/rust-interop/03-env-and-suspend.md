@@ -268,8 +268,3 @@ safe.
   first scheduler and enforces that invariant at runtime.
 - Keep values crossing traps, threads, and off-VM channels owned. Use codec
   types or `OwnedTerm`, not a borrowed view into a process heap.
-
-The focused tests live in `dreamvm-bif-traits` for environment-capability
-diagnostics, `dreamvm-bif-macro` for dirty-argument ownership,
-`dreamvm-messaging` for owned delivery borrows, and `dreamvm-sched` for trap,
-mailbox-await, and fiber behavior.
