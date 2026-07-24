@@ -72,27 +72,17 @@ An OTP or Elixir runtime also carries a deterministic BootImage beside its
 finalized OTP archive. It is precomputed module preparation for the small,
 fixed set that OTP itself names in `no_dot_erlang.script`; DREAM does not
 maintain a separate module list. Generated and ejected projects still copy the
-exact archive and image together, preserving the deterministic artifact pair
-while the now-dormant carriage path awaits cleanup or redesign.
+exact archive and image together.
 
 There is no user-facing image switch to manage. Normal stock and generated
 runtime bundles do not attach the BootImage: they load the authoritative raw
-BEAM bytes. The internal image format retains exact-source validation and raw
-fallback for maintainer comparison and future research, but it is not on the
-production boot path. Filesystem paths, `.ez` files, escripts, and explicit byte
-loading likewise remain on the ordinary raw path.
+BEAM bytes. Filesystem paths, `.ez` files, escripts, and explicit byte loading
+likewise remain on the ordinary raw path.
 
-The same-executable comparison is now measured, and the current image path is
-slower overall even though it avoids most raw parsing and lowering. It also
-uses more instructions and resident memory. Treat it as an internal artifact
-workflow whose production activation has been removed, not as a reason to
-choose DREAM or expect faster startup. The bounded archive change that stores
-only OTP's 202 boot-selected BEAM entries did improve startup and is now the
-source-pack default; `DREAM_EMBED_OTP_ZIP_POLICY=deflated` is the explicit
-compact opt-out. Configured and generated archives remain byte-authoritative.
-See the
-[measurement record](../perf/runs/boot-image-cold-start-2026-07-22.md) for the
-exact workload and trade-off.
+The bounded archive change that stores only OTP's 202 boot-selected BEAM
+entries improved startup and is now the source-pack default;
+`DREAM_EMBED_OTP_ZIP_POLICY=deflated` is the explicit compact opt-out.
+Configured and generated archives remain byte-authoritative.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application
@@ -551,9 +541,7 @@ directly:
 Mix compiles current source and `priv` resources into `_build`; later commands
 recompile changed files. Phoenix's own code reloader keeps its usual role: its
 request hook asks Mix to compile stale modules before dispatch. DREAM does not
-add another watcher or replace the framework's reload policy. The
-supervised-counter preflight check exercises the basic overlay twice, including
-a changed resource, with no host Erlang, Elixir, or Mix executable available.
+add another watcher or replace the framework's reload policy.
 
 `just acceptance-phoenix-reload` covers the framework path. It prepares a
 temporary Phoenix development build with the pinned host toolchain, starts
@@ -561,9 +549,9 @@ temporary Phoenix development build with the pinned host toolchain, starts
 module and resource, and verifies both changes on the next request. The server
 runs with an empty `PATH`, so it cannot borrow a host `erl`, `elixir`, or `mix`
 executable. It does receive the pinned `MIX_HOME`, which contains the Hex
-archive installed by the fixture setup. Initial compilation still uses the
-host toolchain while the known large-compiler-form performance gap in DREAM's
-self-hosted Mix path is being addressed.
+archive installed by the fixture setup. Initial compilation uses the host
+toolchain; DREAM's self-hosted Mix path is not yet used for first-time
+compilation of a graph this large.
 
 An Erlang project can run an external rebar3 archive through the assembled
 runtime, then add rebar3's loose `ebin` directory ahead of the bundle:
@@ -579,9 +567,7 @@ The rebar3 archive remains a development input; it is not embedded in the
 application merely because the rebar3 producer built it. Its BEAM and standard
 compiler subprocesses use the assembled executable's OTP runtime. Project
 plugins, hooks, ports, Git dependencies, and native compilation may still need
-their own host tools. The Erlang interop preflight check compiles and runs two
-source and `priv` revisions with an empty host `PATH`, proving the ordinary
-compiler path does not borrow host `erl` or `erlc`.
+their own host tools.
 
 A Gleam project keeps the native Gleam compiler outside the assembled
 executable. Create DREAM's standard BEAM tool entries, then run the compiler by
@@ -604,9 +590,7 @@ controls placement and reuse; it neither seeds packages nor disables the
 network. Dependencies may need registry credentials and network access, while
 Git dependencies, native compilation, or project-specific subprocesses need
 their own host tools. Put any deliberately supplied tool directories after the
-DREAM tool directory. The Gleam interop preflight check rebuilds two source and
-`priv` revisions this way with no other program on `PATH`, then loads each
-shipment ahead of the bundled application and calls the linked Rust service.
+DREAM tool directory.
 
 ## Inspect or keep the generated Cargo project
 
