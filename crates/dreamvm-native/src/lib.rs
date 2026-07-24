@@ -322,7 +322,8 @@ pub mod bif {
     //! `name`, `arity`, and `cost` are derived when omitted, so the common case
     //! is a bare `#[bif(module = "...")]`. [`macro@bif_module`] hoists the
     //! `module` string too, so a group of functions carries a bare `#[bif]`
-    //! and names the module once -- authoring that reads like a Rustler NIF.
+    //! and names the module once, giving authoring that reads like a Rustler
+    //! NIF.
     //!
     //! A regular BIF names ordinary codec types in its signature. Owned
     //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
@@ -942,6 +943,9 @@ pub mod introspection {
 /// remain available through [`embed`], [`process`], [`resources`], and the
 /// other named modules. BEAM-capable builds additionally provide `bif`,
 /// `imports`, and `config`.
+///
+/// Stability: each item keeps its home module's tier (`candidate` or
+/// `experimental`); both may change before 1.0.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
     #[cfg(feature = "beam")]
