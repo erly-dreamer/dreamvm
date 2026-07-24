@@ -1,5 +1,19 @@
 # Native module export
 
+Status note (currentness): Layer 1 (the `#[bif]`-under-any-module-name dispatch
+spine) and the Layer 3 companion-`.beam` pattern are both exercised in
+production by `dreamvm-liveview` and `dreamvm-tokenboard`. The general Layer 2
+code-server advertisement remains designed-but-unimplemented for arbitrary
+native-exported modules, exactly as the doc predicts ("lands when a consumer
+exercises it"). A narrow, capability-gated Layer 2 slice has since landed for
+the `dreamvm_test` BEAM test veneer under
+[ADR 0036](../decisions/0036-biftable-capability-axis.md): `code:ensure_loaded/1`
+and `code:is_loaded/1` answer for `dreamvm_test` on a test-capable VM via a
+small native test-module registry, and `{error, nofile}` / `false` on production
+(see [beam-test-veneer.md](beam-test-veneer.md)). The general
+inventory-populated registry plus `module_info/0,1` synthesis that this design
+scopes remains open. Design content below is unchanged.
+
 An Erlang-visible module whose functions dispatch to a Rust implementation.
 This is the inverse of typed imports (`#[beam_module]` +
 `#[import]`, [docs/rust-interop/06-imports.md](../rust-interop/06-imports.md)):
