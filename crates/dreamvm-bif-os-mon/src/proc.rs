@@ -1,13 +1,14 @@
-//! Native readers for the Linux `/proc` pseudo-files OTP's os_mon parses.
+//! Native readers for the Linux `/proc` pseudo-files OTP's `os_mon` parses.
 //!
-//! These are kernel-synthesised, bounded, fast `read(2)`s -- reading them with
-//! `std::fs` is the same posture OTP itself takes (`cpu_sup.erl` reads
-//! `/proc/loadavg` inline with `file:open(..., [read,raw])`). No async, no
-//! `block_on`. See `docs/design/os-mon.md` Decision 3.
+//! These are kernel-synthesised, bounded, fast `read(2)`s. Reading them
+//! with `std::fs` matches the posture OTP itself takes: `cpu_sup` reads
+//! `/proc/loadavg` inline with `file:open(..., [read,raw])`. There is no
+//! async runtime dependency and no `block_on`.
 //!
-//! The pure parsers (`parse_loadavg`, `parse_meminfo`) take an already-read
-//! string so the snapshot-deterministic tests can feed a captured `/proc`
-//! snapshot and assert the exact derived values without touching the host.
+//! The pure parsers (`parse_loadavg`, `parse_meminfo`, `parse_proc_stat`)
+//! take an already-read string so snapshot-deterministic tests can feed a
+//! captured `/proc` snapshot and assert the exact derived values without
+//! touching the host.
 
 use std::io;
 
@@ -15,8 +16,8 @@ use std::io;
 // /proc/loadavg
 // ===========================================================================
 
-/// The fields `cpu_sup.erl::get_uint32_measurement/2` (`{unix,linux}` clause)
-/// reads from `/proc/loadavg` via `io_lib:fread("~f ~f ~f ~d/~d", ...)`:
+/// The fields `cpu_sup` reads from `/proc/loadavg` via
+/// `io_lib:fread("~f ~f ~f ~d/~d", ...)`:
 /// `{Load1, Load5, Load15, PRun, PTotal}`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoadAvg {
@@ -28,14 +29,14 @@ pub struct LoadAvg {
     pub load15: f64,
     /// Currently-runnable scheduling entities (the `/` numerator).
     pub runnable: u64,
-    /// Total scheduling entities -- the `/`-denominator field `nprocs/0`
-    /// returns (`cpu_sup.erl`, `?nprocs -> PTotal`).
+    /// Total scheduling entities, the `/`-denominator field `nprocs/0`
+    /// returns.
     pub total: u64,
 }
 
 /// Parse `/proc/loadavg`. Returns `None` if the first line does not have the
 /// `Load1 Load5 Load15 Runnable/Total ...` shape OTP's `fread` pattern
-/// requires (`cpu_sup.erl::get_uint32_measurement/2`).
+/// requires.
 ///
 /// Format (`man 5 proc`): `0.52 0.41 0.37 1/512 12345`. OTP reads only the
 /// first five fields; the trailing last-pid field is ignored.
@@ -58,14 +59,20 @@ pub fn parse_loadavg(contents: &str) -> Option<LoadAvg> {
     })
 }
 
-/// Read + parse `/proc/loadavg` from the host.
+/// Read and parse `/proc/loadavg` from the host.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] if `/proc/loadavg` cannot be read,
+/// or an `InvalidData` error if its first line does not match the
+/// [`parse_loadavg`] shape.
 pub fn read_loadavg() -> io::Result<LoadAvg> {
     let contents = std::fs::read_to_string("/proc/loadavg")?;
     parse_loadavg(&contents)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/loadavg"))
 }
 
-/// OTP's `cpu_sup.erl::sunify/1`: `round(Val * 256)`. A load of `1.00` -> `256`.
+/// OTP's `cpu_sup:sunify/1`: `round(Val * 256)`. A load of `1.00` yields `256`.
 /// Erlang `round/1` is round-half-away-from-zero; load averages are
 /// non-negative, so Rust's `f64::round` (also half-away-from-zero) matches.
 pub fn sunify(val: f64) -> i64 {
@@ -76,12 +83,12 @@ pub fn sunify(val: f64) -> i64 {
 // /proc/meminfo
 // ===========================================================================
 
-/// The kB fields `memsup.c::get_mem_procfs` reads from `/proc/meminfo`. Each
+/// The kB fields `memsup` reads from `/proc/meminfo`. Each
 /// is `Option` because not every kernel exposes every field (e.g. older
 /// kernels lack `MemAvailable`; a swap-less host may still list `SwapTotal: 0`,
 /// but we do not assume presence). Values are in **kB** as `/proc/meminfo`
-/// reports them; the byte conversion (`* 1024`) happens at the BIF boundary
-/// (`memsup.c::send` uses `pagesize = 1024` for procfs).
+/// reports them; the byte conversion (`* 1024`) happens at the BIF boundary,
+/// matching the `pagesize = 1024` `memsup` uses for procfs.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemInfo {
     /// `MemTotal` kB.
@@ -94,7 +101,7 @@ pub struct MemInfo {
     pub buffers: Option<u64>,
     /// `Cached` kB.
     pub cached: Option<u64>,
-    /// `SReclaimable` kB -- folds into `cached_memory` (OTP maps both
+    /// `SReclaimable` kB, folded into `cached_memory` (OTP maps both
     /// `MEM_CACHED` and `MEM_CACHED_X` to the same atom and sums them).
     pub sreclaimable: Option<u64>,
     /// `SwapTotal` kB.
@@ -138,7 +145,13 @@ pub fn parse_meminfo(contents: &str) -> MemInfo {
     mem
 }
 
-/// Read + parse `/proc/meminfo` from the host.
+/// Read and parse `/proc/meminfo` from the host.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] if `/proc/meminfo` cannot be read.
+/// Malformed lines are skipped by [`parse_meminfo`], so a partially readable
+/// file yields the fields that did parse rather than an error.
 pub fn read_meminfo() -> io::Result<MemInfo> {
     let contents = std::fs::read_to_string("/proc/meminfo")?;
     Ok(parse_meminfo(&contents))
@@ -150,7 +163,7 @@ pub fn read_meminfo() -> io::Result<MemInfo> {
 
 /// One per-CPU counter row from `/proc/stat`.
 ///
-/// `cpu_sup.c::read_procstat` `sscanf`s
+/// OTP's `cpu_sup` `sscanf`s
 /// `"cpu%u %llu %llu %llu %llu %llu %llu %llu %llu"` positionally into
 /// `{id, user, nice_user, kernel, idle, io_wait, hard_irq, soft_irq, steal}`
 /// (the `/proc/stat` columns `user nice system idle iowait irq softirq steal`
@@ -161,12 +174,12 @@ pub use dreamvm_resources::os_monitor::CpuCounters as CpuStat;
 
 /// Parse the per-CPU (`cpuN ...`) lines of `/proc/stat`.
 ///
-/// OTP's `cpu_sup.c::util_measure` discards the aggregate `cpu ` line (the
-/// `/*ignore read*/` `fgets`) and reads only the per-CPU rows; we mirror that
-/// by keeping lines whose tag is `cpu<digit>` and skipping the bare `cpu `
-/// aggregate. Returns the rows in file order (ascending CPU index, as the
-/// kernel emits them). A row whose counters do not parse is skipped (matching
-/// the C `sscanf` which would leave them zero / ignore a malformed line).
+/// OTP's `cpu_sup` `util_measure` discards the aggregate `cpu ` line and reads
+/// only the per-CPU rows; we mirror that by keeping lines whose tag is
+/// `cpu<digit>` and skipping the bare `cpu ` aggregate. Returns the rows in
+/// file order (ascending CPU index, as the kernel emits them). A row whose
+/// counters do not parse is skipped (matching the C `sscanf` which would leave
+/// them zero / ignore a malformed line).
 pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
     let mut cpus = Vec::new();
     for line in contents.lines() {
@@ -213,7 +226,12 @@ pub fn parse_proc_stat(contents: &str) -> Vec<CpuStat> {
     cpus
 }
 
-/// Read + parse the per-CPU rows of `/proc/stat` from the host.
+/// Read and parse the per-CPU rows of `/proc/stat` from the host.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] if `/proc/stat` cannot be read, or an
+/// `InvalidData` error if it contains no per-CPU rows.
 pub fn read_proc_stat() -> io::Result<Vec<CpuStat>> {
     let contents = std::fs::read_to_string("/proc/stat")?;
     let cpus = parse_proc_stat(&contents);

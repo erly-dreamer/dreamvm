@@ -1,41 +1,39 @@
-//! `disksup` -- local-filesystem disk usage via `/proc/mounts` + `statvfs(2)`.
+//! Local-filesystem disk usage via `/proc/mounts` and `statvfs(2)`.
 //!
-//! OTP's `disksup` shells out to `df` (`disksup.erl::run_df/3`, the
-//! `{unix, linux}` clause runs `df -lk -x squashfs`) and parses the columnar
-//! output (`parse_df/2`, posix flavour). DREAM does not ship `df` and does not
-//! spawn a port; instead it enumerates `/proc/mounts` and `statvfs(2)`-es each
-//! **local** mount directly -- the native equivalent of `df -l`
-//! (local-only) `-x squashfs` (skip pseudo/virtual filesystems). See
-//! `docs/design/os-mon.md` Decision 1 + 3.
+//! OTP's `disksup` shells out to `df` and parses the columnar output.
+//! DREAM ships no `df` and spawns no port; instead it enumerates
+//! `/proc/mounts` and `statvfs(2)`-es each local mount directly, the
+//! native equivalent of `df -l -x squashfs` (local mounts, `squashfs`
+//! skipped).
 //!
-//! Sizes are **KiB** (1024-byte blocks), matching `df -k` -- contrast memsup,
-//! which reports bytes. `Capacity` is the integer percent used, computed with
-//! the same formula GNU coreutils `df` uses so DREAM's value matches `df`'s:
-//! `ceil(100 * used / (used + available))` where `used = blocks - bfree`,
-//! `available = bavail` (the available-to-unprivileged count). This is *not*
-//! `used / total`; df excludes root-reserved blocks from the denominator.
+//! Sizes are in KiB (1024-byte blocks), matching `df -k`; contrast
+//! `memsup`, which reports bytes. `Capacity` is the integer percent
+//! used, computed with the same formula GNU coreutils `df` uses so the
+//! value matches `df`'s: `ceil(100 * used / (used + available))` where
+//! `used = blocks - bfree` and `available = bavail` (the
+//! available-to-unprivileged count). This is not `used / total`; `df`
+//! excludes root-reserved blocks from the denominator.
 //!
-//! `statvfs` is a single fast syscall via the workspace `rustix` crate (safe,
-//! no `unsafe`), the same dependency `dreamvm-bif-file` already uses. We skip
-//! network filesystem types so a hung NFS mount cannot stall the enumeration
-//! (`docs/design/os-mon.md` Decision 3's caveat).
+//! `statvfs` is a single fast syscall through the workspace `rustix`
+//! crate (safe, no `unsafe`). Network filesystem types are skipped so a
+//! hung NFS mount cannot stall the enumeration.
 
 use std::io;
 
 /// Filesystem types we do NOT enumerate. This matches what OTP's
 /// `df -lk -x squashfs` actually lists on Linux, verified against `df` itself:
 ///
-/// - **Network filesystems** -- excluded by `df -l` (local-only) and skipped
+/// - **Network filesystems** are excluded by `df -l` (local-only) and skipped
 ///   here primarily so a hung NFS/CIFS mount cannot stall the `statvfs`
-///   enumeration (`docs/design/os-mon.md` Decision 3's caveat).
-/// - **`squashfs`** -- OTP's explicit `-x squashfs`.
+///   enumeration.
+/// - **`squashfs`** is OTP's explicit `-x squashfs`.
 ///
 /// Crucially we do *NOT* exclude pseudo/in-memory types like `tmpfs`,
 /// `devtmpfs` or `overlay`: real `df -l` lists those (they report non-zero
 /// block counts), so excluding them would diverge from C BEAM's `disksup`.
 /// The genuinely-empty pseudo mounts (`proc`, `sysfs`, `cgroup`, ...) report
 /// zero total blocks and are dropped by the `total_kib > 0` filter in
-/// [`enumerate_local_disks`] -- exactly as `df` hides zero-block filesystems
+/// [`enumerate_local_disks`], exactly as `df` hides zero-block filesystems
 /// unless `-a` is given. An unknown type is treated as a real mount
 /// (fail-open toward reporting, matching `df`).
 fn is_skipped_fstype(fstype: &str) -> bool {

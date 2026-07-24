@@ -1,22 +1,22 @@
-//! `cpu_sup:util/0,1` -- per-CPU utilization as a delta over `/proc/stat`.
+//! Per-CPU utilization as a delta over `/proc/stat`, shaping `cpu_sup:util/0,1`.
 //!
-//! This is the one stateful os_mon call: each result is the share of CPU
-//! cycles spent busy/non-busy *since the caller's previous `util` call*. OTP's
-//! `cpu_sup` keeps the previous `/proc/stat` snapshot per calling process,
-//! keyed by an `erlang:monitor`'d client pid
-//! (`cpu_sup.erl::measurement_server_loop`'s `{?util, ...}` clause, the
-//! `{Client, Monitor, NewCpuUtil}` list in `#internal.util`).
+//! This is the one stateful `os_mon` call: each result is the share of
+//! CPU cycles spent busy/non-busy since the caller's previous `util`
+//! call. OTP's `cpu_sup` keeps the previous `/proc/stat` snapshot per
+//! calling process, keyed by an `erlang:monitor`'d client pid.
 //!
-//! Runtime calls keep that baseline on the interpreter process, so it follows
-//! scheduler migration, survives hibernation, and is reclaimed on process
-//! exit. Direct BIF-table callers without an interpreter use the current VM's
-//! [`dreamvm_resources::os_monitor::OsMonitorState`] as a compatibility
-//! fallback. The first call diffs against zero, preserving OTP's documented
-//! garbage-first value.
+//! Runtime calls keep that baseline on the interpreter process, so it
+//! follows scheduler migration, survives hibernation, and is reclaimed on
+//! process exit. Direct BIF-table callers without an interpreter process
+//! use the current VM's
+//! [`dreamvm_resources::os_monitor::OsMonitorState`] as a fallback. The
+//! first call diffs against zero, yielding the since-boot sample (OTP
+//! documents this first value as not directly meaningful for short
+//! windows).
 //!
-//! The diff + percentage math is a direct port of `cpu_util_diff/2` +
-//! `cpu_util_rel/3` (`cpu_sup.erl`): busy = user+nice_user+kernel+hard_irq+
-//! soft_irq, non_busy = wait(io_wait)+idle+steal.
+//! Busy and non-busy classification follows OTP's `cpu_sup`: busy =
+//! user + nice_user + kernel + hard_irq + soft_irq, non-busy =
+//! wait (io_wait) + idle + steal.
 
 use crate::proc::{self, CpuStat};
 
@@ -51,14 +51,13 @@ pub struct CpuDelta {
 
 /// Per-CPU jiffy delta between a new and an old `/proc/stat` snapshot.
 ///
-/// Port of `cpu_sup.erl::cpu_util_diff/2` for the common same-CPU-set case.
+/// Mirrors `cpu_sup`'s `cpu_util_diff/2` for the common same-CPU-set case.
 /// `old` is matched by CPU id; a CPU absent from `old` (first call, or a newly
-/// onlined CPU) diffs against zero -- OTP's `cpu_util_diff` clause for "a new
-/// cpu appeared" inserts a zeroed old entry. Linux counters only ever advance,
-/// so the one-step-backwards / 32-bit-wrap handling in OTP's `val_diff` is a
-/// no-op here on 64-bit jiffy counters; a defensive `saturating_sub` keeps a
-/// non-monotonic read (which "should never happen" per OTP's own comment) from
-/// underflowing.
+/// onlined CPU) diffs against zero, the clause OTP's `cpu_util_diff` uses when
+/// a new CPU appears. Linux counters only ever advance, so the backwards and
+/// 32-bit-wrap handling in OTP's `val_diff` is a no-op here on 64-bit jiffy
+/// counters; a defensive `saturating_sub` keeps a non-monotonic read (which
+/// "should never happen" per OTP's own comment) from underflowing.
 pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
     new.iter()
         .map(|n| {
@@ -127,11 +126,11 @@ pub struct UtilDesc {
 /// [integer()]`, `cpu_sup.erl`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UtilCpus {
-    /// The bare aggregate over all CPUs -- the atom `all`. Only the
+    /// The bare aggregate over all CPUs: the atom `all`. Only the
     /// non-detailed aggregate (`util([])` / `util/0`) uses this; OTP's
     /// `cpu_util_rel(_, false, false)` returns `{all, BRel, 100-BRel, []}`.
     All,
-    /// The detailed aggregate over all CPUs -- the **list of CPU indices**
+    /// The detailed aggregate over all CPUs: the **list of CPU indices**
     /// folded together. OTP's `cpu_util_rel(_, true, false)` accumulates
     /// `cpu = [Cpu|CpuAcc]` in `cpu_util_rel_det`, so the `Cpus` field is the
     /// ascending list of every CPU's index (e.g. `[0,1,...,31]`), NOT `all`.
@@ -163,7 +162,7 @@ fn detailed_shares(states: &[(&'static str, u64)], total: u64) -> Vec<StateShare
         .collect()
 }
 
-/// Port of `cpu_sup.erl::cpu_util_rel/3` -- the bare (`false, false`) aggregate.
+/// Mirrors `cpu_sup`'s `cpu_util_rel/3`: the bare (`false, false`) aggregate.
 /// Sums busy and total jiffies across all CPUs and returns `{all, BRel,
 /// 100-BRel, []}`.
 fn rel_aggregate(deltas: &[CpuDelta]) -> UtilDesc {
@@ -183,10 +182,10 @@ fn rel_aggregate(deltas: &[CpuDelta]) -> UtilDesc {
     }
 }
 
-/// Port of `cpu_util_rel/3` `(true, false)` -- detailed aggregate over all CPUs.
+/// Mirrors `cpu_util_rel/3` `(true, false)`: detailed aggregate over all CPUs.
 /// OTP folds all CPUs' per-state busy/non-busy counts together
-/// (`cpu_util_rel_det`'s `state_list_add`) then divides each summed state by the
-/// grand total.
+/// (`cpu_util_rel_det`'s `state_list_add`) then divides each summed state by
+/// the grand total.
 fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
     // Sum each state across CPUs, preserving the canonical state order.
     let busy_order = ["soft_irq", "hard_irq", "kernel", "nice_user", "user"];
@@ -220,7 +219,7 @@ fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
     }
 }
 
-/// Port of `cpu_util_rel/3` `(false, true)` -- per-CPU summed.
+/// Mirrors `cpu_util_rel/3` `(false, true)`: per-CPU summed.
 fn rel_per_cpu(deltas: &[CpuDelta]) -> Vec<UtilDesc> {
     deltas
         .iter()
@@ -237,7 +236,7 @@ fn rel_per_cpu(deltas: &[CpuDelta]) -> Vec<UtilDesc> {
         .collect()
 }
 
-/// Port of `cpu_util_rel/3` `(true, true)` -- per-CPU detailed.
+/// Mirrors `cpu_util_rel/3` `(true, true)`: per-CPU detailed.
 fn rel_per_cpu_detailed(deltas: &[CpuDelta]) -> Vec<UtilDesc> {
     deltas
         .iter()
@@ -277,7 +276,8 @@ pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool)
 
 /// Read `/proc/stat`, diff against the current VM's previous snapshot, and
 /// return the utilization result. The first call after VM start diffs against
-/// an empty old snapshot ("since boot" -- OTP's documented garbage first value).
+/// an empty old snapshot ("since boot", matching OTP's documented priming
+/// value).
 ///
 /// Returns `None` on a `/proc/stat` read failure / non-Linux host so the BIF
 /// can emit OTP's `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
