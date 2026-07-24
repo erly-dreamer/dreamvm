@@ -6,7 +6,9 @@ supervises native processes, `GenServer.call/2` crosses the language boundary,
 Rust calls Elixir through typed imports, and native work uses DREAM's scheduler,
 mailboxes, timers, and observability surfaces.
 
-The application source lives in [`acceptance/phoenix_app/`](../../acceptance/phoenix_app/).
+The application source lives in [`acceptance/phoenix_app/`](../../acceptance/phoenix_app/),
+whose [README](../../acceptance/phoenix_app/README.md) is the flagship reference
+for running a clustered Phoenix LiveView app on DREAM.
 Its Rust services live in
 [`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/), and the executable is
 described by

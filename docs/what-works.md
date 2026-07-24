@@ -23,7 +23,9 @@ through `mise.toml`.
   LiveView WebSocket join, render, and event path is differential against the C
   BEAM in `liveview_wire::liveview_socket_join_render_and_event_diff`. The
   `beam-compat-matrix.md` cluster summary row records this as the cluster-level
-  evidence.
+  evidence. The runnable reference is the clustered Phoenix application at
+  [`acceptance/phoenix_app/`](../acceptance/phoenix_app/); see its
+  [README](../acceptance/phoenix_app/README.md).
 
 - **Phoenix HTTP and HTTPS endpoints (JSON, Channels, Telemetry, HTTP/2).**
   Proof: `phoenix_features::phoenix_runtime_features_match_c_beam` and
