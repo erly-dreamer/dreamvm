@@ -252,7 +252,11 @@ a larger development-dependency graph.
 
 ## Current limitations
 
-- There is no deterministic virtual clock. Scheduler time is not injectable.
+- The virtual clock is opt-in at construction. `LiveVm::start_with_virtual_clock`
+  grants the pillar-3 `clock` capability and `LiveVm::clock` then returns a
+  `TestClock` with freeze, advance, unfreeze, and compress. The plain
+  constructors leave it off and `clock` returns `ClockCapabilityError`, so a
+  production-shaped VM reads the real clock. `Vm` has no clock control.
 - Call deadlines are cooperative. `Vm::call_with_timeout` cannot preempt a
   native operation while it blocks inside one scheduler slot. Work already
   handed to an OS thread or uncancellable blocking pool follows that facility's
@@ -260,11 +264,16 @@ a larger development-dependency graph.
   code under test.
 - There is no booted OTP or Elixir constructor for application-controller
   tests.
-- `TestCluster` covers hermetic in-process clusters (pillar 1): full-mesh
-  startup, `on`, and member kill/restart under a stable identity. It does not
-  cover TLS members, link-level fault injection or partitions (pillar 2), or the
-  BEAM-facing `dreamvm_test` veneer. Raw-`DreamNode` and real-daemon cluster
+- `TestCluster` covers hermetic in-process clusters (pillar 1) and the
+  deterministic distribution faults of pillar 2: full-mesh startup, `on`, member
+  kill/restart under a stable identity, `sever`/`partition`/`heal`, and
+  frame-level `drop_messages`/`reorder_messages`/`duplicate_messages`. It does
+  not cover TLS members, a time-based message `delay`, byte-level corruption, or
+  a TCP-free in-memory transport. Raw-`DreamNode` and real-daemon cluster
   acceptance still live in `dreamvm-acceptance` and `dreamvm-test-epmd`.
+- The BEAM-facing `dreamvm_test` veneer covers pillar 3's clock verbs and
+  pillar 9's `rust/2` doubles door. There is no BEAM-facing counterpart for the
+  cluster and fault verbs.
 - Oracle replay applies one module and function to every entry. A richer format
   belongs in the shared oracle owner, not a crate-local parser.
 - The test attribute has no OTP or Elixir options.

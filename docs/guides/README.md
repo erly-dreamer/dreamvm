@@ -19,6 +19,15 @@ each direction, at the level you need before choosing an API.
 Most applications do both, and the two directions share the same terms, pids,
 and processes.
 
+## Test across the boundary
+
+- [Test from Rust](testing-from-rust.md) — Rust `#[test]` functions that run
+  real BEAM code, control time, and stand up a hermetic in-process cluster with
+  deterministic node failure and network faults.
+- [Test from Erlang, Elixir, or Gleam](testing-from-beam.md) — ExUnit, EUnit,
+  and Common Test suites against Rust services, plus comparing DREAM with
+  standard Erlang/OTP.
+
 ## Start from Rust
 
 - [Run a typed Rust service](../../examples/native-counter/) if you want a
@@ -41,7 +50,9 @@ and processes.
 - [Add Rust to a rebar3 application](../../examples/erlang-interop/).
 - [Supervise a Rust service from Elixir](../../examples/supervised-counter/).
 - [Add Rust to a Gleam application](../../examples/gleam-interop/).
-- [Test Erlang and Rust together](../../examples/interop-testing/).
+- [Test Erlang and Rust together](../../examples/interop-testing/), then
+  [Test from Erlang, Elixir, or Gleam](testing-from-beam.md) for a BEAM-side
+  suite.
 - Read [Coming from Erlang or Elixir](../rust-interop/12-coming-from-erlang.md)
   for the Rust ownership and API vocabulary used by DREAM.
 
