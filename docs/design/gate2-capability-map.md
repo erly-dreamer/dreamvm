@@ -1,4 +1,15 @@
-# Gate-2 capability map -- DREAM's JIT surface vs the BeamAsm study
+# Gate-2 capability map: DREAM's JIT surface vs the BeamAsm study
+
+Status note (currentness): this is a point-in-time design study dated
+2026-07-10. Its central "single missing structure" (section 3.1's
+persistent, code-index-versioned per-MFA dispatch slot table) has since
+LANDED as the Gate-2 A0 increment, and A1 (general cross-module calls
+over that slot) landed with a narrowed safe boundary. See
+[gate2-jit-program.md](gate2-jit-program.md) for the current program
+state and run records; read section 3.1's "Missing" item as the
+pre-A0 gap this study identified, now addressed. The corpus evidence
+(section 2) and the capability inventory (section 1) remain the
+reference analysis. The design content below is unchanged.
 
 Design study, 2026-07-10 (lane GD, task #71). Reads with
 `beamasm-architecture-study.md` (the reference model) and feeds
@@ -11,23 +22,23 @@ evidence.
 ## Bottom line up front
 
 **Gate-2 for real-world OTP code is a COVERAGE problem, not a density problem.**
-DREAM's JIT is a sophisticated per-region optimiser -- unboxed fixnum lattice,
-defunctionalised-CPS recursion, CFG-exact reductions, fair native resume -- but
+DREAM's JIT is a sophisticated per-region optimiser (unboxed fixnum lattice,
+defunctionalised-CPS recursion, CFG-exact reductions, fair native resume), but
 it admits only **~2.4% of recursive functions** in real OTP apps (768 of ~5,783
 body-recursive functions after the W1-W3b widening; `admission-corpus-sizing-
 2026-07-10.md`, `admission-w3b-2026-07-11.md`). The remaining 97.6% run fully
 interpreted because they are cross-module (71.6% of rejections), fun-carrying,
 exception-carrying, or Y-register-shaped. That is why mix-compile sits at 7.35x,
-dialyzer / erl_scan / erl_parse are slow, and gen_server hops are 8.89x -- the
+dialyzer / erl_scan / erl_parse are slow, and gen_server hops are 8.89x; the
 hot code never reaches native execution. **The lever those workloads need is
 COVERAGE (convert interpreted cross-module/fun/exception code to native), not
 per-op density.** ADR 0023 gates v0.7 on exactly those application classes
 (pingpong / fanout / presence / http), not on the fib/saturation microbenches
 the density levers move.
 
-The current capability set is DEEP but NARROW. Almost every piece is REUSABLE --
-the recursion substrate, the deopt/unwind machinery, the shared-frame ABI, the
-fair-resume seam, the epoch guard -- but the ADMISSION MODEL (region-inline,
+The current capability set is DEEP but NARROW. Almost every piece is REUSABLE
+(the recursion substrate, the deopt/unwind machinery, the shared-frame ABI, the
+fair-resume seam, the epoch guard), but the ADMISSION MODEL (region-inline,
 pure-only, co-resident-callee-only, deopt-fallback) is what must be REPLACED to
 go universal. The single missing structure is a persistent, code-index-versioned
 per-MFA dispatch table (section 3.1), the direct analog of BeamAsm's
@@ -53,7 +64,7 @@ Organised by what it is, not by the order it shipped. All in
 - **Region inlining (S3a).** A hot head plus the transitive closure of its
   inlinable local callees compile into ONE native region over a shared frame
   (`S3_INLINE_BUDGET` cap; whole-region rejection on any non-inlinable op). Inline
-  BEATS a native call by ~10% -- frame setup is paid once per region.
+  BEATS a native call by ~10%; frame setup is paid once per region.
 - **Same-module calls.** Non-tail `Call` (inline / native JIT->JIT call S3d),
   tail `CallOnly` (native tail call S3e over the shared frame, acyclic subset).
 - **Cross-module `CallExt`/`CallExtOnly`** (P1/P2): native-lowers when the callee
@@ -119,12 +130,12 @@ Organised by what it is, not by the order it shipped. All in
 ### 1.4 Filter / narrowing shims
 
 The sieve list-filter helper admission, the `select_val` dense small-integer
-index, immediate atoms, the Term-native ETF codec -- density work that reduces
+index, immediate atoms, the Term-native ETF codec: density work that reduces
 per-op cost in already-admitted regions; not coverage.
 
 ---
 
-## 2. Where admission tops out -- the corpus wall
+## 2. Where admission tops out: the corpus wall
 
 `admission-corpus-sizing-2026-07-10.md` ran the admission predicates statically
 over 8 real OTP-29 apps (406 modules, 33,909 functions, 5,783 body-recursive).
@@ -140,14 +151,14 @@ The result is a **structural** ceiling, not a tuning gap:
 - **Higher-order (`fun_call`): 4.3% primary. Exception-carrying: 8.6% primary.
   Bit-syntax: 1.3% primary (71 functions).**
 - **The SCC-size cap gates NOTHING on its own** (`RECURSION_SCC_MAX=8` is present
-  on 48% of rejections but sole-blocker on 0) -- raising it is not a lever.
+  on 48% of rejections but sole-blocker on 0); raising it is not a lever.
 
-The top-20 hottest still-rejected functions are the compiler / parser pipeline --
+The top-20 hottest still-rejected functions are the compiler / parser pipeline:
 `erl_eval:expr/6`, `beam_ssa_codegen:cg_block/3`, `v3_core:expr/2`,
-`erl_pp:lexpr/3`, `erl_parse:yeccpars2_*`, `cerl_trees:mapfold/4` -- every one
+`erl_pp:lexpr/3`, `erl_parse:yeccpars2_*`, `cerl_trees:mapfold/4`; every one
 carrying a BROAD multi-blocker set (ext_call + yreg + callout + exception +
 trim + bit_syntax). The doc's conclusion, verbatim in sense: recursion mode
-reaches "the small, pure, list/tuple-shaped arithmetic/collection recursions --
+reaches "the small, pure, list/tuple-shaped arithmetic/collection recursions;
 not the compiler pipeline," and that is a structural result. **No single-class
 widening breaks the top-20; they need cross-module + funs + exceptions
 together.** That is the coverage program.
@@ -157,7 +168,7 @@ from the runtime side: `gen_server:call` is cross-module OTP code that never
 JIT-admits, so its 8.89x is ~18.7% interpreter dispatch + ~18.3% term
 clone/drop + a long tail of OTP-necessary monitor/alias/timer lifecycle. The
 lane's honest finding: "there is no actionable non-term-model lever >=2% on this
-row" -- the row is term-model + dispatch bound, and the dispatch half only moves
+row"; the row is term-model + dispatch bound, and the dispatch half only moves
 if the code runs native.
 
 ---
@@ -190,7 +201,7 @@ whether the existing piece is REUSABLE or must be REPLACED.
 - **Exists:** `MakeFun` closure construction; free-var handling.
 - **Missing:** any lowering of a fun CALL or `apply`. Both reject.
 - **Reusable:** the closure term, `MakeFun`'s free-var spill.
-- **Replace:** nothing -- this is additive ON TOP of the dispatch table (resolve
+- **Replace:** nothing; this is additive ON TOP of the dispatch table (resolve
   the closure's target through the same slot). Sequenced after 3.1.
 
 ### 3.3 Exceptions / try-catch (8.6%)
@@ -199,9 +210,9 @@ whether the existing piece is REUSABLE or must be REPLACED.
   catch); W3b's never-returning error call-out lowers `erlang:error/1` to an
   unconditional deopt jump.
 - **Missing:** admission of a body that CONTAINS a `try`/`catch` or a raise on a
-  path -- currently the whole region rejects.
+  path; currently the whole region rejects.
 - **Reusable:** the deopt/unwind machinery, the pure-up-to-deopt discipline.
-- **Replace:** nothing structural -- the increment is to **split the catch
+- **Replace:** nothing structural; the increment is to **split the catch
   handler / raise site to a cold deopt block** so the hot body runs native and
   only the exceptional path deopts. A native `handle_error` analog (BeamAsm's
   model) does NOT transfer (no Erlang stack of tagged CPs, section 6 of the
@@ -211,7 +222,7 @@ whether the existing piece is REUSABLE or must be REPLACED.
 
 - **Exists:** `bs_start_match3/4`, `bs_match`, standalone `bs_get_binary2`/
   `bs_get_tail`, native bitwise ops. binary_parse 37.6x -> 18.6x.
-- **Missing:** the **unboxed match-context lattice** -- the per-field
+- **Missing:** the **unboxed match-context lattice**; the per-field
   `shim_bs_match` C-ABI call is the residual 18x; OTP inlines the field decode
   with native loads. The blocker is that the context bytes live behind an
   `Arc<[u8]>` whose pointer needs an unstable `ArcInner`-offset deref, so the
@@ -221,17 +232,17 @@ whether the existing piece is REUSABLE or must be REPLACED.
   its structural twin: borrow `(base_ptr, bit_len)` once at the S3b loop header,
   thread `bit_pos` as a loop-carried SSA value, decode natively, re-box at
   yield/deopt/exit).
-- **Replace:** nothing -- deferred as feature-sized (yield/deopt materialisation
+- **Replace:** nothing; deferred as feature-sized (yield/deopt materialisation
   + GC-safepoint delicacy), the SAME shape as the fixnum lattice. This is task
   #69 and the program's Density-track head.
 
-### 3.5 Process ops (receive / send / monitor -- the message rows)
+### 3.5 Process ops (receive / send / monitor: the message rows)
 
 - **Exists:** CurrentProcessSlot (the native `c_p` analog, built and neutral);
   fair native resume; the interpreter process-op path routed through the slot.
 - **Missing:** a native process-op region that shares one wakeup/timer/
   signal-drain/save-pointer state across `Send`/`LoopRec`/`RemoveMessage`/`Wait`/
-  `WaitTimeout` -- the first attempt (C-ABI process shims) made ring +36% cycles
+  `WaitTimeout`; the first attempt (C-ABI process shims) made ring +36% cycles
   and was gated OFF (`jit-process-receive-loop-gated-2026-07-08.md`).
 - **Reusable:** CurrentProcessSlot as the native slot state the failed attempt
   lacked; the fair-resume seam; the switch-to-receiver design (R2b).
@@ -249,7 +260,7 @@ whether the existing piece is REUSABLE or must be REPLACED.
   guarantee that a long native body yields before exhausting the arena (a
   heap-limit-check-and-yield, BeamAsm's fused limit check but yielding not
   collecting).
-- **Reusable:** everything -- this is DREAM's structural advantage over BeamAsm
+- **Reusable:** everything; this is DREAM's structural advantage over BeamAsm
   (no stack maps, no per-alloc Live machinery; study section 2).
 - **Replace:** nothing. Do NOT add stack maps.
 
@@ -284,20 +295,20 @@ bottom line" that "treat JIT work as readiness investment, not the Gate-2
 critical path, until ADR 0018's trigger conditions are met." **Both are overtaken
 by events and should not be inherited uncritically.** Evidence:
 
-- **Steps 1-2 (opcode widening): DONE** -- the full type-test + data-access +
+- **Steps 1-2 (opcode widening): DONE**; the full type-test + data-access +
   native-record cohorts lowered.
-- **Step 3 (GC safepoints): SUPERSEDED / NOT NEEDED** -- slot-boundary GC means
+- **Step 3 (GC safepoints): SUPERSEDED / NOT NEEDED**; slot-boundary GC means
   no mid-region collection; the study (section 2) confirms even BeamAsm's own
   discipline is materialisation, and DREAM materialises at yield/return only. Do
   not build stack maps.
-- **Step 4 (reduction accounting): DONE and EXACT** -- CFG-aware per-block (#207),
+- **Step 4 (reduction accounting): DONE and EXACT**; CFG-aware per-block (#207),
   more precise than BeamAsm's ~1-per-call.
-- **Step 5 (inter-function calls -- "the keystone... must not be attempted as a
-  single pass"): DONE** -- S3a inline, S3d/S3e native call/tail, cross-module
+- **Step 5 (inter-function calls, "the keystone... must not be attempted as a
+  single pass"): DONE**; S3a inline, S3d/S3e native call/tail, cross-module
   `CallExt` (P1/P2), self + mutual + tail-cycle recursion ALL native. The
   keystone described here has landed.
 - **Step 6 (scheduler hot-loop): DONE (S7)** plus the fair-resume seam beyond it.
-- **Step 7 (Tier-2, "gated on S3"): UNBLOCKED and IN FLIGHT** -- the type-chunk
+- **Step 7 (Tier-2, "gated on S3"): UNBLOCKED and IN FLIGHT**; the type-chunk
   plumbing (#55) is Tier-2's first live consumer; the fixnum lattice already
   ships.
 - **The "readiness investment, not critical path" framing is REVERSED by ADR
@@ -309,9 +320,9 @@ by events and should not be inherited uncritically.** Evidence:
 
 **What the step list should say instead** (carried into the program doc): the
 inter-function / reduction / GC / scheduler steps are LANDED; the remaining
-Gate-2 distance is the **coverage wall** -- universal cross-module calls (a
+Gate-2 distance is the **coverage wall**: universal cross-module calls (a
 dispatch-table ABI), funs/apply, native-body exceptions, the match-context and
-Tier-2 unboxing lattices, and the process-op native slot -- each closing a named
+Tier-2 unboxing lattices, and the process-op native slot, each closing a named
 slice of the corpus rejection set (section 2). The crate doc's step list is a
 completed history; `gate2-jit-program.md` is the live map. When the program's
 foundation increment lands, replace the crate-doc section with a pointer to the
