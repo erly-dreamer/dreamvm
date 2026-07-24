@@ -25,7 +25,14 @@ through `mise.toml`.
   `beam-compat-matrix.md` cluster summary row records this as the cluster-level
   evidence. The runnable reference is the clustered Phoenix application at
   [`acceptance/phoenix_app/`](../acceptance/phoenix_app/); see its
-  [README](../acceptance/phoenix_app/README.md).
+  [README](../acceptance/phoenix_app/README.md). That reference is backed by
+  native Rust services in [`dreamvm-tokenboard`](../crates/dreamvm-tokenboard/)
+  and includes [`dreamvm-liveview`](../crates/dreamvm-liveview/), the Rust
+  LiveView capability: a Phoenix LiveView view whose application code is 100%
+  Rust (mount, render+diff, `handle_event`, and server push), proven by
+  `tokenboard_rust_liveview::rust_counter_liveview_mounts_diffs_and_server_pushes`;
+  the design and verified wire contract are in
+  [`docs/design/rust-liveview.md`](design/rust-liveview.md) (deeper reading).
 
 - **Phoenix HTTP and HTTPS endpoints (JSON, Channels, Telemetry, HTTP/2).**
   Proof: `phoenix_features::phoenix_runtime_features_match_c_beam` and

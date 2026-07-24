@@ -6,6 +6,15 @@ example for running a production-shaped BEAM web application on DREAM: it is
 both the project's acceptance fixture and the most complete demonstration of
 BEAM and Rust code sharing one process model.
 
+The Rust half of the demo lives in two workspace crates:
+[`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/) is the native
+Tokenboard service (the NIF-shaped wrapper, supervised Rust gen server and
+fiber, typed imports, and timers that back `/tokenboard`), and
+[`dreamvm-liveview`](../../crates/dreamvm-liveview/) is the Rust LiveView
+adapter (the generic adapter module that proxies the LiveView behaviour
+callbacks to a registered Rust view, which the `/counter` route is served
+through).
+
 The application is `dream_acceptance` (see [`mix.exs`](mix.exs)). Its source
 lives in place under `acceptance/`; it is not copied or moved, because the
 acceptance tests and the `tokenboard*.dream.build.toml` manifests reference this
