@@ -1,15 +1,10 @@
-//! The low-level bytecode VM facade.
+//! Assemble and run BEAM bytecode.
 //!
-//! [`Vm`] loads `.beam` modules and runs exported functions. Use [`Vm::call`]
-//! for a single process or [`Vm::run_scheduled`] for code that spawns, sends,
-//! or receives.
+//! [`Vm`] loads `.beam` modules and drives their exported functions. Use
+//! [`Vm::call`] for a single synchronous process, or [`Vm::run_scheduled`] for
+//! code that spawns processes or exchanges messages through mailboxes.
 //!
-//! Rust applications should normally use `dreamvm-native::Vm`. That facade
-//! adds lifecycle management, typed messaging, native services, process
-//! handles, and graceful shutdown. Use this crate directly for one-shot
-//! bytecode execution, runtime tests, or low-level embedding.
-//!
-//! # Example
+//! # Quick start
 //!
 //! ```rust,no_run
 //! use dreamvm::{Vm, Term};
@@ -32,12 +27,49 @@
 //! // result == Term::from(10i64)
 //! ```
 //!
-//! # Cross-module loading
+//! # Background
 //!
-//! Loaded modules are available to both execution paths. For scheduled code,
-//! [`Vm::configure_code_path`] can also supply directories or embedded
-//! archives whose modules are loaded on demand. The stock CLI maps `--pa`,
-//! `--pz`, and `ERL_LIBS` into this mechanism.
+//! This crate is the assembled VM: it wires the loader, IR lowering, the
+//! interpreter, the scheduler, and the complete built-in-function (BIF) table
+//! into one runnable handle. Most applications should use `dreamvm-native`
+//! instead. That facade adds lifecycle management, typed messaging, native
+//! services, process handles, and graceful shutdown on top of this crate. Use
+//! `dreamvm::Vm` directly for one-shot bytecode execution, runtime tests, or
+//! low-level embedding where you do not need those extras.
+//!
+//! # Main entry points
+//!
+//! - [`Vm`] owns the atom table, loaded modules, BIF table, and runtime.
+//! - [`Vm::load`] and [`Vm::load_bytes`] parse and register a `.beam` module.
+//! - [`Vm::call`] runs one exported function as a single process.
+//! - [`Vm::run_scheduled`] spawns an entry process and drives the scheduler
+//!   until it returns.
+//! - [`Vm::configure_code_path`] supplies directories and embedded archives
+//!   for lazy cross-module loading.
+//! - [`build_bif_table`] assembles the merged BIF dispatch table.
+//! - [`VmError`] is the error type returned by loading and execution.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-native`: the facade most applications depend on.
+//! - `dreamvm-sched`, `dreamvm-interp`, `dreamvm-loader`, `dreamvm-ir`, and
+//!   `dreamvm-code-server`: the runtime components this crate assembles.
+//! - `dreamvm-host-runtime`: builds a persistent scheduler from the same image
+//!   without constructing the synchronous VM.
+//!
+//! # Runtime stance and limitations
+//!
+//! [`Vm::call`] and [`Vm::run_scheduled`] execute synchronously on the calling
+//! thread. The VM enters a current-thread Tokio runtime so trapped I/O and
+//! blocking BIFs can find an ambient handle, but this crate starts no
+//! background scheduler threads. It does not start a distributed node,
+//! supervise processes, or provide graceful shutdown; those belong to
+//! `dreamvm-native` and `dreamvm-host-runtime`.
+//!
+//! The `unsafe-arena` feature (on by default) selects the Cheney arena garbage
+//! collector; disabling it falls back to the safe snapshot collector. The
+//! `unsafe-jit` feature is test-only and forwards a leaf-JIT factory into the
+//! interpreter seam; production JIT wiring happens at the CLI composition root.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,11 +99,11 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 }
 
 /// Build the BIF table admitting the unconditional BIFs plus every
-/// capability-gated BIF whose tag is in `capabilities` (ADR 0036).
+/// capability-gated BIF whose tag is in `capabilities`.
 ///
-/// A production table passes `&[]`, so it is byte-identical to the pre-ADR
-/// table -- no capability-tagged BIF (e.g. the `dreamvm_test` veneer) enters it.
-/// A test-capability VM passes its construction-time capability set.
+/// A production table passes `&[]`, so it carries no capability-tagged BIF
+/// (such as the `dreamvm_test` veneer). A test-capability VM passes its
+/// construction-time capability set.
 pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
     build_bif_table_with_capabilities_and_cost_overlay(capabilities, EMBEDDED_BIF_COST_OVERLAY)
 }
@@ -375,8 +407,8 @@ pub enum VmError {
         arity: u32,
     },
 
-    /// Scheduler-level error from `run_scheduled` (e.g. the entry process
-    /// exited abnormally or the pool drained before it returned).
+    /// Scheduler-level error from `run_scheduled` (for example, the entry
+    /// process exited abnormally or the pool drained before it returned).
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
@@ -397,20 +429,19 @@ pub struct SchedulerSeed {
     modules: ModuleStore,
     code_path: dreamvm_code_server::CodePath,
     logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
-    /// Construction-time test capabilities (ADR 0036). Empty on every production
-    /// VM. Each tag both admits its `#[bif(capability = tag)]` verbs into the
-    /// BIF table and installs the matching scheduler-owned effect (e.g. `clock`
-    /// -> the virtual-clock install). Decided here, at construction, never
+    /// Construction-time test capabilities, empty on every production VM. Each
+    /// tag both admits its `#[bif(capability = tag)]` verbs into the BIF table
+    /// and installs the matching scheduler-owned effect (for example, `clock`
+    /// installs the virtual clock). Decided here, at construction, never
     /// inferred from live VM state.
     test_capabilities: Vec<&'static str>,
     /// Whether schedulers built from this seed enable the `dream_extensions`
-    /// capability (ADR 0037). `false` on every production/default VM, so the
-    /// default VM is OTP-faithful for pure-BEAM code. Distinct from
-    /// [`Self::test_capabilities`]: that carries the test-veneer "absent means
-    /// absent" posture (ADR 0036), this carries the "OTP-faithful default"
-    /// compat posture. Both feed the one construction-time capability set that
-    /// builds the BIF table; this one additionally sets the `VmSettings`
-    /// extensions effect gate.
+    /// capability. `false` by default, so the VM matches the pinned OTP for
+    /// pure-BEAM code. Distinct from [`Self::test_capabilities`]: that carries
+    /// the test-veneer "absent means absent" posture, while this carries the
+    /// OTP-compatible default. Both feed the one construction-time capability
+    /// set that builds the BIF table; this one additionally sets the
+    /// `VmSettings` extensions effect gate.
     dream_extensions: bool,
 }
 
@@ -433,30 +464,30 @@ impl SchedulerSeed {
         self.code_path = path;
     }
 
-    /// Grant a construction-time test capability (ADR 0036) to schedulers built
-    /// from this seed. Idempotent. Empty by default, so a production seed is
-    /// unaffected. The `clock` tag admits the `dreamvm_test` clock verbs and
-    /// installs the virtual-clock effect.
+    /// Grant a construction-time test capability to schedulers built from this
+    /// seed. Idempotent. Empty by default, so a production seed is unaffected.
+    /// The `clock` tag admits the `dreamvm_test` clock verbs and installs the
+    /// virtual-clock effect.
     pub fn enable_test_capability(&mut self, tag: &'static str) {
         if !self.test_capabilities.contains(&tag) {
             self.test_capabilities.push(tag);
         }
     }
 
-    /// Enable the `dream_extensions` capability (ADR 0037) on schedulers built
-    /// from this seed. Idempotent. Off by default, so a production seed stays
-    /// OTP-faithful. Threads the `dream_extensions` tag into the BIF table's
-    /// capability set (for future whole-BIF extensions) and sets the VM's
-    /// `VmSettings` extensions flag (the effect gate the `aes_ofb` alias and
-    /// other argument-level extensions read).
+    /// Enable DREAM's `dream_extensions` capability on schedulers built from
+    /// this seed. Idempotent. Off by default, so a production seed matches the
+    /// pinned OTP. Threads the `dream_extensions` tag into the BIF table's
+    /// capability set and sets the VM's `VmSettings` extensions flag (the
+    /// effect gate the `aes_ofb` alias and other argument-level extensions
+    /// read).
     pub fn enable_dream_extensions(&mut self) {
         self.dream_extensions = true;
     }
 
-    /// The full construction-time capability set (ADR 0036) that builds this
-    /// seed's BIF table: the test-veneer tags plus, when enabled, the
-    /// `dream_extensions` tag (ADR 0037). `BifRef` indices come from the full
-    /// inventory regardless, so adding a tag shifts no index.
+    /// The full construction-time capability set that builds this seed's BIF
+    /// table: the test-veneer tags plus, when enabled, the `dream_extensions`
+    /// tag. `BifRef` indices come from the full inventory regardless, so
+    /// adding a tag shifts no index.
     fn capability_tags(&self) -> Vec<&'static str> {
         let mut tags = self.test_capabilities.clone();
         if self.dream_extensions {
@@ -623,9 +654,9 @@ impl Vm {
         self.seed.configure_logging(capacity, threshold);
     }
 
-    /// Grant a construction-time test capability (ADR 0036) to persistent
-    /// schedulers built from this VM. A production VM never calls this, so its
-    /// BIF table carries no capability-gated surface. The `clock` tag admits the
+    /// Grant a construction-time test capability to persistent schedulers
+    /// built from this VM. A production VM never calls this, so its BIF table
+    /// carries no capability-gated surface. The `clock` tag admits the
     /// `dreamvm_test` clock verbs and installs the virtual clock.
     ///
     /// This does not affect the synchronous [`Self::call`] / [`Self::run_scheduled`]
@@ -635,12 +666,11 @@ impl Vm {
         self.seed.enable_test_capability(tag);
     }
 
-    /// Enable the `dream_extensions` capability (ADR 0037) on persistent
-    /// schedulers built from this VM. A default/production VM never calls this,
-    /// so its behaviour on pure-BEAM input matches the pinned OTP: every
-    /// BEAM-visible surface that diverges-from-or-exceeds OTP (e.g. the generic
-    /// `aes_ofb` cipher alias) stays off. Enabling opts the VM into DREAM's
-    /// extras.
+    /// Enable DREAM's `dream_extensions` capability on persistent schedulers
+    /// built from this VM. A default or production VM never calls this, so its
+    /// behaviour on pure-BEAM input matches the pinned OTP: every BEAM-visible
+    /// surface that goes beyond OTP (such as the generic `aes_ofb` cipher
+    /// alias) stays off. Enabling opts the VM into DREAM's extras.
     ///
     /// This governs [`build_persistent_scheduler`](Self::build_persistent_scheduler);
     /// like [`Self::enable_test_capability`] it does not affect the synchronous
@@ -660,8 +690,8 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// - [`VmError::LoadError`] -- `.beam` I/O or parse failure.
-    /// - [`VmError::IrError`] -- IR lowering failure (unsupported opcode,
+    /// - [`VmError::LoadError`]: `.beam` I/O or parse failure.
+    /// - [`VmError::IrError`]: IR lowering failure (unsupported opcode,
     ///   unknown BIF, malformed operand).
     ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
@@ -687,8 +717,8 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// - [`VmError::LoadError`] -- byte parsing or validation failure.
-    /// - [`VmError::IrError`] -- IR lowering failure (unsupported opcode,
+    /// - [`VmError::LoadError`]: byte parsing or validation failure.
+    /// - [`VmError::IrError`]: IR lowering failure (unsupported opcode,
     ///   unknown BIF, malformed operand).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
@@ -710,11 +740,11 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// - [`VmError::UnknownModule`] -- no module with the given name has
-    ///   been loaded. Load the module with [`Vm::load()`] first.
-    /// - [`VmError::UnknownFunction`] -- module exists but exports no
-    ///   function matching `(function, args.len())`.
-    /// - [`VmError::CallError`] -- uncaught exception or interpreter fault.
+    /// - [`VmError::UnknownModule`]: no module with the given name has been
+    ///   loaded. Load the module with [`Vm::load()`] first.
+    /// - [`VmError::UnknownFunction`]: module exists but exports no function
+    ///   matching `(function, args.len())`.
+    /// - [`VmError::CallError`]: uncaught exception or interpreter fault.
     ///
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<Term, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
@@ -784,10 +814,10 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// - [`VmError::UnknownModule`] -- no module with the given name loaded.
-    /// - [`VmError::UnknownFunction`] -- module exists but no matching export.
-    /// - [`VmError::CallError`] -- uncaught exception in the entry process.
-    /// - [`VmError::SchedulerError`] -- pool drained without the entry process
+    /// - [`VmError::UnknownModule`]: no module with the given name loaded.
+    /// - [`VmError::UnknownFunction`]: module exists but no matching export.
+    /// - [`VmError::CallError`]: uncaught exception in the entry process.
+    /// - [`VmError::SchedulerError`]: pool drained without the entry process
     ///   returning (indicates a DREAM scheduler bug; fail-fast is correct here).
     pub fn run_scheduled(
         &self,
