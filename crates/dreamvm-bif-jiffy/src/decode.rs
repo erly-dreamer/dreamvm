@@ -1,4 +1,5 @@
-//! `jiffy:decode/1,2` -- resumable JSON-to-term decoding.
+//! Decode JSON to EJSON terms for `jiffy:decode/1,2`, using a resumable
+//! byte parser that can stop and resume across scheduler reductions.
 //!
 //! The decoder is an explicit byte parser. It keeps container state and
 //! partially built DREAM terms in its continuation, so a scheduled decode can

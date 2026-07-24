@@ -1,68 +1,110 @@
-//! The `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` compatibility surface.
+//! Encode and decode JSON with DREAM's native implementation of the `jiffy`
+//! module.
 //!
-//! DREAM implements these functions in Rust rather than loading jiffy's C NIF.
-//! Observable behavior is compared with jiffy 2.0.1, the version pinned by the
-//! differential oracle. Explicit resumable state machines handle the EJSON
-//! surface, option matrix, scheduling controls, and jiffy-specific output.
+//! This crate provides `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` as Rust
+//! BIFs, so BEAM applications use the familiar jiffy EJSON shapes and options
+//! without loading jiffy's C NIF. Observable behavior is checked against
+//! jiffy 2.0.1, the version pinned by the differential oracle.
 //!
-//! ## EJSON <-> JSON mapping (jiffy 2.0.1)
+//! ```no_run
+//! use dreamvm_bif_jiffy::{bif_encode_inner, bif_decode_inner};
+//! use dreamvm_term::Term;
 //!
-//! | Erlang (EJSON)                    | JSON            | decodes back as       |
-//! |----------------------------------|-----------------|-----------------------|
-//! | `null` / `true` / `false`        | literals        | atoms                 |
-//! | integer / bignum                 | number          | `Int` / `BigInt`      |
-//! | float                            | number          | `Float`               |
-//! | `<<"hi">>` / `hi` (atom)         | `"hi"`          | `<<"hi">>` (binary)   |
-//! | proper list                      | array           | proper list           |
-//! | `{[{K, V}, ...]}` (EJSON tuple)   | object          | `{[{K, V}]}` (default) |
-//! | `#{K => V}` (map)                | object          | `#{}` w/ `return_maps` |
-//! | `{json, IoData}`                 | spliced verbatim | -                    |
+//! // Encode an Erlang term to a JSON binary, then decode it back.
+//! let json = bif_encode_inner(Term::from(42i64)).expect("encode");
+//! let back = bif_decode_inner(json).expect("decode");
+//! assert_eq!(back, Term::from(42i64));
+//! ```
 //!
-//! By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}` --
-//! preserving document order and duplicate keys; the
-//! `return_maps` decode option produces a map instead. Encode is lenient like
-//! jiffy: integer / float object keys stringify, bignums encode as decimal
-//! digits, and improper lists truncate at the improper tail.
+//! ## Background
 //!
-//! ## Options (arity-2)
+//! jiffy is a widely used Erlang JSON library, implemented as a C NIF with an
+//! Erlang wrapper. It works in terms of EJSON, a direct Erlang representation
+//! of JSON: `null`, `true`, and `false` are atoms, strings are binaries,
+//! arrays are lists, and objects are either the order-preserving tuple
+//! `{[{Key, Value}, ...]}` or a map.
 //!
-//! - decode: `return_maps`, `use_nil`, `{null_term, T}`, `return_trailer`,
-//!   `dedupe_keys`, `copy_strings`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
-//! - encode: `uescape`, `pretty`, `force_utf8`, `use_nil`,
-//!   `escape_forward_slashes`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
+//! A BIF that runs too long starves other processes, so encoding or decoding a
+//! large document runs as a resumable continuation. Each call processes a
+//! bounded slice of input per scheduler reduction, then yields back to the
+//! scheduler. The continuation owns every term it still needs across the yield
+//! (the partially built output, the container stack, and the input bytes) and
+//! exposes them to the garbage collector as roots. The `bytes_per_red` and
+//! `bytes_per_iter` options set the slice size, using the same
+//! 4,000-reduction iteration budget as jiffy.
 //!
-//! See `crate::options`. An unrecognised option raises `error:badarg`.
+//! ## EJSON mapping
 //!
-//! ## Decode error taxonomy
+//! | Erlang (EJSON) | JSON | decodes back as |
+//! |---|---|---|
+//! | `null` / `true` / `false` | literals | atoms |
+//! | integer / bignum | number | integer or bignum |
+//! | float | number | float |
+//! | `<<"hi">>` or atom `hi` | `"hi"` | `<<"hi">>` |
+//! | proper list | array | proper list |
+//! | `{[{K, V}, ...]}` | object | `{[{K, V}]}` (default) |
+//! | `#{K => V}` | object | map with `return_maps` |
+//! | `{json, IoData}` | spliced verbatim | n/a |
 //!
-//! On malformed input DREAM returns jiffy's `{Pos, Atom}` decode fault
-//! (`invalid_literal` / `invalid_string` / `invalid_number` / `invalid_json` /
-//! `truncated_json` / `invalid_trailing_data`) with the exact reason atom and
-//! one-based byte position. The decoder identifies the fault while parsing, so
-//! an error after a scheduler yield does not need to re-read the prefix.
-//! Verified against the pinned jiffy 2.0.1 NIF.
+//! By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}`,
+//! preserving document order and duplicate keys. The `return_maps` decode
+//! option produces a map instead. Encode is lenient like jiffy: integer and
+//! float object keys stringify, bignums encode as decimal digits, and improper
+//! lists truncate at the improper tail.
 //!
-//! ## Residual divergences from real jiffy
+//! ## Options
 //!
-//! - **Float formatting.** Floats go through serde_json (ryu); jiffy's own ryu
-//!   differs on some values (`1.0e10` vs `10000000000.0`). Both are valid JSON
-//!   for the same number.
-//! - **Large scalar/object finalization.** Input scanning, iolist flattening,
-//!   and ordinary list/EJSON construction are sliced. Converting one numeric
-//!   token to a bignum/float remains one operation linear in its digits.
-//!   `dedupe_keys` hashes and copies one completed key in one operation linear
-//!   in that key's bytes. Turning one `return_maps` object into DREAM's sorted
-//!   map remains one operation proportional to its members and sorting cost.
+//! Decode (`decode/2`): `return_maps`, `use_nil`, `{null_term, T}`,
+//! `return_trailer`, `dedupe_keys`, `copy_strings`, `{bytes_per_red, N}`,
+//! `{bytes_per_iter, N}`.
 //!
-//! ## Layer
+//! Encode (`encode/2`): `uescape`, `pretty`, `force_utf8`, `use_nil`,
+//! `escape_forward_slashes`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
 //!
-//! Layer 6 (see ADR 0001 and `crates/xtask/src/main.rs::layer_map`). Depends on
-//! `dreamvm-bif-traits` (layer 5), `dreamvm-term` (layer 4), and `dreamvm-error`
-//! (layer 5). Does not depend on `dreamvm-interp`; the dependency flows the other way.
+//! An unrecognised option raises `error(badarg)`.
 //!
-//! ## Runtime stance
+//! ## Main entry points
 //!
-//! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
+//! - `bif_encode_dispatch` and `bif_encode2_dispatch`: the scheduler-aware
+//!   `jiffy:encode/1` and `jiffy:encode/2` BIFs, returning a
+//!   `dreamvm_error::NativeOutcome` that may yield.
+//! - `bif_decode_dispatch` and `bif_decode2_dispatch`: the scheduler-aware
+//!   `jiffy:decode/1` and `jiffy:decode/2` BIFs.
+//! - [`bif_encode_inner`], [`bif_encode2_inner`], [`bif_decode_inner`], and
+//!   [`bif_decode2_inner`]: synchronous helpers for direct Rust callers that
+//!   run the whole operation without yielding.
+//! - [`BIF_REGISTRY`]: the registration table consumed by the interpreter's
+//!   unified BIF table.
+//!
+//! ## Related crates
+//!
+//! - `dreamvm-term`: the EJSON term representation these BIFs encode and decode.
+//! - `dreamvm-error`: BIF exceptions and the yielding-BIF continuation
+//!   contract the continuations implement.
+//! - `dreamvm-bif-erlang`: the sibling BIF family for the `erlang:` module and
+//!   related runtime modules.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: pure function calls with no I/O, no async runtime, and no
+//! scheduler ownership. The crate converts terms in memory; it does not own a
+//! process or perform I/O.
+//!
+//! On malformed input, decode raises jiffy's `{Position, Atom}` fault, where
+//! `Position` is a one-based byte offset and `Atom` is one of
+//! `invalid_literal`, `invalid_string`, `invalid_number`, `invalid_json`,
+//! `truncated_json`, or `invalid_trailing_data`. The resumable decoder
+//! identifies the fault while parsing, so an error reported after a scheduler
+//! yield does not re-read the prefix.
+//!
+//! Two residual differences from jiffy remain. Float formatting goes through
+//! `serde_json` (ryu), which spells some values differently from jiffy's own
+//! formatter (for example `1.0e10` versus `10000000000.0`); both are valid
+//! JSON for the same number. A few finalization steps are indivisible:
+//! converting one numeric token to a bignum or float is one operation linear
+//! in its digit count, hashing one completed key under `dedupe_keys` is one
+//! operation, and building one `return_maps` object into DREAM's sorted map is
+//! one operation proportional to its member count and sorting cost.
 
 mod decode;
 mod encode;
@@ -81,13 +123,13 @@ pub use encode::ENCODE_COST;
 // BIF entry point: jiffy:encode/1
 // ---------------------------------------------------------------------------
 
-/// `jiffy:encode/1` -- encode an Erlang term to a JSON binary.
+/// Encode an Erlang term to a JSON binary (`jiffy:encode/1`).
 ///
-/// ## Mapping
+/// # Mapping
 ///
 /// See the crate-level documentation for the term-to-JSON mapping table.
 ///
-/// ## Errors
+/// # Errors
 ///
 /// Raises jiffy-compatible `error:Reason` terms for terms that cannot
 /// be represented in JSON: `{invalid_string, Bin}` for a non-UTF-8 binary
@@ -95,12 +137,11 @@ pub use encode::ENCODE_COST;
 /// non-stringifiable object key, and `{invalid_ejson, Term}` for any other
 /// un-encodable term (an arbitrary tuple, fun, pid, ref, port). Bignums,
 /// integer/float keys, and improper lists are handled leniently like jiffy
-/// (decimal digits, stringified keys, truncation). See `jiffy_error`.
+/// (decimal digits, stringified keys, truncation).
 ///
-/// ## Options
+/// # Options
 ///
-/// The option-bearing variant is `jiffy:encode/2` (see
-/// [`bif_encode2_dispatch`]).
+/// The option-bearing variant is `jiffy:encode/2` (see `bif_encode2_dispatch`).
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "encode",
@@ -114,6 +155,11 @@ pub fn bif_encode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, E
 
 /// Synchronous encode helper used by direct Rust callers and the differential
 /// oracle. Scheduled BEAM calls use `bif_encode_dispatch` so they can yield.
+///
+/// # Errors
+///
+/// Raises the same jiffy error terms as `bif_encode_dispatch` for terms that
+/// cannot be represented in JSON.
 pub fn bif_encode_inner(term: Term) -> Result<Term, Exception> {
     encode::encode_default(term)
 }
@@ -122,14 +168,14 @@ pub fn bif_encode_inner(term: Term) -> Result<Term, Exception> {
 // BIF entry point: jiffy:encode/2
 // ---------------------------------------------------------------------------
 
-/// `jiffy:encode/2` -- encode an Erlang term to a JSON binary under options.
+/// Encode an Erlang term to a JSON binary under options (`jiffy:encode/2`).
 ///
-/// ## Options (jiffy 2.0.1)
+/// # Options (jiffy 2.0.1)
 ///
 /// `uescape`, `pretty`, `force_utf8`, `use_nil`, `escape_forward_slashes`, and
 /// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. Encode
 /// yields between slices using the same 4,000-reduction iteration size as
-/// jiffy. An unrecognised option raises `error:badarg`. See `crate::options`.
+/// jiffy. An unrecognised option raises `error(badarg)`.
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "encode",
@@ -146,6 +192,12 @@ pub fn bif_encode2_dispatch(
 }
 
 /// Synchronous option-bearing encode helper for direct Rust callers.
+///
+/// # Errors
+///
+/// Raises `error(badarg)` for an unrecognised option, plus the same encode
+/// error terms as `bif_encode2_dispatch` for terms that cannot be represented
+/// in JSON.
 pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
     let opts = options::parse_encode_options(opts)?;
     encode::encode_with(term, &opts)
@@ -155,26 +207,28 @@ pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
 // BIF entry point: jiffy:decode/1
 // ---------------------------------------------------------------------------
 
-/// `jiffy:decode/1` -- decode a JSON iodata argument to an Erlang term.
+/// Decode a JSON iodata argument to an Erlang term (`jiffy:decode/1`).
 ///
-/// ## Input
+/// # Input
 ///
 /// The argument is `iolist() | binary()` (flattened via `iolist_to_binary/1`).
 /// A non-iodata argument (e.g. a bare integer) raises `error:function_clause`;
-/// malformed JSON raises `error:{Position, Atom}` (see `jiffy_error`).
+/// malformed JSON raises `error:{Position, Atom}` (see the crate-level fault
+/// list).
 ///
-/// ## Mapping
+/// # Mapping
 ///
 /// See the crate-level documentation for the JSON-to-term mapping table.
 /// JSON strings decode to `Binary` (UTF-8 bytes).
 ///
-/// ## Object shape
+/// # Object shape
 ///
 /// By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}`
 /// (document order, duplicate keys preserved), matching jiffy. The
-/// `return_maps` option (via `bif_decode2_dispatch`) returns a `#{}` map instead.
+/// `return_maps` option (via `bif_decode2_dispatch`) returns a `#{}` map
+/// instead.
 ///
-/// ## Options
+/// # Options
 ///
 /// The option-bearing variant is `jiffy:decode/2` (see `bif_decode2_dispatch`).
 #[dreamvm_bif_macro::bif(
@@ -190,6 +244,12 @@ pub fn bif_decode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, E
 
 /// Synchronous decode helper used by direct Rust callers and differential
 /// tests. Scheduled BEAM calls use `bif_decode_dispatch` so they can yield.
+///
+/// # Errors
+///
+/// Raises the same jiffy error terms as `bif_decode_dispatch`: `badarg` for a
+/// malformed option, `function_clause` for a non-iodata argument, or
+/// `{Position, Atom}` for malformed JSON.
 pub fn bif_decode_inner(term: Term) -> Result<Term, Exception> {
     decode::decode_default(term)
 }
@@ -198,17 +258,16 @@ pub fn bif_decode_inner(term: Term) -> Result<Term, Exception> {
 // BIF entry point: jiffy:decode/2
 // ---------------------------------------------------------------------------
 
-/// `jiffy:decode/2` -- decode a JSON iodata argument to an Erlang term under
-/// options.
+/// Decode a JSON iodata argument to an Erlang term under options
+/// (`jiffy:decode/2`).
 ///
-/// ## Options (jiffy 2.0.1)
+/// # Options (jiffy 2.0.1)
 ///
 /// `return_maps`, `use_nil`, `{null_term, Term}`, `return_trailer`,
 /// `dedupe_keys`, `copy_strings` (accepted; no observable effect for DREAM),
 /// and the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. An
-/// unrecognised option raises `error:badarg`. Decode resumes between bounded
-/// parser slices using the same 4,000-reduction iteration size as jiffy. See
-/// `crate::options`.
+/// unrecognised option raises `error(badarg)`. Decode resumes between bounded
+/// parser slices using the same 4,000-reduction iteration size as jiffy.
 #[dreamvm_bif_macro::bif(
     module = "jiffy",
     name = "decode",
@@ -225,6 +284,10 @@ pub fn bif_decode2_dispatch(
 }
 
 /// Synchronous option-bearing decode helper for direct Rust callers.
+///
+/// # Errors
+///
+/// Raises the same jiffy error terms as `bif_decode2_dispatch`.
 pub fn bif_decode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
     let opts = options::parse_decode_options(opts)?;
     decode::decode_with(term, opts)
@@ -256,10 +319,8 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-/// The jiffy BIF registry.
-///
-/// Four entries: `jiffy:encode/1,2` and `jiffy:decode/1,2`. Suitable for
-/// consumption by a unified BIF table at the interpreter layer.
+/// The jiffy BIF registry, covering `jiffy:encode/1,2` and `jiffy:decode/1,2`.
+/// Consumed by the interpreter's unified BIF table.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "jiffy",

@@ -1,4 +1,4 @@
-//! `jiffy:encode/1,2` -- Erlang term (EJSON) to JSON iodata.
+//! Encode EJSON terms to JSON iodata for `jiffy:encode/1,2`.
 //!
 //! Writes EJSON terms directly into a byte buffer under the active
 //! [`EncodeOptions`]. A small explicit task stack keeps container traversal
