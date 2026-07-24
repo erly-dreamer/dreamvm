@@ -71,11 +71,21 @@ max_no_files = 5
 
 `DREAM_LOG_FORMAT=json` overrides the configured text or JSON format. JSON
 output preserves structured event fields for journald forwarding and log
-aggregation; DREAM does not call the native journald API directly.
+aggregation; DREAM does not call the native journald API directly. Each event
+is one JSON object with these stable field names, so a shipper parser can match
+the shape without per-event tuning:
+
+```json
+{"timestamp":"2026-01-15T10:23:01.123456Z","level":"WARN","target":"dreamvm_node::runtime","fields":{"message":"embedded inbound distribution handshake failed","error":"handshake rejected"}}
+```
+
+The `fields` object carries the event message plus any structured fields the
+event attached (`error` here). The `target` is the emitting module path, which
+is the value a `DREAM_LOG` filter directive matches.
 
 ## Recent-event buffer
 
-`dreamvm-logging` retains a bounded ring of recent formatted events. Its
+DREAM retains a bounded ring of recent formatted events. Its
 default capacity is 1024 and `[logging] ring_capacity` changes it. The buffer is
 included in DREAM's CBOR crashdump. It is not currently exposed through a live
 query endpoint.
@@ -111,6 +121,21 @@ $ dreamvm crashdump erl_crash.dump.cbor \
     | jq '.processes[] | select(.message_queue_len > 0) | {pid, registered_name, message_queue_len}'
 $ dreamvm crashdump erl_crash.dump.cbor \
     | jq '[.processes[]] | sort_by(.reductions) | reverse | first'
+```
+
+Each dump is one JSON object with a `slogan`, `created`, and a `processes`
+array whose entries carry `pid`, `registered_name`, `reductions`, and
+`message_queue_len`. A small fragment shows the shape the queries above filter
+on:
+
+```json
+{
+  "slogan": "Received SIGUSR1",
+  "created": "2026-01-15T10:23:01Z",
+  "processes": [
+    {"pid": "<0.50.0>", "registered_name": "my_app_worker", "reductions": 1284502, "message_queue_len": 3}
+  ]
+}
 ```
 
 The configured crashdump path and exact side-by-side filenames are described
