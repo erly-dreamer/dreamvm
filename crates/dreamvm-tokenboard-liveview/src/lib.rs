@@ -1,8 +1,17 @@
-//! The Tokenboard acceptance application's Rust LiveView: a counter view
-//! written 100% in Rust and served through the DREAM-shipped adapter
-//! (`DreamVM.LiveView.Adapter`, `docs/design/rust-liveview.md`).
+//! A counter LiveView written in Rust and served through the DREAM-shipped
+//! Phoenix adapter. It is the reference application for the Rust LiveView
+//! surface: a complete view with typed assigns, a compiled template, client
+//! events, and server push, small enough to read end to end.
 //!
-//! The acceptance router selects it by registry key:
+//! ```ignore
+//! use dreamvm_tokenboard_liveview::Counter;
+//!
+//! // Counter implements dreamvm_liveview::view::LiveView and registers
+//! // itself under the key "counter" via register_live_view!.
+//! ```
+//!
+//! The Phoenix router mounts the DREAM adapter and selects this view by
+//! registry key:
 //!
 //! ```elixir
 //! live_session :dreamvm_counter, session: %{"dreamvm_view" => "counter"} do
@@ -10,11 +19,34 @@
 //! end
 //! ```
 //!
-//! The view exercises the whole v0.8 LiveView vertical: mount with typed
-//! assigns, `heex!` static/dynamic rendering with `__changed__`-driven
-//! diffs, client events (`phx-click="inc"`, `set` with a payload field),
-//! and server push (a 200ms `ctx.send_after` tick armed in `mount` and
-//! re-armed from `handle_info`).
+//! Once mounted, the view renders a client-driven `count` beside a label
+//! and a server-driven `ticks` counter. It handles an `inc` click and a
+//! `set` event carrying a `value` field, and re-arms a 200ms tick from
+//! `handle_info` so the client receives a pushed diff on a steady cadence.
+//!
+//! # Entry points
+//!
+//! - [`Counter`]: the [`LiveView`] implementation registered as `"counter"`.
+//! - [`CounterAssigns`]: typed socket state (`count`, `label`, `ticks`).
+//! - [`CounterEvent`]: client events dispatched by `phx-*` name.
+//! - [`CounterInfo`]: the server-push protocol (the `tick` message).
+//!
+//! # Related crates
+//!
+//! - `dreamvm-liveview`: the trait, template macro, and runtime this view
+//!   is written against. Copy this crate as the starting point for a new
+//!   Rust LiveView.
+//! - `dreamvm-native`: the `Encode` / `Decode` derives used for assigns and
+//!   messages.
+//!
+//! # Stance
+//!
+//! This is an acceptance fixture and a copyable example, not a reusable
+//! widget library. Reusable LiveView building blocks belong in
+//! `dreamvm-liveview`. No workspace crate depends on this one: the
+//! acceptance build links it into the generated Tokenboard executables, and
+//! the Phoenix route and session wiring live alongside the acceptance
+//! harness.
 
 use std::time::Duration;
 
@@ -32,7 +64,7 @@ const TICK_PERIOD: Duration = Duration::from_millis(200);
 pub struct CounterAssigns {
     /// Client-driven counter (`inc` / `set` events).
     pub count: i64,
-    /// Static-ish label; only changes if a future event sets it.
+    /// Label rendered beside the count.
     pub label: String,
     /// Server-driven counter: incremented by the tick server push.
     pub ticks: i64,
