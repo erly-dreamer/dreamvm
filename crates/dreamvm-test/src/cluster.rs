@@ -1,4 +1,4 @@
-//! Hermetic in-process test clusters (testing-experience pillar 1).
+//! Hermetic in-process test clusters.
 //!
 //! [`TestCluster`] is the Rust-facing per-test wrapper over
 //! [`dreamvm_node::LocalCluster`]. It boots a startup-verified in-process full
@@ -19,22 +19,13 @@
 //!
 //! # Safety posture
 //!
-//! The cluster is capability-gated at construction (testing-experience.md,
-//! "Safety posture"). A [`TestCluster`] built with the test capability present
-//! unlocks the inspection and injection hooks ([`TestCluster::on`],
-//! [`TestCluster::kill`], [`TestCluster::restart`]); one built without it
-//! (`TestClusterConfig::test_capability(false)`) returns
+//! The cluster is capability-gated at construction. A [`TestCluster`] built
+//! with the test capability present unlocks the inspection and injection hooks
+//! ([`TestCluster::on`], [`TestCluster::kill`], [`TestCluster::restart`]); one
+//! built without it (`TestClusterConfig::test_capability(false)`) returns
 //! [`TestClusterError::CapabilityRequired`] from every hook, modelling a
 //! production VM composition that never opted in. The capability is decided at
-//! construction and checked on every hook -- it is never inferred from live VM
-//! state.
-//!
-//! In this increment the capability is a recorded property of the test surface
-//! (the `TestCluster`), not yet a flag threaded into VM construction: the
-//! BEAM-visible `dreamvm_test` module does not exist yet, so pure-BEAM code
-//! cannot observe the surface regardless. When that veneer lands the capability
-//! graduates to a genuine VM-construction flag. See the Pillar 1 status note in
-//! `docs/design/testing-experience.md`.
+//! construction and checked on every hook, never inferred from live VM state.
 //!
 //! # Scheduler-owned effects
 //!
@@ -303,8 +294,7 @@ impl TestCluster {
     ///
     /// The member's VM is gracefully stopped, so its peers observe an ordinary
     /// `nodedown` and its node name is released for a same-identity restart
-    /// (local takeover). The cluster's other members keep running. This is the
-    /// failover primitive nobody writes today with `peer`.
+    /// (local takeover). The cluster's other members keep running.
     ///
     /// # Errors
     ///
@@ -338,8 +328,8 @@ impl TestCluster {
     ///
     /// One side observes `nodedown`, then the other; a third member bridging the
     /// two stays connected to both. The link stays down until [`Self::heal`].
-    /// This is the link-level partition fault -- the thing `peer`/iptables tests
-    /// reach for -- with both nodes still alive.
+    /// Both nodes stay alive; only the link goes away. This is the distribution
+    /// analogue of `peer`/iptables partition tests.
     ///
     /// # Errors
     ///
@@ -394,7 +384,7 @@ impl TestCluster {
     /// Drop the next `count` application messages arriving at `to` from `from`.
     ///
     /// Only messages are dropped; the link stays healthy (control frames pass
-    /// through). This is the frame-level message-loss fault -- distinct from
+    /// through). This is the frame-level message-loss fault, distinct from
     /// [`Self::sever`], which removes the whole link.
     ///
     /// # Errors

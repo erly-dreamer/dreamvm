@@ -58,7 +58,7 @@ pub struct LiveVm {
     sink_name: Atom,
     sink_pid: Pid,
     host_op_tx: HostOpSender,
-    /// The pillar-3 clock handle, `Some` only when this VM was started
+    /// The clock handle, `Some` only when this VM was started
     /// virtual-clock capable. Captured before the scheduler moves onto its
     /// thread so [`Self::clock`] answers without touching the running scheduler.
     test_clock: Option<TestClock>,
@@ -167,7 +167,7 @@ impl LiveVm {
     }
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm) with
-    /// the pillar-3 virtual-clock test capability granted.
+    /// the virtual-clock test capability granted.
     ///
     /// [`Self::clock`] then returns a [`TestClock`] whose freeze/advance/unfreeze
     /// verbs drive this VM's virtual time, so a `receive ... after` deadline (or
@@ -231,7 +231,7 @@ impl LiveVm {
         }
     }
 
-    /// The pillar-3 [`TestClock`] for this VM.
+    /// The [`TestClock`] for this VM.
     ///
     /// Freeze, advance, or unfreeze this VM's virtual time to test timeouts
     /// deterministically. Available only when the VM was started with
@@ -447,9 +447,8 @@ impl LiveVm {
     ///     .unwrap();
     /// ```
     ///
-    /// Requires [`LiveVm::with_elixir`]. Expressions only -- see
-    /// [`Vm::eval_ex`](crate::Vm::eval_ex) for why `defmodule` needs a boot
-    /// profile DREAM's test facade does not yet have.
+    /// Requires [`LiveVm::with_elixir`]. Expressions only; see
+    /// [`Vm::eval_ex`](crate::Vm::eval_ex) for the `defmodule` limitation.
     /// `timeout` covers parsing and every VM call needed to evaluate the
     /// expression.
     ///

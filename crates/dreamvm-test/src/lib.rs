@@ -1,10 +1,12 @@
 //! Test BEAM modules and native services inside an embedded DREAM VM.
 //!
-//! Add `dreamvm-test` to `[dev-dependencies]` when a test needs to load BEAM
-//! code, call an exported function, or exercise a native service through a
-//! BEAM protocol.
+//! Add `dreamvm-test` to `[dev-dependencies]` to load BEAM fixtures, call
+//! exported functions, exercise native services through a BEAM protocol, and
+//! replay committed compatibility oracles against the production runtime.
 //!
-//! # Call a committed fixture
+//! # Quick start
+//!
+//! Load a committed `.beam` fixture and call one of its exports:
 //!
 //! ```no_run
 //! use dreamvm_test::{Term, Vm};
@@ -21,14 +23,33 @@
 //! source, `.beam` file, and compiler provenance together so a compatibility
 //! test does not ask the VM under test to produce its own reference bytecode.
 //!
-//! # Choose a VM
+//! # Background: an embedded test VM
 //!
-//! [`Vm`] loads modules and completes one `module:function/arity` call at a
-//! time. Each call receives a fresh scheduler, so spawned processes do not
-//! remain alive for the next call. Use [`LiveVm`] when a test needs persistent
-//! processes, registered names, message assertions, or inline Erlang and
-//! Elixir that can call a native service. [`stub_server`] installs a typed
-//! closure under a registered name using the normal gen-server path.
+//! DREAM can run as a library inside another process rather than as a
+//! standalone BEAM. `dreamvm-test` wraps that embedded VM with what a test
+//! needs: loading `.beam` modules, applying an exported function and driving it
+//! to completion, evaluating short Erlang or Elixir snippets, starting typed
+//! test servers, and asserting on delivered messages. It runs the production
+//! scheduler, mailbox, registration, messaging, and codec paths, so a green
+//! test exercises the same runtime an application embeds. There is no mock VM
+//! and no second wire format.
+//!
+//! # Main entry points
+//!
+//! - [`Vm`] loads modules and completes one `module:function/arity` call at a
+//!   time. Each call receives a fresh scheduler, so processes spawned during one
+//!   call do not survive to the next.
+//! - [`LiveVm`] keeps one scheduler alive across operations, for tests that need
+//!   persistent processes, registered names, message assertions, or inline code
+//!   that calls a native service.
+//! - [`stub_server`] installs a typed closure as a registered gen-server using
+//!   the normal runtime paths.
+//! - [`Vm::call`] / [`Vm::decode`] drive an exported function and decode its
+//!   result; [`Vm::load_beam`] / [`Vm::load_erl`] add a module from committed
+//!   bytes or inline Erlang source.
+//! - [`replay`] applies a committed TOML oracle to one loaded function.
+//! - [`TestCluster`] boots a hermetic in-process full mesh of DREAM VMs for
+//!   distribution and failover tests.
 //!
 //! # Compile short Erlang test glue
 //!
@@ -72,7 +93,17 @@
 //! Generate the expected results with the project-selected OTP toolchain,
 //! review them, and check their provenance in CI.
 //!
-//! # Toolchains and runtime contents
+//! # Related crates
+//!
+//! - `dreamvm-native` is the public embedding facade an application depends on
+//!   at runtime; `dreamvm-test` wraps the same VM for the test side.
+//! - [`test`] (from `dreamvm-test-macro`) supplies the `#[dreamvm_test::test]`
+//!   attribute for the no-OTP stateless case.
+//! - [`Term`] is the shared term type, and the [`Encode`] / [`Decode`] /
+//!   [`Request`] derives are re-exported so a test uses the same term conversion
+//!   as application code.
+//!
+//! # Runtime stance and limitations
 //!
 //! [`Vm::new`] and [`LiveVm::new`] have no OTP code path. The `with_otp`
 //! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
@@ -82,6 +113,12 @@
 //! [`LiveVm::with_elixir_roots`] accept both installations explicitly. These
 //! modes make modules available but do not boot the OTP application controller
 //! or supervision trees.
+//!
+//! Call deadlines are cooperative. [`Vm::call_with_timeout`] cannot preempt a
+//! native operation that blocks inside one scheduler slot; keep a test-runner
+//! timeout as a final bound for native code under test. [`Vm`] has no
+//! deterministic virtual clock; use [`LiveVm::start_with_virtual_clock`] to
+//! drive time deterministically.
 //!
 //! There are no Cargo feature flags. Installed OTP and Elixir trees are runtime
 //! test inputs, and the explicit-root constructors make that choice local to a
@@ -98,8 +135,8 @@ mod stub;
 
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
 pub use dreamvm::{Term, VmError};
-/// Register a Rust double callable from BEAM as `DreamVM.Test.rust/2`
-/// (testing-experience pillar 9). See [`RustDoubleFn`].
+/// Register a Rust double callable from BEAM as `DreamVM.Test.rust/2`.
+/// See [`RustDoubleFn`].
 pub use dreamvm_error::register_rust_double;
 /// A raised exception and the erased signature of a registered Rust double
 /// (`fn(&[Term]) -> Result<Term, Exception>`).
@@ -127,10 +164,10 @@ pub use live::LiveVm;
 pub use source::Compiled;
 pub use stub::{StubServerError, stub_server};
 
-/// The `DreamVM.Test.Clock` Elixir companion source (testing-experience pillar
-/// 3). Committed alongside its compiled fixture; every call is a runtime remote
-/// call to the `dreamvm_test` native module, so it compiles with the pinned
-/// `elixirc` alone (no Hex dependency). See `docs/design/beam-test-veneer.md`.
+/// The `DreamVM.Test.Clock` Elixir companion source. Committed alongside its
+/// compiled fixture; every call is a runtime remote call to the `dreamvm_test`
+/// native module, so it compiles with the pinned `elixirc` alone (no Hex
+/// dependency).
 pub const CLOCK_COMPANION_EX: &str = include_str!("../sources/dream_vm_test_clock.ex");
 
 /// The compiled `DreamVM.Test.Clock` companion module. Load it into a
@@ -460,8 +497,8 @@ impl Vm {
         self.inner.load_bytes(bytes).map_err(TestVmError::from)
     }
 
-    /// Grant a construction-time test capability (ADR 0036) to the persistent
-    /// scheduler this VM seeds. Empty by default, so a plain VM carries no
+    /// Grant a construction-time test capability to the persistent scheduler
+    /// this VM seeds. Empty by default, so a plain VM carries no
     /// capability-gated surface. `"clock"` admits the `dreamvm_test` clock verbs
     /// and installs the virtual clock; `"doubles"` admits `dreamvm_test:rust/2`.
     /// Call before [`LiveVm::start`]; [`LiveVm::start_with_virtual_clock`]
