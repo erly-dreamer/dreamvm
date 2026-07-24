@@ -9,6 +9,17 @@ MIX_ENV=prod mix release
 dreamvm daemon --release-root _build/prod/rel/my_app
 ```
 
+DREAM prints its banner to stdout, then announces the discovered release layout
+so you can confirm discovery picked up the right tree before applications start:
+
+```text
+dreamvm daemon: release layout: root=_build/prod/rel/my_app vsn=<version>
+```
+
+The `vsn` is the release version DREAM read from `start_erl.data`. Boot progress
+and the `started application <name>` lines that follow also go to stdout; the
+tracing logs that `DREAM_LOG` controls go to stderr.
+
 For a new mixed Rust and Elixir application, prefer `dreamvm build`. It creates
 the application executable and embeds the selected BEAM applications and
 runtime in one binary. This guide is for teams that already produce a standard
@@ -105,7 +116,7 @@ or move its settings into the process manager, `dream.toml`, and the variables
 above:
 
 ```sh
-. /opt/my_app/releases/0.8.0/env.sh
+. /opt/my_app/releases/<version>/env.sh
 exec dreamvm daemon --release-root /opt/my_app
 ```
 
@@ -207,10 +218,12 @@ distribution peers remain available while applications drain, then the node
 tears down distribution and exits. Application-specific draining and movement
 of long-running work still belong to the deployment controller and application.
 
-For the exact tested boundary and remaining work, see
-`docs/process/cluster-ops-smoke-plan.md`. Do not treat the DREAM-specific 2PC
-state machine in `dreamvm-code-server-cluster` as a ready-made deployment
-command: its live node driver is not implemented yet.
+The tested boundary is single-node: same-ERTS relup installation including
+`code_change` is verified, and `/readyz` reports startup completion. Rolling a
+multi-node deployment, draining work across nodes, and migrating live processes
+are not yet provided. DREAM does not ship a live multi-node release driver, so
+do not treat any internal cluster state machine as a ready-made deployment
+command.
 
 ## Current limits
 
@@ -224,7 +237,6 @@ command: its live node driver is not implemented yet.
   not yet claimed.
 - Windows release launchers are not currently supported.
 
-The real release acceptance test builds a Mix release, boots the same tree on
-OTP and DREAM, applies `config/runtime.exs`, calls application code, and compares
-the observations. It lives in
-`crates/dreamvm-cli/tests/dream_mix_release_embedded_boot.rs`.
+Same-ERTS relup installation is covered by an end-to-end acceptance test that
+builds a Mix release, boots the same tree on OTP and DREAM, applies
+`config/runtime.exs`, calls application code, and compares the observations.
