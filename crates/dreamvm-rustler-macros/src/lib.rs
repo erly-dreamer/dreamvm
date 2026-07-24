@@ -1,18 +1,65 @@
-//! Rustler-compatible authoring macros that lower to DREAM's `#[bif]`.
+//! Write Rustler NIFs that compile and run on both stock BEAM and DREAM from
+//! one source.
 //!
-//! These are the macro half of the `rustler` compatibility shim: `#[nif]`
-//! rewrites a Rustler NIF into a `#[bif]`, `init!` binds the BEAM module once
-//! at the crate root, and Rustler's product and enum derives generate ordinary
-//! [`Encoder`](https://docs.rs/rustler/0.37/rustler/trait.Encoder.html) and
-//! [`Decoder`](https://docs.rs/rustler/0.37/rustler/trait.Decoder.html)
-//! implementations. They emit ordinary DREAM constructs -- ADR 0003
-//! keeps `#[bif]` as the canonical BIF surface; this is a pre-processor wearing
-//! Rustler's names so an unmodified Rustler source file compiles on DREAM.
+//! `#[nif]` rewrites a Rustler NIF into a DREAM `#[bif]`, `init!` binds the
+//! BEAM module once at the crate root, and Rustler's product and enum derives
+//! generate ordinary `Encoder` and `Decoder` implementations. Each macro emits
+//! ordinary DREAM constructs under Rustler's names, so a Rustler crate whose
+//! Cargo dependency points at the DREAM shim compiles without source changes.
 //!
-//! The pairing works because a Rustler crate is one module per crate:
+//! # Quick start
+//!
+//! ```ignore
+//! #[rustler::nif]
+//! fn add(left: i64, right: i64) -> i64 {
+//!     left + right
+//! }
+//!
+//! #[derive(rustler::NifMap)]
+//! struct Point { x: i64, y: i64 }
+//!
+//! rustler::init!("Elixir.MyApp.Nif");
+//! ```
+//!
+//! # Background: Rustler NIF portability
+//!
+//! Rustler is the Rust crate for writing BEAM NIFs against stock OTP. DREAM
+//! ships the same source-level surface by redirecting the `rustler` Cargo
+//! dependency to a compatibility shim. These macros are the proc-macro half of
+//! that shim: they accept Rustler's attribute and derive spellings and expand
+//! to DREAM's native `#[bif]` and codec implementations. One Rustler source
+//! file then builds and runs unchanged on stock BEAM, where real Rustler loads
+//! a compiled `.so`, and on DREAM, where the lowered `#[bif]`s are compiled
+//! into the build.
+//!
+//! The pairing rests on a Rustler crate being one BEAM module per crate.
 //! `init!("Mod")` defines a crate-root `const __DREAM_RUSTLER_MODULE`, and each
 //! `#[nif]`-lowered `#[bif]` reads the module from that const via the
 //! const-path `module = crate::__DREAM_RUSTLER_MODULE` form.
+//!
+//! # Main entry points
+//!
+//! - [`nif`]: lower a `#[rustler::nif]` function to a DREAM `#[bif]`.
+//! - [`resource_impl`]: declare a Rustler resource type for registration.
+//! - [`init`]: bind the BEAM module and register the load entry once per crate.
+//! - [`NifMap`], [`NifTuple`], [`NifRecord`], [`NifStruct`], [`NifException`]:
+//!   product-shape derives.
+//! - [`NifUnitEnum`], [`NifTaggedEnum`], [`NifUntaggedEnum`]: enum derives.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-rustler-shim` (published as `rustler`): the facade crate that
+//!   re-exports these macros and the runtime types (`Term`, `Env`, `Atom`,
+//!   `Encoder`, `Decoder`) the generated code references. Application crates
+//!   depend on `rustler`, not on this proc-macro crate directly.
+//!
+//! # Stance
+//!
+//! This is a proc-macro crate: it runs at Rust build time and emits code that
+//! references `::rustler::...` paths only. It carries no runtime and defines
+//! no feature flags. The generated `#[bif]` registrations and codec impls are
+//! ordinary DREAM constructs; the macro layer is a source-compatible
+//! preprocessor over Rustler's attribute and derive names.
 
 extern crate proc_macro;
 
@@ -51,7 +98,7 @@ enum RustlerAttr {
     Tag(String),
 }
 
-/// `#[rustler::nif]` -- lower a Rustler NIF to a DREAM `#[bif]`.
+/// `#[rustler::nif]`: lower a Rustler NIF to a DREAM `#[bif]`.
 ///
 /// Normal NIF bodies retain their source-level Rustler signature behind a
 /// call-scoped codec boundary; dirty NIF bodies are unchanged. The module
@@ -72,7 +119,7 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// `#[rustler::resource_impl]` -- declare a registration-only resource type.
+/// `#[rustler::resource_impl]`: declare a registration-only resource type.
 ///
 /// `register = false` leaves registration to `Env::register` in the load
 /// callback. `name = "..."` overrides the default Rust type name. The emitted
@@ -429,9 +476,9 @@ fn type_contains_named_path(ty: &Type, names: &[&str]) -> bool {
     }
 }
 
-/// Keep Atom values on the normal call path until dirty work owns a live VM
-/// atom-admission capability. Canonical host identity alone cannot charge a
-/// particular VM's atom quota.
+/// Reject `Atom` values on dirty call signatures. A dirty worker has no live
+/// VM atom-admission capability, so canonical host identity alone cannot charge
+/// a particular VM's atom quota.
 fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
@@ -459,8 +506,8 @@ fn validate_dirty_atom_shape(user_fn: &ItemFn) -> syn::Result<()> {
     Ok(())
 }
 
-/// Keep LocalPid values on the normal call path until a dirty worker owns the
-/// selected VM's local-pid domain. Visible pid bits alone cannot prove that a
+/// Reject `LocalPid` values on dirty call signatures. A dirty worker has no
+/// selected-VM local-pid domain, so visible pid bits alone cannot prove a
 /// retained pid belongs to this VM.
 fn validate_dirty_local_pid_shape(user_fn: &ItemFn) -> syn::Result<()> {
     const DIAGNOSTIC: &str = "dirty Rustler LocalPid arguments and returns require DREAM's owned dirty VM local-pid-domain capability; use `schedule = \"Normal\"` for now";
@@ -484,9 +531,9 @@ fn validate_dirty_local_pid_shape(user_fn: &ItemFn) -> syn::Result<()> {
     Ok(())
 }
 
-/// Resource terms currently depend on the normal call's exact VM and loaded
-/// module-generation capability. Keep owned `ResourceArc` values off dirty
-/// workers until that capability can be moved there without weakening decode
+/// Reject owned `ResourceArc` values on dirty call signatures. Resource terms
+/// depend on the normal call's exact VM and loaded module-generation
+/// capability, which a dirty worker cannot establish without weakening decode
 /// identity or destructor ownership.
 fn validate_dirty_resource_shape(user_fn: &ItemFn) -> syn::Result<()> {
     const DIAGNOSTIC: &str = "dirty Rustler ResourceArc arguments and returns require DREAM's owned dirty resource-call capability; use `schedule = \"Normal\"` for now";
@@ -966,7 +1013,7 @@ fn unsupported_init_tail(input: ParseStream) -> syn::Error {
     )
 }
 
-/// `rustler::init!("Elixir.Mod")` -- bind the BEAM module once for the crate.
+/// `rustler::init!("Elixir.Mod")`: bind the BEAM module once for the crate.
 ///
 /// Emits two things:
 ///
