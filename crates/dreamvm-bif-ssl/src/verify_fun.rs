@@ -1,4 +1,4 @@
-//! TLS `{verify_fun, {F, InitState}}` -- per-certificate path-validation
+//! TLS `{verify_fun, {F, InitState}}`: per-certificate path-validation
 //! callback applied on the VM.
 //!
 //! # What OTP's `verify_fun` is
@@ -31,31 +31,29 @@
 //! terminates the handshake; `{unknown,_}` continues (only meaningful on the
 //! `{bad_cert,_}`/`{extension,_}` arm).
 //!
-//! Source: `lib/ssl/src/ssl.erl` (`verify_fun` option docs) and
-//! `lib/ssl/src/ssl_handshake.erl` (`validation_fun_and_state` / `apply_user_fun`
-//! / `apply_fun`), against the `mise`-pinned OTP 29.
+//! Source: OTP `ssl:verify_fun` option docs and `ssl_handshake`
+//! (`validation_fun_and_state` / `apply_user_fun` / `apply_fun`), against the
+//! `mise`-pinned OTP 29.
 //!
-//! # Why a wrapping verifier + a blocking seam
+//! # Why a wrapping verifier and a blocking seam
 //!
-//! rustls' `ServerCertVerifier::verify_server_cert` /
-//! `ClientCertVerifier::verify_client_cert` are SYNCHRONOUS and are the only
+//! rustls's `ServerCertVerifier::verify_server_cert` and
+//! `ClientCertVerifier::verify_client_cert` are synchronous and are the only
 //! seam that sees the presented certificate chain. Unlike `sni_fun` (whose
 //! `LazyConfigAcceptor` route parks on a normal `.await` before the chain
-//! exists), the chain is available ONLY inside the sync verifier callback -- so
-//! the verify_fun apply must happen there, and OTP's abort-DURING-handshake
+//! exists), the chain is available only inside the sync verifier callback, so
+//! the verify_fun apply must happen there, and OTP's abort-during-handshake
 //! semantics require returning the rejection synchronously.
 //!
-//! The callback runs on the trap's tokio worker (NOT the scheduler thread), so
-//! we `block_in_place` the worker on the native-callback handle's one-shot while
-//! the scheduler (a separate thread) runs the fun on the VM and fulfils it. No
-//! scheduler thread blocks; this only ties up the one handshake worker for the
-//! duration of the apply, and `block_in_place` frees the runtime to keep other
-//! tasks moving. This requires a multi-thread runtime (the daemon); the caller
-//! gates on it (`current_thread` drives the trap inline on the scheduler thread,
-//! where blocking would deadlock -- there it keeps the honest option error, the
-//! `sni_fun` precedent).
-//!
-//! See `docs/design/native-callback-into-beam.md`.
+//! The callback runs on the trap's tokio worker (not the scheduler thread), so
+//! the verifier `block_in_place`s the worker on the native-callback handle's
+//! one-shot while the scheduler (a separate thread) runs the fun on the VM and
+//! fulfils it. No scheduler thread blocks; this ties up the one handshake worker
+//! for the duration of the apply, and `block_in_place` frees the runtime to keep
+//! other tasks moving. This requires a multi-thread runtime; on a current-thread
+//! runtime the trap is driven inline on the scheduler thread, where blocking
+//! would deadlock, so the option is rejected with its typed error instead
+//! (the `sni_fun` precedent).
 
 use std::sync::Arc;
 
@@ -66,9 +64,9 @@ use erly_symbols::Atom;
 
 /// One certificate's path-validation event, as OTP fires it.
 ///
-/// `{extension, _}` is intentionally absent: rustls' verifier callback does not
+/// `{extension, _}` is intentionally absent: rustls's verifier callback does not
 /// surface unknown-extension events (it either accepts the chain or fails it),
-/// so DREAM cannot fire it. See the residual note in the crate scope doc.
+/// so DREAM cannot fire it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VerifyEvent {
     /// A CA certificate the path validator accepted.
@@ -123,18 +121,17 @@ pub(crate) enum VerifyFunReject {
 impl VerifyFunReject {
     /// Map a rejection onto the rustls certificate error that aborts the
     /// handshake. All verify_fun rejections use
-    /// `CertificateError::ApplicationVerificationFailure` -- the honest "the
-    /// application's verifier rejected this certificate" variant -- except a
-    /// decode failure, which is a `BadEncoding`.
+    /// `CertificateError::ApplicationVerificationFailure` (the "application's
+    /// verifier rejected this certificate" variant), except a decode failure,
+    /// which is a `BadEncoding`.
     ///
-    /// FIDELITY NOTE: the resulting TLS alert atom is rustls' mapping
+    /// The resulting TLS alert atom is rustls's mapping
     /// (`ApplicationVerificationFailure -> access_denied`,
-    /// `BadEncoding -> bad_certificate`), NOT necessarily OTP's per-`Reason`
+    /// `BadEncoding -> bad_certificate`), not necessarily OTP's per-`Reason`
     /// alert (`{fail, {bad_cert, _}} -> bad_certificate`,
-    /// `{fail, Other} -> handshake_failure`). The load-bearing behaviour -- the
-    /// handshake ABORTS on `{fail,_}` -- is faithful; the alert-description atom
-    /// the peer sees is DREAM's, as with the `sni_fun` / `StaplingVerifier`
-    /// fidelity notes.
+    /// `{fail, Other} -> handshake_failure`). The handshake still aborts on
+    /// `{fail,_}` as OTP does; only the alert-description atom the peer sees is
+    /// DREAM's, as with the `sni_fun` and `StaplingVerifier` notes.
     pub(crate) fn to_rustls_error(&self) -> rustls::Error {
         match self {
             Self::Decode(_) => {
@@ -272,9 +269,8 @@ impl VerifyFunDriver {
     /// On a valid chain OTP fires `valid` for each CA (starting from the trust
     /// anchor, i.e. root-most first) then `valid_peer` for the peer. On a
     /// rejected chain OTP fires `{bad_cert, Reason}`; DREAM attributes it to the
-    /// peer certificate (see the attribution residual in the scope doc). Any
-    /// `{fail,_}` aborts; a `{valid,_}` on the `{bad_cert,_}` arm overrides the
-    /// rejection and accepts.
+    /// peer certificate. Any `{fail,_}` aborts; a `{valid,_}` on the
+    /// `{bad_cert,_}` arm overrides the rejection and accepts.
     pub(crate) fn run(
         &self,
         peer_der: &[u8],
@@ -447,9 +443,9 @@ fn otp_cert_etf(der: &[u8]) -> Result<EtfTerm, String> {
 ///
 /// Covers the common path-validation failures; an unmapped error defaults to
 /// `unknown_ca` (the dominant self-signed / missing-anchor case under
-/// `verify_peer`). The exact `Reason` is not load-bearing for the abort
-/// decision -- the fun sees a `{bad_cert, _}` either way -- but the mapped
-/// atoms match OTP's `ssl_handshake:path_validation_alert/3` naming.
+/// `verify_peer`). The exact `Reason` does not change the abort decision (the
+/// fun sees a `{bad_cert, _}` either way), but the mapped atoms match OTP's
+/// `ssl_handshake:path_validation_alert/3` naming.
 pub(crate) fn bad_cert_reason(err: &rustls::Error) -> &'static str {
     use rustls::CertificateError;
     match err {

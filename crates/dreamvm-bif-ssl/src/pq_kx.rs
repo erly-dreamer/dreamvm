@@ -3,26 +3,25 @@
 //! OTP 29 (linked against OpenSSL 3.5+) offers the PQ-hybrid group
 //! `x25519mlkem768` first in its default TLS 1.3 `supported_groups`
 //! (`tls_v1:default_pqc_hybrid_groups/0`). rustls 0.23's *ring* provider ships
-//! only classical groups (`x25519`, `secp256r1`, `secp384r1`); its ML-KEM lives
-//! in the `aws-lc-rs` provider, which DREAM does not link (C toolchain / NASM).
-//! DREAM therefore offered *no* PQ protection where OTP does -- a real default-on
-//! parity gap (not an interop gap: the classical fallback always succeeded).
+//! only the classical groups (`x25519`, `secp256r1`, `secp384r1`); its ML-KEM
+//! lives in the `aws-lc-rs` provider, which DREAM does not link. This module
+//! supplies the group in pure safe Rust so a default DREAM client offers the
+//! same PQ-hybrid group OTP does (the classical fallback still succeeds).
 //!
-//! This module closes it the DREAM-aligned way, in pure safe Rust:
+//! The three pieces:
 //!
 //! - The **ML-KEM-768** half is the RustCrypto `ml-kem` crate (FIPS 203), the
-//!   same primitive `dreamvm-bif-crypto` already ships for
-//!   `crypto:encapsulate_key/2` and the SSH `mlkem768x25519-sha256` kex. It is
-//!   pulled as a direct external dep here (not a cross-crate edge to
-//!   `dreamvm-bif-crypto`) to respect the layer DAG.
+//!   same primitive `dreamvm-bif-crypto` ships for `crypto:encapsulate_key/2`.
+//!   It is pulled as a direct external dependency here rather than a cross-crate
+//!   edge, to keep the layer DAG intact.
 //! - The **X25519** half reuses rustls's own ring `SupportedKxGroup`
 //!   (`rustls::crypto::ring::kx_group::X25519`) unchanged.
-//! - The **hybrid combinator** (`Hybrid` / `Layout` / `ActiveHybrid`) is a
-//!   faithful port of rustls 0.23.40's own `crypto::aws_lc_rs::pq::hybrid`
-//!   reference -- the authoritative implementation of the
-//!   `draft-ietf-tls-ecdhe-mlkem` wire construction. Porting (rather than
-//!   re-deriving) the split/concat layout keeps the construction auditable
-//!   against upstream byte-for-byte.
+//! - The **hybrid combinator** (`Hybrid` / `Layout` / `ActiveHybrid`) mirrors
+//!   rustls 0.23.40's `crypto::aws_lc_rs::pq::hybrid`, the authoritative
+//!   implementation of the `draft-ietf-tls-ecdhe-mlkem` wire construction. That
+//!   module is `pub(crate)` upstream and cannot be reused directly; keeping the
+//!   generic split/concat layout preserves a line-by-line correspondence with
+//!   the reference so the wire bytes stay auditable.
 //!
 //! ## Wire construction (`draft-ietf-tls-ecdhe-mlkem`, codepoint `0x11ec`)
 //!

@@ -1,22 +1,76 @@
-//! Rustls-backed operations for OTP's `ssl` application.
+//! TLS operations for OTP's `ssl` application, backed by rustls.
 //!
-//! The crate provides TLS 1.2 and TLS 1.3 listeners and clients, certificate
-//! verification, SNI, ALPN, active delivery, socket ownership, session reuse,
-//! connection inspection, and capability queries. Application code normally
-//! calls OTP's `ssl` module rather than this Rust API.
+//! Provides TLS 1.2 and TLS 1.3 listeners and client connections, certificate
+//! verification, SNI and ALPN negotiation, active and passive data delivery,
+//! socket ownership and process-exit cleanup, session resumption, connection
+//! inspection, and cipher-suite and capability queries. Application code calls
+//! OTP's `ssl` module; this crate is the native implementation the runtime
+//! dispatches to, not a Rust application API.
 //!
-//! Operations that wait for a peer trap through
-//! [`dreamvm_bif_inet::trap_io`]. Tokio drives the handshake or I/O while the
-//! scheduler parks the calling BEAM process. Listeners, connections, and
-//! client sessions live in a VM-owned [`TlsRegistry`], which asynchronous work
-//! captures explicitly.
+//! # Quick start
 //!
-//! The implementation uses rustls and does not yet cover every OpenSSL-backed
-//! OTP feature. DTLS, staged ClientHello handshakes, TLS 1.2 renegotiation,
-//! manual ticket replay, and several post-handshake connection operations are
-//! current compatibility gaps. See the
-//! [crate scope](../../../docs/crates/dreamvm-bif-ssl.md) for the exact
-//! boundary and verification paths.
+//! A VM host installs one [`TlsRegistry`] per scheduler thread before the `ssl`
+//! application starts. The registry holds listeners, sockets, and the client
+//! session cache; BIFs capture it so asynchronous work never depends on a
+//! thread-local fallback.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use dreamvm_bif_ssl::{TlsRegistry, set_current_tls_registry};
+//!
+//! let registry = Arc::new(TlsRegistry::new());
+//! set_current_tls_registry(registry);
+//! ```
+//!
+//! # Background
+//!
+//! OTP's `ssl` application presents a synchronous API (`ssl:connect/3,4`,
+//! `ssl:recv/2,3`, `ssl:close/1`) over what is internally a state machine
+//! driving a TCP socket through the TLS handshake and record protocol. DREAM
+//! implements that BIF surface in safe Rust on top of rustls and tokio-rustls.
+//! Operations that may wait for a peer (handshake, accept, connect, recv) trap
+//! through `dreamvm_bif_inet::trap_io`: the scheduler parks the calling BEAM
+//! process while a Tokio worker drives the I/O, then resumes the process with
+//! the result. Metadata reads (`peercert/1`, `connection_information/1,2`,
+//! `sockname/1`) stay synchronous and never block on the runtime.
+//!
+//! # Main entry points
+//!
+//! - [`TlsRegistry`]: VM-owned store of TLS listeners, sockets, and the client
+//!   session cache.
+//! - [`set_current_tls_registry`] / [`clear_current_tls_registry`]: install or
+//!   clear the current scheduler thread's registry.
+//! - [`BIF_REGISTRY`] / [`BifTable`]: the synchronous `ssl:*` dispatch table
+//!   built at VM startup.
+//! - [`close_owned_sockets_for_owner`]: releases TLS resources still owned by a
+//!   process when it exits.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-bif-inet` supplies the scheduler-aware I/O trap and the TCP/UDP
+//!   socket substrate this crate builds on.
+//! - `dreamvm-bif-crypto` provides the certificate and OCSP verification
+//!   helpers reused for peer verification and stapling.
+//! - `dreamvm-process` supplies the process-aware ownership handoff used by
+//!   `ssl:controlling_process/2`.
+//! - `dreamvm-native` is the public facade that assembles a running VM.
+//!
+//! # Runtime stance and limitations
+//!
+//! This crate contains no `unsafe` code and makes no blocking call from a BIF;
+//! every peer wait traps into the scheduler. It supports TLS 1.2 and TLS 1.3
+//! over TCP only, so DTLS is absent. The cipher, group, signature, and version
+//! capability queries reflect what rustls's *ring* backend exposes, which is
+//! narrower than OTP's OpenSSL-backed set. Other current gaps include staged
+//! ClientHello handshakes on the client side, TLS 1.2 renegotiation, and manual
+//! session-ticket replay.
+//!
+//! One intentional divergence: `ssl:update_keys/2` on a TLS 1.2 socket returns
+//! `{error, not_supported}` instead of crashing the caller. OTP 29 crashes the
+//! calling process there (no version guard, despite the BIF being documented
+//! TLS-1.3-only); DREAM returns a clean error and keeps the connection usable.
+//! The divergence favours resilience over bug-for-bug replication of an
+//! upstream crash and is reversible.
 
 #![forbid(unsafe_code)]
 

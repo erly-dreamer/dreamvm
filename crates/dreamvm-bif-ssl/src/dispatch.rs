@@ -146,7 +146,8 @@ pub struct BifEntry {
 ///
 /// Functions that need process context, higher-order callbacks, or an async
 /// wait use their corresponding registries and trap paths instead. The crate
-/// scope document records the supported surface and remaining OTP gaps.
+/// supports TLS 1.2 and TLS 1.3 over TCP; DTLS and a few post-handshake control
+/// edges are current gaps.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "ssl",

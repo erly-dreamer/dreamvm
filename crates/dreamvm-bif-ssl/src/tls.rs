@@ -15,31 +15,15 @@
 //! ## Cert / key loading
 //!
 //! `ssl:listen/2` accepts `{certfile, Path}` and `{keyfile, Path}` in its
-//! options list.  `rustls-pemfile` parses the PEM file; `rustls` builds the
+//! options list. `rustls-pemfile` parses the PEM file; `rustls` builds the
 //! `ServerConfig` from the resulting `CertificateDer` and `PrivateKeyDer`.
-//! OTP cites: `lib/ssl/src/ssl.erl:listen/2`.
 //!
 //! `ssl:connect/3,4` accepts the same options for mTLS client auth:
 //! - File form: `{certfile, Path}` + `{keyfile, Path}` + optional `{password, Pwd}`.
-//! - DER form:  `{cert, Der | [Der]}` + `{key, {Algorithm, Der}}`.
-//!   When present, the config switches from `with_no_client_auth()` to
+//! - DER form: `{cert, Der | [Der]}` + `{key, {Algorithm, Der}}`. When present,
+//!   the config switches from `with_no_client_auth()` to
 //!   `with_client_auth_cert(chain, key)` so the client presents its certificate
-//!   during the TLS handshake.
-//! - OTP: `lib/ssl/src/ssl.erl` `common_option_legacy()` type, lines 1091-1095.
-//!
-//! ## OTP citations
-//!
-//! - `ssl:listen/2`:            `lib/ssl/src/ssl.erl:listen/2`
-//! - `ssl:transport_accept/1`:  `lib/ssl/src/ssl.erl:transport_accept/1`
-//! - `ssl:handshake/1,2`:       `lib/ssl/src/ssl.erl:handshake/1,2`
-//! - `ssl:accept/1,2`:          `lib/ssl/src/ssl.erl:accept/1,2`
-//! - `ssl:send/2`:              `lib/ssl/src/ssl.erl:send/2`
-//! - `ssl:recv/2,3`:            `lib/ssl/src/ssl.erl:recv/2,3`
-//! - `ssl:close/1`:             `lib/ssl/src/ssl.erl:close/1`
-//! - `ssl:peercert/1`:          `lib/ssl/src/ssl.erl:peercert/1`
-//! - `ssl:controlling_process/2`: `lib/ssl/src/ssl.erl:controlling_process/2`
-//! - `ssl:setopts/2`:           `lib/ssl/src/ssl.erl:setopts/2`
-//! - `ssl:getopts/2`:           `lib/ssl/src/ssl.erl:getopts/2`
+//!   during the TLS handshake (OTP `common_option_legacy()`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -144,8 +128,7 @@ use dreamvm_bif_inet::{trap_io, trap_io_build};
 /// `pub(crate)`) nor a constructor (`new()` is `pub(crate)`), and offers no
 /// serialization API. The resumption secret is therefore structurally
 /// unreachable: a ticket cannot be exported to the user, nor reconstructed from
-/// user-supplied bytes to drive `{use_ticket, _}`. See
-/// `docs/crates/dreamvm-bif-ssl.md`.
+/// user-supplied bytes to drive `{use_ticket, _}`.
 ///
 /// OTP: `client_option_tls13()` `{session_tickets, manual}`
 /// (`lib/ssl/src/ssl.erl:1631`); manual no-auto-resume (`tls_client_ticket_store`).
@@ -2068,8 +2051,7 @@ fn build_sni_server_config(
 /// exact `unrecognized_name` alert byte -- rustls' `LazyConfigAcceptor` gives no
 /// clean seam to send a chosen alert without a config. The observable
 /// difference is the alert description the CLIENT sees; the server-side decision
-/// (reject this SNI) is faithful. Documented in
-/// `docs/design/native-callback-into-beam.md`.
+/// (reject this SNI) matches OTP.
 fn resolve_sni_config(
     outcome: &EtfTerm,
     sni: &SniFunState,
@@ -2237,20 +2219,6 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 // sni_fun detection
 // ---------------------------------------------------------------------------
 
-/// Scan an options proplist for `{sni_fun, F}` and return whether it is
-/// present.
-///
-/// OTP accepts `{sni_fun, fun((string()) -> SslOpts | unrecognized | undefined)}`
-/// as a server option for per-ClientHello certificate/options selection
-/// (`lib/ssl/src/ssl.erl:1855`). DREAM does not yet support the dynamic
-/// callback: the native callback-into-BEAM primitive exists, but the handle is
-/// not reachable from this crate (layer cycle) and cannot apply the `sni_fun`
-/// closure (see the `bif_listen_2` doc comment and the "Dynamic TLS `sni_fun`"
-/// section of `docs/design/native-callback-into-beam.md`). `bif_listen_2`
-/// rejects `{sni_fun, _}` with `{error, {options, sni_fun}}` so the caller gets
-/// an honest error rather than silent loss of SNI routing.
-///
-/// OTP: `lib/ssl/src/ssl.erl:1855`, `lib/ssl/src/ssl_gen_statem.erl:1352`.
 /// Whether the options list carries a `{Key, _}` tuple for the given key.
 fn opt_key_present(opts: &Term, key: &str) -> bool {
     let mut current = opts;
@@ -2317,7 +2285,7 @@ fn parse_sni_fun(opts: &Term) -> Option<Term> {
 /// stapling WITHOUT a nonce is full parity for `{stapling, staple}` and `#{}`;
 /// only the explicit `#{ocsp_nonce => true}` opt-in cannot be honoured, and
 /// enabling (rather than erroring) matches OTP's connect success in the normal
-/// case. See the OCSP nonce residual in the crate scope doc.
+/// case.
 #[derive(Debug, PartialEq, Eq)]
 enum StaplingVerdict {
     Enabled,
@@ -2395,37 +2363,32 @@ fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
 /// When `{sni_hosts, ...}` is present, each named host gets its own cert/key
 /// pair and rustls dispatches based on the ClientHello SNI extension.
 ///
-/// The `{sni_fun, F}` option (Erlang fun called per-ClientHello to select the
-/// cert/opts) is rejected with `{error, {options, sni_fun}}` -- an honest
-/// boundary, NOT parity. OTP's verified contract (OTP 29.0.1):
+/// The `{sni_fun, F}` option (an Erlang fun called per ClientHello to select
+/// the server certificate and options) is supported: the listener captures `F`
+/// and drives it through a rustls `LazyConfigAcceptor` (pause at the ClientHello,
+/// apply `F` on the VM via the native-callback handle, build a per-SNI
+/// `ServerConfig`, resume). OTP's verified contract (OTP 29.0.1):
 /// - `F` has arity 1 and is called with the SNI `ServerName` as a `string()`
-///   charlist (`ssl.erl:1855`).
-/// - `F(ServerName)` returns `[server_option() | common_option()]` (a full ssl
-///   options list that OTP merges over the listener's options and re-runs
-///   through `ssl_config:init/2` to rebuild the cert_db per connection),
-///   or `undefined` (continue with the default cert), or `unrecognized`
-///   (fatal `unrecognized_name` alert). Invocation:
-///   `ssl_gen_statem:update_ssl_options_from_sni/2` (`ssl_gen_statem.erl:1352`).
+///   charlist.
+/// - `F(ServerName)` returns `[server_option() | common_option()]` (merged over
+///   the listener's options), `undefined` (continue with the default cert), or
+///   `unrecognized` (fatal `unrecognized_name` alert), via
+///   `ssl_gen_statem:update_ssl_options_from_sni/2`.
 ///
-/// Notably OTP implements `{sni_hosts, Hosts}` by SYNTHESISING an sni_fun --
-/// `fun(Host) -> proplists:get_value(Host, Hosts) end` (`ssl_config.erl:1076`) --
-/// so both paths converge on the same per-ClientHello callback. DREAM can honour
-/// the STATIC `sni_hosts` table (pre-resolved into a rustls
-/// `ResolvesServerCertUsingSni`) but not yet a raw closure. The
-/// native-callback-into-BEAM primitive the dynamic case needs now exists
-/// (`Scheduler::native_callback_handle`), but two substrate blockers keep this
-/// an honest error -- the handle is not reachable from this crate (a
-/// `dreamvm-bif-ssl -> dreamvm-sched` layer cycle), and the MFA-only handle
-/// cannot apply the `sni_fun` closure (a fun routed through `etf_to_dream` is
-/// not callable). See the "Dynamic TLS `sni_fun`" section of
-/// `docs/design/native-callback-into-beam.md` for both blockers and the
-/// sequencing. Silently serving the default cert would be a silent wrong-cert
-/// divergence; a broken callback would be worse -- hence the honest error.
+/// OTP implements `{sni_hosts, Hosts}` by synthesising an `sni_fun`
+/// (`fun(Host) -> proplists:get_value(Host, Hosts) end`), so both paths converge
+/// on the same per-ClientHello callback. DREAM honours the static `sni_hosts`
+/// table (pre-resolved into a rustls `ResolvesServerCertUsingSni`) and the
+/// dynamic `sni_fun` closure through the same accept path
+/// ([`tls_listener_accept_sni`]).
 ///
-/// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
-/// (`ssl_config.erl:1072`). If both are present this function returns
-/// `{error, {options, incompatible, [sni_fun, sni_hosts]}}` (the shape OTP's
-/// `option_incompatible/1` throws at `ssl_config.erl:1742`).
+/// When the native-callback handle is unavailable (off-slot, e.g. a unit test
+/// with no daemon) or the fun cannot be encoded to ETF, the option is rejected
+/// with `{error, {options, sni_fun}}` rather than silently serving the default
+/// certificate.
+///
+/// `sni_fun` and `sni_hosts` are mutually exclusive; supplying both returns
+/// `{error, {options, incompatible, [sni_fun, sni_hosts]}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 50)]
@@ -3186,11 +3149,15 @@ async fn accept_and_complete(
 
 /// Full accept + `sni_fun`-driven handshake in one call.
 ///
-/// Retained as the scheduler integration test's end-to-end entry point
-/// (`dreamvm-sched/tests/sni_fun_dynamic.rs`); the production accept path is the
-/// un-folded staged flow (`accept_to_paused` in `transport_accept`, then
-/// `drive_handshake_completion` in `handshake/*`). Both share the same
-/// `LazyConfigAcceptor` pause and `sni_fun` resolution.
+/// Retained as the scheduler integration's end-to-end entry point; the
+/// production accept path is the un-folded staged flow (`accept_to_paused` in
+/// `transport_accept`, then `drive_handshake_completion` in `handshake/*`).
+/// Both share the same `LazyConfigAcceptor` pause and `sni_fun` resolution.
+///
+/// # Errors
+///
+/// Returns the underlying `std::io::Error` if the TCP accept, the TLS handshake
+/// completion, or the `sni_fun` callback drive fails.
 pub async fn tls_listener_accept_sni(
     cell: &TlsListenerCell,
     sni: &SniFunState,
@@ -4011,9 +3978,9 @@ enum SocketVictim {
 ///
 /// The TLS counterpart of `dreamvm_bif_inet::close_owned_sockets_for_owner`,
 /// called from the same scheduler process-exit path. A process that opened a
-/// TLS socket or listener and exits *without* `ssl:close/1` would otherwise leak
-/// the OS fd, the `TlsSocketState`/`TlsListenerState`, and -- for an active
-/// socket -- its `socket_delivery` reader task, because the resource tables hold
+/// TLS socket or listener and exits without `ssl:close/1` would otherwise leak
+/// the OS fd, the `TlsSocketState`/`TlsListenerState`, and (for an active
+/// socket) its `socket_delivery` reader task, because the resource tables hold
 /// a `Resource<T>` clone the GC drop hook (correctly) never collects while the
 /// table entry is live.
 ///
@@ -4035,8 +4002,8 @@ enum SocketVictim {
 /// keyed by `Arc` pointer rather than owner. Add an owner-to-keys index if this
 /// scan becomes visible in process-exit profiles.
 ///
-/// OTP: `lib/ssl/src/ssl_connection.erl` owner-monitor terminate path; the fd is
-/// released when the owning process goes down.
+/// OTP releases the fd from the `ssl_connection` owner-monitor terminate path
+/// when the owning process goes down.
 pub fn close_owned_sockets_for_owner(
     registry: &TlsRegistry,
     owner: &dreamvm_term::Pid,
@@ -4639,9 +4606,9 @@ struct TlsConnectOpts {
 /// not implemented: it requires bridging the rustls handshake task back to the
 /// BEAM scheduler/mailbox to resolve the referenced session mid-handshake.
 /// `sni_fun` and `verify_fun` DO cross that same tokio/scheduler boundary and
-/// are implemented (they pause the handshake and apply the user fun on the VM --
+/// are implemented (they pause the handshake and apply the user fun on the VM,
 /// see `verify_fun.rs`); only the reuse-session lookup bridge remains scoped
-/// out. Scoped to backlog; see `docs/crates/dreamvm-bif-ssl.md`.
+/// out.
 ///
 /// OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 /// (`lib/ssl/src/ssl.erl:1631`) and `client_option_pre_tls13()`
@@ -5737,8 +5704,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 /// the cipher/kex/hash/prf are supported by the `crypto` NIF) before the
 /// user filters. DREAM skips this: our suite list from `cipher_suites/2,3`
 /// is already the rustls ring provider's supported subset, so every suite in
-/// the input is crypto-backed by construction. Documented in
-/// `docs/crates/dreamvm-bif-ssl.md`.
+/// the input is crypto-backed by construction.
 ///
 /// ## Preemptibility
 ///

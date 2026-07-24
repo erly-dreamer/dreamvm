@@ -40,16 +40,6 @@
 //! (via `AsFd::as_fd().try_clone_to_owned()`).  It is used by `ssl:setopts/2`
 //! and `ssl:getopts/2` to apply and read kernel socket options synchronously via
 //! `socket2::SockRef` without locking the async read/write mutexes.
-//!
-//! ## OTP citations
-//!
-//! - `ssl:listen/2`:   `lib/ssl/src/ssl.erl:listen/2`
-//! - `ssl:accept/1,2`: `lib/ssl/src/ssl.erl:accept/1,2` (also
-//!   `transport_accept/1` + `handshake/1,2` in OTP >= 21)
-//! - `ssl:send/2`:     `lib/ssl/src/ssl.erl:send/2`
-//! - `ssl:recv/2,3`:   `lib/ssl/src/ssl.erl:recv/2,3`
-//! - `ssl:close/1`:    `lib/ssl/src/ssl.erl:close/1`
-//! - `ssl:peercert/1`: `lib/ssl/src/ssl.erl:peercert/1`
 
 use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
@@ -107,8 +97,7 @@ pub(crate) struct TlsSessionInfo {
     /// the handshake is not yet complete) => `false`.
     ///
     /// Surfaced as the OTP-observable `{session_resumption, boolean()}` item
-    /// of `ssl:connection_information/1,2`.
-    /// OTP: `connection_info()` type, `lib/ssl/src/ssl.erl:2125`.
+    /// of `ssl:connection_information/1,2`. OTP's `connection_info()` type.
     pub(crate) session_resumption: bool,
     /// `true` for a client-side socket (`ssl:connect/3,4`), `false` for a
     /// server-side socket (`ssl:transport_accept/1` + `ssl:handshake/_`).
@@ -252,8 +241,8 @@ pub type TlsListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
 /// the (non-`Sync`) handle is NOT stored here.
 #[derive(Clone)]
 pub struct SniFunState {
-    /// The `sni_fun` closure captured as ETF at `ssl:listen/2` time -- the
-    /// `Send`-safe currency the native-callback handle's fun path applies. The
+    /// The `sni_fun` closure captured as ETF at `ssl:listen/2` time: the
+    /// `Send`-safe value the native-callback handle's fun path applies. The
     /// live DREAM closure was encoded with `dream_to_etf` on the scheduler slot.
     pub fun: EtfTerm,
     /// The listener's DEFAULT `ServerConfig`, served when `F` returns
@@ -379,8 +368,8 @@ impl TlsListenerState {
     /// mirroring the `socket_fd` dup a connected `TlsSocketState` keeps.
     ///
     /// OTP reads these off the listen socket via `inet:getopts` in
-    /// `tls_socket:get_socket_opts/3` (`lib/ssl/src/tls_socket.erl:507`).
-    /// Returns `None` if the listener has already been closed.
+    /// `tls_socket:get_socket_opts/3`. Returns `None` if the listener has already
+    /// been closed.
     pub(crate) fn dup_listen_fd(&self) -> Option<OwnedFd> {
         use std::os::unix::io::AsFd;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1935,8 +1924,7 @@ pub enum ShutdownHow {
 /// Genuinely async (`WriteHalf::shutdown().await` sends close_notify), so it is
 /// driven via `trap_io`, never `block_on`.
 ///
-/// OTP: `ssl:shutdown/2` -> `ssl_gen_statem:shutdown/2`
-/// (`lib/ssl/src/ssl_gen_statem.erl:774-805`).
+/// OTP: `ssl:shutdown/2` delegates to `ssl_gen_statem:shutdown/2`.
 pub async fn tls_socket_shutdown(inner: &TlsSocketInner, how: ShutdownHow) {
     use tokio::io::AsyncWriteExt;
     match how {
