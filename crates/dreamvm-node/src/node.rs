@@ -148,11 +148,10 @@ impl ReconnectBackoff {
 ///
 /// # OTP citation
 ///
-/// `erts/emulator/beam/dist.c::erts_do_net_exits`: on connection loss OTP walks
-/// the connection's link set (EXIT with `am_noconnection`) and origin-monitor
-/// set (local `{'DOWN', ..., noconnection}`).  We synthesise the same events
-/// here for the stale OLD incarnation when the peer restarts without a clean
-/// disconnect.
+/// `erts_do_net_exits`: on connection loss OTP walks the connection's link set
+/// (EXIT with `am_noconnection`) and origin-monitor set (local `{'DOWN', ...,
+/// noconnection}`). We synthesise the same events here for the stale OLD
+/// incarnation when the peer restarts without a clean disconnect.
 struct PendingRestartFanout {
     /// The peer node name (e.g. `"peer@host"`).
     node: NodeName,
@@ -196,16 +195,15 @@ fn local_monitor_events(
 ///
 /// Incremented (by 1, wrapping on overflow) every time a new peer is
 /// folded into the pool. Zero is deliberately never issued as a real
-/// ID -- OTP translates `~((Uint32) 0)` to `undefined` for the self-entry;
+/// ID: OTP translates `~((Uint32) 0)` to `undefined` for the self-entry;
 /// DREAM reserves 0 as the "not yet assigned" sentinel so BIF code can
 /// tell the difference between an established peer and the local node.
 ///
 /// # OTP citation
 ///
-/// `erts/emulator/beam/dist.c::nodes_2` (lines ~6340-6370):
-/// `{connection_id, ConnId}` is taken from the dist entry's `connection_id`
-/// field, a monotonically-increasing `Uint32` that `erts_find_or_insert_dist_entry`
-/// increments on each new physical connection.
+/// `erlang:nodes/2` reads `{connection_id, ConnId}` from the dist entry's
+/// `connection_id` field, a monotonically-increasing `Uint32` that
+/// `erts_find_or_insert_dist_entry` increments on each new physical connection.
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_connection_id() -> u64 {
@@ -224,11 +222,10 @@ fn alloc_connection_id() -> u64 {
 /// Normalise a configured `epmd_module` name to the coordinator's internal
 /// representation: `None` for the default, `Some(module)` for a custom module.
 ///
-/// The default `"erl_epmd"` -- and an empty / whitespace name, which cannot
-/// select a real module -- collapse to `None` so "the default" has exactly one
+/// The default `"erl_epmd"` and an empty or whitespace name, which cannot
+/// select a real module, collapse to `None` so "the default" has exactly one
 /// representation. Any other name is a custom module. Mirrors
-/// `net_kernel:epmd_module/0`'s `{undefined, undefined} -> erl_epmd` default
-/// (`lib/kernel/src/net_kernel.erl:2527`).
+/// `net_kernel:epmd_module/0`'s `{undefined, undefined} -> erl_epmd` default.
 fn normalise_epmd_module(module: Option<&str>) -> Option<String> {
     module
         .map(str::trim)
@@ -273,10 +270,9 @@ struct PooledPeer {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/erl_node_tables.c::erts_find_or_insert_dist_entry`:
-    /// increments a VM-global `ErtsDynWarmup` slot each time a dist entry
-    /// is created for a new physical connection, storing the result as
-    /// `dep->connection_id`.
+    /// `erts_find_or_insert_dist_entry`: increments a VM-global `ErtsDynWarmup`
+    /// slot each time a dist entry is created for a new physical connection,
+    /// storing the result as `dep->connection_id`.
     connection_id: u64,
 }
 
@@ -403,7 +399,7 @@ pub struct DreamNode {
     ///
     /// Sourced from the runtime `Environment::dist_buf_busy_limit`
     /// (`erlang:system_info(dist_buf_busy_limit)`), which the daemon resolves
-    /// from the `+zdbbl N` VM flag (`N * 1024` bytes; OTP `erl_init.c`
+    /// from the `+zdbbl N` VM flag (`N * 1024` bytes; OTP sets
     /// `erts_dist_buf_busy_limit = new_limit * 1024`). Default 1 MiB
     /// ([`DEFAULT_DIST_BUF_BUSY_LIMIT`]) when `+zdbbl` is unset. Threaded onto
     /// the `dialer` at construction and onto each `acceptor` at `listen`, so
@@ -458,13 +454,12 @@ pub struct DreamNode {
     /// scope is silent and Phoenix.PubSub.PG2's broadcast iterates
     /// only local members.
     ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl` `mark_nodeup_send`
-    /// fans `{nodeup, Node, Info}` to each subscriber after a successful
-    /// dist link establishment.
+    /// OTP source: `net_kernel`'s `mark_nodeup_send` fans `{nodeup, Node, Info}`
+    /// to each subscriber after a successful dist link establishment.
     pending_nodeups: std::collections::VecDeque<NodeName>,
-    /// Per-source-peer inbound message faults (testing-experience pillar 2).
-    /// Empty in production and carries no cost there; entries are installed only
-    /// through the capability-gated test path.
+    /// Per-source-peer inbound message faults. Empty in production and carries
+    /// no cost there; entries are installed only through the capability-gated
+    /// test path.
     link_faults: crate::link_fault::LinkFaultController,
     /// The supervised pg host handle, if this node hosts a pg scope.
     ///
@@ -517,11 +512,11 @@ pub struct DreamNode {
     ///
     /// `ERL_DIST_PORT` is an ADDITIVE DREAM extension, not an OTP env var (OTP
     /// 29 has none). OTP's own EPMD-less mechanism is the pluggable `epmd_module`
-    /// (`net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`; default
-    /// `erl_epmd`): a custom module's `listen_port_please/2` + `register_node/3`
-    /// (`inet_tcp_dist.erl` `fam_listen`) and `address_please/3` + `port_please/2,3`
-    /// (`fam_setup`) let a node resolve ports from a convention with no `epmd`
-    /// daemon. DREAM's fixed-port mode is the Rust-native equivalent.
+    /// (`net_kernel:epmd_module/0`, default `erl_epmd`): a custom module's
+    /// `listen_port_please/2` + `register_node/3` (`inet_tcp_dist:fam_listen`)
+    /// and `address_please/3` + `port_please/2,3` (`inet_tcp_dist:fam_setup`)
+    /// let a node resolve ports from a convention with no `epmd` daemon.
+    /// DREAM's fixed-port mode is the Rust-native equivalent.
     erl_dist_port: Option<u16>,
 
     /// The configured distribution `epmd_module`, the single source of truth the
@@ -538,11 +533,10 @@ pub struct DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`) resolves
-    /// the module (default `erl_epmd`); `erl_distribution.erl:79-90` starts it as
-    /// the `net_sup` child `#{start => {EpmdMod, start_link, []}}`;
-    /// `inet_tcp_dist.erl` `fam_listen` / `fam_setup` invoke its
-    /// `register_node/3` / `port_please/2` callbacks.
+    /// `net_kernel:epmd_module/0` resolves the module (default `erl_epmd`);
+    /// `erl_distribution` starts it as the `net_sup` child
+    /// `#{start => {EpmdMod, start_link, []}}`; `inet_tcp_dist:fam_listen` /
+    /// `fam_setup` invoke its `register_node/3` / `port_please/2` callbacks.
     epmd_module: Option<String>,
 
     /// The native-callback-into-BEAM handle the coordinator uses to apply a
@@ -590,12 +584,12 @@ pub struct DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl`: the `connection` record carries a
-    /// `creation` field set during `accept_pending` / `connect_pending`; when a
-    /// peer node is seen with a different creation (reconnect after restart),
-    /// OTP fires nodedown on the old incarnation before establishing the new
-    /// connection.  The creation field in `erts/emulator/beam/dist.c::dist_entry`
-    /// (`dep->creation`) serves the same purpose at the ERTS level.
+    /// `net_kernel`: the `connection` record carries a `creation` field set
+    /// during `accept_pending` / `connect_pending`; when a peer node is seen
+    /// with a different creation (reconnect after restart), OTP fires nodedown
+    /// on the old incarnation before establishing the new connection. The
+    /// creation field in the ERTS `dist_entry` (`dep->creation`) serves the
+    /// same purpose at the ERTS level.
     peer_creations: HashMap<NodeName, u32>,
 
     /// Stale link/monitor cleanup queued when a peer reconnects with a changed
@@ -634,9 +628,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/erl_node_tables.c::erts_find_or_insert_dist_node`:
-    /// node identity is established once at VM startup; the name and cookie
-    /// are fixed for the lifetime of the node.
+    /// `erts_find_or_insert_dist_node`: node identity is established once at
+    /// VM startup; the name and cookie are fixed for the lifetime of the node.
     pub fn start(
         local_name: NodeName,
         cookie: &str,
@@ -791,7 +784,7 @@ impl DreamNode {
     /// # OTP citation
     ///
     /// `-proto_dist inet_tls` selects the TLS distribution module node-wide for
-    /// both the listen and connect directions (`lib/ssl/src/inet_tls_dist.erl`);
+    /// both the listen and connect directions (`inet_tls_dist`);
     /// the cert/key/CA come from `ssl_dist_opts` (`certfile`/`keyfile`/
     /// `cacertfile`).
     pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
@@ -879,9 +872,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/dist_util.erl:148-155` (`publish_flag`) and `:915`
-    /// (`publish_type/1`): a node listed in `nodes/0` advertises
-    /// `?DFLAG_PUBLISHED`.
+    /// `dist_util`'s `publish_flag` and `publish_type/1`: a node listed in
+    /// `nodes/0` advertises `?DFLAG_PUBLISHED`.
     pub fn with_visibility(mut self, published: bool) -> Self {
         if self.dynamic_name {
             // OTP dynamic-name nodes are necessarily hidden and unregistered.
@@ -951,10 +943,9 @@ impl DreamNode {
     ///
     /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
     /// none). OTP's sanctioned EPMD-less path is the pluggable `epmd_module`
-    /// (`net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`);
-    /// DREAM's fixed-port mode is the Rust-native equivalent -- a fixed listen
-    /// port plus direct dial in place of a custom module's `listen_port_please/2`
-    /// and `port_please/2,3`.
+    /// (`net_kernel:epmd_module/0`); DREAM's fixed-port mode is the Rust-native
+    /// equivalent, a fixed listen port plus direct dial in place of a custom
+    /// module's `listen_port_please/2` and `port_please/2,3`.
     pub fn with_erl_dist_port(mut self, port: Option<u16>) -> Self {
         self.erl_dist_port = port;
         self
@@ -975,18 +966,18 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`; default
-    /// `erl_epmd`); the custom module is a supervised `net_sup` child
-    /// (`erl_distribution.erl:79-90`, `#{start => {EpmdMod, start_link, []}}`)
-    /// whose `register_node/3` + `port_please/2` `inet_tcp_dist.erl` invokes.
+    /// `net_kernel:epmd_module/0` (default `erl_epmd`); the custom module is a
+    /// supervised `net_sup` child (`erl_distribution`,
+    /// `#{start => {EpmdMod, start_link, []}}`) whose `register_node/3` +
+    /// `port_please/2` `inet_tcp_dist` invokes.
     pub fn with_epmd_module(mut self, module: Option<&str>) -> Self {
         self.epmd_module = normalise_epmd_module(module);
         self
     }
 
-    /// The effective distribution `epmd_module` name -- the configured custom
+    /// The effective distribution `epmd_module` name: the configured custom
     /// module, or `"erl_epmd"` for the default. Mirrors
-    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`).
+    /// `net_kernel:epmd_module/0`.
     pub fn effective_epmd_module(&self) -> &str {
         self.epmd_module.as_deref().unwrap_or("erl_epmd")
     }
@@ -1080,9 +1071,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `data_publisher.erl` sends `discover` / `local_data` / `update` to
+    /// `data_publisher` sends `discover` / `local_data` / `update` to
     /// `{Scope, Node}` via `erlang:send/2`, which the runtime encodes as
-    /// `DOP_REG_SEND` (`dist.c case DOP_REG_SEND`).
+    /// `DOP_REG_SEND`.
     pub async fn send_pg_protocol(
         &mut self,
         peer_node: &NodeName,
@@ -1138,8 +1129,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
-    /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
+    /// EPMD registration: `erl_epmd` sends `?EPMD_ALIVE2_REQ`.
+    /// Acceptor loop shape: `inet_tcp_dist`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
         if self.dynamic_name {
             return Err(NodeCoordError::DynamicNodeCannotListen);
@@ -1244,8 +1235,7 @@ impl DreamNode {
     /// The custom-`epmd_module` listen path: apply the module's BEAM callbacks to
     /// choose the port, bind without contacting `epmd`, and register.
     ///
-    /// Mirrors `inet_tcp_dist:fam_listen/4` (verified against
-    /// `lib/kernel/src/inet_tcp_dist.erl`): start the module as the `net_sup`
+    /// Mirrors `inet_tcp_dist:fam_listen/4`: start the module as the `net_sup`
     /// child (`start_link/0`), pick the port (`listen_port_please/2`, OPTIONAL),
     /// bind, then `register_node/3` (REQUIRED) for the creation.
     ///
@@ -1502,10 +1492,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` ->
-    /// `erlang:setnode(Node, Creation)` adopts the EPMD `register_node/3`
-    /// creation as the node's own; a node with no distribution reports creation
-    /// `0` (`erts/emulator/beam/erl_node_tables.c` `erts_this_node` init).
+    /// `net_kernel`'s `set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
+    /// adopts the EPMD `register_node/3` creation as the node's own; a node
+    /// with no distribution reports creation `0` (`erts_this_node` init).
     pub fn node_creation(&self) -> u32 {
         // A custom `epmd_module`'s `register_node/3` assigns the creation (adopted
         // at `listen`, OTP `net_kernel:set_node/2`); it is authoritative over the
@@ -1539,11 +1528,10 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/external.c` `enc_internal_pid` writes
-    /// `erts_this_node->sysname` / `->creation`; `erl_term.h`
+    /// `enc_internal_pid` writes `erts_this_node->sysname` / `->creation`;
     /// `_unchecked_internal_pid_node` resolves to `erts_this_node`. The node is
     /// set by `net_kernel:set_node(Node, Creation)` -> `erlang:setnode/2` after
-    /// EPMD registration (`lib/kernel/src/net_kernel.erl`).
+    /// EPMD registration.
     fn local_identity(&self) -> Option<LocalNodeIdentity> {
         // Read the cache, not the listener: an off-thread accept detaches
         // the listener while a handshake runs, and the send paths still need the
@@ -1599,7 +1587,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/inet_tcp_dist.erl` `accept_loop/2`: the acceptor process
+    /// `inet_tcp_dist`'s `accept_loop/2`: the acceptor process
     /// loops on `accept/1` and hands each accepted socket to the connection
     /// supervisor, exactly the shape mirrored here (accept -> fold into the
     /// connection set -> repeat).
@@ -1732,7 +1720,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/inet_tcp_dist.erl` runs the acceptor in its own process so
+    /// `inet_tcp_dist` runs the acceptor in its own process so
     /// a slow handshake never blocks the node. DREAM runs the handshake I/O on a
     /// task and folds the established connection back into the coordinator.
     pub fn detach_acceptor(&mut self) -> Option<InboundAcceptor> {
@@ -1820,9 +1808,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` `handle_info({_, {accept_pending, ...}})`
+    /// `net_kernel`'s `handle_info({_, {accept_pending, ...}})`
     /// (`MyNode > Node` -> `nok_pending`, else remark to the incoming) +
-    /// `lib/kernel/src/dist_util.erl` `mark_pending`/`ok_simultaneous`.
+    /// `dist_util`'s `mark_pending`/`ok_simultaneous`.
     fn fold_peer(&mut self, node: NodeName, conn: PeerConnection, incoming: PeerDirection) -> bool {
         let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
@@ -1899,9 +1887,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` connection record's `creation` field;
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits` for stale-pid cleanup on
-    /// connection loss.
+    /// `net_kernel` connection record's `creation` field; `erts_do_net_exits`
+    /// for stale-pid cleanup on connection loss.
     fn check_peer_restart(&mut self, node: &NodeName, new_creation: u32) {
         if let Some(old_peer) = self.pool.get(node) {
             let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
@@ -2005,8 +1992,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/dist_util.erl::handshake_we_started/1` -- initiator
-    /// side of the dist handshake.
+    /// `dist_util`'s `handshake_we_started/1`: initiator side of the dist
+    /// handshake.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
         // peer's address + port via `EpmdMod:address_please/3` + `port_please/2`
@@ -2105,7 +2092,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` `connect_node/1` is the per-peer dial;
+    /// `net_kernel`'s `connect_node/1` is the per-peer dial;
     /// the seed-list-on-boot loop is `kernel`'s `sync_nodes` handling
     /// (`sync_nodes_optional` / `sync_nodes_mandatory` in `kernel`'s app env):
     /// the node connects to each configured node at startup. `libcluster`'s
@@ -2160,9 +2147,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `data_publisher.erl::do_send/2` addresses every outbound protocol message
-    /// to `{Scope, Node}` via `erlang:send/2`, encoded as `DOP_REG_SEND`
-    /// (`dist.c` `DOP_REG_SEND`).
+    /// `data_publisher:do_send/2` addresses every outbound protocol message
+    /// to `{Scope, Node}` via `erlang:send/2`, encoded as `DOP_REG_SEND`.
     async fn flush_pg_outbound(&mut self) -> Result<(), NodeCoordError> {
         let sends = match &self.pg_outbound {
             Some(outbound) => outbound.drain(),
@@ -2229,9 +2215,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/erl_monitor_link.c` records an origin monitor on the
-    /// connection; `dist.c::erts_do_net_exits` walks them on disconnect to emit
-    /// the local `{'DOWN', _, _, _, noconnection}`.
+    /// `erl_monitor_link` records an origin monitor on the connection;
+    /// `erts_do_net_exits` walks them on disconnect to emit the local
+    /// `{'DOWN', _, _, _, noconnection}`.
     pub fn record_local_monitor(
         &mut self,
         target_node: &NodeName,
@@ -2261,8 +2247,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_monitor` (line 1527):
-    /// `{DOP_MONITOR_P, Local pid, Remote pid, Ref}`.
+    /// `erts_dsig_send_monitor`: `{DOP_MONITOR_P, Local pid, Remote pid, Ref}`.
     pub async fn send_monitor_p(
         &mut self,
         target_node: &NodeName,
@@ -2395,7 +2380,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c` spawn-reply send path.
+    /// OTP distribution spawn-reply send path.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
@@ -2468,7 +2453,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+    /// `erts_dsig_send_spawn_request`.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,
@@ -2516,9 +2501,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from the
-    /// demonitor BIF path and from `erts_proc_exit_handle_monitor`).
-    /// Control tuple: `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
+    /// `erts_dsig_send_demonitor` (called from the demonitor BIF path and from
+    /// `erts_proc_exit_handle_monitor`). Control tuple:
+    /// `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
     pub async fn send_demonitor_p(
         &mut self,
         target_node: &NodeName,
@@ -2558,12 +2543,11 @@ impl DreamNode {
     /// Returns `false` when the peer is not connected, allowing the caller to
     /// deliver an immediate local
     /// `noconnection` link-exit to the linker (OTP
-    /// `erts_proc_sig_send_link_exit_noconnection`, `bif.c:339`).
+    /// `erts_proc_sig_send_link_exit_noconnection`).
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_link`: `{DOP_LINK, Local,
-    /// Remote}`.
+    /// `erts_dsig_send_link`: `{DOP_LINK, Local, Remote}`.
     pub async fn send_link(
         &mut self,
         target_node: &NodeName,
@@ -2624,8 +2608,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/bif.c::exit_2` -> `erts_dsig_send_exit2`:
-    /// `{DOP_EXIT2, From, To, Reason}`.
+    /// `exit_2` -> `erts_dsig_send_exit2`: `{DOP_EXIT2, From, To, Reason}`.
     pub async fn send_exit2(
         &mut self,
         target_node: &NodeName,
@@ -2652,8 +2635,8 @@ impl DreamNode {
     /// Returns `Ok(false)` when there is no connection to `target_node` (the
     /// alias's owning node) -- the caller drops the best-effort exit signal.
     ///
-    /// OTP: `bif.c::send_exit_signal_bif` `is_external_ref(id)` arm ->
-    /// `erts_dsig_send_exit2` (`dist.c:1805-1822`, the ALTACT exit-alias form).
+    /// OTP: `send_exit_signal_bif`'s `is_external_ref(id)` arm ->
+    /// `erts_dsig_send_exit2` (the ALTACT exit-alias form).
     pub async fn send_exit2_alias(
         &mut self,
         target_node: &NodeName,
@@ -2683,8 +2666,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_unlink`: `{DOP_UNLINK_ID, Id,
-    /// Local, Remote}`.
+    /// `erts_dsig_send_unlink`: `{DOP_UNLINK_ID, Id, Local, Remote}`.
     pub async fn send_unlink(
         &mut self,
         target_node: &NodeName,
@@ -2720,10 +2702,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `dist.c:2407`: dead/missing target -> `erts_dsig_send_m_exit(ctx,
-    /// watcher, watched, ref, am_noproc)`, where `watched` is the original
-    /// target -- the name atom for the `is_atom(watched)` branch
-    /// (`dist.c:2367-2371`), else the pid.
+    /// Dead or missing target -> `erts_dsig_send_m_exit(ctx, watcher, watched,
+    /// ref, am_noproc)`, where `watched` is the original target: the name atom
+    /// for the `is_atom(watched)` branch, else the pid.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
         peer_node: &NodeName,
@@ -2801,10 +2782,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/preloaded/src/erlang.erl` `disconnect_node/1` ->
-    /// `lib/kernel/src/net_kernel.erl` `disconnect/1`;
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits` (the `am_noconnection`
-    /// link/monitor teardown).
+    /// `erlang:disconnect_node/1` -> `net_kernel:disconnect/1`;
+    /// `erts_do_net_exits` (the `am_noconnection` link/monitor teardown).
     pub async fn disconnect_and_fanout(&mut self, peer_node: &NodeName, inbox: &DistInboxSender) {
         if !self.pool.contains_key(peer_node) {
             // Not connected: `disconnect_node/1` returns `false` and there is
@@ -2839,10 +2818,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` (`nodes/1` filters the `connections` table
-    /// by `conn_type`); `dist_util.erl:915` (`publish_type/1`: a peer is `normal`
-    /// -- listed in `nodes/0` -- iff `?DFLAG_PUBLISHED` was negotiated, else
-    /// `hidden`).
+    /// `net_kernel`'s `nodes/1` filters the `connections` table by `conn_type`;
+    /// `dist_util`'s `publish_type/1`: a peer is `normal` (listed in `nodes/0`)
+    /// iff `?DFLAG_PUBLISHED` was negotiated, else `hidden`.
     pub fn nodes(&self) -> Vec<NodeName> {
         self.pool
             .iter()
@@ -2858,17 +2836,17 @@ impl DreamNode {
     /// Connected peer node names for hidden nodes only
     /// (`nodes(hidden)` semantics): peers that did NOT negotiate `DFLAG_PUBLISHED`.
     ///
-    /// A hidden peer is one that negotiated without the `Published` capability --
+    /// A hidden peer is one that negotiated without the `Published` capability:
     /// it will not appear in `nodes/0` (= `nodes(visible)`) on other nodes, but
     /// is still reachable. Build tools like `rebar3 ct` and `ExUnit distributed`
     /// attach as hidden nodes to avoid polluting `nodes/0` on the cluster.
     ///
     /// # OTP citation
     ///
-    /// `dist_util.erl:915` (`publish_type/1`): a peer that did NOT negotiate
+    /// `dist_util`'s `publish_type/1`: a peer that did NOT negotiate
     /// `?DFLAG_PUBLISHED` is typed `hidden`; `nodes(hidden)` enumerates them.
-    /// `lib/kernel/src/net_kernel.erl`: `nodes(hidden)` is the conn_type=hidden
-    /// filter on the `connections` ETS table.
+    /// `net_kernel`'s `nodes(hidden)` is the conn_type=hidden filter on the
+    /// `connections` ETS table.
     pub fn nodes_hidden(&self) -> Vec<NodeName> {
         self.pool
             .iter()
@@ -2886,7 +2864,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl`: `nodes(connected)` returns every entry in
+    /// `net_kernel`: `nodes(connected)` returns every entry in
     /// the `connections` table, visible and hidden alike.
     pub fn nodes_connected(&self) -> Vec<NodeName> {
         self.pool.keys().cloned().collect()
@@ -2971,18 +2949,17 @@ impl DreamNode {
     /// # Caller contract
     ///
     /// The `!` operator and `erlang:send/2` never raise on an unreachable
-    /// peer in OTP (`dist.c:1685-1710`): the send is silently dropped and the
-    /// term is returned.  The BIF adapter (`dreamvm-bif-erlang`) therefore
-    /// absorbs `NoConnection` and returns the message.  `DreamNode::send`
-    /// keeps the `Err` so callers that genuinely need to distinguish an
-    /// unreachable peer (e.g. RPC initiators) can observe it.
+    /// peer in OTP: the send is silently dropped and the term is returned.  The
+    /// BIF adapter (`dreamvm-bif-erlang`) therefore absorbs `NoConnection` and
+    /// returns the message.  `DreamNode::send` keeps the `Err` so callers that
+    /// genuinely need to distinguish an unreachable peer (e.g. RPC initiators)
+    /// can observe it.
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:1643-1693` (`erts_dsig_send_msg`): selects
-    /// `DOP_SEND_SENDER_TT` / `DOP_SEND_TT` (the `_TT` variants) when
-    /// `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is true; otherwise plain
-    /// `DOP_SEND_SENDER` / `DOP_SEND`.
+    /// `erts_dsig_send_msg` selects `DOP_SEND_SENDER_TT` / `DOP_SEND_TT`
+    /// (the `_TT` variants) when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is
+    /// true; otherwise plain `DOP_SEND_SENDER` / `DOP_SEND`.
     pub async fn send(
         &mut self,
         to: &ErlPid,
@@ -3028,7 +3005,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// Broadcast-to-all-connected is how `lib/kernel/src/net_kernel.erl` and
+    /// Broadcast-to-all-connected is how `net_kernel` and
     /// `global` propagate cluster-wide state changes: walk the `connections`
     /// table and send to each. `pg` / `:erpc:multicall` are the higher-level
     /// shapes built atop exactly this "for each connected node, send" leg.
@@ -3056,8 +3033,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c` `DOP_REG_SEND` (`erts_dsig_send_reg_msg`):
-    /// the same control tuple `broadcast` emits, addressed to one peer.
+    /// `erts_dsig_send_reg_msg` (`DOP_REG_SEND`): the same control tuple
+    /// `broadcast` emits, addressed to one peer.
     pub async fn send_reg(
         &mut self,
         peer_node: &NodeName,
@@ -3097,9 +3074,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:1642-1655` (`erts_dsig_send_msg`, the
-    /// `DFLAG_ALTACT_SIG` priority branch) + `dist.c:1675-1681`
-    /// (`erts_dsig_send_alias_msg`, the `DOP_ALIAS_SEND` fallback).
+    /// `erts_dsig_send_msg` (the `DFLAG_ALTACT_SIG` priority branch) and
+    /// `erts_dsig_send_alias_msg` (the `DOP_ALIAS_SEND` fallback).
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
@@ -3142,8 +3118,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erl_proc_sig_queue.c::erts_proc_sig_send_*` family -- enqueue onto
-    /// the signal queue and call `erts_proc_notify_new_sig`.
+    /// The `erts_proc_sig_send_*` family enqueues onto the signal queue and
+    /// calls `erts_proc_notify_new_sig`.
     pub fn push_signal(&self, to: &ErlPid, signal: Signal, proc_table: &mut ProcessTable) -> bool {
         if let Some(proc) = proc_table.get_mut(to) {
             proc.push_signal(signal);
@@ -3174,7 +3150,7 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/net_kernel.erl` `monitor_nodes/2`: records the subscriber
+    /// `net_kernel`'s `monitor_nodes/2`: records the subscriber
     /// + option set; nodedown delivers `{nodedown, Node}` or `{nodedown, Node,
     /// Info}` per the options.
     pub fn monitor_nodes(
@@ -3267,14 +3243,14 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// TARGET exits: `erl_process.c::erts_continue_exit_process` walks the
-    /// link/monitor sets; `erts_proc_sig_send_dist_link_exit` and
+    /// TARGET exits: `erts_continue_exit_process` walks the link/monitor sets;
+    /// `erts_proc_sig_send_dist_link_exit` and
     /// `erts_proc_sig_send_dist_monitor_down` emit the outbound `DOP_EXIT` /
     /// `DOP_MONITOR_P_EXIT` for the distribution half of those sets.
     ///
-    /// WATCHER exits: `erl_proc_sig_queue.c::erts_proc_exit_handle_monitor` walks
-    /// the origin-monitor set and calls `erts_dsig_send_demonitor` for each
-    /// remote entry (`DOP_DEMONITOR_P`).
+    /// WATCHER exits: `erts_proc_exit_handle_monitor` walks the origin-monitor
+    /// set and calls `erts_dsig_send_demonitor` for each remote entry
+    /// (`DOP_DEMONITOR_P`).
     pub async fn exit_local_process(
         &mut self,
         pid: &ErlPid,
@@ -3386,10 +3362,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erl_proc_sig_queue.c::erts_proc_exit_handle_link` walks the exiting
-    /// process's link set; `erts_proc_sig_send_dist_link_exit` ->
-    /// `dist.c::erts_dsig_send_link_exit` emits `{DOP_EXIT, Local, Remote,
-    /// Reason}` for each remote link half.
+    /// `erts_proc_exit_handle_link` walks the exiting process's link set;
+    /// `erts_proc_sig_send_dist_link_exit` -> `erts_dsig_send_link_exit`
+    /// emits `{DOP_EXIT, Local, Remote, Reason}` for each remote link half.
     pub async fn flush_local_link_exit(
         &mut self,
         pid: &ErlPid,
@@ -3673,10 +3648,10 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:3746`: `monitor_busy_dist_port(ctx->c_p, cid)`
-    /// fires on the busy up-crossing when `erts_system_monitor_busy_dist_port_cnt`
-    /// is set. The suspend/monitor is attributed to the sending process
-    /// (`ctx->c_p`), which DREAM records as `SusPid` at send time.
+    /// `monitor_busy_dist_port(ctx->c_p, cid)` fires on the busy up-crossing
+    /// when `erts_system_monitor_busy_dist_port_cnt` is set. The suspend/monitor
+    /// is attributed to the sending process (`ctx->c_p`), which DREAM records
+    /// as `SusPid` at send time.
     pub fn drain_busy_dist_suspends(&mut self, inbox: &DistInboxSender) {
         for peer in self.pool.values_mut() {
             // `system_monitor` hook (observability): one BusyDistPort per busy
@@ -3709,8 +3684,8 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:4718-4720`: `qsize < erts_dist_buf_busy_limit/2`
-    /// triggers `erts_resume_processes(get_suspended_on_de(dep))`.
+    /// `qsize < erts_dist_buf_busy_limit/2` triggers
+    /// `erts_resume_processes(get_suspended_on_de(dep))`.
     pub fn drain_busy_dist_resumes(&mut self, inbox: &DistInboxSender) {
         for peer in self.pool.values_mut() {
             for dist_port in peer.conn.take_busy_dist_resumes() {
@@ -3774,12 +3749,11 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits`: on connection loss, walks
-    /// the connection's link set (link-propagated EXIT, reason `am_noconnection`)
-    /// and origin-monitor set (local `{'DOWN', ...}`, reason `am_noconnection`).
-    /// `lib/kernel/src/net_kernel.erl` nodedown: `{nodedown, Node[, Info]}` to
-    /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
-    /// `net_tick_timeout`.
+    /// `erts_do_net_exits`: on connection loss, walks the connection's link set
+    /// (link-propagated EXIT, reason `am_noconnection`) and origin-monitor set
+    /// (local `{'DOWN', ...}`, reason `am_noconnection`). `net_kernel` nodedown:
+    /// `{nodedown, Node[, Info]}` to each `monitor_nodes` subscriber,
+    /// `nodedown_reason` = `connection_closed` / `net_tick_timeout`.
     fn nodedown_fanout(&mut self, node: &NodeName, cause: NodeDownCause, inbox: &DistInboxSender) {
         // Fold the layer-8 `NodeDownCause` to the layer-5 wire cause the
         // scheduler applies. A lost connection never carries the forced
@@ -3818,9 +3792,9 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits`: walks the dying
-    /// connection's link set (`erts_proc_sig_send_link_exit_noconnection`) and
-    /// origin-monitor set (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
+    /// `erts_do_net_exits`: walks the dying connection's link set
+    /// (`erts_proc_sig_send_link_exit_noconnection`) and origin-monitor set
+    /// (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
     fn emit_nodedown_event(
         &self,
         node: &NodeName,

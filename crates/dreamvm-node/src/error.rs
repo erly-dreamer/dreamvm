@@ -64,11 +64,8 @@ pub enum NodeCoordError {
     /// The default `erl_epmd` module (contact an `epmd` daemon) and DREAM's
     /// additive `ERL_DIST_PORT` bypass never reach this arm.
     ///
-    /// # OTP reference
-    ///
-    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`) resolves
-    /// the module; `inet_tcp_dist.erl` `fam_listen` calls
-    /// `EpmdMod:register_node(Name, Port, Family)` and `fam_setup` calls
+    /// `net_kernel:epmd_module/0` resolves the module; `inet_tcp_dist:fam_listen`
+    /// calls `EpmdMod:register_node(Name, Port, Family)` and `fam_setup` calls
     /// `EpmdMod:port_please(Name, Ip)`.
     #[error(
         "custom epmd_module '{module}' is configured but the coordinator has no \
@@ -93,9 +90,7 @@ pub enum NodeCoordError {
     /// registration or lookup: the distribution operation cannot proceed, so the
     /// coordinator surfaces it rather than guessing.
     ///
-    /// # OTP reference
-    ///
-    /// `inet_tcp_dist.erl` `fam_listen` aborts its `maybe` chain when
+    /// `inet_tcp_dist:fam_listen` aborts its `maybe` chain when
     /// `register_node/3` does not match `{ok, Creation}`; `fam_setup` calls
     /// `?shutdown(Node)` when `port_please/2` is not `{port, _, _}`.
     #[error("custom epmd_module '{module}' callback '{callback}' failed: {reason}")]

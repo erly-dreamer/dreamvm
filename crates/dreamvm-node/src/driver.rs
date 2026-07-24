@@ -181,7 +181,12 @@ impl DreamNode {
     /// The transport still performs its tick and dead-peer checks before its
     /// zero-duration read.
     ///
-    /// Like the ordinary drive method, this operation is not cancellation-safe.
+    /// # Cancellation
+    ///
+    /// Not cancellation-safe, for the same reason as
+    /// [`Self::drive_scheduler_once`]: it takes ownership of queued scheduler
+    /// work before awaiting transport operations. A runtime must let each
+    /// started drive cycle finish.
     pub async fn drive_scheduler_boot_once(
         &mut self,
         scheduler: &mut Scheduler,
@@ -669,19 +674,17 @@ mod detached_send_tests {
 /// `bif_monitor_2` sees only `&mut ProcessTable`, so a remote-pid
 /// target gets parked on the table's `pending_dist_monitors` queue.
 /// This helper runs once per drive cycle, between the scheduler
-/// batch and the inbound poll) and:
+/// batch and the inbound poll, and:
 ///
 /// - Calls `DreamNode::send_monitor_p(target_node, &watcher, &target,
-///   ref)` -- emits the wire DOP_MONITOR_P and records the local-origin
+///   ref)`, emitting the wire DOP_MONITOR_P and recording the local-origin
 ///   monitor in the connection's `local_monitors` table so a later
 ///   DOP_MONITOR_P_EXIT / nodedown can fire a DOWN to the watcher.
 /// - If `send_monitor_p` returns `Ok(false)` (peer not connected) or
 ///   errors (transport failure), delivers an immediate
-///   `{'DOWN', Ref, process, Target, noconnection}` to the watcher --
+///   `{'DOWN', Ref, process, Target, noconnection}` to the watcher,
 ///   matching OTP's behaviour for monitoring a pid on an unreachable
-///   node (`dist.c::erts_dsig_send_monitor` error path).
-///
-/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
+///   node (the `erts_dsig_send_monitor` error path).
 async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler
         .process_table_mut()
@@ -1020,8 +1023,8 @@ pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<Pendin
 /// local pid.
 ///
 /// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
-/// watched pid is absent (`dist.c:2379-2412`). The scheduler cannot reach the
-/// wire directly (no socket handle at layer 7); it parks each reply as a
+/// watched pid is absent. The scheduler cannot reach the wire directly (it has
+/// no socket handle); it parks each reply as a
 /// [`NoprocReply`] for this helper to flush.
 ///
 /// Per-reply:
@@ -1029,13 +1032,13 @@ pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<Pendin
 ///   which sends the wire frame and removes the connection's `dist_monitors`
 ///   entry inserted optimistically by `route_events_to_inbox`.
 /// - If the peer is gone (`Ok(false)`) or errors, the reply is silently
-///   dropped -- the remote node will synthesise a `noconnection` DOWN on
+///   dropped: the remote node will synthesise a `noconnection` DOWN on
 ///   disconnect, which is the next-best resolution.
 ///
 /// # OTP citation
 ///
-/// `dist.c:2379-2412`: `erts_dsig_send_m_exit(ctx, watcher, watched, ref,
-/// am_noproc)` -- the watched-dead branch of the inbound `DOP_MONITOR_P` handler.
+/// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)`: the
+/// watched-dead branch of the inbound `DOP_MONITOR_P` handler.
 async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.take_pending_dist_replies();
     flush_dist_noproc_replies(node, pending).await;
@@ -1089,7 +1092,7 @@ pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec
 /// If the target peer is not connected, delivers an immediate
 /// `{spawn_reply, Ref, error, noconnection}` to the waiting process.
 ///
-/// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+/// OTP source: `erts_dsig_send_spawn_request`.
 async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler
         .process_table_mut()
@@ -1147,14 +1150,14 @@ pub(crate) async fn flush_dist_spawn_requests(
 
 /// Deliver `{Tag, Ref, error, noconnection}` to a process waiting for a remote
 /// spawn reply that will never arrive (the target node has no live connection
-/// and could not be connected -- e.g. it was never connected / is unreachable).
+/// and could not be connected, e.g. it was never connected or is unreachable).
 ///
 /// This is the local synthesis of OTP's `send_error` path in
-/// `erts_internal_dist_spawn_request_4` (`dist.c:6195` `noconnection:` ->
-/// `send_error:`): when `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED`
+/// `erts_internal_dist_spawn_request_4` (the `noconnection:` -> `send_error:`
+/// arm): when `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED`
 /// the emulator delivers a LOCAL spawn-reply error to the requester via
 /// `erts_send_local_spawn_reply(..., tag, ref, am_noconnection, am_undefined)`
-/// (`erl_process.c:13146`, which builds `TUPLE4(tag, ref, am_error, result)`),
+/// (which builds `TUPLE4(tag, ref, am_error, result)`),
 /// gated by `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. Crucially it uses
 /// the request's `tag` (the `{reply_tag, T}` value, default `spawn_reply`), and
 /// NO origin monitor / DOWN is created on
@@ -1205,7 +1208,7 @@ fn deliver_noconnection_spawn_reply(
 /// spawn request. If the peer is no longer connected, the reply is silently
 /// dropped (the remote will synthesise a `noconnection` error on disconnect).
 ///
-/// OTP citation: `erts/emulator/beam/dist.c` spawn-reply emit path.
+/// OTP citation: the distribution spawn-reply emit path.
 async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler
         .process_table_mut()

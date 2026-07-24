@@ -147,7 +147,7 @@ enum DistributionControlRequest {
         reply: std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>,
     },
     /// Install (`Some`) or clear (`None`) an inbound message fault for frames
-    /// arriving from `from`. Testing-experience pillar 2.
+    /// arriving from `from`.
     SetLinkFault {
         from: erly_symbols::NodeName,
         mode: Option<crate::link_fault::LinkFaultMode>,

@@ -1,7 +1,6 @@
 //! Per-link inbound message fault injection for in-process test clusters.
 //!
-//! This is the frame-level half of testing-experience pillar 2. A
-//! [`LinkFaultController`] lives on a [`DreamNode`](crate::DreamNode) and is
+//! A [`LinkFaultController`] lives on a [`DreamNode`](crate::DreamNode) and is
 //! consulted in the inbound drive loop ([`DreamNode::poll_all`]). It is empty in
 //! production and carries no cost there; entries are installed only through the
 //! capability-gated test path (`LocalCluster` / `TestCluster`).
@@ -10,16 +9,16 @@
 //! mode for messages arriving *from* a given peer, so `drop a->b` is expressed
 //! as "on b, drop messages from a". Only message-carrying distribution frames
 //! (the SEND family: `Send` / `RegSend` / `SendSender` / `AliasSend` /
-//! `AltactSigSend`) are faulted; control frames -- links, monitors, exits,
-//! spawn, ticks, fragments -- always pass through untouched and in order, so the
+//! `AltactSigSend`) are faulted; control frames (links, monitors, exits, spawn,
+//! ticks, fragments) always pass through untouched and in order, so the
 //! connection's own bookkeeping is never corrupted. The receiver-side model
 //! reorders and drops decoded frames after the wire has delivered them, so it
 //! never desynchronises the byte stream; it simulates "what if b saw these
 //! messages dropped / doubled / out of order".
 //!
-//! Deferred: time-based `delay`. A wall-clock delay is flaky and a drive-count
-//! delay is a confusing unit; message delay belongs with the pillar-3 virtual
-//! clock, which advances time deterministically.
+//! Not implemented: time-based `delay`. A wall-clock delay is flaky and a
+//! drive-count delay is a confusing unit; message delay belongs with a virtual
+//! clock that advances time deterministically.
 
 use std::collections::HashMap;
 

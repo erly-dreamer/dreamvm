@@ -738,7 +738,7 @@ impl LocalCluster {
     ///
     /// Only messages are dropped; control frames pass through, so the link stays
     /// healthy (unlike [`Self::sever`]). This is a receiver-side simulation of
-    /// message loss (testing-experience pillar 2, frame-level faults).
+    /// message loss at the frame level.
     ///
     /// # Errors
     ///
