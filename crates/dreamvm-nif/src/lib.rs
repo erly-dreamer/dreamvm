@@ -1,27 +1,81 @@
-//! Typed conversion between Rust values and BEAM terms.
+//! Convert Rust values to and from BEAM terms with a typed, derive-driven
+//! codec.
 //!
-//! The main API consists of a term view and three conversion traits:
+//! Most application code reaches this surface through the `dreamvm-native` SDK
+//! facade. Lower-level DREAM components that cannot depend on the facade use
+//! this crate directly.
 //!
-//! - [`TermRef`] is a read-only, `Copy`, non-`Send` view. Its lifetime belongs
-//!   to the call slot, message, or owned term that keeps the data alive.
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use dreamvm_nif::{Decode, Encode, OwnedTerm};
+//!
+//! /// Sent across the boundary as the map `#{x => _, y => _}`.
+//! #[derive(Encode, Decode)]
+//! struct Point {
+//!     x: i64,
+//!     y: i64,
+//! }
+//!
+//! let term = OwnedTerm::encode(&Point { x: 1, y: 2 });
+//! let back: Point = term.decode()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## From Rust to BEAM and back
+//!
+//! In BEAM, a NIF is a native function callable from Erlang, Elixir, or Gleam
+//! code, and every value on the wire is a *term*: integers, floats, atoms,
+//! binaries, lists, tuples, maps, pids, and references. This crate gives Rust a
+//! typed view of those terms. [`TermRef`] is a borrowed, non-`Send` view whose
+//! lifetime belongs to the call slot, received message, or [`OwnedTerm`] that
+//! keeps the backing storage alive. [`OwnedTerm`] is the detached, thread-safe
+//! form for values that must cross a suspend or a thread boundary.
+//!
+//! Three conversion traits cover the two directions:
+//!
 //! - [`Decode`] produces an owned Rust value from a [`TermRef`].
-//! - [`DecodeRef`] may borrow `&str` or `&[u8]` from the term backing.
-//! - [`Encode`] writes a Rust value to the opaque [`TermBuilder`] sink.
+//! - [`DecodeRef`] borrows `&str` or `&[u8]` from the term backing without
+//!   copying.
+//! - [`Encode`] writes a Rust value through the opaque [`TermBuilder`] sink.
 //!
-//! The default `derive` feature provides `#[derive(Decode, DecodeRef, Encode)]`
-//! for structs and enums.
+//! With the default `derive` feature, `#[derive(Decode, DecodeRef, Encode)]`
+//! generates the codec for structs and enums. A borrow never outlives its
+//! backing: slot-backed data must be decoded or detached before suspension, and
+//! message-backed data stays valid while the received message owns it.
 //!
-//! ## Borrowing
+//! ## Main entry points
 //!
-//! A borrow never outlives its backing. Slot-backed data must be decoded or
-//! detached before suspension. Message-backed data remains valid while the
-//! received message owns it. [`OwnedTerm`] is the owning, thread-safe form for
-//! arbitrary terms that must cross that boundary.
+//! - [`TermRef`]: borrowed, `Copy` view of a term.
+//! - [`OwnedTerm`]: owning, thread-safe term.
+//! - [`Decode`] / [`DecodeRef`] / [`Encode`]: the conversion traits.
+//! - [`Bytes`] / [`ByteList`] / [`IoData`]: owned binary and byte-list codecs.
+//! - [`Resource`]: typed native resource handle.
+//! - [`imports`] (`#[beam_module]`) and [`mod@app_env`] (`#[app_env]`): typed
+//!   calls into BEAM modules and application environment reads.
+//!
+//! ## Related crates
+//!
+//! - `dreamvm-nif-derive`: the proc-macros behind `#[derive(...)]`,
+//!   `#[beam_module]`, and `#[app_env]`.
+//! - `dreamvm-resources`: the [`Resource`] handle and resource-owner runtime.
+//! - `dreamvm-native`: the public SDK facade most applications depend on.
+//!
+//! ## Runtime stance
+//!
+//! The codec is pure apart from term construction, which allocates through the
+//! VM's ambient term arena. Native callbacks and scheduler threads install the
+//! arena; tests initialize safe thread-local storage on first use. This crate
+//! does not depend on the scheduler, process table, or host runtime. The
+//! default `derive` feature pulls in the proc-macros; disable it to keep only
+//! the hand-written scalar codec.
 //!
 //! ## Atom safety
 //!
-//! Decoding never interns atoms from input. Derived map keys and enum tags are
-//! fixed by the Rust type, and input atoms are compared with those names.
+//! Decoding never interns atoms from input. Field names and enum tags are fixed
+//! by the Rust type, and incoming atoms are compared by their existing
+//! identity, so an unknown tag returns a conversion error rather than growing
+//! the atom table.
 //!
 //! ## Binary and container shapes
 //!
@@ -30,8 +84,7 @@
 //! borrowed `&[u8]`; [`ByteList`] makes a byte-integer list explicit in typed
 //! boundary signatures. A derived field containing `Vec<u8>` requires
 //! `#[term(byte_list)]` to make that choice explicit. [`BigInt`] handles
-//! arbitrary-precision integers and [`IoData`]
-//! flattens iodata while decoding.
+//! arbitrary-precision integers and [`IoData`] flattens iodata while decoding.
 
 extern crate self as dreamvm_nif;
 
@@ -707,8 +760,8 @@ impl std::fmt::Display for ConvError {
 impl std::error::Error for ConvError {}
 
 impl From<ConvError> for dreamvm_error::Exception {
-    /// Every decode failure surfaces to Erlang as `error:badarg` -- the same
-    /// contract a C NIF's `enif_get_*` failure produces. Built via
+    /// Every decode failure surfaces to Erlang as `error:badarg`, the same
+    /// contract a C NIF's `enif_get_*` failure produces. It is built via
     /// `badarg_no_interner` so the conversion path needs no atom interner.
     fn from(_e: ConvError) -> Self {
         dreamvm_error::Exception::badarg_no_interner()
@@ -876,9 +929,8 @@ impl_int!(u128, "u128", to_u128, |s| Term::bigint(
 // --- other scalars ---------------------------------------------------------
 
 impl Decode for bool {
-    /// Decodes the atoms `true`/`false` by **string content** -- the
-    /// atom-safety pattern: no atom-table lookup, no interner, unknown atom ->
-    /// `WrongType`.
+    /// Decodes the atoms `true` and `false` by string content. No atom-table
+    /// lookup or interner is touched; any other atom is `WrongType`.
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         let atom = t
@@ -962,8 +1014,8 @@ impl Encode for f32 {
 }
 
 /// An atom decodes to / encodes from the canonical `erly_symbols::Atom`
-/// (`Arc<str>`). Decode **clones** the existing content-addressed atom -- it
-/// does not intern, so it cannot grow the atom table.
+/// (`Arc<str>`). Decode clones the existing content-addressed atom; it does
+/// not intern, so it cannot grow the atom table.
 impl Decode for erly_symbols::Atom {
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
@@ -1274,7 +1326,7 @@ impl Encode for BigInt {
 /// `Vec<T>` <-> a proper Erlang list (`[e0, e1, ...]`). Decode walks the cons
 /// spine iteratively, so deeply nested input cannot overflow the Rust stack;
 /// encode builds the spine. A byte vector is a list of small integers, not a
-/// binary -- decode a binary as [`Bytes`] or `&[u8]`.
+/// binary; decode a binary as [`Bytes`] or `&[u8]`.
 impl<T: Decode> Decode for Vec<T> {
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         let head = t.raw();
@@ -1415,17 +1467,16 @@ fn is_nil_atom(t: &Term) -> bool {
         .unwrap_or(false)
 }
 
-/// `Option<T>` (the BARE-VALUE container impl): `None` <-> the atom `nil`,
-/// `Some(v)` <-> `v`'s own encoding. The `nil` convention matches Elixir --
-/// Elixir's `nil` IS the atom `nil`, so an Elixir `nil` round-trips through
-/// `None`.
+/// `Option<T>` as a bare container: `None` is the atom `nil`, `Some(v)` is
+/// `v`'s own encoding. The `nil` convention matches Elixir, whose `nil` is the
+/// atom `nil`, so an Elixir `nil` round-trips through `None`.
 ///
-/// This is distinct from a derived struct FIELD `Option<T>`, which is the
-/// absent-key field-addition mechanism the derive handles (an absent map key
-/// -> `None`, `None` -> key omitted); that path is intentionally not routed
-/// through this container impl. A `Some` holding
-/// a value that is itself the atom `nil` is the one ambiguous case -- avoid
-/// `Option<Atom>` over an atom that may be `nil`.
+/// This is distinct from a derived struct field of type `Option<T>`, which is
+/// the absent-key mechanism the derive handles (an absent map key decodes to
+/// `None`, and `None` omits the key on encode). That path is not routed through
+/// this container impl. A `Some` holding a value that is itself the atom `nil`
+/// is the one ambiguous case, so avoid `Option<Atom>` over an atom that may be
+/// `nil`.
 impl<T: Decode> Decode for Option<T> {
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
@@ -1495,8 +1546,8 @@ fn walk_map_pairs(
     }
 }
 
-/// `HashMap<K, V>` <-> an Erlang map. Keys are DATA decoded via `Decode` (any
-/// term, not just atoms -- distinct from a struct's atom field names), so a
+/// `HashMap<K, V>` <-> an Erlang map. Keys are decoded via `Decode` (any
+/// term, not just atoms, distinct from a struct's atom field names), so a
 /// map with `{X, Y}`-tuple keys decodes to `HashMap<(A, B), V>`. Encode builds
 /// the map through `map_from_pairs` (canonical sorted order, last value wins).
 impl<K: Decode + Eq + Hash, V: Decode> Decode for HashMap<K, V> {
@@ -1566,15 +1617,14 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 // --- iodata (decode-only) ---------------------------------------------------
 
 /// An `iodata` decode target: a flattened byte buffer accepting a binary, a
-/// charlist, or an arbitrarily nested iolist -- the shape Elixir passes
-/// constantly.
+/// charlist, or an arbitrarily nested iolist.
 ///
-/// `iolist()` per the OTP type spec
-/// (`erts/doc`: `maybe_improper_list(byte() | binary() | iolist(), binary() |
-/// [])`) PERMITS a binary tail: `[<<"a">> | <<"b">>]` is valid iodata. A
-/// non-binary improper tail (e.g. `[1 | 2]`), an integer outside `0..=255`, or
-/// any other element type is rejected as `WrongType { expected: "iodata" }` --
-/// matching the `badarg` a C NIF's `enif_inspect_iolist_as_binary` returns.
+/// The OTP `iolist()` type permits a binary tail, so `[<<"a">> | <<"b">>]` is
+/// valid iodata. A non-binary improper tail (such as `[1 | 2]`), an integer
+/// outside `0..=255`, or any other element type is rejected as
+/// `WrongType { expected: "iodata" }`, matching the `badarg` a C NIF's
+/// `enif_inspect_iolist_as_binary` returns.
+///
 /// This type is decode-only. Use [`Bytes`] when an API requires one binary
 /// rather than general iodata. Use [`IoData::as_slice`], [`AsRef<[u8]>`](AsRef),
 /// or dereferencing to inspect the flattened bytes. [`IoData::into_bytes`]
@@ -1707,7 +1757,7 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
 /// `Resource::from_resource_ref` for the custom-`ErasedResource` caveat).
 ///
 /// The returned handle shares the term's allocation; it is not a copy (the
-/// handle is owned, ref-counted -- which is why this is `Decode`, not
+/// handle is owned and ref-counted, which is why this is `Decode`, not
 /// `DecodeRef`).
 impl<T: ResourceState> Decode for Resource<T> {
     #[inline]

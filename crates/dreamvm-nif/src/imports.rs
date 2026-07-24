@@ -8,7 +8,7 @@
 //!
 //! This module is the runtime the generated code lands on:
 //!
-//! - [`BeamImportRegistration`] -- the compile-time `{M, F, A, inline}` record
+//! - [`BeamImportRegistration`]: the compile-time `{M, F, A, inline}` record
 //!   each import emits as a `static` and submits to an [`inventory`] set, so the
 //!   whole registered import surface is walkable at boot without a global mutex
 //!   or an init call.
@@ -16,7 +16,7 @@
 //!   [`InlineImportHost`] are the execution-specific seams used by generated
 //!   wrappers. Applications pass a public host such as `Node`, `Fiber`, or
 //!   `EnvImportHost`; they do not implement these term-level traits.
-//! - [`NativeImportState`] -- one VM's boot/reload diagnostics and strict-mode
+//! - [`NativeImportState`]: one VM's boot/reload diagnostics and strict-mode
 //!   posture. The link-time registration inventory remains process-wide and
 //!   immutable; mutable validation results never do.
 
@@ -35,7 +35,7 @@ use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
 /// those tuples into a Rust enum; see [`macro@crate::beam_module`].
 #[derive(Debug)]
 pub enum ImportError {
-    /// The target `M:F/A` does not exist -- a stale reload dropped the export,
+    /// The target `M:F/A` does not exist: a stale reload dropped the export,
     /// or it was never exported. Surfaces the BEAM `undef` shape.
     Undef {
         /// Target module.
@@ -136,7 +136,7 @@ impl From<ConvError> for ImportError {
 /// host-side (never from decoded input).
 #[derive(Debug, Clone, Copy)]
 pub struct BeamImportRegistration {
-    /// The target module -- `"Elixir.Skutter.Rules"` or a lowercase Erlang atom.
+    /// The target module: `"Elixir.Skutter.Rules"` or a lowercase Erlang atom.
     pub module: &'static str,
     /// The target function name.
     pub function: &'static str,
@@ -333,7 +333,7 @@ fn frame_arity_matches(term: &Term, expected: u32) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Whether an import's target `M:F/A` is currently satisfiable, as reported by
-/// the caller's export oracle (the code server, above this layer).
+/// the caller's export oracle (the code server).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportTargetStatus {
     /// The module is loaded and exports `F/A`. The import is satisfied.
@@ -342,7 +342,7 @@ pub enum ImportTargetStatus {
     /// This fails boot and identifies a target removed by a later reload.
     MissingExport,
     /// The module is not loaded yet. Not an error at boot (OTP validates lazily
-    /// at first load) -- warn and re-check when the module lands.
+    /// at first load); warn and re-check when the module lands.
     ModuleNotLoaded,
 }
 
@@ -518,8 +518,8 @@ impl Default for NativeImportState {
 }
 
 impl ImportBootReport {
-    /// Whether boot should FAIL: there is at least one target in a LOADED module
-    /// that is missing (`06-imports.md` boot check).
+    /// Whether boot should fail: at least one target in a loaded module is
+    /// missing.
     pub fn should_fail_boot(&self) -> bool {
         !self.missing.is_empty()
     }

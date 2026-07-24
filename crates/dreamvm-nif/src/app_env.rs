@@ -5,10 +5,10 @@
 //! value, so a successful `application:set_env/3,4` is visible immediately.
 //! Values are decoded through the ordinary DREAM codec.
 //!
-//! The generated registration records also let the boot layer report accessors
-//! whose application is not loaded or whose key is not set. An unset key is a
-//! normal OTP result; the accessor returns [`AppEnvError::Undefined`] and lets
-//! the application choose whether to provide a default or stop.
+//! The generated registration records also let boot validation report
+//! accessors whose application is not loaded or whose key is not set. An unset
+//! key is a normal OTP result; the accessor returns [`AppEnvError::Undefined`]
+//! and lets the application choose whether to provide a default or stop.
 //! Runtime lookup failures remain distinct as [`AppEnvError::Lookup`].
 
 use crate::__private::Term;
@@ -89,7 +89,7 @@ pub struct AppEnvRegistration {
     pub app: &'static str,
     /// The environment key (a lowercase Erlang atom).
     pub key: &'static str,
-    /// The Rust type the accessor decodes into -- for `native_info` display.
+    /// The Rust type the accessor decodes into, for `native_info` display.
     pub type_name: &'static str,
 }
 
@@ -158,7 +158,7 @@ pub fn decode_lookup_result<T: crate::Decode>(
 // ---------------------------------------------------------------------------
 
 /// Whether a registered key is currently satisfiable, as reported by the
-/// caller's env oracle (the application controller, above this layer).
+/// caller's env oracle (the application controller).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEnvKeyStatus {
     /// The application is loaded and the key is set.
@@ -188,11 +188,10 @@ pub struct AppEnvBootReport {
 /// Validate every registered accessor against `oracle` at boot.
 ///
 /// `oracle(app, key)` reports the key's current status; the caller (which owns
-/// the application controller) supplies it so this layer needs no upward
-/// dependency -- the same abstract-oracle shape as
-/// [`crate::imports::NativeImportState::validate_registered_imports`], and for
-/// the same reason: the codec layer must not depend upward on the code or
-/// application controller.
+/// the application controller) supplies it so this crate needs no dependency on
+/// the controller. This mirrors
+/// [`crate::imports::NativeImportState::validate_registered_imports`] for the
+/// same reason.
 pub fn validate_registered_app_env(
     oracle: impl Fn(&str, &str) -> AppEnvKeyStatus,
 ) -> AppEnvBootReport {
