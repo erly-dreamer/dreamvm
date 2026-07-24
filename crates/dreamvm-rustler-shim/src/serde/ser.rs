@@ -228,7 +228,7 @@ impl<'a> ser::Serializer for Serializer<'a> {
     }
 
     #[inline]
-    /// Serializes sequences as a Elixir lists.
+    /// Serializes sequences as an Elixir list.
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
         Ok(SequenceSerializer::new(self, len, None))
     }

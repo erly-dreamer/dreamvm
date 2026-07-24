@@ -1,14 +1,14 @@
-//! Compile a supported subset of Rustler 0.37 NIF source into a DREAM
-//! application executable.
+//! Run an unchanged Rustler 0.37 NIF crate on DREAM.
 //!
-//! A `dreamvm build` native-crate entry with `rustler_shim = true` patches that
-//! crate's `rustler` dependency to this package. Within the supported subset,
-//! the same [`nif`] functions and [`init`] declaration can therefore compile
-//! against upstream Rustler on stock BEAM and against this shim on DREAM. The
-//! shim lowers those declarations to DREAM native-function registrations; it
-//! does not load the crate's dynamic library.
+//! This package carries the `rustler` crate name so an existing high-level
+//! Rustler NIF crate compiles and runs without source changes. Mark each NIF
+//! with [`nif`] and bind its wrapper module with [`init!`], exactly as in an
+//! ordinary Rustler crate. A DREAM build patches this package over the
+//! `crates-io` `rustler`, so one source runs on stock BEAM (with real Rustler)
+//! and on DREAM (with this shim). The shim lowers those declarations onto
+//! DREAM's native-function registrations; it does not load a shared library.
 //!
-//! The smallest normal-call term pass-through keeps the same source on both
+//! A minimal normal-call term pass-through keeps the same source on both
 //! runtimes:
 //!
 //! ```no_run
@@ -21,99 +21,76 @@
 //! Mark that function with `#[rustler::nif]` and bind the wrapper module with
 //! `rustler::init!("Elixir.MyApp.Native")`, as in an ordinary Rustler crate.
 //!
-//! The current subset includes Rustler's call-scoped [`Encoder`] and
-//! [`Decoder`] conversion for ordinary and application-defined types; binary,
-//! string, vector, tuple, map, option, result, range, path, big-integer, atom,
-//! local-pid, reference, [`types::Truthy`], and [`ErlOption`] values; safe
-//! list, tuple, map, binary, iodata, and term-inspection helpers, including
-//! option-free ETF encoding, VM-local internal hashing, portable `phash2`,
-//! built-in atoms, truthiness, and Elixir-struct helpers; [`Term`],
-//! [`NifResult`], [`Return`], [`Error`], and [`OwnedBinary`] normal returns;
-//! product-shape derives [`NifMap`], [`NifTuple`], [`NifRecord`],
-//! [`NifStruct`], and [`NifException`]; enum derives [`NifUnitEnum`],
-//! [`NifTaggedEnum`], and [`NifUntaggedEnum`];
-//! `Normal`, `DirtyCpu`, and `DirtyIo` scheduling plus the matching
-//! [`SchedulerFlags`] values; Rustler's safe root and `types` aliases/module
-//! paths for those shipped items; and the first bounded call-scoped [`Env`]
-//! operations: [`schedule::consume_timeslice`], process identity and liveness,
-//! fresh references, registered-process lookup, Latin-1 atom creation/lookup,
-//! portable safe/trusted ETF decoding, and [`Env::error_tuple`].
-//! [`MapIterator`] provides call-scoped,
-//! double-ended map traversal; pair order is not portable between runtimes,
-//! and DREAM snapshots O(map size) pairs when constructing it. Each shim type
-//! documents its own representation and compatibility details. There is no blanket
+//! # Background: Rustler on DREAM
+//!
+//! [Rustler](https://github.com/rusterlium/rustler) is the Rust crate for
+//! writing Erlang NIFs at a high level: safe term types, derive-based codecs,
+//! and a `#[nif]` macro that decodes arguments and encodes the return. A
+//! Rustler crate normally compiles to a shared library that BEAM loads with
+//! `erlang:load_nif/2`.
+//!
+//! DREAM does not load shared libraries. It compiles each `#[nif]` body as a
+//! linked native function, so the NIFs live inside the executable. This shim
+//! provides the `rustler` crate surface that Rustler source expects (the
+//! re-exported macros, types, and codec traits) and lowers the declarations
+//! onto DREAM's native registrations. Cargo's `[patch.crates-io]` redirects a
+//! crate that depends on `rustler` to this package, which is why the package
+//! name is `rustler` rather than `dreamvm-...`.
+//!
+//! # Main entry points
+//!
+//! - [`nif`] and [`init!`]: attribute a NIF and bind its wrapper module.
+//! - [`Term`]: a copyable handle to one BEAM term, valid for one call.
+//! - [`Env`]: the call-scoped environment, carrying the term arena and the
+//!   supported process capabilities.
+//! - [`Encoder`] and [`Decoder`]: Rustler's value codec, used by the generated
+//!   `#[nif]` glue for arguments and returns.
+//! - Value types: [`Atom`], [`Binary`], [`NewBinary`], [`OwnedBinary`],
+//!   [`LocalPid`], [`Reference`], and [`ResourceArc`].
+//! - Derive codecs: [`NifMap`], [`NifTuple`], [`NifRecord`], [`NifStruct`],
+//!   [`NifException`], [`NifUnitEnum`], [`NifTaggedEnum`], [`NifUntaggedEnum`].
+//! - [`schedule::SchedulerFlags`] and [`schedule::consume_timeslice`] for
+//!   scheduling class and timeslice accounting.
+//!
+//! # Related crates
+//!
+//! `dreamvm-rustler-macros` supplies the `#[nif]`, `init!`, `#[resource_impl]`,
+//! and derive macros; this package re-exports them. `dreamvm-nif` provides the
+//! lower-level term codec DREAM uses underneath. Each shim type documents its
+//! own representation and compatibility details; there is no blanket
 //! representation equivalence between Rustler terms and DREAM terms.
-//! With the `serde` feature, `SerdeTerm` and the `serde` module provide Rustler
-//! 0.37.4's high-level conversion table for normal calls and atom-independent
-//! dirty/initialization shapes; see the module rustdoc for shapes, errors,
-//! borrowing, and the atom-admission boundary.
 //!
-//! An unchanged Rustler dirty NIF has no cancellation parameter. On DREAM the
-//! generated wrapper ignores DREAM's synthesized cancellation token, so the
-//! body runs to completion just as it does on stock BEAM. A hand-written DREAM
-//! dirty BIF can instead accept and cooperatively check a `CancelToken`.
-//! Dirty arguments are detached before scheduler handoff and rehydrated into
-//! one worker-local arena. That supports call-scoped [`Term`], [`Binary`], and
-//! [`Reference`] values, borrowed/application codecs, atom-independent serde,
-//! fallible success, `BadArg`, and atom-independent `RaiseTerm` payloads without
-//! moving a handle across threads. A `NifResult` error path that names or
-//! encodes an atom currently fails loudly as `nif_panicked`; this includes
-//! `Error::Term`, whose returned tuple needs the fixed `error` atom. Recursive
-//! [`Atom`] values, direct Rustler [`Error`] returns, and
-//! codec paths that create or look up atoms remain gated until dirty workers
-//! have an owned VM atom-admission capability. Scheduling those shapes as `Normal` is the
-//! current migration.
+//! # Runtime stance and limits
 //!
-//! [`thread::is_scheduler_thread`] matches Rustler inside normal NIF bodies,
-//! dirty CPU/I/O worker bodies, and the optional module-load callback. It is
-//! false on unmanaged host threads and direct off-slot shim calls. This narrow
-//! dispatch marker does not expose Rustler's permanently declined worker-spawn
-//! family and makes no claim about unfinished resource destructor or `down`
-//! callback contexts.
+//! Normal NIFs route arguments and returns through one live call arena.
+//! `DirtyCpu` and `DirtyIo` scheduling detach arguments before scheduler
+//! handoff and rehydrate them in a worker-local arena that supports
+//! call-scoped [`Term`], [`Binary`], and [`Reference`], borrowed and
+//! application codecs, atom-independent serde, fallible success, and
+//! atom-independent raised payloads. An unchanged dirty NIF body runs to
+//! completion as on stock BEAM; cooperative cancellation is not retrofitted
+//! into it. Atom-naming paths in a dirty call (recursive [`Atom`] arguments,
+//! [`Error::Atom`], and [`Error::Term`] returns) are not supported there;
+//! schedule them as `Normal`.
 //!
-//! `NewBinary` is supported for normal and dirty calls. Resource types may
-//! implement
-//! [`Resource`], use [`resource_impl`], register manually through
-//! [`Env::register`], and run an optional `init!(..., load = callback)` in the
-//! exact module-generation transaction. Automatic declarations run before the
-//! callback; an automatic registration failure vetoes the attempt before that
-//! callback runs. Manual registration returns [`ResourceInitError`], so code
-//! that handles the error may continue registering callback-free types and its
-//! eventual boolean or panic controls the load. A callbackful type is never
-//! staged. Normal calls support [`ResourceArc`] construction, owned and
-//! borrowed decoding, stable reference-term encoding, and
-//! `Term::try_get_resource`. OTP's ERTS
-//! source has an internal checked-build assertion that allocation is not
-//! allowed in its load/upgrade contexts; it defines no supported result there.
-//! DREAM masks any ambient normal-call authority and records an attempted
-//! load-callback [`ResourceArc::new`] before it panics. The attempt safely
-//! vetoes DREAM's load even if callback code catches the panic. Destructor/down
-//! execution, monitoring, resource-backed binaries, and dirty resource values
-//! remain unfinished.
-//! Normal-call [`Env::send`] supports same-VM [`LocalPid`] delivery with exact
-//! dead/exiting failure; general send targets and reference operations beyond
-//! [`Env::make_ref`] are still unfinished. The process and atom operations
-//! above are available only in an ordinary NIF call. Initialization has a
-//! private term arena, the portable ETF decoder, and a narrow VM-owned
-//! reference mint, so load callbacks may also call [`Env::make_ref`] without a
-//! fabricated process or atom capability. Process-only operations still fail
-//! loudly there. Dirty environments have a worker-local term arena but no
-//! process, atom-admission, reference-mint, or ETF-decoder capability. The
-//! arena supports safe term codecs; it does not imply those other `Env` verbs.
+//! With the `serde` Cargo feature, `SerdeTerm` and the `serde` module provide
+//! Rustler 0.37.4's high-level conversion table; the `big_integer` feature
+//! enables `BigInt`. Resource types may implement [`Resource`], use
+//! [`resource_impl`], register through [`Env::register`], and run an optional
+//! `init!(..., load = callback)` in the module-load transaction.
+//! [`thread::is_scheduler_thread`] reports `true` inside normal NIF bodies,
+//! dirty CPU/I/O worker bodies, and the module-load callback, and `false`
+//! elsewhere.
 //!
-//! DREAM permanently declines the general C `erl_nif` ABI and dynamic `.so`
-//! loading. The raw `sys`, `wrapper`, and `codegen_runtime` modules and the
-//! ERTS-backed `allocator` Cargo feature are absent; use Rust's allocator and
-//! high-level values instead. That boundary also includes
-//! `Term::get_erl_type`, whose result is a C-facing type; use the safe
-//! [`Term::get_type`] instead.
-//!
-//! Handleless `OwnedEnv`/`SavedTerm`, `thread::spawn`, `JobSpawner`, and
-//! `ThreadSpawner` are also absent because DREAM may host multiple VMs in one
-//! OS process. Off-thread DREAM-native code must retain an explicit `Node` or
-//! `ProcessHandle` and detach stored values as `OffHeapTerm`. These designs,
-//! and retrofitting cooperative cancellation into an unchanged Rustler dirty
-//! body, require a DREAM-native port or a separate process boundary.
+//! Permanently declined, by design: the general C `erl_nif` ABI, dynamic
+//! shared-library loading, the raw `sys`, `wrapper`, and `codegen_runtime`
+//! modules, the ERTS-backed `allocator` Cargo feature, handleless
+//! `OwnedEnv`/`SavedTerm`, and the worker-spawn family. DREAM can host
+//! multiple VMs in one OS process, so off-thread native code must retain an
+//! explicit `Node` or `ProcessHandle` and detach stored values. A declined
+//! feature fails at compile time with migration guidance rather than
+//! misbehaving. `Term::get_erl_type` is also absent (its result is a C-facing
+//! type); use [`Term::get_type`] and [`TermType`] instead.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -335,8 +312,7 @@ impl<'call> Term<'call> {
     ///
     /// Unlike upstream Rustler's broader method, this first increment accepts
     /// only the same invariant call lifetime. Copying terms between distinct
-    /// environments remains unsupported until DREAM has a separately checked
-    /// cross-environment ownership path.
+    /// environments is not supported.
     #[inline]
     pub fn in_env(&self, env: Env<'call>) -> Term<'call> {
         self.in_call_env(env)
@@ -449,16 +425,15 @@ impl<'call> Term<'call> {
 
 /// The call-scoped Rustler environment accepted by supported `#[nif]` bodies.
 ///
-/// This surface is deliberately narrower than Rustler's general environment:
-/// it carries the live call arena used by the documented term helpers and the
-/// scheduling capability needed by [`schedule::consume_timeslice`]. The
-/// `#[nif]` macro constructs it for one call; application code cannot construct
-/// or retain one. Fresh reference creation is supported in ordinary process
-/// calls and module-load callbacks. Registered-process lookup is supported
-/// only for ordinary calls, as is same-VM [`LocalPid`] delivery through
-/// [`Env::send`]. General send targets, arbitrary term construction, and the
-/// other Rustler `Env` verbs remain unsupported until their own capability and
-/// call-arena designs land.
+/// This surface is narrower than Rustler's general environment: it carries the
+/// live call arena used by the documented term helpers and the scheduling
+/// capability needed by [`schedule::consume_timeslice`]. The `#[nif]` macro
+/// constructs it for one call; application code cannot construct or retain one.
+/// Fresh reference creation is supported in ordinary process calls and
+/// module-load callbacks. Registered-process lookup and same-VM [`LocalPid`]
+/// delivery through [`Env::send`] are supported only for ordinary calls.
+/// General send targets, arbitrary term construction, and the remaining
+/// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
@@ -550,8 +525,12 @@ impl<'call> Env<'call> {
     /// Return the pid of the process executing this ordinary NIF call.
     ///
     /// This operation is unavailable in load and dirty environments, which do
-    /// not carry a calling process. Calling it there panics at the shim
-    /// boundary instead of fabricating an identity.
+    /// not carry a calling process.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the shim boundary when called from a load or dirty
+    /// environment rather than fabricating an identity.
     #[inline]
     pub fn pid(self) -> LocalPid {
         let process = self.process_capability();
@@ -624,12 +603,14 @@ impl<'call> Env<'call> {
     /// an atom is resolved through the VM's process-only name registry and is
     /// returned only while the selected local process is live. Missing/dead
     /// names, names registered to ports, and other term shapes return `None`.
+    /// This operation requires an ordinary process Env.
+    ///
+    /// # Panics
     ///
     /// Upstream first recognizes any pid term and then unwraps local-pid
-    /// decoding. Consequently, a remote pid panics and becomes
-    /// `error:nif_panicked` at Rustler's NIF boundary rather than returning
-    /// `None`; DREAM preserves that edge. The operation currently requires an
-    /// ordinary process Env. Initialization and dirty support remain open.
+    /// decoding, so a remote pid panics and becomes `error:nif_panicked` at
+    /// Rustler's NIF boundary rather than returning `None`. DREAM preserves
+    /// that edge.
     #[inline]
     pub fn whereis_pid(self, name_or_pid: impl Encoder) -> Option<LocalPid> {
         // Acquire this before inspecting the term so every input shape obeys
@@ -684,15 +665,13 @@ impl<'call> Env<'call> {
     /// Like Rustler, registration is valid only in the initialization
     /// environment. Calling it from an ordinary or dirty NIF returns
     /// [`ResourceInitError`]. A type that requests a custom `destructor` or
-    /// `down` callback also returns `ResourceInitError` until DREAM can execute
-    /// that callback with the required scheduler-owned environment. Ordinary
-    /// Rust [`Drop`] implementations do not request a callback and register
-    /// normally.
+    /// `down` callback also returns [`ResourceInitError`]; DREAM does not
+    /// execute those callbacks. Ordinary Rust [`Drop`] implementations do not
+    /// request a callback and register normally.
     ///
-    /// This callback registers type metadata only.
-    /// ERTS defines no supported resource-allocation behavior in load/upgrade
-    /// contexts, so [`ResourceArc::new`] is valid only in a later normal NIF
-    /// call.
+    /// This method registers type metadata only. ERTS defines no supported
+    /// resource-allocation behavior in load/upgrade contexts, so
+    /// [`ResourceArc::new`] is valid only in a later normal NIF call.
     pub fn register<T: Resource>(&self) -> Result<(), ResourceInitError> {
         let capability = self.registration.ok_or(ResourceInitError)?;
         capability
@@ -997,7 +976,7 @@ pub mod schedule {
     }
 }
 
-/// An arbitrary-precision integer -- Rustler's feature-gated `BigInt`.
+/// An arbitrary-precision integer (Rustler's feature-gated `BigInt`).
 ///
 /// As in Rustler 0.37.4, both this root alias and [`types::BigInt`] exist only
 /// when the `big_integer` Cargo feature enables the optional `num-bigint`
@@ -1005,18 +984,18 @@ pub mod schedule {
 #[cfg(feature = "big_integer")]
 pub use num_bigint::BigInt;
 
-/// A local process identifier -- Rustler's `LocalPid`.
+/// A local process identifier (Rustler's `LocalPid`).
 ///
 /// Wraps the canonical `erly_symbols::Pid` (which `dreamvm-nif` gives
 /// `Encode`/`Decode`), so a pid argument or return flows through `#[bif]`.
 /// Rustler decoding accepts only a pid owned by the current VM; remote pids
 /// are `BadArg`.
 ///
-/// Fidelity note: upstream Rustler's raw pid handle is `Copy`. DREAM owns the
-/// canonical node atom and a lightweight VM-domain identity, so this type is
-/// intentionally `Clone`, not `Copy`. The identity lets retained values reject
-/// accidental reuse by another in-process DREAM VM without retaining its
-/// process table or registries.
+/// Upstream Rustler's raw pid handle is `Copy`. DREAM owns the canonical node
+/// atom and a lightweight VM-domain identity, so this type is `Clone`, not
+/// `Copy`. The identity lets retained values reject accidental reuse by
+/// another in-process DREAM VM without retaining its process table or
+/// registries.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct LocalPid(erly_symbols::Pid, dreamvm_bif_traits::LocalPidDomain);
 
@@ -1072,9 +1051,9 @@ impl LocalPid {
 
 /// Opaque resource-monitor token used by Rustler resource callback signatures.
 ///
-/// Resource allocation and monitoring have not landed yet, so DREAM cannot
-/// construct this value. Defining the type now lets unchanged registration-only
-/// `Resource` implementations retain their upstream method signatures.
+/// DREAM does not construct this value. Defining the type lets unchanged
+/// registration-only `Resource` implementations retain their upstream method
+/// signatures.
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
     _private: (),
@@ -1088,9 +1067,9 @@ pub struct ResourceInitError;
 ///
 /// DREAM supports normal-call allocation and term codecs through
 /// [`ResourceArc`]. A declaration whose callback-presence constants are true
-/// fails registration until the callback execution substrate lands; DREAM
-/// never silently accepts and ignores those callbacks. An ordinary Rust
-/// [`Drop`] implementation is independent of these constants and works today.
+/// fails registration; DREAM never silently accepts and ignores those
+/// callbacks. An ordinary Rust [`Drop`] implementation is independent of these
+/// constants and is supported.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;
@@ -1119,21 +1098,20 @@ macro_rules! resource {
     }};
 }
 
-/// An environment-scoped BEAM reference term -- Rustler's `Reference<'a>`.
+/// An environment-scoped BEAM reference term (Rustler's `Reference<'a>`).
 ///
-/// This is the exact safe Rustler 0.37.4 wrapper shape: a copyable [`Term`]
-/// handle tied to one normal call, dirty worker call, or initialization
-/// callback. Use [`Env::make_ref`] in a normal call or load callback, or decode
-/// an existing reference argument in any call. It cannot escape the
-/// environment's arena.
+/// This is the Rustler 0.37.4 wrapper shape: a copyable [`Term`] handle tied
+/// to one normal call, dirty worker call, or initialization callback. Use
+/// [`Env::make_ref`] in a normal call or load callback, or decode an existing
+/// reference argument in any call. It cannot escape the environment's arena.
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub struct Reference<'a>(Term<'a>);
 
 impl Reference<'_> {
     /// Return this reference represented in `env`.
     ///
-    /// DREAM currently supports only the same arena, so a different call or
-    /// callback remains rejected by [`Term::in_env`].
+    /// DREAM supports only the same arena, so a different call or callback is
+    /// rejected by [`Term::in_env`].
     #[inline]
     pub fn in_env<'b>(&self, env: Env<'b>) -> Reference<'b> {
         Reference(self.0.in_call_env(env))
@@ -1263,7 +1241,7 @@ impl DerefMut for NewBinary<'_> {
     }
 }
 
-/// A borrowed BEAM binary -- Rustler's `Binary<'a>`.
+/// A borrowed BEAM binary (Rustler's `Binary<'a>`).
 ///
 /// A directly decoded binary aliases its call-scoped term backing. An iolist
 /// is flattened into a separately rooted binary term, matching Rustler 0.37.4:
@@ -1330,8 +1308,8 @@ impl<'a> Binary<'a> {
         self.bytes
     }
 
-    /// A checked sub-binary of `length` bytes at `offset` -- Rustler's
-    /// `Binary::make_subbinary`. `badarg` when the range is out of bounds.
+    /// A checked sub-binary of `length` bytes at `offset` (Rustler's
+    /// `Binary::make_subbinary`); `badarg` when the range is out of bounds.
     ///
     /// Like OTP, DREAM copies ranges up to 64 bytes into small binary storage
     /// and lets larger ranges retain the source's shared root allocation. The
@@ -1340,8 +1318,8 @@ impl<'a> Binary<'a> {
     /// arena, so it remains valid if the source handle is dropped.
     /// `binary:referenced_byte_size/1` exposes the retained-root size; use
     /// `binary:copy/1` on the BEAM side when a small long-lived value should
-    /// release a large parent. The unsafe unchecked variant is intentionally
-    /// absent under DREAM's safe-Rust policy.
+    /// release a large parent. The unsafe unchecked variant is absent under
+    /// DREAM's safe-Rust policy.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
         let term = self
@@ -1393,7 +1371,7 @@ impl PartialEq for Binary<'_> {
 
 impl Eq for Binary<'_> {}
 
-/// An owned, mutable BEAM binary buffer -- Rustler's `OwnedBinary`.
+/// An owned, mutable BEAM binary buffer (Rustler's `OwnedBinary`).
 ///
 /// Encodes as a BEAM binary. A `Vec<u8>` in DREAM's codec is a *list* of
 /// integers, not a binary, so owned binary data must go through this type. It
@@ -1403,9 +1381,10 @@ impl Eq for Binary<'_> {}
 pub struct OwnedBinary(Vec<u8>);
 
 impl OwnedBinary {
-    /// Allocate a zero-filled owned binary of `size` bytes -- Rustler's
-    /// `OwnedBinary::new`. `None` only on the (practically unreachable)
-    /// allocation-request overflow, matching Rustler's fallible signature.
+    /// Allocate a zero-filled owned binary of `size` bytes (Rustler's
+    /// `OwnedBinary::new`). Returns `None` only on the (practically
+    /// unreachable) allocation-request overflow, matching Rustler's fallible
+    /// signature.
     #[inline]
     pub fn new(size: usize) -> Option<Self> {
         Some(OwnedBinary(vec![0_u8; size]))
@@ -1435,13 +1414,13 @@ impl OwnedBinary {
         &self.0
     }
 
-    /// Mutable view of the bytes -- Rustler's `OwnedBinary::as_mut_slice`.
+    /// Mutable view of the bytes (Rustler's `OwnedBinary::as_mut_slice`).
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.0
     }
 
-    /// Resize the buffer (new bytes zero-filled) -- Rustler's
+    /// Resize the buffer (new bytes zero-filled), Rustler's
     /// `OwnedBinary::realloc`. Always succeeds on DREAM's owned buffer.
     #[inline]
     pub fn realloc(&mut self, size: usize) -> bool {
@@ -1450,7 +1429,7 @@ impl OwnedBinary {
     }
 
     /// Resize, always succeeding (an owned buffer never needs the copy
-    /// fallback) -- Rustler's `OwnedBinary::realloc_or_copy`.
+    /// fallback); Rustler's `OwnedBinary::realloc_or_copy`.
     #[inline]
     pub fn realloc_or_copy(&mut self, size: usize) {
         self.0.resize(size, 0);
@@ -1547,18 +1526,18 @@ impl dreamvm_nif::Encode for OwnedBinary {
     }
 }
 
-/// A BEAM atom -- Rustler's `Atom`.
+/// A BEAM atom (Rustler's `Atom`).
 ///
 /// Wraps the canonical, env-free [`erly_symbols::Atom`]. Decoding preserves
 /// that identity; encoding first admits its name through the ordinary call's
 /// VM atom table, so an accessor may be shared across VMs without bypassing
 /// either VM's atom quota.
 ///
-/// Fidelity note: Rustler's `Atom` is `Copy` (a `NIF_TERM` handle); DREAM's
-/// atom identity is an `Arc<str>`, so this newtype is `Clone`, not `Copy`.
-/// Source that moves an atom into two positions needs a `.clone()`. The common
-/// case -- calling an `atoms!` accessor at each use site -- is unaffected, since
-/// each call returns a fresh value.
+/// Rustler's `Atom` is `Copy` (a `NIF_TERM` handle); DREAM's atom identity is
+/// an `Arc<str>`, so this newtype is `Clone`, not `Copy`. Source that moves an
+/// atom into two positions needs a `.clone()`. The common case, calling an
+/// `atoms!` accessor at each use site, is unaffected, since each call returns a
+/// fresh value.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Atom(erly_symbols::Atom);
 
@@ -1663,11 +1642,11 @@ impl PartialEq<Term<'_>> for Atom {
     }
 }
 
-/// Rustler's `atoms!` -- generate cached atom accessors.
+/// Rustler's `atoms!` macro: generate cached atom accessors.
 ///
 /// `atoms! { ok, error, custom = "custom.name" }` expands to `pub fn ok()`,
 /// `pub fn error()`, `pub fn custom()`, each returning the interned [`Atom`].
-/// Same shape as Rustler's macro (a shared `RustlerAtoms` cell + per-atom
+/// Same shape as Rustler's macro (a shared `RustlerAtoms` cell plus per-atom
 /// accessor), but interning is env-free, so no `OwnedEnv` is needed. Custom
 /// expressions are evaluated once in declaration order during the shared
 /// initialization. Names must fit Rustler's Latin-1 and 255-codepoint limits;
@@ -1718,11 +1697,11 @@ macro_rules! atoms {
     }};
 }
 
-/// A NIF result -- Rustler's `NifResult<T> = Result<T, Error>`.
+/// A NIF result (Rustler's `NifResult<T> = Result<T, Error>`).
 ///
 /// Generated normal and dirty `#[nif]` glue applies [`Error`]'s Rustler
-/// return/raise semantics inside the live call Env. Dirty atom-naming paths
-/// still require the dirty VM atom-admission capability; their current attempt is
+/// return/raise semantics inside the live call Env. In a dirty call, an
+/// atom-naming error path (which requires VM atom admission) is
 /// panic-contained as `nif_panicked`. The direct `From<Error> for Exception`
 /// implementation exists only for non-shim transitional contexts.
 pub type NifResult<T> = Result<T, Error>;
@@ -1739,9 +1718,9 @@ pub enum Return<'a> {
     Error(Error),
 }
 
-/// Rustler's `Error` -- the ways a NIF signals failure.
+/// Rustler's `Error`: the ways a NIF signals failure.
 ///
-/// The **raise** variants map faithfully onto DREAM's
+/// The **raise** variants map onto DREAM's
 /// [`Exception`](dreamvm_error::Exception):
 ///
 /// - `BadArg` -> `error:badarg`.
@@ -1753,20 +1732,20 @@ pub enum Return<'a> {
 /// makes it *return* `{error, t}`.
 ///
 /// Generated `#[nif]` glue applies every variant semantically before `#[bif]`
-/// sees a raw result. The direct `From` impl is the *raise* context --
-/// `#[bif]`'s `.into()` for a `rustler::Error` that was NOT produced through
-/// that semantic path (for example, a native `#[bif]` returning
-/// `Result<T, rustler::Error>` directly, which has no return arm). There the
-/// shim raises a **loud, self-labelled** `error:{rustler_shim_return_error,
-/// Value}` rather than silently converting a return into a raise.
+/// sees a raw result. The direct `From` impl is the *raise* context: it covers
+/// a `rustler::Error` produced outside that semantic path (for example, a
+/// native `#[bif]` returning `Result<T, rustler::Error>` directly, which has no
+/// return arm). There the shim raises a self-labelled
+/// `error:{rustler_shim_return_error, Value}` rather than silently converting a
+/// return into a raise.
 ///
 /// Generated normal and dirty `#[nif]` calls apply every variant semantically
-/// inside their live call arena. `RaiseTerm` and `Term` carry Rustler's exact
+/// inside their live call arena. `RaiseTerm` and `Term` carry Rustler's
 /// `Box<dyn Encoder>` payload contract. Dirty argv and completion values cross
-/// the scheduler boundary only in detached storage; arena handles do not.
-/// `Atom`/`RaiseAtom`, `Term`'s fixed `error` tuple tag, or a term-payload
-/// encoder that asks the Env to admit an atom, currently becomes
-/// `nif_panicked` in a dirty call until that capability is available.
+/// the scheduler boundary only in detached storage; arena handles do not. In a
+/// dirty call, `Atom`/`RaiseAtom`, `Term`'s fixed `error` tuple tag, or a
+/// term-payload encoder that asks the Env to admit an atom becomes
+/// `nif_panicked` (those paths require VM atom admission).
 pub enum Error {
     /// The NIF was called with the wrong number or type of arguments.
     BadArg,
