@@ -1,3 +1,16 @@
+//! A supervised Rust worker in a native-only DREAM VM.
+//!
+//! Adds a transient `Child::process` (an `async_task` body) to a running
+//! Rust-authored supervisor, lets the first instance fail, and reaches the
+//! restarted replacement through the same registered name. Then terminates the
+//! child and deletes its retained spec. Configures `RestartType`,
+//! `Shutdown::Timeout`, and supervisor `intensity`; calls resolve the
+//! registered name to the replacement pid without caller-side churn.
+//!
+//! See `README.md` for the runnable story and
+//! `docs/rust-interop/11-coming-from-rust.md` for the process APIs and
+//! feature sets.
+
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
