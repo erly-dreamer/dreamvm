@@ -1,3 +1,16 @@
+//! One job through DREAM's three receive-loop process homes.
+//!
+//! Runs the same typed `JobProtocol` through a thread process (a transient
+//! supervised child that fails and is restarted), an async process that
+//! awaits the worker, and a linked fiber whose straight-line `recv` traps the
+//! worker's exit as a typed delivery. Sets `thread_ceiling(1)` to show
+//! immediate admission rejection (`SpawnError::ThreadPoolSaturated`) and
+//! exercises the native gen-call envelope from a fiber.
+//!
+//! See `README.md` for the runnable story and
+//! `docs/rust-interop/05-lifecycle.md` for links, exit reasons, init
+//! timeouts, and supervision.
+
 use std::sync::mpsc;
 use std::time::Duration;
 
