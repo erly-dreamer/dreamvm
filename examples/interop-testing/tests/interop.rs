@@ -1,3 +1,17 @@
+//! Erlang-and-Rust interop tests sharing one DREAM VM.
+//!
+//! Each test picks the cheapest harness for what it checks.
+//! `LiveVm::with_otp` compiles and loads the small `checkout_guard.erl` in
+//! memory, then drives the typed Rust `RiskEngine` service (`src/lib.rs`)
+//! through a real `gen_server:call`. The committed-`factorial.beam` test
+//! loads a checked fixture into a plain `Vm` and replays results captured
+//! from OTP against `fixtures/factorial-oracle.toml`, so reference bytes are
+//! not produced by the VM under test. A third test strips every OTP
+//! discovery path and asserts `TestVmError::NoOtpRoot`.
+//!
+//! See `README.md` (`LiveVm` versus `Vm`) and
+//! `docs/rust-interop/09-acceptance.md`.
+
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
