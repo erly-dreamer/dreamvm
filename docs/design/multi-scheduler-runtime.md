@@ -1,5 +1,16 @@
 # Multi-scheduler runtime
 
+Status: describes the implemented runtime and is current except for the first
+bullet under "Current limits and follow-ups," which is stale. That bullet
+claims the CLI and embedded distribution loops still need the migration-stable
+inbound path, the serialized peer-pool drive, and two-worker live-node
+conformance coverage. ADR 0014 (amended 2026-07-16) records that the
+multi-worker named-distribution integration has shipped, the node scope
+records the primary-owns-peer-pool and siblings-publish design, and this
+page's own body records two-worker live-node coverage. Treat that one bullet
+as superseded, not as a current limit; it is retained pending a content
+update rather than rewritten here.
+
 DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns its
 run queues and process table; all schedulers in one VM share the VM environment.
 Tokio remains a separate executor for asynchronous I/O and other work that must
