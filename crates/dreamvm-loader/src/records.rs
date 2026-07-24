@@ -3,9 +3,9 @@
 //! # What this is
 //!
 //! OTP 29 stores each module's native-record *definitions* in a dedicated
-//! `"Recs"` beam chunk (`lib/compiler/src/beam_asm.erl` `build_record_chunk`).
-//! The chunk header is three big-endian `u32`s -- a version word, the record
-//! count, and the total field count -- followed by one *beam-encoded
+//! `"Recs"` beam chunk, emitted by the compiler's `beam_asm:build_record_chunk`
+//! pass. The chunk header is three big-endian `u32`s: a version word, the
+//! record count, and the total field count, followed by one *beam-encoded
 //! instruction* per record. The compiler reuses the `call_last/3` opcode purely
 //! because it has three operands; the operands are:
 //!

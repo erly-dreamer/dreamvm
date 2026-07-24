@@ -1,17 +1,63 @@
-//! Parse BEAM modules for DREAM.
+//! Parse `.beam` files into the validated module definitions DREAM lowers for
+//! execution.
 //!
-//! [`parse_beam`] turns an in-memory `.beam` file into a [`ModuleRepr`].
-//! [`load_beam`] is the convenience entry point for files on disk. Container
-//! and structural-chunk decoding comes from `erly-beam-format`; instruction
-//! decoding comes from `erly-beam-disasm`. The resulting representation is
-//! ready for `dreamvm-ir` to lower.
+//! [`parse_beam`] decodes an in-memory `.beam` byte slice into a
+//! [`ModuleRepr`]; [`load_beam`] adds the filesystem read. Container and
+//! structural-chunk decoding come from `erly-beam-format`; instruction decoding
+//! comes from `erly-beam-disasm`. The result is the gate that admits bytecode
+//! for execution: malformed input is rejected with a typed [`LoaderError`]
+//! rather than lowered.
 //!
-//! This crate does not own code-path lookup, module lifetime, IR lowering, or
-//! execution. Those responsibilities live in the code server and runtime
-//! layers.
+//! # Quick start
 //!
-//! `dreamvm-loader` is a layer-4 foundation crate. Parsing is synchronous and
-//! independent of an async runtime.
+//! ```no_run
+//! # fn main() -> Result<(), dreamvm_loader::LoaderError> {
+//! use dreamvm_loader::load_beam;
+//!
+//! let module = load_beam("factorial.beam")?;
+//! assert!(!module.functions.is_empty());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Background: the BEAM file format
+//!
+//! A `.beam` file is an IFF container of typed chunks: an `AtU8` atom table,
+//! `Code` bytecode, `ExpT` exports, `ImpT` imports, `LitT` literals, and
+//! several optional chunks. The loader validates each chunk it reads and
+//! rejects malformed bytecode. A truncated container, a corrupt instruction
+//! stream, or a chunk whose declared counts disagree with its bytes all
+//! surface as a typed error. It also matches the reference runtime's policy of
+//! rejecting modules compiled with the pre-OTP-20 latin-1-only `Atom` table, so
+//! the accept/reject boundary matches C BEAM.
+//!
+//! # Main entry points
+//!
+//! - [`parse_beam`] decodes an in-memory byte slice.
+//! - [`load_beam`] reads a file from disk, then delegates to [`parse_beam`].
+//! - [`ModuleRepr`] owns the decoded module tables, function bodies, and
+//!   identity digests.
+//! - [`LoadedModuleInfo`] is the small projection code ownership retains after
+//!   lowering.
+//! - [`RawBeamSha256`] is the exact source identity used for artifact and cache
+//!   validation.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-ir` lowers a [`ModuleRepr`] into executable code.
+//! - `dreamvm-code-server` owns code-path lookup, module lifetime, and the
+//!   async loading path that calls [`parse_beam`].
+//! - `erly-beam-format` and `erly-beam-disasm` provide the sans-io chunk and
+//!   instruction decoders this crate assembles.
+//!
+//! # Runtime stance
+//!
+//! Synchronous, deterministic, and free of an async runtime. [`load_beam`]
+//! performs one `std::fs::read`; [`parse_beam`] is a pure in-memory
+//! transformation. Callers that need non-blocking filesystem access read the
+//! bytes in their own runtime and call [`parse_beam`], as
+//! `dreamvm-code-server`'s async loader does. The crate has no dependency on
+//! another DREAM runtime crate.
 
 mod records;
 pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
@@ -230,15 +276,13 @@ pub enum LoaderError {
     Disasm(#[from] erly_beam_disasm::DisasmError),
 
     /// The `.beam` carries only the obsolete latin-1 `Atom` chunk (no
-    /// modern UTF-8 `AtU8`), so it was compiled by OTP 20-or-earlier.
+    /// modern UTF-8 `AtU8`), so it was compiled by OTP 20 or earlier.
     ///
-    /// C BEAM rejects these in `beamfile_read`: when the `AtU8` chunk is
-    /// absent and the obsolete `Atom` chunk is present it sets
-    /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`, which `beam_load.c` turns into
-    /// the `PLEASE_RECOMPILE` load error. DREAM matches that rejection so
-    /// the loader's accept/reject behaviour is identical to C BEAM's.
-    /// See `beamfile_read` in `erts/emulator/beam/beam_file.c` and the
-    /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` handling in `beam_load.c`.
+    /// C BEAM rejects these: when the `AtU8` chunk is absent and the obsolete
+    /// `Atom` chunk is present, `beamfile_read` sets
+    /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`, which `beam_load` turns into the
+    /// `PLEASE_RECOMPILE` load error. DREAM matches that rejection so the
+    /// loader's accept/reject behaviour is identical to C BEAM's.
     #[error(
         "please re-compile this module with a modern Erlang/OTP compiler \
          or update your Erlang/OTP version (obsolete latin-1 atom table; \
