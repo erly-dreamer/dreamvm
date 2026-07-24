@@ -63,7 +63,7 @@ pub use erly_process_info::Item;
 pub use erly_process_info::ProcessInfo;
 
 pub use erly_process_info::{
-    BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
+    BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessPriority, ProcessStatus,
     StackFrame, StackFrameArity, Suspending,
 };
