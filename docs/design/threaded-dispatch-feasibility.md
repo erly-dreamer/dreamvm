@@ -8,9 +8,9 @@ DREAM keeps the interpreter's inlined Rust `match` dispatch. Neither a stable
 function-pointer table nor nightly `become`-based threaded dispatch improved
 the interpreter shape DREAM uses:
 
-- a function-pointer table was about 3.2–3.6 times slower than the switch in
+- a function-pointer table was about 3.2-3.6 times slower than the switch in
   the structural proxy;
-- `become` was near parity on a seven-opcode proxy, then about 1.4–1.8 times
+- `become` was near parity on a seven-opcode proxy, then about 1.4-1.8 times
   slower on a 256-opcode proxy; and
 - guaranteed tail calls are not available on DREAM's pinned stable toolchain.
 
@@ -40,7 +40,7 @@ prevented the optimizer from seeing across adjacent operations.
 The tail-call version used real guaranteed tail calls and constant stack on a
 nightly compiler. A small opcode set was roughly even with the switch. With a
 wide opcode set closer to DREAM's interpreter, both tested threaded forms
-regressed by roughly 40–80 percent.
+regressed by roughly 40-80 percent.
 
 The exact historical harness and raw output remain available in Git history.
 The ratios above are the durable result; they are not a current performance
