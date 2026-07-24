@@ -1,75 +1,65 @@
-//! `dreamvm-bif-zstd`: the OTP `zstd` stdlib module, answered natively over
-//! libzstd (NIF-5). DREAM implements the low-level `-nifs([...])` primitives;
-//! the real `zstd.beam` bytecode drives them.
+//! Native Rust implementations of the OTP `zstd` module's NIF primitives,
+//! backed by libzstd.
 //!
-//! ## Why the low-level NIF surface, not the high-level MFAs
+//! DREAM answers the `zstd` module's `-nifs([...])` leaf functions directly,
+//! and OTP's own `zstd.beam` bytecode drives them. Erlang code therefore calls
+//! `zstd:compress/1,2`, `zstd:decompress/1,2`, the streaming context API,
+//! dictionary compression, parameter tuning, and frame introspection, and
+//! observes the same behavior as on OTP.
 //!
-//! OTP's `zstd` is NIF-backed. `zstd.beam` carries the *orchestration* as
-//! ordinary bytecode -- `context/2` builds a context and applies options,
-//! `compress/2`/`decompress/2` run `codec_loop` over the streaming NIF,
-//! `finish/2` runs `finish_1`, `stream/2` handles the `iodata`/`iovec` split,
-//! `dict/2,3` wraps the dict NIFs, `get_dict_id/1` routes frame-vs-dict via
-//! `get_frame_header/1`. Only the leaves are native: `init_compress_nif`,
-//! `compress_stream_nif`, `set_compress_parameter_nif`, ... DREAM answers
-//! exactly those ~23 leaves, so the entire surface -- one-shot, streaming,
-//! dictionary, parameters, frame introspection -- works by running OTP's own
-//! bytecode over DREAM's primitives. (Earlier the one-shot `compress`/
-//! `decompress` MFAs were intercepted directly; that shadowed the beam,
-//! returned a single binary where OTP returns an iolist, and could not honour
-//! `#{dictionary => ...}`. Driving the beam is both simpler and more faithful.)
+//! ```no_run
+//! use dreamvm_bif_zstd::BIF_REGISTRY;
 //!
-//! DREAM fake-`ok`s `zstd:on_load/0`'s `load_nif` (see
-//! `dreamvm-interp`'s `runtime_code_loading.rs`) so `zstd.beam` commits, and the
-//! `-nifs([...])` local-call BIF intercept (`dreamvm-ir`'s lower pass) routes
-//! the module's own local calls to these native BIFs -- the `.so` never loads
-//! (ADR 0025: "NIF support" = the Erlang-visible contract satisfied by Rust).
+//! // The `zstd:*` NIF primitives that OTP's bytecode drives. The VM's BIF
+//! // table builder merges this slice into the merged dispatch table.
+//! for entry in BIF_REGISTRY {
+//!     let _ = (entry.module, entry.function, entry.arity);
+//! }
+//! ```
 //!
-//! ## Streaming is bounded, so these NIFs are regular (not dirty)
+//! ## Background: how OTP's `zstd` module is built
 //!
-//! Each `*_stream_nif` call compresses/decompresses at most one output-buffer
-//! chunk before returning, exactly as OTP marks them regular (flag 0). The
-//! `codec_loop` bytecode yields between calls under normal reduction accounting,
-//! so a large payload never monopolises a scheduler thread -- the "compression
-//! is unbounded CPU" concern the retired one-shot faced is dissolved by the
-//! chunked loop. See `backend.rs`.
+//! OTP's `zstd` module is itself a thin Erlang wrapper over a set of C NIFs
+//! (native implemented functions). The Erlang side orchestrates one-shot calls,
+//! streaming, dictionaries, and the output-buffer loop; only the low-level
+//! codec primitives are native. This crate replaces those C NIFs with Rust over
+//! libzstd, the same library OTP bundles, so the same Erlang bytecode runs
+//! unchanged.
 //!
-//! ## Ownership (`not_on_controlling_process`)
+//! ## Main entry points
 //!
-//! A libzstd context is single-owner in OTP (`get_zstd_context` compares the
-//! caller pid to the creator). DREAM captures the creating process
-//! (`owning_pid_attribution`) at `init_*_nif` and enforces the same guard on
-//! every subsequent context NIF; a cross-process use raises
-//! `error:not_on_controlling_process`. Off a scheduler slot (unit tests) there
-//! is no ambient pid, so the guard is inert -- single-process test use is
-//! unaffected.
+//! - [`BIF_REGISTRY`]: the static slice of `zstd:*` NIF registrations (module,
+//!   function, arity, reduction cost, and dispatch pointer).
+//! - [`BifEntry`]: one registration record.
 //!
-//! ## Differential contract (ADR 0008)
+//! ## Related crates
 //!
-//! zstd frames are non-canonical (output varies by libzstd version / level /
-//! platform), so compressed output is not byte-compared to OTP's. The
-//! differential is cross-impl round-trip + interop, which is what a user
-//! observes: a frame DREAM produces decompresses under OTP 29 and the `zstd`
-//! CLI, and DREAM decompresses their frames -- byte-exact on the decoded bytes.
-//! DREAM uses the same libzstd (1.5.x) OTP bundles, so interop is structural.
+//! - `dreamvm-bif-erlang`: the `erlang:` module BIF family.
+//! - `dreamvm-bif-crypto`: a sibling BIF family with the same registry shape.
+//! - `dreamvm-resources`: the `Resource<T>` wrapper backing zstd streaming
+//!   contexts and dictionaries.
+//! - `dreamvm-nif`: the encode/decode traits and resource macro the BIF bodies
+//!   use.
 //!
-//! ## `get_parameter/2` fidelity (verified against the OTP 29 oracle)
+//! ## Runtime stance and limitations
 //!
-//! Served from tracked set-values plus each parameter's fresh-context default:
-//! `compressionLevel` = 3, `windowLog`/LDM/... = 0, `strategy` = `default`,
-//! `windowLogMax` = 27 -- all confirmed against OTP 29. Two deliberate matches
-//! to OTP's own behaviour:
+//! All libzstd FFI is confined to one private module; the BIF bodies speak only
+//! Rust values to it. The streaming NIFs are regular (not dirty-scheduled):
+//! each call compresses or decompresses at most one output buffer (about
+//! 128 KiB) and returns to the scheduler, so a large payload never monopolises
+//! a scheduler thread.
 //!
-//! - **Boolean flags always read back `false`** (`checksumFlag`,
-//!   `contentSizeFlag`, `dictIDFlag`, `enableLongDistanceMatching`), even
-//!   immediately after being set `true`. OTP's `get_compress_parameter_nif`
-//!   returns `res ? true : false` on `ZSTD_CCtx_getParameter`'s success code
-//!   (`0`), not the value, so it is always `false`. DREAM matches the pinned
-//!   behavior. The likely OTP bug is tracked in `docs/upstream-issues.md`.
-//! - A query of an *unset* integer parameter that libzstd would silently clamp
-//!   on a future set returns the tracked/default value, which is the one narrow
-//!   case the tracked model need not match a live `ZSTD_CCtx_getParameter`.
+//! This crate downgrades the workspace `unsafe_code = "forbid"` to `deny` so
+//! one audited FFI function (`get_frame_header`, which the safe `zstd_safe`
+//! wrapper does not expose) can open a single block. No mature pure-Rust
+//! Zstandard encoder exists, so compression requires libzstd.
 //!
-//! Flagged here, not silent.
+//! Compressed frames are not byte-identical to OTP's output: libzstd's framing
+//! varies by version, level, and platform. The contract is round-trip and
+//! cross-implementation interop, both of which hold because DREAM and OTP use
+//! the same libzstd. A streaming context is single-owner: using it from a
+//! process other than the one that created it raises
+//! `error:not_on_controlling_process`, matching OTP's `get_zstd_context` guard.
 
 mod backend;
 mod dispatch;
@@ -92,7 +82,7 @@ use erly_symbols::Atom;
 // Term helpers
 // ---------------------------------------------------------------------------
 
-/// A first-party (compile-time) atom term -- untabled, bounded by the type.
+/// A first-party (compile-time) atom term, untabled and bounded by the type.
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
 }
@@ -105,13 +95,13 @@ fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
 
-/// `error:not_on_controlling_process` -- a context used off its creating
+/// `error:not_on_controlling_process`: a context used off its creating
 /// process (OTP `get_zstd_context`).
 fn not_on_controlling_process() -> Exception {
     Exception::error(atom("not_on_controlling_process"))
 }
 
-/// `error:{zstd_error, <<Msg>>}` -- a libzstd error, the shape
+/// `error:{zstd_error, <<Msg>>}`: a libzstd error, the shape
 /// `zstd:get_frame_header/1` catches and `make_zstd_error` produces.
 fn zstd_error(msg: &str) -> Exception {
     Exception::error(Term::tuple(vec![
@@ -147,7 +137,7 @@ fn param_get_term(g: ParamGet) -> Term {
 }
 
 /// Decode a `set_parameter` value term into the representation-agnostic
-/// [`ParamValue`]. `None` for a value that is neither an integer nor an atom --
+/// [`ParamValue`]. `None` for a value that is neither an integer nor an atom,
 /// an `invalid_value` for every parameter kind, matching the C NIF.
 fn decode_param_value(t: &Term) -> Option<ParamValue> {
     if let Some(a) = t.as_atom() {
@@ -164,7 +154,7 @@ fn decode_param_value(t: &Term) -> Option<ParamValue> {
 }
 
 /// Decode a BIF argument term into `T` via [`Decode`], folding a type
-/// mismatch to `badarg` -- the same contract a C NIF's `enif_get_*` failure
+/// mismatch to `badarg`, the same contract a C NIF's `enif_get_*` failure
 /// produces. Normal (non-dirty) BIFs receive raw `Term`s from the `#[bif]`
 /// shim, so each typed argument is decoded here at the top of the body.
 fn decode<T: dreamvm_nif::Decode>(t: &Term) -> Result<T, Exception> {
@@ -202,7 +192,7 @@ impl Owned for DecompressCtx {
 ///   `not_on_controlling_process`.
 ///
 /// The owner check is skipped when there is no ambient pid (off a scheduler
-/// slot) -- single-process test use is unaffected.
+/// slot), so single-process test use is unaffected.
 fn with_ctx_mut<T: Owned + Send + Sync + 'static, R>(
     ctx: &Resource<T>,
     f: impl FnOnce(&mut T) -> Result<R, Exception>,

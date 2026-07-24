@@ -9,8 +9,8 @@
 //!
 //! ## Every entry is a `zstd.beam` `-nifs([...])` primitive
 //!
-//! DREAM does not intercept the high-level `zstd:compress`/`decompress`/... MFAs
-//! -- those run as real `zstd.beam` bytecode. It registers only the leaf NIFs
+//! DREAM does not intercept the high-level `zstd:compress`/`decompress`/... MFAs;
+//! those run as real `zstd.beam` bytecode. It registers only the leaf NIFs
 //! the module declares in its `-nifs([...])` attribute, so the `-nifs`
 //! local-call BIF intercept (`dreamvm-ir` lower pass) dispatches the module's
 //! own local calls to these native bodies. See the crate-level docs.
@@ -46,7 +46,7 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-/// The `zstd:*` NIF registry -- the low-level `-nifs([...])` primitives OTP's
+/// The `zstd:*` NIF registry: the low-level `-nifs([...])` primitives OTP's
 /// `zstd.beam` drives. Function names match `zstd.erl`'s `-nifs` attribute
 /// exactly (including the mixed-case `getDictId_*` names).
 pub static BIF_REGISTRY: &[BifEntry] = &[

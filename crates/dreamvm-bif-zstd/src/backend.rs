@@ -1,41 +1,36 @@
-//! The zstd codec backend -- the one module that touches libzstd.
+//! The zstd codec backend: the one module that touches libzstd.
 //!
-//! FFI isolation (ADR 0021 necessary-FFI carve-out): every call into libzstd is
-//! confined here, exactly as `dreamvm-bif-crypto` confines `ring`. The BIF
-//! bodies (`lib.rs`) speak only Rust values (`&[u8]`, `Vec<u8>`, [`ParamValue`],
-//! the [`Resource`](dreamvm_resources::Resource)-wrapped context types) to this
-//! module; they never name a `zstd_safe` / `zstd_sys` type.
+//! Every call into libzstd is confined here. The BIF bodies (`lib.rs`) speak
+//! only Rust values (`&[u8]`, `Vec<u8>`, [`ParamValue`], the
+//! [`Resource`](dreamvm_resources::Resource)-wrapped context types) to this
+//! module; they never name a `zstd_safe` or `zstd_sys` type.
 //!
 //! ## Why C, not pure Rust
 //!
 //! There is no mature pure-Rust zstd *encoder* (`ruzstd` is decode-only), so the
 //! codec is libzstd via the safe `zstd_safe` wrappers. libzstd (1.5.x) is the
-//! same library OTP bundles, so frames interoperate byte-for-byte.
+//! same library OTP bundles, so frames interoperate.
 //!
-//! ## The streaming context surface (NIF-5 streaming)
+//! ## The streaming context surface
 //!
-//! This models OTP's low-level `zstd` NIF primitives 1:1 so the real `zstd.beam`
-//! bytecode (`context/2`, `stream/2`, `finish/2`, `flush/1`, `codec_loop`,
-//! `compress/2`, `decompress/2`, `dict/2,3`, `get_dict_id/1`,
-//! `get_frame_header/1`) can drive them unchanged -- DREAM answers the
-//! `-nifs([...])` functions natively (via the local-call BIF intercept) while
-//! the orchestration stays OTP's own bytecode. The context is a
-//! [`Resource<T>`](dreamvm_resources::Resource) wrapping a libzstd streaming
-//! `CCtx` / `DCtx`; the codec loop ([`CompressCtx::stream`] /
-//! [`DecompressCtx::stream`]) replicates OTP's `codec_nif` output-buffer
-//! protocol exactly (see [`CodecOutcome`]).
+//! This models OTP's low-level `zstd` NIF primitives one-to-one so the real
+//! `zstd.beam` bytecode (`context/2`, `stream/2`, `finish/2`, `flush/1`,
+//! `codec_loop`, `compress/2`, `decompress/2`, `dict/2,3`, `get_dict_id/1`,
+//! `get_frame_header/1`) can drive them unchanged: DREAM answers the
+//! `-nifs([...])` functions natively while the orchestration stays OTP's own
+//! bytecode. The context is a [`Resource<T>`](dreamvm_resources::Resource)
+//! wrapping a libzstd streaming `CCtx` or `DCtx`; the codec loop
+//! ([`CompressCtx::stream`] / [`DecompressCtx::stream`]) replicates OTP's
+//! `codec_nif` output-buffer protocol (see [`CodecOutcome`]).
 //!
-//! ## Bounded per call (why no dirty offload here)
+//! ## Bounded per call (why no dirty offload)
 //!
-//! Unlike the retired one-shot `encode_all`/`decode_all` (a single
-//! uninterruptible C call over the whole binary, which had to run dirty), each
-//! streaming step compresses/decompresses at most one output-buffer chunk
-//! (`ZSTD_CStreamOutSize` ~= 128 KiB) before returning to the scheduler. OTP
-//! marks these NIFs regular (flag 0) for the same reason: the `codec_loop`
-//! bytecode yields between calls under normal reduction accounting, so a large
-//! payload never monopolises a scheduler thread. DREAM keeps them regular BIFs
-//! too -- the "compression is unbounded CPU" concern the one-shot faced is
-//! dissolved by the chunked loop.
+//! Each streaming step compresses or decompresses at most one output-buffer
+//! chunk (`ZSTD_CStreamOutSize`, about 128 KiB) before returning to the
+//! scheduler. OTP marks these NIFs regular (flag 0) for the same reason: the
+//! `codec_loop` bytecode yields between calls under normal reduction
+//! accounting, so a large payload never monopolises a scheduler thread. DREAM
+//! keeps them regular BIFs.
 
 use std::collections::HashMap;
 
@@ -79,14 +74,14 @@ impl EndDirective {
     }
 }
 
-/// One step of the streaming codec -- the exact shape OTP's `codec_nif` returns,
+/// One step of the streaming codec: the exact shape OTP's `codec_nif` returns,
 /// which `zstd.beam`'s `codec_loop`/`finish_1` pattern-match on.
 ///
 /// - `ContinueRem` -> `{continue, Remainder, Output}` (input not fully consumed;
 ///   the output buffer filled first).
 /// - `Continue`    -> `{continue, Output}` (input consumed, frame not ended).
 /// - `Flush`       -> `{flush, Output}` (end/flush directive, output buffer full
-///   with data still pending -- the beam re-drives with empty input).
+///   with data still pending; the beam re-drives with empty input).
 /// - `Done`        -> `{done, Output}` (end/flush directive, everything flushed).
 pub(crate) enum CodecOutcome {
     ContinueRem { remainder: Vec<u8>, output: Vec<u8> },
@@ -95,8 +90,8 @@ pub(crate) enum CodecOutcome {
     Done { output: Vec<u8> },
 }
 
-/// A libzstd error, carrying its human-readable name (`ZSTD_getErrorName`) --
-/// surfaced to Erlang as `{zstd_error, <<Name>>}`, exactly as the C NIF's
+/// A libzstd error, carrying its human-readable name (`ZSTD_getErrorName`),
+/// surfaced to Erlang as `{zstd_error, <<Name>>}` exactly as the C NIF's
 /// `make_zstd_error` does.
 #[derive(Debug)]
 pub(crate) struct ZstdError(pub(crate) String);
@@ -122,7 +117,7 @@ pub(crate) enum ParamGet {
     Strategy(&'static str),
 }
 
-/// Why a `set_*_parameter_nif` / `get_*_parameter_nif` call failed -- mapped by
+/// Why a `set_*_parameter_nif` / `get_*_parameter_nif` call failed, mapped by
 /// `lib.rs` to the precise OTP exception term (`{badarg, {invalid_key, K}}`,
 /// `{badarg, {invalid_value, V}}`, or `{zstd_error, Msg}`).
 #[derive(Debug)]
@@ -286,8 +281,8 @@ pub(crate) struct CompressCtx {
     /// `CPARAMS` default).
     params: HashMap<&'static str, i32>,
     /// A referenced `CDict` (`ZSTD_CCtx_refCDict`) pinned alive for as long as
-    /// the context may use it -- the moving-collector-safe analog of OTP copying
-    /// the dict term into `ctx->dict`.
+    /// the context may use it. This is the moving-collector-safe analog of OTP
+    /// copying the dict term into `ctx->dict`.
     pinned_dict: Option<Resource<CompressDict>>,
 }
 
@@ -363,7 +358,7 @@ impl CompressCtx {
         let _ = self.cctx.reset(zstd_safe::ResetDirective::SessionOnly);
     }
 
-    /// One streaming compression step -- the `compress_stream_nif` body.
+    /// One streaming compression step: the `compress_stream_nif` body.
     pub(crate) fn stream(
         &mut self,
         input: &[u8],
@@ -457,7 +452,7 @@ impl DecompressCtx {
         let _ = self.dctx.reset(zstd_safe::ResetDirective::SessionOnly);
     }
 
-    /// One streaming decompression step -- the `decompress_stream_nif` body.
+    /// One streaming decompression step: the `decompress_stream_nif` body.
     /// `ZSTD_decompressStream` ignores the end directive for the actual decode,
     /// but the directive still governs the `{done|flush|continue, ...}` tagging.
     pub(crate) fn stream(
@@ -476,8 +471,8 @@ impl DecompressCtx {
     }
 }
 
-/// Shared output-buffer loop for both codecs -- a faithful port of `codec_nif`
-/// in `zstd_nif.c`. `step` runs one libzstd `*Stream*` call over the shared
+/// Shared output-buffer loop for both codecs, mirroring `codec_nif` in
+/// `zstd_nif.c`. `step` runs one libzstd `*Stream*` call over the shared
 /// in/out buffers and returns its "bytes still to flush" hint.
 fn run_codec(
     chunk: usize,
@@ -568,14 +563,14 @@ pub(crate) fn ddict_id(dict: &DecompressDict) -> u32 {
     dict.ddict.get_dict_id().map(u32::from).unwrap_or(0)
 }
 
-/// `getDictId_fromDict_nif` -- the dictID embedded in a raw dictionary binary.
+/// `getDictId_fromDict_nif`: the dictID embedded in a raw dictionary binary.
 pub(crate) fn dict_id_from_dict(bytes: &[u8]) -> u32 {
     zstd_safe::get_dict_id_from_dict(bytes)
         .map(u32::from)
         .unwrap_or(0)
 }
 
-/// `getDictId_fromFrame_nif` -- the dictID a frame was compressed with.
+/// `getDictId_fromFrame_nif`: the dictID a frame was compressed with.
 pub(crate) fn dict_id_from_frame(bytes: &[u8]) -> u32 {
     zstd_safe::get_dict_id_from_frame(bytes)
         .map(u32::from)
@@ -599,16 +594,15 @@ pub(crate) struct FrameHeader {
 }
 
 /// Read a zstd frame header (`get_frame_header_nif`). Returns the libzstd error
-/// name on a non-frame / malformed input, which the caller raises as
-/// `{zstd_error, Msg}` -- the shape `zstd:get_frame_header/1` catches to yield
-/// `{error, Reason}`, and `zstd:get_dict_id/1` uses to route frame-vs-dict.
+/// name on a non-frame or malformed input, which the caller raises as
+/// `{zstd_error, Msg}`. That is the shape `zstd:get_frame_header/1` catches to
+/// yield `{error, Reason}`, and `zstd:get_dict_id/1` uses to route frame-vs-dict.
 ///
 /// The one direct `zstd_sys` call in this crate: `zstd_safe` does not wrap
-/// `ZSTD_getFrameHeader`. It reads a header struct out of a byte slice -- no
-/// context pointer, no aliasing -- so the `unsafe` is a self-contained FFI read
-/// (ADR 0021 necessary-FFI, module-isolated here; the crate's `Cargo.toml`
-/// downgrades the workspace `unsafe_code = "forbid"` to `"deny"` for exactly
-/// this).
+/// `ZSTD_getFrameHeader`. It reads a header struct out of a byte slice with no
+/// context pointer and no aliasing, so the `unsafe` is a self-contained FFI
+/// read. The crate's `Cargo.toml` downgrades the workspace `unsafe_code =
+/// "forbid"` to `"deny"` for this one function.
 #[allow(unsafe_code)]
 pub(crate) fn get_frame_header(src: &[u8]) -> Result<FrameHeader, String> {
     // ZSTD_CONTENTSIZE_UNKNOWN == (0ULL - 1).
