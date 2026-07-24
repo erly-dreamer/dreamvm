@@ -576,6 +576,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/embedded-rules/tests",
                 "examples/embedded-elixir/src",
                 "examples/embedded-elixir/tests",
+                "examples/calling-beam/src",
+                "examples/calling-beam/tests",
                 "examples/interop-testing/src",
                 "examples/interop-testing/tests",
                 "examples/native-counter/src",
@@ -1161,6 +1163,11 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             "embedded-elixir",
             "dreamvm-embedded-elixir-example",
             native_with_tokio.clone(),
+        ),
+        (
+            "calling-beam",
+            "dreamvm-calling-beam-example",
+            native_only.clone(),
         ),
         (
             "process-homes",

@@ -406,6 +406,26 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Host eval entry ignores native BIF precedence.** `spawn_apply_trampoline`
+  in `dreamvm-sched` resolves `module:function/arity` against the loaded module
+  table only; it never consults `self.env.bifs`. Every route through that
+  trampoline is affected: `Node::eval` and its `_mfa`/`_terms`/`_blocking`
+  variants, `Fiber::eval`, typed `#[import]` wrappers, the KA-3 file device,
+  and native-callback-into-BEAM. Targeting a function DREAM implements as a
+  native BIF therefore raises `undef` with no module loaded, or executes OTP's
+  `erlang:nif_error(undefined)` stub body when `erlang.beam` is on the code
+  path. C BEAM returns the built-in's result for the equivalent `apply/3`
+  (verified against the pinned OTP: `apply(erlang, atom_to_list, [ok])`
+  yields `"ok"`; DREAM raises). This is the BEAM-side precedence invariant
+  `crates/dreamvm-sched/tests/bif_precedence_over_stub.rs` already guards for
+  `CallExt`, `apply`, `apply_last`, `call_fun` external, and the
+  `erlang:apply/3` intercept -- the host entry is the one dispatch site that
+  file does not cover. A likely-cheaper fix than duplicating the precedence
+  check is to have the transient runner enter through the existing
+  apply path rather than jumping straight into module bytecode. Extend the
+  precedence test with the host-eval site as part of the fix, and drop the
+  limitation note from `docs/known-limitations.md`, the calling-beam example
+  README, and `docs/guides/calling-beam-from-rust.md`.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
   crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and

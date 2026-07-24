@@ -25,6 +25,7 @@ read its README there rather than expecting a copy here.
 | Directory | What it shows |
 | --- | --- |
 | [native-counter](native-counter/) | Start dreamvm inside a Rust app and call a typed gen server over the public SDK. |
+| [calling-beam](calling-beam/) | Call Erlang and Elixir functions from Rust: typed imports, dynamic eval, every process home, and the failure contract. |
 | [native-supervision](native-supervision/) | Restart policy for a failed async worker behind the same registered name. |
 | [process-homes](process-homes/) | One typed protocol across the async, thread, and fiber process styles. |
 | [tokio-host](tokio-host/) | Async startup, calls, and shutdown while dreamvm borrows the host runtime. |

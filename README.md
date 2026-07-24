@@ -99,6 +99,7 @@ teaches.
 | Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, with no BEAM runtime payload. |
 | Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows the host runtime. |
 | Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol across the three native process styles. |
+| Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval, the same call from three process homes, and what each failure looks like in Rust. |
 | Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo with DREAM's minimal runtime. |
 | Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code calling a typed Rust service on owned and borrowed Tokio runtimes. |
 | Write short BEAM-callable Rust functions | [Native extension](examples/native-extension/) | `#[bif]`, opaque resources, and live OTP application configuration. |
