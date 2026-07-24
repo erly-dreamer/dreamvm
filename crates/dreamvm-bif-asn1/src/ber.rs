@@ -1,12 +1,11 @@
-//! BER TLV codec -- `decode_ber_tlv` and `encode_ber_tlv`.
+//! BER TLV codec: the `decode_ber_tlv` and `encode_ber_tlv` BIF bodies.
 //!
-//! ## OTP term shape contract
+//! # OTP term shape contract
 //!
-//! This module produces and consumes the exact term shape that OTP's
-//! `asn1rt_nif` NIF uses, transcribed from
-//! `lib/asn1/c_src/asn1_erl_nif.c` (OTP 29.0.1).
+//! This module produces and consumes the exact term shape OTP's `asn1rt_nif`
+//! uses.
 //!
-//! ### Tag encoding (decode output / encode input)
+//! ## Tag encoding (decode output / encode input)
 //!
 //! OTP packs the ASN.1 class bits and tag number into a single unsigned
 //! integer. For a one-byte tag (tag number 0..30):
@@ -17,37 +16,29 @@
 //!
 //! Class bits 7-6 of the first byte shift left 10 to sit at positions 17-16
 //! of the uint. Tag-number bits 4-0 fill the lower 5 bits. The
-//! constructed/primitive form bit (byte bit 5) is NOT stored in the tag uint;
+//! constructed/primitive form bit (byte bit 5) is not stored in the tag uint;
 //! it governs whether the value term is a list (constructed) or binary
 //! (primitive).
 //!
-//! OTP source: `ber_decode_tag`, lines 895-939.
+//! ## Value encoding (decode output / encode input)
 //!
-//! ### Value encoding (decode output / encode input)
+//! - A primitive element's value is a binary.
+//! - A constructed element's value is a proper list of nested
+//!   `{TagUint, Value}` tuples.
 //!
-//! - **Primitive** element: `Value` is `Repr::Binary`.
-//! - **Constructed** element: `Value` is a proper Erlang list (`Repr::Cons` /
-//!   `Repr::Nil`) of nested `{TagUint, Value}` tuples.
-//!
-//! ### `decode_ber_tlv/1` return
+//! ## `decode_ber_tlv/1` return
 //!
 //! Returns `{TLV, RestBinary}` where `TLV = {TagUint, Value}`.
-//! OTP source: `ber_decode_begin`, lines 841-861.
 //!
-//! On error, OTP's `decode_ber_tlv_raw` NIF returns `{error, {Reason, Pos}}`
-//! (`make_ber_error_term`, lines 1233-1257), and the Erlang wrapper
-//! `decode_ber_tlv/1` (`asn1rt_nif.erl:97-103`) re-raises it as
-//! `exit({error, {asn1, {Reason, Pos}}})`. `Reason` is one of `invalid_tag`,
-//! `invalid_length`, `invalid_value`; `Pos` is the byte offset of the cursor
-//! when the error was detected.
+//! On error, OTP raises `exit({error, {asn1, {Reason, Pos}}})`. `Reason` is
+//! one of `invalid_tag`, `invalid_length`, `invalid_value`, or `unknown`;
+//! `Pos` is the byte offset of the cursor when the error was detected.
 //!
-//! ### `encode_ber_tlv/1` input
+//! ## `encode_ber_tlv/1` input
 //!
-//! Takes a single `{TagUint, Value}` term.
-//! OTP source: `encode_ber_tlv` (NIF, lines 1276-1318) and `ber_encode`
-//! (lines 1027-1099). The exported `asn1rt_nif:encode_ber_tlv/1` IS the NIF
-//! (see the `-nifs` attribute), so on malformed input it returns `{error, -1}`
-//! as a normal value, NOT an exception.
+//! Takes a single `{TagUint, Value}` term. The exported function is the NIF
+//! itself, so on malformed input it returns `{error, -1}` as a normal value,
+//! not an exception.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
@@ -92,10 +83,8 @@ impl DecodeError {
             pos,
         }
     }
-    /// The recursion-bound hit. OTP returns a bare `ASN1_ERROR` (-1) from the
-    /// stack-depth guard, which `make_ber_error_term` maps to the `unknown`
-    /// reason (the `default:` arm). OTP source: `ber_decode_value` lines
-    /// 954-958, `make_ber_error_term` lines 1251-1253.
+    /// The recursion-bound case. OTP maps a stack-depth overflow to the
+    /// `unknown` reason atom.
     fn unknown(pos: usize) -> Self {
         DecodeError {
             reason: "unknown",
@@ -104,11 +93,8 @@ impl DecodeError {
     }
 }
 
-/// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises.
-///
-/// OTP source: `make_ber_error_term` (lines 1233-1257) producing
-/// `{error, {Reason, Pos}}`, then the Erlang wrapper `decode_ber_tlv/1`
-/// (`asn1rt_nif.erl:100`) wrapping it as `exit({error, {asn1, {Reason, Pos}}})`.
+/// Build the `exit({error, {asn1, {Reason, Pos}}})` exception OTP raises
+/// from a decode error.
 fn decode_exit(err: DecodeError) -> Exception {
     let reason_atom = Term::atom(err.reason.parse().expect("static atom literal"));
     let pos_int = Term::int(err.pos as i64);
@@ -126,8 +112,6 @@ fn decode_exit(err: DecodeError) -> Exception {
 
 /// Decode the BER tag field, advancing `ib_index`. Returns `(tag_uint, form)`
 /// where `form` is `true` for constructed.
-///
-/// OTP source: `ber_decode_tag`, lines 895-939.
 fn decode_tag(buf: &[u8], ib_index: &mut usize) -> Result<(u32, bool), DecodeError> {
     let first = buf[*ib_index];
     let class_bits = (first & 0xC0) as u32;
@@ -168,10 +152,9 @@ fn decode_tag(buf: &[u8], ib_index: &mut usize) -> Result<(u32, bool), DecodeErr
 // Value decode
 // ---------------------------------------------------------------------------
 
-/// Decode the BER length + value fields, advancing `ib_index`. `depth` bounds
-/// recursion (OTP uses an 8192-pointer-word stack heuristic, lines 954-958).
-///
-/// OTP source: `ber_decode_value`, lines 946-1018.
+/// Decode the BER length and value fields, advancing `ib_index`. `depth`
+/// bounds recursion; exceeding it yields the `unknown` reason, matching
+/// OTP's stack-depth overflow behaviour.
 fn decode_value(
     buf: &[u8],
     ib_index: &mut usize,
@@ -252,9 +235,8 @@ fn decode_value(
     }
 }
 
-/// Decode a definite-length value. The caller has already performed OTP's
-/// value-length check (line 993) and advanced past the length byte.
-/// OTP source: `ber_decode_value` definite-length tail, lines 996-1016.
+/// Decode a definite-length value. The caller has already performed the
+/// value-length check and advanced past the length byte.
 fn decode_definite(
     buf: &[u8],
     ib_index: &mut usize,
@@ -288,9 +270,7 @@ fn decode_definite(
 }
 
 /// Decode one TLV element, advancing `ib_index`. `buf_len` is the active
-/// buffer bound (the whole input, or a constructed value's `end_index`).
-///
-/// OTP source: `ber_decode`, lines 863-889.
+/// buffer bound: the whole input, or a constructed value's `end_index`.
 fn decode_tlv(
     buf: &[u8],
     ib_index: &mut usize,
@@ -315,14 +295,19 @@ fn decode_tlv(
 // Public decode entrypoint
 // ---------------------------------------------------------------------------
 
-/// BIF implementation: `asn1rt_nif:decode_ber_tlv/1`.
+/// BIF implementation of `asn1rt_nif:decode_ber_tlv/1`.
 ///
-/// Decodes one BER TLV from the head of `bin_term`, returns `{TLV, Rest}`.
-/// Accepts any `iolist()`/`binary()` (OTP uses `enif_inspect_iolist_as_binary`,
-/// line 1265). On a malformed TLV, raises `exit({error, {asn1, {Reason, Pos}}})`.
+/// Decodes one BER TLV from the head of `bin_term` and returns
+/// `{TLV, Rest}`. Accepts any `iolist()`/`binary()` input.
 ///
-/// OTP source: `decode_ber_tlv_raw` (NIF, lines 1259-1274) wrapped by
-/// `decode_ber_tlv/1` (`asn1rt_nif.erl:97-103`).
+/// # Errors
+///
+/// Returns [`Err`] in two cases:
+/// - `badarg` when the argument is not an `iolist()`/`binary()`.
+/// - `exit({error, {asn1, {Reason, Pos}}})` when the input is a malformed
+///   BER TLV. `Reason` is one of `invalid_tag`, `invalid_length`,
+///   `invalid_value`, or `unknown`; `Pos` is the byte offset where decoding
+///   stopped.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "decode_ber_tlv", arity = 1, cost = 10)]
 pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
     let bytes = match flatten_iolist(&bin_term) {
@@ -346,15 +331,12 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 // Encode
 // ---------------------------------------------------------------------------
 
-/// BIF implementation: `asn1rt_nif:encode_ber_tlv/1`.
+/// BIF implementation of `asn1rt_nif:encode_ber_tlv/1`.
 ///
-/// Encodes a `{TagUint, Value}` TLV term to a binary, or returns `{error, -1}`
-/// on malformed input.
-///
-/// OTP source: `encode_ber_tlv` (NIF lines 1276-1318) and `ber_encode`
-/// (lines 1027-1099). The NIF returns `{error, EncodeErr}` where `EncodeErr`
-/// is `ASN1_ERROR` (-1) on any structural failure; the exported function is
-/// the NIF itself, so this is a normal return value, not an exception.
+/// Encodes a `{TagUint, Value}` TLV term to a binary. Malformed input (a tag
+/// that does not fit a `u32`, a value that is not a binary or list, or an
+/// improper list) returns `{error, -1}` as a normal value rather than
+/// raising, matching the OTP NIF contract.
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     let mut out: Vec<u8> = Vec::with_capacity(64);
@@ -365,18 +347,13 @@ pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
 }
 
 /// Build the `{error, -1}` tuple the encode NIF returns on failure.
-///
-/// OTP source: lines 1291-1293, 1315-1317 (`enif_make_int(env, encode_err)`
-/// where `encode_err == ASN1_ERROR == -1`).
 fn encode_error_tuple() -> Term {
     let error_atom = Term::atom("error".parse().expect("static atom literal"));
     Term::tuple(vec![error_atom, Term::int(-1)])
 }
 
-/// Encode one `{TagUint, Value}` TLV recursively into `out`. Returns `Err(())`
-/// (= `ASN1_ERROR`) on malformed input.
-///
-/// OTP source: `ber_encode`, lines 1027-1099.
+/// Encode one `{TagUint, Value}` TLV recursively into `out`. Returns
+/// `Err(())` on malformed input.
 fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
     let (tag_term, value_term) = match tlv.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
@@ -445,8 +422,6 @@ fn encode_tlv_into(tlv: &Term, out: &mut Vec<u8>) -> Result<(), ()> {
 }
 
 /// Encode a BER length field.
-///
-/// OTP source: `ber_encode_length`, lines 1137-1163.
 fn encode_length(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
         out.push(len as u8);
@@ -467,8 +442,8 @@ fn encode_length(len: usize, out: &mut Vec<u8>) {
 // List helpers
 // ---------------------------------------------------------------------------
 
-/// Collect a proper Erlang list term into a `Vec<Term>`. Returns `Err(())` on
-/// an improper list (malformed encode input -> `ASN1_ERROR`).
+/// Collect a proper Erlang list term into a `Vec<Term>`. Returns `Err(())`
+/// for an improper list (malformed encode input).
 fn iter_list(list: &Term) -> Result<Vec<Term>, ()> {
     let mut result = Vec::new();
     let mut node = list;

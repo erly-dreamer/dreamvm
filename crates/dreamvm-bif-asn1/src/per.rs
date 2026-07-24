@@ -1,23 +1,20 @@
-//! PER complete encoder -- `encode_per_complete`.
-//!
-//! ## What this does
+//! PER complete encoder: the `encode_per_complete` BIF body.
 //!
 //! Implements `asn1rt_nif:encode_per_complete/1`, which takes an iolist
-//! containing a PER bit-stream in OTP's internal packed encoding and emits
-//! the final byte-aligned binary.
+//! holding a PER bit-stream in OTP's internal packed encoding and emits the
+//! final byte-aligned binary.
 //!
-//! ## OTP internal bit-stream format
+//! # OTP internal bit-stream format
 //!
-//! The input binary is NOT raw PER data; it is OTP's ASN.1 compiler's
+//! The input binary is not raw PER data; it is the ASN.1 compiler's
 //! intermediate representation. Each byte is an instruction opcode followed
-//! by a fixed number of operand bytes. The opcode set, transcribed from
-//! `per_complete` in `lib/asn1/c_src/asn1_erl_nif.c`:
+//! by a fixed number of operand bytes:
 //!
 //! | Opcode | Operands | Meaning |
 //! |--------|----------|---------|
-//! | `0`    | --       | Insert one `0` bit. |
-//! | `1`    | --       | Insert one `1` bit. |
-//! | `2`    | --       | Align to next byte boundary. |
+//! | `0`    | (none)   | Insert one `0` bit. |
+//! | `1`    | (none)   | Insert one `1` bit. |
+//! | `2`    | (none)   | Align to next byte boundary. |
 //! | `10`   | NB, V    | Insert the NB least-significant bits of value V. |
 //! | `20`   | C, ...   | C = 1-byte count; insert C octets (byte-aligned). |
 //! | `21`   | C1,C2,...| C = 2-byte big-endian count; insert C octets. |
@@ -31,56 +28,41 @@
 //! | `46`   | DL1,DL2,NB| as 45, 2-byte DL. |
 //! | `47`   | DL1,DL2,NB1,NB2| as 45, 2-byte DL and NB. |
 //!
-//! OTP source: `per_complete` (lines 119-493) and the `per_insert_*` helpers
-//! (lines 508-789) in `asn1_erl_nif.c`.
+//! # State model
 //!
-//! ## State model
-//!
-//! The implementation is a direct port of the C NIF's pointer/`unused` model.
-//! [`PerWriter`] owns an output `Vec<u8>` whose last element is the byte
-//! currently being filled (always present, initialised to `0x00`). `unused`
-//! is the number of rightmost bits of that byte that are still unassigned
-//! (`1..=8`); bits fill from the most-significant end. This mirrors the C
-//! `ptr`/`unused` pair exactly so the bit-level output matches byte-for-byte.
-//!
-//! ## Scope
-//!
-//! At v0.4 the `encode_per_complete` surface is exercised by `:public_key`'s
-//! generated ASN.1 modules when encoding DER structures.
+//! The implementation mirrors the NIF's pointer/`unused` model. [`PerWriter`]
+//! owns an output `Vec<u8>` whose last element is the byte currently being
+//! filled (always present, initialised to `0x00`). `unused` is the number of
+//! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
+//! most-significant end.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 use crate::iolist::flatten_iolist;
 
-/// The integer error code the `encode_per_complete` NIF surfaces in the
+/// The integer error code `encode_per_complete` surfaces in the
 /// `{error, Code}` tuple on a malformed instruction stream.
 ///
-/// `per_complete` only ever returns `ASN1_ERROR` (-1); the NIF then emits
-/// `{error, '1'}` where `'1'` is the ASCII character literal, i.e. 49
-/// (`asn1_erl_nif.c:1220-1222`). The `ASN1_COMPL_ERROR` path (`{error, 0}`,
-/// line 1224) is the C NIF's allocation-failure branch (`complete_len == 0`),
-/// which cannot occur in DREAM's allocating `Vec` model -- so the observable
-/// error code is always 49. Verified against OTP 29.0.1:
-/// `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}` (a value,
-/// not an exit -- the exported function is the NIF itself).
+/// On a malformed stream the NIF emits `{error, '1'}`, where `'1'` is the
+/// ASCII character literal, i.e. 49. The allocation-failure branch that OTP
+/// uses to produce `{error, 0}` cannot occur in DREAM's allocating `Vec`
+/// model, so the observable error code is always 49. The exported function is
+/// the NIF itself, so this is returned as a normal value rather than an exit.
 const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 
-/// BIF implementation: `asn1rt_nif:encode_per_complete/1`.
+/// BIF implementation of `asn1rt_nif:encode_per_complete/1`.
 ///
-/// Takes an iolist `TagValueList` in OTP's PER internal encoding and returns
-/// the completed, byte-aligned binary, or `{error, Code}` on a malformed
-/// instruction stream.
+/// Takes an iolist in OTP's PER internal encoding and returns the completed,
+/// byte-aligned binary. A malformed instruction stream returns
+/// `{error, 49}` as a normal value rather than raising, because the exported
+/// function is the NIF itself.
 ///
-/// OTP source: `encode_per_complete` (NIF, lines 1202-1231) which delegates
-/// to `per_complete` (lines 119-493).
+/// # Errors
 ///
-/// Error handling: the exported `asn1rt_nif:encode_per_complete/1` is itself
-/// the NIF (see the `-nifs([...])` attribute in `asn1rt_nif.erl`), so the
-/// `handle_error`/`exit` Erlang clauses in that module are dead code. The
-/// observable behaviour is a normal `{error, Code}` return -- verified against
-/// OTP 29.0.1: `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}`
-/// as a value, not an exit.
+/// Returns [`Err`] only when the argument is not an `iolist()`/`binary()`,
+/// in which case it raises `badarg`. Malformed instruction streams are not
+/// errors: they produce `{error, 49}` as a value.
 #[dreamvm_bif_macro::bif(
     module = "asn1rt_nif",
     name = "encode_per_complete",
@@ -168,7 +150,7 @@ impl PerWriter {
     }
 
     /// Insert the `no_bits` least-significant bits of `val`.
-    /// C source: `per_insert_least_sign_bits`, lines 529-553.
+    /// C source: `per_insert_least_sign_bits`.
     fn insert_least_sign_bits(&mut self, no_bits: u8, val: u8) {
         let unused = self.unused;
         if no_bits < unused {
@@ -186,7 +168,7 @@ impl PerWriter {
         }
     }
 
-    /// Pad `no_bits` zero bits. C source: `per_pad_bits`, lines 558-573.
+    /// Pad `no_bits` zero bits. C source: `per_pad_bits`.
     fn pad_bits(&mut self, mut no_bits: u32) {
         while no_bits > 0 {
             if self.unused == 1 {
@@ -200,7 +182,7 @@ impl PerWriter {
     }
 
     /// Insert the most-significant `no_bits` bits of `val`.
-    /// C source: `per_insert_most_sign_bits`, lines 508-527.
+    /// C source: `per_insert_most_sign_bits`.
     fn insert_most_sign_bits(&mut self, no_bits: u8, val: u8) {
         let unused = self.unused;
         if no_bits < unused {
@@ -219,7 +201,7 @@ impl PerWriter {
     }
 
     /// Insert `no_bytes` whole octets, byte-aligning first.
-    /// C source: `per_insert_octets`, lines 699-719.
+    /// C source: `per_insert_octets`.
     fn insert_octets(&mut self, no_bytes: usize, input: &[u8]) {
         if self.unused != 8 {
             self.next_byte();
@@ -234,7 +216,7 @@ impl PerWriter {
     }
 
     /// Insert `no_bytes` octets without aligning first.
-    /// C source: `per_insert_octets_unaligned`, lines 724-746.
+    /// C source: `per_insert_octets_unaligned`.
     fn insert_octets_unaligned(&mut self, no_bytes: usize, input: &[u8]) {
         let unused = self.unused;
         for &val in &input[..no_bytes] {
@@ -252,7 +234,7 @@ impl PerWriter {
     }
 
     /// Insert `no_bytes` octets, excluding the rightmost `in_unused` bits of
-    /// the last octet. C source: `per_insert_octets_except_unused`, 748-789.
+    /// the last octet. C source: `per_insert_octets_except_unused`.
     fn insert_octets_except_unused(&mut self, no_bytes: usize, input: &[u8], in_unused: u8) {
         if in_unused == 0 {
             self.insert_octets_unaligned(no_bytes, input);
@@ -280,7 +262,7 @@ impl PerWriter {
     }
 
     /// Insert `no_bytes` bytes (each 0 or 1) as single bits.
-    /// C source: `per_insert_octets_as_bits`, lines 659-693.
+    /// C source: `per_insert_octets_as_bits`.
     fn insert_octets_as_bits(&mut self, no_bytes: usize, input: &[u8]) -> Result<(), ()> {
         for &b in &input[..no_bytes] {
             match b {
@@ -293,7 +275,7 @@ impl PerWriter {
     }
 
     /// Exact-length bit insertion. C source:
-    /// `per_insert_octets_as_bits_exact_len`, lines 621-651.
+    /// `per_insert_octets_as_bits_exact_len`.
     ///
     /// Each input byte is a single 0/1 bit. The result is exactly
     /// `desired_len` bits, padding with zeros or truncating as needed.
@@ -321,7 +303,7 @@ impl PerWriter {
 
     /// Insert `desired_no` bits taken from `no_bytes` raw bytes (MS-first),
     /// padding with zeros if `desired_no` exceeds the available bits.
-    /// C source: `per_insert_bits_as_bits`, lines 581-618.
+    /// C source: `per_insert_bits_as_bits`.
     fn insert_bits_as_bits(&mut self, desired_no: usize, no_bytes: usize, input: &[u8]) {
         use std::cmp::Ordering;
         match desired_no.cmp(&(no_bytes * 8)) {
@@ -344,7 +326,7 @@ impl PerWriter {
     }
 
     /// Finalise: produce the octet-aligned output buffer.
-    /// C source: `per_complete` tail, lines 485-492.
+    /// C source: `per_complete` tail.
     fn finish(self) -> Vec<u8> {
         // C: ptr points at the current (partially or fully unused) byte.
         // length = (ptr - data). If unused == 8 and ptr != data, the current
@@ -369,7 +351,7 @@ impl PerWriter {
 /// PER complete packing. Processes the OTP internal-encoding instruction
 /// sequence and emits the packed, byte-aligned output binary.
 ///
-/// OTP source: `per_complete`, lines 119-493.
+/// C source: `per_complete`.
 fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
     let mut w = PerWriter::new(input.len());
     let mut i = 0usize;

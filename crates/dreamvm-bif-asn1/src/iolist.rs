@@ -1,11 +1,9 @@
-//! `iolist()` flattening shared by the decode/PER BIFs.
+//! `iolist()` flattening shared by the decode and PER BIFs.
 //!
-//! OTP's `decode_ber_tlv_raw` and `encode_per_complete` NIFs both inspect
-//! their argument via `enif_inspect_iolist_as_binary`
-//! (`lib/asn1/c_src/asn1_erl_nif.c:1265` and `:1208`), which transparently
-//! flattens an arbitrarily-nested `iolist()` into a contiguous byte buffer.
-//! `encode_ber_tlv` takes a `{Tag, Value}` term -- not an iolist -- so it does
-//! NOT use this helper.
+//! `decode_ber_tlv/1` and `encode_per_complete/1` both inspect their argument
+//! the way OTP's NIF does, transparently flattening an arbitrarily-nested
+//! `iolist()` into a contiguous byte buffer. `encode_ber_tlv/1` takes a
+//! `{Tag, Value}` term, not an iolist, so it does not use this helper.
 //!
 //! `iolist()` grammar (per `erlang:iolist_to_binary/1`): a `binary()` is
 //! iolist-flattenable; an `iolist()` is a (possibly improper) list whose

@@ -1,16 +1,14 @@
 //! BIF registry and dispatch table for `dreamvm-bif-asn1`.
 //!
-//! [`BIF_REGISTRY`] is the static slice of all three `asn1rt_nif:*` BIFs.
+//! [`BIF_REGISTRY`] is the static slice of the three `asn1rt_nif:*` BIFs.
 //! [`BifTable`] is built at VM startup from the registry.
 //!
-//! BIF surface (3 BIFs):
+//! BIF surface:
 //! - `asn1rt_nif:encode_per_complete/1`
 //! - `asn1rt_nif:decode_ber_tlv/1`
 //! - `asn1rt_nif:encode_ber_tlv/1`
 //!
-//! These are the three functions that OTP's `asn1rt_nif.so` NIF normally
-//! provides (see `lib/asn1/src/asn1rt_nif.erl` and
-//! `lib/asn1/c_src/asn1_erl_nif.c`).
+//! These are the three functions OTP's `asn1rt_nif` NIF normally provides.
 
 use std::collections::HashMap;
 
@@ -40,9 +38,9 @@ pub struct BifEntry {
     pub function: &'static str,
     /// Erlang arity.
     pub arity: u32,
-    /// Reduction cost. All three BIFs are data-proportional; a fixed cost
-    /// of 10 reductions per call is a conservative placeholder. Calibrate
-    /// with `criterion` benchmarks when the scheduler is active (v0.4+).
+    /// Reduction cost assigned to the BIF. All three BIFs are
+    /// data-proportional; this is a fixed placeholder that can be
+    /// recalibrated against a measured certificate-sized workload.
     pub cost: u32,
     /// The BIF function pointer.
     pub func: BifFn,
@@ -94,7 +92,10 @@ pub struct BifTable {
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     ///
-    /// Panics in debug builds if the same MFA appears twice in the registry.
+    /// # Panics
+    ///
+    /// Panics in debug builds if the registry registers the same
+    /// module/function/arity triple more than once.
     pub fn new() -> Self {
         let mut by_mfa = HashMap::with_capacity(BIF_REGISTRY.len());
         for (idx, entry) in BIF_REGISTRY.iter().enumerate() {
@@ -128,6 +129,17 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not index an entry in [`BIF_REGISTRY`] (for
+    /// example, a handle that came from a different crate's registry).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Err`](Result::Err) carrying the `Exception` the BIF raised
+    /// when a BIF body exits instead of returning a value (for example,
+    /// `decode_ber_tlv/1` on a malformed TLV).
     pub fn dispatch(
         &self,
         bif: BifRef,
