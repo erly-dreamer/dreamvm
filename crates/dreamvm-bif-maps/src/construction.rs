@@ -13,9 +13,8 @@ use crate::helpers::{
 // maps:new/0
 // ---------------------------------------------------------------------------
 
-/// `maps:new/0` -- returns a new empty map.
+/// `maps:new/0`: return an empty map.
 ///
-/// OTP: `lib/stdlib/src/maps.erl` line 601: `new() -> #{}.`
 /// Never raises.
 #[dreamvm_bif_macro::bif(module = "maps", name = "new", arity = 0, cost = 1)]
 pub fn maps_new() -> Result<Term, Exception> {
@@ -26,20 +25,12 @@ pub fn maps_new() -> Result<Term, Exception> {
 // maps:from_list/1
 // ---------------------------------------------------------------------------
 
-/// `maps:from_list/1` -- build a map from a list of `{Key, Value}` tuples.
+/// `maps:from_list/1`: build a map from a list of `{Key, Value}` tuples.
 ///
-/// Raises `error:badarg` if the argument is not a proper list of 2-tuples.
-/// If the same key appears more than once, the last (rightmost) value wins.
+/// Raises `error:badarg` when the argument is not a proper list of 2-tuples.
+/// When the same key appears more than once, the last (rightmost) value wins.
 ///
-/// OTP: `lib/stdlib/src/maps.erl` BIF; implemented in
-/// `erts/emulator/beam/erl_map.c` `maps_from_list_1_helper` (line ~302).
-/// The C code validates list structure and calls `flatmap_from_validated_list`
-/// which sorts keys; duplicate keys: last wins.
-///
-/// Cost is size-proportional (K3 Gap B): OTP `maps_from_list_1` runs through
-/// the `erts_ycf_trap_driver` with `iterations_per_red = 40` (`erl_map.c:606`),
-/// yielding + charging ~1 reduction per 40 list elements. `len(arg1)` is the
-/// input list's length, the cost driver.
+/// Cost is proportional to the input list length.
 #[dreamvm_bif_macro::bif(
     module = "maps",
     name = "from_list",
@@ -64,23 +55,14 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 // maps:to_list/1
 // ---------------------------------------------------------------------------
 
-/// `maps:to_list/1` -- return the key-value pairs as a list of `{Key, Value}` tuples.
+/// `maps:to_list/1`: return the map's key-value pairs as a list of
+/// `{Key, Value}` tuples.
 ///
-/// Accepts either a map or a `maps:iterator/1,2` iterator (OTP's
-/// `MapOrIterator :: map() | iterator()`). For a map, the pairs come out in
-/// sorted key order (DREAM's `Repr::Map` Vec is already sorted). For an
-/// iterator, the pairs come out in iterator order.
+/// Accepts a map or a `maps:iterator/1,2` iterator. For a map, pairs come out
+/// in ascending key order; for an iterator, in iterator order.
 ///
-/// Raises `error:{badmap, MapOrIterator}` if the argument is neither a map nor
-/// a valid iterator.
-///
-/// OTP source: `lib/stdlib/src/maps.erl:526-537`:
-/// ```erlang
-/// to_list(Map) when is_map(Map) -> ... map_next ...;
-/// to_list(Iter) ->
-///     try to_list_from_iterator(next(Iter))
-///     catch error:_ -> error_with_info({badmap, Iter}, [Iter]) end.
-/// ```
+/// Raises `error:{badmap, MapOrIterator}` when the argument is neither a map
+/// nor a valid iterator.
 #[dreamvm_bif_macro::bif(module = "maps", name = "to_list", arity = 1, cost = 2)]
 pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     // Fast path: a direct map term.
@@ -127,15 +109,11 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
 // maps:from_keys/2
 // ---------------------------------------------------------------------------
 
-/// `maps:from_keys/2` -- build a map from a list of keys, all mapped to `Value`.
+/// `maps:from_keys/2`: build a map from a list of `Keys`, all mapped to
+/// `Value`.
 ///
-/// Raises `error:badarg` if the first argument is not a proper list.
-/// Duplicate keys produce a single entry (last write wins, but since the
-/// value is always the same, this is moot).
-///
-/// OTP: `erts/emulator/beam/erl_map.c` `maps_from_keys_2_helper` (line ~272):
-/// validates list, then builds flatmap or hashmap depending on size; all
-/// keys map to the same value.
+/// Raises `error:badarg` when the first argument is not a proper list.
+/// Duplicate keys collapse to a single entry.
 #[dreamvm_bif_macro::bif(module = "maps", name = "from_keys", arity = 2, cost = 3)]
 pub fn maps_from_keys(keys_list: Term, value: Term) -> Result<Term, Exception> {
     let keys = list_to_vec(&keys_list).ok_or_else(badarg)?;
@@ -147,16 +125,12 @@ pub fn maps_from_keys(keys_list: Term, value: Term) -> Result<Term, Exception> {
 // maps:size/1
 // ---------------------------------------------------------------------------
 
-/// `maps:size/1` -- return the number of associations in the map.
+/// `maps:size/1`: return the number of associations in `Map`.
 ///
-/// Raises `error:{badmap, Map}` if the argument is not a map.
+/// Raises `error:{badmap, Map}` when the argument is not a map. (`erlang:map_size/1`
+/// is a separate BIF with the same result.)
 ///
-/// OTP: `lib/stdlib/src/maps.erl` BIF; implemented as a fast flatmap size
-/// read in `erts/emulator/beam/erl_map.c` via `flatmap_get_size`.
-/// Note: `erlang:map_size/1` is a separate BIF that does the same thing;
-/// `maps:size/1` is defined in the stdlib module.
-///
-/// Uses `map_repr` -- O(1) `len()` on both representations; no sort.
+/// O(1) on both representations.
 #[dreamvm_bif_macro::bif(module = "maps", name = "size", arity = 1, cost = 1)]
 pub fn maps_size(map: Term) -> Result<Term, Exception> {
     let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -167,14 +141,11 @@ pub fn maps_size(map: Term) -> Result<Term, Exception> {
 // maps:is_key/2
 // ---------------------------------------------------------------------------
 
-/// `maps:is_key/2` -- returns `true` if `Key` is a key in `Map`, else `false`.
+/// `maps:is_key/2`: return `true` when `Key` is present in `Map`, else `false`.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
+/// Raises `error:{badmap, Map}` when `Map` is not a map.
 ///
-/// OTP: `erts/emulator/beam/erl_map.c` `maps_is_key_2` (line ~230):
-/// `erts_maps_get(key, map) != NULL` ? am_true : am_false.
-///
-/// Uses `map_repr` -- O(log n) for both representations; no sort on HamtMap.
+/// Point lookup is O(log n) and does not sort a large map.
 #[dreamvm_bif_macro::bif(module = "maps", name = "is_key", arity = 2, cost = 1)]
 pub fn maps_is_key(key: Term, map: Term) -> Result<Term, Exception> {
     let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;

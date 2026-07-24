@@ -72,11 +72,10 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static registry for pure native `maps:*` operations.
-///
-/// 18 BIFs in 5 categories: construction/sizing, access/update, iteration,
-/// combination, and the `get/3` default-value variant. Entries are in
-/// module-function-arity alphabetical order.
+/// Static registry of pure native `maps:*` operations across construction and
+/// sizing, access and update, iteration, combination, and the
+/// `erts_internal` iterator protocol. Entries are ordered by module, function,
+/// then arity.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // --- Construction + size (cost = 1-3) ---
     BifEntry {
@@ -314,6 +313,10 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` is not a valid index into [`BIF_REGISTRY`].
     pub fn dispatch(
         &self,
         bif: BifRef,
@@ -457,14 +460,20 @@ impl HoBifTable {
 
     /// Dispatch a higher-order BIF call.
     ///
-    /// Returns `Result<NativeOutcome, Exception>` so that the caller (the interp
-    /// dispatch site) can handle both synchronous results (`NativeOutcome::Return`)
-    /// and the trap+resume path (`NativeOutcome::ApplyFunCall`). (#54 chunk 4)
+    /// Returns [`NativeOutcome`] so the caller (the interpreter dispatch site)
+    /// can handle both synchronous results ([`NativeOutcome::Return`]) and the
+    /// trap-and-resume path ([`NativeOutcome::ApplyFunCall`]).
     ///
-    /// Generic over `P` (not `dyn`) so the HO BIF bodies can name
-    /// `P::Ctx<'_>`; the interp monomorphizes at the call site. The registry
-    /// index is mapped to the corresponding generic function via the entry's
-    /// `(function, arity)` -- robust against registry reordering.
+    /// Generic over `P` rather than `dyn` so the higher-order BIF bodies can
+    /// name `P::Ctx<'_>`; the interpreter monomorphizes at the call site. The
+    /// registry index is mapped to the corresponding generic function via the
+    /// entry's `(function, arity)`, so registry reordering does not change
+    /// dispatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for [`HO_BIF_REGISTRY`], or names a
+    /// `(function, arity)` pair with no dispatch arm.
     pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,

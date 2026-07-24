@@ -1,32 +1,18 @@
-//! Higher-order `maps:*` BIFs.
+//! Higher-order `maps:*` BIFs: the operations that invoke a caller-supplied
+//! closure.
 //!
-//! `maps:update_with/{3,4}` take a `Fun` term as an argument.  They use the
-//! trap+resume substrate (#54): when the implementation is a real interpreter
-//! (`BifProcess::setup_closure_entry` returns `Some`), the closure is set up
-//! for asynchronous dispatch and the BIF returns `NativeOutcome::ApplyFunCall`.
-//! On stub processes (unit tests), `setup_closure_entry` returns `None` and
-//! the synchronous `apply_fun` path is used as a fallback.
+//! `update_with/{3,4}`, `merge_with/3`, `intersect_with/3`, and the
+//! fun-comparator form of `iterator/2` enter a closure through a resumable
+//! continuation. When driven by a real interpreter the closure is set up for
+//! asynchronous dispatch and the BIF returns [`NativeOutcome::ApplyFunCall`],
+//! so a callback can yield, raise, or park on a receive without forcing the
+//! whole map operation to complete synchronously. On stub processes (unit
+//! tests) the synchronous `apply_fun` path is used instead.
 //!
-//! ## OTP sources (`lib/stdlib/src/maps.erl`)
-//!
-//! - `update_with/3`: line 629  (single-key HO; trap+resume via setup_closure_entry)
-//! - `update_with/4`: line 659  (single-key HO with init; trap+resume)
-//! - `merge_with/3`:  line 384  `merge_with(Combiner, Map1, Map2)`
-//! - `intersect_with/3`: line 249 `intersect_with(Combiner, Map1, Map2)`
-//! - `iterator/2` (fun-order): line 1070 `iterator(M, CmpFun)`
-//!
-//! ## Notes
-//!
-//! - `update_with/{3,4}` use the trap+resume substrate via `NativeOutcome::
-//!   ApplyFunCall` when the implementation is a real interpreter; sync
-//!   `apply_fun` fallback on stub processes.
-//! - `merge_with`, `intersect_with`, and fun-order `iterator/2` use the same
-//!   resumable closure-entry path in the interpreter, with synchronous
-//!   `apply_fun` reserved for process stubs.
-//! - `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` intercepts are
-//!   DROPPED (run via maps.beam's user-module body through `erts_internal:map_next`).
-//! - `iterator/1`, `iterator/2` (non-fun), `next/1` are implemented as pure
-//!   BIFs in `iteration.rs`.
+//! `map/2`, `filter/2`, `fold/3`, `foreach/2`, and `filtermap/2` are not
+//! intercepted here: they run as ordinary functions in the `maps` module over
+//! the `erts_internal:map_next/3` iterator protocol. `iterator/1`, `iterator/2`
+//! with an atom order, and `next/1` are pure BIFs elsewhere in this crate.
 
 #![forbid(unsafe_code)]
 
@@ -84,31 +70,18 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 // maps:update_with/3
 // ---------------------------------------------------------------------------
 
-/// `maps:update_with/3` -- replace the value at `Key` with `Fun(OldValue)`.
+/// `maps:update_with/3`: replace the value at `Key` with `Fun(OldValue)`.
 ///
-/// OTP: `lib/stdlib/src/maps.erl` line 629:
-/// ```erlang
-/// update_with(Key, Fun, Map) when is_function(Fun, 1), is_map(Map) ->
-///     case Map of
-///         #{Key := Value} -> Map#{Key := Fun(Value)};
-///         #{} -> error({badkey,Key}, [Key,Fun,Map])
-///     end;
-/// ```
+/// Raises `error:{badmap, Map}` when `Map` is not a map, `error:badarg` when
+/// `Fun` is not a 1-arity fun (checked before the key lookup, so a missing key
+/// with an invalid fun raises `badarg` rather than `badkey`), and
+/// `error:{badkey, Key}` when `Key` is absent. Exceptions raised by `Fun`
+/// propagate.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Raises `error:{badkey, Key}` if `Key` is not present.
-/// Propagates exceptions raised by `Fun`.
-///
-/// (#54 chunk 4) When running inside a real interpreter,
-/// `setup_closure_entry` is used to set up the closure for async dispatch.
-/// The BIF returns `NativeOutcome::ApplyFunCall { cont }` so the scheduler can
-/// park the process. On resume (after the closure returns), `resume_maps_update_with`
-/// splices the new value into the map and returns it.
-///
-/// On stub processes (unit tests), falls back to the synchronous `apply_fun` path.
-///
-/// (Supervisor's `set_pid/3` uses this BIF on each restart to update the
-/// child's pid in the children map; G1f surfaced its absence.)
+/// When driven by a real interpreter the closure is set up for asynchronous
+/// dispatch and this returns [`NativeOutcome::ApplyFunCall`]; the scheduler
+/// resumes it via [`resume_maps_update_with_3`] once the closure returns. On a
+/// stub process the synchronous `apply_fun` path is used.
 pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -178,25 +151,18 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
 // maps:update_with/4
 // ---------------------------------------------------------------------------
 
-/// `maps:update_with/4` -- replace the value at `Key` with `Fun(OldValue)`,
-/// or insert `Init` if `Key` is not present.
+/// `maps:update_with/4`: replace the value at `Key` with `Fun(OldValue)`, or
+/// insert `Init` when `Key` is absent.
 ///
-/// OTP: `lib/stdlib/src/maps.erl` line 659:
-/// ```erlang
-/// update_with(Key, Fun, Init, Map) when is_function(Fun, 1), is_map(Map) ->
-///     case Map of
-///         #{Key := Value} -> Map#{Key := Fun(Value)};
-///         #{} -> Map#{Key => Init}
-///     end;
-/// ```
+/// Raises `error:{badmap, Map}` when `Map` is not a map and `error:badarg`
+/// when `Fun` is not a 1-arity fun. The fun guard is checked even on the
+/// absent-key path, so a valid map with an invalid fun raises `badarg` before
+/// `Init` is inserted. Exceptions raised by `Fun` propagate.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Fun`.
-///
-/// (#54 chunk 4) Same trap+resume substrate as `update_with/3`. When key is
-/// present, sets up the closure and returns `ApplyFunCall`. When key is
-/// absent, inserts `Init` and returns `Term(updated_map)` synchronously
-/// (no fun call needed; no trap).
+/// When `Key` is present the closure is set up for asynchronous dispatch and
+/// this returns [`NativeOutcome::ApplyFunCall`], resumed by
+/// [`resume_maps_update_with_4`]. When `Key` is absent, `Init` is inserted
+/// synchronously with no closure call.
 pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -275,12 +241,9 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 
 /// Resume hook for `maps:update_with/3`.
 ///
-/// Called by the scheduler at `APPLY_FUN_RETURN_SENTINEL` pop with the
-/// closure's return value (`closure_result`). Splices `closure_result` as
-/// the new value at `idx` in `pairs` and returns the updated map.
-///
-/// Returns `NativeOutcome::Return(updated_map)` -- a single fun call, no next
-/// iteration.
+/// Called by the scheduler after the closure returns. Splices `closure_result`
+/// in as the new value at `Key` and returns the updated map. This is a single
+/// fun call with no further iteration.
 pub fn resume_maps_update_with_3(
     pairs: Vec<(Term, Term)>,
     key: Term,
@@ -291,7 +254,8 @@ pub fn resume_maps_update_with_3(
     Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
 }
 
-/// Resume hook for `maps:update_with/4`. Same shape as `/3`.
+/// Resume hook for `maps:update_with/4`, with the same shape as
+/// [`resume_maps_update_with_3`].
 pub fn resume_maps_update_with_4(
     pairs: Vec<(Term, Term)>,
     key: Term,
@@ -306,28 +270,17 @@ pub fn resume_maps_update_with_4(
 // maps:merge_with/3 -- OTP stdlib, line 384
 // ---------------------------------------------------------------------------
 
-/// `maps:merge_with/3` -- merge two maps; on key collision, call `Combiner(K, V1, V2)`.
+/// `maps:merge_with/3`: merge two maps, calling `Combiner(K, V1, V2)` for keys
+/// present in both.
 ///
-/// For keys present in both maps, the result value is `Combiner(Key, V1, V2)`
-/// where `V1` is from `Map1` and `V2` from `Map2`. Keys present in only one
-/// map are included unchanged.
+/// For a key in both maps the result value is `Combiner(Key, V1, V2)` with `V1`
+/// from `Map1` and `V2` from `Map2`. Keys in only one map are kept unchanged.
+/// The combiner always receives arguments in this order regardless of the two
+/// map sizes.
 ///
-/// OTP source: `lib/stdlib/src/maps.erl:384`:
-/// ```erlang
-/// merge_with(Combiner, Map1, Map2) when is_map(Map1), is_map(Map2),
-///                                       is_function(Combiner, 3) ->
-///   ... Iterator = maps:iterator(Map2); merge_with_1(maps:next(Iterator), Map1, Combiner)
-/// ```
-/// We seed the result with Map1's pairs, then iterate over Map2: for each key
-/// also in Map1 we call `Combiner(K, V1, V2)` (V1 from Map1, V2 from Map2);
-/// keys only in Map2 are inserted as-is. The combiner always sees the OTP
-/// argument order regardless of map sizes. (OTP iterates the smaller map and
-/// reverses the combiner to do the same; DREAM does not size-optimise -- see
-/// the perf note in the scope doc.)
-///
-/// Raises `error:badarg` if `Combiner` is not a 3-arity fun (checked first,
-/// before the maps -- matching OTP's `error_type_merge_intersect`).
-/// Raises `error:{badmap, M}` if Map1 or Map2 is not a map.
+/// Raises `error:badarg` when `Combiner` is not a 3-arity fun (checked first,
+/// so an invalid combiner raises `badarg` even when a map is also invalid) and
+/// `error:{badmap, M}` when `Map1` or `Map2` is not a map.
 pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -455,21 +408,14 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
 // maps:intersect_with/3 -- OTP stdlib, line 249
 // ---------------------------------------------------------------------------
 
-/// `maps:intersect_with/3` -- intersection of two maps with combiner.
+/// `maps:intersect_with/3`: intersection of two maps with a combiner.
 ///
-/// Returns a map containing only keys present in both Map1 and Map2. For
-/// each shared key, the value is `Combiner(Key, V1, V2)` where `V1` is from
-/// Map1 and `V2` is from Map2.
+/// Returns a map containing only keys present in both `Map1` and `Map2`. For
+/// each shared key the value is `Combiner(Key, V1, V2)` with `V1` from `Map1`
+/// and `V2` from `Map2`.
 ///
-/// OTP source: `lib/stdlib/src/maps.erl:249`:
-/// ```erlang
-/// intersect_with(Combiner, Map1, Map2) when is_map(Map1), is_map(Map2),
-///                                           is_function(Combiner, 3) ->
-///   ...iterate small map, lookup in big map...
-/// ```
-///
-/// Raises `error:{badmap, M}` if Map1 or Map2 is not a map.
-/// Raises `error:badarg` if `Combiner` is not a 3-arity fun.
+/// Raises `error:badarg` when `Combiner` is not a 3-arity fun (checked first)
+/// and `error:{badmap, M}` when either map is not a map.
 pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -581,19 +527,14 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
 // maps:iterator/2 with fun-order -- OTP stdlib, line 1070
 // ---------------------------------------------------------------------------
 
-/// `maps:iterator/2` with a fun comparator -- create an ordered iterator.
+/// `maps:iterator/2` with a fun comparator: create an iterator ordered by
+/// `CmpFun(A, B) -> boolean()`.
 ///
-/// Sorts the map's keys using `CmpFun(A, B) -> bool` and returns
-/// `[SortedKeys | Map]`. Used when the caller wants a custom ordering.
+/// Sorts the map's keys with `CmpFun` and returns `[SortedKeys | Map]`.
 ///
-/// OTP source: `lib/stdlib/src/maps.erl:1070`:
-/// `iterator(M, CmpFun) when is_map(M), is_function(CmpFun, 2) ->`.
-/// `Keys = lists:sort(CmpFun, maps:keys(M))`.
-/// `[Keys | M]`.
-///
-/// Raises `error:badarg` if `Map` is not a map or `Fun` is not a 2-arity fun.
-/// (Unlike `iterator/1`, the `iterator/2` clauses all guard on `is_map(M)`, so
-/// a non-map falls through to the final `badarg` clause -- not `{badmap, M}`.)
+/// Raises `error:badarg` when `Map` is not a map or `Fun` is not a 2-arity
+/// fun. As with the atom-order form of `iterator/2`, a non-map raises `badarg`
+/// (every clause guards on `is_map(Map)`) rather than `{badmap, M}`.
 pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,

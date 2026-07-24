@@ -1,42 +1,23 @@
 //! `erts_internal:*` BIFs that operate on maps.
 //!
-//! Currently ships `erts_internal:map_next/3` -- the iterator-protocol
-//! primitive that backs `maps.beam`'s `iterator/1`, `next/1`,
-//! `to_list/1`, and the user-module body of `maps:fold/3`. Implementing
-//! it natively lets DREAM drop the `maps:fold/3` HO-BIF intercept so the
-//! user-module body runs (its `Fun(K, V, Acc)` call uses the regular
-//! `CallFun` dispatch path, not `apply_fun`, so a fun that parks on a
-//! receive inside the fold no longer trips
-//! `apply_fun_interp_fault`).
+//! Ships `erts_internal:map_next/3`, the iterator-protocol primitive that backs
+//! the `maps` module's `iterator/1`, `next/1`, and `to_list/1`, plus the
+//! user-module body of `maps:fold/3`. Implementing it natively lets the
+//! `maps:fold/3` callback run on the regular call path, so a fun that parks on a
+//! receive inside the fold unwinds the same way it would at any other call site.
 //!
-//! ## OTP citation
+//! `map_next/3` returns two shapes depending on `Mode`. In iterator mode an
+//! empty slice yields the atom `none`; a non-empty slice yields a nested
+//! `{K, V, NextIter}` chain terminating in `none`. In list mode it prepends
+//! `[{K, V}, ...]` onto the supplied accumulator.
 //!
-//! `erts/emulator/beam/erl_map.c::erts_internal_map_next_3`
-//! (`erts_internal_map_next/3` BIF). Header comment at line ~3580
-//! documents the two return shapes:
-//!
-//! ```text
-//! iterator: {K1, V1, {K2, V2, none | [Path | Map]}}
-//! list:     [Path, Map | [{K1,V1},{K2,V2} | Acc]]
-//!           or, if no associations remain,
-//!           [{K1,V1},{K2,V2} | Acc]
-//! ```
-//!
-//! ## DREAM-specific simplifications
-//!
-//! OTP yields incrementally for large hashmaps (chunked by remaining
-//! reduction budget, with a `Path` continuation when more work is left).
-//! DREAM's `Repr::Map` is a sorted `Vec<(Term, Term)>` -- typically
-//! small in practice -- so we emit the entire (path-onwards) slice in
-//! one call. Path values we accept:
-//!
-//! - integer `0`: emit the full slice from index 0.
-//! - integer `N > 0`: emit the slice from index `N` (for resume calls
-//!   that future incremental work might generate).
-//! - list of keys (ordered/reversed/fun iterators): visit the keys in the
-//!   order they appear in the path. Matching OTP's `ordered_badarg` branch, a
-//!   key in the path that is **absent** from the map, or an **improper tail**,
-//!   raises `badarg` -- it is not silently skipped or truncated.
+//! DREAM emits the entire remaining slice in one call rather than chunking by
+//! reduction budget the way OTP does for large hashmaps. The `Path` argument
+//! selects where iteration resumes: integer `0` starts at the first entry,
+//! integer `N` starts at entry `N`, and a list of keys (the form produced by
+//! `ordered`, `reversed`, and fun-comparator iterators) visits those keys in
+//! listed order. Matching OTP, a path key that is absent from the map, or an
+//! improper-list tail, raises `badarg` rather than being skipped or truncated.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -45,37 +26,17 @@ use erly_symbols::Atom;
 
 use crate::helpers::as_map;
 
-/// `erts_internal:mc_iterator/1` -- map-comprehension iterator entry.
+/// `erts_internal:mc_iterator/1`: map-comprehension iterator entry.
 ///
-/// Compiler-generated code for `[ ... || K := V <- Map ]` calls this once
-/// at comprehension entry. OTP source (`erts/preloaded/src/erts_internal.erl`):
+/// Compiler-generated code for `[ Expr || K := V <- Map ]` calls this once at
+/// comprehension entry. A map delegates to `map_next(0, Map, iterator)`; an
+/// iterator of the form `[Path | Map]` delegates to
+/// `map_next(Path, Map, iterator)` and returns `[]` on a `badarg`; an
+/// already-valid iterator (`{K, V, Iter}` or `none`) is returned unchanged.
 ///
-/// ```erlang
-/// mc_iterator(Map) when is_map(Map) ->
-///     erts_internal:map_next(0, Map, iterator);
-/// mc_iterator([Path | Map]) ->
-///     try erts_internal:map_next(Path, Map, iterator) of
-///         Iter -> Iter
-///     catch error:badarg -> [] end;
-/// mc_iterator(MapIter) ->
-///     case is_map_iter(MapIter) of
-///         true -> MapIter;
-///         false -> []
-///     end.
-/// ```
-///
-/// Returns whatever `map_next/3` produces: the atom `none` (empty map),
-/// or a `{K, V, NextIter}` triple chain.
-///
-/// Non-map or non-iterator inputs return the empty list `[]`, not `false`.
-/// The compiler-generated comprehension code reaches a `bad_generator`
-/// error path only when this returns `[]` AND the original argument was
-/// not iterable -- but the outer test for the comprehension's first
-/// `is_nil` check matches an empty result either way, so an empty map /
-/// empty iterator / non-iterable all surface as "no iterations" without
-/// raising. (The compiler emits a `bad_generator` error only on the
-/// inner lambda when the iterator state shape is unrecognised, not
-/// here.)
+/// Non-map, non-iterator inputs return the empty list `[]` rather than raising,
+/// so an empty map, an exhausted iterator, and a non-iterable value all surface
+/// as "no iterations."
 // `arity` is derived from the signature; `cost` of 1 is the macro default.
 // `name` stays because the Rust ident is arity-decorated (`bif_mc_iterator`),
 // not the BEAM name.
@@ -114,18 +75,14 @@ pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
     Ok(Term::nil())
 }
 
-/// `erts_internal:mc_refill/1` -- advance a map-comprehension iterator.
+/// `erts_internal:mc_refill/1`: advance a map-comprehension iterator.
 ///
 /// Compiler-generated code calls this when the iterator is shaped as
-/// `[Path | Map]` (i.e. needs a refill batch). OTP source:
+/// `[Path | Map]` to fetch the next batch. It delegates to
+/// `map_next(Path, Map, iterator)`.
 ///
-/// ```erlang
-/// mc_refill([Path | Map]) ->
-///     erts_internal:map_next(Path, Map, iterator).
-/// ```
-///
-/// Raises `error:badarg` for any non-`[Path | Map]` input -- matching
-/// OTP, which has only one clause and crashes on a shape mismatch.
+/// Raises `error:badarg` for any argument that is not a `[Path | Map]` pair,
+/// matching OTP's single-clause definition.
 #[bif(module = "erts_internal", name = "mc_refill")]
 pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
     if let ReprView::Cons(cell_h, cell_t) = arg.view()
@@ -140,7 +97,7 @@ pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
     Err(Exception::badarg_no_interner())
 }
 
-/// `erts_internal:map_next/3` -- the iterator-protocol primitive.
+/// `erts_internal:map_next/3`: the iterator-protocol primitive.
 ///
 /// `Path` is an integer index into the map's sorted entries (DREAM's
 /// `Repr::Map` is a sorted `Vec`, so integer `N` resumes at entry `N`).

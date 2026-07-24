@@ -12,26 +12,10 @@ use crate::helpers::{as_map, badarg, badmap};
 // maps:keys/1
 // ---------------------------------------------------------------------------
 
-/// `maps:keys/1` -- return all keys of `Map` as a list, in any order.
+/// `maps:keys/1`: return all keys of `Map` as a list.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-///
-/// OTP: `erts/emulator/beam/erl_map.c` `maps_keys_1` (line ~210):
-/// walks the flatmap key tuple and returns a list. For flatmaps the order
-/// is the sorted key order (DREAM's Vec is sorted, so DREAM returns
-/// keys in sorted BEAM term order, which is a valid "any order" result).
-///
-/// Cost is size-proportional (K3 Gap B): OTP `maps_keys_1` runs through the
-/// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:1242`),
-/// yielding + charging ~1 reduction per 15 entries. `len(arg1)` counts the
-/// map's key-value pairs (the cost DSL sizes both the small and HAMT shapes).
-///
-/// Perf: builds the cons chain directly off the sorted slice by reverse
-/// iteration, skipping the intermediate `Vec<Term>` the earlier
-/// `collect()`-then-`vec_to_list` shape paid. Mirrors the lists wave-1
-/// borrow-stream discipline: the per-entry work is one clone + one cons cell,
-/// with no transient Vec allocation. Iteration order (ascending BEAM term
-/// order for small maps, sorted for HAMT) is unchanged.
+/// Raises `error:{badmap, Map}` when `Map` is not a map. The keys come out in
+/// ascending BEAM term order. Cost is proportional to the map size.
 #[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_keys(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -46,21 +30,10 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
 // maps:values/1
 // ---------------------------------------------------------------------------
 
-/// `maps:values/1` -- return all values of `Map` as a list, in any order.
+/// `maps:values/1`: return all values of `Map` as a list.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-///
-/// OTP: `erts/emulator/beam/erl_map.c` `maps_values_1` (line ~220):
-/// walks the flatmap value array and returns a list. Order follows key order
-/// for flatmaps.
-///
-/// Cost is size-proportional (K3 Gap B): OTP `maps_values_1` runs through the
-/// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:2299`),
-/// matching `maps:keys/1`. `len(arg1)` counts the map's key-value pairs.
-///
-/// Perf: builds the cons chain directly off the sorted slice by reverse
-/// iteration, skipping the intermediate `Vec<Term>` the earlier
-/// `collect()`-then-`vec_to_list` shape paid (same shape as `keys/1`).
+/// Raises `error:{badmap, Map}` when `Map` is not a map. Values follow key
+/// order. Cost is proportional to the map size.
 #[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_values(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -75,17 +48,13 @@ pub fn maps_values(map: Term) -> Result<Term, Exception> {
 // maps:iterator/1 -- OTP stdlib, line 1000
 // ---------------------------------------------------------------------------
 
-/// `maps:iterator/1` -- create an iterator over `Map`.
+/// `maps:iterator/1`: create an iterator over `Map`.
 ///
-/// Equivalent to `maps:iterator(Map, undefined)`. Returns `[0 | Map]` --
-/// the canonical OTP form for an undefined-order iterator over a flatmap.
-/// DREAM's `Repr::Map` is always sorted by key, so undefined-order and
-/// ordered-order traversal produce the same sequence in practice.
+/// Equivalent to `maps:iterator(Map, undefined)`. Returns `[0 | Map]`, the
+/// canonical undefined-order iterator form. DREAM stores small maps in sorted
+/// key order, so undefined-order and ordered traversal visit the same sequence.
 ///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-///
-/// OTP source: `lib/stdlib/src/maps.erl:1000`:
-/// `iterator(M) when is_map(M) -> iterator(M, undefined)`.
+/// Raises `error:{badmap, Map}` when `Map` is not a map.
 #[dreamvm_bif_macro::bif(module = "maps", name = "iterator", arity = 1, cost = 2)]
 pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
     let _ = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -97,48 +66,29 @@ pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
 // maps:iterator/2 -- OTP stdlib, line 1055
 // ---------------------------------------------------------------------------
 
-/// `maps:iterator/2` -- create an ordered iterator over `Map`.
+/// `maps:iterator/2`: create an iterator over `Map` with a chosen `Order`.
 ///
-/// `Order` can be:
-/// - `undefined` -- any order (same as `iterator/1`). Returns `[0 | Map]`.
-/// - `ordered`   -- ascending BEAM term order. Returns `[Keys | Map]` where
-///                  `Keys` is the key list in ascending sorted order.
-/// - `reversed`  -- descending BEAM term order. Returns `[RevKeys | Map]`
-///                  where `RevKeys` is the key list in reverse sorted order.
-/// - `Fun(A, B) -> bool` -- custom ordering. Returns `[SortedKeys | Map]`
-///                          where `SortedKeys` is the key list sorted by Fun.
-///                          Handled via the HO path in `higher_order.rs`.
+/// `Order` selects the visit sequence:
 ///
-/// Raises `error:badarg` if `Map` is not a map OR `Order` is invalid. Note
-/// this differs from `iterator/1`, which raises `{badmap, Map}`: OTP's
-/// `iterator/2` clauses all guard on `is_map(M)`, so a non-map falls through
-/// to the final `iterator(M, Order) -> badarg` clause.
+/// - `undefined`: any order (same as `iterator/1`); returns `[0 | Map]`.
+/// - `ordered`: ascending BEAM term order; returns `[Keys | Map]` where `Keys`
+///   is the ascending key list.
+/// - `reversed`: descending BEAM term order; returns `[RevKeys | Map]`.
+/// - `Fun(A, B) -> boolean()`: custom ordering; returns `[SortedKeys | Map]`.
+///   A fun `Order` is handled by the higher-order dispatch table, not this BIF.
 ///
-/// OTP source: `lib/stdlib/src/maps.erl:1057-1075`:
-/// ```erlang
-/// iterator(M, undefined) when is_map(M) -> [0 | M];
-/// iterator(M, ordered)  when is_map(M) -> [lists:sort(maps:keys(M)) | M];
-/// iterator(M, reversed) when is_map(M) -> [reverse-sorted keys | M];
-/// iterator(M, CmpFun)   when is_map(M), is_function(CmpFun, 2) -> [Keys | M];
-/// iterator(M, Order) -> badarg_with_info([M, Order]).
-/// ```
+/// The iterator term `[Keys | Map]` is observable from Erlang (a caller can
+/// pattern-match it before calling `next/1`), so the ordered and reversed
+/// forms materialise the key list rather than returning `[0 | Map]`.
 ///
-/// ## DREAM note on `ordered`
+/// Raises `error:badarg` when `Map` is not a map or `Order` is not one of the
+/// values above. This differs from `iterator/1`, which raises `{badmap, Map}`:
+/// every `iterator/2` clause guards on `is_map(Map)`, so a non-map falls
+/// through to the final `badarg` clause.
 ///
-/// OTP's `ordered` path sorts `maps:keys(M)` via `erts_internal:cmp_term`.
-/// DREAM's `Repr::Map` is already maintained in sorted BEAM term order, so
-/// the key list is the map's key sequence as-is. The iterator term `[Keys | M]`
-/// is **observable from Erlang** (pattern-matchable before `next/1`), so DREAM
-/// must materialise the key list -- returning `[0 | M]` would be a visible
-/// divergence from OTP.
-///
-/// ## Fun-comparator path
-///
-/// When `Order` is a fun, the key list is sorted using it synchronously (via
-/// `apply_fun` on the process). This is a higher-order operation living in
-/// `higher_order.rs` (`maps_iterator_2_fun_ho`); the interpreter routes Fun
-/// Order there. The pure-BIF form here raises `badarg` on `Repr::Fun` because
-/// it has no process context to call the comparator.
+/// When `Order` is a fun this pure-BIF form raises `badarg`; the interpreter
+/// routes a fun `Order` to the higher-order table, which has a process context
+/// to call the comparator.
 #[dreamvm_bif_macro::bif(module = "maps", name = "iterator", arity = 2, cost = 3)]
 pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
     // Non-map raises badarg rather than badmap: every OTP iterator/2 clause guards
@@ -184,21 +134,16 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
 // maps:next/1 -- OTP stdlib, line 1110
 // ---------------------------------------------------------------------------
 
-/// `maps:next/1` -- advance an iterator one step.
+/// `maps:next/1`: advance an iterator one step.
 ///
 /// Accepts three iterator forms:
-/// - `{K, V, Iter}` -- already a decoded triple: return it directly. This is
-///   the form produced by previous `next/1` calls or by `erts_internal:map_next`.
-/// - `[Path | Map]` -- an improper list iterator: dispatch to
-///   `erts_internal:map_next(Path, Map, iterator)` logic.
-/// - `none` -- exhausted iterator: return `none`.
+///
+/// - `{K, V, Iter}`: an already-decoded triple, returned as-is.
+/// - `[Path | Map]`: an improper-list iterator, dispatched to
+///   `erts_internal:map_next(Path, Map, iterator)`.
+/// - `none`: an exhausted iterator, returning `none`.
 ///
 /// Raises `error:badarg` for any other argument.
-///
-/// OTP source: `lib/stdlib/src/maps.erl:1110`:
-/// `next({K, V, I}) -> {K, V, I}`.
-/// `next([Path | Map]) -> erts_internal:map_next(Path, Map, iterator)`.
-/// `next(none) -> none`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "next", arity = 1, cost = 2)]
 pub fn maps_next(iter: Term) -> Result<Term, Exception> {
     match iter.view() {
