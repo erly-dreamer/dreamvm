@@ -179,8 +179,7 @@ container entry points that pass application configuration through inherited
 descriptors. DREAM reads each descriptor to EOF, closes it, and keeps the
 parsed value available if the VM restarts. Multiple `-config` and `-configfd`
 sources retain their command-line order, so the last value for an application
-key wins just as it does on OTP. This descriptor form is currently available
-on Unix.
+key wins just as it does on OTP. This descriptor form is available on Unix.
 
 The launcher also reads Erlang's standard flag environment variables. Flags
 are applied as `ERL_AFLAGS`, the command line, `ERL_FLAGS`, then `ERL_ZFLAGS`.
@@ -201,9 +200,7 @@ starting or contacting EPMD, and keeps both arguments available through
 `init:get_arguments/0`. This is useful for code that only conditionally starts
 distribution. DREAM's native distribution still relies on EPMD, so a later
 `net_kernel:start` returns `{error, nodistribution}` and a statically named node
-fails with a clear alternative-carrier diagnostic. DREAM will accept those
-distributed forms when it has a carrier that owns discovery and registration
-without EPMD.
+fails with a clear alternative-carrier diagnostic.
 
 `dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
 child. During boot its local `file_server_2` and `user` processes relay file
