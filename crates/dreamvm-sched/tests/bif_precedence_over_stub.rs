@@ -1,7 +1,14 @@
 //! Phase 0 (task #71) regression: a function registered as a native BIF wins
 //! over an auto-loaded `.beam` body whose code is `erlang:nif_error(undef)`
-//! (the OTP C-BIF stub shape). Exercised through every cross-module dispatch
-//! site so a regression on any one site is caught here.
+//! (the OTP C-BIF stub shape). Exercised through every BEAM-side cross-module
+//! dispatch site so a regression on any one site is caught here.
+//!
+//! NOT covered: the host eval entry (`spawn_apply_trampoline`), which resolves
+//! the module table without consulting the BIF table, so `Node::eval`,
+//! `Fiber::eval`, and typed imports do not hold this invariant. See the
+//! "Host eval entry ignores native BIF precedence" backlog entry; add that site
+//! here when it is fixed. Do not read this file as proof of exhaustiveness
+//! until then.
 //!
 //! ## Why this matters
 //!

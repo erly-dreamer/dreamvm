@@ -423,9 +423,32 @@ first, and then rebuild DREAM against the result.
   file does not cover. A likely-cheaper fix than duplicating the precedence
   check is to have the transient runner enter through the existing
   apply path rather than jumping straight into module bytecode. Extend the
-  precedence test with the host-eval site as part of the fix, and drop the
+  precedence test with the host-eval site as part of the fix (its module doc
+  currently carries an explicit not-covered note pointing here), and drop the
   limitation note from `docs/known-limitations.md`, the calling-beam example
   README, and `docs/guides/calling-beam-from-rust.md`.
+  **Severity is probably worse than the observed `undef`, and that is
+  unverified.** The observed symptom is a loud raise because the shadowed
+  `erlang.beam` bodies are `nif_error` stubs. Where DREAM's native BIFs are
+  authoritative for a module whose loaded OTP body is real code rather than a
+  stub -- `gen_tcp` / `inet` are the documented cases -- the same missing check
+  would silently run OTP's bytecode instead of DREAM's implementation, which is
+  a wrong-implementation path rather than a crash. This was reasoned from the
+  dispatch code, not reproduced; establish it empirically before deciding
+  priority.
+- **Two Rust-to-BEAM call-path diagnostics point away from the actual rule.**
+  Both surfaced while writing the calling-beam example; both are wrong-signpost
+  errors rather than missing features.
+  `MfaParseError::Format` renders as "mfa string must have the form
+  `module:function/arity`", which is misleading for the most common Elixir
+  target: `"Elixir.Foo:bar/1"` *has* that form and still fails, because an
+  uppercase-initial module is not a bare Erlang atom and needs quoting
+  (`"'Elixir.Foo':bar/1"`). The message should name the quoting rule when the
+  module segment fails to parse and the input starts with an uppercase letter.
+  Separately, a non-`#[import]` item inside a `#[beam_module]` module fails as
+  `expected `fn`` at the offending token; the macro knows the rule ("every item
+  needs `#[import]` or `#[import(inline)]`") and should say it. `MfaParseError`
+  lives in erly, so that half coordinates with the erly consumption lane.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. X448 is now in the safe-Rust default build (the `x448`
   crate). The optional OpenSSL backend covers SRP, RSA X9.31, DSS, Ed448, and
