@@ -1,4 +1,12 @@
-//! Typed Rust counter called by the Erlang half of the example.
+//! Typed Rust counter assembled with an Erlang (rebar3) application into one
+//! `dreamvm build` executable. The Erlang module starts this service with
+//! `dreamvm:spawn_native/3` and calls it over the ordinary `gen_server`
+//! protocol; both sides share the same tagged tuples.
+//!
+//! `dream.build.toml` selects the `otp` runtime profile, compiles the rebar3
+//! application, and links this crate. See the example `README.md` for the
+//! clean-directory run, plus `docs/rust-interop/07-assembly.md` and
+//! `docs/rust-interop/12-coming-from-erlang.md`.
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;
