@@ -1,4 +1,12 @@
-//! Typed Rust counter called by the Gleam half of the example.
+//! Typed Rust counter assembled with a Gleam application into one
+//! `dreamvm build` executable. The Gleam module starts this service with
+//! `dreamvm:spawn_native/3` and calls it through `gen_server:call/2`; both
+//! sides share the same tagged tuples, so there is no project-specific
+//! bridge layer.
+//!
+//! `dream.build.toml` selects the `otp` runtime profile, compiles the Gleam
+//! project, and links this crate. See the example `README.md` for the
+//! clean-directory run and `docs/rust-interop/07-assembly.md`.
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;
