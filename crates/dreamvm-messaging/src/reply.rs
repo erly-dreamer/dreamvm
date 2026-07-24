@@ -192,9 +192,9 @@ impl ReplyTo {
     /// capability obtained by applying [`crate::classify`] to a raw gen-call
     /// envelope in the current native call. It does not suspend.
     ///
-    /// On the wire this sends `{Tag, Reply}` -- to the caller pid for the plain
-    /// form, or to the alias ref (which routes to the owner) for the alias form
-    /// (`gen.erl` `reply/2`, lines 549-554).
+    /// On the wire this sends `{Tag, Reply}`: to the caller pid for the plain
+    /// form, or to the alias ref (which routes to its owner) for the alias form
+    /// (`gen:reply/2`).
     ///
     /// The generic accepts both concrete environments and `&mut dyn EnvOps`.
     ///

@@ -15,7 +15,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 /// its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
-    /// A process id -- resolves to itself.
+    /// A process id; resolves to itself.
     Pid(Pid),
     /// A locally registered name (`erlang:whereis/1`).
     Name(Atom),
@@ -139,6 +139,12 @@ impl Dest {
     /// [`DestError::NeedsResolver`] here.
     ///
     /// The generic accepts both a concrete environment and `&mut dyn EnvOps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DestError::NotRegistered`] when a local name is not currently
+    /// registered, and [`DestError::NeedsResolver`] for the destinations whose
+    /// resolver lives in the runtime rather than the `Env` context.
     pub fn resolve<E: EnvOps + ?Sized>(&self, env: &mut E) -> Result<Pid, DestError> {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),

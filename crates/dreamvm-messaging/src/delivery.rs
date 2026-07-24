@@ -20,7 +20,7 @@ use crate::reply::{ReplyScope, ReplyTo};
 /// its [`KernelMask`].
 #[derive(Debug)]
 pub enum Delivery<T> {
-    /// A `{'$gen_call', {FromPid, Tag}, Msg}` -- a synchronous request. `msg`
+    /// A `{'$gen_call', {FromPid, Tag}, Msg}`: a synchronous request. `msg`
     /// is the decoded protocol value; `from` is the typed reply capability.
     Call {
         /// The decoded request payload.
@@ -31,7 +31,7 @@ pub enum Delivery<T> {
         /// parsed inside an in-scheduler native call.
         from: ReplyTo,
     },
-    /// A `{'$gen_cast', Msg}` -- a fire-and-forget request.
+    /// A `{'$gen_cast', Msg}`: a fire-and-forget request.
     Cast(T),
     /// A plain message that decoded as your protocol `T` but carried no OTP
     /// envelope.
@@ -252,8 +252,8 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
 }
 
 /// Decode a proper list of pids (`[Pid, ..]`), or `None` if any element is not
-/// a pid or the list is improper -- in which case the message is not the pg
-/// shape we thought and falls through to [`classify`].
+/// a pid or the list is improper. In that case the message is not the pg shape
+/// we thought and falls through to [`classify`].
 fn decode_pid_list(list: &Term) -> Option<Vec<Pid>> {
     let mut out = Vec::new();
     let mut cur = list;

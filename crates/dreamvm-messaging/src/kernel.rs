@@ -2,10 +2,10 @@
 //! [`classify`](crate::classify).
 //!
 //! The verb-argument + process-stored types ([`Sig`](crate::Sig) /
-//! [`KernelMask`](crate::KernelMask)) live in `dreamvm-bif-traits` -- the
-//! lowest layer shared by environment verbs and process flags. This crate
-//! re-exports them alongside the decode-side [`NodeType`], [`NodeDownReason`],
-//! and [`NodeInfo`] values.
+//! [`KernelMask`](crate::KernelMask)) live in `dreamvm-bif-traits`, shared by
+//! the environment verbs and the process flags. This crate re-exports them
+//! alongside the decode-side [`NodeType`], [`NodeDownReason`], and [`NodeInfo`]
+//! values.
 
 use dreamvm_nif::OwnedTerm;
 use dreamvm_term::{ReprView, Term};
@@ -16,7 +16,7 @@ use dreamvm_term::{ReprView, Term};
 pub enum NodeType {
     /// A normally-connected node (`visible`).
     Visible,
-    /// A hidden node -- `-hidden` / a C-node (`hidden`).
+    /// A hidden node, started with the `-hidden` flag, or a C-node (`hidden`).
     Hidden,
 }
 
@@ -30,13 +30,13 @@ pub enum NodeType {
 /// modelling the whole open world.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDownReason {
-    /// `disconnect` -- an explicit `net_kernel:disconnect/1`.
+    /// `disconnect`: an explicit `net_kernel:disconnect/1`.
     Disconnect,
-    /// `net_tick_timeout` -- the peer missed its net-tick heartbeat.
+    /// `net_tick_timeout`: the peer missed its net-tick heartbeat.
     NetTickTimeout,
-    /// `send_net_tick_failed` -- sending a net tick to the peer failed.
+    /// `send_net_tick_failed`: sending a net tick to the peer failed.
     SendNetTickFailed,
-    /// `connection_closed` -- the distribution connection dropped or a frame
+    /// `connection_closed`: the distribution connection dropped or a frame
     /// was malformed.
     ConnectionClosed,
     /// An unrecognised reason, its original term intact.
@@ -75,7 +75,7 @@ pub struct NodeInfo {
 }
 
 impl NodeInfo {
-    /// Decode a topology `Info` term -- either the proplist form
+    /// Decode a topology `Info` term, accepting either the proplist form
     /// (`[{connection_id, Id}, {node_type, Type}, {nodedown_reason, Reason}]`)
     /// or the OTP-26+ flat-map form. An unknown key is ignored. A term that is
     /// not a map or a proper list of two-tuples is not a topology-info value.

@@ -20,8 +20,8 @@
 //! This host recognises that reason structurally and surfaces it as
 //! [`ImportError::InlineSuspended`], so the Rust caller gets a typed
 //! instruction to remove `inline` rather than an opaque crash. Likewise an
-//! `undef` (the target is not exported -- a stale reload dropped it) surfaces as
-//! [`ImportError::Undef`], matched from the `undef` reason atom and the first
+//! `undef` (the target is not exported, e.g. a stale reload dropped it) surfaces
+//! as [`ImportError::Undef`], matched from the `undef` reason atom and the first
 //! captured stack frame naming this import's target, never from rendered text.
 
 use std::cell::RefCell;

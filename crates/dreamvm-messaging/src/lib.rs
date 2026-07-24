@@ -1,9 +1,21 @@
-//! Typed mailbox protocols for native DREAM processes.
+//! Typed mailbox protocols and delivery classification for native DREAM
+//! processes.
 //!
-//! This crate defines request/reply types, OTP destination forms, and the
-//! [`Delivery`] values returned by native receive operations. Most applications
-//! use these items through `dreamvm_native::messaging` or
-//! `dreamvm_native::prelude`.
+//! Define a request/reply protocol as a Rust type, then classify an incoming
+//! mailbox term into a [`Delivery`] that separates OTP envelopes (`gen_call`,
+//! `gen_cast`, monitor downs, trapped exits) and the kernel events a process
+//! subscribed to, from ordinary messages. [`ReplyTo`] answers a received call;
+//! [`Dest`] and [`IntoDest`] name a call's destination; [`Request`] ties a
+//! request type to its reply type.
+//!
+//! Most applications use these items through `dreamvm_native::messaging` or
+//! `dreamvm_native::prelude` rather than depending on this crate directly.
+//!
+//! # Quick start
+//!
+//! Derive [`Request`] on a term-encoded struct to give it a typed reply. The
+//! same protocol serves a fiber, a typed service, and an Erlang or Elixir
+//! `gen_server:call` caller, with no separate bridge protocol:
 //!
 //! ```
 //! use dreamvm_messaging::Request;
@@ -20,23 +32,56 @@
 //! reply_type_is_part_of_the_protocol(Increment { by: 2 });
 //! ```
 //!
-//! [`classify`] decodes ordinary messages, gen_call and gen_cast envelopes,
-//! monitor downs, and trapped exits into [`Delivery`], plus the node, signal,
-//! and pg notifications selected by its [`KernelMask`] argument. A message
-//! that does not match the chosen protocol remains available as
-//! [`Delivery::Foreign`] with its original detached term intact.
+//! # Background: how BEAM processes talk
 //!
-//! [`ReplyTo`] answers a received call through its native process context or
-//! the VM-scoped host facade. A capability parsed from a raw envelope inside
-//! an in-scheduler native call uses
-//! [`ReplyTo::reply_in_env`] with [`EnvOps`](dreamvm_bif_traits::EnvOps).
-//! [`Dest`] and [`IntoDest`] represent the destination forms accepted by OTP
-//! calls. [`ProcessMonitor`] and [`ProcessEffectError`] are shared by the
-//! native process homes.
+//! BEAM processes communicate only by asynchronous message passing: one
+//! process places a term in another's mailbox, and the receiver decides when
+//! to read it. OTP's `gen` behaviors layer request/reply semantics on top of
+//! that by wrapping the payload in an envelope the receiver recognizes, such
+//! as `{'$gen_call', {FromPid, Tag}, Msg}` for a synchronous call or
+//! `{'$gen_cast', Msg}` for a fire-and-forget cast.
 //!
-//! Deliveries own all detached term storage. A process may therefore keep a
-//! delivery across a cooperative suspension without retaining a borrow into a
-//! movable process heap.
+//! A native DREAM process pulls the raw term out of its mailbox. [`classify`]
+//! inspects that term and returns a [`Delivery`]: a typed [`Delivery::Call`]
+//! when the envelope matches and its payload decodes as the protocol `T`, or a
+//! [`Delivery::Foreign`] carrying the untouched original term when it does not.
+//! This keeps protocol mismatches visible to the receiver instead of silently
+//! dropping them.
+//!
+//! # Main entry points
+//!
+//! - [`classify`] decodes one mailbox term into a [`Delivery<T>`], recognizing
+//!   the kernel event sources enabled by its [`KernelMask`] argument.
+//! - [`Delivery`] is the result: call, cast, info, down, exit, signal, node,
+//!   pg, or foreign.
+//! - [`ReplyTo`] is the single-use reply capability carried by
+//!   [`Delivery::Call`].
+//! - [`Request`] and its derive associate a request type with its reply type.
+//! - [`Dest`] and [`IntoDest`] name the destination forms accepted by OTP
+//!   calls: pid, registered name, `{name, node}`, `global`, and `via`.
+//! - [`gen_call_send`] issues an OTP `$gen_call` from inside an in-scheduler
+//!   [`EnvOps`](dreamvm_bif_traits::EnvOps) and returns the ref to await.
+//! - [`ProcessMonitor`] wraps a monitor ref so it compares directly with the
+//!   one carried by [`Delivery::Down`].
+//!
+//! # Related crates
+//!
+//! Application authors normally reach these types through the `dreamvm-native`
+//! facade (`dreamvm_native::messaging`). `dreamvm-term` supplies the term and
+//! detached storage the deliveries own, and `erly-symbols` supplies the
+//! canonical pid, ref, and atom identities this crate wraps.
+//!
+//! # Runtime stance
+//!
+//! This crate is data only. It performs no I/O, holds no scheduler or runtime
+//! handle, and has no dependency on Tokio, the process table, or the VM.
+//! Runtime effects cross [`EnvOps`](dreamvm_bif_traits::EnvOps) or an opaque
+//! VM scope supplied by the runtime facade.
+//!
+//! Every [`Delivery`] owns its detached [`OwnedTerm`] storage, so a native
+//! process can keep one across a cooperative suspension (a receive that
+//! yields, then resumes) without retaining a borrow into a movable process
+//! heap.
 
 // The messaging vocabulary reaches no privileged VM effect except through the
 // `Env` facade; it has no reason to touch `unsafe`.
@@ -69,15 +114,15 @@ pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 pub use request::Request;
 
 /// The kernel-subscription vocabulary the `Env` verbs take and `ProcessFlags`
-/// stores, re-exported from `dreamvm-bif-traits` (its home layer) so a native
-/// author reaches it through `dreamvm-messaging` like the rest of the surface.
+/// stores, re-exported from `dreamvm-bif-traits` so a native author reaches it
+/// through `dreamvm-messaging` alongside the rest of the surface.
 pub use dreamvm_bif_traits::{KernelMask, Sig};
 
 /// The application-facing owner for arbitrary BEAM values carried by
 /// deliveries and destinations.
 pub use dreamvm_nif::OwnedTerm;
 
-/// `#[derive(Request)]` with `#[reply(T)]` -- emits `impl Request` naming the
+/// `#[derive(Request)]` with `#[reply(T)]` emits `impl Request`, naming the
 /// associated `Reply` type. Re-exported from `dreamvm-nif-derive` so a protocol
 /// crate needs only `dreamvm-messaging` in scope.
 pub use dreamvm_nif_derive::Request;
