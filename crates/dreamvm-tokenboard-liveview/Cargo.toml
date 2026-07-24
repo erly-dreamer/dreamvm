@@ -9,3 +9,6 @@ description = "The Tokenboard acceptance application's Rust LiveView: the counte
 [dependencies]
 dreamvm-liveview = { path = "../dreamvm-liveview" }
 dreamvm-native = { path = "../dreamvm-native" }
+
+[lints]
+workspace = true

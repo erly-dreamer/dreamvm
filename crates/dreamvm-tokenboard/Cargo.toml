@@ -30,3 +30,6 @@ tokio = { workspace = true }
 [dev-dependencies]
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-sched = { path = "../dreamvm-sched" }
+
+[lints]
+workspace = true

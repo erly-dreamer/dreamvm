@@ -76,13 +76,17 @@ pub enum CounterEvent {
     /// `phx-click="inc"`: increment the counter.
     Inc,
     /// `set` with a `value` payload field: jump the counter.
-    Set { value: i64 },
+    Set {
+        /// The value to jump the counter to.
+        value: i64,
+    },
 }
 
 /// Server-push protocol: the timer message this view sends itself.
 /// A unit variant encodes/decodes as the atom `tick`.
 #[derive(Encode, Decode, Debug)]
 pub enum CounterInfo {
+    /// Timer-driven server push: increment the `ticks` counter and re-render.
     Tick,
 }
 

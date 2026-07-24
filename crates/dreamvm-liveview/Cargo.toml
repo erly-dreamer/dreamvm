@@ -10,3 +10,6 @@ description = "Rust surface for Phoenix LiveView: typed views, compile-time heex
 dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro" }
 inventory = { workspace = true }
+
+[lints]
+workspace = true
