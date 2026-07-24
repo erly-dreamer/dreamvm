@@ -5,6 +5,10 @@ Rustler only when the same Rust source must also run on standard Erlang/OTP.
 The compatibility shim preserves that source portability, but exposes a
 narrower set of DREAM runtime features.
 
+This page assumes you have already decided to write Rust that BEAM code calls.
+If you are still forming that picture, read
+[Call Rust from BEAM code](calling-rust-from-beam.md) first.
+
 Read next: [Why DREAM-native](#why-dream-native) explains what DREAM's direct
 Rust APIs make possible, while
 [Understand the guarantees and security boundary](#understand-the-guarantees-and-security-boundary)

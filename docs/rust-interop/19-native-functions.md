@@ -13,6 +13,11 @@ Erlang/OTP is a concrete requirement.
 Both doors compile the Rust crate into the application executable. DREAM does
 not dynamically load its `.so`.
 
+If you have not written native Rust for DREAM before, start with
+[Call Rust from BEAM code](../guides/calling-rust-from-beam.md): it covers the
+function-versus-process choice, how Rust reaches the running system, and what
+BEAM callers see, before this page's authoring detail.
+
 If you are deciding between the doors rather than implementing one already,
 start with [Rustler or DREAM-native?](../guides/rustler-vs-native.md) for the
 one-minute rule, runtime guarantees, trust boundary, and migration steps.

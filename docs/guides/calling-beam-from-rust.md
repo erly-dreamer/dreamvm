@@ -1,0 +1,207 @@
+# Call BEAM code from Rust
+
+Rust code running on DREAM can call any Erlang, Elixir, or Gleam function that
+the VM has loaded, get a typed Rust value back, and handle failure without
+crashing. This guide covers that direction. For the opposite one — exposing
+Rust so BEAM code can call it — read
+[Call Rust from BEAM code](calling-rust-from-beam.md). Real applications
+usually do both, and the two directions use the same terms, pids, and
+processes.
+
+The runnable version of everything below is the
+[calling-beam example](../../examples/calling-beam/).
+
+## Make one call
+
+Starting a VM gives you a `Node`, which is the handle you call through:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(config)?;
+let node = vm.node();
+
+let range: Vec<i64> = node.eval_blocking("lists", "seq", &[1_i64, 5], CALL_TIMEOUT)?;
+```
+
+That runs `lists:seq(1, 5)` and decodes the BEAM list into a `Vec<i64>`. The
+arguments go the other way through the same conversion: Rust values are encoded
+into BEAM terms for you.
+
+Three things in that line are worth naming, because they are the vocabulary the
+rest of this guide uses.
+
+**A module is just an atom.** Erlang and Gleam modules use their lowercase
+name, like `"lists"` or `"my_app_worker"`. Elixir modules carry the `Elixir.`
+prefix the Elixir compiler gives them, so `IO` is `"Elixir.IO"` and
+`MyApp.Pricing` is `"Elixir.MyApp.Pricing"`. There is no separate registry of
+callable functions; if BEAM code could call it, so can you.
+
+**A timeout is required, not optional.** Every call form takes a `Duration`.
+This is deliberate: you are calling code that can block, loop, or wait for a
+message, and DREAM will not let you write a call that can hang forever.
+
+**The result is a `Result`.** The error type describes the *call*, not your
+application's idea of failure. A function that returns `{:error, :not_found}`
+returned successfully as far as the boundary is concerned; decode that tuple
+into a Rust enum.
+
+## Give the VM some code to run
+
+The most common first surprise is an empty VM. `VmConfig::new()` can execute
+bytecode but starts with **no BEAM code path at all**, so `lists` is not there
+yet. During development, point it at installed OTP and Elixir:
+
+```rust
+VmConfig::new()
+    .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
+    .start_application("elixir")
+```
+
+Drop the Elixir entries if you only need Erlang. For something you ship, swap
+the filesystem directories for a `RuntimeBundle`, or assemble the application
+with `dreamvm build` — your call sites do not change. See
+[Embedding DREAM](../rust-interop/14-embedding.md) for the packaged forms.
+
+## Declare the calls you make often
+
+Passing module and function names as strings is fine for a one-off. For a
+function you call repeatedly, declare it once and get a real Rust signature:
+
+```rust
+#[beam_module("Elixir.CallingBeam.Orders")]
+mod orders {
+    /// `Elixir.CallingBeam.Orders:total/2`.
+    #[import]
+    pub fn total(subtotal: i64, credits: i64) -> super::Total;
+}
+```
+
+The Rust function name becomes the BEAM function name, and the number of
+parameters becomes the arity — so this declares `total/2`. Call it like any
+other Rust function:
+
+```rust
+let total = orders::total_blocking(node, 1_000, 150, CALL_TIMEOUT)?;
+```
+
+Although the declaration says `-> super::Total`, the generated function returns
+`Result<Total, ImportError>`.
+
+`Total` here is an ordinary Rust struct that describes the term the Elixir
+function returns:
+
+```rust
+#[derive(Clone, Copy, Debug, Decode, Encode, Eq, PartialEq)]
+#[term(tuple)]
+struct Total {
+    cents: i64,
+}
+```
+
+That maps to the Elixir tuple `{:total, cents}`: the type name is the tag, and
+the fields are the elements in order. No term unpacking appears at the call
+site. [Terms and the codec](../rust-interop/02-terms-and-codec.md) covers the
+full mapping between Rust types and BEAM values.
+
+Declaring imports buys you two things beyond tidiness: the argument and return
+types are checked by the Rust compiler, and DREAM knows the target exists so it
+can be validated at boot and after a code reload.
+
+Use a declared import when the target and its types are stable. Use
+`Node::eval` when the target is decided at runtime, or when writing a
+declaration would just restate a single call site.
+
+## Pick the form that matches where your code runs
+
+Each declared import generates three functions, and `Node`/`Fiber` offer the
+matching `eval` forms. Which one you call depends on where the *calling* code
+runs, not on what you are calling:
+
+| Your code runs on | Import | Dynamic |
+| --- | --- | --- |
+| An ordinary OS thread, `main`, or `spawn_blocking` | `total_blocking(node, …)` | `node.eval_blocking(…)` |
+| An async task or a DREAM async process | `total(&node, …).await` | `node.eval(…).await` |
+| A DREAM scheduler fiber | `total_fiber(fiber, …)` | `fiber.eval(…)` |
+
+The example makes the same call all three ways and gets the same value each
+time. The forms differ only in how they wait: the blocking form parks an OS
+thread, the async form yields a future, and the fiber form parks just that
+fiber rather than the scheduler thread it is running on.
+
+Getting this wrong is caught rather than silently slow. Calling a `_blocking`
+form from inside a DREAM scheduler or fiber panics instead of deadlocking the
+VM, and calling it on a current-thread Tokio runtime panics too. From a
+multi-thread Tokio task it works but stalls that task, so prefer the async
+form there.
+
+If your target is dynamic but reused, parse it once:
+
+```rust
+let target: Mfa = "'Elixir.CallingBeam.Orders':total/2".parse()?;
+let from_eval: Total = node.eval_mfa_blocking(&target, &[1_000_i64, 150], CALL_TIMEOUT)?;
+```
+
+That text is Erlang atom syntax, which is why the Elixir module name needs the
+quotes Erlang would need. When arguments do not share one Rust type, encode
+them individually and use the `_terms` forms; the example shows
+`Elixir.Enum.join/2` taking a list and a separator that way.
+
+## Understand what a call actually does
+
+Every one of these calls runs the function in **a fresh BEAM process** created
+for that call and thrown away afterwards. That single fact explains most of the
+behavior you will observe:
+
+- **A raise does not reach you as a panic.** The helper process dies; your Rust
+  code gets an `Err`. The Rust program keeps running.
+- **A timeout can be enforced.** When the deadline passes, DREAM kills the
+  helper. Nothing keeps running behind your back.
+- **Dropping the future cancels the work.** An async call you stop awaiting
+  takes its helper process with it.
+- **State does not persist between calls.** The helper has its own mailbox and
+  dies at the end. If you need something that remembers — a registered name, a
+  gen_server, a supervised worker — you want a *process*, not a call. That is
+  the [other direction's](calling-rust-from-beam.md) territory.
+
+## Handle the ways a call fails
+
+Match the error rather than reading its text. The variants say what went wrong
+at the boundary:
+
+```rust
+match orders::boom_blocking(node, "invalid order".to_owned(), CALL_TIMEOUT) {
+    Err(ImportError::Raised(exception)) => {
+        // exception.class is error, exit, or throw; reason and stacktrace
+        // are preserved as BEAM values.
+    }
+    ...
+}
+```
+
+The ones worth knowing up front:
+
+| Variant | What happened |
+| --- | --- |
+| `Raised` | The BEAM function raised. Class, reason, and stacktrace survive as BEAM terms, not as a formatted string. |
+| `Timeout` | Your deadline elapsed; the helper process was killed. |
+| `Undef` / `InvalidModuleName` | The target does not exist, or the name cannot be a BEAM atom. |
+| `Decode` | The call succeeded but the returned term is not the Rust type you asked for. |
+
+`EvalError` (for `eval`) and `ImportError` (for declared imports) cover the same
+ground with slightly different variants. Both keep the BEAM reason intact, so
+you can decode a structured error term instead of parsing a message.
+
+## Where to go next
+
+- The [calling-beam example](../../examples/calling-beam/) runs everything on
+  this page, including a limitation worth knowing: functions implemented by the
+  VM itself, such as most of the `erlang` module, cannot currently be the
+  direct target of an eval or import.
+- [Calling BEAM functions from Rust](../rust-interop/06-imports.md) is the
+  complete reference: inline imports, every eval variant, and the exact
+  cancellation contract for each.
+- [Terms and the codec](../rust-interop/02-terms-and-codec.md) for mapping
+  richer values across the boundary.
+- [Call Rust from BEAM code](calling-rust-from-beam.md) for the other
+  direction.

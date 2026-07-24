@@ -2,10 +2,22 @@
 
 Choose the outcome you want. Most of DREAM's worked paths live as runnable
 examples in [`examples/`](../../examples/) and as task pages in the
-[Rust and BEAM interop guide](../rust-interop/README.md); this directory holds
-one local guide, [Rustler or DREAM-native?](rustler-vs-native.md). The indexes
-below route to the right page for each outcome, then add the concepts and
-options needed to adapt it.
+[Rust and BEAM interop guide](../rust-interop/README.md). The indexes below
+route to the right page for each outcome, then add the concepts and options
+needed to adapt it.
+
+## Cross the Rust and BEAM boundary
+
+New to DREAM? Start here. These two pages explain how the boundary works in
+each direction, at the level you need before choosing an API.
+
+- [Call BEAM code from Rust](calling-beam-from-rust.md) — run Erlang, Elixir,
+  or Gleam functions from Rust and get typed values back.
+- [Call Rust from BEAM code](calling-rust-from-beam.md) — expose Rust as an
+  ordinary module function or an ordinary process.
+
+Most applications do both, and the two directions share the same terms, pids,
+and processes.
 
 ## Start from Rust
 
@@ -19,6 +31,8 @@ options needed to adapt it.
   [an Elixir application](../../examples/embedded-elixir/) in a Rust binary.
 - [Choose a Rust process home](../../examples/process-homes/) when deciding
   which VM and scheduler own a native process.
+- [Call Erlang and Elixir functions](../../examples/calling-beam/) from a Rust
+  program through typed imports and dynamic eval.
 - Read [Coming from Rust](../rust-interop/11-coming-from-rust.md) for the BEAM
   vocabulary behind these examples.
 
@@ -33,6 +47,9 @@ options needed to adapt it.
 
 ## Write BEAM-callable Rust
 
+- Start with [Call Rust from BEAM code](calling-rust-from-beam.md) if you have
+  not written native Rust for DREAM before; it explains the function-versus-
+  process choice and how Rust reaches the running system.
 - [Choose Rustler or DREAM-native](rustler-vs-native.md) before writing a native
   function. DREAM-native is the default; use the shim when the same Rust source
   must also run on standard Erlang/OTP.

@@ -6,7 +6,14 @@ stable function you call repeatedly. Use `Node::eval` when the target is
 dynamic or a generated wrapper would add no value. If dynamic code stores or
 shares the target, parse it into an `Mfa` once and use the `*_mfa` methods.
 
-This guide uses the application prelude for codec and process types, then
+This page is the complete reference for that boundary: every call form, its
+arguments, and its exact error and cancellation contract. If you have not made
+a call from Rust before, start with
+[Call BEAM code from Rust](../guides/calling-beam-from-rust.md), which
+introduces the same material at a higher altitude and points at a runnable
+example.
+
+This page uses the application prelude for codec and process types, then
 imports the typed-import macro from its `imports` module. For the term
 representation used by arguments and return values, see [Terms and the
 codec](02-terms-and-codec.md).
