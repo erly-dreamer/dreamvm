@@ -35,7 +35,7 @@ mise exec -- mix test --no-start
 Expected result:
 
 ```text
-Result: 1 passed
+1 test, 0 failures
 ```
 
 `--no-start` keeps the host OTP VM from starting this application. The ExUnit
