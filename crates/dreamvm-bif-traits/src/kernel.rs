@@ -1,14 +1,11 @@
-//! Kernel-event subscription vocabulary shared across the layer boundary
-//! (v0.8 C7, `docs/rust-interop/04-messaging.md`).
+//! Kernel-event subscription vocabulary shared across crate boundaries.
 //!
-//! [`Sig`] and [`KernelMask`] live here (layer 5) rather than in the
-//! higher-layer `dreamvm-messaging` because both the `Env` verbs
-//! (`trap_signal` / `monitor_nodes` / `pg_monitor`, this crate) that SET a
-//! subscription and `dreamvm-process`'s `ProcessFlags` (layer 6) that STORE the
-//! mask must name them, while `dreamvm-messaging`'s `classify`
-//! (layer 9) that READS them re-exports them. The same "shared type lives at
-//! the lowest common layer" rule the [`ExportLookup`](crate::ExportLookup)
-//! trait follows.
+//! [`Sig`] and [`KernelMask`] live here so both the `Env` verbs that arm a
+//! subscription (`trap_signal`, `monitor_nodes`, `pg_monitor`) and the process
+//! flags that store the mask can name them, and so the messaging layer that
+//! reads them can re-export them. This follows the same "shared type lives at
+//! the lowest common crate" rule that [`ExportLookup`](crate::ExportLookup)
+//! follows.
 
 /// An OS signal a native process can trap with `Env::trap_signal`.
 ///
@@ -24,31 +21,31 @@
 /// and no signal delivery ever carries them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sig {
-    /// `SIGHUP` -- `sighup`.
+    /// `SIGHUP` (the `sighup` atom).
     Hup,
-    /// `SIGQUIT` -- `sigquit`.
+    /// `SIGQUIT` (the `sigquit` atom).
     Quit,
-    /// `SIGABRT` -- `sigabrt`.
+    /// `SIGABRT` (the `sigabrt` atom).
     Abrt,
-    /// `SIGALRM` -- `sigalrm`.
+    /// `SIGALRM` (the `sigalrm` atom).
     Alrm,
-    /// `SIGTERM` -- `sigterm`.
+    /// `SIGTERM` (the `sigterm` atom).
     Term,
-    /// `SIGUSR1` -- `sigusr1`.
+    /// `SIGUSR1` (the `sigusr1` atom).
     Usr1,
-    /// `SIGUSR2` -- `sigusr2`.
+    /// `SIGUSR2` (the `sigusr2` atom).
     Usr2,
-    /// `SIGCHLD` -- `sigchld`.
+    /// `SIGCHLD` (the `sigchld` atom).
     Chld,
-    /// `SIGSTOP` -- `sigstop`. Accepted but uncatchable; never delivered.
+    /// `SIGSTOP` (the `sigstop` atom). Accepted but uncatchable; never delivered.
     Stop,
-    /// `SIGTSTP` -- `sigtstp`.
+    /// `SIGTSTP` (the `sigtstp` atom).
     Tstp,
-    /// `SIGCONT` -- `sigcont`.
+    /// `SIGCONT` (the `sigcont` atom).
     Cont,
-    /// `SIGWINCH` -- `sigwinch`.
+    /// `SIGWINCH` (the `sigwinch` atom).
     Winch,
-    /// `SIGINFO` -- `siginfo`. Accepted but non-portable; never delivered.
+    /// `SIGINFO` (the `siginfo` atom). Accepted but non-portable; never delivered.
     Info,
 }
 

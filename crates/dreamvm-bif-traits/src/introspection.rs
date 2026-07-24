@@ -8,12 +8,12 @@
 
 use erly_symbols::{Atom, Pid};
 
-/// A typed, point-in-time summary of a process's BEAM-visible state -- the
-/// `process_info`-shaped read of the introspection twin.
+/// A typed, point-in-time summary of a process's BEAM-visible state: the
+/// `process_info`-shaped read of the introspection surface.
 ///
-/// A cross-process read of this is scheduler-owned state (OTP itself traps for
-/// `process_info` on another process), so the off-VM form is a stated
-/// `SubstrateQuery` round-trip, never a racy raw read.
+/// A cross-process read is scheduler-owned state (OTP itself traps for
+/// `process_info` on another process), so the off-VM form is a scheduler
+/// round-trip, never a racy raw read.
 #[derive(Debug, Clone)]
 pub struct ProcessSummary {
     /// The process identifier this summary describes.
@@ -62,7 +62,8 @@ pub struct MemoryStats {
     /// The number of live processes.
     pub process_count: usize,
     /// The summed VM-tracked heap words (young + old) across all live
-    /// processes -- the process-tier analogue of `erlang:memory(processes)`.
+    /// processes, the process-tier analogue of
+    /// `erlang:memory(processes)`.
     pub total_heap_words: usize,
     /// The summed mailbox depth across all live processes.
     pub total_message_queue_len: usize,

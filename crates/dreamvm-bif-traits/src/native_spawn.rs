@@ -1,30 +1,31 @@
-//! `NativeSpawner` -- the BIF-visible face of the C1 child-spawn seam.
+//! The BIF-visible face of the native child-spawn seam.
 //!
-//! `dreamvm:spawn_native/2,3` must reach `dreamvm-host-runtime`'s
-//! `spawn_gen_server` (which needs `&mut Scheduler`) from a `#[bif]` body in
-//! `dreamvm-bif-erlang` -- a crate FAR below the scheduler. The same erasure the
-//! `ExportLookup` hook uses closes the gap: the concrete spawner is built where
-//! `Scheduler` and the child-type registry are nameable (host-runtime), erased
-//! to `Arc<dyn NativeSpawner>`, and installed on the per-scheduler
-//! `ProcessTable` at daemon boot. The BIF reaches it through `Env`.
+//! `dreamvm:spawn_native/2,3` must reach the host runtime's `spawn_gen_server`
+//! (which needs `&mut Scheduler`) from a `#[bif]` body in `dreamvm-bif-erlang`,
+//! a crate below the scheduler. The same erasure the
+//! [`ExportLookup`](crate::ExportLookup) hook uses closes the gap: the concrete
+//! spawner is built where the scheduler and the child-type registry are
+//! nameable, erased to `Arc<dyn NativeSpawner>`, and installed on the
+//! per-scheduler process table at daemon boot. The BIF reaches it through
+//! `Env`.
 //!
 //! ## Why the reply is a channel and not a pid
 //!
-//! A `#[bif]` runs ON the scheduler thread, inside a slot. The child factory
-//! needs `&mut Scheduler`, which the scheduler only grants at a SLOT BOUNDARY
-//! (`Scheduler::drain_spawn_child_requests`). So the BIF cannot spawn
-//! synchronously and cannot block waiting for one -- blocking the scheduler
-//! thread on its own drain is a deadlock.
+//! A `#[bif]` runs on the scheduler thread, inside a slot. The child factory
+//! needs `&mut Scheduler`, which the scheduler only grants at a slot boundary.
+//! So the BIF cannot spawn synchronously and cannot block waiting for one;
+//! blocking the scheduler thread on its own drain is a deadlock.
 //!
-//! Instead the BIF pushes a request, gets this receiver, and returns a TRAP over
-//! it: the calling BEAM process parks, the scheduler runs on, drains the request
-//! at the boundary, the factory runs under `&mut Scheduler`, and the reply wakes
-//! the trap. The caller sees an ordinary synchronous `{ok, Pid}` return. This is
-//! the shipped trap seam, not a new mechanism.
+//! Instead the BIF pushes a request, gets this receiver, and returns a trap
+//! over it: the calling BEAM process parks, the scheduler runs on, drains the
+//! request at the boundary, the factory runs under `&mut Scheduler`, and the
+//! reply wakes the trap. The caller sees an ordinary synchronous `{ok, Pid}`
+//! return.
 //!
-//! The reply channel is a `tokio::sync::oneshot` -- a bare future, NOT a runtime
-//! handle. Awaiting it needs no reactor, so it resolves identically under the
-//! daemon's multi-thread runtime and under the no-runtime boot-eval path.
+//! The reply channel is a `tokio::sync::oneshot`, a bare future rather than a
+//! runtime handle. Awaiting it needs no reactor, so it resolves identically
+//! under the daemon's multi-thread runtime and under the no-runtime boot-eval
+//! path.
 
 use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, Pid};
@@ -69,7 +70,7 @@ pub trait NativeSpawner: Send + Sync {
     /// callback API explicitly uses ETF perform that conversion at their own
     /// boundary.
     ///
-    /// `name`, when given, is registered onto the child atomically BEFORE its
+    /// `name`, when given, is registered onto the child atomically before its
     /// `init` runs (OTP's `gen:init_it` contract: a collision fails the start,
     /// it does not leave an unregistered server running). `link_to` is linked to
     /// the child before a successful reply resolves. Homes whose init completes

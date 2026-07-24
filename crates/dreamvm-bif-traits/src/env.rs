@@ -3,8 +3,8 @@
 //! `Env` forwards process effects such as reduction charging, identity,
 //! sending, links, monitors, timers, and inline `apply` through [`BifProcess`].
 //! A `#[bif(wants_env = true)]` body sees this surface through the object-safe
-//! [`crate::EnvOps`] facade because a lower-layer BIF crate cannot name the
-//! interpreter's concrete process and context types.
+//! [`crate::EnvOps`] facade because a BIF crate cannot name the interpreter's
+//! concrete process and context types.
 //!
 //! `Env` stores mutable references to the executing process and its opaque
 //! per-call context, plus the caller pid. Methods that need both use disjoint
@@ -24,17 +24,17 @@ use crate::{MemoryStats, ProcessSummary};
 /// Scheduler priority of a process (`erlang:process_flag(priority, _)`).
 ///
 /// The native mirror of the four-level BEAM run-queue priority
-/// (`dreamvm_process::ProcessPriority`, wrapped here so the layer-5 `Env`
-/// surface names a priority without depending on the process crate). The new
-/// priority takes effect at the process's next re-enqueue, exactly as the BIF
-/// path behaves. OTP source: `erl_process.h` `PRIORITY_{MAX,HIGH,NORMAL,LOW}`.
+/// (`PRIORITY_{MAX,HIGH,NORMAL,LOW}`). The new priority takes effect at the
+/// process's next re-enqueue, exactly as the BIF path behaves. This crate
+/// wraps the process crate's priority type so the environment surface can name
+/// a priority without depending on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     /// Maximum priority (`PRIORITY_MAX`).
     Max,
     /// High priority (`PRIORITY_HIGH`).
     High,
-    /// Normal priority -- the default (`PRIORITY_NORMAL`).
+    /// Normal priority; the default (`PRIORITY_NORMAL`).
     Normal,
     /// Low priority (`PRIORITY_LOW`).
     Low,
@@ -42,10 +42,9 @@ pub enum Priority {
 
 /// Why [`Env::register`] rejected a name registration.
 ///
-/// The typed native mirror of the BEAM-observable `register/2` badarg causes,
-/// plus failure to admit a Rust-supplied atom into this VM.
-/// OTP source: `erts/emulator/beam/register.c::erts_register_name` (the
-/// `fvalue` causes) + `bif.c::register_2` (the `name == am_undefined` reject).
+/// The typed native mirror of the BEAM-observable `register/2` `badarg`
+/// causes, plus failure to admit a Rust-supplied atom into this VM. The causes
+/// mirror OTP's `erts_register_name` and `register_2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
     /// The VM could not admit a dynamically supplied atom name.
@@ -56,8 +55,8 @@ pub enum RegisterError {
     /// The name is already registered by some other process or port
     /// (`cause => none` on the BEAM side).
     NameTaken,
-    /// The target process already holds a registered name -- a process may
-    /// hold at most one (`cause => registered_name`).
+    /// The target process already holds a registered name. A process may hold
+    /// at most one (`cause => registered_name`).
     AlreadyRegistered,
     /// The target process is not alive (`cause => notalive`).
     NotAlive,
@@ -84,10 +83,10 @@ pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = NoSuspend> {
     /// Cross-process tier: the opaque per-call context (`ProcessBifCtx` in the
     /// interpreter) every privileged verb routes through.
     ctx: &'e mut Proc::Ctx<'a>,
-    /// The executing process's pid -- the implicit sender / linker / observer
-    /// for the verbs, and the value `self_pid` reports. The
-    /// `wants_process = true` wrapper already holds this as `caller: &Pid`, so
-    /// carrying an owned clone here costs a cheap interned-handle copy.
+    /// The executing process's pid: the implicit sender, linker, and observer
+    /// for the verbs, and the value `self_pid` reports. The dispatch wrapper
+    /// already holds this as a borrowed pid, so carrying an owned clone here
+    /// costs a cheap interned-handle copy.
     caller: Pid,
     /// The pole's suspension seam: type-level ABSENT (`()`) on `NoSuspend`,
     /// the placeholder carrier on the reserved suspendable marker. Unified
@@ -203,27 +202,23 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     }
 
     /// Apply a user fun handle with `args`, re-entering the dispatch loop, and
-    /// return its result (`03-env-and-suspend.md` "the `apply` contract").
+    /// return its result.
     ///
-    /// `fun_term` is a fun handle -- a `Term` whose repr is a fun value
-    /// (a local closure or an external `fun M:F/A`). A non-fun raises
-    /// `error:badfun`, an arity mismatch `error:badarity`, matching
-    /// `erlang:apply/2`.
+    /// `fun_term` is a fun handle, a `Term` whose repr is a fun value (a local
+    /// closure or an external `fun M:F/A`). A non-fun raises `error:badfun`;
+    /// an arity mismatch raises `error:badarity`, matching `erlang:apply/2`.
     ///
-    /// **Non-suspending, on both poles.** `apply` is available on `BifEnv`
-    /// (`NoSuspend`) and the reserved internal pole alike. It is always an
-    /// in-process, non-suspending re-entry: the fun runs on the calling process
-    /// and its reduction budget. A callee that tries to suspend raises the
-    /// catchable `error:{inline_apply_suspended, MFA}` (substrate delta R6,
-    /// wired with the first `#[import(inline)]` consumer in C5); until then a
-    /// suspend attempt from an applied fun cannot arise, because no suspend
-    /// verb is reachable without a suspension carrier the callee does not hold.
+    /// `apply` is always an in-process, non-suspending re-entry: the fun runs
+    /// on the calling process and its reduction budget.
     ///
-    /// The result is the raw `Term`. The typed `apply<T: Decode>` spelling that
-    /// decodes the result belongs above this layer, alongside the
-    /// `dreamvm-nif` codec this crate deliberately does not depend on.
+    /// The result is the raw `Term`. The typed `apply` that decodes the result
+    /// belongs in a higher layer alongside the codec this crate does not depend
+    /// on.
     ///
-    /// The `proc`/`ctx` disjoint split borrow is what makes this type-check.
+    /// # Errors
+    ///
+    /// Returns the exception the fun raised: `error:badfun` for a non-fun
+    /// `fun_term`, or `error:badarity` on an arity mismatch.
     #[inline]
     pub fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
         self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
@@ -280,7 +275,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// {Name, Node})` across nodes), returning the correlation `Ref`.
     /// The `{'DOWN', Ref, process, {Name, Node}, Reason}` folds into this
     /// process's mailbox on the remote target's exit (or `noconnection`),
-    /// exactly as a BEAM monitor's does -- so a native process watches a remote
+    /// exactly as a BEAM monitor's does, so a native process watches a remote
     /// OTP process by name with no extra wiring. A non-tuple target, or a
     /// `{Name, Node}` whose node is the local node, is `error:badarg` (use
     /// [`Self::monitor`] for a local pid). Requires distribution to be started.
@@ -346,10 +341,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     ///
     /// The value is copied into the caller's arena, exactly as the BIF read
     /// does (the reader owns a GC-able copy and never holds a pointer into the
-    /// table-owned store) -- so this verb's cost shape matches
-    /// `persistent_term:get`, no cheaper and no more expensive. Read-mostly by
-    /// design: writes stay on the BEAM side (a `put` copies the whole key table
-    /// and can trigger a global GC), so there is no native write facade here.
+    /// table-owned store), so this verb's cost shape matches
+    /// `persistent_term:get`. Read-mostly by design: writes stay on the BEAM
+    /// side (a `put` copies the whole key table and can trigger a global GC),
+    /// so there is no native write facade here.
     #[inline]
     pub fn persistent_term_get(&mut self, key: &Term) -> Option<Term> {
         self.proc.persistent_term_get(&mut *self.ctx, key)
@@ -462,29 +457,29 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
 
     // --- kernel-event subscriptions (C7) ---------------------------------
 
-    /// Subscribe the executing process to node topology, delivered as
-    /// [`KernelMask::NODES`](crate::KernelMask::NODES)-gated `Delivery::NodeUp`
-    /// / `NodeDown` messages, and
-    /// return the current connected-node snapshot (`net_kernel:monitor_nodes/2`
-    /// with the full-info options).
+    /// Subscribe the executing process to node topology and return the current
+    /// connected-node snapshot (`net_kernel:monitor_nodes/2` with the full-info
+    /// options). Node-up and node-down changes are delivered as messages gated
+    /// by [`KernelMask::NODES`](crate::KernelMask::NODES).
     ///
     /// Subscribe-then-snapshot: a node that connects during the call may appear
     /// in both the returned snapshot and a delivered `nodeup` (a harmless
-    /// duplicate); none is ever missed. Idempotent at the mask level -- calling
-    /// twice arms the same bit -- but each call records a subscription, matching
+    /// duplicate); none is ever missed. Idempotent at the mask level (calling
+    /// twice arms the same bit), but each call records a subscription, matching
     /// OTP's per-call `monitor_nodes` semantics.
     #[inline]
     pub fn monitor_nodes(&mut self) -> Vec<NodeName> {
         self.proc.monitor_nodes(&mut *self.ctx)
     }
 
-    /// Trap an OS signal, delivered as a [`KernelMask::SIGNALS`](crate::KernelMask)-gated
-    /// `Delivery::Signal(sig)` message (`os:set_signal(Sig, handle)`).
+    /// Trap an OS signal, delivered as a signal message gated by
+    /// [`KernelMask::SIGNALS`](crate::KernelMask) (`os:set_signal(Sig, handle)`).
     ///
     /// Like OTP, arming `handle` changes the VM-wide disposition for that signal
-    /// (the same producer feeds `erl_signal_server` AND every native
-    /// subscriber). `Sig::Stop` / `Sig::Info` are accepted but never delivered
-    /// (uncatchable / non-portable), matching `os:set_signal`.
+    /// (the same producer feeds `erl_signal_server` and every native
+    /// subscriber). [`Sig::Stop`](crate::Sig::Stop) and
+    /// [`Sig::Info`](crate::Sig::Info) are accepted but never delivered
+    /// (uncatchable or non-portable), matching `os:set_signal`.
     #[inline]
     pub fn trap_signal(&mut self, sig: crate::Sig) {
         self.proc.trap_signal(&mut *self.ctx, sig)
@@ -495,11 +490,11 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// The installed native child-spawn seam, or `None` on a node that hosts no
     /// native processes.
     ///
-    /// The handle `dreamvm:spawn_native/2,3` issues its request through. Handed
-    /// out rather than wrapped in a `spawn` verb because the request's reply is
-    /// a CHANNEL the caller traps over (a `#[bif]` cannot park, and the factory
-    /// only runs at the next scheduler slot boundary) -- so the awaiting half
-    /// belongs to the BIF, not to `Env`. See
+    /// The handle `dreamvm:spawn_native/2,3` issues its request through. It is
+    /// handed out rather than wrapped in a `spawn` verb because the request's
+    /// reply is a channel the caller traps over (a `#[bif]` cannot park, and
+    /// the factory only runs at the next scheduler slot boundary), so the
+    /// awaiting half belongs to the BIF, not to `Env`. See
     /// [`NativeSpawner`](crate::NativeSpawner).
     #[inline]
     pub fn native_spawner(&mut self) -> Option<std::sync::Arc<dyn crate::NativeSpawner>> {

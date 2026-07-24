@@ -1,11 +1,74 @@
-//! `dreamvm-bif-traits` -- shared native-call traits below the interpreter.
+//! Shared trait surface the native BIF crates build on.
 //!
-//! Decouples process-aware BIFs, environment shims, and higher-order callbacks
-//! from any specific runtime crate. `dreamvm-interp::ProcessImpl<P>` implements
-//! these hooks while lower-layer BIF crates remain independent of the
-//! interpreter.
+//! This crate provides the traits and types that built-in function (BIF)
+//! implementations use to reach the executing process: the per-call
+//! [`Env`]ironment a BIF body receives, the [`BifProcess`] hooks
+//! higher-order BIFs call back through, the [`ExportLookup`] view behind
+//! `erlang:function_exported/3`, and the [`SchedulingPolicy`] knobs that
+//! scale BIF reduction charges.
 //!
-//! Scope doc: `docs/crates/dreamvm-bif-traits.md`.
+//! # Quick start
+//!
+//! A `#[bif(wants_env = true)]` body receives the executing process's
+//! capabilities as `&mut dyn `[`EnvOps`]:
+//!
+//! ```no_run
+//! use dreamvm_bif_traits::EnvOps;
+//! use dreamvm_error::NativeOutcome;
+//! use dreamvm_term::Term;
+//!
+//! fn echo_self_pid(env: &mut dyn EnvOps, _args: &[Term]) -> NativeOutcome {
+//!     env.charge(1);
+//!     let pid = env.self_pid();
+//!     NativeOutcome::Return(Term::pid(pid.into()))
+//! }
+//! ```
+//!
+//! # Background: what a BIF is
+//!
+//! A BIF (built-in function) is a function implemented in native code that
+//! BEAM code calls as if it were an ordinary Erlang function, for example
+//! `erlang:hd/1` or `maps:get/2`. In OTP these live in C; in DREAM they are
+//! written in Rust through the `#[bif]` macro and registered into a dispatch
+//! table. The traits in this crate sit below the interpreter so the BIF
+//! crates can name the per-call capabilities (process identity, reductions,
+//! messaging, export lookups) without depending on the runtime crate that
+//! owns the live process state. The interpreter (`dreamvm-interp`) supplies
+//! the concrete implementations.
+//!
+//! # Main entry points
+//!
+//! - [`Env`] and [`EnvOps`]: the call context a BIF body receives; forwards
+//!   identity, reduction charging, messaging, links, monitors, timers, atom
+//!   interning, and point-in-time introspection.
+//! - [`BifProcess`]: per-call hooks higher-order BIFs (`lists:map/2`,
+//!   `maps:fold/3`) use to re-enter BEAM code and reach process effects.
+//! - [`ExportLookup`]: the loaded-module export view behind
+//!   `erlang:function_exported/3` and the match counts `erlang:trace_pattern/3`
+//!   returns.
+//! - [`SchedulingPolicy`]: per-pool reduction-cost scaling constants.
+//! - [`NativeSpawner`]: the seam `dreamvm:spawn_native/2,3` issues native
+//!   child spawns through.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-bif-erlang`, `dreamvm-bif-maps`, `dreamvm-bif-lists`, and the
+//!   other BIF crates consume these traits through the `#[bif]` macro.
+//! - `dreamvm-interp` provides the concrete implementations: `ProcessImpl`
+//!   implements [`BifProcess`] and its policy implements [`SchedulingPolicy`],
+//!   and the interpreter's `ExportRegistry` implements [`ExportLookup`].
+//! - `dreamvm-bif-macro` generates the dispatch wrappers that thread these
+//!   traits into each BIF body.
+//!
+//! # Runtime stance
+//!
+//! Sans-io. The crate defines traits only; it holds no runtime, performs no
+//! I/O, and constructs no async executor. The implementations live in the
+//! runtime crates and carry their own I/O posture. The `tokio` dependency is
+//! used solely for the bare `oneshot` future of the native-spawn reply
+//! channel: awaiting it needs no reactor, so it resolves identically under a
+//! multi-thread runtime and under the no-runtime boot path. Concrete
+//! implementations are out of scope here by design.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -108,16 +171,15 @@ impl fmt::Debug for LocalPidDomain {
     }
 }
 
-/// A per-Scheduler view of the loaded-module export table queried by
-/// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
-/// ExportRegistry`; threaded through `ProcessTable` as `Arc<dyn
-/// ExportLookup>` so the BIF body (which only sees `&mut ProcessTable`
-/// via the `wants_process = true` shim) can answer cross-module export
-/// queries without consulting a process-wide static.
+/// A per-Scheduler view of the loaded-module export table that
+/// `erlang:function_exported/3` queries.
 ///
-/// Lives in `dreamvm-bif-traits` (layer 5) so `dreamvm-process` (layer 6)
-/// can hold the trait object without depending on `dreamvm-bif-erlang`
-/// (same layer; same-layer dep would forbid).
+/// The concrete implementation is `dreamvm-bif-erlang`'s `ExportRegistry`,
+/// threaded through the process table as `Arc<dyn ExportLookup>` so a BIF
+/// body can answer cross-module export queries without consulting a
+/// process-wide static. The trait lives in this crate so a process table can
+/// hold the trait object without depending on the BIF crate that implements
+/// it.
 pub trait ExportLookup: Send + Sync {
     /// Return `true` when `(module, function, arity)` is exported by some
     /// currently-loaded module on this Scheduler. The keys are `Atom` (already
@@ -150,20 +212,13 @@ pub trait ExportLookup: Send + Sync {
     fn commit_etf_export_entries(&self, _entries: &[(Atom, Atom, u32)]) {}
 
     /// Register a newly-loaded module's exports so subsequent
-    /// `function_exported?/3` calls in the SAME scheduler slot see them.
+    /// `function_exported/3` calls see them.
     ///
-    /// The slot-end path (`Scheduler::register_module`) is the
-    /// canonical registration site, but it runs AFTER the current slot
-    /// completes. The in-slot autoload path (`splice_and_track_loaded`)
-    /// also calls this so an Elixir caller chain that does
-    /// `Code.ensure_loaded?(Mod)` immediately followed by
-    /// `function_exported?(Mod, :fn, arity)` -- a single-slot pattern
-    /// from `Phoenix.Endpoint.Supervisor.apply_or_ignore` -- sees the
-    /// freshly-loaded module's exports before the slot ends. Without
-    /// this hook, `function_exported?` returned `false` on the
-    /// just-loaded module and the Phoenix socket child_spec was
-    /// silently dropped from the supervision tree, leaving the WS
-    /// channel-join with a nil socket-supervisor lookup.
+    /// The slot-end registration site runs after the current scheduler slot
+    /// completes. The in-slot autoload path also calls this, so an autoload
+    /// triggered mid-slot makes the freshly-loaded module's exports visible
+    /// before the slot ends, matching OTP's eager visibility for a same-slot
+    /// `function_exported/3` follow-up.
     fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
 
     /// Register the COMPLETE function set (exported + local) of a loaded
@@ -180,18 +235,16 @@ pub trait ExportLookup: Send + Sync {
     fn register_module_functions(&self, _module: &Atom, _functions: &[(Atom, u32)]) {}
 
     /// Drop a module's exports (and full function set) when `code:delete/1`
-    /// removes its current code generation, so `function_exported?/3` returns
-    /// `false` for it -- matching OTP, which flips the answer on delete, before
-    /// any purge.
+    /// removes its current code generation, so `function_exported/3` returns
+    /// `false` for it. OTP flips the answer on delete, before any purge.
     ///
     /// The mirror of [`register_module_exports`](Self::register_module_exports):
-    /// called in-slot from the `code:delete` dispatch path
-    /// (`desplice_and_track_deleted`) so a same-slot `function_exported?` query
-    /// after the delete sees the removal before the slot ends, just as the
-    /// register hook makes a freshly-loaded module's exports visible mid-slot.
-    /// The slot-end path (`Scheduler::unregister_module`) is the canonical site.
+    /// called in-slot from the `code:delete` path so a same-slot
+    /// `function_exported/3` query after the delete sees the removal before
+    /// the slot ends, just as the register hook makes a freshly-loaded
+    /// module's exports visible mid-slot.
     ///
-    /// Default no-op so the empty / mock registries need not track it.
+    /// Default no-op so the empty and mock registries need not track it.
     fn unregister_module(&self, _module: &Atom) {}
 
     /// Count the functions a `trace_pattern` MFA-spec matches in `module`,
@@ -261,14 +314,15 @@ pub trait NifReferenceMint {
 /// state.
 pub trait BifProcess {
     /// The concrete per-call process context an implementor threads into
-    /// `apply_fun`. The interpreter sets this to `ProcessBifCtx<'a>` (a
-    /// layer-7 type carrying a borrowed lifetime); layer 5 names it only
-    /// through this associated type, so it never has to spell the concrete
-    /// type or erase it through a raw pointer.
+    /// `apply_fun`. The interpreter sets this to its `ProcessBifCtx<'a>`, a
+    /// context that borrows from the calling scheduler slot; this trait names
+    /// it only through the associated type, so it never has to spell the
+    /// concrete type or erase it through a raw pointer.
     ///
     /// The lifetime parameter lets the context borrow from the calling
-    /// scheduler slot. HO BIF crates forward `Option<&mut Self::Ctx<'_>>`
-    /// down to `apply_fun` without naming or inspecting it.
+    /// scheduler slot. Higher-order BIF crates forward
+    /// `Option<&mut Self::Ctx<'_>>` down to `apply_fun` without naming or
+    /// inspecting it.
     type Ctx<'a>;
 
     /// Record the exception raised by the BIF body. The dispatch
@@ -283,22 +337,21 @@ pub trait BifProcess {
     /// the exception it raised.
     ///
     /// Lets higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS match-spec
-    /// body funs) dispatch user-supplied fun values without depending on
-    /// the interpreter crate (layer 6 -> layer 7 via this trait).
+    /// body funs) dispatch user-supplied fun values without depending on the
+    /// interpreter crate.
     ///
-    /// `fun_term` must be a fun value -- a `Term` whose `Repr` is one of
-    /// the fun-shaped variants (export-fun, lambda, etc.). Calling with a
-    /// non-fun value raises `error:badarg` per BEAM `erlang:apply/2`
-    /// semantics (OTP source: `erts/emulator/beam/bif.c` `apply_2`).
+    /// `fun_term` must be a fun value, a `Term` whose `Repr` is one of the
+    /// fun-shaped variants (export-fun, lambda, etc.). Calling a non-fun
+    /// value raises `error:badarg`, per `erlang:apply/2`.
     ///
     /// `ctx` is the per-call process context threaded down from the calling
-    /// HO BIF. When `Some`, the fun body executes via a recursive dispatch
-    /// loop entry that carries the same `ProcessBifCtx` -- so funs called
-    /// from inside `lists:foreach/2`, `ets:foldl/3`, etc., can reach
-    /// `spawn/send/monitor/ets:*/lists:*/maps:*` and other process-aware
-    /// BIFs. When `None`, the fun body runs without process-BIF access
-    /// (matching the v0.4 pre-fix-pass behaviour); this path is reserved
-    /// for unit tests and the rare HO BIF invoked outside a scheduler slot.
+    /// higher-order BIF. When `Some`, the fun body executes via a recursive
+    /// dispatch loop entry that carries the same context, so funs called
+    /// from inside `lists:foreach/2`, `ets:foldl/3`, and the like can reach
+    /// `spawn`, `send`, `monitor`, ETS, and other process-aware BIFs. When
+    /// `None`, the fun body runs without process-BIF access; this path is
+    /// reserved for unit tests and the rare higher-order BIF invoked outside
+    /// a scheduler slot.
     fn apply_fun(
         &mut self,
         fun_term: &Term,
@@ -332,11 +385,12 @@ pub trait BifProcess {
     // `ProcessTable` routing. All are dormant until NIF-2+ consumers arrive.
 
     /// The executing process's own pid. `Env::self_pid` reads the caller pid it
-    /// was constructed with rather than this method; the default here fabricates
-    /// nothing and is never reached through `Env`.
+    /// was constructed with rather than this method, so the default here is
+    /// never reached through `Env`.
     ///
-    /// Reserved for a future direct-on-trait call; the default panics because a
-    /// stub has no identity to report.
+    /// # Panics
+    ///
+    /// The default panics: a stub has no identity to report.
     fn self_pid(&self) -> Pid {
         unimplemented!("BifProcess::self_pid has no identity on a stub process")
     }
@@ -349,8 +403,8 @@ pub trait BifProcess {
     }
 
     /// Whether the process has exhausted its reduction budget and should yield
-    /// after this BIF. `ProcessImpl<P>` answers from its scheduling policy over
-    /// the live `fcalls` counter; stubs never yield.
+    /// after this BIF. The real runtime answers from its scheduling policy over
+    /// the live reduction counter; stubs never yield.
     fn should_yield(&self) -> bool {
         false
     }
@@ -358,9 +412,13 @@ pub trait BifProcess {
     /// Mint a fresh reference in the current VM's reference space.
     ///
     /// The interpreter obtains the canonical VM node from the live process
-    /// table and draws from the node-wide counter shared by every DREAM
-    /// reference source. The default is deliberately not benign: a stub has no
+    /// table and draws from the node-wide counter shared by every reference
+    /// source. The default is deliberately not benign: a stub has no
     /// reference allocator and must not fabricate an identity.
+    ///
+    /// # Panics
+    ///
+    /// The default panics on a stub that has no VM reference allocator.
     fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> Ref {
         unimplemented!("BifProcess::make_ref has no VM reference allocator on a stub process")
     }
@@ -391,6 +449,10 @@ pub trait BifProcess {
     ///
     /// Rustler compatibility seam. DREAM-native code should carry canonical
     /// [`Pid`] values and use [`EnvOps::send`] or a native process handle.
+    ///
+    /// # Panics
+    ///
+    /// The default panics on a stub that has no VM identity.
     #[doc(hidden)]
     fn local_pid_domain(&mut self, _ctx: &mut Self::Ctx<'_>) -> LocalPidDomain {
         unimplemented!("BifProcess::local_pid_domain has no VM identity on a stub process")
@@ -431,22 +493,23 @@ pub trait BifProcess {
     }
 
     /// Monitor `target`, minting a fresh monitor reference. Returns the minted
-    /// `Ref` (`None` if the target cannot be monitored). The two-pid table cliff
-    /// stays inside the implementor's `ProcessTable::monitor`; the verb never
-    /// exposes a `&mut Process` handle. Default `None`.
+    /// `Ref`, or `None` if the target cannot be monitored. The implementation
+    /// owns the two-pid monitor table internally; the verb never exposes a
+    /// `&mut` process handle. Default `None`.
     fn monitor(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid) -> Option<Ref> {
         None
     }
 
-    /// Monitor a remote registered name `{Name, Node}` (BEAM `monitor(process,
-    /// {Name, Node})` across nodes), minting and returning the correlation
-    /// `Ref` (the substrate operation backing [`Env::monitor_name`]). Default:
-    /// `error:badarg` (no scheduler context). `ProcessImpl<P>` mints the ref and
-    /// routes to the shared `monitor/2` remote-arm setup, so the `{'DOWN', Ref,
-    /// process, {Name, Node}, Reason}` folds into this process's mailbox on the
-    /// remote target's exit exactly as a BEAM monitor's does. `target` is the
-    /// `{Name, Node}` tuple; a non-tuple, or a `{Name, Node}` whose node is the
-    /// local node, is `error:badarg` (use [`Self::monitor`] for a local pid).
+    /// Monitor a remote registered name `{Name, Node}` (BEAM
+    /// `monitor(process, {Name, Node})` across nodes), minting and returning
+    /// the correlation `Ref`. The `{'DOWN', Ref, process, {Name, Node},
+    /// Reason}` message folds into this process's mailbox on the remote
+    /// target's exit (or `noconnection`), exactly as a BEAM monitor's does.
+    ///
+    /// `target` is the `{Name, Node}` tuple; a non-tuple, or a `{Name, Node}`
+    /// whose node is the local node, is `error:badarg` (use [`Self::monitor`]
+    /// for a local pid). The default is `error:badarg` for stubs with no
+    /// scheduler context.
     fn monitor_name(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Term) -> Result<Ref, Exception> {
         Err(Exception::badarg_no_interner())
     }
@@ -469,20 +532,23 @@ pub trait BifProcess {
     fn send_exit(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid, _reason: Term) {}
 
     /// Arm a one-shot timer owned by the executing process, firing `delay_ms`
-    /// milliseconds from now and delivering `msg` to `dest` as an ORDINARY
+    /// milliseconds from now and delivering `msg` to `dest` as an ordinary
     /// message. `dest` is a local pid or a locally registered name (an atom,
-    /// resolved to a live process at FIRE time); a remote pid or any other term
-    /// is `error:badarg`. When `wrapped` is `true` the delivered term is
-    /// `{timeout, Ref, Msg}` (the `erlang:start_timer/3` shape); when `false` it
-    /// is the bare `Msg` (`erlang:send_after/3`). The message is detached
-    /// off-heap at arm so it outlives the caller's GC. Returns the freshly-
+    /// resolved to a live process at fire time); a remote pid or any other
+    /// term is `error:badarg`. When `wrapped` is `true` the delivered term is
+    /// `{timeout, Ref, Msg}` (the `erlang:start_timer/3` shape); when `false`
+    /// it is the bare `Msg` (`erlang:send_after/3`). The message is detached
+    /// off-heap at arm so it outlives the caller's GC. Returns the freshly
     /// minted timer `Ref`.
     ///
-    /// The substrate op backing [`Env::start_timer`] / [`Env::send_after`]. A
-    /// fired timer is an ordinary message -- there is no new delivery path. The
-    /// default (`error:badarg`) covers stubs with no timer engine, symmetric
-    /// with erly's `NodeSubstrate::start_timer` `Unsupported` default;
-    /// `ProcessImpl<P>` overrides it with the real per-scheduler wheel.
+    /// Backs [`Env::start_timer`] and [`Env::send_after`]. A fired timer is
+    /// an ordinary message; there is no new delivery path. The default
+    /// (`error:badarg`) covers stubs with no timer engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns `error:badarg` when `dest` is not a local pid or local name,
+    /// or when no timer engine is available (the default).
     fn arm_timer(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -496,14 +562,14 @@ pub trait BifProcess {
 
     /// Cancel (`cancel = true`) or read (`cancel = false`) the timer
     /// `timer_ref` armed by [`Self::arm_timer`], returning the milliseconds
-    /// remaining until it fires, or `None` if it already fired / was cancelled /
-    /// is not a live timer of this scheduler. Reading is non-destructive;
+    /// remaining until it fires, or `None` if it already fired, was cancelled,
+    /// or is not a live timer of this scheduler. Reading is non-destructive;
     /// cancelling removes it.
     ///
-    /// The substrate op backing [`Env::cancel_timer`] / [`Env::read_timer`].
-    /// Synchronous and LOCAL to the arming scheduler -- the cross-scheduler async
-    /// routing and the wire-round-trip ref normalization stay above this seam on
-    /// the BIF path (`erlang:cancel_timer/2`). Default `None` (no timer engine).
+    /// Backs [`Env::cancel_timer`] and [`Env::read_timer`]. Synchronous and
+    /// local to the arming scheduler; cross-scheduler routing and wire
+    /// round-trips stay above this seam on the BIF path
+    /// (`erlang:cancel_timer/2`). Default `None` (no timer engine).
     fn access_timer(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -514,11 +580,9 @@ pub trait BifProcess {
     }
 
     /// Read the node-global `persistent_term` value under `key`, copied into
-    /// the caller's arena, or `None` (the substrate op backing
-    /// [`Env::persistent_term_get`]). Default `None` -- a stub / off-slot
-    /// context has no `PersistentTermTable`; `ProcessImpl<P>` routes to the
-    /// per-VM store on the `ProcessBifCtx`, matching the BIF read's copy-out
-    /// cost shape.
+    /// the caller's arena, or `None` if the key is absent. Backs
+    /// [`Env::persistent_term_get`]. Default `None`: a stub or off-slot
+    /// context has no `persistent_term` table.
     fn persistent_term_get(&mut self, _ctx: &mut Self::Ctx<'_>, _key: &Term) -> Option<Term> {
         None
     }
@@ -583,11 +647,11 @@ pub trait BifProcess {
         false
     }
 
-    /// Register `name` for `pid` in the node-global name registry (the
-    /// substrate op backing [`Env::register`]). Default `Ok(())` for stubs
-    /// with no registry; `ProcessImpl<P>` routes to `ProcessTable`, enforcing
-    /// the `undefined`-reserved / name-taken / already-named / not-alive guards
-    /// OTP's `erts_register_name` applies.
+    /// Register `name` for `pid` in the node-global name registry. Backs
+    /// [`Env::register`]. Default `Ok(())` for stubs with no registry. The real
+    /// implementation enforces the `undefined`-reserved, name-taken,
+    /// already-named, and not-alive guards that OTP's `erts_register_name`
+    /// applies.
     fn register_name(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -597,33 +661,27 @@ pub trait BifProcess {
         Ok(())
     }
 
-    /// Resolve `name` to its registered pid, or `None` (the substrate op
-    /// backing [`Env::whereis`]). Default `None`; `ProcessImpl<P>` routes to
-    /// `ProcessTable::whereis_name` (a port registration reports `None` -- the
-    /// native registry surface addresses processes).
+    /// Resolve `name` to its registered pid, or `None`. Backs [`Env::whereis`].
+    /// Default `None`. A name bound to a port reports `None`: this native
+    /// registry surface addresses processes.
     fn whereis_name(&mut self, _ctx: &mut Self::Ctx<'_>, _name: &Atom) -> Option<Pid> {
         None
     }
 
-    /// Remove `name` from the registry, returning whether it was present (the
-    /// substrate op backing [`Env::unregister`]). Default `false`;
-    /// `ProcessImpl<P>` routes to `ProcessTable::unregister_name`.
+    /// Remove `name` from the registry, returning whether it was present. Backs
+    /// [`Env::unregister`]. Default `false`.
     fn unregister_name(&mut self, _ctx: &mut Self::Ctx<'_>, _name: &Atom) -> bool {
         false
     }
 
     /// Set the executing process's `trap_exit` flag, returning its previous
-    /// value (the substrate op backing [`Env::set_trap_exit`]). Default
-    /// `false`; `ProcessImpl<P>` routes to the process's flags via
-    /// `SignalDispatch::process_flag_trap_exit`.
+    /// value. Backs [`Env::set_trap_exit`]. Default `false`.
     fn set_trap_exit(&mut self, _ctx: &mut Self::Ctx<'_>, _on: bool) -> bool {
         false
     }
 
     /// Set the executing process's scheduler `priority`, returning its previous
-    /// value (the substrate op backing [`Env::set_priority`]). Default
-    /// `Normal`; `ProcessImpl<P>` routes to the process's flags via
-    /// `SignalDispatch::process_flag_priority`.
+    /// value. Backs [`Env::set_priority`]. Default [`Priority::Normal`].
     fn set_priority(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -633,23 +691,23 @@ pub trait BifProcess {
     }
 
     /// Arm node-topology delivery for the executing process and return the
-    /// current connected-node snapshot (the substrate op backing
-    /// [`Env::monitor_nodes`], v0.8 C7). Default: empty (no scheduler context).
-    /// `ProcessImpl<P>` records the `monitor_nodes` subscription (full-info
-    /// form), sets the [`KernelMask::NODES`] bit, then snapshots the connected
-    /// nodes -- subscribe-then-snapshot, so a node that comes up in the race
-    /// appears in BOTH the snapshot and a delivered `nodeup` (a harmless
-    /// duplicate) but never in NEITHER (no gap).
+    /// current connected-node snapshot. Backs [`Env::monitor_nodes`]. Default:
+    /// empty (no scheduler context).
+    ///
+    /// Subscribe-then-snapshot: a node that comes up during the call may
+    /// appear in both the returned snapshot and a delivered `nodeup` (a
+    /// harmless duplicate), but none is ever missed.
     fn monitor_nodes(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<NodeName> {
         Vec::new()
     }
 
-    /// Trap an OS signal for the executing process (the substrate op backing
-    /// [`Env::trap_signal`], v0.8 C7). Default: no-op (no scheduler context).
-    /// `ProcessImpl<P>` sets the [`KernelMask::SIGNALS`] bit and records the
-    /// process as a subscriber of `sig`, requesting the scheduler arm the
-    /// signal's watcher (the same `os:set_signal` producer). Delivered signals
-    /// then arrive as `{notify, SigAtom}` -> `Delivery::Signal(sig)`.
+    /// Trap an OS signal for the executing process. Backs [`Env::trap_signal`].
+    /// Default: no-op (no scheduler context).
+    ///
+    /// Arming sets the [`KernelMask::SIGNALS`] bit and records the process as
+    /// a subscriber of `sig`, requesting the scheduler arm the signal's
+    /// watcher (the same producer `os:set_signal` uses). Delivered signals
+    /// then arrive as a signal delivery.
     fn trap_signal(&mut self, _ctx: &mut Self::Ctx<'_>, _sig: crate::Sig) {}
 
     // --- typed introspection reads (E3, on-scheduler twin) ----------------
@@ -660,19 +718,17 @@ pub trait BifProcess {
     // ADR-0015 `SubstrateQuery` channel instead (a stated round-trip). Defaults
     // are empty (no scheduler context); `ProcessImpl<P>` reads `ProcessTable`.
 
-    /// The node-global registered names (`erlang:registered/0`), backing
-    /// [`Env::registered`]. Default empty; `ProcessImpl<P>` reads
-    /// `ProcessTable::registered_atoms`.
+    /// The node-global registered names (`erlang:registered/0`). Backs
+    /// [`Env::registered`]. Default empty.
     fn registered(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<Atom> {
         Vec::new()
     }
 
-    /// The installed native child-spawn seam, backing [`Env::native_spawner`].
+    /// The installed native child-spawn seam. Backs [`Env::native_spawner`].
     ///
-    /// `None` when no native host was installed on this node -- which is the
-    /// honest answer for a plain BEAM node, and the reason `dreamvm:spawn_native`
-    /// raises `notsup` rather than hanging. `ProcessImpl<P>` reads the
-    /// `Arc<dyn NativeSpawner>` the daemon installed on `ProcessTable`.
+    /// `None` when no native host was installed on this node; this is the
+    /// correct answer for a plain BEAM node, and the reason
+    /// `dreamvm:spawn_native` raises `notsup` rather than hanging.
     fn native_spawner(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -680,16 +736,15 @@ pub trait BifProcess {
         None
     }
 
-    /// The currently connected nodes (`erlang:nodes/0`), backing [`Env::nodes`].
-    /// Unlike [`Self::monitor_nodes`] this is a PURE read -- it arms no topology
-    /// subscription. Default empty; `ProcessImpl<P>` snapshots the node pool.
+    /// The currently connected nodes (`erlang:nodes/0`). Backs [`Env::nodes`].
+    /// Unlike [`Self::monitor_nodes`] this is a pure read: it arms no topology
+    /// subscription. Default empty.
     fn nodes(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<NodeName> {
         Vec::new()
     }
 
     /// A typed `process_info`-shaped summary of `pid`, or `None` if it is not
-    /// live, backing [`Env::process_summary`]. Default `None`; `ProcessImpl<P>`
-    /// reads `ProcessTable::process_summary`.
+    /// live. Backs [`Env::process_summary`]. Default `None`.
     fn process_summary(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -698,9 +753,8 @@ pub trait BifProcess {
         None
     }
 
-    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped),
-    /// backing [`Env::memory`]. Default zeroed; `ProcessImpl<P>` reads
-    /// `ProcessTable::memory_stats`.
+    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    /// Backs [`Env::memory`]. Default zeroed.
     fn memory(&mut self, _ctx: &mut Self::Ctx<'_>) -> crate::MemoryStats {
         crate::MemoryStats {
             process_count: 0,
@@ -716,38 +770,32 @@ pub trait BifProcess {
     // settled shape. Adding a spawn verb now would be a costume; it lands with
     // its forcing consumer.
 
-    /// Set up a closure for asynchronous trap+resume dispatch (#54 chunks 4-5).
+    /// Set up a closure for asynchronous trap-and-resume dispatch.
     ///
     /// Called by higher-order BIF bodies that want to park the current process
-    /// and resume after the closure returns (instead of running the closure
-    /// synchronously via [`Self::apply_fun`]).
+    /// and resume after the closure runs, instead of running the closure
+    /// synchronously via [`Self::apply_fun`].
     ///
-    /// When `Some(())` is returned, the implementation has:
-    /// - Placed `args` in the process X-registers.
-    /// - Placed the closure's captured environment in the X-registers following
-    ///   the args (matching OTP's `call_fun` env layout).
-    /// - Pushed an `APPLY_FUN_RETURN_SENTINEL` frame on the call stack.
-    /// - Set `self.ip` to the closure's entry label offset.
+    /// When `Ok(Some(()))` is returned, the implementation has staged the
+    /// closure's arguments and captured environment and recorded a continuation
+    /// so the closure runs through the normal preemptible dispatch loop on the
+    /// next scheduler slot; the BIF body then returns its trap outcome so the
+    /// scheduler parks the process until the closure completes.
     ///
-    /// The BIF body then returns `NativeOutcome::ApplyFunCall { cont }` to the
-    /// dispatcher; the dispatcher issues `InterpError::ApplyFunRequested`,
-    /// and the scheduler parks the process with `pending_apply_fun = Some(cont)`.
-    /// The closure runs through the normal preemptible dispatch loop on the
-    /// next scheduler slot. On `APPLY_FUN_RETURN_SENTINEL` pop (clean return),
-    /// the scheduler calls the HO BIF's resume hook with the closure result.
+    /// `Ok(None)` means this is not a real interpreter: the BIF body falls back
+    /// to the synchronous [`Self::apply_fun`] path. Returning `Ok(None)` is
+    /// always a safe fallback.
     ///
-    /// Returns `Ok(None)` on stub implementations (unit test stubs) -- the
-    /// BIF body falls back to the synchronous [`Self::apply_fun`] path.
+    /// # Errors
     ///
-    /// Returns `Err(Exception)` if the fun_term is invalid (badarity, badfun)
-    /// or if the closure is an external-fun pointing to a native BIF that cannot
-    /// be run asynchronously (the BIF body falls back to [`Self::apply_fun`]
-    /// for that variant). Returning `Ok(None)` is always safe as a fallback.
+    /// Returns `Err` if `fun_term` is invalid (`badarity` or `badfun`) or the
+    /// closure is an external-fun pointing to a native BIF that cannot run
+    /// asynchronously; the BIF body falls back to [`Self::apply_fun`] for that
+    /// variant.
     ///
-    /// Only regular closures (fun_label != `u32::MAX`) are set up on the first
-    /// call. External-fun references (fun M:F/A) whose target is a native BIF
-    /// dispatch synchronously via the BIF table; external-fun references to
-    /// user-module functions are deferred to a later chunk.
+    /// Only regular closures are set up here. External-fun references
+    /// (`fun M:F/A`) whose target is a native BIF dispatch synchronously via the
+    /// BIF table.
     fn setup_closure_entry(
         &mut self,
         _fun_term: &Term,
@@ -763,16 +811,14 @@ pub trait BifProcess {
 pub trait SchedulingPolicy: Send + Sync + 'static {
     /// Cost multiplier numerator (pool-scaled per BIF cost).
     const COST_MULTIPLIER_NUMERATOR: u32;
-    /// Cost multiplier denominator. Conventionally greater than zero; runtime
-    /// scaling divides with `checked_div(..).unwrap_or(0)`, so a zero denominator
-    /// yields cost 0 rather than panicking -- safe but meaningless.
+    /// Cost multiplier denominator. Conventionally greater than zero. Runtime
+    /// scaling divides with `checked_div(..).unwrap_or(0)`, so a zero
+    /// denominator yields cost 0 rather than panicking.
     ///
     /// To express a "free BIF" pool (no reduction charges), set
-    /// `COST_MULTIPLIER_NUMERATOR = 0` -- the saturating_mul produces zero
-    /// regardless of the denominator, so no division is needed. The previous
-    /// sentinel design (DENOMINATOR = 0 → checked_div → None → 0) worked but
-    /// conflated "free pool" with the divide guard; NUMERATOR = 0 is the
-    /// correct and unambiguous encoding.
+    /// [`COST_MULTIPLIER_NUMERATOR`](Self::COST_MULTIPLIER_NUMERATOR) to `0`;
+    /// the saturating multiplication then produces zero regardless of the
+    /// denominator, so no division is needed.
     const COST_MULTIPLIER_DENOMINATOR: u32;
 }
 
@@ -888,12 +934,11 @@ mod tests {
         let _bif_env: BifEnv<'_, '_, MockProcess> = env;
     }
 
-    /// The `Env` timer verbs (A6) forward to the `BifProcess` substrate ops.
-    /// Against a stub with no timer engine they hit the trait defaults: arming
-    /// rejects with `badarg` (symmetric with erly's `NodeSubstrate::start_timer`
-    /// `Unsupported`) and access reads nothing. This confirms the verb surface
-    /// exists and routes through the trait; the real wheel wiring is tested in
-    /// `dreamvm-process` (`arm_native_timer` / `access_native_timer`).
+    /// The `Env` timer verbs forward to the `BifProcess` operations. Against a
+    /// stub with no timer engine they hit the trait defaults: arming rejects
+    /// with `badarg` and access reads nothing. This confirms the verb surface
+    /// routes through the trait; the real wheel wiring is tested in
+    /// `dreamvm-process`.
     #[test]
     fn env_timer_verbs_forward_to_the_bif_process_ops() {
         let node = "nonode@nohost".parse::<Atom>().unwrap();
@@ -920,13 +965,12 @@ mod tests {
         assert_eq!(env.read_timer(&r), None, "the stub default reads nothing");
     }
 
-    /// The C6 coverage-wrap verbs (persistent_term read, name registry, runtime
-    /// process flags) forward from `Env` to the `BifProcess` substrate ops.
-    /// Against a stub with no store / registry / process state they hit the
-    /// trait defaults; this confirms the verb surface exists and routes through
-    /// the trait. The real machinery routing is exercised in `dreamvm-interp`
-    /// against a live `ProcessTable` (and by the existing `persistent_term:*` /
-    /// `register/2` / `process_flag/2` BIF suites).
+    /// The `Env` coverage-wrap verbs (persistent_term read, name registry,
+    /// runtime process flags) forward from `Env` to the `BifProcess`
+    /// operations. Against a stub with no store, registry, or process state
+    /// they hit the trait defaults; this confirms the verb surface routes
+    /// through the trait. The real machinery routing is exercised in
+    /// `dreamvm-interp`.
     #[test]
     fn env_coverage_wrap_verbs_forward_to_the_bif_process_ops() {
         let node = "nonode@nohost".parse::<Atom>().unwrap();

@@ -323,7 +323,7 @@ pub type EnvBifFn = fn(env: &mut dyn EnvOps, args: &[Term]) -> NativeOutcome;
 /// An Env-holding BIF registration, submitted by `#[bif(wants_env = true)]`.
 ///
 /// Collected separately from `ProcessBifRegistration` (the two bodies have
-/// different signatures) but folded into the SAME `ProcessBifTable` index
+/// different signatures) but folded into the same `ProcessBifTable` index
 /// space, so a `wants_env` BIF is looked up, cost-charged, and IR-hinted
 /// exactly like a `wants_process` one.
 #[derive(Clone, Copy)]
@@ -340,7 +340,7 @@ pub struct EnvBifRegistration {
     pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// The body, via the shim `#[bif]` generates.
     pub func: EnvBifFn,
-    /// `module_path!()` at the submission site -- names both sides of a
+    /// `module_path!()` at the submission site, naming both sides of a
     /// duplicate-MFA collision.
     pub origin: &'static str,
     /// Cargo package that emitted this registration.
