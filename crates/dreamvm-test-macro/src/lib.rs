@@ -1,8 +1,11 @@
-//! A test attribute that supplies a fresh, minimal `dreamvm_test::Vm`.
+//! Remove repeated VM setup from synchronous DREAM tests.
 //!
-//! Most tests can construct `dreamvm_test::Vm` directly. Use this attribute
-//! when several self-contained fixture tests would otherwise repeat the same
-//! setup:
+//! `#[dreamvm_test::test]` is an attribute re-exported by the `dreamvm-test`
+//! crate. Each annotated test receives a fresh, minimal `dreamvm_test::Vm` and
+//! runs as an ordinary `#[test]`, so a suite of self-contained fixture tests
+//! does not repeat the same construction in every body.
+//!
+//! # Quick start
 //!
 //! ```ignore
 //! use dreamvm_test::{Term, Vm};
@@ -14,8 +17,12 @@
 //! }
 //! ```
 //!
-//! It expands to a plain `#[test]` that calls
-//! [`Vm::boot_test`](../dreamvm_test/struct.Vm.html#method.boot_test):
+//! # Background
+//!
+//! A proc-macro attribute cannot share types with the crate it targets, so the
+//! generated code refers to `dreamvm_test` by absolute path and resolves in the
+//! consumer. The expansion wraps the original body in a call to
+//! `dreamvm_test::Vm::boot_test`, which constructs the VM with `Vm::new()`:
 //!
 //! ```ignore
 //! #[test]
@@ -27,10 +34,29 @@
 //! }
 //! ```
 //!
-//! The generated VM uses `Vm::new()`: it has no OTP or Elixir code path. The
-//! function must be synchronous, take exactly one simple `&mut Vm` binding, and
-//! pass no arguments to the attribute. Use a normal `#[test]` when another VM
-//! constructor is required.
+//! The resulting VM is minimal: it has no OTP or Elixir code path. The
+//! attribute takes no arguments, and the annotated function must be synchronous
+//! and take exactly one simple `&mut Vm` binding (`&mut Vm` or a qualified path
+//! such as `&mut dreamvm_test::Vm`). Invalid signatures produce a spanned error
+//! rather than a silent rewrite.
+//!
+//! # Main entry points
+//!
+//! - [`test`]: the `#[dreamvm_test::test]` attribute.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-test`: re-exports this attribute as `dreamvm_test::test` and
+//!   provides the `Vm`, `Term`, and fixture infrastructure the generated test
+//!   drives.
+//!
+//! # Limitations
+//!
+//! This is a compile-time proc-macro crate: it owns syntax parsing, signature
+//! validation, and expansion. VM behavior, fixtures, OTP discovery, and test
+//! error reporting belong to `dreamvm-test`. Use a normal `#[test]` when a test
+//! needs a different VM constructor, an async body, or arguments the attribute
+//! does not carry.
 
 use proc_macro::TokenStream;
 use quote::quote;
