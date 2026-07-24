@@ -1,45 +1,29 @@
-//! `PgHostBifDispatch` -- the host-side `pg:*` BIFs (v0.5 C7).
+//! Host-side `pg:*` BIF dispatch, backed by the local process-group host.
 //!
-//! Where [`crate::dispatch::PgBifDispatch`] is the v0.4 *client* surface
-//! (read-only RPC to a remote C BEAM pg host), this is the v0.5 *host* surface:
-//! DREAM hosts a local pg scope server (the supervised `erly-pg-host-tokio`
-//! task behind a [`PgHostHandle`]), so the mutating BIFs OTP keeps local --
-//! `join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2` -- become
-//! implementable. The read BIFs (`get_members/2`, `get_local_members/2`,
-//! `which_groups/1`) route to the host's *merged overlay* (local + every
-//! connected peer's contribution), which is what OTP's `get_members` returns.
-//!
-//! These were deferred at v0.4 with a principled engineering reason: they need
-//! a local `data_publisher` scope process, which is exactly what C6's
-//! `dreamvm-host-runtime` now provides. OTP's `pg:join/3` calls
-//! `ensure_local(PidOrPids)` (local pids only) then dispatches to the local
-//! scope server (`pg.erl` lines 235-241); the host enforces the same locality
-//! check (`PgHost::ensure_local`).
+//! Where [`crate::dispatch::PgBifDispatch`] is the *client* surface (read-only
+//! RPC to a remote peer's pg server), this is the *host* surface: DREAM runs a
+//! local pg scope server (the supervised task behind a [`PgHostHandle`]), so the
+//! BIFs OTP keeps local become implementable. That covers the mutating BIFs
+//! `join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2`, plus the
+//! read BIFs (`get_members/2`, `get_local_members/2`, `which_groups/1`) served
+//! from the host's *merged overlay* (local members plus every connected peer's
+//! contribution), which is what OTP's `get_members` returns.
 //!
 //! ## Why a separate dispatch from `PgBifDispatch`
 //!
-//! `PgBifDispatch<A>` is generic over an `AsyncAdapter` (the client connection)
-//! and stateless beyond that connection. The host BIFs are backed by the
-//! `PgHostHandle` command channel, a different backend with no adapter generic.
-//! Keeping them in their own struct avoids threading an unrelated generic
-//! through the host path and keeps the v0.4 client surface untouched (a node
-//! that is a pg *client* but not a *host* still uses `PgBifDispatch`).
+//! [`crate::dispatch::PgBifDispatch`] is generic over an `AsyncAdapter` (the
+//! client connection) and stateless beyond that connection. The host BIFs are
+//! backed by the [`PgHostHandle`] command channel, a different backend with no
+//! adapter generic. Keeping them in their own struct avoids threading an
+//! unrelated generic through the host path, and leaves a node that is a pg
+//! client but not a host able to use [`crate::dispatch::PgBifDispatch`]
+//! untouched.
 //!
 //! ## Sync bridge
 //!
-//! BIF dispatch is synchronous; `PgHostHandle`'s query methods already block on
-//! the host task via the runtime handle they were built with. So these arms are
-//! plain synchronous calls -- the async bridge lives inside the handle.
-//!
-//! OTP references:
-//! - `pg:join/3` / `leave/3`: `lib/kernel/src/pg.erl` lines 235-268,
-//!   `ensure_local/1` lines 660-672.
-//! - `pg:monitor_scope/1`: `lib/kernel/src/pg.erl` (returns `{Ref, #{Group =>
-//!   [Pid]}}`).
-//! - `pg:monitor/2`: `lib/kernel/src/pg.erl` (returns `{Ref, [Pid]}`).
-//! - `pg:demonitor/2`: `lib/kernel/src/pg.erl` lines 350-352 (returns `ok`;
-//!   `unsubscribe/2` + `flush/1`, OTP 29 idempotent shape).
-//! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
+//! BIF dispatch is synchronous; [`PgHostHandle`]'s query methods already block
+//! on the host task via the runtime handle they were built with. So these arms
+//! are plain synchronous calls; the async bridge lives inside the handle.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,10 +67,10 @@ impl PgHostBifId {
 /// Host-side `pg:*` BIF dispatch, backed by a supervised pg host
 /// ([`PgHostHandle`]) and the VM's atom table.
 ///
-/// Construct once at VM startup after the host task is spawned (C6) and the
-/// scope name is registered in the `ProcessTable` (so inbound REG_SEND reaches
-/// the host). The interpreter calls [`Self::lookup`] to recognise a `pg:*` MFA
-/// and [`Self::dispatch`] to run it.
+/// Construct once at VM startup after the host task is spawned and the scope
+/// name is registered in the `ProcessTable` (so inbound REG_SEND reaches the
+/// host). The interpreter calls [`Self::lookup`] to recognise a `pg:*` MFA and
+/// [`Self::dispatch`] to run it.
 ///
 /// ## Caller-pid sentinel (subscriber cleanup)
 ///
@@ -96,35 +80,30 @@ impl PgHostBifId {
 /// `#[bif(wants_process = true)]` instead).
 ///
 /// `PgHostBifDispatch` tracks the `Ref -> caller_pid` mapping in
-/// `subscriber_map`. When the calling process exits, the interpreter (or
-/// scheduler) calls [`Self::cleanup_dead_subscriber`] with the dead pid; this
-/// sweeps all subscriptions that pid owns by calling through to the host's
-/// `demonitor`. This mirrors OTP's `data_publisher:remove_subscribe/2` path
-/// triggered by `{{'DOWN', subscribe}, Ref, process, Pid, ...}`
-/// (`data_publisher.erl` line 261).
-///
-/// The interpreter wiring (Signal::Down -> cleanup_dead_subscriber) is a
-/// follow-up once the `PgHostBifDispatch` context slot lands in the scheduler.
-/// The mechanism itself is complete and tested here.
+/// `subscriber_map`. When the calling process exits, the scheduler calls
+/// [`Self::cleanup_dead_subscriber`] with the dead pid; this sweeps all
+/// subscriptions that pid owns by calling through to the host's `demonitor`.
+/// This mirrors OTP's `data_publisher:remove_subscribe/2` path triggered by a
+/// `{{'DOWN', subscribe}, Ref, process, Pid, ...}` message.
 pub struct PgHostBifDispatch {
     handle: PgHostHandle,
     atom_table: Arc<AtomTable>,
     /// This DREAM node's own name. `join/3` / `leave/3` validate pid locality
-    /// against it in list order so a `{nolocal, Bad}` reason names the FIRST
+    /// against it in list order so a `{nolocal, Bad}` reason names the first
     /// bad element exactly as OTP's `ensure_local/1` does. Must be the same
     /// name the host task's erly node carries (the name passed to
-    /// `PgHostHandle::spawn`), so the BIF-side and host-side locality checks
+    /// [`PgHostHandle::spawn`]), so the BIF-side and host-side locality checks
     /// agree.
     self_node: ErlAtom,
-    /// Maps subscription `Ref` -> the caller pid that owns the subscription and
+    /// Maps subscription `Ref` to the caller pid that owns the subscription and
     /// the scope it was made in.
     ///
     /// Populated in `bif_monitor_scope` / `bif_monitor`; swept in
     /// `cleanup_dead_subscriber` and `bif_demonitor`. The scope is recorded so a
-    /// sweep on subscriber exit demonitors in the *same* named scope the
-    /// subscription lives in (each scope is an independent registry). Mirrors OTP
-    /// `data_publisher`'s `subscribe_refs` map (`data_publisher.erl` line 80,
-    /// `#{reference() => subscription()}`).
+    /// sweep on subscriber exit demonitors in the same named scope the
+    /// subscription lives in (each scope is an independent registry). Mirrors
+    /// OTP `data_publisher`'s `subscribe_refs` map of
+    /// `#{reference() => subscription()}`.
     subscriber_map: HashMap<ErlRef, (ErlPid, ErlAtom)>,
 }
 
@@ -166,17 +145,18 @@ impl PgHostBifDispatch {
     /// `caller_pid` is the pid of the BEAM process that issued the call. It is
     /// used as the subscription owner for `monitor_scope/1` and `monitor/2`:
     /// the host delivers `{Ref, join|leave, Group, Pids}` notifications to
-    /// this pid, and `cleanup_dead_subscriber` sweeps all subscriptions owned
-    /// by it when the process exits.
+    /// this pid, and [`Self::cleanup_dead_subscriber`] sweeps all subscriptions
+    /// owned by it when the process exits.
     ///
     /// Pass the interpreter's `process.pid.inner()` here. For the remaining
     /// BIFs (`join`, `leave`, `demonitor`, the read BIFs) the `caller_pid` is
     /// ignored; pass any valid pid.
     ///
-    /// OTP reference: `data_publisher:subscribe/2` (`data_publisher.erl` line
-    /// 153) implicitly uses `From = {Pid, _Tag}` from `gen_server:call` to
-    /// capture the subscriber pid; `handle_call({subscribe, ...}, {Pid, ...})`
-    /// line 182 makes it explicit.
+    /// # Errors
+    ///
+    /// Returns `Err(Exception)` for argument-validation failures (a non-atom
+    /// `Scope`, a non-local pid, an unsupported group shape) and for host-side
+    /// faults, each mapped by [`PgBifError::into_exception`].
     pub fn dispatch(
         &mut self,
         id: PgHostBifId,
@@ -202,14 +182,10 @@ impl PgHostBifDispatch {
     /// or `pg:monitor/2` exits, ensuring the pg scope server does not continue
     /// delivering notifications to a dead mailbox.
     ///
-    /// Mirrors OTP `data_publisher`'s `{'DOWN', subscribe}` handler
-    /// (`data_publisher.erl` line 261), which calls `remove_subscribe(Ref,
-    /// State)` when the subscriber process exits.
-    ///
-    /// The Signal::Down -> cleanup wiring is a follow-up once the
-    /// `PgHostBifDispatch` context slot lands in the scheduler (the mechanism
-    /// is complete and tested here; the interpreter integration is deferred
-    /// pending the context slot).
+    /// Mirrors the OTP `data_publisher` `{'DOWN', subscribe}` handler, which
+    /// calls `remove_subscribe(Ref, State)` when the subscriber process exits.
+    /// The cancellation is best-effort: a scope server that is already gone or
+    /// a ref it no longer holds is silently ignored.
     pub fn cleanup_dead_subscriber(&mut self, pid: &ErlPid) {
         let owned: Vec<(ErlRef, ErlAtom)> = self
             .subscriber_map
@@ -231,12 +207,12 @@ impl PgHostBifDispatch {
         }
     }
 
-    /// Map a `HostRuntimeError` to a `PgBifError` (then a BEAM exception).
+    /// Map a `HostRuntimeError` to a [`PgBifError`] (then a BEAM exception).
     ///
     /// The host's typed [`HostRuntimeError::PidNotLocal`] carries the offending
-    /// pid, so it maps to OTP's `error:{nolocal, Pid}` -- no string-matching on
-    /// a flattened message (the smell the Z3 review flagged). Every other host
-    /// failure (host gone, etc.) is a DREAM-extension infra fault.
+    /// pid, so it maps to OTP's `error:{nolocal, Pid}` without string-matching
+    /// on a flattened message. Every other host failure (host gone, etc.) is a
+    /// DREAM-extension infra fault.
     fn host_err(e: HostRuntimeError) -> PgBifError {
         match e {
             HostRuntimeError::PidNotLocal { pid } => {
@@ -259,9 +235,6 @@ impl PgHostBifDispatch {
     ///   (`when is_pid; is_list`) -> `error:function_clause`;
     /// - a non-pid list element or a non-local pid -> `error:{nolocal, Bad}`
     ///   (`ensure_local/1`).
-    ///
-    /// OTP reference: `pg.erl::join/3` lines 235-241, `ensure_local/1` lines
-    /// 657-668.
     fn bif_join(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:join/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
@@ -280,13 +253,10 @@ impl PgHostBifDispatch {
     /// `pg:leave(Scope, Group, PidOrPids) -> ok | not_joined`
     ///
     /// Removes one occurrence of each given pid from `Group` via a single
-    /// atomic `PgHost::leave_many`. OTP returns `not_joined` only when NONE of
+    /// atomic `PgHost::leave_many`. OTP returns `not_joined` only when none of
     /// the pids were members (the list-path semantics); the host reports that
     /// as `Ok(false)`, which maps to the `not_joined` atom. Argument-validation
     /// error classes match `join/3` (function_clause / {nolocal, Bad}).
-    ///
-    /// OTP reference: `pg.erl::leave/3` lines 259-268, `ensure_local/1` lines
-    /// 657-668.
     fn bif_leave(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:leave/3 needs exactly 3 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
@@ -316,11 +286,9 @@ impl PgHostBifDispatch {
     /// Pids}` messages delivered to `caller_pid`.
     ///
     /// The `caller_pid` is recorded in `subscriber_map` so that
-    /// `cleanup_dead_subscriber` can sweep the subscription when the process
-    /// exits, mirroring OTP `data_publisher`'s `erlang:monitor(process, Pid,
-    /// [{tag, {'DOWN', subscribe}}])` (`data_publisher.erl` line 183).
-    ///
-    /// OTP reference: `pg.erl::monitor_scope/1` -> `data_publisher:subscribe/2`.
+    /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
+    /// process exits, mirroring the OTP `data_publisher` monitor placed with
+    /// `[{tag, {'DOWN', subscribe}}]`.
     fn bif_monitor_scope(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:monitor_scope/1 needs exactly 1 arg");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
@@ -351,9 +319,8 @@ impl PgHostBifDispatch {
     /// plus that group's current members.
     ///
     /// The `caller_pid` is recorded in `subscriber_map` so that
-    /// `cleanup_dead_subscriber` can sweep the subscription when the process
-    /// exits. OTP reference: `pg.erl::monitor/2` ->
-    /// `data_publisher:subscribe/2` (`data_publisher.erl` line 153).
+    /// [`Self::cleanup_dead_subscriber`] can sweep the subscription when the
+    /// process exits.
     fn bif_monitor(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:monitor/2 needs exactly 2 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
@@ -385,10 +352,9 @@ impl PgHostBifDispatch {
     /// delegates to `data_publisher:unsubscribe/2` (idempotent) then
     /// `flush/1` which always returns `ok`. DREAM follows the OTP 29 shape.
     ///
-    /// Also removes the ref from `subscriber_map` so `cleanup_dead_subscriber`
-    /// does not attempt to demonitor an already-cancelled ref.
-    ///
-    /// OTP reference: `pg.erl::demonitor/2` (kernel-11.0.1, OTP 29.0.1).
+    /// Also removes the ref from `subscriber_map` so
+    /// [`Self::cleanup_dead_subscriber`] does not attempt to demonitor an
+    /// already-cancelled ref.
     fn bif_demonitor(&mut self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:demonitor/2 needs exactly 2 args");
         let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
@@ -409,9 +375,7 @@ impl PgHostBifDispatch {
     ///
     /// Returns the merged overlay: local members plus every connected peer's
     /// contribution. A non-atom Scope yields `[]` (OTP's guard-free
-    /// `try`/`catch` shape, `pg.erl` lines 369-375).
-    ///
-    /// OTP reference: `pg.erl::get_members/2` lines 357-375.
+    /// `try`/`catch` shape).
     fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         let Some((scope, group)) = self.optional_scope_group(args)? else {
@@ -424,9 +388,8 @@ impl PgHostBifDispatch {
         Ok(etf_pids_to_dream_list(pids))
     }
 
-    /// `pg:get_local_members(Scope, Group) -> [pid()]` -- members on this node.
-    ///
-    /// OTP reference: `pg.erl::get_local_members/2` lines 380-398.
+    /// `pg:get_local_members(Scope, Group) -> [pid()]`: members on this node
+    /// only, from the merged overlay. A non-atom Scope yields `[]`.
     fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         let Some((scope, group)) = self.optional_scope_group(args)? else {
@@ -439,12 +402,10 @@ impl PgHostBifDispatch {
         Ok(etf_pids_to_dream_list(pids))
     }
 
-    /// `pg:which_groups(Scope) -> [group()]` -- groups in the merged overlay.
+    /// `pg:which_groups(Scope) -> [group()]`: groups in the merged overlay.
     ///
     /// A non-atom Scope fails the `is_atom` clause guard and raises
-    /// `function_clause` (`pg.erl::which_groups/1` line 412).
-    ///
-    /// OTP reference: `pg.erl::which_groups/1` lines 406-413.
+    /// `function_clause`, matching `pg:which_groups/1`.
     fn bif_which_groups(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
         let scope = extract_scope_atom(&args[0]).map_err(|e| match e {

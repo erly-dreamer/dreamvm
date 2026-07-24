@@ -1,49 +1,37 @@
-//! `PgScope` -- async pg client wrapper for DREAM BIF dispatch.
+//! Async pg client wrapper used by the client-side BIF dispatch.
 //!
-//! `PgScope<A>` wraps an `erly_pg_tokio::PgClient<A>` (connected to a remote C
-//! BEAM node running the pg server) and exposes async query methods for the
-//! three read-only pg BIFs DREAM supports at v0.4:
+//! [`PgScope`]`<A>` wraps an `erly_pg_tokio::PgClient<A>` connected to a remote
+//! peer running the pg server, and exposes async query methods for the three
+//! read-only pg BIFs:
 //!
-//! - `which_groups(scope)` -> `Vec<erly_etf::Term>`
-//! - `get_members(scope, group)` -> `Vec<erly_symbols::Pid>`
-//! - `get_local_members(scope, group)` -> `Vec<erly_symbols::Pid>`
+//! - [`PgScope::which_groups`] returns `Vec<erly_etf::Term>`
+//! - [`PgScope::get_members`] returns `Vec<erly_symbols::Pid>`
+//! - [`PgScope::get_local_members`] returns `Vec<erly_symbols::Pid>`
 //!
 //! These methods return `erly_etf`-layer values; the DREAM-term conversion
-//! happens in `dreamvm_bif_pg::dispatch` after the async call returns.
+//! happens in [`crate::dispatch`] after the async call returns.
 //!
 //! ## Why the `Arc<Mutex<PgClient>>` wrapper
 //!
 //! `PgClient` takes `&self` on queries but the BIF dispatch layer needs to
 //! share one connection across multiple calls. The `Mutex` serializes queries
-//! on the single underlying connection; the `Arc` lets `PgBifDispatch` hand
-//! out cloneable scope references.
+//! on the single underlying connection; the `Arc` lets [`crate::dispatch::PgBifDispatch`]
+//! hand out cloneable scope references.
 //!
 //! ## Generic over the adapter
 //!
-//! `PgScope<A>` is generic over `A: erly_erldist_tokio::AsyncAdapter + Send +
-//! 'static`. Production code instantiates
-//! `PgScope<erly_erldist_tokio::DistConnection>`; tests substitute a
-//! `MockAsyncAdapter`. Both share the same query paths and dispatch code.
+//! [`PgScope`] is generic over `A: AsyncAdapter + Send + 'static`. Production
+//! code instantiates `PgScope<erly_erldist_tokio::DistConnection>`; tests
+//! substitute a `MockAsyncAdapter`. Both share the same query paths and
+//! dispatch code.
 //!
-//! ## Send + 'static bound (Q3 verification)
+//! ## `Send + 'static` bound
 //!
 //! `PgScope<A: AsyncAdapter + Send + 'static>: Send + 'static`. The chain:
-//! - `Arc<Mutex<PgClient<A>>>`: `Arc` is `Send + Sync` when `Mutex<T>: Send +
-//!   Sync`, which holds when `T: Send`; `PgClient<A> = (AsyncClient<A,
-//!   PgClientError>, PeerInfo)` is `Send` because `AsyncClient` wraps
-//!   `mpsc::Sender` and `JoinHandle` (both `Send`) and `PhantomData<fn() ->
-//!   (A, E)>` (variance-safe); `PeerInfo: Send`.
-//! - `erly_erldist_tokio::DistConnection: Send` (documented in its own module:
-//!   "all fields are `Send`").
-//!
-//! ## v0.4 scope
-//!
-//! Client-only: DREAM queries a C BEAM pg host. `join` / `leave` /
-//! `monitor` / `demonitor` require a local pg scope process and defer to v0.5
-//! host-side pg (see `docs/crates/dreamvm-bif-pg.md`, Deferred section).
-//!
-//! OTP reference: `lib/kernel/src/pg.erl` (which_groups/1 lines 412-413;
-//! get_members/2 lines 357-375; get_local_members/2 lines 380-398).
+//! `Arc<Mutex<PgClient<A>>>` is `Send + Sync` when `PgClient<A>: Send`, which
+//! holds because `AsyncClient` wraps an `mpsc::Sender` and a `JoinHandle`
+//! (both `Send`) and `PeerInfo: Send`; `erly_erldist_tokio::DistConnection` is
+//! itself `Send`.
 
 use std::sync::Arc;
 
@@ -53,13 +41,13 @@ use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 use tokio::sync::Mutex;
 
-/// A shared, async-capable pg client scoped to one remote C BEAM pg host.
+/// A shared, async-capable pg client scoped to one remote peer's pg server.
 ///
 /// Clone cheaply (inner `Arc`); all clones share the same underlying
 /// `PgClient` connection.
 ///
 /// Generic over `A: AsyncAdapter` so tests can substitute
-/// `MockAsyncAdapter` without a live C BEAM peer. Production code uses
+/// `MockAsyncAdapter` without a live peer. Production code uses
 /// `PgScope<erly_erldist_tokio::DistConnection>`.
 #[derive(Clone)]
 pub struct PgScope<A: AsyncAdapter + Send + 'static> {
@@ -95,7 +83,10 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
     /// Returns the list of non-empty group names as `erly_etf::Term` values
     /// (the raw wire shape, before DREAM term conversion).
     ///
-    /// OTP reference: `lib/kernel/src/pg.erl` which_groups/1 lines 412-413.
+    /// # Errors
+    ///
+    /// Returns `Err(PgClientError)` if the RPC fails or the peer reports a
+    /// stopped/unknown scope (which surfaces as `{badrpc, ...}`).
     pub async fn which_groups(&self, scope: ErlAtom) -> Result<Vec<EtfTerm>, PgClientError> {
         let guard = self.inner.lock().await;
         guard.which_groups(scope).await
@@ -103,10 +94,13 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
 
     /// Query `pg:get_members(Scope, Group)`.
     ///
-    /// Returns all pids across the cluster that are members of `group`
-    /// in `scope`.
+    /// Returns all pids across the cluster that are members of `group` in
+    /// `scope`.
     ///
-    /// OTP reference: `lib/kernel/src/pg.erl` get_members/2 lines 357-375.
+    /// # Errors
+    ///
+    /// Returns `Err(PgClientError)` if the RPC fails or the peer reports a
+    /// stopped/unknown scope.
     pub async fn get_members(
         &self,
         scope: ErlAtom,
@@ -120,7 +114,10 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
     ///
     /// Returns pids on the peer node only that are members of `group`.
     ///
-    /// OTP reference: `lib/kernel/src/pg.erl` get_local_members/2 lines 380-398.
+    /// # Errors
+    ///
+    /// Returns `Err(PgClientError)` if the RPC fails or the peer reports a
+    /// stopped/unknown scope.
     pub async fn get_local_members(
         &self,
         scope: ErlAtom,

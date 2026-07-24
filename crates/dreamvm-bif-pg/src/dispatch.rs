@@ -1,12 +1,11 @@
-//! `PgBifDispatch` -- stateful BIF dispatch table for `pg:*` BIFs.
+//! Stateful BIF dispatch table for the client-side `pg:*` read BIFs.
 //!
-//! Unlike the stateless `BifFn = fn(&[Term]) -> Result<Term, Exception>`
-//! pointer tables used by `dreamvm-bif-erlang` and `dreamvm-bif-crypto`, the
-//! pg BIFs are backed by a live network connection and are therefore stateful.
-//! `PgBifDispatch` holds an `Arc<PgScope>` and an `Arc<AtomTable>` and
-//! dispatches calls by BIF id.
+//! Unlike the stateless `fn(&[Term]) -> Result<Term, Exception>` pointer tables
+//! used by `dreamvm-bif-erlang`, the pg read BIFs are backed by a live network
+//! connection and are therefore stateful. [`PgBifDispatch`] holds a
+//! `Arc<PgScope>` and a `Arc<AtomTable>` and dispatches calls by BIF id.
 //!
-//! ## BIFs shipped at v0.4 C3 (client-side read-only)
+//! ## Client-side read BIFs
 //!
 //! | Id | OTP BIF | Arity |
 //! |----|---------|-------|
@@ -14,45 +13,30 @@
 //! | 1 | `pg:get_members/2` | 2 |
 //! | 2 | `pg:get_local_members/2` | 2 |
 //!
-//! ## Host-side BIFs (v0.5 C7) -- in [`crate::host_dispatch`]
-//!
-//! `pg:join/3`, `pg:leave/3`, `pg:monitor_scope/1`, `pg:monitor/2`,
-//! `pg:demonitor/2` require a *local* pg scope process (`data_publisher`
-//! server) on the DREAM node -- OTP's `join/3` calls `ensure_local(PidOrPids)`
-//! (local pids only) and dispatches to the local scope server
-//! (`pg.erl` lines 235-241). That local scope is exactly what
-//! `dreamvm-host-runtime` provides at v0.5 C6, so these BIFs ship at C7 in
-//! [`crate::host_dispatch::PgHostBifDispatch`] (host-backed, kept separate from
-//! this client dispatch). This module remains the v0.4 *client* surface
-//! (read-only RPC to a remote C BEAM pg host).
+//! These send an async RPC to a remote peer's pg server. The mutating BIFs
+//! (`join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`, `demonitor/2`) and the
+//! host-backed reads live in [`crate::host_dispatch`], since they need a local
+//! `data_publisher` scope process rather than a remote RPC.
 //!
 //! ## Async bridge
 //!
-//! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
-//! drive a real network round-trip over the distribution connection.
-//! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`, and the
-//! RPC routes through the shared
-//! [`dreamvm_resources::native_trap::trap_future_with`] seam
-//! (the trap-completion and wake path also used by
-//! the socket and file BIFs):
+//! Each BIF is an async RPC: the underlying [`PgScope`] methods drive a network
+//! round-trip over the distribution connection, and [`PgBifDispatch::dispatch`]
+//! returns `Result<NativeOutcome, Exception>`. The RPC routes through the shared
+//! `dreamvm_resources::native_trap::trap_future_with` seam (the trap-completion
+//! and wake path also used by the socket and file BIFs):
 //!
-//! - On the in-scheduler path (`owning_pid_attribution()` is set), the RPC runs
-//!   on a spawned tokio task that stores its result and fires the socket-delivery
-//!   completion wake, so an idle-parked scheduler resumes the process within one
-//!   loop trip. The pid/group list BUILD runs at resume, in-slot, on the
-//!   resuming process's `Region`, so the list cons spine is GC-reclaimable. A
-//!   task that dies without a result surfaces `badarg`.
+//! - On the in-scheduler path, the RPC runs on a spawned tokio task that stores
+//!   its result and fires the completion wake, so an idle-parked scheduler
+//!   resumes the process within one loop trip. The pid/group list is built at
+//!   resume, in-slot, on the resuming process's `Region`, so the list cons
+//!   spine is GC-reclaimable. A task that dies without a result surfaces
+//!   `badarg`.
 //! - On the off-slot path (unit tests, no scheduler slot), the future is driven
-//!   synchronously via `block_on` and `NativeOutcome::Return(result)` is returned --
-//!   the same observable shape as a synchronous BIF from the test's perspective.
+//!   synchronously via `block_on` and a `NativeOutcome::Return(result)` is
+//!   returned, the same observable shape as a synchronous BIF.
 //!
-//! `PgClientError` surfaces as a BEAM exception (`Err(Exception)`). The
-//! `pg_bif_error_to_term` helper is deleted (substrate-cleanup-02 resolved).
-//!
-//! OTP references:
-//! - `pg:which_groups/1`: `lib/kernel/src/pg.erl` lines 406-413.
-//! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
-//! - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
+//! A `PgClientError` surfaces as a BEAM exception (`Err(Exception)`).
 
 use std::sync::Arc;
 
@@ -88,16 +72,16 @@ impl PgBifId {
 // PgBifDispatch
 // ---------------------------------------------------------------------------
 
-/// Stateful BIF dispatch table for `pg:*`.
+/// Stateful BIF dispatch table for the client-side `pg:*` read BIFs.
 ///
-/// Holds the live `PgScope<A>` (the connection to the remote C BEAM pg host)
+/// Holds the live [`PgScope<A>`] (the connection to a remote peer's pg server)
 /// and the `AtomTable` (for interning atom group names in results).
 ///
 /// Generic over `A: AsyncAdapter` so tests can inject a `MockAsyncAdapter`
-/// without a live C BEAM peer. Production code uses the type alias
-/// `PgBifDispatchProd`.
+/// without a live peer. Production code uses the type alias
+/// [`PgBifDispatchProd`].
 ///
-/// Construct once at VM startup with `PgBifDispatch::new` after the
+/// Construct once at VM startup with [`PgBifDispatch::new`] after the
 /// distribution connection is established.
 pub struct PgBifDispatch<A: AsyncAdapter + Send + 'static> {
     scope: Arc<PgScope<A>>,
@@ -113,12 +97,13 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         Self { scope, atom_table }
     }
 
-    /// Look up a pg BIF by MFA.
+    /// Look up a client-side pg read BIF by MFA.
     ///
-    /// Returns `Some(PgBifId)` for the three read-only pg BIFs shipped at
-    /// v0.4. Returns `None` for `join`, `leave`, `monitor`, `demonitor`, and
-    /// any other unknown MFA (those defer to v0.5 host-side pg or are not in
-    /// scope).
+    /// Returns `Some(PgBifId)` for the three read-only BIFs
+    /// (`which_groups/1`, `get_members/2`, `get_local_members/2`). Returns
+    /// `None` for the mutating BIFs (`join`, `leave`, `monitor`,
+    /// `monitor_scope`, `demonitor`) and any other unknown MFA; those route
+    /// to the host dispatch in [`crate::host_dispatch`].
     pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<PgBifId> {
         match (module, function, arity) {
             ("pg", "which_groups", 1) => Some(PgBifId::WHICH_GROUPS),
@@ -128,18 +113,22 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         }
     }
 
-    /// Dispatch a pg BIF call by id.
+    /// Dispatch a client-side pg read BIF call by id.
     ///
     /// `args` must have the arity registered for `id` (enforced by
-    /// `debug_assert`). Returns `Ok(NativeOutcome)` on success or `Err(Exception)`
-    /// on synchronous failure (bad arguments).
+    /// `debug_assert`). Argument-validation errors (a non-atom `Scope` to
+    /// `which_groups/1`, an unsupported group shape) are raised synchronously
+    /// as `Err(Exception)` before the async RPC fires. The RPC itself is
+    /// driven asynchronously: the BIF returns `Ok(NativeOutcome::Trap(future))`
+    /// and the scheduler polls the future, or in off-slot contexts (unit
+    /// tests) it falls back to synchronous execution inside the BIF body.
     ///
-    /// Argument-validation errors (non-atom Scope etc.) are raised
-    /// synchronously as `Err(Exception)` before the async RPC fires.
-    /// The RPC itself is driven asynchronously: the BIF returns
-    /// `Ok(NativeOutcome::Trap(future))` and the scheduler polls the future
-    /// (chunk 4 per-process pending_trap path) or, in off-slot contexts (unit
-    /// tests), falls back to synchronous execution inside the BIF body.
+    /// # Errors
+    ///
+    /// Returns `Err(Exception)` for synchronous argument-validation failures.
+    /// async RPC failures surface through the trap outcome's `Err` arm as a
+    /// BEAM exception (`badarg` for a stopped/unknown scope, `{pg_error, Msg}`
+    /// for a connection failure).
     pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<NativeOutcome, Exception> {
         match id {
             PgBifId::WHICH_GROUPS => self.bif_which_groups(args),
@@ -163,14 +152,12 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     ///
     /// Returns the list of non-empty group names known to `Scope`.
     ///
-    /// Error behaviour inherited from OTP (`lib/kernel/src/pg.erl` line 412):
+    /// Error behaviour matches OTP `pg:which_groups/1`:
     /// - A non-atom `Scope` misses the `when is_atom(Scope)` clause guard and
     ///   raises `error:function_clause` (synchronous, before the async RPC).
     /// - A stopped or unknown scope raises `error:badarg` asynchronously (via
     ///   the trap future's `Err` arm on the in-scheduler path, or directly on
     ///   the off-slot / test path).
-    ///
-    /// OTP reference: `lib/kernel/src/pg.erl` which_groups/1 lines 406-413.
     fn bif_which_groups(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
         // Argument validation is synchronous: a non-atom Scope raises
@@ -212,10 +199,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// `Scope`. Returns `[]` for unknown groups and for an unknown/stopped
     /// scope. A non-atom `Scope` also returns `[]`: `get_members/2` has no
     /// `is_atom` guard, so OTP's `ets:lookup_element` raises `error:badarg`
-    /// which the surrounding `try`/`catch` swallows to `[]`
-    /// (`lib/kernel/src/pg.erl` lines 369-375).
-    ///
-    /// OTP reference: `lib/kernel/src/pg.erl` get_members/2 lines 357-375.
+    /// which the surrounding `try`/`catch` swallows to `[]`.
     fn bif_get_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
@@ -246,10 +230,8 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     ///
     /// Returns the pids on the peer node only that are members of `Group`.
     /// Returns `[]` for unknown groups, an unknown/stopped scope, and a
-    /// non-atom `Scope` -- same guard-free `try`/`catch` shape as
-    /// `get_members/2` (`lib/kernel/src/pg.erl` lines 392-398).
-    ///
-    /// OTP reference: `lib/kernel/src/pg.erl` get_local_members/2 lines 380-398.
+    /// non-atom `Scope`, the same guard-free `try`/`catch` shape as
+    /// `get_members/2`.
     fn bif_get_local_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
@@ -278,14 +260,14 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 // ---------------------------------------------------------------------------
 
 /// The `dead` arm for pg RPC traps handed to
-/// [`dreamvm_resources::native_trap::trap_future_with`]: a spawned task that ends without
-/// filling its result slot (panic / abort) surfaces `badarg` rather than
-/// leaking a wedged process -- matching the pre-consolidation `JoinError` arm.
+/// `dreamvm_resources::native_trap::trap_future_with`: a spawned task that ends
+/// without filling its result slot (panic or abort) surfaces `badarg` rather
+/// than leaking a wedged process.
 ///
 /// The RPC itself is driven through the shared trap seam, which owns the
-/// store-before-wake slot, the completion wake (prompt resume off an idle park),
-/// the off-slot `block_on` fallback, and the badarg-without-runtime arm; the
-/// pid/group list build runs in-slot at resume (`#53`).
+/// store-before-wake slot, the completion wake (prompt resume off an idle
+/// park), the off-slot `block_on` fallback, and the badarg-without-runtime
+/// arm; the pid/group list build runs in-slot at resume.
 fn pg_badarg_dead() -> Result<Term, Exception> {
     Err(Exception::badarg_no_interner())
 }

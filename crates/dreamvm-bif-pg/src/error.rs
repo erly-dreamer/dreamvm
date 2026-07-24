@@ -13,16 +13,16 @@ pub enum PgBifError {
 
     /// The `Scope` argument to `which_groups/1` was not an atom.
     ///
-    /// `pg:which_groups/1` carries a `when is_atom(Scope)` clause guard
-    /// (`lib/kernel/src/pg.erl` line 412), so a non-atom Scope fails the
-    /// guard and raises `error:function_clause` -- not `error:badarg`.
-    /// `get_members/2` and `get_local_members/2` have no such guard, so
-    /// they handle a non-atom Scope differently (see `bif_get_members`).
+    /// `pg:which_groups/1` carries a `when is_atom(Scope)` clause guard, so a
+    /// non-atom Scope fails the guard and raises `error:function_clause` rather
+    /// than `error:badarg`. `get_members/2` and `get_local_members/2` carry no
+    /// such guard, so they handle a non-atom Scope differently (they return
+    /// `[]`).
     #[error("pg:which_groups/1 scope argument must be an atom (function_clause)")]
     ScopeNotAtomFunctionClause,
 
-    /// The `Group` argument contained a term shape not supported by the
-    /// minimal group-term converter at v0.4.
+    /// The `Group` argument carried a term shape the group-term converter does
+    /// not encode.
     #[error("pg BIF group argument contains unsupported term shape: {0}")]
     UnsupportedGroupShape(&'static str),
 
@@ -31,32 +31,33 @@ pub enum PgBifError {
     AtomTableFull,
 
     /// The `PidOrPids` argument to `join/3` / `leave/3` was neither a pid nor a
-    /// list -- it missed the `join/3` / `leave/3` head guard
+    /// list: it missed the `join/3` / `leave/3` head guard
     /// `when is_pid(PidOrPids); is_list(PidOrPids)`.
     ///
-    /// OTP raises `error:function_clause` (no clause head matched), NOT
-    /// `error:badarg`: a bare atom / integer / tuple in the pid position never
-    /// reaches `ensure_local/1` (`pg.erl::join/3` line 236, `leave/3` line 260).
+    /// OTP raises `error:function_clause` (no clause head matched) rather than
+    /// `error:badarg`: a bare atom, integer, or tuple in the pid position never
+    /// reaches `ensure_local/1`.
     #[error("pg:join/3 / leave/3 PidOrPids argument missed the head guard (function_clause)")]
     PidOrPidsGuardMiss,
 
-    /// A `pid() | [pid()]` argument carried a non-pid element (or improper-list
-    /// tail), or named a non-local pid. OTP's `ensure_local/1` rejects it with
-    /// `error:{nolocal, Bad}` where `Bad` is the offending element.
+    /// A `pid() | [pid()]` argument carried a non-pid element (or an
+    /// improper-list tail), or named a non-local pid. OTP's `ensure_local/1`
+    /// rejects it with `error:{nolocal, Bad}` where `Bad` is the offending
+    /// element.
     ///
-    /// This covers two OTP `ensure_local/1` paths
-    /// (`pg.erl::ensure_local/1` lines 657-668):
-    /// - a list element that is not a node-local pid -> `{nolocal, Element}`;
-    /// - a bare non-local pid -> `{nolocal, Pid}`.
+    /// This covers both `ensure_local/1` rejection paths:
+    /// - a list element that is not a node-local pid (reports `{nolocal,
+    ///   Element}`);
+    /// - a bare non-local pid (reports `{nolocal, Pid}`).
     ///
     /// Carries the offending DREAM term so the exception reproduces OTP's
-    /// `{nolocal, Bad}` tuple faithfully.
+    /// `{nolocal, Bad}` tuple.
     #[error("pg:join/3 / leave/3 argument is not a node-local pid (nolocal)")]
     NotLocal(Term),
 
     /// A `pid()` argument (to a context that wants a single pid) was not a pid.
     ///
-    /// Retained for the single-pid extractor used outside `join`/`leave`. Maps
+    /// Used by the single-pid extractor outside the `join`/`leave` path. Maps
     /// to `error:badarg`.
     #[error("pg BIF pid argument must be a pid")]
     NotAPid,
@@ -84,24 +85,23 @@ impl PgBifError {
     /// Convert this error to a BEAM `Exception`.
     ///
     /// - Argument shape errors (`ScopeNotAtom`, `UnsupportedGroupShape`) map
-    ///   to `error:badarg` per OTP `pg.erl` arg-validation behaviour.
+    ///   to `error:badarg`, matching OTP `pg` argument-validation behaviour.
     /// - `ScopeNotAtomFunctionClause` and `PidOrPidsGuardMiss` map to
-    ///   `error:function_clause`, matching the `when is_atom(Scope)` clause-guard
-    ///   miss in `pg:which_groups/1` (`lib/kernel/src/pg.erl` line 412) and the
+    ///   `error:function_clause`, matching the `when is_atom(Scope)` clause
+    ///   guard miss in `pg:which_groups/1` and the
     ///   `when is_pid(PidOrPids); is_list(PidOrPids)` head-guard miss in
-    ///   `join/3` / `leave/3` (lines 236, 260) respectively.
+    ///   `join/3` / `leave/3` respectively.
     /// - `NotLocal(Bad)` maps to `error:{nolocal, Bad}`, matching
-    ///   `ensure_local/1`'s `erlang:error({nolocal, Bad})`
-    ///   (`lib/kernel/src/pg.erl` lines 657-668).
-    /// - Client errors (RPC failures, node-down) map to `error:{pg_error, Reason}`
-    ///   to let the caller distinguish network failures from programming mistakes,
-    ///   EXCEPT the `{badrpc, {'EXIT', {badarg, _}}}` envelope that a stopped or
-    ///   unknown scope produces: that re-raises `error:badarg` to match OTP.
-    ///   `pg:which_groups/1` calls `ets:match` with no `try`/`catch`
-    ///   (`lib/kernel/src/pg.erl` lines 412-413), so a missing ETS table raises
-    ///   `error:badarg` straight to the caller. The `pg_error` tag is not an OTP
-    ///   atom; it is a DREAM extension for genuine connection failures
-    ///   (node-down, timeout) that have no OTP counterpart.
+    ///   `ensure_local/1`'s `erlang:error({nolocal, Bad})`.
+    /// - Client errors (RPC failures, node-down) map to
+    ///   `error:{pg_error, Reason}` so the caller can distinguish network
+    ///   failures from programming mistakes, with one exception: the
+    ///   `{badrpc, {'EXIT', {badarg, _}}}` envelope that a stopped or unknown
+    ///   scope produces re-raises `error:badarg`. `pg:which_groups/1` calls
+    ///   `ets:match` with no `try`/`catch`, so a missing ETS table raises
+    ///   `error:badarg` straight to the caller. The `pg_error` tag is not an
+    ///   OTP atom; it is a DREAM extension for connection failures (node-down,
+    ///   timeout) that have no OTP counterpart.
     pub fn into_exception(self) -> Exception {
         match self {
             Self::ScopeNotAtom | Self::UnsupportedGroupShape(_) => Exception::badarg_no_interner(),
@@ -143,10 +143,8 @@ impl PgBifError {
 }
 
 /// Build the OTP `error:{nolocal, Bad}` exception for a non-local pid (or a
-/// non-pid list element) handed to `join/3` / `leave/3`.
-///
-/// OTP source: `lib/kernel/src/pg.erl` `ensure_local/1` lines 657-668 --
-/// `erlang:error({nolocal, Bad})`.
+/// non-pid list element) handed to `join/3` / `leave/3`, matching
+/// `ensure_local/1`'s `erlang:error({nolocal, Bad})`.
 fn nolocal_exception(bad: Term) -> Exception {
     use std::sync::OnceLock;
 
@@ -160,8 +158,8 @@ fn nolocal_exception(bad: Term) -> Exception {
     Exception::error(Term::tuple(vec![tag, bad]))
 }
 
-/// Build the DREAM-extension `error:{pg_error, <<msg>>}` exception for a
-/// genuine infra failure that has no OTP `pg` counterpart (node-down, timeout,
+/// Build the DREAM-extension `error:{pg_error, <<msg>>}` exception for an
+/// infra failure that has no OTP `pg` counterpart (node-down, timeout,
 /// host gone). `pg_error` is not an OTP atom.
 fn pg_error_exception(msg: &str) -> Exception {
     use std::sync::OnceLock;

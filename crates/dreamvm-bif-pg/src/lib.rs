@@ -1,80 +1,84 @@
-//! `dreamvm-bif-pg`: OTP `pg` (process groups) BIFs.
+//! OTP `pg` (process groups) BIFs for the DREAM runtime.
 //!
-//! ## What this crate is
+//! Wire BEAM code's calls to OTP's `pg` module onto the DREAM runtime. The
+//! crate dispatches `pg:join/3`, `pg:leave/3`, `pg:monitor_scope/1`,
+//! `pg:monitor/2`, `pg:demonitor/2`, `pg:get_members/2`,
+//! `pg:get_local_members/2`, and `pg:which_groups/1` either to a local
+//! process-group host or to a remote peer, so BEAM code that calls `pg`
+//! behaves the same as on OTP.
 //!
-//! Provides the BIF surface for OTP's `:pg` (process groups) module. It carries
-//! two dispatch surfaces:
+//! ## Quick start
 //!
-//! - **Client surface** ([`PgBifDispatch`], v0.4 C3): the read-only BIFs
-//!   (`which_groups`, `get_members`, `get_local_members`) as async RPC to a peer
-//!   pg host via `erly-pg-tokio`, returning `NativeOutcome::Trap(future)` so the
-//!   scheduler thread never blocks.
-//! - **Host surface** ([`PgHostBifDispatch`], v0.5 C7): the mutating BIFs OTP
-//!   keeps node-local (`join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`,
-//!   `demonitor/2`) plus the host-backed read BIFs, driven against a supervised
-//!   local pg scope server (`dreamvm-host-runtime`'s `PgHostHandle`).
+//! Build the two dispatch tables once the node's process-group host and its
+//! distribution connection are up, then register them with the BIF table so
+//! the interpreter resolves `pg:*` MFA calls:
 //!
-//! ## Why the host surface exists (C7 lifted the v0.4 deferral)
+//! ```no_run
+//! # use std::sync::Arc;
+//! # use dreamvm_atom_table::AtomTable;
+//! # use dreamvm_bif_pg::{PgBifDispatchProd, PgHostBifDispatch, PgScopeProd};
+//! # use dreamvm_host_runtime::PgHostHandle;
+//! # use erly_symbols::Atom;
+//! # fn setup(host: PgHostHandle, remote_scope: PgScopeProd) {
+//! let atom_table = Arc::new(AtomTable::new(256));
+//! let self_node = Atom::from_utf8(b"dream@localhost").unwrap();
 //!
-//! `pg:join`, `pg:leave`, `pg:monitor`, `pg:demonitor` **require a local pg
-//! scope process** on the DREAM node. OTP's `pg:join/3` calls
-//! `ensure_local(PidOrPids)` (which rejects non-local pids) and then dispatches
-//! to the local scope server (`pg.erl` lines 235-238). This is a local
-//! operation, not an RPC to a remote host. At v0.4 DREAM had no local scope
-//! process, so these were deferred; C6's `dreamvm-host-runtime` now provides one
-//! and C7 implements them against it.
+//! // Mutating BIFs and the merged-overlay reads, backed by the local host.
+//! let host_dispatch = PgHostBifDispatch::new(host, Arc::clone(&atom_table), self_node);
 //!
-//! ## Read BIFs (`which_groups/1`, `get_members/2`, `get_local_members/2`)
+//! // Client-only reads against a remote peer's pg server.
+//! let client_dispatch = PgBifDispatchProd::new(Arc::new(remote_scope), atom_table);
+//! # }
+//! ```
 //!
-//! - On the client surface, RPC calls to the peer pg host.
-//! - On the host surface, served from the host's merged overlay (local + every
-//!   connected peer's contribution), which is what OTP's `get_members` reflects.
+//! ## Background: OTP `pg`
 //!
-//! ## BIFs shipped at v0.5 C7 (host-side pg)
+//! OTP's `pg` module implements distributed process groups. Each group lives
+//! under a named *scope* (an atom). A process joins a group with `pg:join/3`,
+//! leaves with `pg:leave/3`, and any node in the scope can ask for the members
+//! of a group with `pg:get_members/2` (cluster-wide) or
+//! `pg:get_local_members/2` (this node only). `pg:monitor/2` and
+//! `pg:monitor_scope/1` subscribe the caller to membership-change messages.
+//! Membership is held in a local `data_publisher` scope process and replicated
+//! peer to peer; `join` and `leave` reject pids that are not local to the
+//! calling node.
 //!
-//! Backed by `dreamvm-host-runtime`'s supervised pg scope server
-//! ([`PgHostBifDispatch`]); the v0.4 deferral is lifted now that DREAM hosts a
-//! local scope process:
+//! DREAM hosts that local scope process as a supervised task
+//! (`dreamvm-host-runtime`'s `PgHostHandle`) and reaches a remote peer through
+//! the `erly-pg-tokio` async client.
 //!
-//! - `pg:join/3` -- add local pid(s) to a group (host `ensure_local` enforces
-//!   locality, matching OTP `ensure_local/1`).
-//! - `pg:leave/3` -- remove local pid(s) from a group.
-//! - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group
-//!   => [Pid]}}`.
-//! - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
-//! - `pg:demonitor/2` -- cancel a subscription; always returns `ok` (OTP 29
-//!   idempotent shape: `data_publisher:unsubscribe/2` then `flush/1`).
+//! ## Main entry points
 //!
-//! The cross-node sync rides over DREAM's distribution (the scope is a
-//! registered process; discover/local_data/update cross via REG_SEND) -- see
-//! `docs/crates/dreamvm-host-runtime.md` and `dreamvm-node`.
+//! - [`PgHostBifDispatch`]: dispatch table for the host-backed BIFs (`join`,
+//!   `leave`, `monitor`, `monitor_scope`, `demonitor`, and the merged-overlay
+//!   reads).
+//! - [`PgBifDispatch`] (alias [`PgBifDispatchProd`]): dispatch table for the
+//!   client-only reads against a remote peer.
+//! - [`PgScope`] (alias [`PgScopeProd`]): the async pg client the client
+//!   dispatch drives.
+//! - [`PgBifError`]: the typed error; [`PgBifError::into_exception`] maps it to
+//!   a BEAM exception.
 //!
-//! ## Layer
+//! ## Related crates
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `dreamvm-distribution` (layer 8), `dreamvm-atom-table` (layer 5),
-//! `dreamvm-term` (layer 4), `dreamvm-error` (layer 5),
-//! `erly-pg-tokio` (erly layer 5, external).
+//! - `dreamvm-host-runtime` provides the supervised pg scope host that backs
+//!   [`PgHostBifDispatch`].
+//! - `erly-pg-tokio` provides the async RPC client that backs [`PgScope`].
+//! - `dreamvm-term` provides the `Term` values the BIFs take and return.
+//! - `dreamvm-error` provides the exception and trap-outcome types.
 //!
-//! ## Test approach
+//! ## Runtime stance
 //!
-//! The client surface uses `MockAsyncAdapter` from `erly-otp-harness` to drive
-//! `PgClient::with_adapter` through the BIF dispatch layer without a live C BEAM
-//! peer (`tests/bif_dispatch.rs`); the `erly-pg-tokio` client itself is already
-//! tested against the real OTP wire in its own integration tests, so mocking at
-//! the adapter boundary is the right seam. The host surface drives
-//! `PgHostBifDispatch` against a *real* supervised pg host -- no mocking of the
-//! host (`tests/host_bif_dispatch.rs`). `tests/oracle.rs` loads the committed
-//! `tests/oracles/pg_oracle.toml` and asserts each entry against the live host
-//! (and the client mock for the standalone-pg badarg entry), per ADR 0008.
+//! The client surface is async: [`PgBifDispatch::dispatch`] returns a trap
+//! outcome holding a future, so the scheduler thread never blocks on a network
+//! round-trip. The host surface is synchronous from the BIF layer's point of
+//! view; [`PgHostBifDispatch`] blocks on the host task internally and the async
+//! bridge lives inside the handle.
 //!
-//! ## OTP citations
-//!
-//! - `pg:which_groups/1`: `lib/kernel/src/pg.erl` lines 406-413.
-//! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
-//! - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
-//! - `pg:join/3` local-only semantics: `lib/kernel/src/pg.erl` lines 236-238
-//!   (`ensure_local` + `data_publisher:update`).
+//! The client path is generic over the distribution adapter so tests inject a
+//! mock without a live peer; production code uses the `*Prod` aliases that bind
+//! the real tokio distribution connection. Safe Rust only
+//! (`#![forbid(unsafe_code)]`); no feature flags.
 
 #![forbid(unsafe_code)]
 
