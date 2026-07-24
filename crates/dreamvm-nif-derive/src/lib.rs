@@ -1,27 +1,92 @@
-//! Derive macros for DREAM's typed Rust and BEAM boundary.
+//! Derive macros and attributes for the typed Rust and BEAM boundary.
 //!
-//! Named structs use maps by default. `#[term(tuple)]` or
-//! `#[term(tag = "name")]` selects a fixed tagged tuple instead. Enum unit
-//! variants use atoms, while variants with data use tagged tuples. Use
-//! `#[term(rename = "erl_name")]` for a field key or variant tag and
-//! `#[term(default)]` for a map field that should use `Default` when absent.
-//! A field containing `Vec<u8>` must use `#[term(byte_list)]` to confirm that
-//! its wire shape is a list of integers rather than a binary.
-//! `#[beam_module]` and `#[app_env]` declarations use `ByteList` for that
-//! integer-list shape and `Bytes` for a binary; direct `Vec<u8>` boundary types
-//! are rejected with that choice in the diagnostic.
+//! Generate `Encode`, `Decode`, and `DecodeRef` implementations for Rust
+//! structs and enums, plus typed request bindings, NIF resource types, BEAM
+//! module imports, and `application:get_env` accessors. Each macro resolves its
+//! generated runtime paths through `dreamvm-native` when the consumer depends
+//! on the SDK facade, or through the matching component crate for direct
+//! consumers, and preserves Cargo dependency renames.
 //!
-//! `#[term(untagged)]` provides a decode-only union of newtype variants. The
-//! variants are tried in declaration order, so their wire shapes should be
-//! distinct.
+//! # Quick start
 //!
-//! Inferred BEAM names use canonical snake case: acronym runs stay together
-//! and raw Rust identifier syntax is removed. Explicit names are emitted
-//! exactly as written.
+//! ```ignore
+//! use dreamvm_native::{Decode, Encode};
 //!
-//! Generated decoders compare fixed atom names without interning input. They
-//! also reject duplicate map keys and duplicate tags when the Rust type is
-//! compiled.
+//! // A named struct encodes to a BEAM map keyed by snake-case field names.
+//! #[derive(Encode, Decode)]
+//! struct Config {
+//!     pool_size: u32,
+//!     // an absent key decodes to None
+//!     label: Option<String>,
+//! }
+//!
+//! // Unit variants encode to atoms; variants with fields encode to tagged
+//! // tuples.
+//! #[derive(Encode, Decode)]
+//! enum Reply {
+//!     ok,
+//!     error { reason: String },
+//! }
+//! ```
+//!
+//! # Wire shapes
+//!
+//! BEAM interchange favors maps for records and tagged tuples for tagged
+//! unions. The derives pick a shape from the Rust type and the `#[term(...)]`
+//! attributes:
+//!
+//! - A named struct encodes to a BEAM map keyed by the canonical snake-case
+//!   field name. `#[term(tuple)]` or `#[term(tag = "name")]` selects a tagged
+//!   tuple `{tag, f0, f1, ...}` instead.
+//! - A tuple struct encodes to a tagged tuple whose tag defaults to the
+//!   snake-case type name.
+//! - An enum unit variant encodes to an atom. A variant with fields encodes to
+//!   a tagged tuple `{tag, ...}`; a named variant defaults to `{tag, #{...}}`
+//!   unless `#[term(tuple)]` makes its fields positional.
+//! - `#[term(untagged)]` on an enum yields a decode-only union of newtype
+//!   variants, tried in declaration order. Their wire shapes must be distinct.
+//!
+//! Field and variant names follow canonical snake case: acronym runs stay
+//! together (`TCPReady` becomes `tcp_ready`) and raw-identifier prefixes are
+//! stripped (`r#type` becomes `type`). `#[term(rename = "...")]` emits an
+//! explicit name verbatim. `#[term(default)]` lets a map field fall back to
+//! `Default` when its key is absent. `#[term(byte_list)]` confirms that a
+//! `Vec<u8>` field carries an integer list rather than a binary; a direct
+//! `Vec<u8>` boundary type is rejected so the shape is never ambiguous.
+//! `#[beam_module]` and `#[app_env]` use `ByteList` for that integer-list
+//! shape and `Bytes` for a binary, with the same rejection rule.
+//!
+//! Generated decoders compare atom names by value without interning input, and
+//! reject duplicate map keys and duplicate variant tags when the Rust type
+//! compiles.
+//!
+//! # Main entry points
+//!
+//! - [`Encode`] / [`Decode`] / [`DecodeRef`]: derive the term codec for a
+//!   struct or enum.
+//! - [`Inspect`]: render typed service state for `sys:get_state/1`.
+//! - [`Request`]: mark a type as a typed synchronous request paired with
+//!   `#[reply(Type)]`.
+//! - [`resource`]: register a NIF resource type for `dreamvm:resource_info`.
+//! - [`beam_module`]: generate typed Rust calls into a BEAM module's functions.
+//! - [`app_env`]: generate typed `application:get_env` accessors.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-nif` defines the `Encode`, `Decode`, `DecodeRef`, and `Inspect`
+//!   traits the derives implement.
+//! - `dreamvm-resources` defines the `NifResource` trait the `#[resource]`
+//!   attribute implements.
+//! - `dreamvm-messaging` defines the `Request` trait the `Request` derive
+//!   implements.
+//! - `dreamvm-native` is the SDK facade. Application crates depend on it and
+//!   the macros route generated paths through its hidden re-exports.
+//!
+//! # Stance
+//!
+//! This is a procedural-macro crate. It emits trait implementations and
+//! inventory registrations that resolve against the consumer's chosen crate
+//! set, and contributes no runtime code of its own.
 
 use heck::ToSnakeCase;
 use proc_macro::TokenStream;
@@ -1540,11 +1605,11 @@ fn decode_untagged_body(
 /// // expands to: impl Request for Ping { type Reply = Pong; }
 /// ```
 ///
-/// `Request` itself requires `Self: Encode` and `Reply: Encode + Decode`
-/// (`04-messaging.md`); those bounds are the author's own derives -- this macro
-/// only writes the associated-type binding. Generated code resolves through
-/// `dreamvm-native` when the derive comes from the SDK facade, or through
-/// `dreamvm-messaging` for callers using the component crate directly.
+/// `Request` itself requires `Self: Encode` and `Reply: Encode + Decode`; those
+/// bounds are the author's own derives, and this macro only writes the
+/// associated-type binding. Generated code resolves through `dreamvm-native`
+/// when the derive comes from the SDK facade, or through `dreamvm-messaging`
+/// for callers using the component crate directly.
 #[proc_macro_derive(Request, attributes(reply))]
 pub fn derive_request(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -1609,16 +1674,15 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 /// `#[resource]` / `#[resource(name = "...")]`: mark a type as a NIF resource
 /// so it is counted by `dreamvm:resource_info`.
 ///
-/// Generates the mechanical [`NifResource`] impl -- the reported name (default:
-/// canonical snake case of the type ident; override with `name = "..."`) and a
-/// private host-process-wide, per-type live-instance counter -- and submits a
+/// Generates the [`NifResource`] impl (the reported name, defaulting to the
+/// canonical snake case of the type ident; override with `name = "..."`, plus a
+/// private host-process-wide, per-type live-instance counter) and submits a
 /// `ResourceTypeInfo` so the type shows up in `dreamvm:resource_info/0` even at
 /// zero live instances. It does **not** touch the type definition and does
-/// **not** generate owner-down
-/// behaviour: a resource that must clean up when its owner exits implements the
-/// separate [`OnOwnerDown`] trait by hand (its body is application logic, not
-/// boilerplate), captures a `ResourceOwner` in its native call, and passes that
-/// capability to `Resource::new_owned`.
+/// **not** generate owner-down behaviour: a resource that must clean up when
+/// its owner exits implements the separate [`OnOwnerDown`] trait by hand (its
+/// body is application logic, not boilerplate), captures a `ResourceOwner` in
+/// its native call, and passes that capability to `Resource::new_owned`.
 ///
 /// The resource name is an observability label, not Rust type identity. If
 /// separately linked types use the same label, `dreamvm:resource_info` adds
@@ -2211,8 +2275,9 @@ fn validate_app_string(lit: &LitStr) -> syn::Result<()> {
 }
 
 /// A lowercase Erlang atom (`my_app`, `a@b`). An application name and an env
-/// key are both atoms, never an Elixir dotted module -- minted host-side, so a
-/// malformed name is caught at compile time, not at the first read.
+/// key are both atoms, never an Elixir dotted module; both are minted
+/// host-side, so a malformed name is caught at compile time, not at the first
+/// read.
 fn is_valid_atom(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_ascii_lowercase())
