@@ -1,24 +1,25 @@
-//! Committed BEAM fixtures and their loader API.
+//! Committed BEAM bytecode fixtures and their loader API.
 //!
-//! Tests use these fixtures to exercise the VM with bytecode produced by the
-//! pinned OTP toolchain. Each `.beam` file has matching source and provenance
-//! under `fixtures/`; the bytes are embedded with `include_bytes!`, so loading
-//! a fixture does not read the filesystem at test runtime.
+//! Load compiled `.beam` modules produced by the pinned OTP toolchain without
+//! running an Erlang compiler at test time. Each fixture keeps its source and
+//! provenance under `fixtures/`; the bytes are embedded with `include_bytes!`,
+//! so a lookup is a pointer return with no filesystem read at runtime.
 //!
-//! The registry includes small instruction probes, complete OTP behavior
-//! scenarios, compatibility oracles, scheduler and GC stress cases, release
-//! artifacts, and benchmark workloads. Call [`fixture_bytes`] for a DREAM test
-//! fixture, [`otp_fixture_bytes`] for a committed OTP module, or
-//! [`fixture_path`] when an API specifically needs a path.
+//! The registry spans instruction probes, full OTP behaviour scenarios,
+//! compatibility oracles, scheduler and GC stress cases, release artifacts, and
+//! benchmark workloads. Call [`fixture_bytes`] for a project fixture,
+//! [`otp_fixture_bytes`] for a committed OTP module, or [`fixture_path`] when an
+//! API needs the on-disk path; [`list_fixtures`] and [`list_otp_fixtures`]
+//! enumerate the valid names.
 //!
-//! Regenerate fixtures and their provenance with:
+//! Regenerate the fixtures and their provenance with:
 //!
 //! ```console
 //! cargo xtask gen-fixtures
 //! ```
 //!
-//! This is a test-only crate and is exempt from the production layer rule in
-//! ADR 0001.
+//! Test-only: the crate embeds fixture bytes and exposes lookups, and ships no
+//! runtime code.
 
 use std::path::PathBuf;
 
