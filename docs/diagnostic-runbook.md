@@ -30,8 +30,19 @@ $ DREAM_LOG='dreamvm_sched::exceptions=trace,dreamvm_interp::dispatch=trace' \
     dreamvm daemon --config dream.toml
 ```
 
-Dispatch tracing emits an event for every cross-module call. Keep the capture
-short.
+Dispatch tracing emits an event for every cross-module call. Each event carries
+the resolving dispatch as structured fields, in this shape:
+
+```text
+TRACE dreamvm_interp::dispatch: dispatch site="CallExt" module="lists" function="member" arity=2 outcome="intercept" pid=42
+```
+
+The leading timestamp and target prefix vary with the configured log format;
+the stable contract is the trailing fields. `site` is the dispatch site
+(`CallExt`, `CallExtOnly`, `Apply`), `module`/`function`/`arity` is the
+resolved target, and `outcome` is one of `bif`, `process_bif`, `intercept`,
+`user_module`, `autoload`, or `undef`. Filter on `pid`, `module`, or `outcome`
+to narrow a busy capture. Keep the capture short.
 
 ## A node cannot join the cluster
 
