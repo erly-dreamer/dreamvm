@@ -1,11 +1,12 @@
-//! Package a compiled BEAM application for inclusion in a Rust executable.
+//! Package a compiled BEAM application directory for embedding in a Rust
+//! executable.
 //!
 //! Add `dreamvm-build` to `[build-dependencies]`, then call
 //! [`pack_application`] after `erlc`, Mix, rebar3, Gleam, or another tool has
 //! produced an OTP application directory. The archive uses the same format as
 //! `dreamvm build` and is checked with DREAM's runtime validator.
 //!
-//! # Package the application in `build.rs`
+//! # Quick start
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,8 +28,46 @@
 //! # }
 //! ```
 //!
-//! At runtime, include that file and validate it through the `dreamvm-native`
-//! facade:
+//! # Background: what `dreamvm build` assembles
+//!
+//! The `dreamvm build` command reads a `dream.build.toml` manifest, compiles
+//! the BEAM-language projects it names (Mix, rebar3, or Gleam), packages each
+//! resulting OTP application directory, and links the archives with a selected
+//! runtime bundle (minimal, OTP, or Elixir) into one standalone executable.
+//! This crate is the packaging step that command calls: one application
+//! directory in, one validated archive out. Use it directly when a build script
+//! owns its own compilation and only needs the packaging primitive.
+//!
+//! The `root` argument is the application subdirectory produced by the language
+//! tool, not necessarily the project root. It must contain `ebin/<name>.app`;
+//! files below `ebin` and an optional `priv` directory are included
+//! recursively. A Mix or rebar3 build commonly places that shape below
+//! `_build/<profile>/lib/<name>`; Gleam produces the same OTP layout below its
+//! Erlang build directory. Copy a producer's linked `priv` directory into a
+//! regular staging tree before packaging it; archives never follow symbolic
+//! links.
+//!
+//! One call packages one application. It does not discover the applications
+//! named in the `.app` dependency list. Package each dependency and add every
+//! archive to the runtime `ApplicationBundle`, or use `dreamvm build` when
+//! manifest-driven compilation and dependency discovery are a better fit.
+//!
+//! # Main entry points
+//!
+//! - [`pack_application`] reads an application directory and returns the
+//!   archive bytes.
+//! - [`PackApplicationError`] is the failure type the packer returns.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-cli` is the `dreamvm build` command; it parses the manifest,
+//!   drives the language compilers, and calls [`pack_application`] for each
+//!   application.
+//! - `dreamvm-native` consumes the archive at runtime through
+//!   `EmbeddedApplication::from_zip_bytes` and `ApplicationBundle`.
+//!
+//! At runtime, include the packaged file and validate it through the
+//! `dreamvm-native` facade:
 //!
 //! ```rust,ignore
 //! use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication};
@@ -46,26 +85,16 @@
 //! `minimal` is suitable only when the complete application graph needs no OTP
 //! or Elixir library modules.
 //!
-//! `root` is the application subdirectory produced by the language tool, not
-//! necessarily the project root. It must contain `ebin/<name>.app`; files below
-//! `ebin` and an optional `priv` directory are included recursively. A Mix or
-//! rebar3 build commonly places that shape below `_build/<profile>/lib/<name>`;
-//! Gleam produces the same OTP layout below its Erlang build directory. Copy a
-//! producer's linked `priv` directory into a regular staging tree before
-//! packaging it; archives never follow symbolic links.
+//! # Runtime stance
 //!
-//! One call packages one application. It does not discover the applications
-//! named in the `.app` dependency list. Package each dependency and add every
-//! archive to the [`ApplicationBundle`](https://docs.rs/dreamvm-native/latest/dreamvm_native/embed/struct.ApplicationBundle.html),
-//! or use `dreamvm build` when manifest-driven compilation and dependency
-//! discovery are a better fit. Compiler tools are build-time inputs; the
-//! resulting archive does not need them at runtime.
-//!
-//! This crate has no Cargo features. Native libraries, object files, and
-//! executable `priv` resources are rejected because an immutable archive cannot
-//! make them runnable on the target host. See the repository's
-//! `examples/embedded-rules` project for a checked build script and clean-copy
-//! runtime test.
+//! Synchronous and build-time only. This crate has no Cargo features and does
+//! not invoke compiler tools; the application's build script chooses and runs
+//! those. The returned bytes are stable when the file contents are unchanged;
+//! host timestamps and permissions do not enter the archive. Native libraries,
+//! object files, and executable `priv` resources are rejected because an
+//! immutable archive cannot make them runnable on the target host. See the
+//! repository's `examples/embedded-rules` project for a checked build script
+//! and clean-copy runtime test.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
