@@ -16,26 +16,26 @@
 //!
 //! A single `ClusterReload` instance plays exactly ONE role for a given update.
 //! There is no in-instance loopback: `submit` only emits a `Broadcast`, and the
-//! coordinating instance itself never self-stages -- it only tallies replies.
+//! coordinating instance itself never self-stages; it only tallies replies.
 //!
 //! `expected` is the set of participant NODES the coordinator collects a
 //! `prepared` from. If the coordinator NODE also runs the new code (the usual
 //! case), it IS in `expected`: its own copy is staged + committed by a SEPARATE
-//! participant `ClusterReload` instance the G1 driver runs locally on that node,
+//! participant `ClusterReload` instance the driver runs locally on that node,
 //! fed the same `prepare`/`commit`/`abort` the driver sends peers over the wire,
 //! and that local instance replies `prepared` just like a remote one. The
 //! integration test models exactly this: `coord` (the coordinating instance)
 //! plus `part_a` (the coordinator node's own participant instance, whose node
 //! name is in `expected`) and `part_b` (the second node). Wiring that local
-//! hand-off is the driver's (G1's) job.
+//! hand-off is the driver's job.
 //!
 //! An EMPTY `expected` (a degenerate update with no participants at all) has no
-//! reply to wait on, so `submit` completes the 2PC immediately -- it emits the
+//! reply to wait on, so `submit` completes the 2PC immediately: it emits the
 //! commit alongside the prepare rather than parking in `Coordinating` forever.
 //!
 //! Feeding it events returns [`ClusterReloadAction`]s the driver executes.
 //! Nothing here touches a socket, the `dreamvm_node::DreamNode` pool, or the
-//! [`dreamvm_code_server::CodeServer`] registry directly -- the driver maps
+//! [`dreamvm_code_server::CodeServer`] registry directly; the driver maps
 //! actions onto those. The one concession to "doing work" is prepare-side
 //! *validation*: the state machine decodes the candidate bytecode via
 //! [`dreamvm_loader::parse_beam`] so a malformed module is rejected before it is
@@ -49,10 +49,10 @@
 //! add a third slot to [`dreamvm_code_server::CodeServer`] (which would risk
 //! desyncing with `curr`/`old`). On commit the driver lowers the staged
 //! `ModuleRepr` to IR and calls the existing two-version
-//! [`dreamvm_code_server::CodeServer::load_module`] swap -- the atomic per-node
+//! [`dreamvm_code_server::CodeServer::load_module`] swap, the atomic per-node
 //! install. On abort the staged candidate is simply dropped. This mirrors OTP's
-//! staged code index (`code_ix.c`): a candidate lives in the staging index and
-//! is promoted by `erts_commit_staging_code_ix`, never half-installed.
+//! staged code index: a candidate lives in the staging index and is promoted by
+//! `erts_commit_staging_code_ix`, never half-installed.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,7 +72,7 @@ use crate::codec::{ClusterReloadMsg, PrepareResult};
 /// the in-flight update. If an id were reused, a stale `prepared` reply from an
 /// earlier update could count toward a new update's tally. A monotonic counter
 /// satisfies this and stays well under `i64::MAX` (the wire encoding goes through
-/// `Repr::Int`, an i64 -- see `codec::update_id_term`).
+/// `Repr::Int`, an i64; see `codec::update_id_term`).
 pub type UpdateId = u64;
 
 /// Which role this node plays for the current update.
@@ -90,8 +90,8 @@ pub struct ClusterReloadConfig {
     /// How long a participant that reported `prepared` waits for a commit/abort
     /// before self-aborting (the bounded-prepare safety net). Default 60 s.
     ///
-    /// OTP analogue: there is no single OTP timer here -- this is the DREAM
-    /// hot-reload-protocol's partition-safety net so a `prepared` node never
+    /// OTP analogue: there is no single OTP timer here. This is the DREAM
+    /// hot-reload protocol's partition-safety net, so a `prepared` node never
     /// holds the staging slot hostage forever.
     pub prepare_timeout: Duration,
 }
@@ -106,7 +106,7 @@ impl Default for ClusterReloadConfig {
 
 /// An instruction the driver must carry out.
 ///
-/// The state machine emits these; the L9 driver (which owns the
+/// The state machine emits these; the driver (which owns the
 /// `dreamvm_node::DreamNode` and [`dreamvm_code_server::CodeServer`]) executes
 /// them. Keeping the staged `ModuleRepr` inside [`ClusterReloadAction::Commit`]
 /// lets the driver lower it to IR (with its atom table + BIF resolver) and call
@@ -120,7 +120,7 @@ pub enum ClusterReloadAction {
         msg: ClusterReloadMsg,
     },
     /// Send `term` back to the coordinator node only (`DreamNode::send_reg` to
-    /// the coordinator's registered cluster-server name -- the coordinator does
+    /// the coordinator's registered cluster-server name; the coordinator does
     /// not know a remote pid, so the reply is a directed REG_SEND, not
     /// `DreamNode::send`). The participant's `prepared` reply.
     ReplyToCoordinator {
@@ -131,7 +131,7 @@ pub enum ClusterReloadAction {
     },
     /// Atomically install the staged candidate into the two-version registry
     /// (`CodeServer::load_module` after the driver lowers `repr` to IR). This is
-    /// the per-node commit -- the atomic swap.
+    /// the per-node atomic swap.
     Commit {
         /// The module name being installed.
         module: String,
@@ -147,9 +147,10 @@ pub enum ClusterReloadAction {
     /// `code_change/3` chain on the affected processes for `module`.
     ///
     /// The driver sends `{system, From, {change_code, Module, OldVsn, Extra}}`
-    /// to each gen_server / supervisor / gen_statem running `module` (the G3
-    /// chain). D2 emits the intent; which processes are "affected" and the
-    /// per-process suspend/resume bracketing is the driver's (G1's) wiring.
+    /// to each gen_server / supervisor / gen_statem running `module` (the
+    /// `code_change/3` chain). The state machine emits the intent; which
+    /// processes are "affected" and the per-process suspend/resume bracketing
+    /// is the driver's wiring.
     DriveCodeChange {
         /// The reloaded module whose processes must run `code_change/3`.
         module: String,
@@ -160,20 +161,21 @@ pub enum ClusterReloadAction {
         ///
         /// For [`CodeChangeDirection::Down`] the driver passes `OldVsn =
         /// {down, Vsn}` to `code_change/3`, matching OTP's downgrade convention
-        /// (`gen_server.erl::system_code_change/4` -> `Module:code_change/3` with
-        /// `OldVsn :: term() | {down, term()}`). A callback that returns anything
-        /// other than `{ok, NewState}` REJECTS the migration; the driver MUST
-        /// surface that loudly (see [`ClusterReloadAction::ReverseMigrationFailed`]).
+        /// (`system_code_change/4` calls `Module:code_change/3` with
+        /// `OldVsn :: term() | {down, term()}`). A callback that returns
+        /// anything other than `{ok, NewState}` rejects the migration; the
+        /// driver MUST surface that loudly (see
+        /// [`ClusterReloadAction::ReverseMigrationFailed`]).
         direction: CodeChangeDirection,
     },
-    /// D3 rollback commit: re-promote the prior generation of `module` in the
-    /// two-version registry (`CodeServer::rollback_to_old`), reversing a prior
-    /// hot-reload upgrade. Emitted on a `rollback_commit`, paired with a
+    /// Reverse (rollback) commit: re-promote the prior generation of `module`
+    /// in the two-version registry (`CodeServer::rollback_to_old`), reversing a
+    /// prior hot-reload upgrade. Emitted on a `rollback_commit`, paired with a
     /// [`ClusterReloadAction::DriveCodeChange`] in the `Down` direction.
     ///
     /// The driver MUST check the [`dreamvm_code_server::RollbackResult`]: a
     /// `NoPriorGeneration` means there was nothing to roll back to and the
-    /// rollback FAILED -- the driver surfaces it loudly rather than leaving the
+    /// rollback FAILED. The driver surfaces it loudly rather than leaving the
     /// node on the broken current version. (The prepare phase already votes
     /// against this case, so by commit it should not occur; the driver-side check
     /// is the belt-and-braces invariant.)
@@ -184,21 +186,20 @@ pub enum ClusterReloadAction {
         migration_fn: Option<String>,
     },
     /// Drop the staged candidate for `update_id` and release the slot (abort or
-    /// bounded-prepare self-abort). No registry mutation -- nothing was
+    /// bounded-prepare self-abort). No registry mutation: nothing was
     /// installed.
     Rollback {
         /// The update being rolled back.
         update_id: UpdateId,
     },
-    /// A rollback could not be reverse-migrated and was REJECTED loud (D3).
+    /// A rollback could not be reverse-migrated and was rejected loud.
     ///
     /// Emitted by a participant when a `rollback_prepare` cannot be honoured: the
     /// node has no `old` generation to revert to (so a reverse migration is
-    /// structurally impossible). Per the resilience doc, a non-reverse-migratable
-    /// downgrade must fail loudly rather than silently leaving the cluster in a
-    /// half-rolled-back state. The driver logs/raises on this; the participant
-    /// also replies `{error, Reason}` so the coordinator aborts the whole
-    /// rollback.
+    /// structurally impossible). A non-reverse-migratable downgrade must fail
+    /// loudly rather than silently leaving the cluster in a half-rolled-back
+    /// state. The driver logs/raises on this; the participant also replies
+    /// `{error, Reason}` so the coordinator aborts the whole rollback.
     ReverseMigrationFailed {
         /// The update (rollback) that was rejected.
         update_id: UpdateId,
@@ -231,12 +232,12 @@ pub enum ClusterReloadError {
 
 /// The per-node code-slot status the driver supplies at prepare time.
 ///
-/// This is what closes D2's commit-time `NotPurged` partial-commit hole: the
+/// This is what closes the commit-time `NotPurged` partial-commit hole: the
 /// participant validates not just that the candidate *decodes* but that the
 /// per-node install can actually commit. The driver queries its `CodeServer`
 /// ([`dreamvm_code_server::CodeServer::can_load`] for a forward reload,
 /// the presence of an `old` generation for a rollback) and passes the verdict
-/// in. A `prepared` vote then truly implies "this node can commit" -- the 2PC
+/// in. A `prepared` vote then truly implies "this node can commit", so the 2PC
 /// safety property holds.
 ///
 /// `ClusterReload` is sans-io and holds no `CodeServer` reference, so the slot
@@ -390,13 +391,17 @@ impl ClusterReload {
     /// on that node, and that instance replies `prepared` like any peer (see the
     /// module-level "Driver contract"). An EMPTY `expected` has nobody to wait on,
     /// so the 2PC completes at submit (the commit is emitted alongside the prepare).
-    /// Coordinator-side prepare timeout is a D3 refinement -- the bounded-prepare
-    /// net is on the participant side, which is where a stuck `prepared` is
-    /// dangerous.
+    /// The bounded-prepare safety net is on the participant side, which is where a
+    /// stuck `prepared` is dangerous; a coordinator that never reaches all-prepared
+    /// simply never commits.
     ///
-    /// Returns the prepare broadcast action (followed by an immediate commit when
-    /// `expected` is empty), or [`ClusterReloadError::AlreadyInFlight`] if an
-    /// update is already running (the 2PC serialises one at a time).
+    /// Returns the prepare broadcast action (followed by an immediate commit
+    /// when `expected` is empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterReloadError::AlreadyInFlight`] if an update is already
+    /// running; the 2PC serialises one at a time.
     pub fn submit(
         &mut self,
         update_id: UpdateId,
@@ -421,7 +426,7 @@ impl ClusterReload {
     }
 
     /// Submit a cluster-wide ROLLBACK as the coordinator: broadcast a
-    /// `rollback_prepare` (D3 reverse 2PC).
+    /// `rollback_prepare` (reverse 2PC).
     ///
     /// Use this to undo a hot reload that was committed cluster-wide but must be
     /// reverted (a post-commit failure signal, or an operator/automated
@@ -436,8 +441,12 @@ impl ClusterReload {
     /// `update_id` MUST be fresh (a rollback is a new 2PC update, not a re-use of
     /// the forward update's id).
     ///
-    /// Returns the rollback-prepare broadcast, or
-    /// [`ClusterReloadError::AlreadyInFlight`] if an update is already running.
+    /// Returns the rollback-prepare broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterReloadError::AlreadyInFlight`] if an update is already
+    /// running.
     pub fn submit_rollback(
         &mut self,
         update_id: UpdateId,
@@ -519,8 +528,8 @@ impl ClusterReload {
     /// 2. The per-node code slot can actually commit ([`SlotStatus::Ready`]).
     ///    A [`SlotStatus::Blocked`] slot (both `curr` and `old` occupied) would
     ///    `NotPurged` at commit, so the participant votes `{error, not_purged}`
-    ///    *before* staging -- closing the D2 commit-time partial-commit hole so a
-    ///    `prepared` vote genuinely implies "this node can commit".
+    ///    *before* staging, so a `prepared` vote genuinely implies "this node
+    ///    can commit".
     #[allow(clippy::too_many_arguments)]
     fn on_prepare(
         &mut self,
@@ -590,11 +599,11 @@ impl ClusterReload {
     /// A rollback reverts `module` to its `old` generation (still present in the
     /// two-version registry). The validation gate is [`SlotStatus`]: `Ready`
     /// means an `old` generation is present to revert to; `Blocked` means there
-    /// is none, so the reverse migration is structurally impossible. Per the
-    /// resilience doc a non-reverse-migratable downgrade must FAIL LOUD -- the
-    /// participant emits [`ClusterReloadAction::ReverseMigrationFailed`] AND
-    /// replies `{error, no_reverse_migration}` so the coordinator aborts the
-    /// whole rollback rather than half-reverting the cluster.
+    /// is none, so the reverse migration is structurally impossible. A
+    /// non-reverse-migratable downgrade must fail loud: the participant emits
+    /// [`ClusterReloadAction::ReverseMigrationFailed`] and replies
+    /// `{error, no_reverse_migration}` so the coordinator aborts the whole
+    /// rollback rather than half-reverting the cluster.
     fn on_rollback_prepare(
         &mut self,
         update_id: UpdateId,
@@ -731,7 +740,7 @@ impl ClusterReload {
     }
 
     /// Participant: re-promote the prior generation and drive the reverse
-    /// `code_change` (D3 rollback commit). Only honours a rollback-staged
+    /// `code_change` (rollback commit). Only honours a rollback-staged
     /// participant.
     fn on_rollback_commit(&mut self, update_id: UpdateId) -> Vec<ClusterReloadAction> {
         let staged = match self.take_prepared_for(update_id, StagedKindTag::Rollback) {
@@ -793,7 +802,7 @@ impl ClusterReload {
     // Nodedown + timeout (abort triggers)
     // -----------------------------------------------------------------------
 
-    /// React to a peer becoming unreachable (the C4 nodedown signal).
+    /// React to a peer becoming unreachable (a nodedown signal).
     ///
     /// - **Coordinator:** if the down node is one we are awaiting a `prepared`
     ///   from, the update can never reach all-prepared, so abort (broadcast
@@ -804,14 +813,8 @@ impl ClusterReload {
     ///   case where we cannot attribute the loss to the coordinator).
     ///
     /// `down_node` is the peer that went down. The bounded-prepare deadline still
-    /// applies as the catch-all; this is the fast path.
-    ///
-    /// # OTP citation
-    ///
-    /// `erts/emulator/beam/dist.c::erts_do_net_exits` is the connection-loss
-    /// hook; DREAM surfaces it as the C4 nodedown fan-out. A 2PC participant
-    /// treating coordinator-loss as abort is the standard presumed-abort 2PC
-    /// recovery rule.
+    /// applies as the catch-all; this is the fast path. Treating coordinator-loss
+    /// as abort is the standard presumed-abort 2PC recovery rule.
     pub fn on_nodedown(&mut self, down_node: &str) -> Vec<ClusterReloadAction> {
         match &self.phase {
             Phase::Coordinating {
@@ -869,7 +872,7 @@ impl ClusterReload {
     ///
     /// The driver calls this periodically (e.g. once per scheduler tick) with
     /// the current monotonic `now`. A participant stuck in `prepared` past its
-    /// deadline rolls back and frees the slot -- the partition-safety net that
+    /// deadline rolls back and frees the slot, the partition-safety net that
     /// prevents a permanent stuck-prepare.
     pub fn tick(&mut self, now: Instant) -> Vec<ClusterReloadAction> {
         if let Phase::Prepared {

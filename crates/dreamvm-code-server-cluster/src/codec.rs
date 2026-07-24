@@ -28,9 +28,9 @@
 //! - `UpdateId` is a small integer; the coordinator allocates it
 //!   per update so participants can correlate prepare/commit/abort.
 //! - `Module` is an atom (the module name); `Bytecode` is a binary (the raw
-//!   `.beam` bytes); `MigrationFn` is the migration-function name as an atom, or
-//!   `undefined` when none -- threaded through to drive `code_change` (and, on a
-//!   rollback, the reverse migration).
+//!   `.beam` bytes); `MigrationFn` is the migration-function name as an atom,
+//!   or `undefined` when none. It is threaded through to drive `code_change`
+//!   (and, on a rollback, the reverse migration).
 //! - `FromNode` is the participant's node name as an atom, so the coordinator
 //!   can tally one `prepared` per expected node.
 //!
@@ -72,7 +72,7 @@ const ATOM_UNDEFINED: &str = "undefined";
 ///
 /// `Prepared` (`ok`) means the bytecode validated and is staged; `Error`
 /// (`{error, Reason}`) means validation failed and the participant did NOT
-/// stage -- it triggers the coordinator's abort path.
+/// stage. An `Error` triggers the coordinator's abort path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareResult {
     /// The candidate validated and is staged locally.
@@ -120,13 +120,13 @@ pub enum ClusterReloadMsg {
         /// Correlation id.
         update_id: UpdateId,
     },
-    /// Coordinator -> participants: prepare a REVERSE migration (D3 rollback).
+    /// Coordinator -> participants: prepare a REVERSE migration (rollback).
     ///
     /// Asks each participant to confirm it can revert `module` to its `old`
     /// generation (the prior version is still present in the two-version
-    /// registry) AND that the reverse migration is possible. A participant with
+    /// registry) and that the reverse migration is possible. A participant with
     /// no `old` generation to revert to, or one that cannot reverse-migrate,
-    /// votes `{error, Reason}` -- the rollback fails loud rather than leaving a
+    /// votes `{error, Reason}`; the rollback fails loud rather than leaving a
     /// half-rolled-back cluster.
     RollbackPrepare {
         /// Per-update correlation id (a fresh id for the rollback).
@@ -147,8 +147,8 @@ pub enum ClusterReloadMsg {
 /// Errors decoding an inbound term into a [`ClusterReloadMsg`].
 ///
 /// A term that is not a recognised 2PC message is not an error the protocol
-/// surfaces loudly -- the registered name could in principle receive unrelated
-/// traffic -- so the driver treats [`MsgDecodeError`] as "not for me, ignore".
+/// surfaces loudly. The registered name could in principle receive unrelated
+/// traffic, so the driver treats [`MsgDecodeError`] as "not for me, ignore".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MsgDecodeError {
     /// The term is not a tuple, or its first element is not a known tag atom.
@@ -166,7 +166,7 @@ pub enum MsgDecodeError {
 ///
 /// Interns the tag and any name atoms via `atom_table`. Returns the term to
 /// hand to `DreamNode::broadcast` (coordinator legs) or `DreamNode::send_reg`
-/// (the participant's directed `prepared` reply -- a REG_SEND to the
+/// (the participant's directed `prepared` reply, a REG_SEND to the
 /// coordinator's registered cluster-server name).
 pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Term {
     let atom = |s: &str| Term::atom_indexed(atom_table.intern(s).expect("atom table cap"));
@@ -239,10 +239,12 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
 
 /// Decode an inbound term into a [`ClusterReloadMsg`].
 ///
-/// Returns [`MsgDecodeError::NotAClusterReloadMessage`] for any term that is not
-/// one of our tagged tuples -- the caller ignores those. A recognised tag with
-/// a wrong shape is [`MsgDecodeError::Malformed`] (a protocol bug or a version
-/// skew, surfaced for diagnostics).
+/// # Errors
+///
+/// Returns [`MsgDecodeError::NotAClusterReloadMessage`] for any term that is
+/// not one of the tagged tuples; the caller ignores those. A recognised tag
+/// with a wrong shape returns [`MsgDecodeError::Malformed`] (a protocol bug or
+/// version skew, surfaced for diagnostics).
 pub fn decode_message(term: &Term) -> Result<ClusterReloadMsg, MsgDecodeError> {
     let elems = match term.view() {
         ReprView::Tuple(elems) => elems,
