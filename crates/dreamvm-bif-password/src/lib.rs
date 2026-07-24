@@ -1,49 +1,64 @@
-//! `dreamvm-bif-password`: native Argon2id/bcrypt/scrypt password hashing.
+//! Hash and verify passwords with Argon2id, bcrypt, and scrypt in pure Rust,
+//! and run the standard `:bcrypt_elixir` and `:argon2_elixir` packages on
+//! DREAM without a C NIF.
 //!
-//! ## What this crate is
+//! DREAM has no C-NIF ABI. Real Phoenix auth (`mix phx.gen.auth`) depends on
+//! `:bcrypt_elixir` and `:argon2_elixir`, each a thin Elixir wrapper over a C
+//! NIF kernel. This crate provides pure-Rust implementations of those kernels
+//! whose output formats are byte-for-byte identical, so credentials produced
+//! by DREAM verify on a C BEAM node and vice versa.
 //!
-//! Native Rust password-hashing primitives for DREAM's no-C-NIF-ABI strategy.
-//! Real Phoenix/Elixir auth (`mix phx.gen.auth`) depends on C-NIF-backed
-//! password libraries (`:bcrypt_elixir`, `:argon2_elixir`). DREAM has no
-//! C-NIF ABI; this crate replaces their computation kernels with pure Rust
-//! implementations whose output formats are byte-for-byte identical, so
-//! credentials produced by DREAM verify on C BEAM and vice versa.
+//! ## Quick start
 //!
-//! ## Algorithms
+//! The direct hashing functions are plain synchronous Rust and need no VM:
 //!
-//! - **Argon2id** (`argon2` 0.5, RustCrypto): PHC string `$argon2id$v=19$...`
-//! - **bcrypt** (`bcrypt` 0.16): `$2b$<cost>$...` standard OpenBSD format
-//! - **scrypt** (`scrypt` 0.11, RustCrypto): PHC string `$scrypt$ln=...,r=...,p=...$...`
+//! ```
+//! use dreamvm_bif_password::{hash_bcrypt, verify_bcrypt};
 //!
-//! ## Surface
+//! let hash = hash_bcrypt(b"hunter2", 4)?;
+//! assert!(hash.starts_with("$2b$04$"));
+//! assert!(verify_bcrypt(b"hunter2", &hash)?);
+//! assert!(!verify_bcrypt(b"wrong", &hash)?);
+//! # Ok::<(), dreamvm_bif_password::PasswordError>(())
+//! ```
 //!
-//! Two layers:
+//! ## Background: password hashing on the BEAM
 //!
-//! - **Primitive functions** (`hash_argon2id`, `verify_bcrypt`, ...): plain
-//!   `pub` Rust over the RustCrypto password-hash crates.
-//! - **NIF-stub BIFs** (`crate::nif`, registered in `crate::dispatch`): the
-//!   exact `Elixir.Bcrypt.Base:*` / `Elixir.Argon2.Base:*` MFAs the community
-//!   wrappers expose, authored with the `#[bif]` macro (ADR 0003) and pinned
-//!   empirically against the locked hex packages. The interpreter intercepts
-//!   these MFAs (`dreamvm-interp::try_intercept_password_nif`) so the pure-
-//!   Elixir wrappers run unchanged and only the C kernel is replaced.
-//!   Expensive hash and verify calls park the BEAM process on a blocking native
-//!   trap; formatting-only calls stay synchronous.
+//! Erlang and Elixir web apps hash passwords through community libraries that
+//! wrap a C NIF. A NIF (natively implemented function) is a native function
+//! registered with the BEAM and called directly from Erlang or Elixir code.
+//! DREAM loads each library's Elixir wrapper normally and replaces only the C
+//! kernel by intercepting the wrapper's NIF-stub module/function/arity at
+//! interpreter dispatch time. The pure-Elixir option handling, salt
+//! generation, and Comeonin integration stay with the upstream package.
 //!
-//! ## Layer
+//! ## Main entry points
 //!
-//! Layer 6. Same tier as `dreamvm-bif-crypto`. Pure computation.
-//! Depends downward on `dreamvm-term` (4), `dreamvm-error` (5),
-//! `dreamvm-bif-traits` (5), and `dreamvm-resources` (5). No I/O beyond OS
-//! entropy for salts.
+//! - [`hash_argon2id`] / [`verify_argon2id`]: Argon2id in PHC string format.
+//! - [`hash_bcrypt`] / [`verify_bcrypt`]: bcrypt in `$2b$` format.
+//! - [`hash_scrypt`] / [`verify_scrypt`]: scrypt in PHC string format.
+//! - [`PasswordError`]: error type returned by the direct functions.
+//! - [`BIF_REGISTRY`]: the intercepted `Elixir.Bcrypt.Base` and
+//!   `Elixir.Argon2.Base` MFAs registered for VM dispatch.
 //!
-//! ## erly-migration candidate
+//! ## Related crates
 //!
-//! Password hashing is pure BIF computation with no VM/runtime state, so by
-//! the erly-boundary test it is a long-term candidate to live in **erly** (a
-//! non-DREAM Rust BEAM node would want the same primitives). v0.6 ships it
-//! here; a later forcing function migrates the primitive to erly with DREAM
-//! keeping the intercept wiring. See `docs/crates/dreamvm-bif-password.md`.
+//! - `dreamvm-bif-erlang`: the aggregate BIF table this crate's registry
+//!   merges into at VM startup.
+//! - `dreamvm-bif-crypto`: sibling BIF crate for the `:crypto` NIF kernels.
+//!
+//! ## Runtime stance
+//!
+//! The direct hashing functions are plain synchronous Rust with no I/O beyond
+//! OS entropy for salt generation; callers choose their own threading policy.
+//! The package-facing BIFs ([`nif`]) run expensive hash and verify calls as
+//! blocking native traps so they do not occupy a BEAM scheduler, while
+//! formatting-only calls stay synchronous. Verification uses constant-time
+//! comparison from the underlying crates.
+//!
+//! scrypt is a Rust API only; DREAM does not provide a BEAM NIF-stub contract
+//! for it. PBKDF2 is not part of this crate; `:pbkdf2_elixir` is pure Elixir
+//! over `:crypto` and belongs to `dreamvm-bif-crypto`.
 
 pub mod argon2id;
 pub mod bcrypt;

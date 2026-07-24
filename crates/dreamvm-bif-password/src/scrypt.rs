@@ -1,4 +1,4 @@
-//! scrypt password hashing -- PHC string format.
+//! scrypt password hashing, in PHC string format.
 //!
 //! ## Output format
 //!
@@ -59,8 +59,8 @@ impl Default for ScryptParams {
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidParams` -- params out of range for the scrypt crate.
-/// - `PasswordError::HashFailed` -- internal hash error.
+/// - `PasswordError::InvalidParams`: params out of range for the scrypt crate.
+/// - `PasswordError::HashFailed`: internal hash error.
 pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, PasswordError> {
     let scrypt_params = Params::new(params.ln, params.r, params.p, params.output_len)
         .map_err(|e| PasswordError::InvalidParams(format!("scrypt params: {e}")))?;
@@ -79,7 +79,7 @@ pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, Pas
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidHash` -- `hash_str` is not a valid PHC string.
+/// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string.
 pub fn verify_scrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("scrypt parse: {e}")))?;

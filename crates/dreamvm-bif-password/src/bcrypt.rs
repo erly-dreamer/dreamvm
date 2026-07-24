@@ -1,4 +1,4 @@
-//! bcrypt password hashing -- `$2b$` format.
+//! bcrypt password hashing, in `$2b$` format.
 //!
 //! ## Output format
 //!
@@ -37,7 +37,7 @@ pub const BCRYPT_DEFAULT_COST: u32 = 12;
 ///
 /// # Errors
 ///
-/// - `PasswordError::HashFailed` -- bcrypt crate error (e.g. invalid cost).
+/// - `PasswordError::HashFailed`: bcrypt crate error (e.g. invalid cost).
 ///   Note: bcrypt silently truncates passwords longer than 72 bytes
 ///   (documented bcrypt behaviour, not an error).
 pub fn hash_bcrypt(password: &[u8], cost: u32) -> Result<String, PasswordError> {
@@ -58,7 +58,7 @@ pub fn hash_bcrypt(password: &[u8], cost: u32) -> Result<String, PasswordError> 
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidHash` -- `hash_str` is not a valid bcrypt string.
+/// - `PasswordError::InvalidHash`: `hash_str` is not a valid bcrypt string.
 pub fn verify_bcrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     match bcrypt::verify(password, hash_str) {
         Ok(ok) => Ok(ok),

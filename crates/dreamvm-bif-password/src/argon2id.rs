@@ -1,4 +1,4 @@
-//! Argon2id password hashing -- PHC string format.
+//! Argon2id password hashing, in PHC string format.
 //!
 //! ## Output format
 //!
@@ -66,8 +66,8 @@ impl Default for Argon2idParams {
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidParams` -- params out of range for the argon2 crate.
-/// - `PasswordError::HashFailed` -- internal hash error (should not occur with
+/// - `PasswordError::InvalidParams`: params out of range for the argon2 crate.
+/// - `PasswordError::HashFailed`: internal hash error (should not occur with
 ///   valid params and a working OS entropy source).
 pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String, PasswordError> {
     let argon2_params = argon2::Params::new(
@@ -97,7 +97,7 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidHash` -- `hash_str` is not a valid PHC string or
+/// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string or
 ///   does not contain a valid `$argon2*$` header.
 pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)

@@ -8,7 +8,7 @@
 //! Pattern mirrors `dreamvm-bif-crypto::dispatch` exactly so the interpreter
 //! can hold this registry alongside the others (it is merged into the
 //! aggregate `dreamvm-bif-erlang::BifTable` in `dreamvm::build_bif_table`).
-//! The bodies are authored with the `#[bif]` macro (ADR 0003); the shims are
+//! The bodies are authored with the `#[bif]` macro; the shims are
 //! the macro-generated registry adapters.
 
 use std::collections::HashMap;
@@ -41,8 +41,8 @@ pub struct BifEntry {
 
 /// The static BIF registry for the intercepted password-NIF kernels.
 ///
-/// Each entry's MFA is pinned empirically against the real hex packages --
-/// see `crate::nif` for the citations (`ErlNifFunc` tables + `ERL_NIF_INIT`).
+/// Each entry's MFA is pinned empirically against the real hex packages.
+/// See [`crate::nif`] for the citations (`ErlNifFunc` tables and `ERL_NIF_INIT`).
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // :bcrypt_elixir 3.3.2 -- Elixir.Bcrypt.Base (c_src/bcrypt_nif.c).
     BifEntry {
@@ -108,7 +108,9 @@ pub struct BifTable {
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     ///
-    /// Panics in debug builds if the same MFA appears twice.
+    /// # Panics
+    ///
+    /// Panics in debug builds if the same MFA appears twice in the registry.
     pub fn new() -> Self {
         let mut by_mfa = HashMap::with_capacity(BIF_REGISTRY.len());
         for (idx, entry) in BIF_REGISTRY.iter().enumerate() {
@@ -142,6 +144,10 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not index a [`BifEntry`] in [`BIF_REGISTRY`].
     pub fn dispatch(
         &self,
         bif: BifRef,
@@ -177,7 +183,7 @@ impl BifResolver for BifTable {
 /// itself to. The interp's `try_intercept_password_nif` uses this set as a fast
 /// gate: a call into one of these modules whose MFA is a registered kernel
 /// (`BIF_REGISTRY`) routes to the native BIF; any OTHER function in the module
-/// (the wrappers' ordinary Elixir helpers -- `gen_salt/2`, `hash_password/2`,
+/// (the wrappers' ordinary Elixir helpers: `gen_salt/2`, `hash_password/2`,
 /// `hash/3`, the whole all-bytecode `Pbkdf2.Base` surface) falls through to run
 /// as normal bytecode. The wrappers' LOCAL calls into the actual NIF stubs are
 /// served natively by the IR lower pass (`nif_start` -> `NifStartBifIntercept`

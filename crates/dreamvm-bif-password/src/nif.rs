@@ -10,66 +10,18 @@
 //! native BIFs registered here. This is the same posture as intercepting
 //! `prim_file`'s NIF surface rather than reimplementing `file.erl`.
 //!
-//! ## The NIF surface is pinned EMPIRICALLY, not from memory
+//! ## Pinned contracts
 //!
-//! Every MFA, arity, argument term-type (binary vs charlist), and return
-//! term-shape below is taken from the real hex packages at their locked
-//! versions, by reading the Elixir NIF-stub modules and the C NIF source
-//! (`ErlNifFunc` table + `enif_*` accessors + return constructors):
+//! Each MFA, argument term type (binary versus charlist), and return shape
+//! matches the locked hex packages (`:bcrypt_elixir` 3.3.2 and
+//! `:argon2_elixir` 4.1.3), so the upstream wrappers run unchanged. The
+//! per-function docs below give the exact argument and return contract.
 //!
-//! - **`:bcrypt_elixir` 3.3.2** -- `Elixir.Bcrypt.Base` NIF stubs in
-//!   `lib/bcrypt/base.ex`; C kernel `c_src/bcrypt_nif.c`:
-//!   ```c
-//!   static ErlNifFunc bcrypt_nif_funcs[] = {
-//!       {"gensalt_nif", 3, bcrypt_gensalt_nif},
-//!       {"hash_nif", 2, bcrypt_hash_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-//!       {"checkpass_nif", 2, bcrypt_checkpass_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND}
-//!   };
-//!   ERL_NIF_INIT(Elixir.Bcrypt.Base, bcrypt_nif_funcs, ...)
-//!   ```
-//!   - `gensalt_nif(CSalt::binary[16], LogRounds::uint, Minor::uint)`
-//!     -> binary (29 bytes: `$2{minor}${rounds:02}${b64(csalt)}`).
-//!     `enif_inspect_binary(argv[0])` + `csalt.size != 16` -> badarg;
-//!     `enif_get_uint(argv[1])`, `enif_get_uint(argv[2])`. Minor is the
-//!     ASCII byte 97 (`a`) or 98 (`b`). `enif_make_new_binary(SALTSPACE=29)`.
-//!   - `hash_nif(Password::charlist, Salt::charlist)` -> binary (60 bytes).
-//!     `enif_get_string(...LATIN1)` on both -> the wrapper passes
-//!     `:binary.bin_to_list(...)` so both are charlists. The salt charlist
-//!     is the 29-byte salt string; returns the full `$2b$`/`$2a$` hash.
-//!   - `checkpass_nif(Password::charlist, StoredHash::charlist)` -> int
-//!     (`0` match, `-1` mismatch). Re-hashes pass under stored_hash-as-salt
-//!     and constant-time-compares.
-//!
-//! - **`:argon2_elixir` 4.1.3** -- `Elixir.Argon2.Base` NIF stubs in
-//!   `lib/argon2/base.ex`; C kernel `c_src/argon2_nif.c`:
-//!   ```c
-//!   static ErlNifFunc argon2_nif_funcs[] = {
-//!       {"hash_nif", 10, argon2_hash_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-//!       {"verify_nif", 3, argon2_verify_nif, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-//!       {"error_nif", 1, argon2_error_nif},
-//!       {"encodedlen_nif", 6, argon2_encodedlen_nif}
-//!   };
-//!   ERL_NIF_INIT(Elixir.Argon2.Base, argon2_nif_funcs, ...)
-//!   ```
-//!   - `hash_nif(TCost::uint, M::uint, Parallelism::uint, Password::binary,`
-//!     `Salt::binary, Raw::uint, HashLen::uint, EncodedLen::uint,`
-//!     `Type::uint, Version::uint)` -> `{HashHex::charlist, Encoded::charlist}`
-//!     on success, or an int error code. `m_cost = 1 << M` (M is the log2
-//!     KiB exponent). Type: 0=Argon2d, 1=Argon2i, 2=Argon2id. Version 0 ->
-//!     `ARGON2_VERSION_NUMBER` (= `0x13` = 19). `Raw` truthy -> the first
-//!     element is the lowercase hex of the raw hash; the wrapper's
-//!     `handle_result` selects `{_, encoded}` for format 0 and `{raw, _}`
-//!     for format 1. (`enif_inspect_binary` on Password+Salt; the wrapper
-//!     passes the raw binary password and the `:crypto.strong_rand_bytes`
-//!     salt binary.)
-//!   - `verify_nif(StoredHash::charlist, Password::binary, Type::uint)` -> int
-//!     (`0` match, `-35` = `ARGON2_VERIFY_MISMATCH`, else error). Params are
-//!     parsed from the encoded `StoredHash`; `Password` is the raw binary.
-//!   - `error_nif(ErrorCode::int)` -> charlist (error message).
-//!   - `encodedlen_nif(TCost, M, Parallelism, SaltLen, HashLen, Type)` -> int
-//!     (length of the encoded PHC string; `m_cost = 1 << M`).
-//!
-//! See `docs/crates/dreamvm-bif-password.md` for the full pin + citations.
+//! The bcrypt and argon2 NIFs take some arguments as LATIN1 charlists (the
+//! wrappers pass `:binary.bin_to_list/1` results) and copy strings into fixed
+//! C buffers. A list longer than the buffer truncates rather than raising
+//! `badarg`, matching the pinned C NIF's `enif_get_string` behaviour. This is
+//! the executable package contract, not a bug to fix.
 
 // `Elixir.Argon2.Base:hash_nif/10` is a BEAM NIF with a fixed 10-argument
 // signature (pinned against the hex package's `ErlNifFunc` table). The arity
