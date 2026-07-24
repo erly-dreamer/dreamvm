@@ -1,45 +1,83 @@
-//! Defines the stable vocabulary that DREAM's native-code producer, static
-//! build assembly, and runtime binding will share.
+//! Define the versioned native-entry ABI, persistent artifact identity, helper
+//! catalog, and target contract that DREAM's native-code producers, static
+//! build, and runtime binding share.
 //!
-//! This crate intentionally has no execution example. It does not yet compile,
-//! link, select, or invoke native code; presenting a runnable AOT workflow here
-//! would claim a capability that does not exist.
+//! This is an internal contract crate: it names the vocabulary those components
+//! exchange and does not compile, link, or invoke any code itself.
+//!
+//! ## Quick start
+//!
+//! The target and ABI vocabulary is usable now without a codegen backend.
+//! Classifying a target and negotiating a layout need no runtime:
+//!
+//! ```
+//! use dreamvm_native_code::{
+//!     AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion, NATIVE_ABI_VERSION,
+//!     SupportedTarget, TargetSpec,
+//! };
+//!
+//! let target = TargetSpec::baseline_x86_64_linux();
+//! assert_eq!(target.support(), Ok(SupportedTarget::X86_64LinuxElfBaseline));
+//!
+//! let provided = AbiHeader::new(
+//!     AbiKind::CODE_CTX,
+//!     NATIVE_ABI_VERSION,
+//!     AbiLayout::new(48, 8),
+//! );
+//! let requirement = AbiRequirement {
+//!     kind: AbiKind::CODE_CTX,
+//!     minimum_version: AbiVersion::new(1, 2),
+//!     minimum_layout: AbiLayout::new(48, 8),
+//! };
+//! assert!(provided.check(requirement).is_ok());
+//! ```
 //!
 //! ## Background
 //!
-//! Native code cannot persist raw addresses from the process that compiled it.
-//! DREAM therefore separates a call-scoped [`NativeFrame`], a VM-scoped
-//! [`RuntimeCtx`], and a module-generation-scoped [`CodeCtx`]. Their concrete
-//! layouts stay opaque while [`AbiHeader`] provides version and layout
-//! negotiation at the boundary.
+//! When DREAM compiles a BEAM function to native code, the result re-enters the
+//! runtime through a fixed two-argument entry and a table of typed helpers
+//! rather than calling runtime internals directly. Native code also cannot
+//! persist raw pointers across a process restart, so DREAM separates three
+//! opaque contexts: a call-scoped [`NativeFrame`], a VM-scoped [`RuntimeCtx`],
+//! and a module-generation-scoped [`CodeCtx`]. [`AbiHeader`] negotiates the
+//! version and layout of each at the boundary. This crate owns that contract;
+//! the lowering, object emission, and execution live in the consumer crates.
 //!
-//! ## Main concepts
+//! ## Main entry points
 //!
-//! - [`NativeEntry`] and [`NativeTarget`] describe the two-argument entry ABI
-//!   and its inseparable entry/context binding.
-//! - [`HelperOrdinal`] and [`HelperSignatureId`] identify indirect runtime
-//!   helpers without standardizing Rust symbol names.
-//! - [`PersistentArtifactKey`] accepts only loader-owned raw BEAM identity and
-//!   canonically fingerprints compiler, target, runtime, and schema inputs.
-//! - [`ArtifactFunctionSymbol`] derives deterministic, portable linker names
-//!   from the exact artifact digest and stable local function identity.
-//! - [`TargetSpec::support`] reports the deliberately narrow initial target
-//!   contract.
-//! - [`StaticArtifactRegistration`] is an inert description of linked text. It
-//!   neither installs a registry nor calls an entry.
+//! - [`AbiHeader`] and [`AbiRequirement`] negotiate a concrete native layout
+//!   against a consumer's minimum version, kind, and size.
+//! - [`NativeEntry`] and [`NativeTarget`] name the generated entry ABI and its
+//!   inseparable entry/context binding.
+//! - [`NativeHelper`] and [`validate_runtime_helper_table`] pin the typed
+//!   runtime-helper catalog and reject an incompatible dense table before
+//!   generated code can use it.
+//! - [`PersistentArtifactKey`] canonically fingerprints every compiler, target,
+//!   runtime, and schema dimension of one native artifact.
+//! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
+//!   from an exact artifact digest and stable local function identity.
+//! - [`TargetSpec::support`] classifies a target against the initial contract.
+//! - [`StaticArtifactRegistration`] is an inert description of statically linked
+//!   text; it installs no registry and calls no entry.
 //!
-//! ## Related surfaces
+//! ## Related crates
 //!
-//! `dreamvm-loader` owns [`dreamvm_loader::BeamSourceIdentity`] and
-//! [`dreamvm_loader::RawBeamSha256`]. Compiler lowering and native invocation
-//! remain outside this crate.
+//! - [`dreamvm_loader`] owns the raw BEAM source identity
+//!   ([`dreamvm_loader::BeamSourceIdentity`] and [`dreamvm_loader::RawBeamSha256`])
+//!   that [`PersistentArtifactKey`] builds on.
+//! - `dreamvm-jit-cranelift` is the Cranelift lowering and object-emission
+//!   backend that produces artifacts described by this vocabulary.
+//! - `dreamvm-interp` is the interpreter peer that shares the deoptimization
+//!   and continuation protocol versions recorded in [`ArtifactSchemaVersions`].
 //!
-//! ## Runtime and limitations
+//! ## Runtime stance
 //!
-//! This crate is synchronous, sans-I/O, and contains no unsafe block. The
-//! unsafe entry type records the caller's obligation, but this crate never
-//! invokes it. Only deterministic baseline x86_64 Linux ELF is initially
-//! supported; object emission and dynamic loading are absent.
+//! Synchronous and sans-I/O. The crate allocates only while constructing a
+//! value-owned [`PersistentArtifactKey`] and performs no async work, global
+//! registration, native invocation, object loading, or executable-memory
+//! management. It contains no `unsafe` block: the unsafe [`NativeEntry`] type
+//! records the caller's obligation, but this crate never invokes it. Only the
+//! deterministic baseline x86_64 Linux ELF target is initially supported.
 
 #![forbid(unsafe_code)]
 

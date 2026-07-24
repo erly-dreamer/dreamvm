@@ -76,6 +76,12 @@ impl TargetSpec {
     ///
     /// Acceptance here does not imply that an object emitter or execution path
     /// is available yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedTarget`] naming the first dimension (triple, object
+    /// format, endianness, pointer width, CPU profile, or ISA flags) that
+    /// differs from the supported baseline.
     pub fn support(&self) -> Result<SupportedTarget, UnsupportedTarget> {
         if self.triple != "x86_64-unknown-linux-gnu" {
             return Err(UnsupportedTarget::Triple(self.triple.clone()));

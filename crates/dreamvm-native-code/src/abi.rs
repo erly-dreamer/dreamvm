@@ -141,6 +141,11 @@ impl AbiHeader {
     }
 
     /// Check this provided header against a consumer requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AbiCompatibilityError`] when the magic prefix, opaque-layout
+    /// kind, version, or prefix layout does not satisfy `required`.
     pub fn check(&self, required: AbiRequirement) -> Result<(), AbiCompatibilityError> {
         if self.magic != ABI_MAGIC {
             return Err(AbiCompatibilityError::Magic { actual: self.magic });

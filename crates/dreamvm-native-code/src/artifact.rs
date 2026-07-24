@@ -126,7 +126,7 @@ pub struct CodegenPolicy {
 }
 
 impl CodegenPolicy {
-    /// Initial static-object policy from ADR 0038.
+    /// Initial static-object policy for the baseline x86_64 Linux ELF target.
     pub fn initial_static_object() -> Self {
         Self {
             optimization_level: "speed".to_owned(),
@@ -187,6 +187,11 @@ pub struct PersistentArtifactKey {
 
 impl PersistentArtifactKey {
     /// Construct a persistent key from loader-owned raw source identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PersistentArtifactError::SyntheticSource`] when `source` is a
+    /// synthetic module with no canonical raw BEAM byte stream.
     pub fn try_new(
         source: BeamSourceIdentity,
         dimensions: ArtifactDimensions,

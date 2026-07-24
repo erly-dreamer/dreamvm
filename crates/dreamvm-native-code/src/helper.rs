@@ -326,6 +326,12 @@ impl RuntimeHelperBinding {
 }
 
 /// Reject an incompatible dense helper table before generated code can use it.
+///
+/// # Errors
+///
+/// Returns [`HelperTableError`] when the catalog version is too old, the table
+/// is shorter than the required entry count, an entry's ordinal or signature
+/// is wrong, or a required entry has a null implementation address.
 pub fn validate_runtime_helper_table(
     provided_version: AbiVersion,
     entries: &[RuntimeHelperBinding],
