@@ -31,20 +31,47 @@ pub trait LiveView: Sized + Send + Sync + 'static {
     /// gen_server default for unknown info messages.
     type Info: Decode;
 
+    /// The compiled template for this view. [`heex!`](crate::heex!) is the
+    /// usual source.
     fn template() -> &'static Template<Self::Assigns>;
 
+    /// First callback: produce the initial assigns. `params` and `session`
+    /// wrap the route's live params and session maps. Use `ctx` to arm
+    /// server-push timers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ViewError`] when mount fails; the adapter raises it as a
+    /// BEAM exception, crashing the channel process exactly as a raising
+    /// Elixir callback would.
     fn mount(
         params: Params,
         session: Session,
         ctx: &mut ViewCtx<'_>,
     ) -> Result<Self::Assigns, ViewError>;
 
+    /// Handle one client event (`phx-click`, forms). Mutate `assigns` in
+    /// place and return whether to reply to the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ViewError`] when the callback fails; the adapter raises it
+    /// as a BEAM exception.
     fn handle_event(
         event: Self::Event,
         assigns: &mut Self::Assigns,
         ctx: &mut ViewCtx<'_>,
     ) -> Result<EventOutcome, ViewError>;
 
+    /// Handle one process message (server push: timer ticks, PubSub
+    /// payloads). The default drops the message; override to react. A message
+    /// that fails to decode into `Info` is dropped before this runs, mirroring
+    /// the typed gen_server default for unknown info messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ViewError`] when the callback fails; the adapter raises it
+    /// as a BEAM exception.
     fn handle_info(
         info: Self::Info,
         assigns: &mut Self::Assigns,
@@ -64,12 +91,22 @@ pub struct Params(pub OwnedTerm);
 pub struct Session(pub OwnedTerm);
 
 impl Params {
+    /// Decode the params map into a typed value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the term codec error when the params do not decode as `T`.
     pub fn decode<T: Decode>(&self) -> Result<T, ConvError> {
         self.0.decode()
     }
 }
 
 impl Session {
+    /// Decode the session map into a typed value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the term codec error when the session does not decode as `T`.
     pub fn decode<T: Decode>(&self) -> Result<T, ConvError> {
         self.0.decode()
     }
@@ -78,13 +115,16 @@ impl Session {
 /// `handle_event`'s status: `{:noreply, socket}` or `{:reply, map, socket}`
 /// after the adapter re-attaches the socket.
 pub enum EventOutcome {
+    /// `{:noreply, socket}`: send no reply to the client event.
     NoReply,
+    /// `{:reply, map, socket}`: reply with the encoded value. It must encode
+    /// to a map, which `phoenix_live_view` validates.
     Reply(OwnedTerm),
 }
 
 impl EventOutcome {
-    /// Reply to the client event. The value must encode to a map
-    /// (phoenix_live_view 1.1.30 validates `{:reply, %{}, socket}`).
+    /// Reply to the client event. The value must encode to a map, which
+    /// `phoenix_live_view` validates for `{:reply, %{}, socket}`.
     pub fn reply<T: Encode>(value: &T) -> Self {
         EventOutcome::Reply(OwnedTerm::encode(value))
     }
@@ -97,13 +137,20 @@ pub struct ViewCtx<'a> {
 }
 
 impl<'a> ViewCtx<'a> {
+    /// Wrap a non-suspending environment. The adapter constructs this per
+    /// callback; application code receives it as a parameter.
     pub fn new(env: &'a mut dyn EnvOps) -> Self {
         Self { env }
     }
 
-    /// Send `msg` to this view's channel process after `delay`; it arrives
-    /// as `Self::Info`. This is the v0.8 server-push primitive (periodic
-    /// ticks re-arm from `handle_info`).
+    /// Send `msg` to this view's channel process after `delay`; it arrives as
+    /// a `Self::Info` message and is dispatched through `handle_info`.
+    /// Periodic ticks re-arm the timer from `handle_info`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ViewError`] when the underlying environment rejects the
+    /// scheduled send.
     pub fn send_after<T: Encode>(&mut self, delay: Duration, msg: &T) -> Result<(), ViewError> {
         let dest = dreamvm_native::bif::encode_return(self.env.self_pid());
         let msg = dreamvm_native::bif::encode_return(OwnedTerm::encode(msg));
@@ -114,6 +161,11 @@ impl<'a> ViewCtx<'a> {
     }
 
     /// Send `msg` to this view's channel process now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ViewError`] when the underlying environment rejects the
+    /// send.
     pub fn send_self<T: Encode>(&mut self, msg: &T) -> Result<(), ViewError> {
         let dest = dreamvm_native::bif::encode_return(self.env.self_pid());
         let msg = dreamvm_native::bif::encode_return(OwnedTerm::encode(msg));
@@ -133,16 +185,22 @@ impl<'a> ViewCtx<'a> {
 /// would.
 #[derive(Debug)]
 pub enum ViewError {
+    /// The client sent an event name that no variant of the view's `Event`
+    /// enum matches.
     UnknownEvent(String),
+    /// A term failed to decode into its typed Rust value.
     Decode(ConvError),
+    /// An ad-hoc failure raised by a view callback.
     Custom(String),
 }
 
 impl ViewError {
+    /// Build an [`UnknownEvent`](Self::UnknownEvent) error for `name`.
     pub fn unknown_event(name: &str) -> Self {
         ViewError::UnknownEvent(name.to_owned())
     }
 
+    /// Build a [`Custom`](Self::Custom) error from an arbitrary message.
     pub fn custom(message: impl Into<String>) -> Self {
         ViewError::Custom(message.into())
     }

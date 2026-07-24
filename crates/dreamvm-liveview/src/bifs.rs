@@ -1,11 +1,9 @@
 //! The `dreamvm_liveview` dispatch module: the Erlang-visible functions the
-//! DREAM-shipped adapter calls (native module export, layer 1 —
-//! `docs/design/native-module-export.md`).
+//! DREAM-shipped adapter calls.
 //!
 //! Every function is a synchronous BIF running on the channel process's
-//! scheduler slot. Term shapes are pinned by the adapter
-//! (`sources/dreamvm_liveview_adapter.erl`) and by the verified wire
-//! contract in `docs/design/rust-liveview.md`.
+//! scheduler slot. Term shapes are pinned by the adapter module and the
+//! verified `phoenix_live_view` wire contract.
 
 use dreamvm_native::bif::{Exception, Term, bif};
 use dreamvm_native::codec::{Bytes, OwnedTerm};
@@ -69,7 +67,7 @@ fn mount(
 }
 
 /// `dreamvm_liveview:render_dynamics(ViewKey, Assigns, TrackChanges)` ->
-/// `[nil | binary()]` — the `Rendered.dynamic` fun's return value, with
+/// `[nil | binary()]`, the `Rendered.dynamic` fun's return value, with
 /// `nil` marking unchanged slots when `TrackChanges` is `true`.
 /// stability: experimental
 #[bif(

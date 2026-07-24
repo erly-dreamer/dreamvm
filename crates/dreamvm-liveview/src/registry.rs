@@ -17,10 +17,21 @@ use crate::view::{EventOutcome, LiveView, Params, Session, ViewCtx, ViewError, t
 /// Erased render-dynamics entry: assigns term + track_changes.
 pub type RenderDynamicsFn = fn(&Term, bool) -> Result<Dynamics, ViewError>;
 
+/// The term-in/term-out dispatch table for one registered view. It erases the
+/// concrete [`LiveView`] implementation so the registry can hold every view
+/// behind one type; the shims at the bottom of this file build the entries
+/// through [`ViewRegistration::of`].
 pub struct ViewVtable {
+    /// `template/1`: the static segments, fingerprint, and root bit.
     pub template: fn() -> (&'static [&'static str], i64, bool),
+    /// `mount/3`: decode params and session, run [`LiveView::mount`], return
+    /// the initial assigns as a term.
     pub mount: fn(&mut dyn EnvOps, &Term, &Term) -> Result<OwnedTerm, ViewError>,
+    /// `render_dynamics/3`: decode assigns and `__changed__`, evaluate the
+    /// template's dynamic slots.
     pub render_dynamics: RenderDynamicsFn,
+    /// `handle_event/4`: decode the event, run the callback, return the
+    /// optional reply map and the changed assigns.
     #[allow(clippy::type_complexity)]
     pub handle_event: fn(
         &mut dyn EnvOps,
@@ -28,17 +39,24 @@ pub struct ViewVtable {
         &Term,
         &Term,
     ) -> Result<(Option<OwnedTerm>, OwnedTerm), ViewError>,
+    /// `handle_info/3`: decode the message, run the callback, return the
+    /// changed assigns.
     pub handle_info: fn(&mut dyn EnvOps, &Term, &Term) -> Result<OwnedTerm, ViewError>,
 }
 
+/// One registered view: its registry key and its erased dispatch table.
 pub struct ViewRegistration {
+    /// The [`LiveView::NAME`] this view is registered under.
     pub name: &'static str,
+    /// The erased callback dispatch table.
     pub vtable: ViewVtable,
 }
 
 inventory::collect!(ViewRegistration);
 
 impl ViewRegistration {
+    /// Build the registration for a concrete `LiveView` impl, erasing its
+    /// types behind the vtable shims.
     pub const fn of<V: LiveView>() -> Self {
         Self {
             name: V::NAME,

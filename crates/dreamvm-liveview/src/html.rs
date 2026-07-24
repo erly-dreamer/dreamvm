@@ -10,6 +10,9 @@ use std::fmt::Write;
 /// Implementations must escape their own output (the provided
 /// [`escape_into`] covers text). [`Raw`] is the explicit opt-out.
 pub trait ToHtml {
+    /// Append this value's HTML rendering to `out`. Implementations are
+    /// responsible for escaping their own output (the provided
+    /// [`escape_into`] covers text); [`Raw`] is the explicit opt-out.
     fn to_html(&self, out: &mut String);
 }
 

@@ -1,27 +1,36 @@
 //! The compiled template: `Phoenix.LiveView.Rendered`'s static/dynamic split
 //! computed at Rust build time by `heex!`.
 //!
-//! Contract (verified against phoenix_live_view 1.1.30, see
-//! `docs/design/rust-liveview.md`): `statics.len() == slots.len() + 1`;
-//! the dynamics list answers `dynamic.(track_changes?)` — `None` (BEAM `nil`)
-//! marks an unchanged slot and is only valid when tracking is on.
+//! Contract (verified against `phoenix_live_view` 1.1.30):
+//! `statics.len() == slots.len() + 1`; the dynamics list answers
+//! `dynamic.(track_changes?)`, and `None` (BEAM `nil`) marks an unchanged
+//! slot that is only valid when tracking is on.
 
 /// The dynamics list one render produces — `Rendered.dynamic.(track?)`'s
 /// return value. `None` encodes as BEAM `nil` (unchanged slot).
 pub type Dynamics = Vec<Option<String>>;
 
-/// One dynamic slot: a render function over the typed assigns and the assign
-/// fields whose change forces a re-render of this slot.
+/// One dynamic slot: a render function over the typed assigns plus the assign
+/// fields whose change forces this slot to re-render.
 pub struct Slot<A: 'static> {
+    /// Renders this slot's content for one set of assigns.
     pub render: fn(&A) -> String,
+    /// The assign field names this slot reads. When change tracking is on and
+    /// none of these appear in [`Changed`], the slot yields `None`.
     pub deps: &'static [&'static str],
 }
 
 /// A compiled template for assigns type `A`.
 pub struct Template<A: 'static> {
+    /// The `N + 1` literal segments interleaved around the `N` slots.
     pub statics: &'static [&'static str],
+    /// The `N` dynamic slots, in interleave order.
     pub slots: &'static [Slot<A>],
+    /// A stable equality token over the static structure. `Phoenix.LiveView.Diff`
+    /// compares it to decide a change-tracked re-render versus a full render.
     pub fingerprint: i64,
+    /// Whether the template has a single static root tag, the
+    /// `Phoenix.LiveView.Rendered.root` bit.
     pub root: bool,
 }
 
@@ -29,11 +38,16 @@ pub struct Template<A: 'static> {
 /// the last render. `AllChanged` mirrors `__changed__: nil` ("always
 /// render") and the fingerprint-mismatch full render.
 pub enum Changed {
+    /// Render every slot: first render, fingerprint mismatch, or a `nil`
+    /// changed map.
     AllChanged,
+    /// Render only slots that read one of these assign names.
     Keys(Vec<String>),
 }
 
 impl Changed {
+    /// Whether `key` is among the changed names (always `true` for
+    /// [`AllChanged`](Self::AllChanged)).
     pub fn contains(&self, key: &str) -> bool {
         match self {
             Changed::AllChanged => true,
@@ -48,8 +62,7 @@ impl<A> Template<A> {
     /// With `track_changes` off (first render, fingerprint mismatch), every
     /// slot renders. With it on, a slot whose dependency set has no member
     /// in `changed` yields `None`, exactly as an Elixir HEEx template's
-    /// compiled dynamic returns `nil` for untouched assigns
-    /// (engine.ex:206-219).
+    /// compiled dynamic returns `nil` for untouched assigns.
     pub fn render_dynamics(&self, assigns: &A, changed: &Changed, track_changes: bool) -> Dynamics {
         self.slots
             .iter()

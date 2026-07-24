@@ -27,10 +27,23 @@ pub type Payload = HashMap<String, OwnedTerm>;
 /// payload. An unknown event name is a loud error (events come from this
 /// view's own template).
 pub trait LiveEvent: Sized {
+    /// Decode one event: return the variant matching `name`, with its fields
+    /// decoded from `payload`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewError::UnknownEvent`] when `name` is not a variant of
+    /// this enum, and a decode error when a named field is missing from
+    /// `payload` or fails to decode.
     fn decode_event(name: &str, payload: &Payload) -> Result<Self, ViewError>;
 }
 
 /// Decode one payload field by key. Used by `#[derive(LiveEvent)]`.
+///
+/// # Errors
+///
+/// Returns a custom `ViewError` when `key` is absent from the payload, and a
+/// decode error when the value fails to decode as `T`.
 pub fn decode_payload_field<T: Decode>(payload: &Payload, key: &str) -> Result<T, ViewError> {
     let value = payload
         .get(key)
