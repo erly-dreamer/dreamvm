@@ -1,4 +1,4 @@
-//! `crypto:hash_equals/2` -- constant-time binary comparison.
+//! `crypto:hash_equals/2`: constant-time binary comparison.
 //!
 //! ## OTP semantics
 //!
@@ -12,21 +12,17 @@
 //! Compares two equal-length binaries in time independent of where (or
 //! whether) they first differ, so a caller cannot use response timing to
 //! recover a secret one byte at a time. The canonical use is verifying a
-//! MAC / token / signature against a user-supplied value:
+//! MAC, token, or signature against a user-supplied value:
 //! `Plug.Crypto.MessageVerifier` and `Phoenix.Token` call this to compare the
 //! recomputed HMAC against the one in the token.
 //!
-//! OTP source: `lib/crypto/src/crypto.erl:4456` (`hash_equals/2` ->
-//! `hash_equals_nif/2`). C NIF: `lib/crypto/c_src/hash_equals.c:hash_equals_nif`,
-//! backed by OpenSSL's `CRYPTO_memcmp`.
-//!
 //! ## OTP behaviour, exactly
 //!
-//! The NIF (`hash_equals.c`):
+//! The NIF:
 //!
-//! 1. `enif_inspect_binary` on each argument -- a non-`binary()` argument
+//! 1. `enif_inspect_binary` on each argument; a non-`binary()` argument
 //!    (atom, list/iolist, integer, tuple, ...) fails the inspect and jumps to
-//!    `bad_arg` -> `enif_make_badarg`. Note this is `binary()`, **not**
+//!    `bad_arg` into `enif_make_badarg`. Note this is `binary()`, **not**
 //!    `iodata()`: `[1,2,3]` raises `badarg`, it is not flattened.
 //! 2. `s1.size != s2.size` -> `goto err` -> `enif_make_badarg`. A size
 //!    mismatch raises `error:badarg`; it does **not** return `false`. (This is

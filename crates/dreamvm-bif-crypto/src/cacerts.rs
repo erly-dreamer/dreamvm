@@ -1,27 +1,26 @@
-//! `public_key:cacerts_get/0`, `cacerts_load/0,1`, and `cacerts_clear/0` --
+//! `public_key:cacerts_get/0`, `cacerts_load/0,1`, and `cacerts_clear/0`:
 //! the OS trust-store surface that `ssl`'s `{cacerts, public_key:cacerts_get()}`
 //! (and the OTP-25 `verify_peer` defaults) depend on.
 //!
 //! ## What this implements
 //!
-//! - `public_key:cacerts_get/0 -> [#cert{}]` -- the OS CA bundle as a list of
+//! - `public_key:cacerts_get/0 -> [#cert{}]`: the OS CA bundle as a list of
 //!   `combined_cert()` records (`{cert, Der, OtpCert}`). Loads lazily on first
 //!   call and caches the raw DER bytes for the current VM. The record list is
 //!   rebuilt for each call so cached state never retains a process-heap term.
-//! - `public_key:cacerts_load/0 -> ok | {error, Reason}` -- (re)load from the
+//! - `public_key:cacerts_load/0 -> ok | {error, Reason}`: (re)load from the
 //!   platform default paths and refresh the cache.
-//! - `public_key:cacerts_load/1 -> ok | {error, Reason}` -- (re)load from an
+//! - `public_key:cacerts_load/1 -> ok | {error, Reason}`: (re)load from an
 //!   explicit file or directory path.
-//! - `public_key:cacerts_clear/0 -> boolean()` -- drop the cache; `true` if a
+//! - `public_key:cacerts_clear/0 -> boolean()`: drop the cache; `true` if a
 //!   cache was present, `false` otherwise.
 //!
 //! ## OTP reference
 //!
-//! `lib/public_key/src/pubkey_os_cacerts.erl` (`get/0`, `load/0`, `load/1`,
-//! `clear/0`, `decode_result/1`, `load_from_files/1`, `linux_paths/0`) and
-//! `lib/public_key/src/public_key.erl` (`cacerts_get/0` -> `pubkey_os_cacerts:get/0`,
-//! `cacerts_load/0,1`, `cacerts_clear/0`). Each `#cert{}` is
-//! `{cert, Der, public_key:pkix_decode_cert(Der, otp)}` -- the `der` field is
+//! `pubkey_os_cacerts` (`get/0`, `load/0`, `load/1`, `clear/0`,
+//! `decode_result/1`, `load_from_files/1`, `linux_paths/0`) and `public_key`
+//! (`cacerts_get/0`, `cacerts_load/0,1`, `cacerts_clear/0`). Each `#cert{}` is
+//! `{cert, Der, public_key:pkix_decode_cert(Der, otp)}`: the `der` field is
 //! the raw DER binary and the `otp` field is the `'OTPCertificate'` record,
 //! probed against OTP 29.0.1 (`tuple_size(Cert) == 3`, tag `cert`;
 //! `element(1, OtpCert) == 'OTPCertificate'`, arity 4).
@@ -37,7 +36,7 @@
 //! - `/etc/ssl/cert.pem` (Alpine Linux)
 //!
 //! Non-Linux OS trust stores (Windows cert store, macOS keychain export) are an
-//! `{error, {enotsup, _}}` from `cacerts_load/0` -- promote per consumer.
+//! `{error, {enotsup, _}}` from `cacerts_load/0`; promote per consumer.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -692,7 +692,10 @@ pub struct BifTable {
 impl BifTable {
     /// Build the dispatch table from [`BIF_REGISTRY`].
     ///
-    /// Panics in debug builds if the same MFA appears twice.
+    /// # Panics
+    ///
+    /// Panics in debug builds if the same module/function/arity appears twice in
+    /// the registry.
     pub fn new() -> Self {
         let mut by_mfa = HashMap::with_capacity(BIF_REGISTRY.len());
         for (idx, entry) in BIF_REGISTRY.iter().enumerate() {
@@ -726,6 +729,10 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` was not produced by this table (index out of range).
     pub fn dispatch(
         &self,
         bif: BifRef,

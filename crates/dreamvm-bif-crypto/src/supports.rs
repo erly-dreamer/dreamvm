@@ -1,16 +1,12 @@
-//! `crypto:supports/0` and `crypto:supports/1` -- algorithm discovery.
+//! `crypto:supports/0` and `crypto:supports/1`: algorithm discovery.
 //!
 //! ## What this advertises
 //!
-//! OTP source: `lib/crypto/src/crypto.erl:843` (`supports/0`) and `:889`
-//! (`supports/1`).  Each category returns a list of atoms naming the
-//! algorithms compiled into the crypto NIF.  Callers use it as a
-//! discovery surface (the canonical consumer is
-//! `tls_record:sufficient_crypto_support/1` at
-//! `lib/ssl/src/tls_record.erl:381`).
+//! Each category returns a list of atoms naming the algorithms compiled into the
+//! crypto NIF. Callers use it as a discovery surface (the canonical consumer is
+//! `tls_record:sufficient_crypto_support/1`).
 //!
-//! For TLS 1.3 specifically, `sufficient_crypto_support('tlsv1.3')`
-//! (`tls_record.erl:417`) gates on:
+//! For TLS 1.3 specifically, `sufficient_crypto_support('tlsv1.3')` gates on:
 //!
 //! - `ciphers`     contains `aes_gcm`
 //! - `public_keys` contains `ecdh`, `rsa`, `ecdsa`, `eddsa`
@@ -19,11 +15,11 @@
 //! - `rsa_opts`    contains `rsa_pkcs1_padding`, `rsa_pkcs1_pss_padding`
 //!
 //! DREAM's `dreamvm-bif-ssl` intercepts `ssl:listen/2` natively, so the
-//! TLS handshake itself does not consume `crypto:*` -- the rustls backend
-//! drives the cipher math.  But `ssl:versions/0` calls into OTP code that
+//! TLS handshake itself does not consume `crypto:*`; the rustls backend
+//! drives the cipher math. But `ssl:versions/0` calls into OTP code that
 //! probes `crypto:supports/*` to figure out which versions are available,
 //! and Bandit / Phoenix invoke `ssl:versions/0` during HTTPS endpoint
-//! setup.  Without a credible `crypto:supports/*` advertisement,
+//! setup. Without a credible `crypto:supports/*` advertisement,
 //! `ssl:versions/0` reports an empty `available` list and the endpoint
 //! refuses to bind HTTPS.
 //!

@@ -1,4 +1,4 @@
-//! `crypto:hash_init/1`, `crypto:hash_update/2`, `crypto:hash_final/1` --
+//! `crypto:hash_init/1`, `crypto:hash_update/2`, and `crypto:hash_final/1`:
 //! streaming hash via `Repr::Resource`.
 //!
 //! ## OTP semantics
@@ -10,11 +10,6 @@
 //! Digest = crypto:hash_final(State2).
 //! %% Digest == crypto:hash(sha256, <<"hello world">>)
 //! ```
-//!
-//! OTP source: `lib/crypto/src/crypto.erl:hash_init/1`, `hash_update/2`,
-//!             `hash_final/1`.
-//! C NIF:      `lib/crypto/c_src/hash.c:hash_init_nif`, `hash_update_nif`,
-//!             `hash_final_nif`.
 //!
 //! ## BEAM semantics for state terms
 //!
@@ -33,10 +28,10 @@
 //! ## Typed downcast from ResourceRef
 //!
 //! `ResourceRef` holds `Arc<dyn ErasedResource>`. Typed downcast uses
-//! `ErasedResource::as_any` (added in A2) which returns `&dyn Any`,
+//! `ErasedResource::as_any` which returns `&dyn Any`,
 //! enabling `Any::downcast_ref::<HashStateResource>()`.
 //!
-//! OTP analog: `enif_get_resource` in `erl_nif.c` -- typed downcast from
+//! The OTP analog is `enif_get_resource`, the typed downcast from
 //! an opaque NIF resource term to the concrete resource type.
 //!
 //! ## Supported algorithms
@@ -103,9 +98,8 @@ impl RingSha1Ctx {
 ///
 /// An enum avoids the need for unsafe transmute when re-boxing a cloned
 /// `Box<dyn DynDigest>` back to `Box<dyn DynDigest + Send + Sync>`. This is
-/// the 17-variant fixed-length algorithm set (14 from v0.4 + blake2b/blake2s
-/// added in v0.6 + md4). Every variant must also be reachable from
-/// `crypto:hash_init/1` and advertised by `crypto:supports(hashs)` -- a
+/// the full fixed-length algorithm set. Every variant must also be reachable
+/// from `crypto:hash_init/1` and advertised by `crypto:supports(hashs)`: a
 /// digest in the one-shot set that the streaming path cannot start is an
 /// observable OTP divergence (OTP's `hash_init` accepts every
 /// `hash_algorithm()`, including `md4`).

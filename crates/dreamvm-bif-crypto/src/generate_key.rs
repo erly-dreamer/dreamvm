@@ -1,4 +1,4 @@
-//! `crypto:generate_key/{2,3}` -- public/private key pair generation.
+//! `crypto:generate_key/{2,3}`: public/private key pair generation.
 //!
 //! ## OTP semantics
 //!
@@ -61,10 +61,10 @@
 //!
 //! Returns `{y_bin, x_bin}` where both are big-endian binaries.
 //!
-//! **Documented divergence -- DH `generate_key/3` with an explicit private key.**
+//! **Documented divergence: DH `generate_key/3` with an explicit private key.**
 //! OTP 29 links OpenSSL 3.0, and OpenSSL 3.0's `EVP_PKEY_keygen` *ignores* a
 //! caller-supplied DH private key: `crypto:generate_key(dh, [P,G], PrivKey)`
-//! generates a fresh random scalar every call (verified live -- two calls return
+//! generates a fresh random scalar every call (verified live; two calls return
 //! distinct keypairs and the returned private key is not the supplied value).
 //! DREAM instead *honours* the supplied private key and re-derives
 //! deterministically (`y = G^PrivKey mod P`). The divergence only affects the
@@ -99,10 +99,10 @@
 //! The 3-arity form accepts an existing 32-byte seed and re-derives the
 //! public key from it.
 //!
-//! `ed448` raises `error:notsup` in the DEFAULT build; ring 0.17 does not expose
+//! `ed448` raises `error:notsup` in the default build; ring 0.17 does not expose
 //! Ed448 (OpenSSL EVP_PKEY_ED448 path). The decline matches OTP behaviour on an
-//! OpenSSL build without Ed448 support. With the `c-openssl` feature (ADR 0026)
-//! Ed448 is backed by OpenSSL and generates a fresh 57-byte keypair.
+//! OpenSSL build without Ed448 support. With the `c-openssl` feature Ed448 is
+//! backed by OpenSSL and generates a fresh 57-byte keypair.
 //!
 //! OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
 //!             `lib/crypto/src/crypto.erl:generate_key/2,3` (eddsa arm).

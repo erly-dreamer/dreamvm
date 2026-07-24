@@ -1,4 +1,4 @@
-//! `crypto:hash/2` and `crypto:hash_xof/3` -- one-shot hash over a binary.
+//! `crypto:hash/2` and `crypto:hash_xof/3`: one-shot hash over a binary.
 //!
 //! ## OTP semantics
 //!
@@ -9,12 +9,10 @@
 //! ```
 //!
 //! OTP raises `error:notsup` for unsupported algorithms (not `badarg`).
-//! Source: `lib/crypto/src/crypto.erl:hash/2` calls `hash_nif/3`;
-//!         `lib/crypto/c_src/hash.c:engine_hash_nif`.
-//! XOF source: `lib/crypto/src/crypto.erl:hash_xof/3` calls `hash_xof_nif/4`;
-//!             `lib/crypto/c_src/hash.c:hash_xof_nif`.
+//! The Erlang wrapper `hash/2` calls the `hash_nif/3` native leaf; `hash_xof/3`
+//! calls `hash_xof_nif/4`.
 //!
-//! SHAKE128/256 are "extendable output functions" (XOFs) -- they do not have a
+//! SHAKE128/256 are "extendable output functions" (XOFs): they do not have a
 //! fixed output length. In OTP they are accessible via `crypto:hash_xof/3`, not
 //! `crypto:hash/2`. DREAM mirrors this distinction.
 //!
@@ -22,7 +20,7 @@
 //!
 //! | OTP atom       | Backend      | Notes                                      |
 //! |----------------|--------------|--------------------------------------------|
-//! | `sha`          | `ring`       | SHA-1; the only OTP atom (crypto.erl:704)  |
+//! | `sha`          | `ring`       | SHA-1; the only OTP atom                   |
 //! | `sha224`       | `sha2`       | SHA-2 family; ring exposes 256/512 only    |
 //! | `sha256`       | `ring`       | SHA-2 family                               |
 //! | `sha384`       | `sha2`       | SHA-2 family                               |
@@ -30,25 +28,20 @@
 //! | `sha512_224`   | `sha2`       | SHA-512/224 truncation; OTP 24+            |
 //! | `sha512_256`   | `sha2`       | SHA-512/256 truncation; OTP 24+            |
 //! | `sha3_224`     | `sha3`       | NIST FIPS 202                              |
-//! | `sha3_256`     | `sha3`       | NIST FIPS 202 (was tiny-keccak at v0.3)    |
+//! | `sha3_256`     | `sha3`       | NIST FIPS 202                              |
 //! | `sha3_384`     | `sha3`       | NIST FIPS 202                              |
-//! | `sha3_512`     | `sha3`       | NIST FIPS 202 (was tiny-keccak at v0.3)    |
-//! | `ripemd160`    | `ripemd`     | OTP: lib/crypto/c_src/hash.c EVP_ripemd160 |
+//! | `sha3_512`     | `sha3`       | NIST FIPS 202                              |
+//! | `ripemd160`    | `ripemd`     | RIPEMD-160                                 |
 //! | `sm3`          | `sm3`        | GM/T 0004-2012; OTP 25+                    |
-//! | `md5`          | `md-5`       | OTP: EVP_md5 (legacy; still TLS-required)  |
-//! | `md4`          | `md4`        | OTP: EVP_md4 (deprecated OTP 24+; RFC 1320)|
+//! | `md5`          | `md-5`       | MD5 (legacy; still TLS-required)           |
+//! | `md4`          | `md4`        | MD4 (deprecated OTP 24+; RFC 1320)         |
 //! | `shake128`     | `sha3`       | XOF; hash/2 gives 16-byte default; hash_xof/3 for custom length |
 //! | `shake256`     | `sha3`       | XOF; hash/2 gives 32-byte default; hash_xof/3 for custom length |
 //!
-//! OTP citations:
-//!   sha/sha256/sha512: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
-//!   sha224/sha384/sha512_224/sha512_256: same file, EVP_sha224/EVP_sha384/
-//!     EVP_sha512_224/EVP_sha512_256 paths. OTP 24+.
-//!   sha3_*: OTP 26+, EVP_sha3_224/256/384/512.
-//!   shake128/shake256: OTP 26+, `hash_xof_nif`, variable-length XOF output.
-//!   ripemd160: EVP_ripemd160 path.
-//!   sm3: EVP_sm3 path; added OTP 25 (commit tagged OTP-25.0).
-//!   md5: EVP_md5 (legacy; still required by TLS/HTTP).
+//! The `sha`/`sha256`/`sha512` atoms, `sha224`/`sha384`/`sha512_224`/
+//! `sha512_256` truncations, `sha3_*` and the SHAKE XOFs, `ripemd160`,
+//! `sm3` (OTP 25+), `md5`, and `md4` are all backed by the listed RustCrypto
+//! crate or `ring`.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;

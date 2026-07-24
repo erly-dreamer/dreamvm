@@ -1,4 +1,4 @@
-//! `crypto:pbkdf2_hmac/5` -- PBKDF2 password-based key derivation with HMAC.
+//! `crypto:pbkdf2_hmac/5`: PBKDF2 password-based key derivation with HMAC.
 //!
 //! ## OTP semantics
 //!
@@ -8,58 +8,52 @@
 //!
 //! Derives a `Length`-byte key from `Password` using `Salt`, running
 //! `Iterations` rounds of HMAC-`HashAlgo` per output block (PKCS#5 v2.1 /
-//! RFC 8018 §5.2).
+//! RFC 8018 section 5.2).
 //!
-//! Phoenix.Token uses `Plug.Crypto.KeyGenerator.generate/6` -> this BIF to
+//! Phoenix.Token uses `Plug.Crypto.KeyGenerator.generate/6` and then this BIF to
 //! derive the per-endpoint signing key from the configured secret key base.
 //! Without it the LiveView static-render path crashes when it tries to
 //! sign the mount token.
 //!
-//! OTP source: `lib/crypto/src/crypto.erl:pbkdf2_hmac/5`. C NIF:
-//! `lib/crypto/c_src/pbkdf2.c`, backed by OpenSSL's
-//! `PKCS5_PBKDF2_HMAC`. Bytes are algorithm-defined (RFC 8018) and
-//! identical between OpenSSL and RustCrypto for the supported digests.
+//! Bytes are algorithm-defined (RFC 8018) and identical between OpenSSL and
+//! RustCrypto for the supported digests.
 //!
 //! ## Algorithm summary
 //!
 //! DK = T_1 || T_2 || ... || T_l where each block T_i = F(P, S, c, i):
 //!
 //! - F(P, S, c, i) = U_1 XOR U_2 XOR ... XOR U_c
-//! - U_1 = HMAC(P, S || INT(i))    -- INT is 32-bit big-endian
-//! - U_j = HMAC(P, U_{j-1})        -- j = 2..c
+//! - U_1 = HMAC(P, S || INT(i))    (INT is 32-bit big-endian)
+//! - U_j = HMAC(P, U_{j-1})        (j = 2..c)
 //!
 //! Truncated to `Length` bytes.
 //!
-//! ## Digest eligibility (OTP-29 contract, root-caused against
-//! `c_src/pbkdf2_hmac.c` + `c_src/digest.c`)
+//! ## Digest eligibility (OTP-29 contract)
 //!
 //! OTP's `pbkdf2_hmac` NIF gates the digest on the `PBKDF2_ELIGIBLE_DIGEST`
-//! flag (`digest.h:42`), which `digest.c` sets on EXACTLY the SHA-1 + SHA-2
-//! family: `sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256`.
-//! Every other digest -- `sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`,
-//! `blake2b`, `blake2s`, the SHAKE XOFs -- raises `error:badarg` ("Not
-//! eligible digest type", `pbkdf2_hmac.c:40`). Note the `sha1` *alias* is also
-//! rejected: OTP's C digest decoder (`get_digest_type`) only registers the
-//! atom `sha`, so `sha1` raises `error:badarg` "Bad digest type"
-//! (`pbkdf2_hmac.c:36`). DREAM honoured a broader set (and the `sha1` alias),
-//! producing a derived key where OTP raised badarg -- a claimed-but-wrong KDF,
-//! the prime BEAM-compat defect. Now restricted to OTP's eligible set, probed
+//! flag, which is set on exactly the SHA-1 + SHA-2 family:
+//! `sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256`.
+//! Every other digest (`sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`,
+//! `blake2b`, `blake2s`, the SHAKE XOFs) raises `error:badarg` ("Not
+//! eligible digest type"). The `sha1` alias is also rejected: OTP's C digest
+//! decoder only registers the atom `sha`, so `sha1` raises `error:badarg`
+//! "Bad digest type". DREAM is restricted to OTP's eligible set, probed
 //! live against OTP 29.0.1.
 //!
-//! ## Pass / Salt are binaries, not iodata
+//! ## Pass and Salt are binaries, not iodata
 //!
 //! Unlike `crypto:mac/4` (whose Erlang wrapper `iolist_to_binary`s the key),
 //! the `crypto:pbkdf2_hmac/5` Erlang wrapper passes `Pass` and `Salt` straight
-//! to the NIF (`crypto.erl:1021`), which `enif_inspect_binary`s them. So a
-//! non-`binary()` Pass/Salt (charlist / iolist) raises `error:badarg` ("Not
-//! binary", `pbkdf2_hmac.c:43,46`). An empty binary is accepted.
+//! to the NIF, which `enif_inspect_binary`s them. So a
+//! non-`binary()` Pass/Salt (charlist or iolist) raises `error:badarg` ("Not
+//! binary"). An empty binary is accepted.
 //!
 //! ## Raises
 //!
-//! - `error:badarg` for a non-eligible / unknown `HashAlgo` (incl. `sha1`),
+//! - `error:badarg` for a non-eligible or unknown `HashAlgo` (including `sha1`),
 //!   a non-`binary()` `Password` or `Salt`, non-positive `Iterations`, or
-//!   zero/negative `Length`. (OTP uses `error:badarg` throughout -- there is
-//!   no `notsup` path in `pbkdf2_hmac`.)
+//!   zero/negative `Length`. OTP uses `error:badarg` throughout; there is
+//!   no `notsup` path in `pbkdf2_hmac`.
 
 use hmac::{Hmac, Mac as HmacTrait};
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};

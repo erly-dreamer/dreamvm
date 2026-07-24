@@ -1,9 +1,9 @@
 //! Secure Remote Password key generation and agreement.
 //!
 //! OTP implements the public orchestration in `crypto.erl` and the modular
-//! arithmetic in `lib/crypto/c_src/srp.c`. DREAM follows that split: this
-//! module owns SRP-3/6/6a parameter derivation and public term shapes, while
-//! the optional OpenSSL backend owns the constant-time BIGNUM operations.
+//! arithmetic in its SRP NIF. DREAM follows that split: this module owns
+//! SRP-3/6/6a parameter derivation and public term shapes, while the optional
+//! OpenSSL backend owns the constant-time BIGNUM operations.
 
 #[cfg(not(feature = "c-openssl"))]
 use crate::hash::atom_notsup;

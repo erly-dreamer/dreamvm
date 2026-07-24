@@ -1,14 +1,13 @@
-//! OCSP staple validation -- a Rust mirror of OTP's
-//! `public_key:pkix_ocsp_validate/5` (`lib/public_key/src/public_key.erl`) and
-//! its `pubkey_ocsp` engine (`lib/public_key/src/pubkey_ocsp.erl`).
+//! OCSP staple validation, a Rust mirror of OTP's
+//! `public_key:pkix_ocsp_validate/5` and its `pubkey_ocsp` engine.
 //!
 //! The TLS stapling client (`dreamvm-bif-ssl`) hands us the DER bytes the server
 //! stapled in the `status_request` extension, the issuer certificate from the
-//! verified chain, and the end-entity certificate.  We decode the
-//! `OCSPResponse` -> `BasicOCSPResponse` -> `tbsResponseData` / `SingleResponse`
-//! structures (ASN.1 shapes: `lib/public_key/asn1/OCSP-2024-08.asn1`), establish
-//! responder trust, verify the responder signature over `tbsResponseData`, check
-//! response freshness + the optional nonce, and finally read `certStatus`.
+//! verified chain, and the end-entity certificate. We decode the
+//! `OCSPResponse` into `BasicOCSPResponse` into `tbsResponseData` /
+//! `SingleResponse`, establish responder trust, verify the responder signature
+//! over `tbsResponseData`, check response freshness and the optional nonce, and
+//! finally read `certStatus`.
 //!
 //! The verdict maps onto OTP's observable path-validation outcome:
 //!
@@ -23,8 +22,8 @@
 //! `tests/fixtures/ocsp/README.md` and `tests/ocsp_validate.rs`).
 //!
 //! Responder-signature and delegated-responder cert-signature verification reuse
-//! `x509-parser`'s `verify` backend (ring) -- the same primitive the rest of the
-//! crate leans on -- so no new crypto backend is introduced.  Signature
+//! `x509-parser`'s `verify` backend (ring), the same primitive the rest of the
+//! crate leans on, so no new crypto backend is introduced. Signature
 //! algorithms are therefore limited to what ring exposes (RSA PKCS#1 v1.5
 //! SHA-1/256/384/512, RSA-PSS, ECDSA P-256/P-384, Ed25519); an exotic responder
 //! signature algorithm outside that set yields [`OcspVerdict::Undetermined`]
@@ -42,14 +41,14 @@ use crate::pki::{DerErr, DerTlv, der_tlv};
 /// observable outcomes of OTP's `public_key:pkix_ocsp_validate/5`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcspVerdict {
-    /// `certStatus = good` and the response validated -- accept the certificate.
+    /// `certStatus = good` and the response validated; accept the certificate.
     Good,
-    /// `certStatus = revoked` -- OTP's `{bad_cert, {revoked, _}}`
+    /// `certStatus = revoked`, OTP's `{bad_cert, {revoked, _}}`
     /// (`certificate_revoked` alert).
     Revoked,
     /// The revocation status could not be determined (unknown status, bad
     /// responder signature, stale response, nonce mismatch, no matching single
-    /// response, or a malformed / unsupported response) -- OTP's
+    /// response, or a malformed or unsupported response), OTP's
     /// `{bad_cert, {revocation_status_undetermined, _}}` (`bad_certificate` alert).
     Undetermined,
 }
@@ -65,20 +64,23 @@ pub struct OcspOutcome {
     pub reason: &'static str,
 }
 
-/// Validate a present OCSP staple against the issuer + end-entity certificates.
+/// Validate a present OCSP staple against the issuer and end-entity
+/// certificates.
 ///
-/// - `ocsp_der` -- the stapled `OCSPResponse` DER (never empty; presence is
+/// - `ocsp_der`: the stapled `OCSPResponse` DER (never empty; presence is
 ///   enforced upstream by the TLS `StaplingVerifier`).
-/// - `issuer_der` -- DER of the certificate that issued `end_entity_der` (from
+/// - `issuer_der`: DER of the certificate that issued `end_entity_der` (from
 ///   the verified chain).
-/// - `end_entity_der` -- DER of the server's leaf certificate (for CertID match).
-/// - `now_unix_secs` -- current wall-clock time (`producedAt` / `thisUpdate` /
+/// - `end_entity_der`: DER of the server's leaf certificate (for CertID match).
+/// - `now_unix_secs`: current wall-clock time (`producedAt` / `thisUpdate` /
 ///   `nextUpdate` freshness reference).
-/// - `nonce_sent` -- the `id-pkix-ocsp-nonce` value the client requested, if any.
+/// - `nonce_sent`: the `id-pkix-ocsp-nonce` value the client requested, if any.
 ///   DREAM's rustls client does not emit an OCSP nonce, so this is `None` on the
 ///   wired path; the full nonce comparison is exercised by the validator's tests.
 ///
 /// Mirrors OTP's `pkix_ocsp_validate/5` verdict exactly (see module docs).
+/// Every failure path folds into [`OcspVerdict::Undetermined`]; this function
+/// never returns an `Err`.
 pub fn validate_staple(
     ocsp_der: &[u8],
     issuer_der: &[u8],
@@ -108,12 +110,12 @@ pub fn validate_staple(
     }
 }
 
-/// Whether `issuer_candidate_der`'s subject DN equals `subject_der`'s issuer DN
-/// -- i.e. the candidate is a plausible issuer of the subject certificate.
+/// Whether `issuer_candidate_der`'s subject DN equals `subject_der`'s issuer
+/// DN, i.e. the candidate is a plausible issuer of the subject certificate.
 ///
 /// The TLS `StaplingVerifier` uses this to recover the issuer certificate from
 /// the configured trust anchors when the leaf is presented without an
-/// intermediate (leaf signed directly by a root).  Returns `false` if either
+/// intermediate (leaf signed directly by a root). Returns `false` if either
 /// certificate fails to parse.
 pub fn cert_is_issuer_of(issuer_candidate_der: &[u8], subject_der: &[u8]) -> bool {
     let subject = match X509Certificate::from_der(subject_der) {

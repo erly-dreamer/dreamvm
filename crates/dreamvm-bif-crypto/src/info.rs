@@ -1,4 +1,4 @@
-//! `crypto:cipher_info/1` and `crypto:hash_info/1` -- algorithm metadata maps.
+//! `crypto:cipher_info/1` and `crypto:hash_info/1`: algorithm metadata maps.
 //!
 //! Both BIFs return a map with fixed keys describing the algorithm's parameters.
 //! Byte-exact against OTP 29.0.1 (verified with `crypto:cipher_info(aes_128_cbc)`

@@ -1,21 +1,18 @@
 //! Public-key cryptography BIFs:
-//! - `crypto:mod_pow/3` -- bignum modular exponentiation.
-//! - `crypto:public_encrypt/4` -- RSA PKCS1v1.5 / OAEP encryption with public key.
-//! - `crypto:private_decrypt/4` -- RSA PKCS1v1.5 / OAEP decryption with private key.
-//! - `crypto:sign/4` -- RSA and ECDSA signing.
-//! - `crypto:verify/5` -- RSA and ECDSA verification.
+//! - `crypto:mod_pow/3`: bignum modular exponentiation.
+//! - `crypto:public_encrypt/4`: RSA PKCS1v1.5 / OAEP encryption with public key.
+//! - `crypto:private_decrypt/4`: RSA PKCS1v1.5 / OAEP decryption with private key.
+//! - `crypto:sign/4`: RSA and ECDSA signing.
+//! - `crypto:verify/5`: RSA and ECDSA verification.
 //!
 //! ## OTP key format
 //!
-//! RSA public key:  `[E, N]`         -- each element is a `key_integer()`.
-//! RSA private key: `[E, N, D]`      -- 3-element or 8-element CRT form.
-//! ECDSA private:   `[D, Curve]`     -- D as `key_integer()`, Curve as atom.
-//! ECDSA public:    `[Point, Curve]` -- Point as uncompressed SEC1 binary.
+//! RSA public key:  `[E, N]`         (each element is a `key_integer()`).
+//! RSA private key: `[E, N, D]`      (3-element or 8-element CRT form).
+//! ECDSA private:   `[D, Curve]`     (D as `key_integer()`, Curve as atom).
+//! ECDSA public:    `[Point, Curve]` (Point as uncompressed SEC1 binary).
 //!
 //! `key_integer() :: integer() | binary()` (big-endian unsigned in either form).
-//!
-//! OTP source: `lib/crypto/src/crypto.erl`, types `rsa_public/0`, `rsa_private/0`,
-//!             `ecdsa_public/0`, `ecdsa_private/0`, `format_pkey/2`.
 //!
 //! ## mod_pow/3
 //!
@@ -27,12 +24,12 @@
 //!
 //! ## RSA padding
 //!
-//! `public_encrypt/4` + `private_decrypt/4`: `{rsa_padding, rsa_pkcs1_padding}`
+//! `public_encrypt/4` and `private_decrypt/4`: `{rsa_padding, rsa_pkcs1_padding}`
 //! (default PKCS1v1.5) or `{rsa_padding, rsa_pkcs1_oaep_padding}` (OAEP). The
-//! OAEP digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` ->
+//! OAEP digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` maps to
 //! OpenSSL SHA-1); only `{rsa_oaep_md, sha}` / `{rsa_mgf1_md, sha}` are accepted.
 //!
-//! `sign/4` + `verify/5`: PKCS1v1.5.
+//! `sign/4` and `verify/5`: PKCS1v1.5.
 //!
 //! ## ECDSA curves
 //!
@@ -41,11 +38,11 @@
 //! (`p521`), plus the Koblitz curve `secp256k1` (`k256`). The digest is
 //! independent of the curve (OTP pairs any built digest with any curve); the
 //! canonical NIST pairings are sha256 / sha384 / sha512.
-//! In the DEFAULT (pure-Rust) build the brainpool and binary (`sect*`/`c2*`)
+//! In the default (pure-Rust) build the brainpool and binary (`sect*`/`c2*`)
 //! families stay an honest `notsup`: no production pure-Rust backend exists (the
 //! RustCrypto `bp256`/`bp384` brainpool crates are `wip-arithmetic-do-not-use`,
 //! and the GF(2^m) binary curves are unimplemented in pure Rust). The optional
-//! `c-openssl` backend (ADR 0026, `src/backend.rs`) closes the full brainpool set
+//! `c-openssl` backend (`src/backend.rs`) closes the full brainpool set
 //! (P160..P512 r1|t1) and the binary curves; these arms below route to it and
 //! keep the honest `notsup`/`badarg` classification when it is off.
 
@@ -851,7 +848,7 @@ fn dss_digest_and_input(
 }
 
 /// `crypto:sign(dss, DigestType, Data, [P, Q, G, X])`. Digest-then-sign; the
-/// exotic backend performs the DSA primitive (ADR 0026). Default build: `notsup`.
+/// exotic backend performs the DSA primitive. Default build: `notsup`.
 fn dss_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
     let (dt, msg, prehashed) = dss_digest_and_input(digest_type, data)?;
     let c = dss_key_components(key, 4)?;

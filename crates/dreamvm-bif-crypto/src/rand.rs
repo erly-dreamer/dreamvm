@@ -1,5 +1,5 @@
 //! `crypto:strong_rand_bytes/1`, `crypto:strong_rand_range/1`,
-//! and `crypto:rand_uniform/2` -- cryptographically secure random integers.
+//! and `crypto:rand_uniform/2`: cryptographically secure random integers.
 //!
 //! ## OTP semantics: `strong_rand_bytes/1`
 //!
@@ -9,12 +9,7 @@
 //!
 //! Returns a binary of exactly N random bytes sourced from the OS CSPRNG.
 //! Raises `error:badarg` if N is not a non-negative integer.
-//! Raises `error:low_entropy` if the OS entropy source fails (OTP semantics;
-//! `lib/crypto/src/crypto.erl:2031-2032`).
-//!
-//! OTP source: `lib/crypto/src/crypto.erl:strong_rand_bytes/1`
-//! C NIF:      `lib/crypto/c_src/rand.c:strong_rand_bytes_nif`
-//!             wraps `RAND_priv_bytes` / `RAND_bytes` from OpenSSL.
+//! Raises `error:low_entropy` if the OS entropy source fails (OTP semantics).
 //!
 //! DREAM uses `ring::rand::SystemRandom`, which delegates to the OS
 //! entropy source (`/dev/urandom` on Linux, `BCryptGenRandom` on Windows).

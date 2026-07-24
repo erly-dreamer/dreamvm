@@ -1,4 +1,4 @@
-//! ML-KEM (FIPS 203) -- the post-quantum Key Encapsulation Mechanism.
+//! ML-KEM (FIPS 203): the post-quantum Key Encapsulation Mechanism.
 //!
 //! Backs three `crypto:*` operations for the `mlkem512` / `mlkem768` /
 //! `mlkem1024` parameter sets:
@@ -15,11 +15,10 @@
 //!   `{PublicKey, PrivKey}` where `PublicKey` is the raw FIPS 203 *encapsulation
 //!   key* (`ek`) and `PrivKey` is the raw FIPS 203 *expanded decapsulation key*
 //!   (`dk`). The `Params` argument is the empty list `[]` (matched by the
-//!   `generate_key(Type, [], PrivKey)` clause in `lib/crypto/src/crypto.erl`,
-//!   which dispatches to `evp_generate_key_nif`).
-//! - `encapsulate_key/2` returns `{Secret, EncapSecret}` -- the 32-byte shared
-//!   secret first, then the ciphertext (per the spec at
-//!   `lib/crypto/src/crypto.erl:encapsulate_key/2`). The operation is
+//!   `generate_key(Type, [], PrivKey)` clause, which dispatches to
+//!   `evp_generate_key_nif`).
+//! - `encapsulate_key/2` returns `{Secret, EncapSecret}`, the 32-byte shared
+//!   secret first, then the ciphertext. The operation is
 //!   randomized (no seed argument), so encapsulation is verified by round-trip
 //!   plus a deterministic FIPS 203 KAT in tests.
 //! - `decapsulate_key/3` returns the 32-byte `Secret`, fully deterministic
@@ -46,15 +45,12 @@
 //!
 //! ## Crate choice
 //!
-//! RustCrypto `ml-kem` 0.3 -- a pure-Rust, audited FIPS 203 implementation.
+//! RustCrypto `ml-kem` is a pure-Rust, audited FIPS 203 implementation.
 //! ML-KEM is security-critical; a hand-rolled KEM would be worse than an honest
 //! `notsup`. The expanded-key encoding is `#[deprecated]` upstream (RustCrypto
 //! prefers 64-byte seeds), but OTP/OpenSSL use the expanded form on the wire, so
 //! DREAM must too for interop. The `#[allow(deprecated)]` annotations below are
-//! that deliberate, byte-compat-driven choice -- not an oversight.
-//!
-//! OTP source: `lib/crypto/c_src/evp.c` (the EVP_PKEY ML-KEM keygen / encapsulate
-//! / decapsulate path).
+//! that deliberate, byte-compat-driven choice, not an oversight.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};

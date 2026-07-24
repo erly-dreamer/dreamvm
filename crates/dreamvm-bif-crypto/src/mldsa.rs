@@ -1,4 +1,4 @@
-//! ML-DSA (FIPS 204) -- the post-quantum digital signature algorithm
+//! ML-DSA (FIPS 204): the post-quantum digital signature algorithm
 //! (formerly CRYSTALS-Dilithium). The signature sibling of `mlkem.rs`.
 //!
 //! Backs the `crypto:*` signature surface for the `mldsa44` / `mldsa65` /
@@ -14,14 +14,13 @@
 //!
 //! - `generate_key/2` (the `/3` form with `PrivKeyIn = undefined`) returns
 //!   `{PublicKey, PrivKey}` where both are the *raw FIPS 204 byte encodings*
-//!   (no DER/PKCS#8 wrapper) -- the public key `pk` and the full secret key `sk`.
+//!   (no DER/PKCS#8 wrapper): the public key `pk` and the full secret key `sk`.
 //!   `Params` is the empty list `[]` (matched by the `generate_key(Type, [],
-//!   PrivKey)` clause in `lib/crypto/src/crypto.erl`, dispatching to
-//!   `evp_generate_key_nif`). Key generation is randomized; `PrivKeyIn` is
-//!   ignored.
+//!   PrivKey)` clause, dispatching to `evp_generate_key_nif`). Key generation is
+//!   randomized; `PrivKeyIn` is ignored.
 //! - `sign(Type, DigestType, Msg, PrivKey)` produces a FIPS 204 signature over
 //!   the whole `Msg` with an empty context string. **The `DigestType` argument
-//!   is ignored** -- probed against OTP 29.0.1, `none` / `sha256` / `sha512` all
+//!   is ignored**: probed against OTP 29.0.1, `none` / `sha256` / `sha512` all
 //!   produce a valid pure-ML-DSA signature of the same size that cross-verifies
 //!   (OTP does *not* select HashML-DSA off the digest type here). We mirror that:
 //!   the digest type is accepted and ignored, exactly like the `eddsa` path.
@@ -39,17 +38,17 @@
 //!
 //! These are the exact FIPS 204 sizes. RustCrypto `ml-dsa`'s `encode()` /
 //! `decode()` produce and consume precisely these encodings (the full `sk`, not
-//! the 32-byte seed -- OTP emits the expanded `sk` on the wire, as with ML-KEM),
+//! the 32-byte seed; OTP emits the expanded `sk` on the wire, as with ML-KEM),
 //! so DREAM's keys round-trip with OTP byte-for-byte. Cross-verified in
 //! `tests/mldsa_kat.rs`: OTP signs, DREAM verifies (two independent FIPS 204
 //! implementations agreeing), and DREAM signs under OTP's key and re-verifies.
 //!
-//! ## Crate choice / maturity
+//! ## Crate choice and maturity
 //!
-//! RustCrypto `ml-dsa` 0.1.1 -- a pure-Rust FIPS 204 implementation, the
+//! RustCrypto `ml-dsa` is a pure-Rust FIPS 204 implementation, the
 //! signature sibling of the `ml-kem` crate already adopted for ML-KEM. It is a
 //! stable (non-RC, non-pre-release) release on the stable `signature` 3.0 trait
-//! crate: the same maturity bar as the shipped `ml-kem` 0.3. Like every
+//! crate: the same maturity bar as the shipped `ml-kem`. Like every
 //! RustCrypto PQC crate it carries an "implementation has never been
 //! independently audited" note; ML-DSA is security-critical, so a hand-rolled
 //! Dilithium would be strictly worse than this vetted implementation (and worse

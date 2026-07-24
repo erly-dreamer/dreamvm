@@ -1,33 +1,28 @@
-//! `public_key:*` BIFs: PEM/DER decode + encode, and signature verify + sign.
+//! `public_key:*` BIFs: PEM/DER decode and encode, and signature verify and sign.
 //!
-//! ## Scope (v0.6 #pk-1 / #pk-2 / #pk-3)
+//! ## Scope
 //!
-//! - `public_key:pem_decode/1` (#pk-1)
+//! - `public_key:pem_decode/1`
 //!   Parse a PEM binary into a list of `{Tag, DerBin, not_encrypted}` tuples.
 //!   Backed by `rustls_pemfile::read_one_from_slice` iterating all PEM sections.
 //!   Tags emitted: `'Certificate'`, `'RSAPrivateKey'`, `'SubjectPublicKeyInfo'`,
 //!   `'PrivateKeyInfo'`, `'ECPrivateKey'`, `'CertificateList'`, `'CertificationRequest'`.
-//!   OTP reference: `lib/public_key/src/public_key.erl:pem_decode/1`.
 //!
-//! - `public_key:pem_entry_decode/1,2` (#pk-1/#pk-2)
+//! - `public_key:pem_entry_decode/1,2`
 //!   Decode a single PEM entry `{Tag, DerBin, not_encrypted}` to an OTP record tuple.
-//!   OTP reference: `lib/public_key/src/public_key.erl:pem_entry_decode/1,2`.
 //!
-//! - `public_key:der_decode/2` (#pk-2 / #pk-4)
+//! - `public_key:der_decode/2`
 //!   Decode DER bytes given an ASN.1 type atom.
 //!   Supported: `'Certificate'`/`'OTPCertificate'`, `'RSAPublicKey'`, `'RSAPrivateKey'`,
 //!   `'SubjectPublicKeyInfo'`, `'ECPrivateKey'`, `'PrivateKeyInfo'`.
-//!   `'PrivateKeyInfo'` unwraps a PKCS#8 envelope and recurses: RSA -> `'RSAPrivateKey'`,
-//!   EC -> `'ECPrivateKey'` with curve params from the outer wrapper.
-//!   OTP reference: `lib/public_key/src/public_key.erl:der_decode/2` and
-//!   `der_priv_key_decode/1`.
+//!   `'PrivateKeyInfo'` unwraps a PKCS#8 envelope and recurses: RSA into `'RSAPrivateKey'`,
+//!   EC into `'ECPrivateKey'` with curve params from the outer wrapper.
 //!
-//! - `public_key:verify/4` (#pk-3)
+//! - `public_key:verify/4`
 //!   Verify a digital signature using OTP key record shapes.
-//!   OTP reference: `lib/public_key/src/public_key.erl:verify/4,5`, `format_verify_key/1`.
 //!
 //! - `public_key:der_encode/2`, `pem_entry_encode/2,3`, `pem_encode/1`
-//!   The encode direction (inverse of der_decode / pem_decode). DER encoders
+//!   The encode direction (inverse of `der_decode` and `pem_decode`). DER encoders
 //!   are hand-written minimal-DER (definite length, minimal INTEGER, BIT STRING
 //!   unused-bits byte) so the wire bytes are byte-exact with OTP. Supported DER
 //!   types: `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
@@ -40,19 +35,15 @@
 //!   form (RFC 8018; encode: AES-{128,256}-CBC + PBKDF2-HMAC-SHA{1,224,256,384,
 //!   512}, byte-exact EPKI DER with OTP, over a `'PrivateKeyInfo'` DER entity).
 //!   Decode-side PBES2 (`pem_entry_decode/2`) additionally covers AES-192-CBC
-//!   and DES-EDE3-CBC. The legacy PBES1 (PKCS#5 v1.5, PBKDF1) envelope now
-//!   DECRYPTS on the decode side (`pbeWithMD5AndDES-CBC` / `-AndRC2-CBC` /
-//!   `pbeWithSHA1AndDES-CBC` / `-AndRC2-CBC`, cross-verified vs OTP 29); the
-//!   PBES1 ENCODE direction stays scoped out (honest `notsup`).
-//!   OTP reference: `lib/public_key/src/public_key.erl:der_encode/2`,
-//!   `pem_entry_encode/2,3`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`,
-//!   `lib/public_key/src/pubkey_pbe.erl`.
+//!   and DES-EDE3-CBC. The legacy PBES1 (PKCS#5 v1.5, PBKDF1) envelope
+//!   decrypts on the decode side (`pbeWithMD5AndDES-CBC` and `-AndRC2-CBC`,
+//!   `pbeWithSHA1AndDES-CBC` and `-AndRC2-CBC`, cross-verified against OTP 29);
+//!   the PBES1 encode direction returns `notsup`.
 //!
 //! - `public_key:sign/3,4`
 //!   Digest-and-delegate over `crypto:sign/4,5`. RSA PKCS#1 v1.5 is
 //!   deterministic (byte-exact with OTP); ECDSA is nondeterministic (verified
-//!   cross-direction). OTP reference: `lib/public_key/src/public_key.erl:sign/3,4`,
-//!   `format_sign_key/1`.
+//!   cross-direction).
 //!
 //! ## OTP record shapes produced
 //!
@@ -61,17 +52,13 @@
 //! - `'ECPrivateKey'`:   `{'ECPrivateKey', ecPrivkeyVer1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE, asn1_NOVALUE}`
 //! - `'OTPCertificate'`: `{'OTPCertificate', OTPTBSCertificate, SigAlg, Sig}`
 //!
-//! OTP sources:
-//! - `lib/public_key/include/public_key.hrl` (RSA record field names)
-//! - `OTP-PKIX.asn1` (OTPCertificate / OTPTBSCertificate record shapes)
-//!
 //! ## Design notes
 //!
-//! - Sans-io; pure data transformation. No async, no I/O. Layer 6, per ADR 0002.
-//! - `x509-parser` 0.18.x provides DER parsing for X.509 types.
-//! - `rustls-pemfile` 2.x provides PEM section iteration via `read_one_from_slice`.
-//! - `rsa` 0.9.x provides PKCS#1 RSA key DER decoding.
-//! - `pkcs8` 0.10.x provides PKCS#8 PrivateKeyInfo / OneAsymmetricKey wrapper parsing.
+//! - Sans-io; pure data transformation. No async, no I/O.
+//! - `x509-parser` provides DER parsing for X.509 types.
+//! - `rustls-pemfile` provides PEM section iteration via `read_one_from_slice`.
+//! - `rsa` provides PKCS#1 RSA key DER decoding.
+//! - `pkcs8` provides PKCS#8 PrivateKeyInfo / OneAsymmetricKey wrapper parsing.
 //! - EC private key DER (SEC1) is decoded with a hand-coded minimal parser because
 //!   neither `x509-parser` nor `rsa` exposes SEC1 private key parsing directly.
 
@@ -2689,7 +2676,7 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
 ///
 /// GRACEFUL DEGRADATION / RESIDUAL: an SPKI key algorithm the deep decoder does
 /// not model (DSA / ML-DSA / ML-KEM / ...) keeps the bare `'SubjectPublicKeyInfo'`
-/// record rather than raising -- never worse than [`decode_cert`]. The
+/// record rather than raising, never worse than [`decode_cert`]. The
 /// load-bearing extensions a `verify_fun` / chain validator inspects (SAN, key
 /// identifiers, basic constraints, key usage) are all deep-decoded. Extensions
 /// OUTSIDE the modelled set stay as raw `#'Extension'{extnValue = <<DER>>}` open
@@ -2697,36 +2684,41 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
 /// leaves it raw on the OTP-cert path), and the rarer standard extensions
 /// (`nameConstraints`, `policyConstraints`, `policyMappings`, `issuerAltName`,
 /// `subjectInfoAccess`, `inhibitAnyPolicy`, ...) plus a `certificatePolicies`
-/// `UserNotice` qualifier as a bounded, documented residual (see
-/// `docs/crates/dreamvm-bif-ssl.md`).
+/// `UserNotice` qualifier as a bounded, documented residual.
 fn decode_cert_deep(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_with_tags(der, &OTP_CERT_TAGS, DecodeDepth::Deep)
 }
 
 /// Decode a DER-encoded X.509 certificate into the `#'OTPCertificate'{}` VM
-/// term shape -- the exact term OTP's `public_key:der_decode('OTPCertificate',
+/// term shape, the exact term OTP's `public_key:der_decode('OTPCertificate',
 /// Der)` produces (the bare ASN.1 record).
 ///
 /// This is the bare `der_decode('OTPCertificate', _)` entry. The TLS
-/// `verify_fun` seam uses the DEEP [`decode_otp_certificate_deep`] instead (the
-/// shape OTP's path validation hands the fun); this bare entry is retained as the
+/// `verify_fun` seam uses the deep [`decode_otp_certificate_deep`] instead
+/// (the shape OTP's path validation hands the fun); this bare entry is the
 /// public `der_decode('OTPCertificate', _)` leaf.
 ///
-/// FIDELITY NOTE: this is the bare `der_decode('OTPCertificate', _)` shape, NOT
-/// the deeply-transformed `pkix_decode_cert(Der, otp)` shape (which deep-decodes
-/// the SPKI + the known extensions). The outer record structure, serial,
-/// issuer/subject RDNs, validity, and signature match; the SPKI stays a raw BIT
-/// STRING and extensions stay as raw `#'Extension'{}` open types.
+/// This is the bare `der_decode('OTPCertificate', _)` shape, not the
+/// deeply-transformed `pkix_decode_cert(Der, otp)` shape (which deep-decodes
+/// the SPKI and the known extensions). The outer record structure, serial,
+/// issuer and subject RDNs, validity, and signature match; the SPKI stays a
+/// raw BIT STRING and extensions stay as raw `#'Extension'{}` open types.
+///
+/// # Errors
+///
+/// Returns `error:badarg` if `der` is not a valid DER X.509 certificate.
 pub fn decode_otp_certificate(der: &[u8]) -> Result<Term, Exception> {
     decode_cert(der)
 }
 
-/// Decode a DER-encoded X.509 certificate into the DEEP `#'OTPCertificate'{}` VM
-/// term shape -- the exact term OTP's `public_key:pkix_decode_cert(Der, otp)`
-/// produces and hands `verify_fun` during path validation. The internal deep
-/// decoder documents the precise deep-vs-bare field differences and the
-/// extension-decode residual. This is the public entry the TLS `verify_fun` seam
-/// (`dreamvm-bif-ssl::verify_fun`) uses to build the `OtpCert` argument.
+/// Decode a DER-encoded X.509 certificate into the deep `#'OTPCertificate'{}`
+/// VM term shape, the exact term OTP's `public_key:pkix_decode_cert(Der, otp)`
+/// produces and hands `verify_fun` during path validation. This is the public
+/// entry the TLS `verify_fun` seam uses to build the `OtpCert` argument.
+///
+/// # Errors
+///
+/// Returns `error:badarg` if `der` is not a valid DER X.509 certificate.
 pub fn decode_otp_certificate_deep(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_deep(der)
 }

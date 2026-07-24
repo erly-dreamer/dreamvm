@@ -1,4 +1,4 @@
-//! `crypto:mac/4` -- HMAC, CMAC, and Poly1305 authentication codes.
+//! `crypto:mac/4`: HMAC, CMAC, and Poly1305 authentication codes.
 //!
 //! ## OTP semantics
 //!
@@ -20,20 +20,16 @@
 //! is invalid for the given Type.
 //! Raises `error:notsup` if Mac type is not recognised.
 //!
-//! OTP source: `lib/crypto/src/crypto.erl:mac/4`
-//! C NIF:      `lib/crypto/c_src/mac.c:mac_nif`
-//!
 //! DREAM backends:
 //! - hmac: `hmac` + RustCrypto digest crates (RFC 2104-identical to OpenSSL).
 //! - cmac: `cmac` crate (RustCrypto AES-CMAC; RFC 4493-identical).
 //! - poly1305: `poly1305` crate (RustCrypto; RFC 8439-identical).
 //!
-//! ## OTP citation for algorithm atoms
+//! ## OTP algorithm-atom types
 //!
-//! `-type hmac_hash_algorithm() :: sha1() | sha2() | sha3() | sm3 | compatibility_only_hash().`
-//! `lib/crypto/src/crypto.erl:1164`.
-//! `-type cmac_cipher_algorithm() :: aes_128_cbc | aes_192_cbc | aes_256_cbc | aes_cbc | ...`
-//! `lib/crypto/src/crypto.erl:1167`.
+//! `hmac_hash_algorithm() :: sha1() | sha2() | sha3() | sm3 | compatibility_only_hash()`
+//! and `cmac_cipher_algorithm() :: aes_128_cbc | aes_192_cbc | aes_256_cbc | aes_cbc | ...`
+//! name the accepted subtype atoms.
 
 use aes::{Aes128, Aes192, Aes256};
 use blake2::{Blake2b512, Blake2s256};

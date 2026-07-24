@@ -1,20 +1,20 @@
-//! Optional C (OpenSSL 3.x) crypto backend -- DEFAULT-OFF (`c-openssl` feature).
+//! Optional C (OpenSSL 3.x) crypto backend, default-off (`c-openssl` feature).
 //!
-//! ADR 0026 records the decision: pure-Rust where a mature/audited crate exists,
-//! then a feature-gated C backend for the exotic OTP-29 parity tail that no such
-//! crate reaches. This module is the seam. It is PURELY ADDITIVE: it is consulted
-//! only at the `crypto:*` BIF sites that would otherwise return `notsup`, so the
-//! default (feature-off) build is byte-identical to the pure-Rust surface.
+//! Pure-Rust backends are preferred where a mature, audited crate exists; the
+//! feature-gated C backend fills the exotic OTP-29 parity tail that no such
+//! crate reaches. This module is the seam. It is purely additive: it is
+//! consulted only at the `crypto:*` BIF sites that would otherwise return
+//! `notsup`, so the default (feature-off) build is byte-identical to the
+//! pure-Rust surface.
 //!
-//! ## FFI posture (ADR 0021 / ADR 0026)
+//! ## FFI posture
 //!
 //! The `openssl` crate is a safe, widely-used wrapper over libcrypto; its
 //! `unsafe` FFI is internal and audited upstream. This crate therefore keeps
-//! `unsafe_code = "forbid"` and writes NO `unsafe` itself -- the necessary-FFI
-//! carve-out of ADR 0021 is satisfied entirely behind the crate boundary. The
-//! backend links a heavyweight C library and requires a C toolchain at build
-//! time, which is exactly why it is default-off (unlike the always-on
-//! raw-sockopt FFI of ADR 0021, which adds no dependency).
+//! `unsafe_code = "forbid"` and writes no `unsafe` itself: the necessary-FFI
+//! carve-out is satisfied entirely behind the crate boundary. The backend links
+//! a heavyweight C library and requires a C toolchain at build time, which is
+//! why it is default-off.
 //!
 //! ## Shim shape
 //!
@@ -33,18 +33,17 @@
 //! - DSS/DSA sign / verify / generate.
 //! - SRP-3, SRP-6, and SRP-6a key generation and agreement.
 //!
-//! ## What it does NOT back (documented in ADR 0026)
+//! ## What it does not back
 //!
 //! - SLH-DSA: the `openssl` crate exposes no safe SLH-DSA binding (OpenSSL 3.5+
-//!   surfaces it only via the name-based EVP provider API). Stays `notsup`; the
-//!   pure-Rust `slh-dsa` crate is still RC (see ADR 0026). This is the one exotic
-//!   OTP-29 public-key surface neither path reaches.
+//!   surfaces it only via the name-based EVP provider API). It stays `notsup`;
+//!   the pure-Rust `slh-dsa` crate is still a release candidate. This is the one
+//!   exotic OTP-29 public-key surface neither path reaches.
 //!
-//! The brainpool `P160/192/224` sizes ARE backed here: the `openssl` crate omits
-//! typed `Nid` constants for them, but `Nid::from_raw` (a safe const fn) plus the
-//! stable OpenSSL numeric NIDs reaches `EC_GROUP_new_by_curve_name` with no
-//! `unsafe` -- see `curve_nid`. (ADR 0026 assumed the missing typed `Nid` was a
-//! hard blocker; it is not.)
+//! The brainpool `P160/192/224` sizes are backed here: the `openssl` crate
+//! omits typed `Nid` constants for them, but `Nid::from_raw` (a safe const fn)
+//! plus the stable OpenSSL numeric NIDs reaches `EC_GROUP_new_by_curve_name`
+//! with no `unsafe`; see `curve_nid`.
 
 #[cfg(feature = "c-openssl")]
 use crate::hash::atom_badarg;

@@ -1,4 +1,4 @@
-//! `crypto:exor/2` -- pairwise XOR of two equal-length iodata inputs.
+//! `crypto:exor/2`: pairwise XOR of two equal-length iodata inputs.
 //!
 //! ## OTP semantics
 //!
