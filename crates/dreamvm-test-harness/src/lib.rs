@@ -1,14 +1,12 @@
-//! `dreamvm-test-harness`: BDD-shaped test helpers + oracle assertions.
+//! Load committed BEAM fixtures, drive calls, and assert differential-oracle
+//! outcomes inside the DREAM workspace's integration tests.
 //!
-//! Test-only crate; exempt from the layer rule (ADR 0001). Provides a
-//! [`Harness`] that wraps a [`dreamvm::Vm`], BDD-shaped fluent helpers
-//! (`given_module` / `when_called` / `then_returns` / `then_exception`),
-//! and differential-oracle assertion helpers for crate-level integration
-//! tests across the DREAM workspace.
+//! This is test infrastructure. Production crates do not use it to start or
+//! operate an embedded VM; add `dreamvm-test-harness` to `[dev-dependencies]`.
 //!
 //! # Quick start
 //!
-//! ```rust,no_run
+//! ```no_run
 //! use dreamvm_test_harness::Harness;
 //! use dreamvm::Term;
 //!
@@ -25,6 +23,42 @@
 //!     .when_called("fact", &[Term::from(10i64)])
 //!     .then_returns(Term::from(3628800i64));
 //! ```
+//!
+//! # Background: differential oracles
+//!
+//! A differential oracle is a committed TOML file of inputs paired with the
+//! results a reference OTP toolchain produced for them; replaying it against
+//! DREAM catches divergence from OTP behavior. This crate owns the shared
+//! mechanics behind that replay: a [`Harness`] wrapping a fresh
+//! [`dreamvm::Vm`], value and exception assertions over a [`CallResult`], a
+//! TOML reader for oracle files, and the term-notation parser the oracle
+//! format stores its values in. Individual crates own their committed oracle
+//! files; the harness does not invoke OTP or generate fixtures.
+//!
+//! # Main entry points
+//!
+//! - [`Harness`] loads fixtures and drives calls. [`Harness::call`] runs
+//!   straight-line bytecode; [`Harness::run_scheduled`] runs the
+//!   multi-process scheduler for code that sends or receives messages.
+//! - [`CallResult`] and its `expect_*` methods assert outcomes.
+//! - [`load_oracle`] reads an oracle file; [`assert_matches_oracle`] checks
+//!   one [`CallResult`] against one [`OracleEntry`].
+//! - [`parse_term_notation`] / [`parse_term_with_bindings`] parse the term
+//!   notation stored in oracle files.
+//!
+//! # Related crates
+//!
+//! `dreamvm-test` is the public test facade; its `replay` helper composes
+//! [`load_oracle`] and [`assert_matches_oracle`] into one call.
+//! `dreamvm-test-fixtures` supplies the committed `.beam` bytes the harness
+//! loads.
+//!
+//! # Runtime stance
+//!
+//! Synchronous. Direct and scheduled calls block until the VM returns. The
+//! crate creates no Tokio or async-std runtime. [`init_tracing`] installs a
+//! `tracing` subscriber when `DREAM_LOG` is set, and [`Harness::new`] calls
+//! it automatically. There are no Cargo feature flags.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -128,6 +162,12 @@ impl Harness {
     /// Also calls [`init_tracing`] so that `DREAM_LOG=...` surfaces trace
     /// events in any test that uses a [`Harness`] without requiring explicit
     /// per-test setup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the baseline `otp/lists` or `otp/maps` fixture fails to load.
+    /// Both fixtures are committed and ship with the workspace, so a failure
+    /// here is an invariant break rather than a test-input error.
     pub fn new() -> Self {
         init_tracing();
         let mut vm = Vm::new();
@@ -149,10 +189,10 @@ impl Harness {
     ///
     /// # Errors
     ///
-    /// - [`HarnessError::FixtureNotFound`] -- `name` is not in the fixture
-    ///   registry.  Call `dreamvm_test_fixtures::list_fixtures()` to see
+    /// - [`HarnessError::FixtureNotFound`]: `name` is not in the fixture
+    ///   registry. Call `dreamvm_test_fixtures::list_fixtures()` to see
     ///   valid names.
-    /// - [`HarnessError::VmError`] -- [`Vm::load`] failed, for example because
+    /// - [`HarnessError::VmError`]: [`Vm::load`] failed, for example because
     ///   the fixture bytes were invalid or lowering failed.
     pub fn load_fixture(&mut self, name: &str) -> Result<(), HarnessError> {
         let known = dreamvm_test_fixtures::list_fixtures();
@@ -216,7 +256,7 @@ impl Default for Harness {
 ///
 /// Consuming assertion methods (`expect_ok`, `expect_exception`,
 /// `expect_value`) take `self` and panic with a descriptive message on
-/// mismatch -- the intended use is inside `#[test]` functions.
+/// mismatch, which is the intended use inside `#[test]` functions.
 #[derive(Debug)]
 pub struct CallResult {
     /// The raw result from [`Vm::call`].
@@ -401,8 +441,8 @@ pub struct OracleEntry {
 ///
 /// # Errors
 ///
-/// - [`HarnessError::OracleIo`] -- filesystem read failure.
-/// - [`HarnessError::OracleParse`] -- TOML parse failure.
+/// - [`HarnessError::OracleIo`]: filesystem read failure.
+/// - [`HarnessError::OracleParse`]: TOML parse failure.
 pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
     let text = std::fs::read_to_string(path)?;
     let oracle: OracleFile = toml::from_str(&text)?;
@@ -413,7 +453,7 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 ///
 /// Checks:
 /// - If `entry.expected_value` is `Some`, asserts `call_result` is `Ok` and
-///   that the returned term matches the parsed integer value.
+///   that the returned term matches the parsed value.
 /// - If `entry.expected_exception` is `Some`, asserts `call_result` is a
 ///   `CallError` carrying an `InterpError::Exception` whose class matches the
 ///   expected class string. A non-exception interpreter fault (e.g.
@@ -432,8 +472,9 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// (bare and quoted), proper lists, tuples, and binaries. `Pid(N)` / `Ref(N)`
 /// placeholders are *not* resolvable here: this entry point supplies empty
 /// bindings, so an entry whose expected term contains a live pid/ref will
-/// fail to parse. Such entries need a bindings-aware assertion path (see the
-/// scope doc's oracle section).
+/// fail to parse. Entries that carry live pid or ref placeholders cannot be
+/// checked through this function; call [`parse_term_with_bindings`] from the
+/// consuming test instead.
 pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
     match (
         &call_result.result,
@@ -546,13 +587,13 @@ impl std::error::Error for ParseError {}
 /// The test framework populates the bindings at test construction time
 /// with the actual `Pid`/`Ref` values generated by the process under test.
 ///
-/// ## Placeholder syntax
+/// # Placeholder syntax
 ///
-/// - `Pid(N)` -- resolves to `bindings.pids[N]`.  N is a non-negative
-///   integer literal (no leading zeros beyond `0` itself).
-/// - `Ref(N)` -- resolves to `bindings.refs[N]`.
+/// - `Pid(N)`: resolves to `bindings.pids[N]`. N is a non-negative integer
+///   literal (no leading zeros beyond `0` itself).
+/// - `Ref(N)`: resolves to `bindings.refs[N]`.
 ///
-/// If N is out of range, parsing returns a [`ParseError`].  Bindings are
+/// If N is out of range, parsing returns a [`ParseError`]. Bindings are
 /// purely positional; there is no name-to-value lookup.
 #[derive(Debug, Clone, Default)]
 pub struct TermBindings {
@@ -590,7 +631,9 @@ impl TermBindings {
 ///   When called without bindings, `Pid(N)` and `Ref(N)` return a
 ///   [`ParseError`] (no bindings available).
 ///
-/// Returns `Err(ParseError)` on unrecognised or malformed input.
+/// # Errors
+///
+/// Returns [`ParseError`] on unrecognised or malformed input.
 pub fn parse_term_notation(s: &str) -> Result<Term, ParseError> {
     let empty = TermBindings::new();
     parse_term_with_bindings(s, &empty)
@@ -600,6 +643,11 @@ pub fn parse_term_notation(s: &str) -> Result<Term, ParseError> {
 /// `Ref(N)` placeholders against the provided [`TermBindings`].
 ///
 /// See [`parse_term_notation`] for the full notation reference.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] for the same reasons as [`parse_term_notation`],
+/// and when a `Pid(N)` or `Ref(N)` index is out of range for `bindings`.
 pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term, ParseError> {
     let mut parser = Parser::new(s, bindings);
     let term = parser.parse_term()?;
