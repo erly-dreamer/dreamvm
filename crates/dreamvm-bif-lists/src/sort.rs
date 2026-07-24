@@ -1,12 +1,11 @@
 //! Sort and merge BIFs: `sort/1`, `keysort/2`, `usort/1`, `merge/2`, `umerge/2`.
 //!
-//! Comparator-fun variants (`sort/2`, `usort/2`, `merge/3`, and `umerge/3`)
-//! live in the crate's higher-order registry and resumable callback path.
+//! Comparator-fun variants (`sort/2`, `usort/2`, `merge/3`, `umerge/3`) live in
+//! the crate's higher-order registry and resumable callback path.
 //!
 //! Deduplication in `usort/1` and `umerge/2` uses BEAM `==` (numeric coercion),
-//! not `=:=`. OTP source: `lib/stdlib/src/lists.erl:2116`
-//! `usort_1(X, [Y | L]) when X == Y -> ...` and
-//! `umerge2_1(..., H2) when H2 == HdM -> ...` both use that operator.
+//! not `=:=`. Both `usort_1(X, [Y | L]) when X == Y` and
+//! `umerge2_1(..., H2) when H2 == HdM` use that operator.
 //!
 //! OTP's sort and merge functions are stable. When an integer and float are
 //! equal under `==`, the input representative must retain its position.
@@ -36,18 +35,13 @@ fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
 // lists:sort/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:sort/1` -- return a sorted copy of `List`.
+/// `lists:sort/1`: return a sorted copy of `List`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1084` `sort([X, Y | L] = L0) when X =< Y -> ...`.
-/// Sort is stable (equal elements maintain relative order). Uses BEAM term
-/// ordering. `sort/1` is pure-Erlang with head clauses (`[X,Y|L]`, `[_]`, `[]`)
-/// and no `badarg` fall-through: an improper or non-list input pattern-fails
-/// the inner split recursion and raises `function_clause`, not `badarg`.
-/// Verified against OTP 29.0.1: `lists:sort([3,1|2])` and `lists:sort(foo)`
-/// both raise `error:function_clause`.
-///
-/// Implementation: collect into Vec, stable-sort under BEAM `==` ordering
-/// (so numerically-equal `Int`/`Float` keep input order), re-build as list.
+/// Stable (equal elements maintain relative order) under BEAM term ordering.
+/// `sort/1` is pure-Erlang with head clauses (`[X,Y|L]`, `[_]`, `[]`) and no
+/// `badarg` fall-through: an improper or non-list input pattern-fails the inner
+/// split recursion and raises `function_clause`, not `badarg` (verified against
+/// OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "sort", arity = 1, cost = 5)]
 pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -59,27 +53,26 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 // lists:keysort/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:keysort/2` -- sort a list of tuples by the Nth element.
+/// `lists:keysort/2`: sort a list of tuples by the Nth element.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1517`
-/// `keysort(I, L) when is_integer(I), I > 0 -> case L of ... end`.
-/// N is 1-indexed. The sort is stable (equal keys maintain relative order).
+/// `N` is 1-indexed. The sort is stable (equal keys maintain relative order).
 ///
-/// Error classes (verified against OTP 29.0.1, mirroring the pure-Erlang shape):
-/// - `N` not a positive integer -> the head guard `is_integer(I), I > 0` fails,
-///   so no clause matches -> `function_clause`
-///   (`lists:keysort(0, L)`, `lists:keysort(a, L)`).
-/// - Valid `N` but `L` is improper / not a list -> the inner
-///   `case L of [] | [_] | [X,Y|T]` matches no clause -> `{case_clause, L}`
-///   (`lists:keysort(1, foo)` -> `{case_clause, foo}`).
-/// - Valid `N`, proper list of 2+ elements, but an element is not a tuple with
-///   at least `N` elements -> `element/2` inside the `[X,Y|T]` clause raises
-///   `badarg` (`lists:keysort(1, [{1,a}, notuple])` -> `badarg`).
-/// - Empty or single-element list -> OTP's `[] -> L` / `[_] -> L` clauses return
-///   `L` *unchanged with NO element validation*. So `keysort(2, [{1}])`,
-///   `keysort(5, [{1,a}])`, and even `keysort(1, [notuple])` all return the
-///   one-element list as-is rather than raising `badarg` -- the out-of-range
-///   key (or non-tuple element) is never touched. Verified against OTP 29.0.1.
+/// # Errors
+///
+/// Error classes mirror the pure-Erlang shape (verified against OTP 29.0.1):
+///
+/// - `N` not a positive integer fails the head guard `is_integer(I), I > 0`,
+///   so no clause matches and the call raises `function_clause`.
+/// - Valid `N` but `L` is improper or not a list: the inner
+///   `case L of [] | [_] | [X,Y|T]` matches no clause and raises
+///   `{case_clause, L}`.
+/// - Valid `N`, a proper list of two or more elements, but an element is not a
+///   tuple with at least `N` elements: `element/2` inside the `[X,Y|T]` clause
+///   raises `badarg`.
+/// - An empty or single-element list returns `L` unchanged with no element
+///   validation. So `keysort(2, [{1}])`, `keysort(5, [{1,a}])`, and even
+///   `keysort(1, [notuple])` all return the one-element list as-is; the
+///   out-of-range key (or non-tuple element) is never touched.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysort", arity = 2, cost = 5)]
 pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
@@ -128,14 +121,12 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
 // lists:usort/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:usort/1` -- sort and remove duplicates from `List`.
+/// `lists:usort/1`: sort and remove duplicates from `List`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:2075` `usort/1`. Like `sort/1` but removes
-/// elements that compare equal (retains the first occurrence). Pure-Erlang
-/// head clauses, no `badarg` fall-through: an improper or non-list input
-/// raises `function_clause`, not `badarg`. Verified against OTP 29.0.1:
-/// `lists:usort([3,1|2])` and `lists:usort(foo)` both raise
-/// `error:function_clause`.
+/// Like `sort/1` but removes elements that compare equal, retaining the first
+/// occurrence. Pure-Erlang head clauses with no `badarg` fall-through: an
+/// improper or non-list input raises `function_clause`, not `badarg` (verified
+/// against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "usort", arity = 1, cost = 5)]
 pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -154,14 +145,15 @@ pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
 // lists:merge/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:merge/2` -- merge two sorted lists into a sorted list.
+/// `lists:merge/2`: merge two sorted lists into a sorted list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1238` `merge(List1, List2)`. Both lists must
-/// be sorted. When two elements compare equal, the element from `List1` comes
-/// first (stability). Pure-Erlang head clauses (`[_|_]`/`[]` combinations), no
-/// `badarg` fall-through: an improper or non-list argument raises
-/// `function_clause`. Verified against OTP 29.0.1:
-/// `lists:merge([1|2], [3])` raises `error:function_clause`.
+/// Both lists must be sorted. When two elements compare equal, the element
+/// from `List1` comes first (stability).
+///
+/// # Errors
+///
+/// Pure-Erlang head clauses with no `badarg` fall-through: an improper or
+/// non-list argument raises `function_clause` (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "merge", arity = 2, cost = 5)]
 pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let a = term_to_vec(&list1).ok_or_else(Exception::function_clause_no_interner)?;
@@ -173,15 +165,16 @@ pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 // lists:umerge/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:umerge/2` -- merge two sorted lists and remove duplicates.
+/// `lists:umerge/2`: merge two sorted lists and remove duplicates.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:2243` `umerge(List1, List2)`. Both lists must
-/// be sorted and already free of duplicates (or the result may contain
-/// duplicates from crossing-boundary equal elements). Elements equal under
-/// `==` retain the one from `List1`. Pure-Erlang head clauses, no `badarg`
-/// fall-through: an improper or non-list argument raises `function_clause`.
-/// Verified against OTP 29.0.1: `lists:umerge([1|2], [3])` raises
-/// `error:function_clause`.
+/// Both lists must be sorted and already free of duplicates (otherwise the
+/// result may contain duplicates from crossing-boundary equal elements).
+/// Elements equal under `==` retain the one from `List1`.
+///
+/// # Errors
+///
+/// Pure-Erlang head clauses with no `badarg` fall-through: an improper or
+/// non-list argument raises `function_clause` (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "umerge", arity = 2, cost = 5)]
 pub fn bif_umerge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let a = term_to_vec(&list1).ok_or_else(Exception::function_clause_no_interner)?;

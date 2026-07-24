@@ -1,18 +1,18 @@
-//! Search / lookup BIFs: `member/2`, `keyfind/3`, `keysearch/3`, `keymember/3`.
+//! Search and lookup BIFs: `member/2`, `keyfind/3`, `keysearch/3`,
+//! `keymember/3`.
 //!
-//! `member/2` compares with BEAM `=:=` (exact equality): OTP
-//! `erts/emulator/beam/erl_bif_lists.c:1132` uses `(item == term) ||
-//! (non_immed_key && eq(item, term))`, and `eq()`
-//! (`erts/emulator/beam/utils.c:1125`) is exact term equality that does not
-//! coerce int vs float. So `member(1, [1.0])` and `member(1.0, [1])` are both
-//! `false`. The `non_immed_key` branch is a performance shortcut (immediate
-//! keys need only pointer equality); it does not change the result. We model
-//! `=:=` with Rust `PartialEq` on `Term`.
+//! `member/2` compares with BEAM `=:=` (exact equality): OTP's `lists_member_2`
+//! tests each cell with `(item == term) || (non_immed_key && eq(item, term))`,
+//! where `eq()` is exact term equality that does not coerce int versus float.
+//! So `member(1, [1.0])` and `member(1.0, [1])` are both `false`. The
+//! `non_immed_key` branch is a performance shortcut (immediate keys need only
+//! pointer equality); it does not change the result. Exact equality is modelled
+//! with Rust `PartialEq` on `Term`.
 //!
 //! The key family (`keyfind/3`, `keysearch/3`, `keymember/3`) compares the key
-//! with BEAM `==` (numeric coercion): OTP `erl_bif_lists.c:1369` uses `CMP_EQ`
-//! (`erts_cmp(.., exact=0)`), so those use `Term::cmp_equiv_eq`. Verified
-//! against OTP 28.3: `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
+//! with BEAM `==` (numeric coercion): OTP uses `CMP_EQ`, so those use
+//! `Term::cmp_equiv_eq`. Verified against OTP 28.3:
+//! `lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}`.
 
 use dreamvm_error::{
     Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
@@ -26,26 +26,21 @@ use crate::construction::{false_term, true_term, value_atom_term};
 // lists:member/2 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
 
-/// `lists:member/2` -- return `true` if `Elem` is in `List`.
+/// `lists:member/2`: return `true` if `Elem` is a member of `List`.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1108` `lists_member_2`. Compares
-/// with BEAM `=:=` (exact equality, no int/float coercion) -- see the
-/// module-level doc. Returns `true` or `false`. Raises `badarg` if `List` is
-/// not a proper list.
+/// Compares with BEAM `=:=` (exact equality, no int/float coercion); see the
+/// module-level doc. Returns `true` or `false`.
 ///
-/// BEAM `bif.tab` line 434: `bif lists:member/2`.
+/// # Errors
 ///
-/// OTP `lists_member_2` (`erl_bif_lists.c:1115,1129`) walks at most
-/// `16 * reds_left` cells and traps (`BIF_TRAP2`) with the unvisited tail when
-/// it runs out. DREAM uses the same 16-cells-per-reduction rule and retains the
-/// element plus tail in a process-owned CPU continuation. A hit therefore
-/// short-circuits with only the work actually completed charged, and a miss
-/// cannot scan more than one 4,000-reduction slice in a scheduler turn.
+/// Raises `badarg` if `List` is not a proper list.
 ///
-/// Perf: consumes one cons cell at a time with `into_repr_owned()`, moving its
-/// tail into the continuation. This avoids an up-front length walk and avoids
-/// cloning the entire unvisited suffix at a yield boundary; no intermediate
-/// vector is materialized.
+/// OTP bounds each activation of `lists_member_2` to 16 cells per reduction
+/// and traps with the unvisited tail when it runs out. DREAM uses the same
+/// 16-cells-per-reduction rule and retains the element plus tail in a
+/// process-owned continuation. A hit short-circuits with only the work
+/// actually completed charged, and a miss cannot scan more than one
+/// 4,000-reduction slice in a scheduler turn.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "member",
@@ -152,32 +147,22 @@ impl YieldingBifContinuation for MemberContinuation {
 // lists:keyfind/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
 
-/// `lists:keyfind/3` -- find the first tuple where element N equals Key.
+/// `lists:keyfind/3`: find the first tuple whose Nth element equals `Key`.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1295` `lists_keyfind_3`.
-/// N is 1-indexed. Returns the tuple if found, `false` otherwise.
-/// Raises `badarg` if N < 1, N is not an integer, or `List` is an
+/// `N` is 1-indexed. Returns the tuple if found, `false` otherwise. Non-tuple
+/// elements are skipped silently: OTP's loop checks `if (is_tuple(term))` and
+/// only inspects tuples, so a non-tuple never causes a failure on its own.
+///
+/// # Errors
+///
+/// Raises `badarg` if `N < 1`, `N` is not an integer, or `List` is an
 /// improper list.
 ///
-/// Non-tuple elements in the list are skipped silently: OTP's C loop
-/// checks `if (is_tuple(term))` and only processes tuples; non-tuples
-/// are ignored.  Badarg fires only when the list tail is not nil
-/// (improper list), which `term_to_vec` already enforces via `None`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_lists.c:1302` (`keyfind`):
-/// the inner loop body is `if (is_tuple(term)) { ... }` -- no else branch,
-/// non-tuples are silently skipped.  Badarg is at line 1377:
-/// `if (is_not_nil(List)) { BIF_ERROR(p, BADARG); }`.
-///
-/// BEAM `bif.tab` line 438: `bif lists:keyfind/3`.
-///
-/// OTP bounds each activation to `10 * CONTEXT_REDS` cells and traps with the
-/// key, position, and unvisited tail. DREAM mirrors that 40,000-cell bound with
-/// a process-owned continuation. It consumes one cons cell at a time without
-/// materializing an intermediate vector; only the key and remaining list are
-/// term roots, while the validated position is scalar state. OTP charges the
-/// full context only when that bound is exhausted, so completed partial slices
-/// retain the BIF's fixed cost.
+/// OTP bounds each activation of the shared keyfind loop to
+/// `10 * CONTEXT_REDS` cells and traps with the key, position, and unvisited
+/// tail. DREAM mirrors that 40,000-cell bound with a process-owned
+/// continuation; only the key and remaining list are term roots, and the
+/// validated position is scalar state.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keyfind",
@@ -281,21 +266,22 @@ impl YieldingBifContinuation for KeyfindContinuation {
 // lists:keysearch/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
 
-/// `lists:keysearch/3` -- find tuple by key; return `{value, Tuple}` or `false`.
+/// `lists:keysearch/3`: find a tuple by key, returning `{value, Tuple}` or
+/// `false`.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1280` `lists_keysearch_3`.
-/// Like `keyfind/3` but wraps the result in `{value, Tuple}`.
-/// N is 1-indexed. Non-tuple elements are skipped silently (same as
-/// `keyfind/3`; see its doc for the OTP source reference).
+/// Like `keyfind/3` but wraps a match in `{value, Tuple}`. `N` is 1-indexed.
+/// Non-tuple elements are skipped silently (as `keyfind/3` does).
 ///
-/// BEAM `bif.tab` line 437: `bif lists:keysearch/3`.
+/// # Errors
 ///
-/// OTP calls the shared `keyfind` loop, which bounds each activation to
+/// Raises `badarg` if `N < 1`, `N` is not an integer, or `List` is an
+/// improper list.
+///
+/// OTP calls the shared keyfind loop, which bounds each activation to
 /// `10 * CONTEXT_REDS` cells and traps with the key, position, and unvisited
 /// tail. DREAM mirrors that 40,000-cell bound with a process-owned
-/// continuation. Only the key and remaining list are term roots; the validated
-/// position is scalar state. The `{value, Tuple}` wrapper is allocated only
-/// after the first match.
+/// continuation; the `{value, Tuple}` wrapper is allocated only after the
+/// first match.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keysearch",
@@ -399,20 +385,21 @@ impl YieldingBifContinuation for KeysearchContinuation {
 // lists:keymember/3 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
 
-/// `lists:keymember/3` -- return `true` if any tuple's Nth element equals Key.
+/// `lists:keymember/3`: return `true` if any tuple's Nth element equals `Key`.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1266` `lists_keymember_3`.
-/// N is 1-indexed. Returns `true` or `false`. Non-tuple elements are
-/// skipped silently (same as `keyfind/3`; see its doc for the OTP source).
+/// `N` is 1-indexed. Non-tuple elements are skipped silently (as `keyfind/3`
+/// does).
 ///
-/// BEAM `bif.tab` line 436: `bif lists:keymember/3`.
+/// # Errors
 ///
-/// OTP calls the shared `keyfind` loop, which bounds each activation to
+/// Raises `badarg` if `N < 1`, `N` is not an integer, or `List` is an
+/// improper list.
+///
+/// OTP calls the shared keyfind loop, which bounds each activation to
 /// `10 * CONTEXT_REDS` cells and traps with the key, position, and unvisited
 /// tail. DREAM mirrors that 40,000-cell bound with a process-owned
-/// continuation. Only the key and remaining list are term roots; the validated
-/// position is scalar state. A first match returns `true`, and a proper-list
-/// miss returns `false` without allocating an intermediate collection.
+/// continuation; a first match returns `true`, and a proper-list miss returns
+/// `false` without allocating an intermediate collection.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "keymember",

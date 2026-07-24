@@ -8,14 +8,14 @@ use crate::construction::vec_to_list;
 /// Extract an i64 from a `seq/2,3` integer argument, accepting both the
 /// immediate small-int and the boxed-bignum representations.
 ///
-/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
-/// range is stored as a boxed `BigInt` and viewed as [`ReprView::BigInt`], not
-/// [`ReprView::Int`]; the small/big boundary is non-observable, so `seq`'s
-/// `First`/`Last`/`Inc` must accept a large-but-valid endpoint. OTP 29.0.1:
+/// An `i64` outside the immediate small-int range is stored as a boxed
+/// `BigInt` and viewed as [`ReprView::BigInt`], not [`ReprView::Int`]; the
+/// small/big boundary is non-observable, so `seq`'s `First`/`Last`/`Inc` must
+/// accept a large-but-valid endpoint. OTP 29.0.1:
 /// `lists:seq(1 bsl 61, (1 bsl 61) + 3)` returns the four-element bignum list,
 /// not `badarg`. A bignum genuinely outside i64 range yields `None` (the caller
 /// raises `badarg`): such a sequence's count would exceed `i64`, which DREAM
-/// already treats as the `system_limit`-equivalent correctness bound.
+/// treats as the `system_limit`-equivalent correctness bound.
 fn seq_int_arg(t: &Term) -> Option<i64> {
     match t.view() {
         ReprView::Int(v) => Some(v),
@@ -28,20 +28,17 @@ fn seq_int_arg(t: &Term) -> Option<i64> {
 // lists:seq/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:seq/2` -- return integer sequence `[First, ..., Last]` with step 1.
+/// `lists:seq/2`: return integer sequence `[First, ..., Last]` with step 1.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:478` `seq(First, Last) when is_integer(First),
-/// is_integer(Last), First-1 =< Last` is the ONLY clause -- unlike `seq/3` it
-/// has no `error(badarg, ...)` fall-through. A non-integer argument or a
-/// `First-1 > Last` range fails the guard and raises `function_clause`, not
-/// `badarg`. Verified against OTP 29.0.1: `lists:seq(5, 3)`, `lists:seq(2, 0)`,
-/// and `lists:seq(a, 5)` all raise `error:function_clause`, while
-/// `lists:seq(1, 0)` returns `[]` (`First-1 =< Last`, i.e. `0 =< 0`, holds, so
-/// `seq_loop(0, ...) -> []`).
+/// OTP's only clause guards `is_integer(First), is_integer(Last),
+/// First-1 =< Last`, with no `error(badarg, ...)` fall-through. A non-integer
+/// argument or a `First-1 > Last` range fails the guard and raises
+/// `function_clause`, not `badarg` (verified against OTP 29.0.1).
+/// `lists:seq(1, 0)` returns `[]` (the `First-1 =< Last` guard holds).
 ///
-/// (Contrast `seq/3`, which OTP terminates with an explicit
+/// Contrast `seq/3`, which OTP terminates with an explicit
 /// `seq(First, Last, Inc) -> error(badarg, ...)` clause, so its shape failures
-/// stay `badarg`.)
+/// stay `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 2, cost = 3)]
 pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
     let Some(f) = seq_int_arg(&first) else {
@@ -84,15 +81,16 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
 // lists:seq/3 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:seq/3` -- return integer sequence `[First, First+Inc, ..., Last]`.
+/// `lists:seq/3`: return integer sequence `[First, First+Inc, ..., Last]`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:532` `seq(First, Last, Inc) when
-/// is_integer(First), is_integer(Last), is_integer(Inc), ...`.
-/// Special case: `seq(Same, Same, 0)` returns `[Same]`. Inc = 0 and First !=
-/// Last raises `badarg`. Inc > 0 requires `First - Inc =< Last`; Inc < 0
-/// requires `First - Inc >= Last`.
+/// Special case: `seq(Same, Same, 0)` returns `[Same]`. `Inc = 0` with
+/// `First != Last` raises `badarg`. `Inc > 0` requires `First - Inc =< Last`;
+/// `Inc < 0` requires `First - Inc >= Last`.
 ///
-/// OTP line 532-552.
+/// # Errors
+///
+/// Raises `badarg` on a non-integer argument, an invalid range for the sign of
+/// `Inc`, or `Inc = 0` with `First != Last`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 3, cost = 3)]
 pub fn bif_seq_3(first: Term, last: Term, inc: Term) -> Result<Term, Exception> {
     let Some(f) = seq_int_arg(&first) else {

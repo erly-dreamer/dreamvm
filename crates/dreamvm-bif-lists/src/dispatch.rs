@@ -4,14 +4,12 @@
 //! [`HO_BIF_REGISTRY`] contains the operations that invoke a `Fun` through a
 //! resumable [`BifProcess`] continuation.
 //!
-//! Two separate registries: `BIF_REGISTRY` stores `BifFn` pure-BIF function
-//! pointers; `HO_BIF_REGISTRY` stores metadata only (HO BIF bodies are
-//! generic over `P: BifProcess` so they can name `P::Ctx<'_>`, and `fn`
-//! pointers cannot be generic). `HoBifTable::dispatch::<P>` maps the registry
-//! index to the matching generic function.
-//!
-//! The interpreter's `dispatch_loop` checks `HoBifTable` as a third fallback
-//! after `BifTable` (erlang BIFs) and `ProcessBifTable` (process BIFs).
+//! The registries are split by shape: `BIF_REGISTRY` stores `BifFn` pure-BIF
+//! function pointers, while `HO_BIF_REGISTRY` stores metadata only (the
+//! higher-order bodies are generic over `P: BifProcess` so they can name
+//! `P::Ctx<'_>`, and `fn` pointers cannot be generic).
+//! [`HoBifTable::dispatch`] maps the registry index back to the matching
+//! generic function.
 
 use std::collections::HashMap;
 
@@ -85,10 +83,10 @@ pub struct BifEntry {
 
 /// Static registry for pure native `lists:*` operations.
 ///
-/// 38 BIFs covering pure construction / traversal, search / lookup,
-/// key-tuple operations, sequence generation, and sort / merge.
-/// Higher-order native operations use [`HO_BIF_REGISTRY`]. Functions such as
-/// `foldl/3`, `map/2`, and `filter/2` remain in `lists.beam`.
+/// Covers pure construction and traversal, search and lookup, key-tuple
+/// operations, sequence generation, and sort and merge. Higher-order native
+/// operations use [`HO_BIF_REGISTRY`]. Functions such as `foldl/3`, `map/2`,
+/// and `filter/2` remain in `lists.beam`.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // --- Construction / traversal (arity 1) ---
     BifEntry {
@@ -412,6 +410,11 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not refer to an entry in [`BIF_REGISTRY`] (i.e. it
+    /// was not produced by this table's [`lookup`](Self::lookup)).
     pub fn dispatch(
         &self,
         bif: BifRef,
@@ -474,11 +477,13 @@ pub struct HoBifEntry {
 /// `lists.beam` module body. This table contains the native higher-order
 /// operations:
 ///
-/// - `sort/2`, `usort/2`: fun-comparator sort (the no-comparator `sort/1`,
-///   `usort/1` are pure BIFs in `BIF_REGISTRY` -- arity-1 vs arity-2).
+/// - `sort/2`, `usort/2`: fun-comparator sort (the no-comparator `sort/1` and
+///   `usort/1` are pure BIFs in [`BIF_REGISTRY`]; the arity-1 and arity-2
+///   forms live in different tables).
 /// - `merge/3`, `umerge/3`: fun-comparator merge.
-/// - `filtermap/2`: combined filter+map (arity-1 fun returning bool or {true,V}).
-/// - `zipwith/3`, `zipwith3/4`: element-wise mapping across 2 or 3 lists.
+/// - `filtermap/2`: combined filter and map (an arity-1 fun returning `false`,
+///   `true`, or `{true, V}`).
+/// - `zipwith/3`, `zipwith3/4`: element-wise mapping across two or three lists.
 ///
 /// Interpreter processes use the resumable closure-entry path. Process stubs
 /// that cannot lay out a closure use the synchronous `apply_fun` fallback.
@@ -577,10 +582,15 @@ impl HoBifTable {
     /// `BifProcess::Ctx` GAT), forwarded to `apply_fun` so the fun body can
     /// reach process-aware BIFs.
     ///
-    /// Generic over `P` (not `dyn`) because the HO BIF bodies must name
-    /// `P::Ctx<'_>`; the interp monomorphizes this at the call site. The
-    /// registry index is mapped to the corresponding generic function via
-    /// the entry's `(function, arity)` -- robust against registry reordering.
+    /// Dispatch is generic over `P` (not `dyn`) because the higher-order bodies
+    /// must name `P::Ctx<'_>`; the caller monomorphizes at the call site. The
+    /// registry index is mapped to the corresponding generic function via the
+    /// entry's `(function, arity)`, so it is robust against registry reordering.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of range for [`HO_BIF_REGISTRY`], or names a
+    /// `(function, arity)` pair with no matching dispatch arm.
     pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,

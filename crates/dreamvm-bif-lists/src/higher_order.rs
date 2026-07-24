@@ -1,35 +1,28 @@
 //! Higher-order `lists:*` BIFs.
 //!
 //! These BIFs take a `Fun` argument and invoke it via
-//! `BifProcess::apply_fun`. Each is generic over `P: BifProcess`.
-//! They are registered in `HO_BIF_REGISTRY` in `dispatch.rs`;
-//! `HoBifTable::dispatch::<P>` maps the registry index to the
-//! matching function.
+//! `BifProcess::apply_fun`. Each is generic over `P: BifProcess`. They are
+//! registered in [`HO_BIF_REGISTRY`]; [`HoBifTable::dispatch`] maps the
+//! registry index to the matching function.
 //!
-//! ## OTP sources (`lib/stdlib/src/lists.erl`)
-//!
-//! - `sort/2`:       line 1876  `sort(Fun, List1) when is_function(Fun, 2)`
-//! - `usort/2`:      line 1966  `usort(Fun, List1) when is_function(Fun, 2)`
-//! - `merge/3`:      line ~1895 `merge(Fun, L1, L2) when is_function(Fun, 2)`
-//! - `umerge/3`:     line ~2001 `umerge(Fun, L1, L2) when is_function(Fun, 2)`
-//! - `filtermap/2`:  line 2597  `filtermap(F, List) when is_function(F, 1)`
-//! - `zipwith/3`:    line 922   `zipwith(F, Xs, Ys)` (delegates to `zipwith/4` with `fail`)
-//! - `zipwith3/4`:   line 982   `zipwith3(F, Xs, Ys, Zs)` (delegates to `zipwith3/5` with `fail`)
+//! The native higher-order operations are `sort/2`, `usort/2`, `merge/3`,
+//! `umerge/3`, `filtermap/2`, `zipwith/3`, and `zipwith3/4`.
 //!
 //! ## Fun comparator semantics
 //!
-//! `sort/2` and friends use an ordering function `Fun(A, B) -> bool`: returns
-//! `true` if `A` compares less-than-or-equal to `B` in the desired order.
-//! This is BEAM's ordering-function convention, not a three-way comparator.
-//! OTP source: `lib/stdlib/src/lists.erl`, comment at line ~1885.
+//! `sort/2`, `usort/2`, `merge/3`, and `umerge/3` use an ordering function
+//! `Fun(A, B) -> bool` that returns `true` when `A` compares less-than-or-equal
+//! to `B` in the desired order. This is BEAM's ordering-function convention,
+//! not a three-way comparator.
 //!
 //! ## Callback execution
 //!
-//! In the interpreter, these operations enter each closure through
-//! `BifProcess::setup_closure_entry` and return `NativeOutcome::ApplyFunCall`.
-//! The matching continuation resumes the operation after the callback returns.
-//! This keeps callbacks preemptible and lets them park on `receive`. Unit-test
-//! process stubs use the synchronous `apply_fun` fallback instead.
+//! On a real interpreter these operations set up each closure call through
+//! `BifProcess::setup_closure_entry` and return `NativeOutcome::ApplyFunCall`;
+//! the matching `resume_lists_*` hook continues the operation after the closure
+//! returns. That keeps callbacks preemptible and lets them park on a
+//! `receive`. Process stubs that cannot lay out a closure drive the
+//! synchronous `apply_fun` fallback instead.
 
 #![forbid(unsafe_code)]
 
@@ -83,13 +76,10 @@ fn list_arg_to_vec(term: &Term) -> Result<Vec<Term>, Exception> {
 
 /// Call the ordering fun `Fun(A, B)` and interpret the return as a boolean.
 ///
-/// OTP spec: "ordering function" returns `true` if `A =< B` in the ordering.
-/// The ordering path scrutinises the result with `case Fun(X, Y) of true ->
-/// ...; false -> ... end`, so any return other than the exact atoms `true` /
-/// `false` raises `error:{case_clause, Value}`. OTP source:
-/// `lib/stdlib/src/lists.erl:1888` (`sort/2`), `:1979` (`usort/2`),
-/// `:fmerge2_1` / `:ufmerge2_*` (`merge/3`, `umerge/3`). Verified against live
-/// OTP 29.0.1: `lists:sort(fun(_,_) -> ok end, [2,1]) -> error:{case_clause,ok}`.
+/// The ordering function returns `true` if `A =< B` in the ordering. The
+/// ordering path scrutinises the result with `case Fun(X, Y) of true -> ...;
+/// false -> ... end`, so any return other than the exact atoms `true` or
+/// `false` raises `error:{case_clause, Value}`.
 fn call_ord_fun<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
@@ -119,9 +109,9 @@ fn scrutinize_ord(result: Term) -> Result<bool, Exception> {
     }
 }
 
-/// Interpret a `lists:filtermap/2` callback return: `false` -> drop,
-/// `true` -> keep `elem`, `{true, V}` -> push `V`, else
-/// `error:{case_clause, V}`. OTP `lib/stdlib/src/lists.erl:2604`.
+/// Interpret a `lists:filtermap/2` callback return: `false` drops the element,
+/// `true` keeps `elem`, `{true, V}` pushes `V`, and any other value raises
+/// `error:{case_clause, V}`.
 fn scrutinize_filtermap(result: Term, elem: &Term) -> Result<Option<Term>, Exception> {
     match result.view() {
         ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(None),
@@ -156,31 +146,23 @@ fn try_setup<P: BifProcess + ?Sized>(
 // lists:sort/2 -- OTP stdlib, line 1876
 // ---------------------------------------------------------------------------
 
-/// `lists:sort/2` -- sort `List` using `Fun` as the ordering comparator.
+/// `lists:sort/2`: sort `List` using `Fun` as the ordering comparator.
 ///
 /// `Fun(A, B)` must return `true` if `A` is less-than-or-equal to `B`.
 ///
-/// ## Error semantics (OTP 29.0.1 source: `lib/stdlib/src/lists.erl` lines 1882-1887)
+/// # Errors
 ///
-/// OTP has three head clauses:
+/// The error class depends on the list length, mirroring OTP's head clauses:
 ///
-/// ```erlang
-/// sort(Fun, []) when is_function(Fun, 2) -> [];
-/// sort(Fun, [_] = L) when is_function(Fun, 2) -> L;
-/// sort(Fun, [X, Y | T]) ->
-///     case Fun(X, Y) of ...
-/// ```
+/// - For an empty or single-element list, the matching clause carries an
+///   `is_function(Fun, 2)` guard, so a non-function `Fun` fails the guard with
+///   no clause to match and the call raises `function_clause`.
+/// - For two or more elements, the matching clause has no guard; a non-callable
+///   `Fun` is reached at the call site and raises `{badfun, Fun}`.
 ///
-/// The empty-list and single-element clauses carry `is_function(Fun, 2)` guards:
-/// a non-function `Fun` fails the guard, no other clause matches, and the BEAM
-/// raises `error:function_clause`.
-///
-/// The two-or-more-element clause has NO guard. If `Fun` is not callable the
-/// runtime attempts `Fun(X, Y)` and raises `error:{badfun, Fun}`.
-///
-/// So the error class depends on the list length:
-/// - 0 or 1 elements + bad Fun -> `function_clause`
-/// - 2+ elements + bad Fun     -> `{badfun, Fun}`
+/// A non-list `List` matches no clause and raises `function_clause`. An
+/// ordering-fun return other than `true` or `false` raises
+/// `{case_clause, Value}`.
 pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -209,9 +191,9 @@ pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
 }
 
 /// Begin a resumable comparator merge-sort. Shared by `sort/2`, `usort/2`,
-/// and `maps:iterator/2` (via the maps trap-entry). On a real interpreter the
-/// first comparator pair is set up for trap+resume; on a stub process the sort
-/// runs synchronously and the `post` step is applied inline.
+/// and `maps:iterator/2` (via the maps iterator entry). On a real interpreter
+/// the first comparator pair is set up for resumable dispatch; on a stub
+/// process the sort runs synchronously and the `post` step is applied inline.
 pub fn start_resumable_sort<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
@@ -438,14 +420,17 @@ fn setup_dedup_compare<P: BifProcess + ?Sized>(
 // lists:usort/2 -- OTP stdlib, line 1966
 // ---------------------------------------------------------------------------
 
-/// `lists:usort/2` -- sort `List` using `Fun` as the ordering comparator,
-/// removing duplicates.
+/// `lists:usort/2`: sort `List` using `Fun` as the ordering comparator, removing
+/// duplicates.
 ///
-/// Two elements A, B are considered equal if `Fun(A, B)` is `true` AND
-/// `Fun(B, A)` is also `true`. OTP source: `lib/stdlib/src/lists.erl:1979`:
-/// `usort_1(Fun, X, [Y | L]) -> case Fun(X, Y) of true -> case Fun(Y, X) of true -> ...`.
+/// Two elements `A` and `B` are considered equal when `Fun(A, B)` and
+/// `Fun(B, A)` both return `true`.
 ///
-/// Raises `error:function_clause` if `Fun` is not a 2-arity function.
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not a 2-arity function, or if `List`
+/// is not a proper list. An ordering-fun return other than `true` or `false`
+/// raises `{case_clause, Value}`.
 pub fn lists_usort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -466,14 +451,16 @@ pub fn lists_usort_2_ho<P: BifProcess + ?Sized>(
 // lists:merge/3 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:merge/3` -- merge two sorted lists `L1` and `L2` using `Fun`.
+/// `lists:merge/3`: merge two sorted lists `L1` and `L2` using `Fun`.
 ///
-/// Both lists must be sorted according to `Fun` before evaluating this
-/// function. When two elements compare equal, the element from `L1` is
-/// picked first (stability). OTP source: `lib/stdlib/src/lists.erl` line
-/// ~1921: `merge(Fun, L1, L2) when is_function(Fun, 2)`.
+/// Both lists must be sorted according to `Fun` before the call. When two
+/// elements compare equal, the element from `L1` is taken first (stability).
 ///
-/// Raises `error:function_clause` if `Fun` is not a 2-arity function.
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not a 2-arity function, or if either
+/// list is not proper. An ordering-fun return other than `true` or `false`
+/// raises `{case_clause, Value}`.
 pub fn lists_merge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -620,14 +607,17 @@ impl MergeWork {
 // lists:umerge/3 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:umerge/3` -- merge two sorted, duplicate-free lists using `Fun`,
-/// removing duplicates in the result.
+/// `lists:umerge/3`: merge two sorted, duplicate-free lists using `Fun`,
+/// removing duplicates from the result.
 ///
-/// OTP source: `lib/stdlib/src/lists.erl`. Elements are considered equal if
-/// `Fun(A, B)` is `true` AND `Fun(B, A)` is also `true`. In case of equality,
-/// the element from `L1` is kept.
+/// Elements are considered equal when `Fun(A, B)` and `Fun(B, A)` both return
+/// `true`. On equality the element from `L1` is kept.
 ///
-/// Raises `error:function_clause` if `Fun` is not a 2-arity function.
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not a 2-arity function, or if either
+/// list is not proper. An ordering-fun return other than `true` or `false`
+/// raises `{case_clause, Value}`.
 pub fn lists_umerge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -650,18 +640,20 @@ pub fn lists_umerge_3_ho<P: BifProcess + ?Sized>(
 // lists:filtermap/2 -- OTP stdlib, line 2597
 // ---------------------------------------------------------------------------
 
-/// `lists:filtermap/2` -- combined filter + map.
+/// `lists:filtermap/2`: combined filter and map.
 ///
 /// For each element `Elem` in `List`, calls `Fun(Elem)`:
-/// - `false`        -> drop the element.
-/// - `true`         -> keep `Elem` unchanged.
-/// - `{true, Val}`  -> replace `Elem` with `Val`.
+/// - `false` drops the element,
+/// - `true` keeps `Elem` unchanged,
+/// - `{true, Val}` replaces `Elem` with `Val`.
 ///
-/// OTP source: `lib/stdlib/src/lists.erl:2597`:
-/// `filtermap(F, List) when is_function(F, 1)`.
-/// Note: `F` is arity 1, not 2 (unlike the `maps:filtermap/2` which is arity 2).
+/// `Fun` is arity 1 (unlike `maps:filtermap/2`, which is arity 2).
 ///
-/// Raises `error:function_clause` if `Fun` is not arity 1.
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not arity 1, or if `List` is not a
+/// proper list. A callback return other than `false`, `true`, or `{true, V}`
+/// raises `{case_clause, Value}`.
 pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -740,13 +732,13 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
 // lists:zipwith/3 -- OTP stdlib, line 922
 // ---------------------------------------------------------------------------
 
-/// `lists:zipwith/3` -- apply `Fun(X, Y)` element-wise to `L1` and `L2`,
-/// collecting results into a new list.
+/// `lists:zipwith/3`: apply `Fun(X, Y)` element-wise to `L1` and `L2`,
+/// collecting the results into a new list.
 ///
-/// OTP source: `lib/stdlib/src/lists.erl:922`:
-/// `zipwith(F, Xs, Ys) -> zipwith(F, Xs, Ys, fail)`.
-/// Raises `error:function_clause` if `Fun` is not arity 2 or if `L1` and
-/// `L2` have different lengths (with the `fail` behaviour OTP's default).
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not arity 2, if either list is not
+/// proper, or if `L1` and `L2` differ in length (OTP's default `fail` mode).
 pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -818,13 +810,13 @@ pub(crate) fn lists_zipwith_3_inner<P: BifProcess + ?Sized>(
 // lists:zipwith3/4 -- OTP stdlib, line 982
 // ---------------------------------------------------------------------------
 
-/// `lists:zipwith3/4` -- apply `Fun(X, Y, Z)` element-wise to `L1`, `L2`,
-/// and `L3`, collecting results into a new list.
+/// `lists:zipwith3/4`: apply `Fun(X, Y, Z)` element-wise to `L1`, `L2`, and
+/// `L3`, collecting the results into a new list.
 ///
-/// OTP source: `lib/stdlib/src/lists.erl:982`:
-/// `zipwith3(F, Xs, Ys, Zs) -> zipwith3(F, Xs, Ys, Zs, fail)`.
-/// Raises `error:function_clause` if `Fun` is not arity 3 or if the three
-/// lists have different lengths.
+/// # Errors
+///
+/// Raises `function_clause` if `Fun` is not arity 3, if any list is not
+/// proper, or if the three lists differ in length (OTP's default `fail` mode).
 pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,

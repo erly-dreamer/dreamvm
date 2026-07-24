@@ -1,20 +1,18 @@
-//! Resumable drivers for the comparator-merge HO BIFs (`lists:sort/2`,
-//! `lists:usort/2`, `lists:merge/3`, `lists:umerge/3`, and -- via the lists
-//! sort -- `maps:iterator/2` fun-order).
+//! Resumable drivers for the comparator-merge higher-order BIFs
+//! (`lists:sort/2`, `lists:usort/2`, `lists:merge/3`, `lists:umerge/3`, and,
+//! through the lists sort, `maps:iterator/2` fun-order).
 //!
-//! The plain-data state structs live in `dreamvm-error`
-//! (`MergeSortState`, `DedupState`, `DedupSub`) so the `ApplyFunContinuation`
-//! can name them without a layer cycle. The driver *logic* (the gnarly
-//! bottom-up index arithmetic) lives here as free functions over
-//! `&mut MergeSortState` -- one tested home for the index math.
+//! The plain-data state structs (`MergeSortState`, `DedupState`, `DedupSub`)
+//! live in `dreamvm-error` so `ApplyFunContinuation` can name them without a
+//! dependency cycle. The driver logic, the bottom-up index arithmetic, lives
+//! here as free functions over `&mut MergeSortState`, giving the index math a
+//! single tested home. Because `MergeSortState` is defined in another crate,
+//! Rust's orphan rule forbids inherent impls here; free functions are the
+//! idiomatic equivalent.
 //!
-//! `MergeSortState` is defined in another crate, so Rust's orphan rule
-//! forbids inherent impls here; free functions are the idiomatic equivalent.
-//!
-//! The bottom-up merge-sort driver replicates `higher_order::merge_sort_by_fun`
-//! exactly -- same run-pair order, same "take left on `=<`" stability -- so the
-//! resumable path produces a byte-identical ordering to the synchronous
-//! fallback.
+//! The bottom-up merge-sort driver replicates the synchronous sort exactly:
+//! same run-pair order, same "take left on `=<`" stability. The resumable path
+//! therefore produces the same ordering as the synchronous fallback.
 
 #![forbid(unsafe_code)]
 

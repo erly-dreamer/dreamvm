@@ -19,15 +19,11 @@ use num_bigint::BigInt as NumBigInt;
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Walk a proper-list `Term` into a `Vec<Term>`, returning `None` if the
-/// term is not a proper list (including if the tail is not `Nil`).
+/// Walk a proper-list `Term` into a `Vec<Term>`, returning `None` if the term
+/// is not a proper list (including if the tail is not `Nil`).
 ///
-/// Walks the cons spine by *borrow* (`view()`), cloning only each head
-/// element into the returned `Vec`. The earlier shape cloned the entire
-/// spine up front (`list.clone()`, O(n) cons-cell allocations) and then
-/// destructured the clones; that whole-spine allocation is gone now -- the
-/// returned `Vec` still owns cloned elements (unavoidable when the caller
-/// borrows the input), but no intermediate cons cells are allocated.
+/// Walks the cons spine by borrow (`view()`), cloning only each head element
+/// into the returned `Vec`; no intermediate cons cells are allocated.
 pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
     let mut acc = Vec::new();
     let mut cur: &Term = list;
@@ -91,13 +87,11 @@ pub(crate) fn vec_to_list(elems: Vec<Term>) -> Term {
 /// Numeric `Term` addition with BEAM mixed-arithmetic promotion, for the
 /// `sum/1` accumulator.
 ///
-/// Mirrors `erlang:+/2` (`erts_mixed_plus`): Int+Int stays small when it fits
+/// Mirrors OTP's `erts_mixed_plus`: `Int + Int` stays small when it fits in
 /// `i64` and promotes to bignum on overflow; any Float operand yields a Float;
 /// a non-number operand raises `badarith`. `lists:sum/1` is the only consumer,
-/// so this lives here rather than pulling in the `dreamvm-bif-erlang` (layer-6
-/// sibling) arithmetic surface.
-///
-/// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus`.
+/// so this lives here rather than depending on the `dreamvm-bif-erlang`
+/// arithmetic surface.
 fn add_terms(acc: &Term, elem: &Term) -> Result<Term, Exception> {
     match (acc.view(), elem.view()) {
         (ReprView::Int(x), ReprView::Int(y)) => {
@@ -211,19 +205,19 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 // lists:reverse/2 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
 
-/// `lists:reverse/2` -- reverse `List1` with `Tail` appended.
+/// `lists:reverse/2`: reverse `List1`, appending `Tail` as the new tail.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_lists.c:1246` `lists_reverse_2`.
-/// Behaviour: reverses the first argument as a proper list, appending
-/// the second argument as the new tail. `reverse([], T)` returns `T`
-/// unchanged. Raises `badarg` if the first arg is not a proper list.
+/// Reverses the first argument as a proper list and appends the second
+/// argument as the new tail. `reverse([], T)` returns `T` unchanged.
 ///
-/// BEAM `bif.tab` line 435: `bif lists:reverse/2`.
+/// # Errors
 ///
-/// OTP `lists_reverse_alloc` (`erl_bif_lists.c:1147`) charges
-/// `CELLS_PER_RED = 40` and traps with the remaining input plus accumulated
-/// output. DREAM retains those terms in a process-owned continuation and
-/// bounds each activation to one 4,000-reduction slice (160,000 cells).
+/// Raises `badarg` if the first argument is not a proper list.
+///
+/// OTP bounds each activation of `lists_reverse_alloc` to 40 cells per
+/// reduction and traps with the remaining input plus accumulated output.
+/// DREAM retains those terms in a process-owned continuation and bounds each
+/// activation to one 4,000-reduction slice (160,000 cells).
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "reverse",
@@ -324,10 +318,10 @@ impl YieldingBifContinuation for ReverseContinuation {
 // lists:reverse/1 -- OTP stdlib (Erlang-implemented, calls reverse/2)
 // ---------------------------------------------------------------------------
 
-/// `lists:reverse/1` -- reverse a proper list.
+/// `lists:reverse/1`: reverse a proper list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl` `reverse/1` is Erlang-implemented with
-/// explicit clauses, not a thin wrapper over the reverse/2 BIF:
+/// OTP implements `reverse/1` in Erlang with explicit clauses, not as a thin
+/// wrapper over the `reverse/2` BIF:
 ///
 /// ```erlang
 /// reverse([] = L) -> L;
@@ -340,14 +334,14 @@ impl YieldingBifContinuation for ReverseContinuation {
 /// inputs (verified on live OTP 28.3):
 ///
 /// - A non-list, or a single-element improper list `[X | Y]` where `Y` is
-///   not a list, matches no clause -> `function_clause`.
-/// - A 2+-element list with an improper tail (e.g. `[1, 2 | 3]`) matches
-///   `[A, B | L]` and delegates to the reverse/2 BIF, which raises `badarg`
-///   on the non-list `L`.
+///   not a list, matches no clause and raises `function_clause`.
+/// - A two-or-more-element list with an improper tail (e.g. `[1, 2 | 3]`)
+///   matches `[A, B | L]` and delegates to the `reverse/2` BIF, which raises
+///   `badarg` on the non-list `L`.
 /// - A proper list reverses normally.
 ///
 /// Inputs of two or more cells delegate to the same bounded state machine as
-/// `reverse/2`, after preserving these Erlang clause-specific edge cases.
+/// `reverse/2`, after preserving these clause-specific edge cases.
 #[dreamvm_bif_macro::bif(
     module = "lists",
     name = "reverse",
@@ -382,16 +376,16 @@ pub fn bif_reverse_1(list: Term) -> Result<NativeOutcome, Exception> {
 // lists:append/2 -- OTP stdlib (Erlang-implemented as `L1 ++ L2`)
 // ---------------------------------------------------------------------------
 
-/// `lists:append/2` -- concatenate two lists.
+/// `lists:append/2`: concatenate two lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:233` `append(L1, L2) -> L1 ++ L2`.
-/// Equivalent to the `++` operator. Raises `badarg` if the first arg is
-/// not a proper list (improper tail is allowed by OTP for the first arg
-/// when the second arg replaces it, but we raise `badarg` on non-list).
+/// Equivalent to the `++` operator (`append(L1, L2) -> L1 ++ L2`).
 ///
-/// K3 Gap B: identical cost shape to `erlang:++/2` -- it *is* `++`. OTP walks
-/// the LHS and charges `count / ELEMENTS_PER_RED` with `ELEMENTS_PER_RED = 32`
-/// (`erl_bif_lists.c:62,75`). Cost DSL `len(arg1) / 32` over the copied LHS.
+/// # Errors
+///
+/// Raises `badarg` if the first argument is not a proper list.
+///
+/// OTP walks the LHS of `++` and charges one reduction per 32 elements copied;
+/// this BIF uses the same cost shape.
 #[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 2, cost = "len(arg1) / 32")]
 pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     // Collect list1 into a vector, then build list1 ++ list2.
@@ -407,32 +401,33 @@ pub fn bif_append_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 // lists:append/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:append/1` -- concatenate a list of lists.
+/// `lists:append/1`: concatenate a list of lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:251`:
+/// Mirrors OTP's three clauses:
+///
 /// ```text
 /// append([E]) -> E;
 /// append([H|T]) -> H ++ append(T);
 /// append([]) -> [].
 /// ```
-/// This faithfully mirrors the three clauses:
-/// - The LAST element is returned as-is via `append([E]) -> E`. It may be ANY
-///   term -- an improper list, a non-list, whatever. Verified against OTP 28.3:
-///   `lists:append([[1|2]]) -> [1|2]`, `lists:append([5]) -> 5`,
-///   `lists:append([abc]) -> abc`.
-/// - Each NON-last element `H` is joined via `H ++ append(T)` (`append/2`),
-///   which requires `H` to be a proper list and raises `badarg` otherwise.
-///   The right operand (the recursive tail) is taken as-is, so a final
-///   improper element flows through: `lists:append([[1,2],[3|4]]) -> [1,2,3|4]`.
-/// - A non-list / improper OUTER argument matches no clause and raises
-///   `function_clause`. Verified: `lists:append(foo) -> error:function_clause`.
 ///
-/// K3 Gap B: `append/1` is repeated `++` (`H ++ append(T)`), so OTP charges
-/// the same `count / 32` per join. `len(arg1)` counts the outer list of lists,
-/// a lower-bound proxy for the total elements joined; exact divisors and
-/// nested-depth accounting are latitude per the reduction-cost-model fidelity
-/// decision (growth + yielding within tolerance, not exact integers). Cost DSL
-/// `len(arg1) / 32`.
+/// - The LAST element is returned as-is via `append([E]) -> E`. It may be any
+///   term, including an improper list or a non-list (verified against OTP
+///   28.3: `lists:append([[1|2]]) -> [1|2]`, `lists:append([5]) -> 5`).
+/// - Each non-last element `H` is joined via `H ++ append(T)` (`append/2`),
+///   which requires `H` to be a proper list and raises `badarg` otherwise. The
+///   right operand is taken as-is, so a final improper element flows through:
+///   `lists:append([[1,2],[3|4]]) -> [1,2,3|4]`.
+/// - A non-list or improper OUTER argument matches no clause and raises
+///   `function_clause`.
+///
+/// # Errors
+///
+/// `badarg` for a non-proper-list non-last element; `function_clause` for a
+/// non-list outer argument.
+///
+/// `append/1` is repeated `++` (`H ++ append(T)`), so OTP charges the same
+/// one-reduction-per-32-joins cost.
 #[dreamvm_bif_macro::bif(module = "lists", name = "append", arity = 1, cost = "len(arg1) / 32")]
 pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
     append_1_inner(list_of_lists)
@@ -464,23 +459,23 @@ fn append_1_inner(term: Term) -> Result<Term, Exception> {
 // lists:concat/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:concat/1` -- concatenate a list of atoms/integers/strings to a charlist.
+/// `lists:concat/1`: concatenate a list of atoms, integers, and strings into a
+/// charlist.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1280` `concat(List) -> flatmap(fun thing_to_list/1, List)`.
-/// OTP: `lib/stdlib/src/lists.erl:1290` `thing_to_list/1`:
-///   integer X -> integer_to_list(X)  (decimal digits)
-///   atom X    -> atom_to_list(X)     (UTF-8 codepoints)
-///   list X    -> X                   (assumed to be a string, flattened as-is)
+/// Equivalent to `flatmap(fun thing_to_list/1, List)`. `thing_to_list/1`
+/// converts an integer to its decimal digits, an atom to its UTF-8 codepoints,
+/// and a list is passed through as-is (assumed to be a string).
 ///
-/// Returns a charlist (list of integer codepoints), not an atom.
-/// Example: `concat([doc, '/', file])` -> `[100,111,99,47,102,105,108,101]`
-/// (= `"doc/file"` as a charlist).
+/// Returns a charlist (a list of integer codepoints), not an atom. For example,
+/// `concat([doc, '/', file])` yields `[100,111,99,47,102,105,108,101]` (the
+/// charlist `"doc/file"`). Accepts atoms, integers, floats, and string lists,
+/// matching OTP's `thing_to_list/1` guards. Floats stringify via
+/// `float_to_list/1` in its `[{scientific, 20}]` form, so
+/// `concat([hello, 1.5])` is `"hello1.50000000000000000000e+00"`.
 ///
-/// Accepts atoms, integers, floats, and (string) lists, matching OTP's
-/// `thing_to_list/1` guards. Floats stringify via `float_to_list/1`
-/// (`[{scientific, 20}]` form), so `concat([hello, 1.5])` is
-/// `"hello1.50000000000000000000e+00"`. Returns `badarg` on any other
-/// element type. OTP source: `lib/stdlib/src/lists.erl:1280-1286`.
+/// # Errors
+///
+/// Raises `badarg` on any other element type.
 #[dreamvm_bif_macro::bif(module = "lists", name = "concat", arity = 1, cost = 3)]
 pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&things).ok_or_else(Exception::badarg_no_interner)?;
@@ -492,13 +487,12 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
     Ok(vec_to_list(codepoints))
 }
 
-/// `thing_to_list/1` helper per OTP `lib/stdlib/src/lists.erl:1290`.
+/// `thing_to_list/1` helper, mirroring OTP's conversion guards.
 ///
-/// Converts one element to its codepoint sequence and appends to `out`.
-/// integer X -> decimal representation codepoints (integer_to_list semantics)
-/// atom X    -> UTF-8 codepoints of the atom name (atom_to_list semantics)
-/// list X    -> the list elements appended as-is (string passthrough)
-/// Raises badarg on any other type (matching OTP's guard failure).
+/// Converts one element to its codepoint sequence and appends to `out`:
+/// an integer yields its decimal representation, an atom yields the UTF-8
+/// codepoints of its name, and a list is appended as-is (string passthrough).
+/// Raises `badarg` on any other type.
 fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     match elem.into_repr_owned() {
         ReprOwned::Atom(a) => {
@@ -545,11 +539,14 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 // lists:flatten/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:flatten/1` -- flatten a deep list.
+/// `lists:flatten/1`: flatten a deep list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1303` `flatten(List) when is_list(List) ->
-/// do_flatten(List, [])`. Iteratively flattens nested lists. Non-list
-/// elements are kept as-is. Raises `badarg` on non-list input.
+/// Iteratively flattens nested lists; non-list elements are kept as-is.
+///
+/// # Errors
+///
+/// A non-list top-level argument fails OTP's `is_list(List)` guard and raises
+/// `function_clause`, not `badarg` (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 1, cost = 3)]
 pub fn bif_flatten_1(list: Term) -> Result<Term, Exception> {
     let mut result = Vec::new();
@@ -613,13 +610,13 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 // lists:flatten/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:flatten/2` -- flatten with tail appended.
+/// `lists:flatten/2`: flatten a deep list with `Tail` appended.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1320`
-/// `flatten(List, Tail) when is_list(List), is_list(Tail)` is the only clause --
-/// a non-list `List` OR `Tail` fails the guard and raises `function_clause`,
-/// not `badarg`. Verified against OTP 29.0.1: `lists:flatten(1, [2])` and
-/// `lists:flatten([1], x)` both raise `error:function_clause`.
+/// # Errors
+///
+/// OTP's only clause guards `is_list(List), is_list(Tail)`, so a non-list
+/// `List` or `Tail` fails the guard and raises `function_clause`, not `badarg`
+/// (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 2, cost = 3)]
 pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
     if !matches!(tail.view(), ReprView::Nil | ReprView::Cons(_, _)) {
@@ -640,14 +637,11 @@ pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
 // lists:last/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:last/1` -- return the last element of a non-empty list.
+/// `lists:last/1`: return the last element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:467` `last([E|Es]) -> last(E, Es)`. This is a
-/// pure-Erlang function whose single head clause pattern-matches `[E|Es]`, so
-/// every invalid input (empty list OR non-list) raises `function_clause`, not
-/// `badarg`. Verified against OTP 28.3: `lists:last([])` and `lists:last(foo)`
-/// both raise `error:function_clause`. The reason atom is observable in a
-/// `try ... catch error:function_clause` clause.
+/// This is a pure-Erlang function whose single head clause pattern-matches
+/// `[E|Es]`, so every invalid input (an empty list or a non-list) raises
+/// `function_clause`, not `badarg` (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "last", arity = 1, cost = 3)]
 pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
     // Must be non-empty.
@@ -671,15 +665,12 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
 // lists:nth/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:nth/2` -- return the Nth element of a list (1-indexed).
+/// `lists:nth/2`: return the Nth element of a list (1-indexed).
 ///
-/// OTP: `lib/stdlib/src/lists.erl:318` `nth(1, [H|_]) -> H; nth(N, [_|_]=L)
-/// when is_integer(N), N > 1 -> ...`. N is 1-indexed; `nth(1, L)` returns the
-/// head. Every invalid input raises `function_clause` (no clause matches),
-/// never `badarg`: N < 1, non-integer N, non-list, and N > length all fall
-/// through the head guards or the `nth_1` recursion base. Verified against
-/// OTP 28.3: `lists:nth(0, [a])`, `lists:nth(a, [a])`, `lists:nth(2, foo)`,
-/// and `lists:nth(5, [a])` all raise `error:function_clause`.
+/// `N` is 1-indexed; `nth(1, L)` returns the head. Every invalid input raises
+/// `function_clause` (no clause matches), never `badarg`: `N < 1`, a
+/// non-integer `N`, a non-list, and `N > length` all fall through the head
+/// guards or the recursion base (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "nth", arity = 2, cost = 3)]
 pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
@@ -706,17 +697,12 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
 // lists:nthtail/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:nthtail/2` -- return the list after the first N elements (0-indexed).
+/// `lists:nthtail/2`: return the list after the first `N` elements (0-indexed).
 ///
-/// OTP: `lib/stdlib/src/lists.erl:349`
-/// `nthtail(0, []) -> []; nthtail(0, [_|_]=L) -> L; nthtail(1, [_|T]) -> T;`
-/// `nthtail(N, [_|_]=L) when is_integer(N), N > 1 -> nthtail_1(N, L).`
-/// N=0 returns the list unchanged. There is NO `badarg` clause: N < 0,
-/// non-integer N, N > length, a non-list, or an improper tail all fail to match
-/// a clause (or `nthtail_1` recurses onto `[]`) and raise `function_clause`.
-/// Verified against OTP 29.0.1: `lists:nthtail(5, [a,b])`,
-/// `lists:nthtail(-1, [a,b])`, `lists:nthtail(a, [1,2])`, and
-/// `lists:nthtail(1, foo)` all raise `error:function_clause`.
+/// `N = 0` returns the list unchanged. There is no `badarg` clause: `N < 0`, a
+/// non-integer `N`, `N > length`, a non-list, or an improper tail all fail to
+/// match a clause (or the recursion lands on `[]`) and raise `function_clause`
+/// (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "nthtail", arity = 2, cost = 3)]
 pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
@@ -754,11 +740,13 @@ pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
 // lists:prefix/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:prefix/2` -- return `true` if `List1` is a prefix of `List2`.
+/// `lists:prefix/2`: return `true` if `List1` is a prefix of `List2`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:383` `prefix([X|PreTail], [X|Tail]) ->
-/// prefix(PreTail, Tail); prefix([], List) when is_list(List) -> true; ...`.
-/// Returns `true` or `false`. Raises `badarg` if either argument is not a list.
+/// Returns `true` or `false`.
+///
+/// # Errors
+///
+/// Raises `badarg` if either argument is not a list.
 #[dreamvm_bif_macro::bif(module = "lists", name = "prefix", arity = 2, cost = 3)]
 pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
     let mut p = prefix;
@@ -788,11 +776,15 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
 // lists:suffix/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:suffix/2` -- return `true` if `List1` is a suffix of `List2`.
+/// `lists:suffix/2`: return `true` if `List1` is a suffix of `List2`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:412` `suffix(Suffix, List) -> Delta =
-/// length(List) - length(Suffix), Delta >= 0 andalso nthtail(Delta, List) =:= Suffix`.
-/// Returns `true` or `false`. Raises `badarg` on non-list arguments.
+/// Computes `Delta = length(List) - length(Suffix)` and tests
+/// `Delta >= 0 andalso nthtail(Delta, List) =:= Suffix`. Returns `true` or
+/// `false`.
+///
+/// # Errors
+///
+/// Raises `badarg` on non-list arguments.
 #[dreamvm_bif_macro::bif(module = "lists", name = "suffix", arity = 2, cost = 3)]
 pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
     let suf = term_to_vec(&suffix).ok_or_else(Exception::badarg_no_interner)?;
@@ -815,17 +807,19 @@ pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
 // lists:subtract/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:subtract/2` -- list difference (`L1 -- L2`).
+/// `lists:subtract/2`: list difference (`L1 -- L2`).
 ///
-/// OTP: `lib/stdlib/src/lists.erl:275` `subtract(L1, L2) -> L1 -- L2`.
-/// Each element in L2 removes the first matching occurrence in L1.
+/// Each element in `L2` removes the first matching occurrence in `L1`.
+///
+/// # Errors
+///
 /// Raises `badarg` on non-list arguments.
 ///
-/// OTP splits subtraction into independently trapping list-length, removal-set
-/// build, and result-sweep stages (`erl_bif_lists.c:574-921`). DREAM follows
-/// those source-backed work divisors (32 elements, 16 insertions, and 8 sweep
-/// checks per reduction) in a process-owned continuation. Both input spines are
-/// fully validated before a result is exposed, and every retained term remains
+/// OTP splits subtraction into independently trapping list-length,
+/// removal-set build, and result-sweep stages, with work divisors of 32
+/// elements, 16 insertions, and 8 sweep checks per reduction. DREAM follows
+/// those divisors in a process-owned continuation. Both input spines are fully
+/// validated before a result is exposed, and every retained term remains
 /// visible to process GC between scheduler turns.
 #[dreamvm_bif_macro::bif(
     module = "lists",
@@ -1210,12 +1204,12 @@ impl YieldingBifContinuation for SubtractContinuation {
 // lists:delete/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:delete/2` -- remove first occurrence of `Elem` from `List`.
+/// `lists:delete/2`: remove the first occurrence of `Elem` from `List`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:726` `delete(Item, [Item|Rest]) -> Rest;
+/// Mirrors OTP's `delete(Item, [Item|Rest]) -> Rest;
 /// delete(Item, [H|Rest]) -> [H|delete(Item, Rest)]; delete(_, []) -> []`.
-/// Returns the list with the first occurrence removed; if not present,
-/// returns the list unchanged.
+/// Returns the list with the first occurrence removed, or the list unchanged
+/// if `Elem` is absent.
 #[dreamvm_bif_macro::bif(module = "lists", name = "delete", arity = 2, cost = 3)]
 pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
     // OTP returns immediately when the first head matches, even if the
@@ -1236,13 +1230,11 @@ pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
 // lists:droplast/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:droplast/1` -- return all but the last element of a list.
+/// `lists:droplast/1`: return all but the last element of a list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:442` `droplast([_T]) -> []; droplast([H|T]) ->
-/// [H|droplast(T)]`. Pure-Erlang clauses with no `[]` head, so every invalid
-/// input (empty list OR non-list) raises `function_clause`, not `badarg`.
-/// Verified against OTP 28.3: `lists:droplast([])` and `lists:droplast(foo)`
-/// both raise `error:function_clause`.
+/// Pure-Erlang clauses with no `[]` head, so every invalid input (an empty
+/// list or a non-list) raises `function_clause`, not `badarg` (verified against
+/// OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "droplast", arity = 1, cost = 3)]
 pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -1257,13 +1249,11 @@ pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
 // lists:duplicate/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:duplicate/2` -- return a list of N copies of Elem.
+/// `lists:duplicate/2`: return a list of `N` copies of `Elem`.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:591` `duplicate(N, X) when is_integer(N), N >= 0`
-/// is the only clause -- N < 0 or a non-integer N fails the guard with no
-/// `badarg` fall-through and raises `function_clause`. Verified against OTP
-/// 29.0.1: `lists:duplicate(-1, x)` and `lists:duplicate(a, x)` both raise
-/// `error:function_clause`.
+/// OTP's only clause guards `is_integer(N), N >= 0`; `N < 0` or a non-integer
+/// `N` fails the guard with no `badarg` fall-through and raises
+/// `function_clause` (verified against OTP 29.0.1).
 #[dreamvm_bif_macro::bif(module = "lists", name = "duplicate", arity = 2, cost = 3)]
 pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
     let count = match n.view() {
@@ -1278,13 +1268,11 @@ pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
 // lists:min/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:min/1` -- return the minimum element of a non-empty list.
+/// `lists:min/1`: return the minimum element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:614` `min([H|T]) -> min(T, H)`. Single head
-/// clause matching `[H|T]`, so every invalid input (empty list OR non-list)
-/// raises `function_clause`, not `badarg`. Uses BEAM term ordering
-/// (`Term::cmp`). Verified against OTP 28.3: `lists:min([])` and
-/// `lists:min(foo)` both raise `error:function_clause`.
+/// Uses BEAM term ordering. A single head clause matches `[H|T]`, so every
+/// invalid input (an empty list or a non-list) raises `function_clause`, not
+/// `badarg` (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "min", arity = 1, cost = 3)]
 pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -1304,13 +1292,11 @@ pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
 // lists:max/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:max/1` -- return the maximum element of a non-empty list.
+/// `lists:max/1`: return the maximum element of a non-empty list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:638` `max([H|T]) -> max(T, H)`. Single head
-/// clause matching `[H|T]`, so every invalid input (empty list OR non-list)
-/// raises `function_clause`, not `badarg`. Uses BEAM term ordering
-/// (`Term::cmp`). Verified against OTP 28.3: `lists:max([])` raises
-/// `error:function_clause`.
+/// Uses BEAM term ordering. A single head clause matches `[H|T]`, so every
+/// invalid input (an empty list or a non-list) raises `function_clause`, not
+/// `badarg` (verified against OTP 28.3).
 #[dreamvm_bif_macro::bif(module = "lists", name = "max", arity = 1, cost = 3)]
 pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
     let elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -1330,9 +1316,9 @@ pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
 // lists:sum/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:sum/1` -- return the sum of all elements in a numeric list.
+/// `lists:sum/1`: return the sum of all elements in a numeric list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl`:
+/// Mirrors OTP's accumulator clauses:
 ///
 /// ```erlang
 /// sum(L)          -> sum(L, 0).
@@ -1340,15 +1326,17 @@ pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
 /// sum([], Sum)    -> Sum.
 /// ```
 ///
-/// The clause structure dictates the exception class (verified on live OTP
-/// 28.3):
+/// # Errors
 ///
-/// - A non-number element makes the `Sum + H` arithmetic fail -> `badarith`.
+/// The clause structure dictates the exception class (verified on OTP 28.3):
+///
+/// - A non-number element makes `Sum + H` fail and raises `badarith`.
 /// - A non-list argument, or an improper tail (e.g. `[1, 2 | 3]`), reaches a
-///   non-`[H|T]`/non-`[]` value in `sum/2` and matches no clause ->
+///   non-`[H|T]`/non-`[]` value in `sum/2`, matches no clause, and raises
 ///   `function_clause`.
-/// - Float elements promote the accumulator to a float, matching BEAM's
-///   mixed-arithmetic rules; integers overflowing `i64` promote to bignum.
+///
+/// Float elements promote the accumulator to a float (BEAM mixed arithmetic);
+/// integers overflowing `i64` promote to bignum.
 #[dreamvm_bif_macro::bif(module = "lists", name = "sum", arity = 1, cost = 3)]
 pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
     // Accumulator starts at the small integer 0, exactly as OTP's `sum(L, 0)`.
@@ -1374,16 +1362,14 @@ pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
 // lists:zip/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:zip/2` -- zip two equal-length lists into a list of 2-tuples.
+/// `lists:zip/2`: zip two equal-length lists into a list of 2-tuples.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:786-800` (the `zip/3` body reached via
-/// `zip(Xs, Ys) -> zip(Xs, Ys, fail)`). Since OTP 26 `zip` is pure Erlang
-/// whose only matching clauses for the default `fail` mode are
-/// `zip([X|Xs],[Y|Ys],_)` and `zip([],[],fail)`. ANY other shape -- unequal
-/// lengths, an improper tail, or a non-list argument -- matches no clause and
-/// raises `function_clause`, not `badarg`. We mirror that by walking both
-/// spines in lockstep and raising `function_clause` the moment a clause-match
-/// would fail.
+/// Since OTP 26, `zip` is pure Erlang whose only matching clauses for the
+/// default `fail` mode are `zip([X|Xs],[Y|Ys],_)` and `zip([],[],fail)`. Any
+/// other shape (unequal lengths, an improper tail, or a non-list argument)
+/// matches no clause and raises `function_clause`, not `badarg`. Both spines
+/// are walked in lockstep and `function_clause` is raised the moment a
+/// clause-match would fail.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip", arity = 2, cost = 3)]
 pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
     let mut pairs = Vec::new();
@@ -1408,12 +1394,12 @@ pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
 // lists:unzip/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:unzip/1` -- unzip a list of 2-tuples into two lists.
+/// `lists:unzip/1`: unzip a list of 2-tuples into two lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:825-826`. The only matching clauses are
-/// `unzip([{X,Y}|Ts],Xs,Ys)` and `unzip([],Xs,Ys)`. A non-list argument, an
-/// improper tail, or an element that is not a 2-tuple matches no clause and
-/// raises `function_clause`, not `badarg`.
+/// The only matching clauses are `unzip([{X,Y}|Ts],Xs,Ys)` and
+/// `unzip([],Xs,Ys)`. A non-list argument, an improper tail, or an element
+/// that is not a 2-tuple matches no clause and raises `function_clause`, not
+/// `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "unzip", arity = 1, cost = 3)]
 pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     let mut xs = Vec::new();
@@ -1441,13 +1427,12 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
 // lists:zip3/3 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:zip3/3` -- zip three equal-length lists into a list of 3-tuples.
+/// `lists:zip3/3`: zip three equal-length lists into a list of 3-tuples.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:871-873` (the `zip3/4` body reached via
-/// `zip3(Xs, Ys, Zs) -> zip3(Xs, Ys, Zs, fail)`). As with `zip/2`, the only
-/// clauses matching the default `fail` mode are `zip3([X|Xs],[Y|Ys],[Z|Zs],_)`
-/// and `zip3([],[],[],fail)`. Unequal lengths, an improper tail, or a non-list
-/// argument match no clause and raise `function_clause`, not `badarg`.
+/// As with `zip/2`, the only clauses matching the default `fail` mode are
+/// `zip3([X|Xs],[Y|Ys],[Z|Zs],_)` and `zip3([],[],[],fail)`. Unequal lengths,
+/// an improper tail, or a non-list argument match no clause and raise
+/// `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip3", arity = 3, cost = 3)]
 pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
     let mut triples = Vec::new();
@@ -1474,9 +1459,9 @@ pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
 // lists:unzip3/1 -- OTP stdlib
 // ---------------------------------------------------------------------------
 
-/// `lists:unzip3/1` -- unzip a list of 3-tuples into three lists.
+/// `lists:unzip3/1`: unzip a list of 3-tuples into three lists.
 ///
-/// OTP: `lib/stdlib/src/lists.erl` `unzip3([{X,Y,Z}|Ts],...)` /
+/// The only matching clauses are `unzip3([{X,Y,Z}|Ts],...)` and
 /// `unzip3([],...)`. A non-list argument, an improper tail, or an element that
 /// is not a 3-tuple matches no clause and raises `function_clause`, not
 /// `badarg`.
