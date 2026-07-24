@@ -1,3 +1,13 @@
+//! Typed Rust counter assembled with a Mix (Elixir) application into one
+//! `dreamvm build` executable and placed under ordinary OTP supervision. The
+//! Elixir supervisor starts this service with `dreamvm:spawn_native/3` as a
+//! `:permanent` child and calls it through `GenServer.call/2`; a crash
+//! request panics the process, the supervisor restarts it, and its state
+//! resets to zero.
+//!
+//! `dream.build.toml` selects the `elixir` runtime profile, compiles the Mix
+//! application, and links this crate. See the example `README.md` and
+//! `docs/rust-interop/07-assembly.md`.
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;
 
