@@ -1,19 +1,19 @@
 //! A private in-process EPMD daemon for integration tests.
 //!
-//! Distribution and node tests need a live daemon for registration and lookup.
-//! [`EpmdGuard`] runs the erly-owned EPMD host on an OS-assigned loopback port
-//! and tears it down on drop, so suites do not touch a system-wide daemon and
-//! can run in parallel.
+//! Distribution and node tests need a live daemon for node registration and
+//! port lookup. [`EpmdGuard`] runs the in-process EPMD host on an OS-assigned
+//! loopback port and tears it down on drop, so suites never touch a system-wide
+//! daemon and can run in parallel.
 //!
-//! The in-process daemon speaks the real EPMD protocol (ALIVE2_REQ register,
-//! PORT_PLEASE2_REQ, NAMES_REQ) and honours EPMD's unregister-on-connection-close
-//! semantics (`epmd_srv.c:615-635`), so DREAM nodes that register via
-//! `erly_epmd_tokio::EpmdClient` against this daemon's [`EpmdGuard::addr`] behave
-//! with the same registration lifecycle they use against C `epmd`.
+//! The daemon speaks the real EPMD protocol (`ALIVE2_REQ` registration,
+//! `PORT_PLEASE2_REQ`, `NAMES_REQ`) and honours EPMD's
+//! unregister-on-connection-close semantics, so DREAM nodes that register via
+//! `erly_epmd_tokio::EpmdClient` against this guard's [`EpmdGuard::addr`] see
+//! the same registration lifecycle they have against a C `epmd`.
 //!
-//! # OTP reference
-//!
-//! EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
+//! The guard runs its daemon on a dedicated current-thread tokio runtime, so it
+//! works from both ordinary `#[test]` functions and `#[tokio::test]` without
+//! nesting or borrowing the caller's runtime.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc;
@@ -28,9 +28,9 @@ use tokio::sync::oneshot;
 /// A private in-process EPMD daemon on an ephemeral loopback port, shut down on
 /// drop.
 ///
-/// The daemon runs on its own dedicated current-thread tokio runtime, so the
-/// guard is constructible and droppable from any context -- a plain `#[test]`,
-/// a `#[tokio::test]`, anywhere -- without colliding with (or requiring) the
+/// The daemon runs on a dedicated current-thread tokio runtime, so the guard
+/// can be constructed and dropped from any context (a plain `#[test]`, a
+/// `#[tokio::test]`, or any caller) without colliding with or requiring the
 /// caller's runtime.
 pub struct EpmdGuard {
     addr: SocketAddr,
@@ -42,8 +42,12 @@ pub struct EpmdGuard {
 
 impl EpmdGuard {
     /// Bind the in-process EPMD daemon to an OS-assigned ephemeral loopback port
-    /// and start serving. Panics if the daemon cannot bind (a genuine OS
-    /// failure, not a missing-toolchain skip).
+    /// and start serving.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon cannot bind its loopback port. This is a genuine OS
+    /// failure, not a missing-toolchain skip.
     pub fn start() -> Self {
         // The daemon's TcpListener::bind and accept loop need a tokio runtime.
         // Give the guard its own current-thread runtime on a dedicated thread so
@@ -137,19 +141,19 @@ impl Drop for EpmdGuard {
     }
 }
 
-/// The dflag set an erly initiator advertises when dialing DREAM's acceptor,
-/// modelling a normal (VISIBLE) OTP node. Mirrors the *visible* arm of
+/// The distribution-flag set an erly initiator advertises when dialing DREAM's
+/// acceptor, modelling a normal (visible) OTP node. Mirrors the visible arm of
 /// `dreamvm_distribution::client::default_dflags(true)`; kept in sync with that
 /// function (see it for the canonical set).
 ///
-/// `DFLAG_PUBLISHED` is load-bearing: a node negotiates as VISIBLE only when
-/// BOTH peers advertise it (`negotiated_flags` is the AND of both sides). A
-/// normal node must publish so that a plain `net_kernel:monitor_nodes(true)`
-/// subscriber -- which OTP filters to VISIBLE peers only -- receives this
-/// peer's nodeup/nodedown. Omitting it made a "normal" test node negotiate as
-/// HIDDEN, which the OTP-faithful `monitor_nodes` `node_type` filter correctly
-/// drops (see `dreamvm_process::NodeTypeOpt::admits`). Tests that specifically
-/// model a hidden node should construct their own flags without this bit.
+/// `DFLAG_PUBLISHED` must be present: two peers negotiate as visible only when
+/// both advertise it (`negotiated_flags` is the AND of both sides). A normal
+/// node must publish so that a `net_kernel:monitor_nodes(true)` subscriber,
+/// which OTP filters to visible peers only, receives this peer's
+/// nodeup/nodedown. Omitting the flag makes a "normal" test node negotiate as
+/// hidden, which the `monitor_nodes` `node_type` filter then correctly drops
+/// (see `dreamvm_process::NodeTypeOpt::admits`). Tests that model a hidden node
+/// should construct their own flags without this bit.
 pub fn initiator_dflags() -> DFlags {
     DFlags::from_bits(
         DFlag::BigCreation.bits()
@@ -165,6 +169,11 @@ pub fn initiator_dflags() -> DFlags {
 }
 
 /// Build the initiator-side identity used by the erly client to dial DREAM.
+///
+/// # Panics
+///
+/// Panics if `node` is not a parseable node name. Callers pass static literals,
+/// so an unparseable name is an authoring error.
 pub fn initiator_identity(node: &str) -> HandshakeIdentity {
     let name = NodeName::parse(node).expect("valid initiator node name");
     HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, initiator_dflags())
