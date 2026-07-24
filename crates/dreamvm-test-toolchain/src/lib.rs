@@ -1,15 +1,58 @@
 //! Locate the OTP and Elixir installations used by DREAM's toolchain-backed
 //! tests.
 //!
-//! [`OtpInstallation::discover`] follows the same rule as the public
-//! `dreamvm-test` facade: use `DREAM_OTP_ROOT` when it names a directory,
-//! otherwise ask the `erl` on `PATH` for `code:root_dir()`. The resulting
-//! handle resolves reference tools and installed application code without
-//! assuming a package manager or a contributor's home directory.
+//! This is test infrastructure, excluded from the production dependency
+//! graph. Add `dreamvm-test-toolchain` to `[dev-dependencies]` when a test
+//! needs to resolve an OTP executable, list installed application `ebin`
+//! directories, or find one named application.
 //!
-//! This crate chooses an installation; it does not choose a version. DREAM's
-//! reference version remains pinned in the workspace `mise.toml`, and release
-//! preflight verifies that pin before running toolchain-backed coverage.
+//! # Quick start
+//!
+//! ```no_run
+//! # fn main() -> Result<(), dreamvm_test_toolchain::OtpToolchainError> {
+//! use dreamvm_test_toolchain::OtpInstallation;
+//!
+//! let otp = OtpInstallation::discover()?;
+//! let _erlc = otp.executable("erlc")?;
+//! let _stdlib = otp.app_ebin("stdlib")?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Background
+//!
+//! DREAM's reference OTP version is pinned in the workspace `mise.toml`, and
+//! committed fixture and oracle provenance record that version. This crate
+//! locates an installation of that toolchain without assuming a package
+//! manager or a contributor's home directory: [`OtpInstallation::discover`]
+//! checks `DREAM_OTP_ROOT`, then asks the `erl` on `PATH` for
+//! `code:root_dir()`; [`ElixirInstallation::discover`] checks
+//! `DREAM_ELIXIR_ROOT`, then asks the `elixir` on `PATH`. It does not select
+//! or verify the version. An explicit `DREAM_OTP_ROOT` is still useful for
+//! targeted compatibility work against a non-default installation.
+//!
+//! # Main entry points
+//!
+//! - [`OtpInstallation`] resolves an OTP root, its `bin` executables, and its
+//!   application `ebin` directories.
+//! - [`ElixirInstallation`] resolves an Elixir root and its application
+//!   `ebin` directories.
+//! - `discover()` on either type reads the environment and `PATH`;
+//!   `from_root()` selects an explicit root without environment access.
+//!
+//! # Related crates
+//!
+//! `dreamvm-test` is the public test facade; its `Vm::with_otp` and
+//! `otp_root` helpers build on [`OtpInstallation::discover`]. This crate
+//! exists separately so low-level crates such as `dreamvm` can reach
+//! discovery without a dependency cycle through the facade.
+//!
+//! # Runtime stance
+//!
+//! Synchronous. `discover()` shells out to `erl` or `elixir` as a subprocess
+//! when the environment variable is unset; `from_root()` and the inspectors
+//! are pure filesystem reads. The crate creates no async runtime. There are
+//! no Cargo feature flags.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
