@@ -1,16 +1,16 @@
 //! The `bif_module!` grouping construct.
 //!
-//! `bif_module!` binds a BEAM `module` (and optionally an ADR 0036
-//! `capability`) once for a group of `#[bif]` functions. It is a
-//! *pre-processor*, not a competing BIF surface: it stamps the header keys onto
-//! each contained `#[bif]` attribute that does not already carry them, then
-//! re-emits the items for the ordinary `#[bif]` attribute macro to expand. ADR
-//! 0003 keeps `#[bif]` as *the* canonical BIF surface; this only removes the
-//! per-function repetition of the module string.
+//! `bif_module!` binds a BEAM `module` (and optionally a `capability` tag)
+//! once for a group of `#[bif]` functions. It is a *pre-processor*, not a
+//! competing BIF surface: it stamps the header keys onto each contained
+//! `#[bif]` attribute that does not already carry them, then re-emits the
+//! items for the ordinary `#[bif]` attribute macro to expand. `#[bif]` is the
+//! canonical BIF surface; this only removes the per-function repetition of the
+//! module string.
 //!
-//! A function without a `#[bif]` attribute is emitted unchanged -- the block
-//! never turns a bare `fn` into a BIF, so the BEAM surface stays auditable at a
-//! glance (the anti-pattern `#[bif]` was chosen over: "every `pub fn` is
+//! A function without a `#[bif]` attribute is emitted unchanged. The block
+//! never turns a bare `fn` into a BIF, so the BEAM surface stays auditable at
+//! a glance (the anti-pattern `#[bif]` was chosen over: "every `pub fn` is
 //! secretly a BIF").
 
 use proc_macro2::TokenStream as TokenStream2;
@@ -19,7 +19,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Ident, Item, LitStr, Meta, Token};
 
-/// The statement form `bif_module!("mod");` -- a bare module string that emits
+/// The statement form `bif_module!("mod");`, a bare module string that emits
 /// the crate-root convention const a module-less `#[bif]` reads.
 pub(crate) struct StatementModule {
     module: LitStr,

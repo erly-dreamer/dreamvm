@@ -10,11 +10,11 @@
 //! call    := 'len' '(' 'arg' <N> ')'
 //! ```
 //!
-//! `argN` refers to the Nth function parameter (1-indexed, matching the DSL
-//! doc). `len(argN)` evaluates to the size of the term at argument position N:
-//! a list counts its cons cells, a binary counts its bytes, a tuple counts its
-//! arity, a map counts its key-value pairs; any other term returns 1 (safe
-//! fallback rather than panic).
+//! `argN` refers to the Nth function parameter (1-indexed). `len(argN)`
+//! evaluates to the size of the term at argument position N: a list counts its
+//! cons cells, a binary counts its bytes, a tuple counts its arity, a map
+//! counts its key-value pairs; any other term returns 1 (a non-zero base cost
+//! rather than a panic).
 //!
 //! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
 //! `#[bif]` macro emits a `BifCostFn` (`fn(&[Term]) -> u32`) registered
@@ -43,7 +43,7 @@ pub(crate) enum CostExpr {
     Sub(Box<CostExpr>, Box<CostExpr>),
     /// `left * right`.
     Mul(Box<CostExpr>, Box<CostExpr>),
-    /// `left / right` (integer division; result is 0 if divisor is 0 -- "free BIF").
+    /// `left / right` (integer division; result is 0 if divisor is 0, a "free BIF").
     Div(Box<CostExpr>, Box<CostExpr>),
     /// A const path (e.g. `SOME_FAMILY_COST`). Lowered verbatim into the
     /// generated cost fn body, so it must resolve to a `u32` const in scope.
@@ -104,7 +104,7 @@ impl CostExpr {
 
     /// Whether this expression references any `len(argN)` term, i.e. its value
     /// depends on the live arguments and cannot be folded to a compile-time
-    /// constant. Such expressions need a runtime [`BifCostFn`] so the dispatch
+    /// constant. Such expressions need a runtime `BifCostFn` so the dispatch
     /// path can charge in proportion to input size; constant expressions
     /// (`Literal`/`Path` and arithmetic over them) do not.
     pub(crate) fn is_dynamic(&self) -> bool {

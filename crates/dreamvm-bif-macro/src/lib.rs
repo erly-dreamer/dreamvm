@@ -1,12 +1,17 @@
 //! Declare Rust functions that the DREAM runtime can call as BEAM BIFs.
 //!
-//! `#[bif]` generates typed argument conversion, return encoding, a registry
-//! shim, cost callbacks, metadata, and inventory registration. The annotated
-//! body remains ordinary Rust and owns the BIF's behavior.
+//! A BIF (built-in function) is a function callable from BEAM code. `#[bif]`
+//! turns an ordinary Rust function into such an entry: it generates argument
+//! conversion from BEAM terms to the declared Rust types, return encoding, a
+//! registry shim, a cost callback, MFA metadata, and an `inventory`
+//! registration that the runtime collects into its dispatch table. The
+//! annotated body stays ordinary Rust and owns the BIF's behavior.
 //!
-//! # Example
+//! # Quick start
 //!
-//! ```text
+//! Most application code imports the macro from the `dreamvm-native` facade:
+//!
+//! ```ignore
 //! use dreamvm_native::bif::bif;
 //!
 //! #[bif(module = "Elixir.Counter.Native", name = "add", arity = 2, cost = 1)]
@@ -15,76 +20,58 @@
 //! }
 //! ```
 //!
-//! Synchronous arguments use `Decode` for owned values and `DecodeRef` for
-//! immutable borrows such as `&str` and `&[u8]`. Owned returns use `Encode`.
-//! An omitted return type encodes Rust's unit value as the empty BEAM tuple
-//! `{}`. Conversion failures become `error:badarg` before the body runs.
+//! At runtime the two BEAM arguments are decoded as `u64`, the body runs, and
+//! the return value is encoded back. A conversion failure raises
+//! `error:badarg` before the body runs. Synchronous arguments use `Decode` for
+//! owned values and `DecodeRef` for immutable borrows such as `&str` and
+//! `&[u8]`; owned returns use `Encode`. An omitted return type encodes Rust's
+//! unit value as the empty BEAM tuple `{}`.
 //!
-//! Use `Term` to clone a raw argument, `&Term` to borrow one for the call, or
-//! `Term` as the return type to bypass typed encoding.
+//! # Background
 //!
-//! # Execution forms
+//! The macro bridges a Rust function into the VM's dispatch table. For a
+//! function named `add` it emits a renamed `<name>_inner` body, a `_cost`
+//! callback, a `_shim` registry adapter with the `&[Term] -> NativeOutcome`
+//! shape the table expects, `ADD_MODULE` / `ADD_NAME` / `ADD_ARITY` / `ADD_BIF`
+//! MFA constants, and an `inventory::submit!` registration. A dynamic cost also
+//! emits `_cost_slice`, which adapts the per-argument cost function to the
+//! registry callback shape. The implementation items are `#[doc(hidden)]`.
 //!
-//! - A normal BIF has one Rust parameter per BEAM argument.
-//! - `wants_env = true` prepends `&mut dyn EnvOps` for non-suspending effects.
-//! - `wants_process = true` takes `&Pid`, the BEAM arguments, and a final
-//!   concrete process-table borrow.
-//! - `schedule = "dirty_cpu"` or `"dirty_io"` takes owned arguments plus a
-//!   trailing `CancelToken`, and returns an owned `Encode` value or
-//!   `Result<T, Exception>`.
-//! - `Result<NativeOutcome, Exception>` is the full trapping or higher-order
-//!   form.
+//! The dispatch table evaluates the generated cost callback from the raw BEAM
+//! arguments before invoking the shim, so malformed arguments still consume the
+//! declared cost and `len(argN)` observes the original term. A decode failure
+//! then becomes `error:badarg`; a panic caught in dispatch becomes
+//! `error:rust_panic`. The shims prepare arguments and normalize returns but do
+//! not charge reductions or isolate panics themselves; the dispatch table owns
+//! that accounting around the full call.
 //!
-//! Environment-aware, process-aware, and dirty forms are mutually exclusive.
-//! Dirty arguments must be owned because the body may cross a thread boundary.
-//! An attributed dirty call always returns a cancellable trap before its body
-//! runs. Tokio-backed schedulers use `spawn_blocking` for either runtime flavor;
-//! a scheduler without a Tokio handle uses the VM's bounded standard-worker
-//! fallback. Saturation raises `error:system_limit`; a direct call outside a
-//! scheduler slot remains synchronous.
+//! # Main entry points
 //!
-//! # What this generates
+//! - [`bif`]: the attribute that declares a single Rust function as a BIF.
+//! - [`bif_module!`]: bind a BEAM `module` once for a group of `#[bif]`
+//!   functions.
 //!
-//! For a function named `add`, the macro introduces:
+//! # Related crates
 //!
-//! - `add_inner`, the original body and signature;
-//! - `add_cost`, which evaluates cost from raw `&Term` arguments;
-//! - `add_shim`, the `NativeOutcome` registry adapter;
-//! - `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY`, and the typed `ADD_BIF` descriptor;
-//! - an `inventory::submit!` registration.
+//! - `dreamvm-bif-traits`: the `EnvOps` trait and the registration types the
+//!   generated code names.
+//! - The `dreamvm-bif-*` BIF crates (`dreamvm-bif-erlang`, `dreamvm-bif-maps`,
+//!   `dreamvm-bif-lists`, ...): first-party BIFs declared with this macro.
+//! - `dreamvm-native`: the facade application crates depend on.
 //!
-//! A dynamic cost also generates `add_cost_slice`, which adapts the per-argument
-//! cost function to the registry callback shape. All implementation items are
-//! hidden from generated docs.
+//! # Proc-macro stance and limitations
 //!
-//! Call `_inner` when BIFs in the same crate share an implementation. `_shim`
-//! is reserved for registry dispatch; direct calls bypass the dispatch table's
-//! reduction accounting and panic isolation. `cargo xtask check-shim-callers`
-//! enforces that boundary.
+//! This is a compile-time crate. It depends only on `syn`, `quote`,
+//! `proc-macro2`, and `proc-macro-crate`; runtime names appear only in the
+//! generated token streams, so the macro pulls no DREAM runtime code into the
+//! consumer's build graph beyond what its declared form requires.
 //!
-//! # Reductions and failures
-//!
-//! The dispatch table evaluates the generated cost callback from raw BEAM
-//! arguments before invoking the shim. Malformed arguments therefore still
-//! consume the declared cost, and `len(argN)` observes the original term. The
-//! same dispatch chokepoint isolates panics as `error:rust_panic`.
-//!
-//! Registry shims prepare arguments and normalize returns, but do not charge
-//! reductions. Dirty shims additionally translate a worker panic into
-//! `error:rust_panic` because it completes after registry dispatch returns.
-//!
-//! # Consumer dependencies
-//!
-//! Application crates should depend on `dreamvm-native`. The macro detects the
-//! facade, including a renamed Cargo dependency, and rewrites generated runtime
-//! paths through its hidden implementation reexports. First-party component
-//! crates with a direct `dreamvm-bif-traits` dependency keep direct component
-//! paths.
-//!
-//! The macro recognizes `Term`, `Result`, and `NativeOutcome` by their final
-//! path segment because proc macros run before type resolution. Qualified paths
-//! work; opaque aliases do not. See `docs/crates/dreamvm-bif-macro.md` for the
-//! complete generated contract and current limitations.
+//! Proc macros run before Rust type resolution, so the macro recognizes `Term`,
+//! `Result`, and `NativeOutcome` by their final path segment. Qualified paths
+//! work; opaque type aliases do not. Spell these types directly in a BIF
+//! signature. The four execution forms (normal, `wants_env`, `wants_process`,
+//! and dirty scheduling) are mutually exclusive; see [`bif`] for the attribute
+//! reference.
 
 extern crate proc_macro;
 
@@ -107,18 +94,19 @@ use cost::CostExpr;
 
 /// The reduction cost a `#[bif]` charges when the site omits `cost = ...`.
 ///
-/// One reduction -- the same baseline a trivial call step costs -- so an
+/// One reduction, the same baseline a trivial call step costs, so an
 /// un-calibrated BIF is charged as a single unit of work rather than free.
-/// A cost-calibration overlay (a later increment) replaces this for entries
-/// whose [`DeclaredBifCostProvenance`](dreamvm_error) is `Default`; an explicit `cost =` at
-/// the site opts out of both the default and the overlay.
+/// A defaulted cost is eligible for a calibration overlay; an explicit
+/// `cost =` at the site is authoritative and opts out of both the default and
+/// the overlay. The provenance field that records this is
+/// `DeclaredBifCostProvenance` on the registration.
 const DEFAULT_BIF_COST: u32 = 1;
 
 /// The crate-root const the statement form of `bif_module!` defines and a
 /// module-less `#[bif]` defaults to. A one-module-per-crate convention (the
 /// native twin of the Rustler shim's `__DREAM_RUSTLER_MODULE`): the name is
 /// fixed so `#[bif]` bakes `module = crate::__BIF_MODULE` at its own expansion
-/// without reading the sibling statement -- sidestepping proc-macro attribute
+/// without reading the sibling statement, sidestepping proc-macro attribute
 /// isolation the same way the shim does.
 pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 
@@ -134,35 +122,35 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 ///
 /// ## Required attributes
 ///
-/// - `module = "<erlang-module>"` -- the BEAM module name (e.g. `"erlang"`).
+/// - `module = "<erlang-module>"`: the BEAM module name (e.g. `"erlang"`).
 ///   The one field the macro cannot derive; a per-crate `bif_module!` block can
 ///   hoist it so each function omits it.
 ///
 /// ## Derived attributes (optional overrides)
 ///
-/// - `name = "<function-name>"` -- the BEAM function name. Defaults to the Rust
+/// - `name = "<function-name>"`: the BEAM function name. Defaults to the Rust
 ///   fn ident. Write it only when the BEAM name is not a valid ident (`"+"`,
 ///   `"!"`), is a CamelCase C-NIF name, or is arity-decorated.
-/// - `arity = <N>` -- the BEAM arity. Derived from the signature (parameter
+/// - `arity = <N>`: the BEAM arity. Derived from the signature (parameter
 ///   count minus the execution-form context params). When present it is
 ///   cross-checked against the derived value as an assertion.
-/// - `cost = <expr>` -- reduction cost; integer, `u32` constant path, or DSL
+/// - `cost = <expr>`: reduction cost; integer, `u32` constant path, or DSL
 ///   string. Defaults to `1` when omitted. An explicit cost is authoritative
 ///   (a calibration overlay never touches it); a defaulted cost is eligible for
 ///   overlay. Pin it for the OTP-parity trap bounds; otherwise leave it.
 ///
 /// ## Optional attributes
 ///
-/// - `wants_env = true` -- prepend `&mut dyn EnvOps` for non-suspending VM
+/// - `wants_env = true`: prepend `&mut dyn EnvOps` for non-suspending VM
 ///   effects.
-/// - `wants_process = true` -- use the lower component process/table form.
-/// - `schedule = "dirty_cpu" | "dirty_io"` -- decode owned arguments and run
+/// - `wants_process = true`: use the lower component process/table form.
+/// - `schedule = "dirty_cpu" | "dirty_io"`: decode owned arguments and run
 ///   blocking work through the dirty scheduler contract.
-/// - `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`
-///   -- record which component owns reduction accounting. Defaults to
+/// - `charge_owner = "descriptor" | "body" | "continuation" | "intercept"`:
+///   record which component owns reduction accounting. Defaults to
 ///   `"descriptor"`; this is cold audit metadata and does not change dispatch.
-/// - `capability = "<tag>"` -- gate the BIF on a VM construction-time
-///   capability (ADR 0036); plain form only.
+/// - `capability = "<tag>"`: gate the BIF on a VM construction-time capability
+///   tag; plain form only.
 ///
 /// Synchronous arguments may be owned codec values, immutable codec borrows,
 /// `Term`, or `&Term`. Owned returns are encoded automatically; `Term` remains
@@ -187,17 +175,17 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Bind a BEAM `module` (and optionally an ADR 0036 `capability`) once for a
+/// Bind a BEAM `module` (and optionally a `capability` tag) once for a
 /// group of `#[bif]` functions.
 ///
 /// `bif_module!` is a *pre-processor*, not a second BIF surface: it stamps the
 /// header's `module` onto each contained `#[bif]` attribute that does not
 /// already carry one, then re-emits the items for the ordinary `#[bif]`
-/// attribute macro to expand. ADR 0003 keeps `#[bif]` as *the* canonical BIF
-/// surface; this construct only removes the per-function repetition of the
-/// module string. A function without a `#[bif]` attribute stays an ordinary
-/// function -- the block never turns a bare `fn` into a BIF, so the BEAM
-/// surface stays auditable at a glance.
+/// attribute macro to expand. `#[bif]` is the canonical BIF surface; this
+/// construct only removes the per-function repetition of the module string. A
+/// function without a `#[bif]` attribute stays an ordinary function. The block
+/// never turns a bare `fn` into a BIF, so the BEAM surface stays auditable at
+/// a glance.
 ///
 /// ```ignore
 /// bif_module! {
@@ -218,7 +206,7 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ## Statement form (one-module-per-crate)
 ///
 /// For the common single-module crate, a name-only statement is terser and lets
-/// the functions stay flat at top level -- character-identical to a Rustler
+/// the functions stay flat at top level, character-identical to a Rustler
 /// crate's `init!` + top-level `#[nif]`s:
 ///
 /// ```ignore
@@ -372,7 +360,7 @@ mod facade_path_tests {
 struct BifArgs {
     /// The BEAM module name. Usually a string literal (`module = "erlang"`);
     /// a const-path (`module = crate::SOME_MODULE`) is accepted for the same
-    /// reason `cost` accepts one -- a value bound once elsewhere. The Rustler
+    /// reason `cost` accepts one, a value bound once elsewhere. The Rustler
     /// shim uses the path form so `rustler::init!("Mod")` can supply the module
     /// from a crate-root const while each `#[nif]`-lowered `#[bif]` omits it.
     module: ModuleName,
@@ -424,11 +412,11 @@ struct BifArgs {
     /// dispatch. This is registration metadata only; generated runtime paths
     /// never branch on it.
     charge_owner: ChargeOwner,
-    /// Optional capability tag (ADR 0036). `Some(tag)` gates this BIF's presence
-    /// on `tag` being in the VM's construction-time capability set, so the BIF
-    /// is absent -- not merely erroring -- on a VM without it. `None` (the
-    /// default) is an unconditional BIF. Only supported on the plain (no
-    /// `wants_env` / `wants_process`) form for now (ADR 0036 scope).
+    /// Optional capability tag. `Some(tag)` gates this BIF's presence on `tag`
+    /// being in the VM's construction-time capability set, so the BIF is absent,
+    /// not merely erroring, on a VM without it. `None` (the default) is an
+    /// unconditional BIF. Only supported on the plain form (no `wants_env` /
+    /// `wants_process`).
     capability: Option<String>,
 }
 
@@ -1717,7 +1705,7 @@ impl DirtyReturnMode {
 ///    [`CancelToken`] clone into the closure and return `NativeOutcome::Trap`.
 ///    The trap future owns a [`CancelOnDrop`] guard constructed OUTSIDE the
 ///    async block (captured at creation) so a kill that drops `pending_trap`
-///    before the future is ever polled still cancels the token -- the same
+///    before the future is ever polled still cancels the token, the same
 ///    correctness invariant as `dreamvm-bif-file::trap::trap_io_cancellable`.
 ///    A Tokio `JoinError` or fallback-task panic surfaces as
 ///    `error:rust_panic`. Saturated or unavailable fallback admission surfaces
@@ -2153,7 +2141,7 @@ fn is_borrowed_bif_arg_type(ty: &Type) -> bool {
 ///
 /// Heuristic: outermost path segment named `Result`. If the user writes a
 /// non-`Result` / non-`Term` return type, the generated code fails to
-/// compile with a type error on the inner function call -- the right place.
+/// compile with a type error on the inner function call, the right place.
 fn is_result_return(ret: &ReturnType) -> bool {
     match ret {
         ReturnType::Default => false,
