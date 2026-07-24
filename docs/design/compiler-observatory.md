@@ -14,18 +14,18 @@ same assigns/events/tick as `crates/dreamvm-tokenboard-liveview`) with
 the acceptance app's pinned phoenix_live_view 1.1.30 on the code path,
 and harvested four sources in one pass:
 
-1. **Tracer events** — `Code.put_compiler_option(:tracers, [Mod])`;
+1. **Tracer events**: `Code.put_compiler_option(:tracers, [Mod])`;
    `Mod.trace(event, env)` receives `{:remote_macro, meta, module, name,
    arity}`, `{:imported_macro, ...}`, `{:local_macro, ...}`,
    `{:struct_expansion, ...}`, and `{:on_module, bytecode, _}` (the
    compiled module's bytecode, in-memory, before any write to disk).
    Verified against the pinned Elixir source at tag `v1.20.0-rc.6`
    (`lib/elixir/lib/code.ex`, compiler-tracing section).
-2. **The behaviour** — `Phoenix.LiveView.behaviour_info(:callbacks |
+2. **The behaviour**: `Phoenix.LiveView.behaviour_info(:callbacks |
    :optional_callbacks)` plus `Code.Typespec.fetch_callbacks/1` on the
    PLV beam (reads the `debug_info` chunk), rendered through
    `Code.Typespec.spec_to_quoted/2`.
-3. **The template's assigns sets** — recovered from the compiled
+3. **The template's assigns sets**: recovered from the compiled
    module's `elixir_v1` debug info (via the `:on_module` bytecode). The
    HEEx engine never exposes its per-dynamic assigns tracking through
    any API; it embeds it in the expanded code as
@@ -35,7 +35,7 @@ and harvested four sources in one pass:
    `to_conditional_var/3` + `changed_assigns/1`). Walking the
    definitions AST for those case subjects yields the ordered per-slot
    dependency sets and the template's full assigns set.
-4. **Inferred set-theoretic signatures** — from the `ExCk` beam chunk,
+4. **Inferred set-theoretic signatures**: from the `ExCk` beam chunk,
    rendered through `Module.Types.Descr.to_quoted_string/1`, with
    `Code.put_compiler_option(:infer_signatures, [:elixir,
    :phoenix_live_view, :phoenix])` so cross-module inference consults
@@ -65,13 +65,13 @@ in the beam's `ExCk` chunk: `term_to_binary({:elixir_checker_v8,
 on the pinned toolchain: the stdlib's own beams and the prod-compiled
 phoenix_live_view 1.1.30 beams (40/41 exports with signatures) both
 carry it, and `Module.Types.Descr.to_quoted_string/1` renders the
-descrs (e.g. `Enum.count/1` → `(list(term())) -> integer()`). This is
+descrs (e.g. `Enum.count/1` renders as `(list(term())) -> integer()`). This is
 how 1.20's own cross-app inference works: `Module.ParallelChecker`
 lazily caches dependency signatures *from the chunk*
 (`cache_chunk/3`).
 
 What remains true: there is **no public API** (the chunk name, format,
-and `Descr` are internal and version-gated — `elixir_checker_v8` bumps
+and `Descr` are internal and version-gated: `elixir_checker_v8` bumps
 invalidate consumers silently), and nothing below the export surface is
 persisted: private functions, per-call-site argument types, and local
 variable types exist only inside `Module.Types` during compilation and
@@ -79,20 +79,20 @@ are not observable without patching the compiler.
 
 Consequence: **most of this harvest is artifact-walkable after the
 fact** (ExCk + debug_info + Docs chunks on any compiled beam). What
-live hosting uniquely adds is (a) the tracer event stream — expansion
-sites, which post-expansion artifacts destroy; (b) control of compile
+live hosting uniquely adds is (a) the tracer event stream (expansion
+sites, which post-expansion artifacts destroy); (b) control of compile
 options for code being compiled anyway (keep `debug_info`, widen
 `:infer_signatures`); and (c) the only place a richer capture could
 ever hook. The observatory is best understood as *one harvest library
 over (ExCk, debug_info, Docs, tracers)* that runs identically over
-fresh compilation and existing artifacts — not as a capability cliff
+fresh compilation and existing artifacts, not as a capability cliff
 between the two.
 
 ## DREAM hosting: no missing seam
 
-The full pipeline — tracer installation, `use Phoenix.LiveView` + HEEx
+The full pipeline (tracer installation, `use Phoenix.LiveView` + HEEx
 compile against the 1.1.30 dependency tree, debug-info walk, ExCk
-harvest, artifact generation — ran under `dreamvm elixir` and produced
+harvest, artifact generation) ran under `dreamvm elixir` and produced
 output **byte-identical** to the host-BEAM oracle (same pinned
 toolchain, same script): identical macro-event streams, identical
 7860-byte module, identical harvest JSON, identical generated Rust. No
@@ -121,13 +121,13 @@ Hand-written targets: `LiveView` trait
 
 | Hand-written `LiveView` | Generated `LiveViewRaw` | Verdict |
 | --- | --- | --- |
-| `const NAME` (registry key) | absent | DREAM-adapter concept, not a PLV artifact — idiomatic layer by design |
+| `const NAME` (registry key) | absent | DREAM-adapter concept, not a PLV artifact; idiomatic layer by design |
 | `type Assigns: Encode + Decode` | absent (`render(assigns: OwnedTerm)`) | associating a struct with the callbacks is curation; the struct itself generated separately |
 | `type Event: LiveEvent` | absent (`handle_event(event: String, ...)`) | same: the enum is generated, the enum-dispatch design is curation |
 | `type Info: Decode` | absent (`handle_info(msg: OwnedTerm, ...)`) | same |
 | `template() -> &Template<Assigns>` | absent (behaviour has `render/1`) | template-as-value is the DREAM adapter split, not in any artifact |
 | `mount(Params, Session, ctx) -> Result<Assigns, ViewError>` | `mount(params, session, socket) -> MountResult::{Ok, OkOpts}` | raw parity on inputs and result union; assigns-return + `ViewError` are idiomatic |
-| `handle_event(Event, &mut Assigns, ctx) -> Result<EventOutcome, _>` | `handle_event(...) -> EventResult::{NoReply, Reply}` | return-shape parity — `EventOutcome`'s two variants fall out of the `@callback` return union |
+| `handle_event(Event, &mut Assigns, ctx) -> Result<EventOutcome, _>` | `handle_event(...) -> EventResult::{NoReply, Reply}` | return-shape parity: `EventOutcome`'s two variants fall out of the `@callback` return union |
 | `handle_info(...)` defaulted | defaulted (in `optional_callbacks`) | parity, including defaultedness |
 | (absent) | `handle_params/handle_call/handle_cast/handle_async/terminate` | behaviour has 9 callbacks; the hand trait's 4-callback slice is a scope decision no artifact encodes |
 | `mount`/`handle_event` required | all 9 optional | `behaviour_info(:optional_callbacks)` lists **all** callbacks (Renderer's `__before_compile__` can inject `render`); required-ness is DX intent, not artifact fact |
@@ -140,21 +140,21 @@ Hand-written targets: `LiveView` trait
   Rust types mechanically. The harvest contains the full spec AST, so
   that step is mechanical work, not a feasibility question.
 - Assigns field types come from `mount`'s literal keyword (`count: 0`
-  → `i64`); any non-literal initializer degrades that field to
-  `OwnedTerm`. This is AST analysis, not type inference — see the gap
+  becomes `i64`); any non-literal initializer degrades that field to
+  `OwnedTerm`. This is AST analysis, not type inference; see the gap
   table.
 
 ## Gaps and the type source that closes each
 
 | Gap | Why | Closing source |
 | --- | --- | --- |
-| Event payload field types (`value: i64`) | Params arrive as unsigned JSON; the descr lattice has no string singletons and `handle_event`'s params infer as `term()`. The hand-written `i64` encodes a *decode contract*, present in no artifact. | Only usage-site inference (`assigns.count = value` ⇒ `integer()`): 1.20 computes this internally per-variable but does not persist or expose it. Needs an upstream type-query API (tracer-style events from `Module.Types`, worth an upstream conversation) or corpus heuristics. Dialyzer adds nothing here (same `term()` verdict on unsigned params). |
+| Event payload field types (`value: i64`) | Params arrive as unsigned JSON; the descr lattice has no string singletons and `handle_event`'s params infer as `term()`. The hand-written `i64` encodes a *decode contract*, present in no artifact. | Only usage-site inference (`assigns.count = value` yields `integer()`): 1.20 computes this internally per-variable but does not persist or expose it. Needs an upstream type-query API (tracer-style events from `Module.Types`, worth an upstream conversation) or corpus heuristics. Dialyzer adds nothing here (same `term()` verdict on unsigned params). |
 | Assigns field types beyond literals | `Phoenix.Component.assign/2` infers `(term(), ...) -> dynamic()`, so socket assign types wash out at every callback boundary; ExCk carries nothing per-call-site. | Same upstream type-query API; or Dialyzer PLT success typings (DREAM builds PLTs) for modest refinement over whole functions; or literal/AST analysis (what the spike shipped). |
-| Required-vs-optional callbacks, the 4-callback slice, `NAME`, typed-assigns association, `template()`-as-value, `ViewError` | Design intent; the artifacts genuinely do not encode it. | None — this *is* the hand-curated idiomatic layer of the two-layer verdict in rust-liveview.md. The spike measured the boundary exactly where that verdict predicted. |
+| Required-vs-optional callbacks, the 4-callback slice, `NAME`, typed-assigns association, `template()`-as-value, `ViewError` | Design intent; the artifacts genuinely do not encode it. | None; this *is* the hand-curated idiomatic layer of the two-layer verdict in rust-liveview.md. The spike measured the boundary exactly where that verdict predicted. |
 | Macro expansion *results* paired to call sites | Tracer events carry call-site meta but not the expansion; the expansion exists only in the final AST. | Correlate tracer meta with `debug_info` AST spans (coarse, line-level), or an upstream richer tracer event. Not needed for the raw layer. |
 
 Untested edges (bounded out): always-render slots (`keys == %{}`),
-nested assigns (`@user.name` → `nested_changed_assign?` paths — the
+nested assigns (`@user.name` routes to `nested_changed_assign?` paths, the
 walker collects them but no fixture exercised it), comprehensions and
 `live_component` subtrees, `:strong` signatures from `@spec`-carrying
 modules.
@@ -170,7 +170,7 @@ remains hand-curated, and this spike measured that boundary precisely.
 
 Re-scoping from the original framing: the moat is not "only live
 capture can see types" (ExCk persistence falsifies that) but "DREAM
-ships the compiler, the artifacts, and the harvest in one place" — the
+ships the compiler, the artifacts, and the harvest in one place"; the
 same harvest library serves fresh compilation (with tracers and
 controlled options) and existing beams identically, and DREAM already
 owns the adjacent type sources (OTP Type chunk, PLTs, EEP-48).
@@ -178,7 +178,7 @@ owns the adjacent type sources (OTP Type chunk, PLTs, EEP-48).
 Next increment if scheduled (none of it is v0.8 work):
 
 1. Replace the generator's hand mapping table with mechanical spec-AST
-   → Rust-type lowering (the harvest already carries the AST).
+   to Rust-type lowering (the harvest already carries the AST).
 2. Run the harvest over the full acceptance app + phoenix_live_view
    corpus to measure hit-rate on the untested edges above.
 3. Decide the product surface (a `dreamvm bindgen` subcommand vs a

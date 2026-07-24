@@ -165,7 +165,7 @@ settings.
 
 Configuration starts from the `os_mon` application environment. Invalid values
 fall back per key to OTP's defaults. Setters validate even before the
-application starts, but—as with OTP's dummy service—successful pre-start calls
+application starts, but, as with OTP's dummy service, successful pre-start calls
 do not persist. Once `os_mon` starts, setters update that VM's native state.
 The interval getters use milliseconds; memsup watermarks truncate to an integer
 percentage, while disksup's threshold rounds.

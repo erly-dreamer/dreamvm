@@ -112,7 +112,7 @@ references, ports, and node names is not involved.
 ## Shared whole-byte windows
 
 `Boxed::Binary` carries canonical value backing, a private byte offset and
-length, and—only for a large unaligned repack—an additional owner for the
+length, and, only for a large unaligned repack, an additional owner for the
 original root. `ReprView`, comparison, hashing, ETF, and codecs continue to see
 only the selected bytes. Match contexts preserve both the hidden offset and
 retained owner, so matching a large sub-binary starts at the right value byte

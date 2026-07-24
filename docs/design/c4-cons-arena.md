@@ -4,8 +4,10 @@ Status: LANDED + DEFAULT ON. The slab pool is the default cons path; the safe
 `Box` path is behind an opt-out `safe-cons-box` feature. The cross-thread
 teardown UAF that blocked the first default-on attempt (section 9) is RESOLVED:
 slab storage is now `Arc`-owned and live-cell-counted, so a slab outlives its
-allocating thread until its last live cell is freed. Copying-collector follow-on
-DEFERRED with a real engineering reason (see section 7).
+allocating thread until its last live cell is freed. The copying-collector
+follow-on that section 7 originally framed as DEFERRED has since SHIPPED behind
+`dreamvm-gc/unsafe-arena`, enabled by default in the `dreamvm` facade and CLI;
+section 7's tail paragraph records the resolution.
 Date: 2026-06-13
 Governs: ADR 0013's named C4 follow-on, the ADR-0009 perf gate. The pool is now
 the DEFAULT cons path; the `dreamvm-term/safe-cons-box` opt-out reverts to `Box`.
@@ -19,16 +21,16 @@ C4 is the single highest-leverage remaining perf lever per
 `docs/perf/status.md`: sieve is the worst-FAIL
 workload (~1043x vs C BEAM) and its residual is exactly cons-cell
 allocation churn + GC spine work. N3 step 4 (ADR 0013) did the
-*enabling* half -- cons is now a `0b001`-tagged pointer in
+*enabling* half: cons is now a `0b001`-tagged pointer in
 `tagged.rs`. C4 is the *allocation-strategy* half.
 
 ---
 
 ## 0. The one fact that reshapes the playbook (read this first)
 
-The brief's framing -- "replace per-cons `Box::new` with a young-gen
+The brief's framing ("replace per-cons `Box::new` with a young-gen
 ARENA where the tagged cons pointer points INTO the arena and a copying
-collection compacts live cons cells (OTP's young-heap model)" -- assumes
+collection compacts live cons cells (OTP's young-heap model)") assumes
 DREAM's `ProcessHeap` *owns* cons memory the way OTP's heap does. **It
 does not.** The investigation that opened this chunk established the
 load-bearing fact:
@@ -44,12 +46,12 @@ load-bearing fact:
 
 Evidence (all in this tree):
 
-- `crates/dreamvm-term/src/tagged.rs` -- `cons_alloc` (`Box::new`) and
+- `crates/dreamvm-term/src/tagged.rs`: `cons_alloc` (`Box::new`) and
   `cons_take` (`Box::from_raw`) are the ONLY cons alloc/free sites.
-- `crates/dreamvm-term/src/term.rs` -- `Term::cons` (the only public
+- `crates/dreamvm-term/src/term.rs`: `Term::cons` (the only public
   cons constructor), `Term::Drop`, `Term::Clone` all route through
   `tagged.rs`; `Term` owns its cons subtree.
-- `crates/dreamvm-gc/src/heap.rs` -- `ProcessHeap::{alloc,gc_minor,
+- `crates/dreamvm-gc/src/heap.rs`: `ProcessHeap::{alloc,gc_minor,
   gc_major}` push/drain `Vec<Term>` and test liveness with a
   `HashSet<&Term>` over roots (structural `=:=`), then drop dead
   `Term`s (whose own `Drop` frees their cons cells). The header comment
@@ -57,8 +59,8 @@ Evidence (all in this tree):
 
 ### What this means for the design
 
-A *true* OTP copying arena GC -- the arena owns memory, the collector
-bulk-frees dead regions, the tagged pointer is into the arena -- is
+A *true* OTP copying arena GC (the arena owns memory, the collector
+bulk-frees dead regions, the tagged pointer is into the arena) is
 **incompatible with the current RAII ownership model** without ripping
 out `Term::Drop`/`Clone`, the message-passing deep-copy path, the ETF
 encode/decode ownership, and the `ProcessHeap` liveness model all at
@@ -68,15 +70,15 @@ single landable chunk, and shipping a half-working unsafe collector that
 double-frees on the message path is exactly the failure mode the brief
 forbids ("Do NOT ship a half-working unsafe collector").
 
-So C4's *first slice* attacks the measured sieve cost -- **the per-cons
-`malloc`/`free` round-trip** -- while preserving the RAII contract
+So C4's *first slice* attacks the measured sieve cost (**the per-cons
+`malloc`/`free` round-trip**) while preserving the RAII contract
 byte-for-byte. The realistic, correctness-first lever is:
 
 > A **process-thread-local slab pool with a free-list** for the
 > fixed-size 16-byte `ConsCell`. Allocation bump-pointers within a slab
 > (or pops a recycled cell off the free-list); free returns the cell to
 > the free-list (memory stays in slabs, recycled). This eliminates the
-> global-allocator round-trip -- the sieve cost -- with the EXACT same
+> global-allocator round-trip (the sieve cost) with the EXACT same
 > per-cell alloc/free RAII shape `Box` has today.
 
 This is the "C4 first slice" the brief sanctions ("the arena allocator +
@@ -92,13 +94,13 @@ copying collector is section 7.
 `ConsCell` is a fixed-size, 8-aligned, 16-byte POD-shaped struct (two
 `Term` words). A fixed-size pool allocator is the textbook fit:
 
-- A **slab** is a `Box<[MaybeUninit<ConsCell>; SLAB_CELLS]>` -- one
+- A **slab** is a `Box<[MaybeUninit<ConsCell>; SLAB_CELLS]>`: one
   global-allocator call per slab, amortising the malloc cost across
   `SLAB_CELLS` cons cells (`SLAB_CELLS = 4096` -> one malloc per 64 KiB
   of cons cells vs one malloc per 16 bytes today: a 4096x reduction in
   allocator traffic on a list-heavy workload).
 - A **bump cursor** within the current slab hands out fresh cells in
-  sequence (a pointer increment -- the cheapest possible alloc).
+  sequence (a pointer increment, the cheapest possible alloc).
 - A **free-list** threads recycled cells: a freed cell's first word
   stores the previous free-list head (a cell is >= 8 bytes, so it can
   hold a pointer), LIFO. Allocation pops the free-list first (hot cache
@@ -114,7 +116,7 @@ copying collector is section 7.
 ### 1.2 Why thread-local, not per-`ProcessHeap`
 
 Cons cells are allocated by `Term::cons`, which has **no `&ProcessHeap`
-in scope** -- it is a free function on the foundation type, called from
+in scope**; it is a free function on the foundation type, called from
 the interpreter hot path (`put_list`), from BIFs (`++`, `tuple_to_list`,
 string builders), and from `dreamvm-term`'s own internals. Threading a
 heap handle through every cons construction is the whole-VM ownership
@@ -123,7 +125,7 @@ thread is the seam that requires zero signature changes:
 
 - Each scheduler thread owns one pool; a process runs on one scheduler
   thread at a time (`ProcessHeap` is already `Send + !Sync` for exactly
-  this reason -- `heap.rs` "owned and accessed exclusively by the
+  this reason: `heap.rs` "owned and accessed exclusively by the
   process's scheduler thread").
 - A cons cell allocated on thread A and freed on thread B (possible via
   the message-passing deep-copy path, which clones the term onto the
@@ -133,7 +135,7 @@ thread is the seam that requires zero signature changes:
   lock-free remote-free stack drained by the owner). The first slice
   takes the **simpler correct** path: cross-thread frees fall back to
   the global allocator's `dealloc` for that cell (correct, just not
-  pooled) -- see section 3.3. Pure RAII correctness with a fast common
+  pooled); see section 3.3. Pure RAII correctness with a fast common
   case (same-thread alloc+free, which is the sieve case: one process,
   one thread, alloc and free both local).
 
@@ -157,7 +159,7 @@ unsafe-cons-arena = []
 
 `cons_alloc` / `cons_take` in `tagged.rs` `#[cfg]`-select the pool path
 or the `Box` path. The PUBLIC API (`Term::cons`, `Drop`, `Clone`,
-`into_owned`) is byte-identical on both -- ADR 0009 section 3.
+`into_owned`) is byte-identical on both; ADR 0009 section 3.
 
 ---
 
@@ -231,9 +233,9 @@ returning, so a recycled cell never exposes a stale `next` pointer as a
 ### 3.3 Cross-thread free (the message-passing path)
 
 Message send deep-clones the term onto the receiver's heap (so the
-*receiver's* cons cells are allocated on the receiver's thread pool --
+*receiver's* cons cells are allocated on the receiver's thread pool,
 correct). The SENDER's original cells are freed on the sender's thread
-(local -- correct). The only cross-thread case is a `Term` that outlives
+(local, correct). The only cross-thread case is a `Term` that outlives
 the thread that allocated it and is dropped on another thread. The first
 slice handles this with a **same-thread guard**: each slab records the
 `ThreadId` that owns its pool; `free_cell` checks the current thread
@@ -241,13 +243,13 @@ against the cell's owning-pool id (recovered via a slab-header back-
 pointer). If they match (the sieve case, and the overwhelming common
 case), recycle to the free-list. If not, fall back to a direct global
 `dealloc` of that single cell's slot is NOT possible (the cell is inside
-a slab, not its own allocation) -- so the cross-thread case instead
+a slab, not its own allocation), so the cross-thread case instead
 pushes onto a `Mutex`-guarded (or lock-free Treiber) **remote-free
 stack** on the owning pool, drained on the owner's next `alloc_cell`.
 For the first slice, the remote-free stack is a `Mutex<Vec<*mut
 ConsCell>>` (simple, correct; the lock is only taken on the rare cross-
 thread drop). This keeps every cell's memory inside its owning slab for
-the slab's lifetime -- no leak, no double-free, no UAF.
+the slab's lifetime: no leak, no double-free, no UAF.
 
 **Simplification taken in the landed slice:** to keep the first slice's
 unsafe surface minimal and provably correct, cross-thread-allocated
@@ -300,18 +302,18 @@ perf-bar workload C4 targets; 15 interleaved reps each, median wall):
 
 | path | median wall | vs baseline |
 |------|-------------|-------------|
-| BASELINE (safe `Box` per cons) | ~530 ms | -- |
+| BASELINE (safe `Box` per cons) | ~530 ms | baseline |
 | POOL (`--features unsafe-cons-arena`) | ~256 ms | **51.7% faster (2.07x)** |
 
 This clears the ADR-0009 >=20% gate by a wide margin. The DREAM-side
 sieve COMPUTE (subtracting the ~4 ms boot floor) drops ~520 ms -> ~250 ms,
-moving sieve's ratio vs C BEAM from ~1043x toward ~510x -- the single
+moving sieve's ratio vs C BEAM from ~1043x toward ~510x, the single
 biggest sieve move since N3 step 4.
 
 Correctness: sieve output is byte-identical between the two paths
 (`diff` clean). Non-cons workloads do not regress (fib, which allocates
 no cons cells, is flat within noise; factorial, bignum-bound, is
-flat/slightly better) -- expected, since the pool only changes the cons
+flat/slightly better), expected, since the pool only changes the cons
 allocation path.
 
 ### The hot-path lesson (recorded so the collector follow-on inherits it)
@@ -326,10 +328,10 @@ per-cons-operation costs killed it:
 
 The fix is the design above: an `AtomicBool` `has_remote` flag gates the
 drain (the `Mutex` is touched only when a cross-thread free is actually
-pending -- never on the sieve hot path), and ownership is decided by the
+pending, never on the sieve hot path), and ownership is decided by the
 cell ADDRESS against the local pool's slab ranges (a couple of integer
 compares, no syscall) instead of the freeing thread's id. The
-cross-thread path -- registry lookup + lock -- is `#[cold]` and never on
+cross-thread path (registry lookup + lock) is `#[cold]` and never on
 the common single-process single-thread path. Per-cons-op cost must be
 counted in integer ops, not locks or syscalls; a copying collector that
 adds per-cell bookkeeping must hold the same bar.
@@ -341,7 +343,7 @@ passes (all cons_pool tests + the end-to-end `Term` list build/clone/drop
 integration test): no UAF, no double-free, no aliasing violation in the
 free-list / slot-union discipline. The pool path emits the SAME
 `integer-to-pointer cast` advisory the existing N3 boxed `tagged.rs`
-kernel already emits under default (permissive-provenance) Miri -- it
+kernel already emits under default (permissive-provenance) Miri; it
 inherits `cons_ptr`'s `with_exposed_provenance_mut` round-trip, paired
 with `expose_provenance()` at pool allocation (the exact idiom
 `tagged.rs`'s module docs sanction: "Exposed provenance is the only sound
@@ -353,10 +355,10 @@ N3 kernel by design, predating this chunk).
 
 ## 7. The deferred copying-collector follow-on (the real "arena GC")
 
-The full OTP-faithful design the brief's framing describes -- the arena
+The full OTP-faithful design the brief's framing describes (the arena
 OWNS cons memory, a copying collection compacts live cells, the tagged
 pointer is into a GC-managed region, GC roots record addresses, liveness
-is an O(1) pointer-range test -- is a **separate, larger chunk** because
+is an O(1) pointer-range test) is a **separate, larger chunk** because
 it requires flipping the whole-VM ownership model off RAII:
 
 1. `Term` stops owning its cons subtree; `Term::Drop` becomes a no-op
@@ -415,8 +417,8 @@ the pool-on-by-default build (an opt-out `safe-cons-box` feature reverting to th
 `Box` path). The `dreamvm-term`-scoped gates all passed, but the **full ADR-0008
 workspace differential aborted**: `cargo test --workspace` failed
 deterministically in `dreamvm --test dets_probe` with a `double free or
-corruption (out)` (glibc) / non-unwinding panic at `core/src/ptr/unique.rs:88`
--- heap corruption. The same test was **green on the `safe-cons-box` (Box)
+corruption (out)` (glibc) / non-unwinding panic at `core/src/ptr/unique.rs:88`:
+heap corruption. The same test was **green on the `safe-cons-box` (Box)
 path**, isolating the cause to the slab pool.
 
 #### Root cause: the slab storage lifetime is tied to the thread, but cons cells outlive it
@@ -433,8 +435,8 @@ the main test thread. The sequence that corrupts the heap:
    (slab `Box` storage owned by that thread's `Pool`).
 2. The worker thread exits -> its `thread_local` `Pool` is **dropped** ->
    every slab's backing `Box<[Slot; N]>` is **freed**.
-3. The `Process` heaps -- holding `Term`s whose cons cells lived in that
-   now-freed slab storage -- are owned by the `Scheduler` on the MAIN thread,
+3. The `Process` heaps (holding `Term`s whose cons cells lived in that
+   now-freed slab storage) are owned by the `Scheduler` on the MAIN thread,
    so they are still alive.
 4. `Scheduler::drop` on the main thread drops those `Term`s; `free_cell` runs
    on cells whose backing slab memory was already freed in step 2. The
@@ -453,14 +455,14 @@ storage is freed out from under it.
 #### Why the original gates did not catch it
 
 - The `cons_pool` unit `cross_thread_free_routes_to_owner` test keeps the
-  PARENT (owning) thread -- and thus its pool's slabs -- alive across the
+  PARENT (owning) thread, and thus its pool's slabs, alive across the
   child's free, so the slab storage is never freed early. The real hazard is
   the inverse: the ALLOCATING thread dies first, then the cell is freed.
 - Miri ran `-p dreamvm-term` only; the corrupting interaction is cross-crate
   (term cells owned by a `dreamvm-process` heap inside a `dreamvm-sched`
   scheduler, torn down across a thread boundary) and never appeared in a
   term-only test binary.
-- The original CI leg also ran `-p dreamvm-term` only -- so even feature-on CI
+- The original CI leg also ran `-p dreamvm-term` only, so even feature-on CI
   would not have surfaced it. The differential that catches it is the FULL
   workspace test with the pool selected, which is exactly what default-on makes
   the standard `cargo test --workspace` path.
@@ -477,13 +479,13 @@ ends.
   A thread death drops the pool's `Arc` but the registry's `Arc` keeps the
   storage alive. The storage is freed (the registry entry removed -> last `Arc`
   dropped -> `SlabStore::Drop` reconstitutes and frees the `Box`) only when the
-  slab is fully drained after its pool is gone -- on whichever thread runs the
+  slab is fully drained after its pool is gone, on whichever thread runs the
   last free, never the dead allocating thread.
 - **Live-cell counting, split to keep the hot path atomic-free.** A per-cons
   atomic increment/decrement was tried first and **erased ~40% of the sieve win**
   (2.0x -> 1.26x): the lock-free, atomic-free hot path is load-bearing. So while
   the pool is alive (its owning thread the sole mutator) the live count is a
-  PLAIN `usize` on the pool-local `Slab` -- `+1` per alloc, `-1` per local free,
+  PLAIN `usize` on the pool-local `Slab`: `+1` per alloc, `-1` per local free,
   no atomic, no lock. The shared `SlabStore::post_drop_live` atomic is written
   exactly ONCE, at `Pool::drop`, which publishes each slab's settled count and
   flips `pool_alive`. Only the cold cross-thread teardown path (a cell freed
@@ -497,16 +499,16 @@ ends.
   accounted exactly once; the slab is reclaimed exactly once.
 - **The `FreeLink{next, slab_idx}` slot layout** carries the owning slab index in
   the free-list link, so a free-list pop finds its slab in O(1) (to bump the
-  plain count) without an address scan -- this is why the new pool is even
+  plain count) without an address scan; this is why the new pool is even
   marginally faster than the first slice (which scanned slab ranges on free).
 
 #### Gates cleared (the resolution's evidence)
 
 - `cargo test -p dreamvm-term` (default = pool) green incl. the five `cons_pool`
   tests and the golden-vector oracle; `--features safe-cons-box` (Box path)
-  green with an identical golden oracle -- behaviourally identical.
+  green with an identical golden oracle, behaviourally identical.
 - **`cargo test --workspace` (default = pool) green, including `dreamvm --test
-  dets_probe`** -- the exact differential that aborted before. This is now the
+  dets_probe`**, the exact differential that aborted before. This is now the
   standard preflight path, so the gate runs on every push.
 - `cargo +nightly miri test -p dreamvm-term cons_pool` green, including the new
   `allocating_thread_dies_first_then_freed_elsewhere` regression test that
@@ -520,5 +522,6 @@ ends.
 Default is therefore **ON**: the pool is the default cons path; the `Box` path is
 the `safe-cons-box` opt-out. Sections 1.1/1.2's thread-lifetime slab-retention
 claim was the specific unsound assumption; it is superseded by the Arc-owned,
-live-counted model above. The full OTP copying collector (section 7) remains the
-deferred follow-on.
+live-counted model above. The full OTP copying collector (section 7) has since
+shipped behind `dreamvm-gc/unsafe-arena`, enabled by default in the `dreamvm`
+facade and CLI.
