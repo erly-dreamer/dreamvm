@@ -4,14 +4,14 @@
 //! implements one BEAM-level operation. Generated code reaches the selected
 //! implementations through the validated runtime-helper table.
 //!
-//! ## Feature gating (ADR 0009 section 4)
+//! ## Feature gating
 //!
 //! The real shim implementations use `unsafe` raw-pointer access to `JitFrame`
 //! fields and are only compiled when the `unsafe-jit` feature is enabled. The
 //! default build compiles safe no-op stubs with the same signatures: they are
 //! addressable for JIT symbol registration but will never be called at runtime
-//! (execution is also gated on `unsafe-jit`). This keeps `#![forbid(unsafe_code)]`
-//! intact in the default build per ADR 0009 section 4.
+//! (execution is also gated on `unsafe-jit`). This keeps
+//! `#![forbid(unsafe_code)]` intact in the default build.
 //!
 //! ## Calling convention
 //!

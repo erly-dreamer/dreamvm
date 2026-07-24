@@ -22,10 +22,10 @@
 //! - ctx_ptr: `*const JitCodeCtx`
 //! - returns: status code (0=ok, 1=deopt, 2=exception)
 //!
-//! ## Y-register deopt (Fix 1, C1 fix-pass)
+//! ## Y-register deopt
 //!
-//! The Tier 1 JIT can handle Y-registers in `Move`, `Allocate`/`Deallocate`,
-//! and `InitYregs`. It cannot handle Y-registers as *source operands* in
+//! The JIT can handle Y-registers in `Move`, `Allocate`/`Deallocate`,
+//! and `InitYregs`. It cannot handle Y-registers as source operands in
 //! comparison instructions (`IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`,
 //! `SelectVal`) or as BIF arguments (`GcBif2`, `GcBif1`, `Bif2`, `Bif1`),
 //! and cannot handle `Swap` between Y-registers. The pre-scan (`unsupported_name`)
@@ -125,7 +125,7 @@ use crate::shims::take_frame_exception;
 /// Errors produced by the JIT compiler.
 #[derive(Debug, thiserror::Error)]
 pub enum JitError {
-    /// A BEAM opcode outside the Tier 1 JIT support set was encountered.
+    /// A BEAM opcode outside the supported JIT set was encountered.
     #[error("unsupported opcode for JIT: {name}")]
     UnsupportedOpcode {
         /// Opcode variant name.
@@ -139,36 +139,25 @@ pub enum JitError {
     /// The `JitCompiler` was poisoned by an earlier mid-finalize panic and
     /// can no longer be trusted to produce sound native code.
     ///
-    /// `JITModule::finalize_definitions` runs cranelift's relocation pass,
-    /// which is NOT panic-safe: a panic mid-pass (the x86_64 PC-rel32 overflow
-    /// under ASLR, see [`JitError::FinalizePanicked`]) can leave the shared
+    /// `JITModule::finalize_definitions` runs Cranelift's relocation pass,
+    /// which is not panic-safe: a panic mid-pass can leave the shared
     /// module's bookkeeping in an inconsistent state (a half-applied
     /// relocation, a partially-finalized segment, dangling `FuncId`
     /// registrations). Compiling more functions through such a module risks
-    /// emitting subtly wrong code -- a silent BEAM-compat divergence. After a
-    /// `FinalizePanicked` the compiler marks itself poisoned; every
-    /// subsequent compile returns this error so the JIT hook degrades ALL
-    /// further compiles on this scheduler thread to interpreter-only
-    /// (correctness preserved; only the JIT acceleration is lost for the
-    /// thread's lifetime).
-    ///
-    /// The historical panic source -- an x86_64 PC-rel32 overflow between two
-    /// JIT functions mmapped independently by cranelift's default
-    /// `SystemMemoryProvider` -- is closed by the contiguous
-    /// `ArenaMemoryProvider` reservation (`JIT_ARENA_RESERVE_BYTES`). The
-    /// poison remains as the defense-in-depth backstop for any other
-    /// non-panic-safe finalize failure.
+    /// emitting subtly wrong code. After a [`FinalizePanicked`](Self::FinalizePanicked)
+    /// the compiler marks itself poisoned; every subsequent compile returns
+    /// this error so the JIT hook degrades all further compiles on this
+    /// scheduler thread to interpreter-only.
     #[error("JIT compiler poisoned by an earlier mid-finalize panic")]
     CompilerPoisoned,
 
     /// Reserving the contiguous JIT code arena failed at compiler
-    /// construction. The reservation is virtual `PROT_NONE` address space
-    /// (`JIT_ARENA_RESERVE_BYTES`), so this does not happen on a healthy
-    /// 64-bit host. Construction fails rather than silently falling back to
-    /// `SystemMemoryProvider`, whose independent per-mmap placement
-    /// reintroduces the PC-rel32 overflow panic; the hook factory already
-    /// treats failed construction as "no JIT on this thread"
-    /// (interpreter-only).
+    /// construction. The reservation is virtual `PROT_NONE` address space,
+    /// so this does not happen on a healthy 64-bit host. Construction fails
+    /// rather than silently falling back to per-segment memory mapping,
+    /// whose independent placement can reintroduce a relocation overflow
+    /// panic; the hook factory already treats failed construction as
+    /// interpreter-only on that thread.
     #[error("JIT code arena reservation failed: {message}")]
     ArenaReservation {
         /// The underlying reservation error.
@@ -185,28 +174,23 @@ pub enum JitError {
     },
 
     /// `JITModule::finalize_definitions` panicked. Cranelift's relocation
-    /// pass `unwrap()`s instead of returning an error when a relocation
-    /// cannot be applied. Historically that was an x86_64 PC-rel32 between
-    /// two JIT functions whose independent `SystemMemoryProvider` mmaps
-    /// landed >2 GiB apart under ASLR (colocated `Linkage::Local` JIT->JIT
-    /// calls emit direct rel32 `call`s; host shims and libcalls are
-    /// non-colocated and lower as absolute-address indirect calls, so host
-    /// distance was never the constraint). That overflow is structurally
-    /// closed by placing all generated code in one contiguous
-    /// `JIT_ARENA_RESERVE_BYTES` `ArenaMemoryProvider` reservation, but the
-    /// catch stays: a finalize panic is a placement or backend failure, not a
-    /// DREAM invariant violation, and the right action is to degrade the
+    /// pass unwraps instead of returning an error when a relocation cannot
+    /// be applied. The overflow is structurally closed by placing all
+    /// generated code in one contiguous arena reservation, but the catch
+    /// stays: a finalize panic is a placement or backend failure, not a
+    /// runtime invariant violation, and the right action is to degrade the
     /// affected function to interpreter-only and continue, which the hook's
-    /// existing `Err(_) => interpreter_only` arm already does. The `message`
-    /// preserves the original panic payload for diagnosis.
+    /// existing error arm already does. The `message` preserves the original
+    /// panic payload for diagnosis.
     ///
-    /// Receiving this error also POISONS the `JitCompiler`: the shared
-    /// `JITModule` cannot be trusted after a mid-finalize panic (cranelift is
+    /// Receiving this error also poisons the `JitCompiler`: the shared
+    /// `JITModule` cannot be trusted after a mid-finalize panic (Cranelift is
     /// not panic-safe), so every subsequent compile returns
-    /// [`JitError::CompilerPoisoned`] (and degrades to interpreter).
+    /// [`CompilerPoisoned`](Self::CompilerPoisoned) and degrades to the
+    /// interpreter.
     #[error("JIT finalization panicked (degrading to interpreter): {message}")]
     FinalizePanicked {
-        /// The original panic payload (typically a `String` from `unwrap()`).
+        /// The original panic payload (typically a `String` from an unwrap).
         message: String,
     },
 }
@@ -222,56 +206,56 @@ pub struct CompiledFunction {
     pub code_ptr: *const u8,
     /// The Cranelift `FuncId` of this function within the compiler's shared
     /// `JITModule`. Stable for the module's lifetime, so a later-compiled head
-    /// can emit a native call to this function via `declare_func_in_func` (S3d).
+    /// can emit a native call to this function.
     pub func_id: FuncId,
     /// Name of the compiled function.
     pub name: AtomIndex,
     /// Arity of the compiled function.
     pub arity: u32,
-    /// S3d native-call callees compiled as part of THIS function's region tree,
+    /// Native-call callees compiled as part of this function's region tree,
     /// owned here to keep their executable code and exact code bindings alive
-    /// for as long as this function's native code can call them by `FuncId`.
-    /// Their executable code lives in the shared `JITModule`, not here.
+    /// for as long as this function's native code can call them. Their
+    /// executable code lives in the shared `JITModule`, not here.
     pub _native_callees: Vec<CompiledFunction>,
-    /// True when this function was compiled in RECURSION MODE (Shape-1 non-tail
-    /// self-recursion): its native self-calls unwind to the interpreter on budget
-    /// exhaustion / spec-miss rather than deopt-re-running. The hook clamps such a
-    /// function's native execution to a bounded reduction BURST (bounding the
-    /// machine-stack depth) and treats an `Unwound` outcome as a resume, not a
-    /// re-run. A leaf function is `false` and keeps the shipped deopt-re-run model.
+    /// True when this function was compiled in recursion mode (non-tail
+    /// self-recursion): its native self-calls unwind to the interpreter on
+    /// budget exhaustion or a specialization miss rather than deopt-re-running.
+    /// The hook clamps such a function's native execution to a bounded
+    /// reduction burst (bounding the machine-stack depth) and treats an
+    /// `Unwound` outcome as a resume, not a re-run. A leaf function is `false`
+    /// and keeps the deopt-re-run model.
     pub recursive: bool,
-    /// True when this function was compiled through the scheduled-process entry.
-    /// Such bodies may execute mailbox or send effects, so runtime misses exit
-    /// through `JITFRAME_PROCESS_EXIT` with a precise interpreter resume point.
+    /// True when this function was compiled through the scheduled-process
+    /// entry. Such bodies may execute mailbox or send effects, so runtime
+    /// misses exit through `JITFRAME_PROCESS_EXIT` with a precise interpreter
+    /// resume point.
     pub process_aware: bool,
-    /// For a MUTUAL-recursion member (increment 2): the `(name, arity)` of every
-    /// member of the batch-compiled recursion SCC, entry-first (all share the
-    /// same module). Empty for a leaf or a `|S|=1` self-recursion (which use the
-    /// single-key demotion path). The hook keys the SCC's deopt backstop on the
-    /// entry (`scc_group[0]`) and demotes the WHOLE set together -- a compiled
-    /// member must never native-call a demoted member's stale code. See
-    /// `docs/perf/experiments/jit-recursion-deopt.md` (increment 2).
+    /// For a mutual-recursion member: the `(name, arity)` of every member of
+    /// the batch-compiled recursion SCC, entry-first (all share the same
+    /// module). Empty for a leaf or a single-key self-recursion (which use
+    /// the single-key demotion path). The hook keys the SCC's deopt backstop
+    /// on the entry (`scc_group[0]`) and demotes the whole set together: a
+    /// compiled member must never native-call a demoted member's stale code.
     pub scc_group: Vec<(AtomIndex, u32)>,
-    /// True when THIS function natively lowered one or more cross-module
-    /// `CallExt`/`CallExtOnly` sites (the P1/P2 cross-module caller path). A
-    /// A cross-module caller must always hand a deopt back to the live
-    /// interpreter so `CallExt` re-resolves against the process's current module
-    /// table. The live hook now does the same for same-module leaves: it restores
-    /// the original X arguments and lets the caller's dispatcher re-run the call
-    /// in the existing process. Standalone execution still uses the context-free
-    /// `call_function` fallback because it has no dispatcher to return to.
+    /// True when this function natively lowered one or more cross-module
+    /// `CallExt`/`CallExtOnly` sites. A cross-module caller must always hand a
+    /// deopt back to the live interpreter so `CallExt` re-resolves against the
+    /// process's current module table. The live hook now does the same for
+    /// same-module leaves: it restores the original X arguments and lets the
+    /// caller's dispatcher re-run the call in the existing process. Standalone
+    /// execution still uses the context-free `call_function` fallback because
+    /// it has no dispatcher to return to.
     pub has_ext_calls: bool,
     /// True when this function is a safe target for a native cross-module
-    /// `CallExt` from ANOTHER module's compiled body (P2). Requires: NOT recursive
-    /// (recursion-mode functions unwind, not return a value); makes NO cross-module
-    /// call itself (`!has_ext_calls`, bounding foreign-`JitFrame` reasoning); is
-    /// NOT an S3b self-tail loop (it can yield and needs an interpreter call-site
+    /// `CallExt` from another module's compiled body. Requires: not recursive
+    /// (recursion-mode functions unwind, not return a value); makes no
+    /// cross-module call itself (bounding foreign-`JitFrame` reasoning); is not
+    /// a self-tail loop (it can yield and needs an interpreter call-site
     /// continuation to resume); and its whole transitive same-module tree is
-    /// MODULE-AGNOSTIC -- no native-record opcode, because those shims read
-    /// `JitFrame.module` (the CALLER's module when invoked over the caller's shared
-    /// frame), which would resolve records against the wrong module. A module-
-    /// agnostic leaf runs correctly over any caller's frame (its exact code
-    /// context supplies its runtime materials, and its BIF table is process-global).
+    /// module-agnostic (no native-record opcode, because those shims read
+    /// `JitFrame.module`, the caller's module when invoked over the caller's
+    /// shared frame, which would resolve records against the wrong module). A
+    /// module-agnostic leaf runs correctly over any caller's frame.
     pub ext_callable: bool,
     /// Internal summary for simple ext-call targets that can run as raw integer
     /// code in the caller. `None` for every general target.
@@ -529,15 +513,15 @@ impl ExtTargetView {
     }
 }
 
-/// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
-/// its already-compiled target descriptor.
+/// Cross-module `CallExt` target view: maps a callee
+/// `(module, func, arity)` to its already-compiled target descriptor.
 ///
 /// Built by the leaf-JIT hook from its `JitCache` and threaded into
-/// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` resolves
-/// through the target's persistent dispatch slot, and a present + `ext_callable`
-/// target whose code is finalized is SEEDED into that slot (via one immutable
-/// `NativeTarget` pointer) at
-/// caller-compile time so the first native call goes straight through.
+/// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly`
+/// resolves through the target's persistent dispatch slot, and a present and
+/// `ext_callable` target whose code is finalized is seeded into that slot (via
+/// one immutable `NativeTarget` pointer) at caller-compile time so the first
+/// native call goes straight through.
 pub type ExtView = HashMap<DispatchKey, ExtTargetView>;
 
 /// Count of functions that took the cross-module `CallExt` native-lowering path
@@ -622,9 +606,9 @@ pub struct JitCache {
     /// the rest of the cache on an epoch bump, when every caller is dropped too --
     /// so no retained reference can outlive the graveyard.
     retired: Vec<CompiledFunction>,
-    /// Versioned per-MFA dispatch slots (Gate-2 A0). PERSISTENT across cache
-    /// clears: a clear resets every slot to the interpreter trampoline but the
-    /// slot allocations survive. Compiled callers name slots by ordinal through
+    /// Versioned per-MFA dispatch slots. Persistent across cache clears: a
+    /// clear resets every slot to the interpreter trampoline but the slot
+    /// allocations survive. Compiled callers name slots by ordinal through
     /// immutable code bindings, which retain their own referenced slots. See
     /// `crate::dispatch` for the lifetime invariant.
     pub dispatch: DispatchTable,
@@ -793,9 +777,15 @@ pub struct JitCompiler {
 impl JitCompiler {
     /// Create a new `JitCompiler`.
     ///
-    /// `bif_table` is held for compile-time `int_fast_op` classification (Tier-2
-    /// integer specialisation); execution places the process's own table in the
-    /// call-scoped `JitFrame`.
+    /// `bif_table` is held for compile-time `int_fast_op` classification (the
+    /// integer specialization path); execution places the process's own table
+    /// in the call-scoped `JitFrame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitError::Module`] if Cranelift cannot initialize the JIT
+    /// module, or [`JitError::ArenaReservation`] if the contiguous code arena
+    /// cannot be reserved.
     pub fn new(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
         // Cranelift's x86_64 `return_call` lowering requires frame pointers.
         // Tail-cycle SCCs use `return_call`; release A/B keeps fib and mutual
@@ -831,10 +821,19 @@ impl JitCompiler {
     /// Compile one function by name from `module` (no cross-module context).
     ///
     /// The public entry keeps its stable signature; cross-module `CallExt`
-    /// lowering (P1/P2) is only reachable via [`Self::compile_function_with_ext`]
-    /// with an ext view from the hook's cache. With an EMPTY view, a `CallExt`
-    /// stays unsupported (interpreter_only) -- exactly the pre-P1 behaviour, which
-    /// is what every standalone / test caller wants.
+    /// lowering is only reachable via [`Self::compile_function_with_ext`]
+    /// with an ext view from the hook's cache. With an empty view, a
+    /// `CallExt` stays unsupported (interpreter-only), which is what every
+    /// standalone and test caller wants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitError::FunctionNotFound`] when the function is absent,
+    /// [`JitError::UnsupportedOpcode`] when any instruction in the region
+    /// cannot be lowered safely, [`JitError::FinalizePanicked`] when
+    /// Cranelift's relocation pass panics (also poisons the compiler), or
+    /// [`JitError::CompilerPoisoned`] once a prior finalize panic poisoned
+    /// this compiler.
     pub fn compile_function(
         &mut self,
         module: &DreamModule,
@@ -866,20 +865,25 @@ impl JitCompiler {
 
     /// Compile one function, threading a cross-module `CallExt` target view.
     ///
-    /// `ext_view` maps a callee `(module, func, arity)` to its target descriptor
-    /// (`ext_callable`, seed `code_ptr`); the hook builds it from its `JitCache`
-    /// before every compile. A head containing a cross-module `CallExt`/`CallExtOnly`
-    /// compiles via the dedicated ext-caller path (epoch-guarded dispatch-slot
-    /// calls, P1/P2); anything else takes the shipped recursion / inline / native /
-    /// leaf path (which still rejects `CallExt`, keeping it interpreter_only).
+    /// `ext_view` maps a callee `(module, func, arity)` to its target
+    /// descriptor (`ext_callable`, seed `code_ptr`); the hook builds it from
+    /// its `JitCache` before every compile. A head containing a cross-module
+    /// `CallExt`/`CallExtOnly` compiles via the dedicated ext-caller path
+    /// (epoch-guarded dispatch-slot calls); anything else takes the shipped
+    /// recursion, inline, native, or leaf path (which still rejects
+    /// `CallExt`, keeping it interpreter-only).
     ///
-    /// POISON-ON-PANIC: if the underlying cranelift finalize step panics
-    /// (see [`JitError::FinalizePanicked`]),
-    /// the compiler marks itself poisoned and every subsequent compile returns
-    /// [`JitError::CompilerPoisoned`] so the hook degrades ALL further compiles
-    /// on this scheduler thread to interpreter-only. Cranelift is not
-    /// panic-safe; the shared `JITModule` cannot be trusted after a mid-finalize
-    /// panic, so continuing to compile through it risks silently-wrong code.
+    /// If the underlying Cranelift finalize step panics (see
+    /// [`JitError::FinalizePanicked`]), the compiler marks itself poisoned
+    /// and every subsequent compile returns [`JitError::CompilerPoisoned`] so
+    /// the hook degrades all further compiles on this scheduler thread to
+    /// interpreter-only. Cranelift is not panic-safe; the shared `JITModule`
+    /// cannot be trusted after a mid-finalize panic, so continuing to compile
+    /// through it risks silently wrong code.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::compile_function`] for the error cases.
     pub fn compile_function_with_ext(
         &mut self,
         module: &DreamModule,
@@ -919,7 +923,12 @@ impl JitCompiler {
     /// Compile one function for execution from a scheduled process context.
     ///
     /// Process-aware bodies may lower receive and send opcodes. Runtime misses
-    /// therefore exit through process resume records instead of pure deopt retry.
+    /// therefore exit through process resume records instead of pure deopt
+    /// retry.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::compile_function`] for the error cases.
     pub fn compile_process_function(
         &mut self,
         module: &DreamModule,
@@ -13231,6 +13240,12 @@ fn insert_compiled_with_siblings(
 /// When the `unsafe-jit` feature is enabled, compiled functions are executed
 /// natively. Without the feature, compilation is attempted (to validate
 /// correctness) but execution always falls back to the interpreter.
+///
+/// # Errors
+///
+/// Returns the interpreter's `InterpError` when the fallback interpreter run
+/// fails. Compilation failures never surface here: they are recorded as
+/// interpreter-only in the cache and the function runs interpreted.
 pub fn run_or_interpret(
     cache: &mut JitCache,
     compiler: &mut JitCompiler,
@@ -13320,10 +13335,10 @@ pub fn run_or_interpret(
     call_function(module, function, args, bif_table)
 }
 
-/// A live [`dreamvm_interp::LeafJitHook`] backed by Cranelift (S7 step a).
+/// A live [`dreamvm_interp::LeafJitHook`] backed by Cranelift.
 ///
-/// Holds this scheduler thread's `JitCache` + `JitCompiler` behind interior
-/// mutability (the trait takes `&self`; a `Dispatcher` borrows the hook shared).
+/// Holds this scheduler thread's `JitCache` and `JitCompiler` behind interior
+/// mutability (the trait takes `&self`; a dispatcher borrows the hook shared).
 /// Per-thread and never shared across threads, so the non-`Send` `JitCompiler`
 /// (it owns a `JITModule`) is sound here.
 #[cfg(feature = "unsafe-jit")]
@@ -14429,9 +14444,13 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 }
 
 /// The factory the top-level VM registers via
-/// [`dreamvm_interp::register_leaf_jit_factory`]. Builds this thread's hook;
-/// fail-fast if Cranelift cannot initialise (a host/ISA problem, not a runtime
-/// condition).
+/// [`dreamvm_interp::register_leaf_jit_factory`]. Builds this thread's hook.
+///
+/// # Panics
+///
+/// Panics if Cranelift cannot initialize (a host or ISA problem, not a
+/// runtime condition). The VM treats hook construction failure as fatal
+/// because a working Cranelift backend is expected on any supported host.
 #[cfg(feature = "unsafe-jit")]
 pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
     Box::new(CraneliftLeafJit::new().expect("Cranelift JIT failed to initialise"))
@@ -14491,8 +14510,7 @@ thread_local! {
 /// `JitCompiler::compile_function`. The function must have the signature:
 /// `unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64`.
 ///
-/// This function is only available with the `unsafe-jit` feature enabled
-/// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
+/// This function is only available with the `unsafe-jit` feature enabled.
 #[cfg(feature = "unsafe-jit")]
 #[allow(unsafe_code)]
 #[allow(clippy::too_many_arguments)]

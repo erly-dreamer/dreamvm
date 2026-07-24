@@ -1,14 +1,13 @@
-//! Versioned per-MFA dispatch slots -- the Gate-2 A0 foundation.
+//! Versioned per-MFA dispatch slots.
 //!
 //! A [`DispatchSlot`] is the persistent, code-generation-aware resolution
 //! point for one `(module, function, arity)` cross-module call target: the
-//! direct analog of BeamAsm's `Export.dispatch.addresses[active_code_ix]`
-//! (see `docs/design/beamasm-architecture-study.md` section 5 and
-//! `docs/design/gate2-jit-program.md` A0). A compiled cross-module caller no
-//! longer bakes its callee's `FuncId` into machine code; it atomically loads
-//! one pointer to the callee's immutable [`NativeTarget`], then calls that
-//! target's entry with that target's exact code context. Replacing or retiring
-//! the callee publishes ONE pointer instead of invalidating every caller.
+//! direct analog of BeamAsm's `Export.dispatch.addresses[active_code_ix]`.
+//! A compiled cross-module caller no longer bakes its callee's `FuncId` into
+//! machine code; it atomically loads one pointer to the callee's immutable
+//! [`NativeTarget`], then calls that target's entry with that target's exact
+//! code context. Replacing or retiring the callee publishes one pointer
+//! instead of invalidating every caller.
 //!
 //! The target pointer always names an immutable entry/context pair with the
 //! shared native ABI:
@@ -17,21 +16,21 @@
 //!   when the callee compiles as `ext_callable`; or
 //! - the [interpreter trampoline](self::dispatch_trampoline): a Rust function
 //!   that returns `JITFRAME_DEOPT`, routing the caller through its existing
-//!   whole-region deopt path so the LIVE interpreter re-runs the region and
+//!   whole-region deopt path so the live interpreter re-runs the region and
 //!   resolves the callee through the process module table (BeamAsm's
 //!   `not_loaded` arm routes to `error_handler` the same way). DREAM has no
-//!   nested-interpreter entry from native code, so "return to the
-//!   interpreter" IS the trampoline's contract -- sound because cross-module
+//!   nested-interpreter entry from native code, so returning to the
+//!   interpreter is the trampoline's contract, sound because cross-module
 //!   caller regions are admitted only when whole-region replay is safe.
 //!
 //! `generation` records the VM [`dreamvm_interp::CodeLoadEpoch`] value the
-//! target was installed (or reset) under -- the code-generation signal the A0
-//! design names. Generated code does NOT read it: staleness at the call site
-//! is guarded by the per-site epoch guard (`emit_ext_epoch_guard`), which
-//! deopts the whole region when the global epoch has moved, and the hook's
-//! `sync_epoch` resets every slot to the trampoline before any post-reload
-//! native target can be installed. The field makes install/replace/retire
-//! auditable and is asserted by the dispatch tests.
+//! target was installed (or reset) under. Generated code does not read it:
+//! staleness at the call site is guarded by the per-site epoch guard
+//! (`emit_ext_epoch_guard`), which deopts the whole region when the global
+//! epoch has moved, and the hook's `sync_epoch` resets every slot to the
+//! trampoline before any post-reload native target can be installed. The
+//! field makes install/replace/retire auditable and is asserted by the
+//! dispatch tests.
 //!
 //! A slot is deliberately generation-neutral at the module level because it
 //! resolves external calls to current code. The local JIT cache separately
@@ -42,17 +41,16 @@
 //!
 //! # Lifetime invariant
 //!
-//! A [`DispatchTable`] never removes a slot -- retirement and epoch clears
-//! RESET a slot's target to the trampoline but keep the allocation alive
-//! (`Arc<DispatchSlot>` held by the table for the owning hook's lifetime).
+//! A [`DispatchTable`] never removes a slot: retirement and epoch clears
+//! reset a slot's target to the trampoline but keep the allocation alive
+//! (an `Arc<DispatchSlot>` held by the table for the owning hook's lifetime).
 //! Generated code loads slot addresses by deterministic ordinal from its
 //! immutable code binding. That binding retains each referenced slot while the
 //! compiled function is executable; the table also keeps slots stable across
-//! reset and republish. A slot retains shared ownership of its published target
-//! and exact code binding until reset or replacement; cache/table drop clears
-//! all publications first to break mutual binding/slot cycles. The table is
-//! per-hook (per scheduler thread), like the
-//! `JitCache` it lives in:
+//! reset and republish. A slot retains shared ownership of its published
+//! target and exact code binding until reset or replacement; cache/table drop
+//! clears all publications first to break mutual binding/slot cycles. The
+//! table is per-hook (per scheduler thread), like the `JitCache` it lives in:
 //! all reads (generated code) and writes (install/reset) happen on the owning
 //! thread; the atomics exist for shared-reference interior mutability and
 //! cross-language aliasing hygiene, not for cross-thread publication.
@@ -98,10 +96,10 @@ pub fn dispatch_trampoline_hits() -> u64 {
 /// Returning [`JITFRAME_DEOPT`] makes the native caller's status dispatch
 /// take its existing deopt path: the region returns to `execute_jit`, which
 /// restores the saved entry arguments and hands the call back to the live
-/// interpreter (whole-region replay -- the callee has NOT run, and ext-caller
+/// interpreter (whole-region replay; the callee has not run, and ext-caller
 /// regions are pure up to their deopt points). The interpreter then resolves
 /// the callee through the live module table and, via its own hotness path,
-/// eventually compiles it -- upgrading the slot for the next native run.
+/// eventually compiles it, upgrading the slot for the next native run.
 ///
 /// The frame and ctx are deliberately untouched: no shim call, no register
 /// traffic, no cleanup obligations.
@@ -247,7 +245,7 @@ impl DispatchSlot {
 /// `(module, function, arity)`.
 ///
 /// Slots are created on first reference (a caller compile or a callee
-/// install) and never removed -- see the module-level lifetime invariant.
+/// install) and never removed; see the module-level lifetime invariant.
 #[derive(Default)]
 pub struct DispatchTable {
     slots: HashMap<(AtomIndex, AtomIndex, u32), Arc<DispatchSlot>>,

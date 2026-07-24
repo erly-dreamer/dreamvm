@@ -154,37 +154,36 @@ pub const JITFRAME_DEOPT: u32 = 1;
 #[cfg(feature = "unsafe-jit")]
 pub const JITFRAME_EXCEPTION: u32 = 2;
 /// Status: return instruction reached at top of call stack.
-/// Reserved for intra-module call support (Tier 2 / v0.5).
+/// Reserved for intra-module call support.
 #[allow(dead_code)]
 pub const JITFRAME_RETURN: u32 = 3;
-/// Status: the native loop spent its reduction budget and YIELDED (S3b).
+/// Status: the native loop spent its reduction budget and yielded.
 ///
 /// Unlike DEOPT/EXCEPTION (which re-run the whole function from the saved args),
-/// a yield is NOT an error and MUST NOT re-run: the loop state is already live in
+/// a yield is not an error and must not re-run: the loop state is already live in
 /// the process's X-register bank (the frame reuses it), and `fcalls` has been
 /// written back. The seam re-enters this same call site next slot, resuming the
-/// native loop from the updated X regs -- mirroring the interpreter's
+/// native loop from the updated X registers, mirroring the interpreter's
 /// reduction-yield (`InterpError::Yielded`). Only emitted by a self-tail-recursive
-/// loop backedge (S3b increment 1). Not feature-gated: the codegen that emits it
-/// (`compile_one`/`emit_instrs`) is always compiled; only *execution* is gated.
+/// loop backedge. Not feature-gated: the codegen that emits it
+/// (`compile_one`/`emit_instrs`) is always compiled; only execution is gated.
 pub const JITFRAME_YIELD: u32 = 4;
-/// Status: a native NON-tail recursion UNWOUND to the interpreter (Shape-1).
+/// Status: a native non-tail recursion unwound to the interpreter.
 ///
-/// Unlike DEOPT (re-run the whole leaf from the outermost args -- proven both
-/// unsound and unfair for recursion, see
-/// `docs/perf/experiments/jit-recursion-deopt.md`),
-/// an unwind means each in-flight activation has already spilled its
-/// `(resume_ip, live-Y-frame)` into the `JitFrame.unwind` buffer (innermost
-/// first, via `shim_spill_frame`), and control has returned all the way to
-/// `execute_jit`. The caller reconstructs the interpreter call stack from the
-/// buffer and resumes there. Emitted only by a recursion-mode region
-/// (`compile_one` self-recursion codegen); never by a leaf. Not feature-gated
-/// (the codegen is always compiled; only execution is gated).
+/// Unlike DEOPT (re-run the whole leaf from the outermost args, which is both
+/// unsound and unfair for recursion), an unwind means each in-flight activation
+/// has already spilled its `(resume_ip, live-Y-frame)` into the
+/// `JitFrame.unwind` buffer (innermost first, via `shim_spill_frame`), and
+/// control has returned all the way to `execute_jit`. The caller reconstructs
+/// the interpreter call stack from the buffer and resumes there. Emitted only
+/// by a recursion-mode region (`compile_one` self-recursion codegen); never by
+/// a leaf. Not feature-gated (the codegen is always compiled; only execution
+/// is gated).
 pub const JITFRAME_UNWIND: u32 = 5;
-/// Status: a recursion-mode region hit a DEFENSIVE never-taken path (an
+/// Status: a recursion-mode region hit a defensive never-taken path (an
 /// end-of-function fall-through that a well-formed function reaches only if the
 /// static analysis was wrong). The hook handles it by marking the function
-/// `interpreter_only` FIRST (breaking any re-entry cycle) and then re-running
+/// `interpreter_only` first (breaking any re-entry cycle) and then re-running
 /// from the saved args in the interpreter (sound: the region is pure). Distinct
 /// from UNWIND so a genuine bail can never be mistaken for an in-flight unwind.
 pub const JITFRAME_BAIL: u32 = 6;

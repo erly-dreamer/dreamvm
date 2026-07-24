@@ -1,47 +1,76 @@
-//! Cranelift-backed native execution for supported DREAM IR regions.
+//! Compile hot BEAM instruction sequences to native code with Cranelift.
 //!
-//! This crate implements the interpreter's optional JIT hook. It compiles hot
-//! `dreamvm_ir::DreamModule` regions, while the interpreter remains the
-//! canonical semantic path and the fallback for unsupported instructions,
-//! guard misses, and recoverable compiler failures.
+//! This crate is an optional execution tier behind the interpreter. It lowers
+//! supported `dreamvm_ir::DreamModule` regions to machine code and runs them
+//! natively; unsupported instructions, guard misses, tracing, and recoverable
+//! compiler failures all return to the interpreter, which stays the canonical
+//! semantic path.
 //!
-//! Generated code uses an ABI-headed internal `JitFrame` to borrow the
-//! process's registers, call-scoped services, and reduction budget, while a
-//! separate immutable code context binds the exact runtime generation. Thin
-//! Rust shims reuse the runtime's term and BIF implementations rather than
-//! defining a second set of BEAM semantics. The compiler combines a general
-//! dynamically typed path with selective fixnum and type-lattice fast paths.
+//! ## Quick start
 //!
-//! Compilation is a whole-region decision. Eligible local call trees may be
-//! inlined or use native calls, recursive groups use bounded native bursts, and
-//! warmed cross-module callees may be entered through code-epoch-guarded call
-//! sites. Unsupported regions are cached as interpreter-only.
+//! Applications do not call this crate directly. The VM registers a leaf-JIT
+//! hook at startup, and the interpreter reaches compiled regions as hot
+//! functions warm up. Enable native execution with the `unsafe-jit` feature:
 //!
-//! ## Reductions and deoptimization
+//! ```ignore
+//! // Built once per scheduler thread; the interpreter drives it as functions
+//! // cross the hotness threshold.
+//! let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+//! dreamvm_interp::register_leaf_jit_factory(move || hook);
+//! ```
+//!
+//! For standalone compile-and-run tests, [`run_or_interpret`] drives one
+//! function through the cache and falls back to the interpreter on any
+//! failure.
+//!
+//! ## How the JIT relates to the interpreter
+//!
+//! BEAM semantics live in the interpreter (`dreamvm-interp`) and the BIF
+//! crates. The JIT does not redefine them: generated code delegates term
+//! operations and BIF dispatch to the same Rust implementations through thin
+//! shims. A generated function borrows the process's register banks, call-
+//! scoped services, and reduction budget through an ABI-headed `JitFrame`,
+//! while a separate immutable code context binds the exact module generation.
+//!
+//! Compilation is a whole-region decision. A candidate is admitted only when
+//! every instruction in the region can preserve the required semantics; the
+//! cache then remembers the outcome, so a region that cannot compile is never
+//! retried on every call. The compiler combines a general dynamically typed
+//! path with selective fixnum and type-lattice fast paths.
 //!
 //! Native execution shares the interpreter's reduction budget. Acyclic regions
 //! and self-tail loops charge the standard cost along the path actually taken;
-//! BIF shims also apply their registered and body-reported costs. Recursive
-//! groups use a conservative bounded-burst estimate and remain preemptible.
+//! recursive groups use a conservative bounded-burst estimate and stay
+//! preemptible. A pure region may restore its saved arguments and replay in the
+//! interpreter after a guard miss, while process-aware regions return an exact
+//! resume record so an already-observable effect is never repeated.
 //!
-//! A pure region may restore its saved arguments and replay in the interpreter
-//! after a guard miss. Process-aware regions instead return an exact resume
-//! record so an already-observable effect is never repeated. Speculative native
-//! charging is discarded before interpreter replay.
+//! ## Main entry points
 //!
-//! ## Safety
+//! - [`run_or_interpret`] compiles (if needed) and runs one function, falling
+//!   back to the interpreter on any failure.
+//! - `leaf_jit_factory` builds the per-thread hook the interpreter drives
+//!   (requires the `unsafe-jit` feature).
+//! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
+//! - [`JitCache`] maps exact module generations to compiled or
+//!   interpreter-only outcomes.
+//! - [`DispatchTable`] resolves cross-module calls through versioned slots.
 //!
-//! Without the `unsafe-jit` feature this crate forbids unsafe code and
-//! [`run_or_interpret`] remains an interpreter path. The feature enables the
-//! raw register shims and transfer of control to generated machine code.
-//! Generated code trusts validated IR and runtime-owned frame invariants; it is
-//! not a hostile-code sandbox.
+//! ## Related crates
 //!
-//! ## Further reading
+//! `dreamvm-interp` is the canonical executor and the fallback for anything
+//! the JIT cannot handle. `dreamvm-ir` supplies the module IR that gets
+//! compiled. `dreamvm-native-code` owns the shared native ABI this crate
+//! targets. Application authors normally reach the JIT through the
+//! `dreamvm-native` facade rather than depending on this crate directly.
 //!
-//! The maintained ownership, execution, fallback, and verification contracts
-//! live in `docs/crates/dreamvm-jit-cranelift.md`. Reduction semantics live in
-//! `docs/design/reduction-cost-model.md`.
+//! ## Runtime stance and safety
+//!
+//! The default build forbids unsafe code: [`run_or_interpret`] stays an
+//! interpreter path and no native code is generated or executed. The
+//! `unsafe-jit` feature enables raw register access and transfer of control to
+//! generated machine code. Generated code trusts validated IR and runtime-owned
+//! frame invariants; it is not a hostile-code sandbox.
 
 // Per ADR 0009 section 4: forbid unsafe_code in the default build.
 // The `unsafe-jit` feature enables the unsafe shim implementations in
