@@ -1,17 +1,17 @@
-//! Per-MFA match-spec storage + per-session trace registries.
+//! Per-MFA match-spec storage and per-session trace registries.
 //!
-//! These are the *container-independent* trace state types: the per-MFA
-//! pattern table ([`TraceRegistry`]), the per-session map ([`SessionMap`]),
-//! the opaque session handle ([`TraceSessionHandle`]), and the stored
-//! match-spec value ([`MatchSpecValue`]). They hold trace state but know
-//! nothing about *where* that state is owned -- the per-VM container
-//! (`VmRegistries` in `dreamvm-bif-erlang`) embeds a `SessionMap` and the
-//! BIF surface drives these types. Keeping the types here lets the interpreter,
-//! BIF surface, and scheduler share them without reaching up into the BIF crate.
+//! The container-independent trace state types: the per-MFA pattern table
+//! ([`TraceRegistry`]), the per-session map ([`SessionMap`]), the opaque
+//! session handle ([`TraceSessionHandle`]), and the stored match-spec value
+//! ([`MatchSpecValue`]). They hold trace state but know nothing about where
+//! that state is owned: the per-VM container (`VmRegistries` in
+//! `dreamvm-bif-erlang`) embeds a [`SessionMap`] and the BIF surface drives
+//! these types. Keeping the types here lets the interpreter, BIF surface,
+//! and scheduler share them without reaching up into the BIF crate.
 //!
 //! OTP analog: the `erts_trace_session_list` linked list rooted at
-//! `erts_trace_session_0` (`erts/emulator/beam/erl_trace.c`) plus the
-//! per-function `ErtsCodeInfo` breakpoint metadata.
+//! `erts_trace_session_0`, plus the per-function `ErtsCodeInfo` breakpoint
+//! metadata.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -22,11 +22,11 @@ use erly_symbols::Pid as ErlPid;
 /// The `MatchSpec` value stored per MFA.
 ///
 /// DREAM stores a simplified version:
-///   - `Enable` = `trace_pattern(MFA, true, ...)` -- trace all calls.
-///   - `Disable` = `trace_pattern(MFA, false, ...)` -- disable tracing.
-///   - `MatchSpec(Term)` = full match-spec list (stored for read-back, and
-///     evaluated at the call site by the L7 interpreter via the shared
-///     `dreamvm-ets` TRACE-dialect evaluator).
+/// - `Enable` = `trace_pattern(MFA, true, ...)`: trace all calls.
+/// - `Disable` = `trace_pattern(MFA, false, ...)`: disable tracing.
+/// - `MatchSpec(Term)` = full match-spec list, stored for read-back and
+///   evaluated at the call site by the interpreter via the shared
+///   `dreamvm-ets` TRACE-dialect evaluator.
 #[derive(Debug, Clone)]
 pub enum MatchSpecValue {
     /// All calls to this MFA are traced.
@@ -41,7 +41,7 @@ pub enum MatchSpecValue {
 /// pid, and the (exclusive) microseconds spent inside it.
 ///
 /// OTP analog: a `bp_pid_timem_bucket_t` (`{pid, count, accumulator}`) in the
-/// per-function `bp_pid_timem_hash` (`beam_bp.c`).
+/// per-function `bp_pid_timem_hash`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CallTimeAcc {
     /// Number of times this MFA was entered in this pid (the OTP-exact column).
@@ -70,14 +70,14 @@ pub struct CallTimeFrame {
 /// column `tprof`'s `combine_trace` folds; `words` is the per-MFA allocated-word
 /// measurement (OTP's `allocator`-dependent column). Where `CallTimeAcc` charges
 /// elapsed microseconds between consecutive instrumented calls, this charges the
-/// process's cumulative allocated-word delta over the same interval -- the same
+/// process's cumulative allocated-word delta over the same interval, the same
 /// single-slot cursor model OTP runs (`get_allocated_words` read at the call seam
 /// rather than the monotonic clock).
 ///
-/// OTP analog: a `bp_pid_timem_bucket_t` (`{pid, count, accumulator}`) in the
-/// per-function `bp_pid_timem_hash`, where `accumulator` holds allocated words
-/// for the memory breakpoint (`beam_bp.c::erts_trace_call_acc` with the
-/// `ERTS_PSD_CALL_MEMORY_BP` slot).
+/// OTP analog: a `bp_pid_timem_bucket_t` in the per-function
+/// `bp_pid_timem_hash`, where `accumulator` holds allocated words for the
+/// memory breakpoint (`erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP`
+/// slot).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CallMemoryAcc {
     /// Number of times this MFA was entered in this pid (the OTP-exact column).
@@ -141,8 +141,7 @@ pub struct TraceRegistry {
     /// `trace:session_info/1` reports the session as `{Name, Index}`, so the
     /// name must survive from `session_create` to the read-back.
     ///
-    /// OTP analog: the `name` field on `ErtsTraceSession`
-    /// (`erts/emulator/beam/erl_trace.h`).
+    /// OTP analog: the `name` field on `ErtsTraceSession`.
     pub name: Option<String>,
     /// Per-MFA call trace patterns.
     pub patterns: HashMap<MfaKey, MatchSpecValue>,
@@ -162,8 +161,7 @@ pub struct TraceRegistry {
     /// the flag list, relying on this session tracer to route events to that
     /// dedicated process rather than to the API caller.
     ///
-    /// OTP analog: the `tracer` field on `ErtsTraceSession`
-    /// (`erts/emulator/beam/erl_trace.h`), seeded by
+    /// OTP analog: the `tracer` field on `ErtsTraceSession`, seeded by
     /// `erts_internal:trace_session_create/3`.
     pub session_tracer: Option<ErlPid>,
     /// MFAs for which call-count tracking is enabled.
@@ -180,23 +178,22 @@ pub struct TraceRegistry {
     ///
     /// Set by `trace_pattern(MFA, pause, [call_count])`. A paused counter stops
     /// incrementing (so the key leaves `call_count_enabled`) but its accumulator
-    /// stays readable -- `trace_info({M,F,A}, call_count)` still returns the
+    /// stays readable: `trace_info({M,F,A}, call_count)` still returns the
     /// preserved count, mirroring OTP. `false` (clear) removes the key from both
     /// sets and drops the counter; `restart`/`true` re-arms it.
     ///
-    /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` but keeps `ERTS_BPF_COUNT`
-    /// (`erts/emulator/beam/beam_bp.c:2224`); `erts_is_count_break` reads the
-    /// count off `ERTS_BPF_COUNT`, so a paused count is still observable.
-    /// `cprof:pause/0` (`tr({'_','_','_'}, pause)`) relies on exactly this --
-    /// it pauses the wildcard breakpoint, then `cprof:analyse/1` reads the
-    /// per-MFA counts back.
+    /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` but keeps `ERTS_BPF_COUNT`;
+    /// `erts_is_count_break` reads the count off `ERTS_BPF_COUNT`, so a paused
+    /// count is still observable. `cprof:pause/0` (`tr({'_','_','_'}, pause)`)
+    /// relies on exactly this: it pauses the wildcard breakpoint, then
+    /// `cprof:analyse/1` reads the per-MFA counts back.
     pub call_count_paused: HashSet<MfaKey>,
     /// Per-MFA call-count accumulators.
     ///
     /// Incremented in `emit_call_event` when the MFA is in `call_count_enabled`.
     /// Reset to 0 when `trace_pattern(MFA, restart, [call_count])` is called.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_trace.c:call_count_get_and_reset`.
+    /// OTP analog: `call_count_get_and_reset`.
     pub call_counts: HashMap<MfaKey, u64>,
     /// MFAs for which call-time tracking is enabled (`:eprof` substrate).
     ///
@@ -206,26 +203,25 @@ pub struct TraceRegistry {
     /// (exclusive) wall time spent inside the function, broken out per pid.
     ///
     /// OTP: `ERTS_BPF_TIME_TRACE | ERTS_BPF_TIME_TRACE_ACTIVE` set by
-    /// `erts_set_time_trace_bif` (`beam_bp.c`); the per-function `BpDataTime`
-    /// word holds the accumulator. `eprof:set_pattern_trace/2`
-    /// (`tools/src/eprof.erl:628`) installs `[call_time]` on the
+    /// `erts_set_time_trace_bif`; the per-function `BpDataTime` word holds the
+    /// accumulator. `eprof:set_pattern_trace/2` installs `[call_time]` on the
     /// `{'_','_','_'}` wildcard.
     pub call_time_enabled: HashSet<MfaKey>,
     /// MFAs whose call-time breakpoint is installed but *paused*.
     ///
     /// Set by `trace_pattern(MFA, pause, [call_time])`. `eprof` pauses the
     /// pattern on `profile_stop` and *then* reads the accumulators back via
-    /// `trace_info(Mfa, call_time)` (`tools/src/eprof.erl:482-485`), so a
-    /// paused breakpoint must keep its per-pid accumulators readable while no
-    /// longer accumulating new samples -- exactly the `call_count` pause
-    /// contract. `false` clears the accumulator; `restart` zeroes it.
+    /// `trace_info(Mfa, call_time)`, so a paused breakpoint must keep its
+    /// per-pid accumulators readable while no longer accumulating new samples,
+    /// exactly the `call_count` pause contract. `false` clears the accumulator;
+    /// `restart` zeroes it.
     ///
     /// OTP: `pause` clears `ERTS_BPF_TIME_TRACE_ACTIVE` but keeps
-    /// `ERTS_BPF_TIME_TRACE` (`beam_bp.c`), so the count list survives.
+    /// `ERTS_BPF_TIME_TRACE`, so the count list survives.
     pub call_time_paused: HashSet<MfaKey>,
     /// Per-MFA, per-pid call-time accumulators.
     ///
-    /// `call_times[mfa][pid] = (count, time_us)` -- the per-pid call count and
+    /// `call_times[mfa][pid] = (count, time_us)`: the per-pid call count and
     /// the (exclusive) microseconds spent inside that MFA. Read back by
     /// `trace_info(Mfa, call_time)` as `[{Pid, Count, Sec, USec}]` where
     /// `Sec = time_us / 1_000_000` and `USec = time_us rem 1_000_000`.
@@ -233,19 +229,19 @@ pub struct TraceRegistry {
     /// `count` is the deterministic, OTP-exact column (eprof reports it);
     /// `time_us` is wall-volatile (asserted present, never by value).
     ///
-    /// OTP source: `erts/emulator/beam/beam_bp.c::erts_build_timem_info` builds
-    /// `TUPLE4(pid, count, sec, usec)` per bucket from the `bp_pid_timem_hash`.
+    /// OTP analog: `erts_build_timem_info` builds `TUPLE4(pid, count, sec,
+    /// usec)` per bucket from the `bp_pid_timem_hash`.
     pub call_times: HashMap<MfaKey, HashMap<ErlPid, CallTimeAcc>>,
     /// Per-pid call-time cursor: the instrumented MFA currently executing in
     /// that pid plus when it was entered (microseconds, monotonic).
     ///
     /// Mirrors the enter-side of OTP's per-process `process_breakpoint_trace_t`
     /// (`pbt`, the `ERTS_PROC_GET_CALL_TIME` slot): on each call-enter the
-    /// *previously*-active instrumented MFA's elapsed time (`now - entered`) is
+    /// previously active instrumented MFA's elapsed time (`now - entered`) is
     /// flushed into its accumulator, then the cursor advances to the new callee
     /// at `now`. A single slot per pid (not a stack), so this charges each
     /// instrumented MFA the wall time from its entry until the *next*
-    /// instrumented call in the same pid -- bounded, leak-free, and requires no
+    /// instrumented call in the same pid: bounded, leak-free, and requiring no
     /// return-pairing (which would entangle the interpreter's tail-call
     /// machinery). The per-pid CALL COUNT is exact regardless; the microseconds
     /// are wall-volatile (asserted present, never by value, per the eprof
@@ -255,7 +251,7 @@ pub struct TraceRegistry {
     /// caller on `return_to` for *exclusive* (self) time; DREAM keeps the slot
     /// in the registry keyed by pid and drops the return-restore refinement.
     ///
-    /// OTP source: `erts_trace_call_acc` (`beam_bp.c`).
+    /// OTP analog: `erts_trace_call_acc`.
     pub call_time_cursors: HashMap<ErlPid, CallTimeFrame>,
     /// MFAs for which call-memory tracking is enabled (`tprof` `call_memory`
     /// type, OTP 27+).
@@ -266,26 +262,23 @@ pub struct TraceRegistry {
     /// (`trace_info(MFA, call_memory)` -> `[{Pid, Count, Words}]`).
     ///
     /// DREAM accounts the per-pid hit COUNT (the deterministic column `tprof`
-    /// folds into its profile via `combine_trace`), but reports `Words = 0`:
-    /// the arena/copying-collector does not yet expose a precise per-call heap
-    /// delta at the call-enter / return seam. This is a documented scoped gap
-    /// (the measurement column), distinct from the function-set + count, which
-    /// now match C BEAM. Before this, `trace_info(MFA, call_memory)` returned
-    /// `{call_memory, false}`, which `tprof`'s `combine_trace({_, false}) ->
-    /// fail` mapped to a dropped function -- so the whole call_memory profile
-    /// came back empty (a silent divergence) plus a spurious "was it reloaded
-    /// or untraced?" warning.
+    /// folds into its profile via `combine_trace`) but reports `Words = 0`: the
+    /// arena/copying-collector does not yet expose a precise per-call heap delta
+    /// at the call-enter / return seam. This is a scoped gap in the
+    /// measurement column, distinct from the function-set and count, which match
+    /// OTP. `tprof`'s `combine_trace({call_memory, Mem})` sums the `Count`
+    /// column regardless of `Words`.
     ///
     /// OTP: `ERTS_BPF_MEM_TRACE | ERTS_BPF_MEM_TRACE_ACTIVE` set by
-    /// `erts_set_memory_trace_bif` (`beam_bp.c`); the per-function `BpDataTime`-
-    /// shaped accumulator holds `{count, allocated}`. `tprof`'s `enable_pattern`
+    /// `erts_set_memory_trace_bif`; the per-function `BpDataTime`-shaped
+    /// accumulator holds `{count, allocated}`. `tprof`'s `enable_pattern`
     /// installs `[call_memory]` on the `{'_','_','_'}` wildcard.
     pub call_memory_enabled: HashSet<MfaKey>,
     /// MFAs whose call-memory breakpoint is installed but *paused*.
     ///
     /// `tprof` pauses the wildcard pattern (`trace:function(Session,
     /// {'_','_','_'}, pause, [call_memory])`) after the profiled run and *then*
-    /// reads each MFA back with `trace_info(MFA, call_memory)` -- so a paused
+    /// reads each MFA back with `trace_info(MFA, call_memory)`, so a paused
     /// breakpoint must keep its per-pid counts readable while no longer
     /// accumulating. Mirrors the `call_count` / `call_time` pause contract.
     /// `false` clears the counts; `restart` zeroes them.
@@ -294,7 +287,7 @@ pub struct TraceRegistry {
     ///
     /// `call_memories[mfa][pid] = CallMemoryAcc { count, words }`. Read back by
     /// `trace_info(Mfa, call_memory)` as `[{Pid, Count, Words}]`. The `Count`
-    /// column is OTP-exact -- it is the same per-call hit count `call_count`
+    /// column is OTP-exact: it is the same per-call hit count `call_count`
     /// records, which is what `tprof`'s `combine_trace({call_memory, Mem})`
     /// sums. The `Words` column is the cumulative heap words allocated while
     /// inside this MFA, charged by the per-pid [`Self::call_memory_cursors`]
@@ -306,16 +299,16 @@ pub struct TraceRegistry {
     /// entered.
     ///
     /// The `call_memory` analogue of [`Self::call_time_cursors`]: a single slot
-    /// per pid (not a stack). On each instrumented call-enter the previously-
+    /// per pid (not a stack). On each instrumented call-enter the previously
     /// active MFA's allocated-word delta (`now_words - entered_words`) is flushed
     /// into its accumulator, then the cursor advances to the new callee at the
-    /// current word count. This charges each instrumented MFA the words allocated
-    /// from its entry until the *next* instrumented call in the same pid --
-    /// bounded, leak-free, no return-pairing required, mirroring the call_time
-    /// model exactly.
+    /// current word count. This charges each instrumented MFA the words
+    /// allocated from its entry until the *next* instrumented call in the same
+    /// pid: bounded, leak-free, no return-pairing required, mirroring the
+    /// `call_time` model exactly.
     ///
-    /// OTP source: `erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP` slot
-    /// (`beam_bp.c`); `accum` is `get_allocated_words(c_p, pbt->allocated)`.
+    /// OTP analog: `erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP`
+    /// slot; `accum` is `get_allocated_words(c_p, pbt->allocated)`.
     pub call_memory_cursors: HashMap<ErlPid, CallMemoryFrame>,
     /// Per-process tracee membership for this session.
     ///
@@ -325,9 +318,8 @@ pub struct TraceRegistry {
     /// the process PCB at registration time (so we can re-check TRACE_CALLS
     /// without re-reading the PCB during call dispatch).
     ///
-    /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`
-    /// (`erts/emulator/beam/erl_ptab.h`), which chains one ref per session for
-    /// each traced process.
+    /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`,
+    /// which chains one ref per session for each traced process.
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
     /// MFAs whose call-trace pattern was installed with the `local` scope
     /// (`trace_pattern(MFA, MS, [local])`), as opposed to the default `global`
@@ -341,9 +333,8 @@ pub struct TraceRegistry {
     /// a `global` pattern traces the exported entry only.
     ///
     /// OTP analog: the `BeamInstr` breakpoint distinguishes
-    /// `ERTS_BPF_GLOBAL_TRACE` from `ERTS_BPF_LOCAL_TRACE`
-    /// (`erts/emulator/beam/beam_bp.h`); DREAM records the scope registry-side
-    /// rather than embedding it in the code layout.
+    /// `ERTS_BPF_GLOBAL_TRACE` from `ERTS_BPF_LOCAL_TRACE`; DREAM records the
+    /// scope registry-side rather than embedding it in the code layout.
     pub local_patterns: HashSet<MfaKey>,
 }
 
@@ -375,7 +366,7 @@ pub const SESSION_DEFAULT: u64 = 0;
 /// `erts_internal:trace_session_destroy/1`. The `id` is the key into
 /// [`SessionMap`] on the per-VM `VmRegistries` (in `dreamvm-bif-erlang`).
 ///
-/// OTP analog: `ErtsTraceSession` in `erl_trace.h`.
+/// OTP analog: `ErtsTraceSession`.
 pub struct TraceSessionHandle {
     /// Per-VM-unique session identifier. 0 is reserved for the default session.
     pub id: u64,
@@ -409,7 +400,7 @@ impl ErasedResource for TraceSessionHandle {
 /// `session_create` until `session_destroy`.
 ///
 /// OTP analog: the `erts_trace_session_list` linked list rooted at
-/// `erts_trace_session_0` in `erl_trace.c`.
+/// `erts_trace_session_0`.
 #[derive(Debug, Default)]
 pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
 
@@ -481,7 +472,7 @@ impl SessionMap {
     ///
     /// OTP's `trace:session_info/1` reports each session as `{Name, Index}`,
     /// where `Index` is the session's slot in the (compacted) live session
-    /// array -- NOT its allocation counter. DREAM's session ids come from a
+    /// array, NOT its allocation counter. DREAM's session ids come from a
     /// monotonic allocator that is not reset between sessions, so the rank, not
     /// the id, is the stable OTP-equivalent index. Returns `None` if `id` is not
     /// a live custom session.
@@ -527,7 +518,7 @@ impl SessionMap {
     }
 
     /// `(Name, Index)` for every custom session that has any trace state at
-    /// all -- the `session_info(all)` probe (excluding `{legacy, default}`,
+    /// all: the `session_info(all)` probe (excluding `{legacy, default}`,
     /// which the caller appends). A session created via `session_create` is
     /// included even before any `process/4` or `function/4` call, matching OTP
     /// (the session exists from create until destroy).
@@ -535,7 +526,7 @@ impl SessionMap {
         self.custom_sessions_where(|_, _| true)
     }
 
-    /// `(Name, Index)` for every custom session tracing `pid` -- the
+    /// `(Name, Index)` for every custom session tracing `pid`: the
     /// `session_info(Pid)` probe. A session traces `pid` when `pid` is in its
     /// `tracees` membership map.
     pub fn custom_sessions_tracing(&self, pid: &ErlPid) -> Vec<(String, u64)> {
@@ -543,7 +534,7 @@ impl SessionMap {
     }
 
     /// `(Name, Index)` for every custom session with an active call pattern on
-    /// `mfa` -- the `session_info(MFA)` probe. A session covers `mfa` when its
+    /// `mfa`: the `session_info(MFA)` probe. A session covers `mfa` when its
     /// pattern table holds a non-`Disable` entry for the exact key.
     pub fn custom_sessions_with_pattern(&self, mfa: &MfaKey) -> Vec<(String, u64)> {
         self.custom_sessions_where(|_, reg| {

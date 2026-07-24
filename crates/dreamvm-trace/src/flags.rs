@@ -1,14 +1,9 @@
 //! Per-process trace flag constants.
 //!
-//! Mirrors OTP's `F_TRACE_*` bitmask constants from `erl_process.h`.
-//! These are stored in `dreamvm_process::ProcessFlags::trace_flags` (a `u32`)
-//! and tested by the interpreter's call-event hook. They live beside the trace
-//! registry and message builders so every trace consumer uses the same bits.
-//!
-//! OTP source: `erts/emulator/beam/erl_process.h` lines 1731-1762.
-//!
-//! The timestamp-type bits occupy bits 0-2 (ERTS_TRACE_TS_TYPE_BITS = 3);
-//! trace flags start at bit 3 via `F_TRACE_FLAG(N) = 1 << (3 + N)`.
+//! These mirror the `F_TRACE_*` bitmask constants OTP stores in the
+//! per-process trace-flag word. They live beside the trace registry and
+//! message builders so every trace consumer tests the same bits. The
+//! timestamp-type bits occupy bits 0-2; trace event flags start at bit 3.
 
 /// Call tracing: emit `{trace, Pid, call, {M,F,A}}` when MFA is entered.
 ///
@@ -79,7 +74,7 @@ pub const TRACE_SCHED_EXIT: u32 = 1 << 24;
 /// Silent tracing: while set, the process emits NO call/return/exception
 /// trace messages. Toggled by the `{silent, Bool}` match-spec action.
 ///
-/// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(14)` = 1 << 17 (`erl_process.h`).
+/// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(14)` = 1 << 17.
 pub const TRACE_SILENT: u32 = 1 << 17;
 
 /// Port process events: spawn/exit/link/unlink/open/closed on ports. The port
@@ -150,22 +145,21 @@ pub const TRACE_TS_TYPE_MASK: u32 = TRACE_TS_NOW | TRACE_TS_STRICT_MONOTONIC | T
 /// Extract the timestamp-type bits from a flags word.
 ///
 /// Returns one of `0` (no timestamp), [`TRACE_TS_NOW`],
-/// [`TRACE_TS_STRICT_MONOTONIC`], or [`TRACE_TS_MONOTONIC`]. When more than one
-/// bit is set (which `erlang:trace/3` does not produce -- the timestamp atoms
-/// are mutually exclusive), the least-significant flag wins, matching OTP's
-/// `ts_type & -ts_type` "least significant flag" rule in `patch_ts_size`
-/// (`erl_trace.c:243`).
+/// [`TRACE_TS_STRICT_MONOTONIC`], or [`TRACE_TS_MONOTONIC`]. When more than
+/// one bit is set (which `erlang:trace/3` does not produce, since the
+/// timestamp atoms are mutually exclusive), the least-significant flag wins,
+/// matching OTP's `patch_ts_size` rule.
 #[inline]
 pub fn ts_type(flags: u32) -> u32 {
     let bits = flags & TRACE_TS_TYPE_MASK;
     bits & bits.wrapping_neg()
 }
 
-/// Bitmask of all tracee-settable flags -- the set `erlang:trace(_, _, [all])`
-/// turns on. Includes the timestamp-type bits (`F_TIMESTAMP_MASK`), so `[all]`
-/// reads back with all three timestamp atoms present, matching OTP.
+/// Bitmask of all tracee-settable flags: the set `erlang:trace(_, _, [all])`
+/// turns on. Includes the timestamp-type bits, so `[all]` reads back with all
+/// three timestamp atoms present, matching OTP.
 ///
-/// OTP: `TRACEE_FLAGS` from `erl_process.h` (lines 1777-1784).
+/// OTP: `TRACEE_FLAGS`.
 pub const TRACEE_FLAGS: u32 = TRACE_PROCS
     | TRACE_CALLS
     | TRACE_SOS
@@ -186,16 +180,14 @@ pub const TRACEE_FLAGS: u32 = TRACE_PROCS
     | TRACE_SCHED_NO
     | TRACE_SCHED_EXIT;
 
-/// Parse an atom name to the corresponding trace flag constant.
+/// Parse an atom name to the corresponding trace flag bitmask.
 ///
-/// Returns `None` for unknown flag atoms. Used by `erlang:trace/3` to
-/// decode the `FlagList` argument.
-/// The exact atom set OTP's `erts_trace_flag2bit` accepts
-/// (`erl_bif_trace.c:757-781`). Atoms outside this set return `None`, which the
-/// `erlang:trace/3` flag-list parser turns into `badarg` -- OTP does NOT accept
-/// loose aliases. In particular `gc` is rejected (the atom is
-/// `garbage_collection`) and `scheduler` is rejected (the atom is `running`);
-/// DREAM previously accepted both as aliases, which diverged.
+/// Returns `None` for unknown flag atoms. Used by `erlang:trace/3` to decode
+/// the `FlagList` argument. The accepted atom set mirrors OTP's
+/// `erts_trace_flag2bit`: atoms outside it return `None`, which the
+/// `erlang:trace/3` flag-list parser turns into `badarg`. Note that `gc` is
+/// rejected (the atom is `garbage_collection`) and `scheduler` is rejected
+/// (the atom is `running`).
 pub fn flag_from_atom(name: &str) -> Option<u32> {
     match name {
         "call" => Some(TRACE_CALLS),
@@ -234,11 +226,11 @@ pub fn flag_from_atom(name: &str) -> Option<u32> {
 /// Build the flag atom name list for `trace_info(..., flags)` read-back, in
 /// OTP's exact emission order.
 ///
-/// OTP's `build_trace_flags_term` (`erl_bif_trace.c:1538-1556`) CONSes each set
-/// flag onto the front of the list in a fixed sequence, so the final list is
-/// the REVERSE of that sequence. The `trace_info_pid_item` caller reverses this
-/// `Vec` when it builds the cons list, so this `Vec` must follow OTP's
-/// `ERTS_TFLAG__` ordering for the resulting list to be byte-identical to OTP.
+/// OTP's `build_trace_flags_term` CONSes each set flag onto the front of the
+/// list in a fixed sequence, so the final list is the REVERSE of that
+/// sequence. The `trace_info_pid_item` caller reverses this `Vec` when it
+/// builds the cons list, so this `Vec` must follow OTP's `ERTS_TFLAG__`
+/// ordering for the resulting list to be byte-identical to OTP.
 ///
 /// Sequence (OTP `ERTS_TFLAG__` order): timestamp, strict_monotonic_timestamp,
 /// monotonic_timestamp, send, receive, set_on_spawn, call, procs,
