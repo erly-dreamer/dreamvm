@@ -1,15 +1,25 @@
 # Cluster-wide atomic code loading: semantics, options, and DREAM's approach
 
+Status: the design and semantics below are current. Both paths it
+describes have shipped: the OTP `release_handler` relup path (same-ERTS
+upgrades) and DREAM's additive `dreamvm-code-server-cluster` 2PC
+coordinator. The version-scope language in this document (references to
+"v0.5", "v0.6", and the "v0.6 production-grade gate") is historical
+framing from the waves that landed that work; read it as a record of
+when the contract was set, not as a pointer to future scope. The
+`restart_new_emulator -> {error, no_erts_upgrade_path}` divergence is
+unchanged and still the supported behavior.
+
 This document covers what `code:atomic_load/1` actually guarantees, how
 per-node atomicity composes (or does not compose) into cluster-wide
 atomicity, and how DREAM partitions that work between `release_handler`
 and `dreamvm-code-server-cluster`.
 
 Related:
-- `docs/crates/dreamvm-code-server.md` -- the per-node two-version registry
-- `docs/crates/dreamvm-code-server-cluster.md` -- the 2PC cluster coordinator
-- `docs/decisions/0007-versioning-and-stability.md` -- 1.0 contract context
-- `docs/decisions/0012-rust-ac-sunset.md` -- OTP-AC is canonical; Rust-AC is off main
+- `docs/crates/dreamvm-code-server.md`, the per-node two-version registry
+- `docs/crates/dreamvm-code-server-cluster.md`, the 2PC cluster coordinator
+- `docs/decisions/0007-versioning-and-stability.md`, 1.0 contract context
+- `docs/decisions/0012-rust-ac-sunset.md`, OTP-AC is canonical; Rust-AC is off main
 
 ---
 
@@ -60,7 +70,7 @@ Either `erlang:finish_loading/1` installs ALL the magic bins and returns
 `ok`, or it returns `{Reason, FailedModules}` and NONE are installed.
 The ETS update that records the filenames happens only after the ERTS
 call succeeds, so a crashed process between the ERTS call and the ETS
-write leaves the registry stale but the live code swap already done --
+write leaves the registry stale but the live code swap already done,
 an acceptable transient inconsistency because the module IS loaded and
 callable; only `code:is_loaded/1` answers stale until the code server
 crashes and restarts.
@@ -94,12 +104,12 @@ rollback-free rejection paths, and error precedence.
 ## 2. Cross-node atomicity options
 
 Per-node atomicity is well-defined. Cross-node atomicity is not a
-primitive -- it requires explicit coordination. Two paths exist.
+primitive; it requires explicit coordination. Two paths exist.
 
 ### 2a. OTP path: `release_handler` with `sync_nodes` in a relup
 
 The OTP `release_handler` (`lib/sasl/src/release_handler.erl`) drives
-relup scripts -- the `.script` files that encode an upgrade path between
+relup scripts, the `.script` files that encode an upgrade path between
 two release versions. A relup script can include both `sync_nodes` and
 `point_of_no_return`.
 
@@ -178,8 +188,8 @@ participants have voted `ok` does the coordinator broadcast
 error or node loss aborts the whole update.
 
 Key difference from the OTP path: DREAM's 2PC gets prepare-votes before
-committing. A node that cannot install (e.g., `old` slot still occupied
--- `SlotStatus::Blocked`) votes `{error, not_purged}` at prepare time,
+committing. A node that cannot install (e.g., `old` slot still occupied,
+`SlotStatus::Blocked`) votes `{error, not_purged}` at prepare time,
 aborting before any node is modified. The OTP relup path discovers the
 same condition at commit time on the affected node and leaves other
 nodes committed.
@@ -238,7 +248,7 @@ startup script.
 no in-process restart loop. When `restart_emulator` fires, DREAM does a
 clean shutdown (propagates the halt through the scheduler, closes all
 ports, flushes the crash dump). Restart is delegated to the process
-supervisor -- systemd, Docker, Kubernetes. This is the correct model
+supervisor: systemd, Docker, Kubernetes. This is the correct model
 for containerised deployments and the only safe one in a Rust binary
 without an external watchdog: restarting in-process would leave the heap
 in an arbitrary state.
@@ -321,7 +331,7 @@ Operator-driven relup
           |
      runs relup script
           |
-    sync_nodes barriers <-- OTP's 2PC-flavoured coordination
+    sync_nodes barriers <- OTP's 2PC-flavoured coordination
           |
     code:load (per-node atomic swap)
           |
