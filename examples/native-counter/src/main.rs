@@ -1,3 +1,15 @@
+//! Typed Rust service inside a native-only DREAM VM.
+//!
+//! Shows a request/reply pair derived with `Request`, a typed gen server
+//! (`TypedGenServer` with per-request `HandleCall<R>` impls), starting the VM
+//! with `Vm::start_blocking`, spawning through `ServiceSpec::typed`, and making
+//! a typed call plus a cast through the returned VM-scoped process handle.
+//! Verifies graceful drain (`ShutdownOutcome::Drained`) on `Vm::stop_blocking`.
+//!
+//! See `README.md` for the runnable story and
+//! `docs/rust-interop/11-coming-from-rust.md` for choosing between typed
+//! services, async processes, fibers, and threads.
+
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
