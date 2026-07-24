@@ -196,8 +196,8 @@ Callback execution needs more than a function pointer. Destructors need a
 scheduler-owned finalizer queue, callback environment, shutdown policy, and
 panic containment. `down` additionally needs VM-owned monitor identity and
 race handling because a target exit invokes the callback without destroying
-the resource. Those pieces will be designed together; current registration
-does not promise an execution thread or borrow an ordinary NIF call's `Env`.
+the resource. Current registration does not promise an execution thread or
+borrow an ordinary NIF call's `Env`.
 
 Raw `erl_nif` resource APIs and dynamically loaded NIF libraries are outside
 the shim by design. If a crate needs those APIs or one of the limits above,
