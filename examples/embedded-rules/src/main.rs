@@ -1,3 +1,12 @@
+//! Rust host that embeds a compiled Erlang rules module and a typed Rust
+//! service in one executable. Rust calls `order_rules:quote/2` through a
+//! typed `beam_module` import, and that Erlang function calls back into the
+//! registered `DiscountRules` service.
+//!
+//! `build.rs` runs `erlc` and packages the `.beam` files with `dreamvm-build`
+//! (the embedding path, a Rust-owned VM, not `dreamvm build` assembly). The
+//! VM boots the `minimal` runtime profile, which carries only modules and
+//! BIFs. See the example `README.md` and `docs/rust-interop/14-embedding.md`.
 use std::io;
 use std::time::Duration;
 
