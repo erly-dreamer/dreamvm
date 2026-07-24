@@ -1,14 +1,52 @@
-//! Proc-macros for the Rust LiveView surface.
+//! Compile-time macros for the Rust LiveView surface.
 //!
-//! `heex!` compiles an inline template into the `Phoenix.LiveView.Rendered`
-//! static/dynamic split at Rust compile time. `#[derive(LiveEvent)]` maps
-//! `phx-*` event names and string-keyed payload maps onto a Rust enum.
+//! [`heex!`] compiles an inline HEEx-style template into the
+//! `Phoenix.LiveView.Rendered` static/dynamic split at Rust build time,
+//! producing a `&'static Template<Assigns>` whose slots read typed fields.
+//! `#[derive(LiveEvent)]` maps `phx-*` event names and string-keyed payload
+//! maps onto a Rust enum.
 //!
-//! The wire contract these macros target is recorded in
-//! `docs/design/rust-liveview.md`; the template model deliberately mirrors
-//! `Phoenix.LiveView.Engine` (statics = dynamics + 1, per-slot assign
-//! dependency sets for `__changed__` tracking, a stable fingerprint over the
-//! statics).
+//! ```ignore
+//! use dreamvm_liveview_macro::heex;
+//!
+//! struct CounterAssigns { count: i64 }
+//!
+//! // Expands to a `&'static Template<CounterAssigns>` whose slot reads
+//! // `assigns.count`. A typo in the field name is an ordinary type error.
+//! let tpl = heex!(CounterAssigns, r#"<div>Count: {@count}</div>"#);
+//! ```
+//!
+//! Inside a slot, `{@field}` rewrites to `assigns.field`, so the field is
+//! checked against the assigns type by rustc. General Rust expressions in
+//! `{...}` are supported; their assign dependencies are the `@` references
+//! they contain.
+//!
+//! Phoenix LiveView renders a template as a list of static segments with
+//! dynamic slots interleaved (statics count one more than slots), records
+//! which assign fields each slot reads so a re-render can skip unchanged
+//! slots, and ships a fingerprint over the statics so the client can pair
+//! a diff with a previously rendered tree. [`heex!`] reproduces that model
+//! in Rust so a compiled view produces diffs the BEAM-side diff engine
+//! accepts unchanged.
+//!
+//! # Entry points
+//!
+//! - [`heex!`]: compile an inline template into a static `Template`.
+//! - [`LiveEvent`]: derive client-event decoding onto an enum.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-liveview`: the trait, types, and runtime the generated code
+//!   expands against. Application code depends on that crate rather than
+//!   this one; the derive and template types live there.
+//!
+//! # Stance
+//!
+//! This is a proc-macro crate: it runs at build time and emits code that
+//! references `::dreamvm_liveview` paths only. It has no runtime of its
+//! own and carries no feature flags. The compiled template subset is flat:
+//! dynamic slots emit escaped text, and conditional blocks, comprehensions,
+//! and components are compile errors by construction.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -52,12 +90,12 @@ enum Segment {
 /// heex!(CounterAssigns, r#"<div>Count: {@count}</div>"#)
 /// ```
 ///
-/// expands to a `&'static Template<CounterAssigns>` whose slots access
-/// `assigns.count`; an unknown assign fails the ordinary type check.
+/// Expands to a `&'static Template<CounterAssigns>` whose slot reads
+/// `assigns.count`; an unknown assign fails rustc's ordinary type check.
 ///
-/// v0.8 vertical: flat dynamic slots only (escaped iodata). Conditional
-/// blocks, comprehensions, and components are rejected by construction —
-/// they are not yet part of the compiled subset.
+/// The compiled subset is flat: dynamic slots emit escaped text.
+/// Conditional blocks, comprehensions, and components are rejected by
+/// construction.
 #[proc_macro]
 pub fn heex(input: TokenStream) -> TokenStream {
     let HeexInput { assigns, template } = parse_macro_input!(input as HeexInput);
