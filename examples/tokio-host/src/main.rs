@@ -1,3 +1,14 @@
+//! Embed a native-only DREAM VM inside an application-owned Tokio runtime.
+//!
+//! Lends the current runtime via `VmConfig::tokio_handle`, starts a typed
+//! `Multiplier` service with `ServiceSpec::typed`, awaits a call through the
+//! VM-scoped handle, and drains the VM with async `stop` without blocking a
+//! Tokio worker. The borrowed runtime is left running after shutdown.
+//!
+//! See `README.md` for the runnable story and
+//! `docs/rust-interop/14-embedding.md` for VM ownership and runtime
+//! capability.
+
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
