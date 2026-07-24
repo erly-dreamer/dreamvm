@@ -51,8 +51,16 @@ The `:call_time` and `:call_memory` types use the same API. Counts and report
 shape are deterministic; elapsed time and allocated words naturally vary with
 the host and workload.
 
+`:tprof.analyze/1` returns the per-MFA measurement, one entry per profiled
+function (`{Module, Function, Arity}` keyed to a call count for `:call_count`,
+to microseconds for `:call_time`, to words for `:call_memory`).
+`:tprof.format/1` renders those entries as a per-process table of function and
+measurement, so a successful run produces one table row per profiled MFA rather
+than a single aggregate. Confirm that row count and the function names match the
+intended `pattern` before reading any timing or allocation total.
+
 DREAM verifies the real OTP `tprof.beam` module against the pinned reference VM
-in `crates/dreamvm/tests/tprof_differential_probe.rs`.
+by an OTP differential test.
 
 ## `cprof`
 
@@ -67,8 +75,7 @@ IO.inspect(:cprof.analyse(MyModule))
 result
 ```
 
-The differential coverage lives in
-`crates/dreamvm/tests/cprof_differential_probe.rs`.
+The differential coverage is an OTP differential test.
 
 ## `eprof`
 
@@ -85,8 +92,8 @@ MyModule.work()
 ```
 
 DREAM implements the per-MFA `call_time` accounting and process-tracer behavior
-used by the OTP module. `crates/dreamvm/tests/eprof_differential_probe.rs` runs
-the real module and compares its deterministic counts with OTP.
+used by the OTP module. An OTP differential test runs the real module and
+compares its deterministic counts with OTP.
 
 ## `fprof`
 
@@ -104,9 +111,8 @@ MyModule.work()
 ```
 
 Consult the OTP `fprof` documentation for the exact process and destination
-options for your workload. DREAM verifies this path in
-`crates/dreamvm/tests/fprof_differential_probe.rs`, including call events,
-`return_to` events, tracer delivery, and report analysis.
+options for your workload. An OTP differential test verifies this path,
+including call events, `return_to` events, tracer delivery, and report analysis.
 
 The file-backed path does not work yet. `fprof:apply/3` forces a file trace
 through `dbg:trace_port(file, ...)`, which opens OTP's `trace_file_drv`
@@ -118,8 +124,8 @@ explicit tracer-process form for now.
 
 DREAM supports trace sessions, match specifications, and delivery to a tracer
 process. This is the VM behavior used by `dbg`, `recon_trace`, and `redbug`.
-The `dbg` path is checked by `crates/dreamvm/tests/dbg_tracer_probe.rs` and the
-scheduler's trace differential tests.
+The `dbg` path is checked by a dedicated tracer probe and the scheduler's trace
+differential tests.
 
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
