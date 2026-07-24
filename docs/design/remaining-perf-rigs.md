@@ -1,4 +1,4 @@
-# Remaining perf-bar rigs -- design
+# Remaining perf-bar rigs: design
 
 The perf-bar measurement infrastructure is mostly landed. The exact
 C-BEAM-relative compute/memory harnesses
@@ -10,19 +10,19 @@ rig (`crates/dreamvm/benches/cold_start.rs`) have shipped. The
 remaining bar-class harness status from
 `docs/stewardship/performance-bar.md`:
 
-- **Class-3 distribution throughput** -- LANDED.
+- **Class-3 distribution throughput**: LANDED.
   `scripts/perf-dist-throughput.sh` (the 2-node network rig) +
   `crates/dreamvm-cli/examples/dist_storm.rs` (the driver) +
   `crates/dreamvm-etf/benches/dist_codec.rs` (the in-process codec
   floor, 1.6). See "Status: LANDED" at the end of Section 1 for what it
   measures, the bounded-smoke numbers, and the two findings it
   surfaced.
-- **Class-1 Phoenix LiveView under load** -- LANDED. The cold-start half is
+- **Class-1 Phoenix LiveView under load**: LANDED. The cold-start half is
   `crates/dreamvm-acceptance/tests/perf.rs`'s `g3a_cold_start...`; the
   *under-load* half shipped as `scripts/perf-phoenix-liveview-load.sh`
   (per-class isolated) + `scripts/perf-app-latency.sh` (the ADR-0019
   weighted mixed basket) + `perf_app_latency_verdict.py`. The application-latency aggregate gate
-  was first run 2026-06-30 -- see `docs/perf/status.md`
+  was first run 2026-06-30; see `docs/perf/status.md`
   (`## Application-latency aggregate gate`) + the dated provenance artifact.
 
 This document specified how to build both under resource guards. Both the
@@ -47,7 +47,7 @@ Both new rigs inherit that discipline verbatim.
 
 ### 1.1 Bar + triggers
 
-`performance-bar.md` "Workload class 3 -- distribution throughput":
+`performance-bar.md`, workload class 3 (distribution throughput):
 
 > - Raw dist message throughput (small messages; large messages with
 >   fragmentation; bursts).
@@ -77,7 +77,7 @@ CONTINGENT items"):
 - It feeds the per-release regression gate ("Regression discipline"):
   a Class-3 regression beyond 1.5x blocks the release.
 
-### 1.2 Setup -- two DREAM nodes (reuse the existing peer harness)
+### 1.2 Setup: two DREAM nodes (reuse the existing peer harness)
 
 DREAM already has two real 2-node harness shapes; reuse them, do not
 invent a third:
@@ -106,7 +106,7 @@ already split itself out of the `perf.rs` test binary:
 
 - The bar is C-BEAM-RELATIVE. A criterion bench measures DREAM in
   isolation; the Class-3 bar needs DREAM-vs-C-BEAM side by side, which
-  needs spawning `erl`/`mix` next to `dreamvm-cli` -- the exact shape
+  needs spawning `erl`/`mix` next to `dreamvm-cli`, the exact shape
   `perf.rs` says "does not fit cleanly inside one Rust test binary" and
   routed to `scripts/perf-throughput.sh`.
 - Two daemons + EPMD + TLS is OS-process orchestration, not an
@@ -126,7 +126,7 @@ DREAM<->C-BEAM leg points the DREAM node at an `erl -sname` peer started
 by the script via `otp_command("erl")` (the `mise exec` wrapper the
 harness already uses).
 
-### 1.3 Workload -- a bounded message/RPC storm over dist
+### 1.3 Workload: a bounded message/RPC storm over dist
 
 Three workloads, mirroring the three bar bullets, each driven by a small
 committed `.beam` fixture (real fixtures are the spine; no constructed
@@ -135,25 +135,25 @@ name passed as a runtime arg (per the erlc constant-folding lesson:
 pass the peer node atom as a spawn arg so erlc emits a `call_ext`
 dispatch site, not a folded literal).
 
-1. **`dist_msg_small`** -- raw small-message throughput. Node A sends
+1. **`dist_msg_small`**: raw small-message throughput. Node A sends
    `COUNT` small messages (a 3-tuple `{seq, From, payload}`, payload a
    short binary) to a registered echo proc on node B; B replies; A
    counts replies. Measure: messages/sec at steady state, and
    round-trip latency p50/p95/p99 for the matched replies. Exercises the
    `DistTransport` encode/decode hot path + REG_SEND routing
    (`router::route_message`) + the per-message atom decode.
-2. **`dist_msg_large`** -- large-message + fragmentation throughput.
+2. **`dist_msg_large`**: large-message + fragmentation throughput.
    Same shape, payload a binary large enough to cross the dist
-   fragmentation threshold (so the fragmentation path -- the v0.6-IN
-   hard prerequisite -- is on the hot path). Fewer, bigger messages;
+   fragmentation threshold (so the fragmentation path, the v0.6-IN
+   hard prerequisite, is on the hot path). Fewer, bigger messages;
    measure bytes/sec and per-message latency.
-3. **`dist_erpc_rtt`** -- `:erpc` round-trip latency. Node A issues
+3. **`dist_erpc_rtt`**: `:erpc` round-trip latency. Node A issues
    `erpc:call(B, Mod, Fun, Args)` `COUNT` times sequentially (latency,
    not throughput) and in a bounded concurrent batch (throughput).
-   Exercises the `SupervisedErpcHost` over the `NodeSubstrate` seam --
+   Exercises the `SupervisedErpcHost` over the `NodeSubstrate` seam,
    the exact resolve-not-hang path `erpc_spawn_reply_roundtrip.rs`
    proves the correctness of.
-4. **`dist_cluster_form`** (script-level, not in-VM) -- cold
+4. **`dist_cluster_form`** (script-level, not in-VM): cold
    cluster-formation time: spawn N daemons cold, time until all N are
    mutually reachable (the `probe::wait_reachable` shape already in the
    harness), bounded N (2, then 3).
@@ -169,7 +169,7 @@ subtraction methodology):
   round-trip, not the script's polling jitter).
 - **erpc RTT** p50/p95/p99.
 - **cluster-formation wall-clock** for N=2 and N=3.
-- The **DREAM/C-BEAM ratio** for each -- the bar verdict line.
+- The **DREAM/C-BEAM ratio** for each, the bar verdict line.
 
 The encode/decode + NodeSubstrate-seam cost is isolated by the in-process
 companion (1.6), which times the codec without a socket so the network
@@ -178,7 +178,7 @@ RTT does not mask the per-message CPU cost.
 ### 1.5 Not-flaky + not-runaway
 
 - **Bounded message count.** `COUNT` is a fixed, modest constant
-  (start ~10k small / ~1k large), NOT "run for T seconds" -- a count is
+  (start ~10k small / ~1k large), NOT "run for T seconds"; a count is
   reproducible and cannot run away. Mirrors `sched_contention.rs`'s
   fixed `SLOTS_PER_THREAD`.
 - **Per-leg timeout.** Every await/poll has a deadline
@@ -187,26 +187,26 @@ RTT does not mask the per-message CPU cost.
   does). On timeout the leg fails fast and reports, never hangs.
 - **Teardown on drop.** Reuse `EpmdGuard` / `DaemonGuard` (Drop kills
   the child); the `erl` peer is killed by the script's `trap ... EXIT`.
-  No leaked daemons or held EPMD port -- the test-epmd-orphan-fix
+  No leaked daemons or held EPMD port; the test-epmd-orphan-fix
   discipline (Drop must actually kill the child).
 - **Self-skip green** when `dreamvm-cli` release binary, the pinned OTP
-  (`mise` 29.0.1), or epmd are absent -- print why, exit 0. Never fail a
+  (`mise` 29.0.1), or epmd are absent; print why, exit 0. Never fail a
   headless box.
 - Run under the Section 4 guards (timeout + `MemoryMax`), MANDATORY.
 
-### 1.6 In-process codec companion (criterion) -- LANDED
+### 1.6 In-process codec companion (criterion): LANDED
 
 A thin criterion bench that times ONLY the encode + decode of a range of
 distribution message shapes (small atom-tagged tuple, medium proplist /
 map, large binary / list, and the dist-specific pid / ref / port identity
-forms) through the real codec -- NO socket, NO second node. This is the
+forms) through the real codec; NO socket, NO second node. This is the
 per-message CPU floor beneath the network RTT, the dist analogue of
 `cold_start.rs`'s `scheduler_init` floor. It is in-process, deterministic,
 cheap, and safe to run in CI; it does NOT need the Section 4 OS-level
 guards (no daemon spawn). It informs the same atom-table / dispatch
 triggers by attributing the per-message cost.
 
-**Landed** as `crates/dreamvm-etf/benches/dist_codec.rs` -- run with
+**Landed** as `crates/dreamvm-etf/benches/dist_codec.rs`, run with
 `cargo bench -p dreamvm-etf --bench dist_codec` (`-- --quick` for a fast
 smoke). It lives in `dreamvm-etf`, not `dreamvm-distribution` as this doc
 originally named: the real `term_to_binary` / `binary_to_term` codec (and
@@ -238,10 +238,10 @@ documented ways, both forced by the levers DREAM actually exposes today
   (`dist_storm`, DREAM's real dist client over `erly-erldist-tokio`)
   storms it, and a plain `erl` rpc loop is the C-BEAM-DRIVER baseline
   against the *same* responder. The ratio (C-BEAM-driver msgs/sec over
-  DREAM-driver's) isolates DREAM's dist-client cost -- the honest,
+  DREAM-driver's) isolates DREAM's dist-client cost, the honest,
   achievable Class-3 client signal. The DREAM-as-responder gap is
   recorded as a FINDING leg (below), not faked.
-- **Workload MFA.** `rpc:call(Peer, erlang, byte_size, [Bin])` -- a core
+- **Workload MFA.** `rpc:call(Peer, erlang, byte_size, [Bin])`, a core
   BIF identical on both VMs, so the reply (the payload size) is also the
   correctness oracle (a corrupted round-trip returns the wrong size). No
   `.beam` fixture is needed; the term is a binary the driver builds. The
@@ -258,7 +258,7 @@ self-skip-green on absent prereqs, NOT in `just preflight`.
 the headless dev box (no user DBus session), so the rig falls back to
 `ulimit -v` (VSZ) + `timeout`. A release DREAM daemon reserves ~2.6 GiB
 *virtual* address space while resident is only ~17 MiB, and a C-BEAM
-`erl` heap needs room on the large leg -- so the VSZ-cap fallback uses a
+`erl` heap needs room on the large leg, so the VSZ-cap fallback uses a
 SEPARATE, larger knob (`VSZ_CAP`, default 8 GiB) than the RSS-oriented
 `MemoryMax`/`MEM_CAP` (default 4 GiB): 8 GiB clears both VSZ floors yet
 still bounds a true runaway far below the ~10 GiB the typer disaster
@@ -267,11 +267,11 @@ hit. The systemd path caps RSS via `MEM_CAP` and is unaffected.
 **Bounded-smoke result (2026-06-13, this box, ulimit fallback,
 small=500 / large=30 / erpc=150):**
 
-- `small` -- DREAM-driver ~62k msgs/sec vs C-BEAM-driver ~71k; **C/D
+- `small`: DREAM-driver ~62k msgs/sec vs C-BEAM-driver ~71k; **C/D
   = 1.15x, WITHIN the 1.5x bar.** DREAM RTT p50=15us / p95=18us /
   p99=38us (C-BEAM p50=13us).
-- `erpc` -- DREAM RTT p50=21us / p95=27us / p99=143us.
-- `formation` -- 2 DREAM daemons cold to EPMD-registered +
+- `erpc`: DREAM RTT p50=21us / p95=27us / p99=143us.
+- `formation`: 2 DREAM daemons cold to EPMD-registered +
   dist-listening: ~106 ms.
 
 **Two findings the rig surfaced (the point of a measurement rig):**
@@ -279,7 +279,7 @@ small=500 / large=30 / erpc=150):**
 1. **Outbound dist FRAGMENTATION breaks at the 64 KiB boundary.** The
    DREAM dist client (`dist_storm` over `erly-erldist-tokio`) sends
    cleanly at 32 KiB but the connection dies ("async driver task ended
-   unexpectedly") at exactly 65536 bytes and up -- the dist
+   unexpectedly") at exactly 65536 bytes and up; the dist
    fragmentation threshold. The C-BEAM baseline sends the same 256 KiB
    payload fine. Fragmentation correctness is a v0.6-IN hard
    prerequisite (`performance-bar.md` class 3); this is the bisected
@@ -299,7 +299,7 @@ numbers.
 
 ---
 
-## 2. Phoenix-under-load rig (Class-1) -- LANDED
+## 2. Phoenix-under-load rig (Class-1): LANDED
 
 > Status: LANDED as `scripts/perf-phoenix-liveview-load.sh` (per-class
 > isolated DREAM-vs-CBEAM) + `scripts/perf-app-latency.sh` (the
@@ -310,7 +310,7 @@ numbers.
 
 ### 2.1 Bar + triggers
 
-`performance-bar.md` "Workload class 1 -- Phoenix LiveView under load":
+`performance-bar.md`, workload class 1 (Phoenix LiveView under load):
 
 > - Concurrent HTTP/WS sessions (target: matches C BEAM's session count
 >   per node within 1.5x at saturation).
@@ -335,12 +335,12 @@ on correctness (no dropped sessions) + latency variance.
   saturation this rig holds thousands of concurrent LiveView sessions =
   thousands of processes; if it measures spawn / per-process memory
   footprint as the gating factor, the X-register rep trigger arms.
-- **JIT Tier 2** -- the headline application workload's residual is the
+- **JIT Tier 2**: the headline application workload's residual is the
   primary Tier-2 evidence; a Class-1 miss with a dispatch-attributable
   profile is the strongest arming signal of all the classes.
 - Feeds the per-release regression gate as the headline application bar.
 
-### 2.2 Setup -- drive the existing Phoenix acceptance app
+### 2.2 Setup: drive the existing Phoenix acceptance app
 
 Reuse, do not rebuild:
 
@@ -355,12 +355,12 @@ Reuse, do not rebuild:
 - The WS/HTTP client is already in the harness:
   `tls_client.rs` has `ws_connect` / `open_tls`, a `WsClient` with
   `send_text` / `send_frame` / `read_frame(timeout)` (auto Ping/Pong),
-  and `https_get` -- enough to drive the LiveView phx_join + phx_event
+  and `https_get`, enough to drive the LiveView phx_join + phx_event
   protocol directly. The existing cluster tests
   (`channels.rs`, `cluster.rs`) already drive this protocol; the load
   rig fans it out concurrently.
 - The C-BEAM oracle is the SAME `acceptance/phoenix_app/` ebins run under
-  `mix phx.server` on the mise-pinned OTP+Elixir -- exactly the oracle
+  `mix phx.server` on the mise-pinned OTP+Elixir, exactly the oracle
   `perf.rs`'s deferred-harness note specifies.
 
 **Decision: a standalone load script
@@ -375,26 +375,26 @@ and the `mix phx.server` oracle, aggregates, and prints the ratio line.
 The Rust-side concurrent WS driver (open N sessions, drive M events
 each, collect latencies) can live as a small `#![cfg(acceptance)]`
 helper binary under `crates/dreamvm-acceptance` reusing `tls_client.rs`,
-invoked by the script against either endpoint -- so the WS protocol logic
+invoked by the script against either endpoint, so the WS protocol logic
 is shared with the acceptance tests rather than reimplemented in shell.
 
-### 2.3 Workload -- concurrent connection / event load
+### 2.3 Workload: concurrent connection / event load
 
 Four sub-workloads matching the four bar bullets, all bounded:
 
-1. **`sessions`** -- ramp concurrent WS LiveView sessions from a small
-   floor toward a bounded ceiling `N_MAX` (start modest, e.g. 200 --
+1. **`sessions`**: ramp concurrent WS LiveView sessions from a small
+   floor toward a bounded ceiling `N_MAX` (start modest, e.g. 200,
    NOT "until it falls over"; the ceiling is a hard cap, see guards).
    Each session does phx_join + a steady trickle of `increment` events.
    Measure: sustained session count at which p95 event-RTT stays under a
    threshold (the "session count per node at saturation" figure).
-2. **`pubsub_throughput`** -- a fixed `BROADCASTS` count of cross-node
+2. **`pubsub_throughput`**: a fixed `BROADCASTS` count of cross-node
    PubSub broadcasts (publish on node A, count deliveries on sessions
    connected to nodes B/C). Measure: messages/sec delivered cross-node.
-3. **`presence_churn`** -- a bounded count of Presence join/leave cycles
+3. **`presence_churn`**: a bounded count of Presence join/leave cycles
    across nodes; measure join->diff-observed latency p50/p95/p99. This is
    the HAMT-large-map-trigger workload.
-4. **`rolling_reload`** -- drive steady event traffic, fire the
+4. **`rolling_reload`**: drive steady event traffic, fire the
    `reload_sentinel` rolling-reload path mid-traffic (the existing
    `rolling_reload_keeps_sessions` mechanism), assert zero dropped
    sessions + bounded latency-variance spike. Correctness-plus-latency,
@@ -409,20 +409,20 @@ Four sub-workloads matching the four bar bullets, all bounded:
 - **rolling reload:** dropped-session count (must be 0) + latency-
   variance during reload; matches-OTP verdict.
 - Per-process memory footprint / RSS at saturation (feeds the
-  X-register-scale trigger) -- reuse the `perf-spawn-rss.sh` RSS-sampling
+  X-register-scale trigger); reuse the `perf-spawn-rss.sh` RSS-sampling
   approach.
 
 ### 2.5 Not-flaky + not-runaway
 
-- **Bounded session ceiling + broadcast/churn counts** -- fixed
+- **Bounded session ceiling + broadcast/churn counts**: fixed
   constants, never open-ended. The ramp stops at `N_MAX` regardless of
   headroom; the bar question is "is DREAM within 1.5x at a fixed
   representative load," not "what is the absolute breaking point" (which
   is an unbounded, dangerous question on the dispatch-cliff box).
-- **Per-session + global timeout** -- every WS op uses
+- **Per-session + global timeout**: every WS op uses
   `read_frame(timeout)`; the whole rig has a global wall-clock deadline
   after which it tears down and reports partial results.
-- **Teardown on drop** -- `start_cluster_with_acceptance_app` returns a
+- **Teardown on drop**: `start_cluster_with_acceptance_app` returns a
   `Cluster` whose `DaemonGuard`s + `EpmdGuard` kill on drop; the `mix`
   oracle is killed by the script's EXIT trap. The daemon SIGTERM
   boot-window + drain discipline applies (the daemon installs handlers
@@ -430,7 +430,7 @@ Four sub-workloads matching the four bar bullets, all bounded:
 - **Self-skip green** when the release binary, acceptance ebins, or the
   mise OTP/Elixir toolchain are absent.
 - Run under the Section 4 guards. For THIS rig the guards are not
-  optional belt-and-braces -- they are the only thing standing between a
+  optional belt-and-braces; they are the only thing standing between a
   saturation run and a 10GB/32min box-killing runaway. `MemoryMax` is the
   hard backstop the bounded ceiling backs up.
 
@@ -441,14 +441,14 @@ Four sub-workloads matching the four bar bullets, all bounded:
 The landed criterion rigs (`cold_start`, `sched_contention`, `ets_ops`)
 all answer a SELF-RELATIVE, in-process, single-node question and are safe
 to run in CI. Both remaining rigs answer a C-BEAM-RELATIVE,
-multi-process, OS-spawning question that does not fit criterion's model
--- the same boundary `perf-throughput.sh` and `perf-spawn-rss.sh`
+multi-process, OS-spawning question that does not fit criterion's model,
+the same boundary `perf-throughput.sh` and `perf-spawn-rss.sh`
 already sit on. So both new headline rigs are standalone scripts in
 `scripts/`, run in the release-readiness walk, NOT in `just preflight`.
 
 The only criterion piece is the in-process dist-codec companion (1.6,
 LANDED as `crates/dreamvm-etf/benches/dist_codec.rs`): in-process,
-deterministic, CI-safe, no second node, no OS guards needed -- it isolates
+deterministic, CI-safe, no second node, no OS guards needed; it isolates
 the per-message encode/decode CPU floor the network script cannot.
 
 ---
@@ -472,15 +472,15 @@ systemd-run --user --scope \
   -- <command>
 ```
 
-- **`MemoryMax`** -- the hard memory backstop. If a run breaches it the
+- **`MemoryMax`**: the hard memory backstop. If a run breaches it the
   cgroup OOM-kills the scope, not the box. Pick a cap that fits the box
   with headroom for concurrent builds (a workspace build can already consume
   substantial memory). 4G per VM is a starting
   point; the impl tunes it against the box and documents the chosen value
   in the script header.
-- **`MemorySwapMax=0`** -- no swap; a memory runaway dies fast instead of
+- **`MemorySwapMax=0`**: no swap; a memory runaway dies fast instead of
   thrashing the box into a 32-minute crawl.
-- **`RuntimeMaxSec`** -- a hard wall-clock kill for the WHOLE scope,
+- **`RuntimeMaxSec`**: a hard wall-clock kill for the WHOLE scope,
   independent of the application-level timeouts (defense in depth: if the
   in-script deadline logic itself wedges, systemd still reaps).
 
@@ -509,7 +509,7 @@ Independent of the OS caps, baked into the rig logic:
   EXIT`. The test-epmd-orphan-fix lesson: Drop must ACTUALLY kill the
   child (the daemon child PID, not a `-daemon` detached grandchild).
 - **Self-skip green** on absent prerequisites (release binary, mise OTP/
-  Elixir, epmd) -- print why, exit 0.
+  Elixir, epmd); print why, exit 0.
 - **Not in `just preflight` / CI.** Both scripts run only in the release-
   readiness walk (like `perf-throughput.sh`), never in the default gate,
   so a heavy run is always an explicit, supervised invocation.
@@ -524,12 +524,12 @@ other work as well as the rig itself.
 
 ---
 
-## 5. Summary -- the rigs
+## 5. Summary: the rigs
 
 | Rig | Form | Reuses | Guards |
 | --- | ---- | ------ | ------ |
-| Dist throughput (Class-3) -- **LANDED** | `scripts/perf-dist-throughput.sh` + `dreamvm-cli` `dist_storm` example driver + `dreamvm-etf/benches/dist_codec.rs` criterion | acceptance EPMD/daemon shapes (private epmd, plaintext-dist daemon); `erly-erldist-tokio` + `erly-rpc-tokio` connect/RPC (the `cluster status` path); `mise` `erl` responder + baseline | `systemd-run MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback; bounded counts + timeouts + kill-on-drop EXIT trap |
-| Phoenix under load (Class-1) -- **LANDED** | `scripts/perf-phoenix-liveview-load.sh` (per-class) + `scripts/perf-app-latency.sh` (mixed basket) + `perf_app_latency_verdict.py` + the `ws_load.rs` / `ws-load-client` driver | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mise` `erl` + acceptance ebins oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback + bounded counts + kill-on-drop |
+| Dist throughput (Class-3): **LANDED** | `scripts/perf-dist-throughput.sh` + `dreamvm-cli` `dist_storm` example driver + `dreamvm-etf/benches/dist_codec.rs` criterion | acceptance EPMD/daemon shapes (private epmd, plaintext-dist daemon); `erly-erldist-tokio` + `erly-rpc-tokio` connect/RPC (the `cluster status` path); `mise` `erl` responder + baseline | `systemd-run MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback; bounded counts + timeouts + kill-on-drop EXIT trap |
+| Phoenix under load (Class-1): **LANDED** | `scripts/perf-phoenix-liveview-load.sh` (per-class) + `scripts/perf-app-latency.sh` (mixed basket) + `perf_app_latency_verdict.py` + the `ws_load.rs` / `ws-load-client` driver | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mise` `erl` + acceptance ebins oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback + bounded counts + kill-on-drop |
 
 Both: MEASUREMENT rigs (no asserted numbers; the bar lives in
 `performance-bar.md`), C-BEAM-relative within 1.5x, startup-subtracted
