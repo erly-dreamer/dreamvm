@@ -24,11 +24,11 @@ check-ported-nif: ok
 
 ## The three legs of the check
 
-1. **Stock BEAM** loads a small Rustler 0.37.4 `.so` -- the reference oracle,
+1. **Stock BEAM** loads a small Rustler 0.37.4 `.so`, the reference oracle,
    meaning the trusted baseline whose observable result DREAM must match.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
-3. **The unchanged Rustler crate, built on DREAM** -- the same
+3. **The unchanged Rustler crate, built on DREAM**, is the same
    `native/rustler/src/lib.rs` the oracle compiled, byte-for-byte, linked into a
    DREAM executable through the `rustler` compatibility shim.
 
@@ -56,7 +56,7 @@ Start with these files:
   Elixir wrapper. It has an `@on_load` callback, calls `load_nif/2`, and keeps
   the usual `nif_error/1` fallback bodies.
 - [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs) is the reference NIF
-  loaded by stock BEAM -- and, unchanged, the source DREAM builds through the
+  loaded by stock BEAM and, unchanged, the source DREAM builds through the
   shim (path 3).
 - [`native/dream/src/lib.rs`](native/dream/src/lib.rs) is the hand-written port
   (path 2). Its interception declaration acknowledges the wrapper's `load_nif/2`
