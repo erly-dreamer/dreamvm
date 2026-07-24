@@ -1,19 +1,19 @@
-//! In-harness PKI for the G1 acceptance cluster.
+//! Per-run PKI for the acceptance cluster.
 //!
-//! Mints, per run, a single CA plus the leaf certs the cluster needs:
+//! Mints a single CA plus the leaf certificates the cluster needs:
 //!
-//! - one **dist cert** per node (n1/n2/n3), used for `-proto_dist inet_tls`
-//!   node-to-node TLS, wired into each node's `dream.toml [dist]`;
-//! - one **client-facing HTTPS cert**, used by the G1b LiveView-over-HTTPS leg
-//!   (the Phoenix endpoint's `https:` keyfile/certfile) and by the harness's
-//!   own TLS client when it connects to a node's client-facing port.
+//! - one **dist cert** per node, used for `-proto_dist inet_tls` node-to-node
+//!   TLS, wired into each node's `dream.toml [dist]`;
+//! - one **client-facing HTTPS cert**, used by the LiveView-over-HTTPS leg (the
+//!   Phoenix endpoint's `https:` keyfile/certfile) and by the harness's own TLS
+//!   client when it connects to a node's client-facing port.
 //!
-//! Every leaf carries `localhost` (SAN DNS) + `127.0.0.1` (SAN IP) so
+//! Every leaf carries `localhost` (SAN DNS) and `127.0.0.1` (SAN IP) so
 //! verification passes whether a peer is addressed as `localhost` or
-//! `127.0.0.1` -- the same SAN pattern the C5 dist-TLS test harness uses.
+//! `127.0.0.1`, matching the SAN pattern the dist-TLS harness uses.
 //!
 //! Nothing is committed: the PEM files land in a unique temp dir removed on
-//! drop. `mutual TLS` for dist means every node's cert chains to the one CA, so
+//! drop. Mutual TLS for dist means every node's cert chains to the one CA, so
 //! each node trusts every other node.
 
 use std::path::{Path, PathBuf};
@@ -50,10 +50,14 @@ pub struct ClusterPki {
 impl ClusterPki {
     /// Generate a fresh CA, `node_count` dist leaves, and one HTTPS leaf.
     ///
-    /// `tag` disambiguates concurrent temp dirs (process id + a nanosecond
-    /// stamp are also folded in). Panics on any `rcgen` / filesystem failure:
-    /// this is test setup, fail-fast is correct (a half-built PKI would surface
-    /// as a confusing TLS handshake error far downstream).
+    /// `tag` disambiguates concurrent temp dirs (the process id and a nanosecond
+    /// stamp are folded in as well).
+    ///
+    /// # Panics
+    ///
+    /// Panics on any `rcgen` or filesystem failure. This is test setup, so
+    /// failing fast is correct: a half-built PKI would otherwise surface as a
+    /// confusing TLS handshake error far downstream.
     pub fn generate(tag: &str, node_count: usize) -> Self {
         let (ca_cert, ca_key) = self_signed_ca();
 

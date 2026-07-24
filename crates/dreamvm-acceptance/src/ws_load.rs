@@ -1,92 +1,54 @@
-//! A real WebSocket Phoenix-Channel load driver, reusable outside the
-//! `#![cfg(acceptance)]` test surface.
+//! A TLS WebSocket Phoenix-Channel load driver for the acceptance Phoenix app.
 //!
-//! ## Why this lives in the library, not the test harness
+//! Each client opens a TLS WebSocket to the endpoint's `/socket/websocket`
+//! (Phoenix V2 serializer), joins a `ping:loadN` channel, and fires `"ping"`
+//! events back-to-back, waiting for each `{"pong": true}` reply before the
+//! next. Every round-trip is timed. The driver ships in the library so the
+//! `ws-load-client` binary and the perf scripts can reach it: a `[[bin]]`
+//! target cannot import `tests/`, so the reusable protocol bits live here.
 //!
-//! `tests/harness/tls_client.rs` already speaks the same protocol, but it is
-//! test-only code (compiled only under `cargo test`). The v0.6 perf gate
-//! (`docs/stewardship/performance-bar.md` Workload class 1 -- Phoenix
-//! LiveView under load) needs a load driver that runs as a *binary* against an
-//! already-running endpoint, so the same driver can be pointed at a DREAM
-//! daemon and a C BEAM `erl`-booted node and the two numbers compared. A
-//! `[[bin]]` cannot reach `tests/`, so the reusable protocol bits live here
-//! and the binary (`src/bin/ws-load-client.rs`) and the orchestration script
-//! (`scripts/perf-phoenix-liveview-load.sh`) drive them.
+//! The ping/pong path walks the full Phoenix.Channel dispatch, `handle_in/3`,
+//! reply, serialize, and WebSocket-frame path inside the VM: the message- and
+//! I/O-bound application workload, not a synthetic dispatch microbench. The
+//! same compiled `.beam` modules serve it on every run, so the driver adds load
+//! and timing on top of the already-proven correctness path rather than
+//! changing application semantics.
 //!
-//! ## What it drives -- the real message-bound application path
+//! # Modes
 //!
-//! Each load client opens a TLS WebSocket to the Phoenix endpoint's
-//! `/socket/websocket` (Phoenix V2 serializer), joins the `ping:loadN`
-//! channel (`DreamAcceptanceWeb.PingChannel`), and then fires `"ping"`
-//! `phx_event`s back-to-back, waiting for each `{"pong": true}` reply before
-//! sending the next. Every round-trip is timed.
+//! - [`run_load`] drives synchronous ping/pong round-trips under N concurrent
+//!   clients (the per-connection throughput floor).
+//! - [`run_saturation`] keeps `pipeline` requests in flight per client to find
+//!   the absolute throughput knee; with `pipeline == 1` it reduces to
+//!   [`run_load`].
+//! - [`run_fanout`] measures PubSub broadcast fan-out: subscribers on one
+//!   topic, one publisher fires `bumps` broadcasts, every subscriber re-renders
+//!   and pushes a diff.
+//! - [`run_presence_churn`] measures Presence join/leave churn: worker
+//!   LiveViews join and leave a topic, an observer times the `presence_diff`
+//!   propagation.
+//! - [`run_http`] drives the `GET /api/work?n=..&size=..` work endpoint
+//!   (compute, minor-GC churn, JSON encode, an ETS counter) under N concurrent
+//!   clients.
+//! - [`run_mixed`] assigns each client to one of the classes above by a
+//!   weighted, seeded draw and runs the assigned classes concurrently,
+//!   reporting per-class results so a later aggregate step can compute
+//!   per-class ratios.
 //!
-//! This is deliberately the *channel ping/pong* path, not a synthetic
-//! microbench: a `phx_event` walks the full Phoenix.Channel dispatch ->
-//! `handle_in/3` -> reply -> serialize -> WS frame path inside the VM, which
-//! is exactly the message/IO-bound application workload ADR 0018 names as the
-//! real v0.6 perf gate (the workload where a BeamAsm-class JIT contributes
-//! ~1x, so the gate is the substrate, not the dispatch microbench floor).
-//! It is BEAM-identical on both VMs: the same compiled `.beam` modules serve
-//! it, so the rig adds load + timing on top of the already-proven
-//! correctness path (`tests/channels.rs`), it does not change app semantics.
+//! The fan-out and presence modes measure throughput on a single node. The
+//! cross-node CRDT replication path is covered by the correctness tests; this
+//! rig measures the local broadcast-to-N-subscriber amplification, which is the
+//! serving shape that fits a headless box.
 //!
-//! ## What it does NOT capture (honest scope)
+//! # Scope
 //!
-//! - It is an *in-node round-trip* throughput/latency measurement over a real
-//!   TLS WebSocket. It does not model browser render time, LiveView diff
-//!   computation, or a real-browser event loop. The Phoenix.Channel
-//!   handle_in path is the server-side hot path a LiveView event also takes
-//!   (mount/event/diff is heavier; ping/pong is the floor of that path), so
-//!   this is a *lower bound proxy* for LiveView-event throughput, clearly
-//!   labelled as such.
-//! - PubSub fan-out and Presence churn are separate sub-workloads. The
-//!   per-connection ping/pong round-trip ([`run_load`]) is the floor; the
-//!   message-amplification + saturation sub-workloads are driven by the
-//!   additional modes added here.
-//!
-//! The additional modes:
-//!
-//! - [`run_fanout`] -- PubSub broadcast fan-out: M LiveViews subscribed to one
-//!   topic, one publisher fires K bumps, every subscriber re-renders and pushes
-//!   a diff. Measures deliveries/sec + publish-to-last-subscriber fan-out
-//!   latency (the message-amplification path: 1 publish to M diffs).
-//! - [`run_saturation`] -- concurrent-in-flight ping/pong (pipeline depth above
-//!   1 per client) to find the absolute throughput knee, vs the
-//!   one-ping-at-a-time synchronous pattern of [`run_load`].
-//! - [`run_presence_churn`] -- Presence join/leave churn: LVs join and leave a
-//!   topic, each `Presence.track`/untrack emits a `presence_diff` broadcast; an
-//!   observer LV times how fast those diffs arrive.
-//! - [`run_http`] -- the Phase-0.5 `GET /api/work?n=..&size=..` HTTP work
-//!   endpoint (compute + minor-GC churn + Jason.encode! + an ETS counter) under
-//!   N concurrent clients. The HTTP-path leg of the mixed basket.
-//! - [`run_mixed`] -- the ADR-0019 application-latency weighted MIXED basket:
-//!   each client is assigned (seeded, deterministic) to one of the classes above
-//!   by a fixed weight ratio (default 40/0/15/10/20), all assigned classes run
-//!   concurrently, and PER-CLASS results are recorded so a later aggregate step
-//!   can compute the per-class DREAM/C-BEAM ratio. The `saturation` class is
-//!   weighted 0 in the default gating basket on purpose: it is a synthetic
-//!   max-rate DIAGNOSTIC (ADR 0020 + `docs/perf/experiments/meter-fix.md`), and
-//!   co-loading it starved the real-app classes on one `+S1` scheduler (it
-//!   inflated fanout's measured ratio 3.9x -> 96x). Saturation is measured in
-//!   ISOLATION by the sibling rig (`scripts/perf-phoenix-liveview-load.sh`),
-//!   never as basket co-load.
-//!
-//! All three drive the SAME acceptance Phoenix app, the same `.beam` modules
-//! proven byte-correct by `tests/cluster.rs` (`pubsub_broadcast_crosses_nodes`,
-//! `presence_diff_crosses_nodes`); they add load + timing on top of the
-//! proven correctness path, they do not change app semantics.
-//!
-//! ## What the fan-out / presence modes drive (single-node)
-//!
-//! `tests/cluster.rs` proves these paths CROSS NODES; this rig measures their
-//! THROUGHPUT on a single node (the simplest representative serving shape, and
-//! the one that fits a headless box -- the cross-node CRDT replication adds
-//! dist-mesh latency but the same local broadcast -> N-subscriber fan-out is
-//! the amplification work the bar names). The publish -> local PubSub -> N
-//! subscribed LiveView processes -> N re-render diffs path is identical; only
-//! the inter-node hop is elided. This is labelled honestly as a single-node
-//! fan-out measurement, not a cross-node one.
+//! This is an in-node round-trip throughput and latency measurement over a real
+//! TLS WebSocket. It does not model browser render time, LiveView diff
+//! computation, or a real-browser event loop. The Phoenix.Channel `handle_in`
+//! path is the server-side hot path a LiveView event also takes (mount, event,
+//! and diff are heavier), so ping/pong is a lower-bound proxy for LiveView-event
+//! throughput, labelled as such. PubSub fan-out and Presence churn are driven
+//! as the separate sub-workloads above.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -157,6 +119,12 @@ impl LoadResult {
 ///
 /// Spawns `cfg.clients` tasks, each running `one_client`, then folds their
 /// per-round-trip latency samples into throughput + p50/p99.
+///
+/// # Cancellation
+///
+/// Dropping the returned future drops the client task `JoinHandle`s, detaching
+/// them. The tasks continue on the runtime until their deadline or read timeout
+/// fires (or the runtime shuts down); no aggregated result is produced.
 pub async fn run_load(cfg: LoadConfig) -> LoadResult {
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
         Some(c) => c,
@@ -350,6 +318,12 @@ impl SaturationResult {
 /// the synchronous [`run_load`] shape; with `pipeline > 1` it pushes the box
 /// toward its service-rate knee, which is the sharper absolute-throughput
 /// picture the bar's "per-node session count at saturation" bullet wants.
+///
+/// # Cancellation
+///
+/// Dropping the returned future drops the client task `JoinHandle`s, detaching
+/// them. The tasks continue on the runtime until their deadline or read timeout
+/// fires (or the runtime shuts down); no aggregated result is produced.
 pub async fn run_saturation(cfg: LoadConfig, pipeline: usize) -> SaturationResult {
     let pipeline = pipeline.max(1);
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
@@ -576,10 +550,16 @@ impl FanoutResult {
 /// count. The per-broadcast fan-out latency is the max over subscribers (the
 /// last-subscriber-receives time); deliveries/sec is total diffs / wall.
 ///
-/// This is the message-amplification path the v0.6 bar names ("cross-node
-/// PubSub broadcast, messages/sec") measured single-node. The same broadcast ->
-/// N-subscriber-re-render path `pubsub_broadcast_crosses_nodes` proves
-/// correct; this measures its throughput.
+/// This is the message-amplification path measured single-node: the same
+/// broadcast-to-N-subscriber-re-render path the cross-node correctness tests
+/// cover, measured here for throughput.
+///
+/// # Cancellation
+///
+/// Dropping the returned future detaches the spawned subscriber tasks; they
+/// continue until their read timeout or deadline fires (or the runtime shuts
+/// down). The publisher runs inline and stops with the drop. No result is
+/// produced.
 pub async fn run_fanout(cfg: LoadConfig, bumps: u64) -> FanoutResult {
     let subscribers = cfg.clients;
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
@@ -816,8 +796,13 @@ impl PresenceResult {
 /// untrack), one at a time, each generating a `presence_diff` the observer
 /// sees. Times each join -> observer-diff round and counts the observed diffs.
 ///
-/// Single-node analogue of `presence_diff_crosses_nodes` (which proves the
-/// presence_diff CROSSES nodes); here we measure churn throughput on one node.
+/// Single-node analogue of the cross-node presence_diff correctness test (which
+/// proves the diff crosses nodes); here we measure churn throughput on one node.
+///
+/// # Cancellation
+///
+/// This driver runs inline (no spawned worker tasks), so dropping the future
+/// stops the churn loop at the next await; no detached tasks remain.
 pub async fn run_presence_churn(cfg: LoadConfig, churns: u64) -> PresenceResult {
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
         Some(c) => c,
@@ -985,6 +970,12 @@ impl HttpResult {
 /// opens a fresh TLS connection per request (Connection: close, matching
 /// `https_get_body`), so this also stresses the accept/handshake path the same
 /// way a burst of distinct API callers would.
+///
+/// # Cancellation
+///
+/// Dropping the returned future drops the client task `JoinHandle`s, detaching
+/// them. The tasks continue on the runtime until their deadline (or the runtime
+/// shuts down); no aggregated result is produced.
 pub async fn run_http(cfg: LoadConfig, work_n: u64, work_size: u64) -> HttpResult {
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
         Some(c) => c,
@@ -1114,7 +1105,7 @@ impl MixClass {
 }
 
 /// The weighted mix of request classes, as raw (non-normalised) weights in the
-/// [`MixClass::ALL`] order. The default gating basket is 40/0/15/10/20
+/// [`MixClass::ALL`] order. The default mix is 40/0/15/10/20
 /// (pingpong/saturation/fanout/presence/http): the real-application classes run
 /// concurrently and `saturation` is weighted 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1197,10 +1188,10 @@ impl MixWeights {
 
     /// Pick the class whose cumulative weight band contains `draw`, where
     /// `draw` is an arbitrary value reduced modulo the weight total. This is a
-    /// pure function of `(weights, draw)` -- deterministic and unit-testable
-    /// without any network -- so a seeded sequence of draws reproduces the same
-    /// class sequence. Returns `Pingpong` if every weight is zero (no band to
-    /// land in).
+    /// pure function of `(weights, draw)`, deterministic and runnable without a
+    /// network, so a seeded sequence of draws reproduces the same class
+    /// sequence. Returns `Pingpong` if every weight is zero (no band to land
+    /// in).
     pub fn pick(&self, draw: u64) -> MixClass {
         let total = self.total();
         if total == 0 {
@@ -1365,21 +1356,27 @@ impl Default for MixParams {
 /// Run the weighted MIXED basket: assign each of `cfg.clients` clients to a
 /// request class by `weights` (seeded, deterministic), drive every assigned
 /// client concurrently against its class's existing path, and fold the samples
-/// back into PER-CLASS results so a later aggregate step can compute per-class
+/// back into per-class results so a later aggregate step can compute per-class
 /// DREAM/C-BEAM ratios.
 ///
 /// Each class runs as a sub-run scaled down to just its assigned share: the WS
-/// classes spawn one task per assigned client; the fanout/presence classes --
-/// which are inherently a single coordinated scenario (one publisher + N
-/// subscribers, one observer + N churners) -- run once with their
-/// subscriber/churn count taken from the assigned share. This keeps each
-/// class's measurement shape identical to its standalone mode so the per-class
-/// numbers are directly comparable to a standalone baseline.
+/// classes spawn one task per assigned client; the fanout and presence classes
+/// (inherently single coordinated scenarios: one publisher plus N subscribers,
+/// one observer plus N churners) run once with their subscriber or churn count
+/// taken from the assigned share. This keeps each class's measurement shape
+/// identical to its standalone mode, so the per-class numbers are directly
+/// comparable to a standalone baseline.
 ///
-/// All classes that drew >= 1 client run CONCURRENTLY (each as its own spawned
-/// task) so the box is under the full weighted mix at once -- that simultaneity
-/// is the whole point of the basket. Their per-class samples are folded back
+/// All classes that drew at least one client run concurrently (each as its own
+/// spawned task) so the box is under the full weighted mix at once; that
+/// simultaneity is the point of the basket. Per-class samples are folded back
 /// independently, in [`MixClass::ALL`] order in the result.
+///
+/// # Cancellation
+///
+/// Dropping the returned future detaches the spawned per-class driver tasks
+/// (and the client tasks they spawn); they continue until their deadlines or
+/// the runtime shuts down. No result is produced.
 pub async fn run_mixed(
     cfg: LoadConfig,
     weights: MixWeights,

@@ -1,39 +1,37 @@
-//! `ws-load-client` -- the Phoenix-Channel / LiveView WebSocket load driver.
+//! `ws-load-client`, the Phoenix-Channel / LiveView WebSocket load driver.
 //!
 //! Drives load against an already-running Phoenix endpoint over real TLS
 //! WebSockets, prints a single JSON result line, and exits. The orchestration
-//! script `scripts/perf-phoenix-liveview-load.sh` runs it twice per mode --
-//! once against a DREAM daemon, once against a C BEAM `erl`-booted node serving
-//! the same compiled app -- and computes the DREAM/C-BEAM ratio against the
-//! 1.5x bar.
+//! script runs it twice per mode (once against a DREAM daemon, once against a C
+//! BEAM `erl`-booted node serving the same compiled app) and compares the two
+//! throughput and latency numbers.
 //!
-//! See `crates/dreamvm-acceptance/src/ws_load.rs` for what each mode exercises
-//! and its honest scope.
+//! See the `ws_load` module for what each mode exercises and its scope.
 //!
 //! ## Modes (`--mode`)
 //!
-//! - `pingpong`   (default) -- synchronous Phoenix.Channel ping/pong round-trip
-//!   under N concurrent clients. The Class-1 floor. JSON: `throughput_per_sec`,
-//!   `p50_us`, `p99_us`.
-//! - `saturation` -- concurrent-in-flight ping/pong (pipeline depth `--pipeline`
+//! - `pingpong` (default): synchronous Phoenix.Channel ping/pong round-trip
+//!   under N concurrent clients. JSON: `throughput_per_sec`, `p50_us`,
+//!   `p99_us`.
+//! - `saturation`: concurrent-in-flight ping/pong (pipeline depth `--pipeline`
 //!   per client) for the absolute throughput knee. JSON adds `pipeline`.
-//! - `fanout`     -- PubSub broadcast fan-out: N subscriber LiveViews on one
-//!   topic, one publisher fires `--bumps` broadcasts, every subscriber
-//!   re-renders + pushes a diff. JSON: `deliveries_per_sec`, `fanout_p50_us`,
+//! - `fanout`: PubSub broadcast fan-out. N subscriber LiveViews on one topic,
+//!   one publisher fires `--bumps` broadcasts, every subscriber re-renders and
+//!   pushes a diff. JSON: `deliveries_per_sec`, `fanout_p50_us`,
 //!   `fanout_p99_us`.
-//! - `presence`   -- Presence join/leave churn: `--churns` LVs join/leave a
-//!   topic, an observer LV times the presence_diff propagation. JSON:
+//! - `presence`: Presence join/leave churn. `--churns` LiveViews join and leave
+//!   a topic, an observer times the `presence_diff` propagation. JSON:
 //!   `diffs_per_sec`, `p50_us`, `p99_us`.
-//! - `http`       -- the Phase-0.5 `GET /api/work?n=..&size=..` work endpoint
-//!   (compute + GC + JSON + ETS) under N concurrent clients. JSON:
-//!   `requests`, `throughput_per_sec`, `p50_us`, `p99_us`.
-//! - `mixed`      -- the ADR-0019 application-latency weighted basket: each
-//!   client is assigned to one of the classes above by `--mix-weights` (default
-//!   40/0/15/10/20 -- the four real-application classes; `saturation` is
-//!   weighted 0, a synthetic diagnostic measured in isolation, not co-loaded),
-//!   all assigned classes run concurrently. Prints ONE JSON line per populated
-//!   class (`"mode":"mixed"`, tagged `"class"`) plus a `"mode":"mixed-summary"`
-//!   line, so the aggregate step computes per-class ratios.
+//! - `http`: the `GET /api/work?n=..&size=..` work endpoint (compute, GC, JSON,
+//!   ETS) under N concurrent clients. JSON: `requests`, `throughput_per_sec`,
+//!   `p50_us`, `p99_us`.
+//! - `mixed`: the weighted basket. Each client is assigned to one of the
+//!   classes above by `--mix-weights` (default `40,0,15,10,20`: the four
+//!   real-application classes; `saturation` is weighted 0, a synthetic
+//!   diagnostic measured in isolation, not co-loaded). All assigned classes run
+//!   concurrently. Prints one JSON line per populated class
+//!   (`"mode":"mixed"`, tagged `"class"`) plus a `"mode":"mixed-summary"` line,
+//!   so the aggregate step computes per-class ratios.
 //!
 //! ## Usage
 //!
@@ -55,7 +53,7 @@
 //! (default 64, http/mixed), `--work-size` (default 4, http/mixed),
 //! `--mix-weights` (default `40,0,15,10,20`; positional `a,b,c,d,e` or named
 //! `pingpong=..,http=..`), `--mix-seed` (default 1, mixed only) are optional.
-//! Exit status 0 on a completed run, 2 on a usage/arg error.
+//! Exit status 0 on a completed run, 2 on a usage or arg error.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

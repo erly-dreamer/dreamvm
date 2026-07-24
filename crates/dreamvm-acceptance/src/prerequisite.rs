@@ -20,6 +20,11 @@ pub fn strict() -> bool {
 ///
 /// In a strict run this panics so the test fails immediately. Otherwise it
 /// prints the conventional skip marker and lets the caller return normally.
+///
+/// # Panics
+///
+/// Panics when [`strict()`] is true (the release acceptance recipe sets
+/// [`STRICT_ENV`]); otherwise it prints `SKIP: <reason>` and returns.
 pub fn unavailable(reason: impl Display) {
     handle_unavailable(strict(), reason);
 }

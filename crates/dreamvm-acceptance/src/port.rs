@@ -21,6 +21,11 @@ pub struct TcpPortReservation {
 
 impl TcpPortReservation {
     /// Ask the OS for an unused TCP port and keep it bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `io::Error` if the OS cannot grant a wildcard
+    /// bind (typically because the ephemeral port range is exhausted).
     pub fn reserve() -> io::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
         Ok(Self { listener })
