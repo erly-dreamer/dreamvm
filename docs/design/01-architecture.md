@@ -12,6 +12,11 @@ the boundaries rather than duplicating every crate entry.
 
 ## Layer map
 
+Layer numbers begin at 4. Layers 0 through 3 are the `erly` foundation tier
+DREAM builds on: identity types (`erly-symbols`), term and ETF codecs, and the
+distribution protocol primitives. DREAM composes those crates and adds its own
+layers above them rather than redefining the lower tiers.
+
 | Layer | Responsibility | Representative crates |
 | --- | --- | --- |
 | 4 | VM terms and `.beam` loading | `dreamvm-term`, `dreamvm-loader` |
@@ -82,13 +87,6 @@ generation-aware representation. Public messaging and process APIs convert at
 the ownership boundary rather than inventing application-specific identity
 types.
 
-[ADR 0040](../decisions/0040-internal-external-identity-provenance.md) records
-the planned cross-crate representation contract for pids, ports, and
-references: a VM-lifetime domain distinguishes internally minted values from
-external canonical values without adding a second identity or changing BEAM
-Eq/Ord/Hash. The migration is not implemented yet; the crate scopes continue
-to describe the shipped transparent wrappers and heuristic codec boundaries.
-
 `dreamvm-term` owns the VM's internal term representation. `dreamvm-nif`
 provides the Rust authoring codec: borrowed `TermRef` values for decoding,
 `OwnedTerm` for detached arbitrary terms, and typed `Encode` and `Decode`
@@ -115,13 +113,11 @@ asynchronous completion, and cross-scheduler coordination. The Cranelift JIT
 is an optional higher-layer execution engine and does not change the BEAM-facing
 term or process contracts.
 
-The layer-7 `dreamvm-boot-image` crate owns a deterministic, bounded envelope
-for an exact embedded source's pre-lowered modules. The per-module relocatable
-codec remains owned by `dreamvm-ir`; `dreamvm-code-server` owns exact selected-
-source admission and same-source raw fallback. The code server has an internal
-consumer, but no build or CLI path generates or carries the envelope yet. The
-raw archive remains the required fallback. Boot images and AOT share exact
-raw-source provenance but remain independent artifacts.
+`dreamvm-boot-image` is the layer-7 home for pre-lowered module envelopes. No
+build or CLI path generates or carries the envelope yet, so the raw `.beam`
+archive loaded by `dreamvm-code-server` remains the required path. Boot images
+and ahead-of-time lowering share exact source provenance but are independent
+artifacts.
 
 BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
 families generally live at layer 6. BIFs that need VM services receive those
@@ -159,20 +155,12 @@ The detailed invariants live in the
 same lower-level crates available to embedders, not part of the VM core.
 
 The reusable embedded distribution driver is not yet exposed through
-`dreamvm-native`. `dreamvm-node::EpmdLease` now provides reusable ownership for
-embedded or external EPMD services, including private ephemeral instances for
-local nodes. `DreamNode::drive_scheduler_once` now owns the ordered scheduler
-queue drains, peer poll, and BIF-visible node-state publication used by both CLI
-distribution paths. `DistributionRuntime` owns the node, off-scheduler inbound
-task, optional EPMD lease, and two-phase peer/listener/EPMD teardown around the
-scheduler drain. It implements host-runtime's downward-defined
-`SchedulerRuntimeService`, whose factory and callbacks run on the owning
-scheduler thread. This avoids a host-runtime -> node dependency cycle while
-preserving per-VM ownership. `VmConfig` carries the type-erased service
-factory through owned and borrowed runtime boot, but keeps it out of the
-application-facing API. Node naming and reconnect timing are still outside the
-SDK. This limitation is tracked in the
-[Rust interop issue register](../rust-interop/known-issues.md).
+`dreamvm-native`. The node implements a host-runtime-defined downward service
+so the dependency direction stays clean: host-runtime never depends on the
+node, and the service's factory and callbacks run on the owning scheduler
+thread to preserve per-VM ownership. Node naming and reconnect timing remain
+outside the SDK; see the [Rust interop issue register](../rust-interop/known-issues.md)
+for the current limitation set.
 
 ## Test structure
 
