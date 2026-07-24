@@ -241,8 +241,7 @@ pub fn primary_level() -> Threshold {
 
 /// Set a per-module level override (`logger:set_module_level/2`).
 ///
-/// OTP source: `logger.erl:1195` `set_module_level/2`. A later set for the same
-/// module replaces the earlier one.
+/// A later set for the same module replaces the earlier one.
 pub fn set_module_level(module: &str, level: Threshold) {
     with_backend(|backend| backend.set_module_level(module, level));
 }
@@ -271,7 +270,7 @@ pub fn unregister_handler_config(id: &str) -> bool {
 /// The CLI boot path writes its explicit target scheduler's settings directly.
 /// Pass `Some(d)` for an integer setting and `None` when the key is absent.
 ///
-/// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0` -- reads
+/// Mirrors `error_logger:get_format_depth/0`, which reads
 /// `application:get_env(kernel, error_logger_format_depth, unlimited)`.
 pub fn set_format_depth(depth: Option<i64>) {
     dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
@@ -295,12 +294,11 @@ pub(crate) fn format_depth() -> dreamvm_resources::vm_settings::ErrorLoggerForma
 ///
 /// Returns `true` iff an event at `level` from `module` would pass the
 /// effective threshold. This is consulted *before* the message is rendered, so
-/// a below-threshold log costs only the lock-read and the integer compare --
+/// a below-threshold log costs only the lock-read and the integer compare,
 /// matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where `allow/2`
 /// returning `false` skips the whole `macro_log` call.
 ///
-/// OTP source: `logger.erl:596` `allow/2` -> `logger_config.erl` `allow/2`
-/// (`less_or_equal_level/2`).
+/// Implements OTP's `less_or_equal_level/2` comparison.
 pub fn allow(level: Level, module: Option<&str>) -> bool {
     with_backend(|backend| backend.allow(level, module))
 }
@@ -309,8 +307,8 @@ pub fn allow(level: Level, module: Option<&str>) -> bool {
 /// to `tracing`.
 ///
 /// The caller is responsible for the [`allow`] gate; `emit` does not re-check
-/// it (the gate runs before rendering, `emit` runs after). This split keeps the
-/// hot path honest: the expensive render only happens for events that passed.
+/// it (the gate runs before rendering, `emit` runs after), so the expensive
+/// render only happens for events that passed.
 pub fn emit(event: LogEvent) {
     with_backend(|backend| backend.emit(event));
 }

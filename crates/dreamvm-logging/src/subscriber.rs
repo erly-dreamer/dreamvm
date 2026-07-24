@@ -12,12 +12,11 @@
 //!
 //! `DREAM_LOG_FILE=<path>` routes the fmt layer to a file instead of the
 //! default stderr (the file target also disables ANSI escapes). The file is
-//! opened append-or-create -- the same stance as OTP's `logger_std_h` file
-//! handler (default modes `[raw,append,delayed_write]`, see OTP
-//! `lib/kernel/src/logger_std_h.erl`) -- so a restart does not destroy the
-//! existing log. An unwritable path degrades gracefully: warn on stderr
-//! and fall back to stderr, because a bad operator-supplied path must not
-//! crash or mute the VM. Unset (or empty), output goes to STDERR -- never the
+//! opened append-or-create, the same stance as OTP's `logger_std_h` file
+//! handler (default modes `[raw,append,delayed_write]`), so a restart does not
+//! destroy the existing log. An unwritable path degrades gracefully: warn on
+//! stderr and fall back to stderr, because a bad operator-supplied path must not
+//! crash or mute the VM. Unset (or empty), output goes to STDERR, never the
 //! program's stdout, which is its output contract (an `escript`/`-eval` result,
 //! a compat-tool's emitted bytes). This mirrors OTP, which writes progress +
 //! error logs to stderr / `standard_error`, never the program's stdout.
@@ -132,9 +131,8 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
 /// Open the resolved [`FileTarget`] into a boxed `MakeWriter`.
 ///
 /// With a rotation policy, a [`RollingFile`] size-rolls the target; without
-/// one, a plain append `Arc<File>`. An
-/// unwritable path degrades to stderr with a warning -- a bad operator path
-/// must not crash or mute the VM.
+/// one, a plain append `Arc<File>`. An unwritable path degrades to stderr with
+/// a warning, because a bad operator path must not crash or mute the VM.
 fn open_writer(target: &FileTarget) -> BoxMakeWriter {
     match target.rotation {
         Some(Rotation {
@@ -161,7 +159,7 @@ fn open_writer(target: &FileTarget) -> BoxMakeWriter {
 ///
 /// Unset or empty: `None` (stderr default). The env rung never carries rotation
 /// (rotation is a `dream.toml`-only deployment knob), so the legacy
-/// `DREAM_LOG_FILE` quick-knob stays an unbounded single file -- unchanged.
+/// `DREAM_LOG_FILE` quick-knob stays an unbounded single file, unchanged.
 fn file_target_from_env() -> Option<FileTarget> {
     let path = std::env::var_os("DREAM_LOG_FILE")?;
     if path.is_empty() {
@@ -231,11 +229,11 @@ fn default_filter_directive(directive: &str) -> String {
 /// Map an OTP logger level name to the tracing level directive it means.
 ///
 /// The default directive comes from `VmConfig::logging.level`, which speaks
-/// OTP level names (`"notice"` by default). `EnvFilter` parses a bare
-/// unknown word as a TARGET directive -- `"notice"` became "events under a
-/// target literally named `notice`, at TRACE", which matches nothing real,
-/// so the default boot dropped every tracing event including `warn!` /
-/// `error!`. The mapping mirrors the OTP-logger bridge in `backend.rs`
+/// OTP level names (`"notice"` by default). `EnvFilter` parses a bare unknown
+/// word as a TARGET directive, so `"notice"` became "events under a target
+/// literally named `notice`, at TRACE", which matches nothing real and the
+/// default boot dropped every tracing event including `warn!` / `error!`.
+/// The mapping mirrors the OTP-logger bridge in `backend.rs`
 /// (emergency/alert/critical -> error, notice -> info). `None` passes a
 /// genuine tracing directive (e.g. `"dreamvm_interp=trace"`, `"warn"`)
 /// through untouched.

@@ -6,12 +6,10 @@
 //! and a numerically-higher (less severe) event is dropped before any
 //! formatting happens.
 //!
-//! OTP source of truth:
-//! - `lib/kernel/src/logger_internal.hrl:72-81` -- the severity int defines
-//!   (`LOG_NONE = -1`, `EMERGENCY = 0` .. `DEBUG = 7`, `LOG_ALL = 10`).
-//! - `lib/kernel/src/logger_config.erl:171-181` -- `level_to_int/1`.
-//! - `lib/kernel/src/logger_config.erl` `less_or_equal_level/2` -- the gate:
-//!   `level_int(Level) =< ThresholdInt`.
+//! OTP's severity ints are `LOG_NONE = -1`, `EMERGENCY = 0` through
+//! `DEBUG = 7`, and `LOG_ALL = 10`, defined by `logger` and resolved by
+//! `level_to_int/1`. The gate is `less_or_equal_level/2`:
+//! `level_int(Level) =< ThresholdInt`.
 
 /// One of OTP's eight syslog severity levels.
 ///
@@ -42,8 +40,8 @@ pub enum Level {
 impl Level {
     /// The OTP severity integer for this level.
     ///
-    /// OTP source: `logger_config.erl:172-180` `level_to_int/1`. Lower is
-    /// more severe; this is the value the `allow/2` gate compares.
+    /// Lower is more severe; this is the value the `allow/2` gate compares. It
+    /// matches OTP's `level_to_int/1`.
     #[inline]
     pub fn severity_int(self) -> i8 {
         match self {
@@ -95,7 +93,6 @@ impl Level {
 
     /// Map this OTP level onto a `tracing` level (the 8 -> 5 collapse).
     ///
-    /// Per `docs/crates/dreamvm-logging.md`:
     /// - `emergency`/`alert`/`critical`/`error` -> `tracing::ERROR`
     /// - `warning` -> `tracing::WARN`
     /// - `notice`/`info` -> `tracing::INFO`
@@ -122,8 +119,8 @@ impl Level {
 /// two sentinels (`none` discards everything, `all` keeps everything).
 ///
 /// The primary level and per-module levels are thresholds, not event levels:
-/// OTP lets you set a module's level to `none` or `all`. Default primary level
-/// is `notice` per `logger_server.erl:420` (`#{level=>notice,...}`).
+/// OTP lets you set a module's level to `none` or `all`. The default primary
+/// level is `notice`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Threshold {
     /// `none`: drop every event. OTP `LOG_NONE = -1`.
@@ -137,8 +134,8 @@ pub enum Threshold {
 impl Threshold {
     /// The OTP threshold integer.
     ///
-    /// OTP source: `logger_internal.hrl:72-81`. `none` is `-1`, `all` is `10`;
-    /// concrete levels are their `severity_int`.
+    /// `none` is `-1`, `all` is `10`; concrete levels are their
+    /// [`severity_int`](Level::severity_int).
     #[inline]
     fn int(self) -> i8 {
         match self {
@@ -150,10 +147,10 @@ impl Threshold {
 
     /// The `allow/2` hot-gate: does an event at `level` pass this threshold?
     ///
-    /// OTP `less_or_equal_level/2` (`logger_config.erl`): an event is allowed
-    /// iff `level_int(Level) =< ThresholdInt`. Lower severity int = more
-    /// severe, so a more-severe event always passes a less-severe threshold,
-    /// and the threshold acts as "log this level and everything more severe".
+    /// Implements OTP's `less_or_equal_level/2`: an event is allowed iff
+    /// `level_int(Level) =< ThresholdInt`. Lower severity int = more severe, so
+    /// a more-severe event always passes a less-severe threshold, and the
+    /// threshold acts as "log this level and everything more severe".
     #[inline]
     pub fn allows(self, level: Level) -> bool {
         level.severity_int() <= self.int()
@@ -173,8 +170,6 @@ impl Threshold {
 
 impl Default for Threshold {
     /// OTP's default primary level is `notice`.
-    ///
-    /// OTP source: `logger_server.erl:420` (`#{level=>notice,...}`).
     fn default() -> Self {
         Threshold::Level(Level::Notice)
     }

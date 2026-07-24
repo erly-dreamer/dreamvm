@@ -2,12 +2,12 @@
 //!
 //! OTP's log event is a map `#{level := level(), msg := msg(), meta := map()}`
 //! where `msg()` is one of:
-//! - `{io:format(), [term()]}` -- a format string plus args (the common case).
-//! - `{report, report()}` -- a structured report (map or proplist).
-//! - `{string, unicode:chardata()}` -- a pre-rendered string.
+//! - `{io:format(), [term()]}`, a format string plus args (the common case).
+//! - `{report, report()}`, a structured report (map or proplist).
+//! - `{string, unicode:chardata()}`, a pre-rendered string.
 //!
-//! OTP source: `lib/kernel/src/logger.erl` `log_allowed/3` constructs this
-//! shape; the message variants are documented in the `t:msg/0` type.
+//! OTP's `logger:log_allowed/3` constructs this shape; the message variants are
+//! documented in the `t:msg/0` type.
 //!
 //! DREAM renders the message eagerly to a `String` at emit time (the
 //! `tracing` bridge and the ring buffer both want text), preserving the
@@ -53,7 +53,7 @@ impl LogEvent {
 /// `erly-io-lib` formatter as DREAM's `io:format` BIFs. Invalid format input is
 /// kept readable instead of making the logging path fail.
 ///
-/// OTP source: `logger.erl` `t:msg/0`.
+/// Mirrors the `t:msg/0` type from OTP's `logger`.
 pub fn render_msg(msg: &Term) -> String {
     match msg.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -126,10 +126,9 @@ fn fallback_format(format: String, args: &Term) -> String {
 
 /// Render an OTP `report()` (map or `[{Key, Val}]` proplist) to text.
 ///
-/// Follows the shape of `logger:format_report/1`
-/// (`logger.erl:671` `format_report/1`): a proplist of `{Tag, Data}` pairs
-/// renders one `Tag: Data` per line; a bare list of terms renders one term per
-/// line; a map renders its pairs. The exact column alignment OTP's
+/// Follows the shape of `logger:format_report/1`: a proplist of `{Tag, Data}`
+/// pairs renders one `Tag: Data` per line; a bare list of terms renders one
+/// term per line; a map renders its pairs. The exact column alignment OTP's
 /// `format_term_list/3` produces (`    ~tp: ~tp`) is not reproduced verbatim;
 /// the goal here is a readable, stable rendering for the ring buffer and the
 /// `tracing` event. OTP's configured handler remains responsible for its own
@@ -230,7 +229,7 @@ impl<'a> Iterator for ListIter<'a> {
 ///
 /// The metadata is a map; DREAM renders each key and value to text. Non-map
 /// metadata (which OTP would reject as `badarg` at the API boundary) yields an
-/// empty vector here -- the BIF entry validates the shape before this is
+/// empty vector here, because the BIF entry validates the shape before this is
 /// reached.
 pub fn flatten_meta(meta: &Term) -> Vec<(String, String)> {
     match meta.view() {

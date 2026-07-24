@@ -53,8 +53,8 @@ impl DreamLogBridge {
     }
 
     /// A bridge that stamps process-identity metadata from `context` onto every
-    /// event -- the installer supplies the closure that reads the current
-    /// process and resolves its group leader.
+    /// event; the installer supplies the closure that reads the current process
+    /// and resolves its group leader.
     pub fn with_context(context: Box<ContextFn>) -> Self {
         Self {
             context: Some(context),
@@ -155,8 +155,12 @@ impl Log for DreamLogBridge {
 
 /// Install `bridge` as the process-global `log` logger and open the static
 /// `log` max level all the way (the DREAM `allow` gate is the single source of
-/// truth). Fails if a global logger is already installed -- `log` allows exactly
-/// one per process.
+/// truth).
+///
+/// # Errors
+///
+/// Returns `log::SetLoggerError` if a global logger is already installed; `log`
+/// allows exactly one per process.
 pub fn install(bridge: DreamLogBridge) -> Result<(), log::SetLoggerError> {
     log::set_boxed_logger(Box::new(bridge))?;
     log::set_max_level(log::LevelFilter::Trace);

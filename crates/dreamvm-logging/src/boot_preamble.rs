@@ -1,5 +1,5 @@
 //! Boot-script preamble that wires DREAM's logger handler into OTP's
-//! `logger.beam` chain.
+//! `logger` chain.
 //!
 //! Every consumer that boots `:logger` runs the same two-step preamble before
 //! `application:ensure_all_started(kernel)`:
@@ -10,17 +10,14 @@
 //!    runs, so `kernel:start/2 -> logger:internal_init_logger/0` has a live
 //!    server to configure; this preamble mirrors that pre-kernel start.
 //! 2. Register `dreamvm_log_handler` as the `dream_ring_buffer` handler so
-//!    events route into `backend::emit` (ring buffer + `tracing` bridge).
+//!    events route into `backend::emit` (ring buffer and `tracing` bridge).
 //!    This is an *additive* DREAM co-handler: it sits alongside OTP's own
 //!    `default` `logger_std_h` handler, which `kernel:start/2` installs via
-//!    `logger:add_handlers(kernel)` (kernel.erl:42) when no suppression env
-//!    is present. DREAM no longer seeds the documented OTP disable marker
-//!    `{{env, kernel, logger}, [{handler, default, undefined}]}`, so kernel's
-//!    own default-handler env (synthesised by `logger:init_default_config/2`,
-//!    logger.erl:1825) flows through and the native `logger_std_h` boots --
-//!    `logger:get_handler_ids/0` then reports `[default, dream_ring_buffer]`,
-//!    byte-faithful to OTP for `default` because it IS OTP's code on DREAM.
-//!    Differential tests pin this behavior against OTP.
+//!    `logger:add_handlers(kernel)`. Kernel's own default-handler env
+//!    (synthesised by `logger:init_default_config/2`) flows through, so the
+//!    native `logger_std_h` boots and `logger:get_handler_ids/0` reports
+//!    `[default, dream_ring_buffer]`. Differential tests pin this behavior
+//!    against OTP.
 
 use dreamvm_code_server::{ApplyEntry, BootInstruction, KernelProcessEntry};
 use erly_etf::Term as EtfTerm;
@@ -31,7 +28,7 @@ use erly_symbols::Atom;
 /// `include_logger_server` controls whether to prepend the
 /// `KernelProcess(logger_server)` start. When a `.boot` script has already
 /// run, `logger_server` is up and a second `start_link` returns
-/// `{already_started, Pid}` (not a valid `start_link` return) -- pass
+/// `{already_started, Pid}` (not a valid `start_link` return), so pass
 /// `false`. When booting from scratch (no `.boot`, no kernel preboot), pass
 /// `true`.
 pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction> {

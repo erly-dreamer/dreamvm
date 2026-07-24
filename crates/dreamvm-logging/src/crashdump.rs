@@ -41,7 +41,7 @@ pub const CRASHDUMP_VERSION: u32 = 1;
 pub enum CrashDumpError {
     /// The CBOR bytes could not be deserialised into a [`CrashDump`].
     Decode(String),
-    /// The bytes decoded but the magic tag is not [`CRASHDUMP_MAGIC`] -- the
+    /// The bytes decoded but the magic tag is not [`CRASHDUMP_MAGIC`]; the
     /// file is not a DREAM crashdump.
     BadMagic {
         /// The magic tag actually found in the decoded bytes.
@@ -76,11 +76,10 @@ impl std::error::Error for CrashDumpError {}
 
 /// A structured snapshot of VM state at the moment of a fatal fault.
 ///
-/// Mirrors the section set of an OTP `erl_crash.dump`
-/// (`erts/doc/guides/crash_dump.md`): general info (slogan, time, version,
-/// atom count), schedulers, processes, loaded modules, ETS tables, and
-/// distribution. The shapes are DREAM-native (CBOR/serde, not OTP text), but
-/// the field semantics follow OTP so the dump reads familiarly.
+/// Mirrors the section set of an OTP `erl_crash.dump`: general info (slogan,
+/// time, version, atom count), schedulers, processes, loaded modules, ETS
+/// tables, and distribution. The shapes are DREAM-native (CBOR/serde, not OTP
+/// text), but the field semantics follow OTP so the dump reads familiarly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrashDump {
     /// Magic tag; always [`CRASHDUMP_MAGIC`] for a DREAM crashdump.
@@ -89,21 +88,18 @@ pub struct CrashDump {
     pub version: u32,
     /// The crash reason / slogan.
     ///
-    /// OTP `Slogan: <reason>` (`crash_dump.md` "Reasons for Crash Dumps"): for
-    /// an explicit `erlang:halt/1` it is the halt string, otherwise an
-    /// emulator/kernel-generated description.
+    /// OTP `Slogan: <reason>`: for an explicit `erlang:halt/1` it is the halt
+    /// string, otherwise an emulator/kernel-generated description.
     pub slogan: String,
     /// ISO-8601-ish creation timestamp of the dump (caller-supplied; this
     /// crate does not reach for a clock so the value is reproducible in tests
     /// and chosen by the capture site).
     ///
-    /// OTP "The creation time for the dump" (`crash_dump.md` General
-    /// Information).
+    /// OTP "The creation time for the dump".
     pub created: String,
     /// The DREAM/system version string of the node that dumped.
     ///
-    /// OTP "The system version of the node" (`crash_dump.md` General
-    /// Information).
+    /// OTP "The system version of the node".
     pub system_version: String,
     /// The thread that initiated capture, using OTP's `Calling Thread` value.
     ///
@@ -115,49 +111,46 @@ pub struct CrashDump {
     pub triggering_thread: Option<String>,
     /// The number of atoms interned at dump time, when captured.
     ///
-    /// OTP `Atoms: <number>` (`crash_dump.md` "Number of Atoms"). Optional: the
-    /// Absent (serialized as null) when the capture site cannot obtain it.
+    /// OTP `Atoms: <number>`. Absent (serialized as null) when the capture site
+    /// cannot obtain it.
     pub atom_count: Option<u64>,
     /// Node / distribution info, if the node was alive.
     ///
-    /// OTP "Distribution Information" (`crash_dump.md`). `None` mirrors OTP's
-    /// `no_distribution` when the node was not distributed.
+    /// OTP "Distribution Information". `None` mirrors OTP's `no_distribution`
+    /// when the node was not distributed.
     pub node: Option<NodeInfo>,
     /// Per-scheduler snapshot.
     ///
-    /// OTP "Scheduler Information" `=scheduler:id` (`crash_dump.md`). Empty
-    /// when scheduler state was not captured.
+    /// OTP "Scheduler Information" `=scheduler:id`. Empty when scheduler state
+    /// was not captured.
     #[serde(default)]
     pub schedulers: Vec<SchedulerInfo>,
     /// Per-process snapshot.
     ///
-    /// OTP "Process Information" `=proc:<pid>` (`crash_dump.md`). Empty when
-    /// process state was not captured.
+    /// OTP "Process Information" `=proc:<pid>`. Empty when process state was
+    /// not captured.
     #[serde(default)]
     pub processes: Vec<ProcessInfo>,
     /// Loaded-module summary.
     ///
-    /// OTP "Loaded Module Information" `=mod:<module_name>` (`crash_dump.md`).
-    /// Empty when module state was not captured.
+    /// OTP "Loaded Module Information" `=mod:<module_name>`. Empty when module
+    /// state was not captured.
     #[serde(default)]
     pub modules: Vec<ModuleInfo>,
     /// ETS table summary.
     ///
-    /// OTP "ETS Tables" `=ets:<owner>` (`crash_dump.md`). Empty when ETS state
-    /// was not captured.
+    /// OTP "ETS Tables" `=ets:<owner>`. Empty when ETS state was not captured.
     #[serde(default)]
     pub ets_tables: Vec<EtsTableInfo>,
     /// Per-port snapshot.
     ///
-    /// OTP `=port:<Id>` blocks (`erts/emulator/beam/io.c::dump_port`). Empty
-    /// when port state was not captured.
+    /// OTP `=port:<Id>` blocks. Empty when port state was not captured.
     #[serde(default)]
     pub ports: Vec<PortInfo>,
     /// VM memory totals.
     ///
-    /// OTP `=memory` section (`erts/emulator/beam/erl_alloc.c`). A populated
-    /// value carries only the keys DREAM tracks faithfully (see
-    /// [`MemoryStats`]).
+    /// OTP `=memory` section. A populated value carries only the keys DREAM
+    /// tracks (see [`MemoryStats`]).
     pub memory: Option<MemoryStats>,
     /// The tail of the in-memory log ring buffer.
     ///
@@ -228,9 +221,9 @@ impl CrashDump {
 
 /// Node / distribution snapshot.
 ///
-/// OTP "Distribution Information" (`crash_dump.md`): `=node:<node_name>`, the
-/// per-peer `=visible_node` / `=hidden_node` / `=not_connected` entries with
-/// `Name`, `Controller`, and `Creation`.
+/// OTP "Distribution Information": `=node:<node_name>`, the per-peer
+/// `=visible_node` / `=hidden_node` / `=not_connected` entries with `Name`,
+/// `Controller`, and `Creation`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeInfo {
     /// This node's name (OTP `=node:<node_name>`).
@@ -244,8 +237,8 @@ pub struct NodeInfo {
 
 /// A single distribution peer entry.
 ///
-/// OTP "Distribution Information" per-node fields (`crash_dump.md`): `Name`,
-/// `Creation`, and connection visibility.
+/// OTP "Distribution Information" per-node fields: `Name`, `Creation`, and
+/// connection visibility.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The remote node name (OTP `Name`).
@@ -259,8 +252,8 @@ pub struct PeerInfo {
 
 /// Per-scheduler snapshot.
 ///
-/// OTP "Scheduler Information" (`crash_dump.md` `=scheduler:id`): the scheduler
-/// id, what it was running, and its run-queue stats.
+/// OTP "Scheduler Information" (`=scheduler:id`): the scheduler id, what it was
+/// running, and its run-queue stats.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerInfo {
     /// Scheduler identifier (OTP `=scheduler:id`).
@@ -274,9 +267,9 @@ pub struct SchedulerInfo {
 
 /// Per-process snapshot.
 ///
-/// OTP "Process Information" (`crash_dump.md` `=proc:<pid>`): the fields an
-/// operator reads first -- pid, registered name, state, the entry
-/// point, current function, reductions, stack+heap size, message-queue length.
+/// OTP "Process Information" (`=proc:<pid>`): the fields an operator reads
+/// first: pid, registered name, state, the entry point, current function,
+/// reductions, stack+heap size, message-queue length.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInfo {
     /// The process identifier (OTP `=proc:<pid>` heading).
@@ -301,8 +294,8 @@ pub struct ProcessInfo {
 
 /// Loaded-module summary.
 ///
-/// OTP "Loaded Module Information" (`crash_dump.md` `=mod:<module_name>`): the
-/// module name and current code size in bytes.
+/// OTP "Loaded Module Information" (`=mod:<module_name>`): the module name and
+/// current code size in bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModuleInfo {
     /// The module name (OTP `=mod:<module_name>`).
@@ -335,7 +328,7 @@ pub struct ApplicationBuildEntry {
     pub sha256: String,
 }
 
-/// The native build manifest -- "which native crate versions was this node
+/// The native build manifest: "which native crate versions was this node
 /// running", answered at the crash site instead of being a forensic question.
 ///
 /// A DREAM-native crashdump section (no OTP `=` analogue): the same manifest
@@ -380,8 +373,8 @@ pub struct BuildInfoSection {
 
 /// ETS table summary.
 ///
-/// OTP "ETS Tables" (`crash_dump.md` `=ets:<owner>`): the owner pid, table
-/// name/id, type, object count, and memory words.
+/// OTP "ETS Tables" (`=ets:<owner>`): the owner pid, table name/id, type,
+/// object count, and memory words.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EtsTableInfo {
     /// The owning process (OTP `=ets:<owner>`).
@@ -399,14 +392,13 @@ pub struct EtsTableInfo {
 
 /// Per-port snapshot.
 ///
-/// OTP "Port Information" (`erts/emulator/beam/io.c::dump_port`, the
-/// `=port:<Id>` block): the port id, its state flags, the connected (owner)
-/// pid, the driver/program name the port controls, the table slot, and the
-/// I/O byte counters. DREAM's ports are host-driven (spawn / fd / in-VM
-/// linked-in drivers); the fields DREAM does not track for a port -- links,
-/// monitors, suspended lists, task flags, an OTP-style registered name, and
-/// the opaque port-data term -- are left absent rather than fabricated (they
-/// map to empty/`None` in the erly `PortEntry`).
+/// OTP "Port Information" (the `=port:<Id>` block): the port id, its state
+/// flags, the connected (owner) pid, the driver/program name the port
+/// controls, the table slot, and the I/O byte counters. DREAM's ports are
+/// host-driven (spawn / fd / in-VM linked-in drivers); the fields DREAM does
+/// not track for a port (links, monitors, suspended lists, task flags, an
+/// OTP-style registered name, and the opaque port-data term) are left absent
+/// rather than fabricated (they map to empty/`None` in the erly `PortEntry`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortInfo {
     /// The port identifier, as its `erly_symbols::Port` display form
@@ -414,7 +406,7 @@ pub struct PortInfo {
     pub id: String,
     /// The port's table slot (OTP "Slot"). DREAM has no port-table array index
     /// distinct from the port's numeric id, so this carries the numeric port
-    /// id -- DREAM's analogue of OTP's `internal_port_index`.
+    /// id, DREAM's analogue of OTP's `internal_port_index`.
     pub slot: Option<u64>,
     /// The connected (owning) process, as a pid display string (OTP
     /// "Connected"). Every live DREAM port has an owner, so the erly
@@ -436,14 +428,14 @@ pub struct PortInfo {
 
 /// VM memory totals for the `=memory` section.
 ///
-/// OTP `=memory` (`erts/emulator/beam/erl_alloc.c`, the same key set as
-/// `erlang:memory/0`): `total`, `processes`, `processes_used`, `system`,
-/// `atom`, `atom_used`, `binary`, `code`, `ets` -- all in bytes.
+/// OTP `=memory` (the same key set as `erlang:memory/0`): `total`,
+/// `processes`, `processes_used`, `system`, `atom`, `atom_used`, `binary`,
+/// `code`, `ets`, all in bytes.
 ///
 /// DREAM has no `alloc_util` carrier accounting, so it cannot report the full
 /// OTP breakdown. Only the totals DREAM can compose from real state are
 /// populated; every other key stays `None` and the encoder omits its line
-/// (honest absence, not a fabricated zero). Today the capture site fills:
+/// (absent, not a fabricated zero). Today the capture site fills:
 /// `processes` (sum of per-process stack+heap words x 8) and `code` (sum of
 /// loaded-module current code sizes). `total` is deliberately left `None`
 /// rather than emit a partial sum that omits the untracked carriers.
@@ -510,35 +502,28 @@ impl LogEntry {
 /// Serialise a [`CrashDump`] to CBOR (RFC 8949) on `w`.
 ///
 /// The complement of [`read_crashdump`]. Uses `ciborium` (the workspace CBOR
-/// dep). Any I/O or serialisation failure is returned as a string so the
+/// dep).
+///
+/// # Errors
+///
+/// Any I/O or serialisation failure is returned as a `String` so the
 /// fatal-fault writer can log it without a heavyweight error type on the path.
 pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
     ciborium::into_writer(dump, w).map_err(|e| format!("crashdump CBOR encode failed: {e}"))
 }
 
-/// Emit a [`CrashDump`] in the OTP-faithful text format understood by
+/// Emit a [`CrashDump`] in the OTP text format understood by
 /// `crashdump_viewer:start/1` and `:recon` dump tools.
 ///
-/// ## The text format is the encoder's, not a hand-rolled duplicate
-///
-/// `erly_crashdump_encode::encode(&erly_crashdump::CrashDump<'_>) -> String`
-/// is the OTP `erl_crash.dump` text-format encoder, cited line-by-line to the
-/// emulator's writer (`erl_crash_dump.c`, `break.c`, `erl_db.c`, `io.c`,
-/// `dist.c`). This function maps DREAM's owned [`CrashDump`] model into the
+/// `erly_crashdump_encode::encode` is the OTP `erl_crash.dump` text-format
+/// encoder. This function maps DREAM's owned [`CrashDump`] model into the
 /// encoder's input via the producer builder
 /// ([`erly_crashdump::CrashDump::builder`]) and hands it to `encode`, so the
 /// format lives in exactly one place. The encoder owns section ordering, the
 /// mandatory `=memory` / `=loaded_modules` / `=atoms` frames, and the `=end`
 /// terminator.
 ///
-/// Earlier this emitter was hand-rolled because the encoder's input type had
-/// no public constructor (it was only the *output* of `from_bytes`, the
-/// reader). The erly-side producer builder closed that gap: a live VM holds
-/// structured state, not dump bytes, and the builder fills the parse-only
-/// bookkeeping with empty defaults so the encoder consumes a producer-built
-/// value unchanged.
-///
-/// ## Section mapping (DREAM model -> erly builder)
+/// # Section mapping (DREAM model -> erly builder)
 ///
 /// - General info -> [`CrashDumpHeader`] (`dump_version` pinned to `0.5` and
 ///   `triggering_thread` copied from the capture context; DREAM has no taint
@@ -561,13 +546,13 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// names) are parsed back into the typed `erly_symbols` forms; an entry whose
 /// identity does not parse is dropped rather than fabricated. [`CrashDump`]'s
 /// `recent_log` has no OTP `erl_crash.dump` section (its analogue is the SASL
-/// log on disk) and is not emitted here -- it is carried in the CBOR dump and
+/// log on disk) and is not emitted here; it is carried in the CBOR dump and
 /// rendered by `dreamvm crashdump`.
 ///
-/// ## Any I/O error is returned as a `String`
+/// # Errors
 ///
-/// The same error-as-string convention as [`write_crashdump`], keeping the
-/// fatal-fault path allocation-light and panic-free.
+/// Any I/O failure is returned as a `String`, keeping the fatal-fault path
+/// allocation-light and panic-free.
 pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
     let text = render_otp_text(dump);
     w.write_all(text.as_bytes())
@@ -838,8 +823,8 @@ fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
 }
 
 /// Map DREAM's `State:` string to the erly [`ProcessState`] enum. The names
-/// match OTP's dumper output (`erl_process_dump.c::dump_process_state`); an
-/// unrecognised string is carried verbatim as [`ProcessState::Other`].
+/// match OTP's `dump_process_state` dumper output; an unrecognised string is
+/// carried verbatim as [`ProcessState::Other`].
 fn map_process_state(state: &str) -> ProcessState {
     match state {
         "Running" => ProcessState::Running,
@@ -898,6 +883,8 @@ fn map_distribution(node: Option<&NodeInfo>) -> DistributionSummary {
 
 /// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
 /// schema version.
+///
+/// # Errors
 ///
 /// Rejects a file that is not a DREAM crashdump ([`CrashDumpError::BadMagic`])
 /// or one written by a newer, incompatible schema

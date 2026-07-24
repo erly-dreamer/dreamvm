@@ -16,8 +16,8 @@ use std::backtrace::Backtrace;
 /// Capture a backtrace for a crash dump, but only when `on_crash_path` is
 /// `true`.
 ///
-/// On the genuine crash path the backtrace is *force*-captured regardless of the
-/// `RUST_BACKTRACE` environment variable -- a crash dump is the one place the
+/// On the genuine crash path the backtrace is *force*-captured regardless of
+/// the `RUST_BACKTRACE` environment variable; a crash dump is the one place the
 /// operator always wants it. On the isolated-dispatch path (`on_crash_path ==
 /// false`) this is a no-op returning `None`, so a caught + recovered panic pays
 /// nothing and leaves no misleading trace.

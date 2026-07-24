@@ -1,17 +1,16 @@
 //! Size-based rolling file target for the `tracing` fmt layer.
 //!
 //! The default file target ([`subscriber`](crate::subscriber)) is an unbounded
-//! single file -- fine for trace sessions, but a long-lived daemon writing to
-//! it forever fills the disk. This module adds an OPTIONAL size cap: when the
+//! single file, fine for trace sessions, but a long-lived daemon writing to it
+//! forever fills the disk. This module adds an OPTIONAL size cap: when the
 //! active file reaches `max_no_bytes`, it is rolled aside (`vm.log` ->
 //! `vm.log.1`, the existing `vm.log.1` -> `vm.log.2`, ...) and a fresh active
 //! file opened, keeping at most `max_no_files` total files (the oldest beyond
 //! the cap is deleted).
 //!
 //! The knob names mirror OTP's `logger_std_h` wrap-log mode (`max_no_bytes`,
-//! `max_no_files`, see `lib/kernel/src/logger_std_h.erl`). Rotation is
-//! opt-in: with no rotation configured the plain append target is used, so a
-//! trace session's behaviour is unchanged.
+//! `max_no_files`). Rotation is opt-in: with no rotation configured the plain
+//! append target is used, so a trace session's behaviour is unchanged.
 //!
 //! No `unsafe`. The writer serialises through a `Mutex`: tracing's fmt layer
 //! can emit from multiple scheduler threads, and a roll (rename + reopen) must
@@ -57,7 +56,9 @@ impl RollingFile {
     /// the non-rolling target and OTP's `[raw,append]` modes); its current
     /// length seeds the byte accounting.
     ///
-    /// Returns an `io::Error` if the path cannot be opened, so the caller can
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the path cannot be opened, so the caller can
     /// surface a clear failure rather than silently dropping logs.
     pub fn new(path: &Path, max_no_bytes: u64, max_no_files: u32) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;

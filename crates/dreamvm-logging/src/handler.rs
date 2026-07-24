@@ -12,7 +12,7 @@ use crate::event::LogEvent;
 /// Implementors receive every event that passed the primary `allow/2` gate, in
 /// emit order. Handlers must be cheap and non-blocking: they run inline on the
 /// emitting thread (the gen_event-notify analogue), so a slow handler slows the
-/// logging caller -- the same back-pressure shape OTP's synchronous handlers
+/// logging caller, the same back-pressure shape OTP's synchronous handlers
 /// have.
 pub trait LogHandler: Send + Sync + 'static {
     /// A stable identifier used to replace or remove the handler.

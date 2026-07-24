@@ -15,8 +15,8 @@
 //! table exists when `logger.beam`'s `log_allowed` runs even without a live
 //! `logger_server` gen_server (e.g., the gen_server / supervisor unit tests).
 //!
-//! OTP source of truth: `lib/kernel/src/logger.erl` (the log event shape),
-//! `lib/kernel/src/logger_backend.erl` (the `Module:log/2` callback shape).
+//! The log-event map shape comes from OTP's `logger`; the `Module:log/2`
+//! callback shape comes from `logger_backend`.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
@@ -56,12 +56,12 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 //                meta  := Meta :: #{atom() => term()}}
 
 /// `dreamvm_internal:emit_log_event/1`: bridge an OTP log-event map into DREAM's
-/// ring buffer + `tracing` bridge.
+/// ring buffer and `tracing` bridge.
 ///
-/// Called by `dreamvm_log_handler:log/2` -- the `logger_backend` callback. The
+/// Called by `dreamvm_log_handler:log/2`, the `logger_backend` callback. The
 /// event has already passed the OTP primary-level and handler-level filters.
 ///
-/// stability: internal -- the logger-backend bridge, called only by the
+/// stability: internal. This is the logger-backend bridge, called only by the
 /// first-party `dreamvm_log_handler` shim. Not an author-facing verb.
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_internal",
@@ -129,7 +129,7 @@ pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Ex
 /// current VM settings. An integer is clamped with `max(10, Depth)` and an
 /// absent setting returns `unlimited`.
 ///
-/// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`:
+/// Mirrors `error_logger:get_format_depth/0`:
 /// ```erlang
 /// get_format_depth() ->
 ///     case application:get_env(kernel, error_logger_format_depth, unlimited) of
@@ -162,7 +162,7 @@ pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
 /// The configured format depth after OTP's `max(10, Depth)` clamp, or `None`
 /// for `unlimited`.
 ///
-/// Implements all branches of `error_logger.erl:get_format_depth/0`, including
+/// Implements all branches of `error_logger:get_format_depth/0`, including
 /// the implicit `case_clause` for an invalid value:
 ///
 /// ```erlang
@@ -207,7 +207,7 @@ fn effective_format_depth() -> Result<Option<Term>, Exception> {
 /// structure below the depth with the atom `'...'` exactly like OTP so a
 /// configured-depth crash report byte-matches C BEAM's truncated output.
 ///
-/// OTP source: `error_logger.erl:limit_term/1`:
+/// Mirrors `error_logger:limit_term/1`:
 ///
 /// ```erlang
 /// limit_term(Term) ->
@@ -217,10 +217,10 @@ fn effective_format_depth() -> Result<Option<Term>, Exception> {
 ///     end.
 /// ```
 ///
-/// [`limit::limit_term`] is a faithful port of `io_lib:limit_term/2`
-/// (`lib/stdlib/src/io_lib.erl`): the `test_limit` fast-path (return the term
-/// unchanged when nothing needs truncating) plus the `limit` rewrite. When the
-/// depth is `unlimited` (the OTP default) this is identity.
+/// [`limit::limit_term`] ports `io_lib:limit_term/2`: the `test_limit`
+/// fast-path (return the term unchanged when nothing needs truncating) plus the
+/// `limit` rewrite. When the depth is `unlimited` (the OTP default) this is
+/// identity.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "limit_term", arity = 1, cost = 1)]
 pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
     match effective_format_depth()? {
@@ -235,8 +235,7 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
     }
 }
 
-/// A faithful port of `io_lib:limit_term/2` and its helpers
-/// (`lib/stdlib/src/io_lib.erl`, OTP 29).
+/// A port of `io_lib:limit_term/2` and its helpers.
 ///
 /// The intent (quoting the OTP source) is "to mimic the depth limitation of
 /// `io_lib:write()` and `io_lib_pretty:print()`. The leaves (`'...'`) should
@@ -246,10 +245,10 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
 /// `limit_term/2` first runs `test_limit` (a cheap walk that throws the moment
 /// truncation would be needed); if nothing needs limiting the original term is
 /// returned untouched, otherwise `limit` rewrites the term with `'...'` leaves.
-/// Porting both arms -- rather than always rewriting -- matters because `limit`
-/// and `test_limit` disagree about maps (`limit` applies one uniform depth to
-/// every association value while `test_limit` decrements per association), so
-/// only the two-phase form reproduces OTP's result for every input.
+/// Both arms are ported rather than always rewriting, because `limit` and
+/// `test_limit` disagree about maps (`limit` applies one uniform depth to every
+/// association value while `test_limit` decrements per association), so only the
+/// two-phase form reproduces OTP's result for every input.
 mod limit {
     use dreamvm_term::{ReprView, Term};
     use erly_symbols::Atom;
@@ -334,7 +333,7 @@ mod limit {
         }
     }
 
-    /// `limit_tuple(T, I, D)` -- the elements after the first, appended to `out`.
+    /// `limit_tuple(T, I, D)`, the elements after the first, appended to `out`.
     ///
     /// ```erlang
     /// limit_tuple(T, I, _D) when I > tuple_size(T) -> [];
@@ -401,7 +400,7 @@ mod limit {
         }
     }
 
-    /// `test_limit(Term, D)` -- returns `true` (OTP's `ok`) when the term fits
+    /// `test_limit(Term, D)`, returns `true` (OTP's `ok`) when the term fits
     /// within `D` and needs no truncation, `false` (OTP's `throw:limit`) when it
     /// does.
     fn test_limit(term: &Term, d: i64) -> bool {
@@ -524,19 +523,15 @@ pub fn set_warning_map(mode: WarningMapMode) {
 
 /// `error_logger:warning_map/0` -> `warning` | `info` | `error`.
 ///
-/// OTP source: `lib/kernel/src/error_logger.erl:180` -- NIF stub backed by
-/// `erts/emulator/beam/erl_bif_info.c:4327` (`error_logger_warning_map_0`),
-/// which returns the `erts_error_logger_warnings` global; listed in
-/// `erts/emulator/beam/bif.tab:471`. The global is set by the `+W <w|i|e>`
-/// emulator flag (`erts/emulator/beam/erl_init.c::erl_start` `case 'W'`),
-/// defaulting to `am_warning` (`erl_init.c:1352`).
+/// Backed in OTP by a NIF that returns the `erts_error_logger_warnings` global,
+/// set by the `+W <w|i|e>` emulator flag and defaulting to `warning`.
 ///
 /// DREAM stores the parsed `+W` flag in the target VM's settings at boot; this
 /// reads it back. With no `+W` the default is `warning`.
 ///
-/// Called by `error_logger:maybe_map_warnings/3` (`error_logger.erl:332`)
-/// when a warning-level event is routed through the legacy gen_event path:
-/// `+W e` makes warnings render as `error` reports, `+W i` as `info`.
+/// Called by `error_logger:maybe_map_warnings/3` when a warning-level event is
+/// routed through the legacy gen_event path: `+W e` makes warnings render as
+/// `error` reports, `+W i` as `info`.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_map", arity = 0, cost = 1)]
 pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
     let name: &[u8] = match dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
