@@ -1,20 +1,94 @@
-//! Native host access to DREAM's scheduler-owned process runtime.
+//! Connect native host code to the VM's scheduler-owned process runtime.
 //!
-//! erly host crates target the synchronous, sans-I/O [`NodeSubstrate`] trait
-//! instead of a concrete runtime. [`DreamSubstrateTx`] implements that trait
-//! for DREAM without sharing the scheduler's `ProcessTable` with a Tokio task.
+//! [`DreamSubstrateTx`] implements the synchronous [`NodeSubstrate`] trait for
+//! DREAM, so a Tokio task or OS thread can drive process effects, off-VM eval,
+//! and authoritative reads without borrowing the scheduler's process table. It
+//! is the seam between host behavior (the file, code, I/O, global, and
+//! distribution hosts, plus native process homes) and the scheduler that owns
+//! VM state.
 //!
-//! State-changing operations become typed [`HostOp`] values. A
-//! [`HostOpSender`] queues them and wakes an idle scheduler; the scheduler then
-//! applies them while it owns the process table. Reads that need authoritative
-//! VM state use [`SubstrateQuery`] request/reply messages. Hosts that need only
-//! their own registered names may use the push-only constructor instead.
+//! Most application authors do not use this crate directly. Hosts obtain a
+//! [`DreamSubstrateTx`] and its sibling handles from the scheduler when they
+//! are installed; application code calls the public `Node` API in
+//! `dreamvm-native` instead. This crate is for runtime integrations that also
+//! own the scheduler drive loop and the process table.
 //!
-//! The crate also owns the handles for off-VM eval and calls
-//! ([`EvalHandle`]), native callbacks into BEAM ([`NativeCallbackHandle`]), and
-//! typed process effects. The scheduler consumes these requests but remains a
-//! higher-layer dependency: this crate does not depend on `dreamvm-sched` in
-//! production.
+//! # Example
+//!
+//! A push-only handle converts an ETF payload into a DREAM term and queues a
+//! typed effect for the scheduler drain:
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//! use std::sync::mpsc;
+//!
+//! use dreamvm_atom_table::AtomTable;
+//! use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
+//! use dreamvm_process::PidGenerator;
+//! use erly_etf::Term as EtfTerm;
+//! use erly_node_substrate::{NodeSubstrate, SendTarget};
+//! use erly_symbols::Atom;
+//!
+//! let atoms = Arc::new(AtomTable::default());
+//! let node = Atom::from_utf8(b"example@localhost").expect("valid node atom");
+//! let pid_gen = Arc::new(PidGenerator::new(node));
+//! let (tx, _rx) = mpsc::channel();
+//! let mut substrate = DreamSubstrateTx::new(HostOpSender::without_wake(tx), pid_gen, atoms);
+//!
+//! // `send` converts the ETF payload into a DREAM term and queues a
+//! // `HostOp::Send` for the scheduler drain.
+//! let dest = SendTarget::LocalName(Atom::from_utf8(b"logger").expect("valid atom"));
+//! substrate.send(dest, EtfTerm::Atom(Atom::from_utf8(b"hello").expect("valid atom")))?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Background: the substrate seam
+//!
+//! OTP keeps every process, mailbox, timer wheel, and name registry behind the
+//! scheduler, which owns the process table. Code that runs off the scheduler
+//! thread (a native host task, a Rust process home, an off-VM caller) cannot
+//! borrow that table. The [`NodeSubstrate`] trait, defined in
+//! `erly-node-substrate`, is the contract such code programs against: a small
+//! set of synchronous operations (spawn, send, monitor, link, exit, register,
+//! read liveness) that a concrete runtime implements. [`DreamSubstrateTx`] is
+//! that implementation for DREAM. It performs the work that is safe off-thread
+//! (pid and reference allocation, ETF conversion) and turns every state change
+//! into a [`HostOp`] the scheduler applies while it owns the table. This
+//! decouples host behavior from a concrete scheduler, so the same host crates
+//! run over any runtime that implements the seam.
+//!
+//! # Main entry points
+//!
+//! - [`DreamSubstrateTx`]: the [`NodeSubstrate`] implementation hosts drive.
+//! - [`HostOp`] and [`HostOpSender`]: the ordered effect lane and its sender.
+//! - [`SubstrateQuery`] and [`QueryHandle`]: authoritative reads of
+//!   scheduler-owned state (liveness, names, process summaries, memory).
+//! - [`EvalHandle`]: off-VM eval, `gen_call`, and sends through a bounded
+//!   ingress lane, each paired with a cancel-on-drop guard.
+//! - [`NativeCallbackHandle`]: apply an Erlang fun or MFA on the VM from native
+//!   code and await the result.
+//!
+//! # Related crates
+//!
+//! - `erly-node-substrate` defines the [`NodeSubstrate`] trait this crate
+//!   implements.
+//! - `dreamvm-sched` owns the scheduler that drains [`HostOp`] and answers
+//!   [`SubstrateQuery`]; it depends on this crate, not the reverse.
+//! - `dreamvm-host-runtime` is the public SDK for native process homes and the
+//!   built-in hosts (file, code, I/O, global, distribution).
+//! - `dreamvm-native` is the application facade (`Node`, `Vm`).
+//!
+//! # Runtime stance
+//!
+//! The crate is synchronous and runtime-neutral. The effect lane is a
+//! `std::sync::mpsc` channel; `tokio::sync` primitives appear only where a
+//! handle must integrate with a Tokio host task (the off-VM eval ingress and
+//! native-callback result channels). It holds no scheduler state and spawns no
+//! tasks; the host or scheduler owns every thread. Production code never
+//! depends on `dreamvm-sched`; that dependency is dev-only, for end-to-end
+//! tests.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -41,7 +115,9 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use dreamvm_messaging::ReplyTo;
 pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
-pub use eval::{EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity};
+pub use eval::{
+    EvalCancellationGuard, EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity,
+};
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
     ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome, SendDest, SpawnReplyResponse,

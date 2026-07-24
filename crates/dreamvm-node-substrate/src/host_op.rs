@@ -477,7 +477,7 @@ pub enum SendDest {
     /// then unregistered. An unregistered alias drops the message silently.
     ///
     /// `reply_gen_call` routes an `[alias | Ref]`-tagged reply here whenever the
-    /// alias ref is local -- OTP `gen:reply` does `Alias ! {Tag, Reply}`
+    /// alias ref is local. OTP `gen:reply` does `Alias ! {Tag, Reply}`
     /// regardless of locality, so a local alias reply must not shortcut to
     /// the caller pid's mailbox: that would bypass alias deactivation and leave
     /// a late reply in the mailbox where OTP would drop it.
@@ -519,7 +519,7 @@ pub enum HostOp {
     /// send path.
     ///
     /// `from` is the host's own pid. The
-    /// `NodeSubstrate::send(target, message)` trait is correctly *senderless* --
+    /// `NodeSubstrate::send(target, message)` trait is correctly *senderless*:
     /// a host that needs the receiver to reply embeds the reply target in the
     /// payload (the io host's `{io_reply, MRef, Reply}` goes back to the pid the
     /// inbound `{io_request, From, MRef, _}` named, not to a wire `From`). But
@@ -528,7 +528,7 @@ pub enum HostOp {
     /// known. The scheduler also uses `from` for sender-side tracing and
     /// sequential-trace token propagation on local sends.
     Send {
-        /// The host's own pid -- the dist `From` for the remote send arms.
+        /// The host's own pid, used as the dist `From` on the remote send arms.
         from: Pid,
         /// Where the message goes.
         dest: SendDest,
@@ -742,7 +742,7 @@ pub enum HostOp {
     SpawnReply {
         /// The request ref the reply correlates to.
         request_ref: Ref,
-        /// The pid that issued the `spawn_request` -- OTP's
+        /// The pid that issued the `spawn_request`: OTP's
         /// `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` `To`. The reply must route
         /// back to this pid's node, and it names the requester whose
         /// `receive {spawn_reply, Ref, ...}` is parked. It is not recoverable
@@ -759,15 +759,15 @@ pub enum HostOp {
     ///
     /// The native `file_io_server` device drives `io_lib:get_until` over each
     /// read chunk, applying a user-supplied tokenizer (`erl_scan:tokens`) until
-    /// it returns `{stop, Result, Buf}`. That apply is loaded bytecode -- it
-    /// cannot be special-cased in Rust -- so the sans-io device yields it here
+    /// it returns `{stop, Result, Buf}`. That apply is loaded bytecode, so it
+    /// cannot be special-cased in Rust; the sans-io device yields it here
     /// (erly `NodeSubstrate::request_apply`) and the VM evaluates it.
     ///
     /// The drain spawns a transient BEAM process that enters `function(args)`
     /// against `module`, registers a one-shot apply-result route keyed on the
     /// transient pid, and lets it run as an ordinary scheduled process. When it
-    /// exits, the scheduler routes its captured outcome -- the return value, or
-    /// `{'EXIT', Reason}` if it raised -- into `device_pid`'s mailbox. The
+    /// exits, the scheduler routes its captured outcome (the return value, or
+    /// `{'EXIT', Reason}` if it raised) into `device_pid`'s mailbox. The
     /// `FileDeviceDriver` then resumes the suspended request. One apply is
     /// outstanding per device.
     ApplyMfa {
@@ -792,15 +792,15 @@ pub enum HostOp {
     /// This is the native-callback-into-BEAM primitive. A Rust native operation
     /// mid-flight needs the result of applying an Erlang fun/MFA (e.g. a custom
     /// `epmd_module:register_node/3`, a TLS `sni_fun`, a socket `select`
-    /// resolver). That apply is arbitrary loaded bytecode -- it cannot be
-    /// special-cased in Rust -- so the native site yields it here. The caller
+    /// resolver). That apply is arbitrary loaded bytecode, so it cannot be
+    /// special-cased in Rust; the native site yields it here. The caller
     /// deposits a `oneshot::Sender` under `token` in the scheduler's
     /// native-apply registry before pushing this op; the drain spawns the same
     /// transient applier `HostOp::ApplyMfa` uses, records a native result route,
     /// and on the applier's exit sends the ETF-encoded outcome (the return
-    /// value, or `{'EXIT', Reason}` on a raise -- OTP `catch` semantics) down
-    /// the channel. The native caller awaits the receiver away from the
-    /// scheduler thread, so no scheduler thread blocks.
+    /// value, or `{'EXIT', Reason}` on a raise, following OTP `catch`
+    /// semantics) down the channel. The native caller awaits the receiver away
+    /// from the scheduler thread, so no scheduler thread blocks.
     ///
     /// The one-shot sender is not carried in the wire enum: `HostOp` is
     /// `Clone + Eq` and a one-shot sender is neither, so `token` is the
@@ -821,8 +821,8 @@ pub enum HostOp {
     /// outcome back to a native caller via a one-shot channel keyed on `token`.
     ///
     /// The fun sibling of [`HostOp::ApplyMfaNative`]. Callers whose callback is
-    /// a `fun`, not an MFA -- a TLS `sni_fun((ServerName)) ->
-    /// SslOpts`, a `verify_fun` per-certificate hook -- cannot express their
+    /// a `fun`, not an MFA (a TLS `sni_fun((ServerName)) ->
+    /// SslOpts`, a `verify_fun` per-certificate hook), cannot express their
     /// target as a module/function pair. They carry the closure itself.
     ///
     /// `fun` is a DREAM closure term (the handle decodes it from the ETF the
@@ -831,12 +831,13 @@ pub enum HostOp {
     /// The drain resolves that wire-decoded closure to its loaded lambda
     /// (`resolve_wire_decoded_local_fun`, the same fixup the interpreter's own
     /// `apply/2` / `apply_fun` paths use), then spawns the same transient applier
-    /// [`HostOp::ApplyMfaNative`] uses -- only the entry differs: it enters the
-    /// closure body (`fun_label`, args then captured env in the registers) rather
-    /// than an exported `M:F`. On the applier's exit the ETF-encoded outcome (the
-    /// return value, or `{'EXIT', Reason}` on a raise -- OTP `catch`) is sent down
-    /// the channel; `{'EXIT', undef}` when the closure cannot be resolved to
-    /// loaded code (defining module absent, or a stale/alien fun).
+    /// [`HostOp::ApplyMfaNative`] uses; only the entry differs: it enters the
+    /// closure body (`fun_label`, args then captured env in the registers)
+    /// rather than an exported `M:F`. On the applier's exit the ETF-encoded
+    /// outcome (the return value, or `{'EXIT', Reason}` on a raise, following
+    /// OTP `catch`) is sent down the channel; `{'EXIT', undef}` when the closure
+    /// cannot be resolved to loaded code (defining module absent, or a
+    /// stale/alien fun).
     ///
     /// As with [`HostOp::ApplyMfaNative`], the one-shot sender is handed off
     /// out-of-band under `token` (a sender is neither `Clone` nor `Eq`).
@@ -976,9 +977,9 @@ pub enum HostOp {
     ///
     /// The caller owns the eval timeout: on expiry it pushes this op, and the
     /// drain unregisters the channel alias, so a late reply drops silently, and
-    /// kills the runner (`exit(runner, kill)`). An abandoned eval
-    /// must not run forever -- OTP's `erpc` kills the runner on timeout too
-    /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
+    /// kills the runner (`exit(runner, kill)`). An abandoned eval must not run
+    /// forever. OTP's `erpc` kills the runner on timeout too (`execute_call`
+    /// under the `{'DOWN', ..., timeout}` arm).
     ///
     /// Calls and process waits use the same cleanup path to unregister their
     /// channel alias and monitor. The eval-runner kill is a no-op for those
@@ -1046,13 +1047,13 @@ pub enum HostOp {
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.
 ///
-/// Mirrors `erly_symbols::MonitorTarget` (which is intentionally local-only --
+/// Mirrors `erly_symbols::MonitorTarget` (which is intentionally local-only;
 /// remote named monitoring is a distribution-layer concern off the seam), kept
 /// as its own enum here so the scheduler matches on a `HostOp`-local type rather
 /// than reaching into `erly-symbols` at the drain site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorTarget {
-    /// A pid (local or remote -- the pid carries its node).
+    /// A pid (local or remote; the pid carries its node).
     Pid(Pid),
     /// A local registered name.
     Name(Atom),

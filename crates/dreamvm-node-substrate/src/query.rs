@@ -630,6 +630,12 @@ impl QueryHandle {
     ///
     /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
     /// or answer the query.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after the query is sent leaves the query running on
+    /// the scheduler; its reply is dropped when the receiver is dropped. No
+    /// VM-side state is leaked.
     pub async fn process_summary(
         &self,
         pid: &Pid,
@@ -669,6 +675,12 @@ impl QueryHandle {
     ///
     /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
     /// or answer the query.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after the query is sent leaves the node-wide
+    /// aggregation running on the scheduler(s); its reply is dropped when the
+    /// receiver is dropped. No VM-side state is leaked.
     pub async fn memory(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -697,51 +709,50 @@ impl QueryHandle {
 
 /// Which ERTS break-menu state dump a [`SubstrateQuery::BreakInfo`] asks for.
 ///
-/// Each variant maps one-to-one onto a `do_break` info key
-/// (`erts/emulator/beam/break.c`): the keys that walk *live* VM state the
-/// SIGINT/break handler thread cannot reach directly because it does not own the
-/// `ProcessTable`, code server, or ETS registry. The handler sends one of these
-/// over the [`SubstrateQuery`] channel and blocks on a
-/// one-shot reply the scheduler fills at its next slot boundary -- the same
+/// Each variant maps one-to-one onto a `do_break` info key: the keys that walk
+/// *live* VM state the SIGINT/break handler thread cannot reach directly because
+/// it does not own the `ProcessTable`, code server, or ETS registry. The handler
+/// sends one of these over the [`SubstrateQuery`] channel and blocks on a
+/// one-shot reply the scheduler fills at its next slot boundary, the same
 /// cross-thread handshake the `IsProcessAlive` / `Whereis` reads use.
 ///
 /// The scheduler-side renderer (`dreamvm_sched::Scheduler::render_break_info`)
-/// walks DREAM's live tables and emits the OTP `break.c` layout. Counts reflect
+/// walks DREAM's live tables and emits the OTP break-menu layout. Counts reflect
 /// DREAM's own data structures and may differ from ERTS internal accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakInfoKind {
-    /// `p` -- per-process info (`break.c::process_info` / `print_process_info`).
+    /// `p`: per-process info (the `process_info` / `print_process_info` views).
     ProcInfo,
-    /// `i` -- system info (`break.c::info`: memory / atom / module counts).
+    /// `i`: system info (memory, atom, and module counts).
     SystemInfo,
-    /// `l` -- loaded modules (`break.c::loaded`: current/old code sizes).
+    /// `l`: loaded modules (current and old code sizes).
     Loaded,
-    /// `d` -- distribution info (`break.c`/`dist.c::distribution_info`).
+    /// `d`: distribution info (`distribution_info`).
     Distribution,
-    /// `D` -- ETS tables (`break.c`/`erl_db.c::db_info`).
+    /// `D`: ETS tables (`db_info`).
     DbTables,
-    /// `o` -- port info (`break.c::port_info`). A hidden key: `do_break` accepts
-    /// it but it is not shown in the menu helpstring.
+    /// `o`: port info. A hidden key: `do_break` accepts it but it is not shown
+    /// in the menu helpstring.
     PortInfo,
 }
 
 /// One process in the interactive `k` (process killer) sub-loop.
 ///
-/// OTP's `break.c::process_killer` walks the process table newest-first and, per
-/// process, prints its `print_process_info` block followed by the
+/// OTP's process killer walks the process table newest-first and, per process,
+/// prints its `print_process_info` block followed by the
 /// `(k)ill (n)ext (r)eturn:` prompt, then reads one key. DREAM cannot run that
 /// interactive loop on the scheduler thread because the keystrokes arrive on
 /// the SIGINT/break-handler thread. The scheduler hands the handler the whole
-/// listing up front -- one entry per process, each carrying
-/// the resolved [`Pid`] (so a `k` keypress routes straight back to a
-/// [`SubstrateQuery::KillProcess`] without re-parsing the pid text) and the
-/// pre-rendered `print_process_info` block the handler prints before the prompt.
+/// listing up front, one entry per process, each carrying the resolved [`Pid`]
+/// (so a `k` keypress routes straight back to a [`SubstrateQuery::KillProcess`]
+/// without re-parsing the pid text) and the pre-rendered `print_process_info`
+/// block the handler prints before the prompt.
 #[derive(Debug, Clone)]
 pub struct ProcessKillEntry {
     /// The process to kill if the operator presses `k` at this entry's prompt.
     pub pid: Pid,
-    /// The pre-rendered `print_process_info` block (OTP `break.c` layout) shown
-    /// above the `(k)ill (n)ext (r)eturn:` prompt.
+    /// The pre-rendered `print_process_info` block (the OTP break-menu layout)
+    /// shown above the `(k)ill (n)ext (r)eturn:` prompt.
     pub info: String,
 }
 
@@ -758,9 +769,9 @@ pub enum SubstrateQuery {
     ///
     /// The scheduler answers `ProcessTable::is_alive(pid)` for a local pid, or
     /// `true` for a non-local pid (the owning node is authoritative for remote
-    /// liveness -- the `global:where/1` contract). Mirrors
-    /// the substrate's push-only process-liveness fallback, but reads the real
-    /// table instead of the snapshot.
+    /// liveness, per the `global:where/1` contract). Mirrors the substrate's
+    /// push-only process-liveness fallback, but reads the real table instead of
+    /// the snapshot.
     IsProcessAlive {
         /// The pid whose liveness is asked.
         pid: Pid,
@@ -773,7 +784,7 @@ pub enum SubstrateQuery {
     /// The scheduler answers `ProcessTable::whereis_name(name)`, resolving the
     /// canonical name atom. `None` for an unregistered name or a non-pid
     /// (port) registration. This is the authoritative analogue of the Tx's
-    /// own-name snapshot `whereis` -- it sees names registered by any host or
+    /// own-name snapshot `whereis`; it sees names registered by any host or
     /// BEAM process, not just this host's.
     Whereis {
         /// The registered name to resolve.
@@ -787,7 +798,7 @@ pub enum SubstrateQuery {
     /// The SIGINT/break handler (`dreamvm-cli`) issues this when the user
     /// presses an info key (`p`/`i`/`l`/`d`/`D`/`o`) at the break menu. The
     /// scheduler reads the requested process, code, ETS, or port state and
-    /// replies with text in the OTP `break.c` layout. `ProcInfo` gathers a
+    /// replies with text in the OTP break-menu layout. `ProcInfo` gathers a
     /// structured contribution from every scheduler before rendering the
     /// node-wide result, as does `SystemInfo` for its scheduler-owned process
     /// totals. Unlike the liveness reads, this carries no pid/name; `kind`
@@ -806,9 +817,8 @@ pub enum SubstrateQuery {
     /// drives the per-process `(k)ill (n)ext (r)eturn:` navigation itself over
     /// the tty, where it owns the keystroke stream. The scheduler replies
     /// with one [`ProcessKillEntry`] per live process across all schedulers,
-    /// globally newest-first, matching OTP `break.c::process_killer`'s
-    /// descending walk. See
-    /// [`query_process_killer_list`].
+    /// globally newest-first, matching OTP's process-killer descending walk.
+    /// See [`query_process_killer_list`].
     ProcessKillerList {
         /// The one-shot reply channel the scheduler fills with the listing.
         reply: Sender<Vec<ProcessKillEntry>>,
@@ -843,9 +853,8 @@ pub enum SubstrateQuery {
 
     /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
     ///
-    /// Mirrors OTP `break.c::process_killer`'s `k` case, which sends a `kill`
-    /// exit signal from the init process
-    /// (`erts_proc_sig_send_exit(.., am_kill, ..)`). `kill` is the untrappable
+    /// Mirrors the OTP process killer's `k` case, which sends an untrappable
+    /// `kill` exit signal from the init process. `kill` is the untrappable
     /// reason: the target dies with reason `killed` regardless of `trap_exit`.
     /// The scheduler replies `true` if the target was alive (the signal was
     /// delivered), `false` for an already-dead pid. See [`query_kill_process`].
@@ -970,12 +979,12 @@ pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &Pid) -> 
 /// request, block the calling (break-handler) thread on the one-shot reply.
 ///
 /// Returns `None` if the query channel is gone or the scheduler does not answer
-/// within the bound -- the break handler then prints nothing for that key and
+/// within the bound; the break handler then prints nothing for that key and
 /// returns to the shell rather than wedging on a dead/stuck scheduler. The
 /// bound matters here (unlike the liveness reads, which run while BEAM code is
 /// active so the scheduler is provably draining): the break menu fires while
 /// the shell sits idle at the prompt, and although the daemon drive loop
-/// re-enters `run_one` -- and thus `drain_substrate_queries` -- at least every
+/// re-enters `run_one` (and thus `drain_substrate_queries`) at least every
 /// ~10ms park cap, a wedged scheduler must not strand the handler forever.
 pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Option<String> {
     use std::time::Duration;
@@ -993,7 +1002,7 @@ pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Opt
 /// block the calling (break-handler) thread on the one-shot reply.
 ///
 /// Returns `None` if the query channel is gone or the scheduler does not answer
-/// within the bound -- the break handler then abandons the `k` sub-loop and
+/// within the bound; the break handler then abandons the `k` sub-loop and
 /// returns to the shell rather than wedging on a dead/stuck scheduler. The bound
 /// matches [`query_break_info`]: the drive loop drains queries every <=10ms even
 /// at idle, so a healthy scheduler answers near-instantly.

@@ -270,6 +270,15 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
     /// requests before this one is queued.
+    ///
+    /// # Cancellation
+    ///
+    /// If the future is dropped while waiting for ingress capacity, the request
+    /// is not queued and the reply sender deposited under `alias` remains in the
+    /// eval registry. Cancel it with [`Self::cancel`] or
+    /// [`EvalCancellationGuard`] to reclaim the sender. Once the request is
+    /// queued the eval runs to completion and its outcome arrives through
+    /// `alias` unless cancelled.
     pub async fn request(
         &self,
         alias: Ref,
@@ -323,6 +332,12 @@ impl EvalHandle {
     /// so it never waits for or loses to saturated external-ingress capacity.
     /// A closed lane means the VM is already gone and has no surviving alias or
     /// eval runner to reclaim.
+    ///
+    /// # Cancellation
+    ///
+    /// This method performs no async work; await the future (or call
+    /// [`Self::try_cancel`]) to ensure the cleanup op is queued. Dropping the
+    /// future before it completes leaves the alias in place.
     pub async fn cancel(&self, alias: Ref) {
         self.queue_cancel(alias);
     }
@@ -343,6 +358,17 @@ impl EvalHandle {
     /// The sender is deposited before the op becomes visible, matching calls
     /// and eval. Dropping the caller's cancellation guard removes both the
     /// alias and the local or remote monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
+    /// requests before this one is queued.
+    ///
+    /// # Cancellation
+    ///
+    /// Same drop behavior as [`Self::request`]: dropping the future while
+    /// waiting for ingress capacity leaves the reply sender deposited under
+    /// `alias`. Cancel it to reclaim the sender and remove the monitor.
     pub async fn request_wait(
         &self,
         alias: Ref,
@@ -390,6 +416,13 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
     /// requests before this one is queued.
+    ///
+    /// # Cancellation
+    ///
+    /// Same drop behavior as [`Self::request`]: dropping the future while
+    /// waiting for ingress capacity leaves the reply sender deposited under
+    /// `alias`. Cancel it to reclaim the sender; once the call is queued, reply,
+    /// server exit, or cancellation consumes its single alias route.
     pub async fn request_call(
         &self,
         alias: Ref,
@@ -440,6 +473,12 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
     /// sends before this one is queued.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future while waiting for ingress capacity cancels the send
+    /// with no VM-side effect. The message is delivered only once the future
+    /// completes successfully.
     pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
         let result = self
             .ingress

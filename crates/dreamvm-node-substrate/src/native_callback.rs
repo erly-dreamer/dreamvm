@@ -161,6 +161,13 @@ impl NativeCallbackHandle {
     /// Returns the dispatch errors from [`Self::request`], or
     /// [`NativeCallbackError::Cancelled`] if the VM stops before producing a
     /// result.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after dispatch leaves the native apply running to
+    /// completion on the scheduler. Its result is discarded (the receiver is
+    /// dropped); the registry entry is reclaimed when the scheduler sends the
+    /// outcome or shuts down.
     pub async fn apply(
         &self,
         module: Atom,
@@ -175,13 +182,13 @@ impl NativeCallbackHandle {
     /// be sent down. Non-blocking; does no VM work itself.
     ///
     /// The fun sibling of [`Self::request`]: the target is a closure value, not
-    /// an `M:F`. This is the path the fun-valued consumers need -- a TLS
+    /// an `M:F`. This is the path the fun-valued consumers need (a TLS
     /// `sni_fun` / `verify_fun` is `fun((...)) -> ...`, not a module/function
-    /// pair. `fun` and `args` are ETF terms (the `Send`-safe currency the native
+    /// pair). `fun` and `args` are ETF terms (the `Send`-safe currency the native
     /// sites speak; a consumer holding a live DREAM closure encodes it with
     /// `dream_to_etf` first). They are converted to VM terms here; the fun
     /// decodes to a wire-decoded `NEW_FUN_EXT` closure that the drain resolves to
-    /// its loaded lambda before entering it -- the same fixup the interpreter's
+    /// its loaded lambda before entering it, the same fixup the interpreter's
     /// own `binary_to_term`-sourced `apply/2` uses.
     ///
     /// # Errors
@@ -239,6 +246,13 @@ impl NativeCallbackHandle {
     /// Returns the dispatch errors from [`Self::request_fun`], or
     /// [`NativeCallbackError::Cancelled`] if the VM stops before producing a
     /// result.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future after dispatch leaves the native apply running to
+    /// completion on the scheduler. Its result is discarded (the receiver is
+    /// dropped); the registry entry is reclaimed when the scheduler sends the
+    /// outcome or shuts down.
     pub async fn apply_fun(
         &self,
         fun: EtfTerm,
