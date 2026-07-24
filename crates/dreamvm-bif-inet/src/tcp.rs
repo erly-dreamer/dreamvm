@@ -4,8 +4,8 @@
 //! I/O calls for genuinely-async operations (accept, recv, send, connect) use
 //! `trap_io` to park the calling process and resume it when the future
 //! completes. Sync-compatible operations (close, peer_addr, local_addr) are
-//! synchronous -- no `block_on` or `run_blocking_io`. See `resource.rs` for
-//! the design rationale.
+//! synchronous, with no `block_on` or `run_blocking_io`. See `resource.rs`
+//! for the design rationale.
 //!
 //! ## Return-value conventions
 //!
@@ -24,20 +24,20 @@
 //! call `clone_inner()` inside `with_value`, then drive async or sync
 //! operations on the cloned arc outside the closure.
 //!
-//! ## OTP citations
+//! ## OTP BIF surface
 //!
-//! - `gen_tcp:listen/2`:    `lib/kernel/src/gen_tcp.erl:listen/2`
-//! - `gen_tcp:accept/1,2`:  `lib/kernel/src/gen_tcp.erl:accept/1,2`
-//! - `gen_tcp:connect/3,4`: `lib/kernel/src/gen_tcp.erl:connect/3,4`
-//! - `gen_tcp:send/2`:      `lib/kernel/src/gen_tcp.erl:send/2`
-//! - `gen_tcp:recv/2,3`:    `lib/kernel/src/gen_tcp.erl:recv/2,3`
-//! - `gen_tcp:shutdown/2`:  `lib/kernel/src/gen_tcp.erl:shutdown/2`
-//! - `gen_tcp:close/1`:     `lib/kernel/src/gen_tcp.erl:close/1`
-//! - `inet:setopts/2`:      `lib/kernel/src/inet.erl:setopts/2`
-//! - `inet:getopts/2`:      `lib/kernel/src/inet.erl:getopts/2`
-//! - `inet:peername/1`:     `lib/kernel/src/inet.erl:peername/1`
-//! - `inet:sockname/1`:     `lib/kernel/src/inet.erl:sockname/1`
-//! - `inet:port/1`:         `lib/kernel/src/inet.erl:port/1`
+//! - `gen_tcp:listen/2`
+//! - `gen_tcp:accept/1,2`
+//! - `gen_tcp:connect/3,4`
+//! - `gen_tcp:send/2`
+//! - `gen_tcp:recv/2,3`
+//! - `gen_tcp:shutdown/2`
+//! - `gen_tcp:close/1`
+//! - `inet:setopts/2`
+//! - `inet:getopts/2`
+//! - `inet:peername/1`
+//! - `inet:sockname/1`
+//! - `inet:port/1`
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -325,12 +325,12 @@ fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Excep
 /// else falls through to `closed` to preserve backward compatibility.
 ///
 /// Key mappings from OTP:
-/// - `eaddrinuse`   -- `EADDRINUSE`: address already in use (listen/bind)
-/// - `econnrefused` -- `ECONNREFUSED`: connection refused (connect)
-/// - `etimedout`    -- `ETIMEDOUT`: connection/operation timed out
-/// - `enotconn`     -- `ENOTCONN`: socket not connected
-/// - `eacces`       -- `EACCES`: permission denied (bind to privileged port)
-/// - `emfile`       -- `EMFILE`: process file-descriptor table full;
+/// - `eaddrinuse`: `EADDRINUSE`, address already in use (listen/bind)
+/// - `econnrefused`: `ECONNREFUSED`, connection refused (connect)
+/// - `etimedout`: `ETIMEDOUT`, connection/operation timed out
+/// - `enotconn`: `ENOTCONN`, socket not connected
+/// - `eacces`: `EACCES`, permission denied (bind to privileged port)
+/// - `emfile`: `EMFILE`, process file-descriptor table full;
 ///   Ranch / Cowboy acceptor pools detect this to pause acceptors
 ///   (`inet_drv.c` surfaces it via `erl_errno_id(EMFILE)` -> `"emfile"`).
 ///   `std::io::ErrorKind::Other` with raw OS errno 24 is the Rust form.
@@ -457,9 +457,8 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// Accepts an integer 0..=65535 directly, or a known service-name atom that
 /// resolves to its well-known port. OTP's `gen_tcp:listen/2` calls
 /// `Mod:getserv(Port)` which is `{ok, Port}` for integers and
-/// `inet:getservbyname(Name, tcp)` for atoms
-/// (`lib/kernel/src/inet_tcp.erl:63-64`); OTP defers the name lookup to the OS
-/// `getservbyname(3)`. DREAM parses `/etc/services` on first use and caches the
+/// `inet:getservbyname(Name, tcp)` for atoms; OTP defers the name lookup to the
+/// OS `getservbyname(3)`. DREAM parses `/etc/services` on first use and caches the
 /// result, matching the OS lookup without a C-FFI dependency (see
 /// `services_table()`).
 /// Unknown names raise `badarg` (the lookup failure path).
@@ -487,8 +486,8 @@ pub(crate) fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
 /// DREAM falls back to a short built-in table of well-known names so the common
 /// cases (`http`, `https`, `ssh`) continue to work regardless.
 ///
-/// OTP source: `lib/kernel/src/inet_tcp.erl:63` (`getserv/1`);
-/// `lib/kernel/src/inet.erl:getservbyname/2` (delegates to the OS).
+/// OTP source: `inet_tcp:getserv/1`; `inet:getservbyname/2` (delegates to the
+/// OS).
 fn service_name_to_port(name: &str) -> Option<u16> {
     services_table().get(&name.to_ascii_lowercase()).copied()
 }
@@ -658,9 +657,9 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
 }
 
 /// Resolve the active-mode a `gen_tcp:connect/3,4` opt list arms the connected
-/// socket with. OTP's `inet:connect_options/2` (`inet.erl:3087`) seeds the
-/// base connect opts with `[{active, true}]`, so a socket connected WITHOUT an
-/// explicit `{active, _}` is `{active, true}` -- it delivers `{tcp, S, Data}` /
+/// socket with. OTP's `inet:connect_options/2` seeds the base connect opts
+/// with `[{active, true}]`, so a socket connected WITHOUT an explicit
+/// `{active, _}` is `{active, true}`; it delivers `{tcp, S, Data}` /
 /// `{tcp_closed, S}` to the connecting process without any `setopts` or
 /// `controlling_process` hop. An explicit `{active, _}` in the user opts
 /// overrides the default (the last one wins, matching the `inet_drv` apply
@@ -717,14 +716,13 @@ fn active_mode_from_connect_opts(opts: &Term) -> InitialActive {
 }
 
 /// The `{active, _}` mode a `gen_tcp:listen` opt list records for its accepted
-/// sockets to inherit. Defaults to `True` -- OTP's
-/// `inet:listen_options/2` (`inet.erl:3187`) seeds a listen socket with
-/// `[{active, true}]` when the caller passes no explicit `{active, _}`, and that
-/// default "cannot be changed" (`inet.erl:65`). An accepted socket inherits the
-/// listen descriptor's options (the driver copies them at accept), so a socket
-/// `gen_tcp:accept`ed from a listener opened WITHOUT `{active, _}` is
-/// `{active, true}` and delivers `{tcp, S, _}` to the accepting process without a
-/// post-accept `setopts` -- matching OTP (`accept_default_active_delivers_like_otp`).
+/// sockets to inherit. Defaults to `True`: OTP's `inet:listen_options/2` seeds
+/// a listen socket with `[{active, true}]` when the caller passes no explicit
+/// `{active, _}`, and that default "cannot be changed". An accepted socket
+/// inherits the listen descriptor's options (the driver copies them at accept),
+/// so a socket `gen_tcp:accept`ed from a listener opened WITHOUT `{active, _}`
+/// is `{active, true}` and delivers `{tcp, S, _}` to the accepting process
+/// without a post-accept `setopts`, matching OTP.
 /// An explicit `{active, _}` in the listen opts overrides the default (last one
 /// wins). This mirrors [`active_mode_from_connect_opts`], whose `True` seed is
 /// the same OTP `inet:connect_options/2` default.
@@ -1528,27 +1526,27 @@ pub fn bif_prim_inet_async_accept_2(
 /// Associate an accepted/opened socket with the `inet` backend module
 /// (`inet_tcp`, `inet6_tcp`, ...) that should drive it. OTP's only clause
 /// guards `is_port(Socket), is_atom(Module)` and stores the module as the
-/// port's data via `erlang:port_set_data/2` (`inet_db.erl:849`); a later
-/// `inet_db:lookup_socket(Socket)` reads it back to route `gen_tcp`/`gen_udp`
-/// operations to the right backend.
+/// port's data via `erlang:port_set_data/2` (`inet_db:register_socket/2`); a
+/// later `inet_db:lookup_socket(Socket)` reads it back to route `gen_tcp`/
+/// `gen_udp` operations to the right backend.
 ///
 /// A DREAM socket is a `Resource`, not a port, so OTP's `is_port` guard fails
-/// and the bytecode `function_clause`s -- exactly the crash that breaks
+/// and the bytecode `function_clause`s, exactly the crash that breaks
 /// `peer.erl`'s socket-alternative accept path
-/// (`peer.erl:710`, `true = inet_db:register_socket(CliSocket, inet_tcp)`)
+/// (`true = inet_db:register_socket(CliSocket, inet_tcp)`)
 /// after `prim_inet:async_accept/2` delivers a DREAM-resource `CliSocket`.
 /// This shadow accepts DREAM's socket shape.
 ///
 /// DREAM has no separate backend dispatch keyed on this registration: a DREAM
 /// socket `Resource` already carries its own `SocketState`, and every consumer
 /// of the registration (`gen_tcp`/`gen_udp`/`inet`) is shadowed by native BIFs
-/// that resolve the resource directly -- nothing in DREAM calls
-/// `inet_db:lookup_socket/1` on these sockets. So the faithful behaviour is to
+/// that resolve the resource directly. Nothing in DREAM calls
+/// `inet_db:lookup_socket/1` on these sockets. So the correct behaviour is to
 /// return `true` for any DREAM socket resource (the open-socket answer OTP's
 /// `port_set_data` gives) and `badarg` for a non-resource term, mirroring the
 /// shape `inet:monitor/1` and the other resource-shadowed inet BIFs use.
 ///
-/// OTP source: `lib/kernel/src/inet_db.erl:849` `register_socket/2`.
+/// OTP source: `inet_db:register_socket/2`.
 #[dreamvm_bif_macro::bif(module = "inet_db", name = "register_socket", arity = 2, cost = 2)]
 pub fn bif_inet_db_register_socket_2(
     socket_term: Term,
@@ -1861,13 +1859,12 @@ pub(crate) enum ConnectHost {
 ///   as [`ConnectHost::Ip`]; any other string is a DNS name returned as
 ///   [`ConnectHost::Name`];
 /// - atom: the special `any` -> `0.0.0.0` and `loopback` -> `127.0.0.1`
-///   (per `lib/kernel/src/gen_tcp.erl:458-463`); an IP-literal atom parses to
-///   an `Ip`; any other atom (`localhost`) is a DNS `Name` (OTP's
-///   `getaddrs_tm/3` does `atom_to_list` then re-dispatches, at
-///   `lib/kernel/src/inet.erl:3723`);
+///   (per `gen_tcp:connect/3,4`); an IP-literal atom parses to an `Ip`; any
+///   other atom (`localhost`) is a DNS `Name` (OTP's `getaddrs_tm/3` does
+///   `atom_to_list` then re-dispatches);
 /// - IPv4 4-tuple `{A,B,C,D}` with each octet 0..=255, or IPv6 8-tuple
 ///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
-///   `lib/kernel/src/inet.erl` `getaddrs_tm/3`).
+///   `inet:getaddrs_tm/3`).
 pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
     let host_str: String = match host_term.view() {
         ReprView::Binary(bytes) => match std::str::from_utf8(bytes) {
@@ -1925,8 +1922,7 @@ fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
 /// Parse an IPv4 4-tuple or IPv6 8-tuple of integers into an `IpAddr`.
 ///
 /// OTP `getaddrs_tm/3` validates the octets/segments with the `?ip` / `?ip6`
-/// macros (`lib/kernel/src/inet_int.hrl:397-412`): each IPv4 octet 0..=255,
-/// each IPv6 segment 0..=65535.
+/// macros: each IPv4 octet 0..=255, each IPv6 segment 0..=65535.
 fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
     match elems.len() {
         4 => {
@@ -2820,9 +2816,8 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 /// transfer: the socket carries its controlling pid, and the predicate this crate
 /// owns names exactly the shapes OTP's `tcp_sync_input/3` forwards.
 ///
-/// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`), reached
-/// via `gen_tcp:controlling_process/2`
-/// (`lib/kernel/src/gen_tcp.erl:controlling_process/2`).
+/// OTP: `inet:tcp_controlling_process/2`, reached via
+/// `gen_tcp:controlling_process/2`.
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
@@ -2926,7 +2921,7 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 /// Socket identity is term identity (`Term`'s `PartialEq` compares a resource
 /// by pointer), so only messages whose socket element *is* this socket match.
 ///
-/// Forwarded shapes (OTP `lib/kernel/src/inet.erl:4622` `tcp_sync_input/3`):
+/// Forwarded shapes (OTP `inet:tcp_sync_input/3`):
 /// - `{tcp, S, _Data}`
 /// - `{tcp_closed, S}`
 /// - `{S, {data, _Data}}` (low-level active raw-data form)
@@ -3004,8 +2999,7 @@ pub(crate) fn is_data_tuple(t: &Term) -> bool {
 /// scope doc); the happy path records the owner via `controlling_process/2`
 /// before `setopts({active, once})`.
 ///
-/// OTP: `lib/kernel/src/inet.erl:setopts/2`; active-state machine in
-/// `erts/emulator/drivers/common/inet_drv.c:1554`.
+/// OTP: `inet:setopts/2`; active-state machine in OTP's inet driver.
 #[dreamvm_bif_macro::bif(module = "inet", name = "setopts", arity = 2, cost = 5)]
 pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Validate the socket term.
@@ -3796,7 +3790,7 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
 }
 
 /// Whether `name` is an option `prim_inet:type_opt(set, _)` recognises (the
-/// `type_opt_1` clause set, `erts/preloaded/src/prim_inet.erl:1711-1894`). An
+/// `type_opt_1` clause set). An
 /// unrecognised name reaches `type_opt_1(O) -> undefined`, which drives
 /// `enc_opt_val` to `throw(einval)`, so `inet:setopts` rejects it. This mirror
 /// keeps DREAM's accept/reject boundary identical to OTP without modelling each
@@ -4010,12 +4004,12 @@ fn apply_active_mode(
 ///
 /// Get socket options. `nodelay`, `keepalive`, `recbuf`, and `sndbuf` return
 /// real kernel values for connected sockets; `active` reports the live delivery
-/// state; `binary` and `packet` return OTP-faithful defaults; `send_timeout`
+/// state; `binary` and `packet` return OTP's stored defaults; `send_timeout`
 /// and `send_timeout_close` report the stored timeout settings.
 ///
 /// Also handles UDP sockets: looks up the UDP resource table when the socket is
 /// not a TCP socket. For UDP, `active` reports the live delivery state; all
-/// other options return OTP-faithful defaults (UDP sockets carry no TCP-specific
+/// other options return OTP's stored defaults (UDP sockets carry no TCP-specific
 /// kernel options). Per OTP `inet:getopts/2` semantics, unrecognised options
 /// are silently omitted from the result list.
 ///
@@ -4846,9 +4840,8 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 /// closed still returns a reference and immediately delivers a `noproc` DOWN,
 /// matching `erlang:monitor(port, ClosedPort)`.
 ///
-/// `snmpa_net_if` (the SNMP agent's UDP transport, `snmpa_net_if.erl:303`)
-/// calls `inet:monitor(Socket)` at boot to learn when its UDP socket dies; the
-/// returned reference is stored and later matched in a
+/// `snmpa_net_if` (the SNMP agent's UDP transport) calls `inet:monitor(Socket)`
+/// at boot to learn when its UDP socket dies; the returned reference is stored and later matched in a
 /// `{'DOWN', MRef, port, Socket, Reason}` clause. Without this shadow the agent
 /// net_if process crashes at init with `badarg` and the whole SNMP agent fails
 /// to start.
@@ -4930,8 +4923,8 @@ pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
 /// Erlang `inet.erl` `function_clause`s. This shadow returns the OTP-shaped
 /// info map for a DREAM socket resource.
 ///
-/// The SNMP agent's UDP transport (`snmpa_net_if.erl:308`, inside a `do_init`
-/// list comprehension) calls `inet:info(Socket)` at boot and logs the result
+/// The SNMP agent's UDP transport (inside a `do_init` list comprehension)
+/// calls `inet:info(Socket)` at boot and logs the result
 /// via `~p`. Without this shadow the agent net_if process crashes at init with
 /// `function_clause`.
 ///
@@ -4941,8 +4934,8 @@ pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
 /// ports do not monitor processes, so `monitors` is `[]`; processes watching a
 /// socket through `inet:monitor/1` are the distinct `monitored_by` relationship.
 /// C BEAM port allocation and command-queue figures (`memory`, `input`, and
-/// `output`) have no honest resource equivalent and are omitted. A closed
-/// handle matches OTP's state-only map.
+/// `output`) have no resource equivalent and are omitted. A closed handle
+/// matches OTP's state-only map.
 #[dreamvm_bif_macro::bif(module = "inet", name = "info", arity = 1, cost = 3)]
 pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5108,8 +5101,8 @@ fn fresh_socket_monitor_ref() -> Term {
 /// is a listener, a UDP socket, or some other resource type). The caller should
 /// map `None` to `{error, badarg}`.
 ///
-/// OTP analogue: `prim_file.erl:434` calls `prim_inet:sendfile(Socket, ...)` which
-/// issues the underlying `sendfile(2)` via the `inet_drv.c` `TCP_REQ_SENDFILE`
+/// OTP analogue: `prim_file` calls `prim_inet:sendfile(Socket, ...)` which
+/// issues the underlying `sendfile(2)` via the inet driver's `TCP_REQ_SENDFILE`
 /// ctl command. DREAM exposes the fd directly so the file BIF can issue the
 /// syscall without going through the port/driver layer.
 pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::OwnedFd>> {

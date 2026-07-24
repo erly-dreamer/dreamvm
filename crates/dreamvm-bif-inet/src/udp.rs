@@ -34,17 +34,15 @@
 //! record is `{hostent, Name, Aliases, AddrType, Length, AddrList}` matching
 //! OTP's `lib/kernel/include/inet.hrl`.
 //!
-//! ## OTP citations
+//! ## OTP BIF surface
 //!
-//! - `gen_udp:open/1,2`:    `lib/kernel/src/gen_udp.erl:open/1,2`
-//! - `gen_udp:close/1`:     `lib/kernel/src/gen_udp.erl:close/1`
-//! - `gen_udp:send/3,4`:    `lib/kernel/src/gen_udp.erl:send/3,4`
-//! - `gen_udp:recv/2,3`:    `lib/kernel/src/gen_udp.erl:recv/2,3`
-//! - `gen_udp:controlling_process/2`: `lib/kernel/src/gen_udp.erl:controlling_process/2`
-//! - `inet:gethostbyname/1,2,3` and `gethostbyname_tm/3`:
-//!   `lib/kernel/src/inet.erl`
-//! - Multicast setopts: `lib/kernel/src/inet.erl:setopts/2` +
-//!   `erts/emulator/drivers/common/inet_drv.c` multicast socket options.
+//! - `gen_udp:open/1,2`
+//! - `gen_udp:close/1`
+//! - `gen_udp:send/3,4`
+//! - `gen_udp:recv/2,3`
+//! - `gen_udp:controlling_process/2`
+//! - `inet:gethostbyname/1,2,3` and `gethostbyname_tm/3`
+//! - Multicast setopts via `inet:setopts/2`
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -618,7 +616,7 @@ fn parse_port(t: &Term) -> Result<u16, Exception> {
 /// ephemeral); the resulting socket is behaviourally identical. Before this,
 /// `gen_udp:open(-1, _)` raised `badarg`, which crashed every `inet_res:resolve`
 /// / `lookup` query (the resolver could never open its query socket).
-/// OTP source: `lib/kernel/src/inet_res.erl:1141-1147`.
+/// OTP source: `inet_res:resolve/1`.
 fn parse_bind_port(t: &Term) -> Result<u16, Exception> {
     match t.view() {
         ReprView::Int(-1) => Ok(0),
@@ -802,8 +800,8 @@ fn parse_bool(term: &Term) -> Result<bool, Exception> {
 /// with `einval` (which the public API surfaces as `badarg` on open and as
 /// `{error, einval}` on setopts).
 ///
-/// OTP's `prim_inet:enc_opt_val` accepts any integer `N` in `[-32768, 32767]`
-/// (`erts/preloaded/src/prim_inet.erl:2403`). At open time the count starts at
+/// OTP's `prim_inet:enc_opt_val` accepts any integer `N` in `[-32768, 32767]`.
+/// At open time the count starts at
 /// zero, so non-positive `N` produces a passive socket and positive `N`
 /// produces `Multi(N)`. Live `setopts` calls use the shared delta transition in
 /// [`crate::tcp::transition_active_mode`].
@@ -1380,7 +1378,7 @@ pub fn bif_udp_send_3(
 /// This mirrors OTP's `gen_udp:send/4`, which resolves `Host` with
 /// `Mod:getaddr/1` and `Port` with `Mod:getserv/1` before the driver call.
 ///
-/// OTP: `lib/kernel/src/gen_udp.erl:497-510`
+/// OTP: `gen_udp:send/4`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 4, cost = 15)]
 pub fn bif_udp_send_4(
     socket_term: Term,
@@ -1957,8 +1955,7 @@ fn udp_recv_tuple(
 /// `udp_controlling_process/2` rejects a transfer by a non-owner with
 /// `{error, not_owner}`, mirroring the TCP path.
 ///
-/// OTP: `lib/kernel/src/gen_udp.erl:controlling_process/2` ->
-/// `lib/kernel/src/inet.erl:4623` (`udp_controlling_process/2`)
+/// OTP: `gen_udp:controlling_process/2` -> `inet:udp_controlling_process/2`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
@@ -1999,12 +1996,12 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
 /// Does `msg` belong to the active-mode message stream of UDP `socket`?
 ///
 /// This is the UDP counterpart to `tcp::is_sync_input_message`. It identifies
-/// the mailbox terms `udp_sync_input/2` (OTP `lib/kernel/src/inet.erl:4666`)
-/// forwards when `gen_udp:controlling_process/2` transfers ownership. The
-/// interpreter drives the actual sweep via `ProcessBifCtx::flush_mailbox_matching`
-/// using this predicate.
+/// the mailbox terms `inet:udp_sync_input/2` forwards when
+/// `gen_udp:controlling_process/2` transfers ownership. The interpreter drives
+/// the actual sweep via `ProcessBifCtx::flush_mailbox_matching` using this
+/// predicate.
 ///
-/// Forwarded shapes (OTP `inet.erl:4668-4676`):
+/// Forwarded shapes (OTP `inet:udp_sync_input/2`):
 /// - `{udp, S, _IP, _Port, _Data}`
 /// - `{udp_closed, S}`
 /// - `{S, {data, _Data}}`
@@ -2014,7 +2011,7 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
 /// `{sctp, S, _, _, _}` is also in OTP's clause list but DREAM does not
 /// implement SCTP, so it is omitted.
 ///
-/// OTP: `lib/kernel/src/inet.erl:4666` (`udp_sync_input/2`).
+/// OTP: `inet:udp_sync_input/2`.
 pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
     let ReprView::Tuple(elems) = msg.view() else {
         return false;
@@ -2155,15 +2152,14 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
 /// `gen_udp:send(Socket, Host, Port, AncData, Data) -> ok | {error, Reason}`
 ///
 /// Send a datagram to `Host:Port` with ancillary data. OTP equates
-/// `send(S, Host, Port, [], Packet)` with `send/4` (`gen_udp.erl:497-510`).
-/// On Linux and Android, `AncData` accepts `{tos, Byte}`, `{ttl, Byte}`, and
+/// `send(S, Host, Port, [], Packet)` with `send/4`. On Linux and Android, `AncData` accepts `{tos, Byte}`, `{ttl, Byte}`, and
 /// `{tclass, Byte}`. The applicable IPv4 or IPv6 values are passed to
 /// `sendmsg(2)` for this datagram without changing the socket defaults. Other
 /// targets reject non-empty ancillary data with `{error, einval}`. A non-list
 /// `AncData` is a `badarg` (OTP's `is_list(AncData)` guard fails the clause);
 /// malformed items return `{error, einval}` from the inet-driver boundary.
 ///
-/// OTP: `lib/kernel/src/gen_udp.erl:485-512`.
+/// OTP: `gen_udp:send/4,5`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 5, cost = 15)]
 pub fn bif_udp_send_5(
     socket_term: Term,
@@ -2746,13 +2742,13 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<NativeOutcome, Exception> {
 ///
 /// Resolve `Hostname` for `Family` (`inet` or `inet6`).
 ///
-/// OTP's `gethostbyname/2` is a thin shim over `gethostbyname_tm/3`
-/// (`inet.erl:2573`), so a bad family (`any`, `local`, a non-atom, ...)
-/// answers `{error,einval}` rather than raising -- resolution reaches
-/// `gethostbyname_string/2` with a `Type` that matches no clause and falls
-/// through to `{error,einval}`. Probed against OTP 29.0.1:
-/// `inet:gethostbyname("127.0.0.1", any) => {error,einval}` and likewise for
-/// `frobnicate`, `123`, `{a,b}`. Mirror the `_tm` variant exactly.
+/// OTP's `gethostbyname/2` is a thin shim over `gethostbyname_tm/3`, so a
+/// bad family (`any`, `local`, a non-atom, ...) answers `{error,einval}`
+/// rather than raising; resolution reaches `gethostbyname_string/2` with a
+/// `Type` that matches no clause and falls through to `{error,einval}`.
+/// Probed against OTP 29.0.1: `inet:gethostbyname("127.0.0.1", any) =>
+/// {error,einval}` and likewise for `frobnicate`, `123`, `{a,b}`. Mirror the
+/// `_tm` variant exactly.
 ///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
@@ -2778,14 +2774,14 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<NativeOutcome
 
 /// `inet:gethostbyname_tm(Name, Type, Timer) -> {ok, hostent()} | {error, posix()}`
 ///
-/// The timer-bearing internal entry point (`inet.erl:2589`), *exported* from
-/// `inet` (`inet.erl:294`). `inet:getaddrs_tm/3` bottoms out here, so a
-/// `gen_tcp`/`ssh` connect to a literal IP string reaches it. Without this
-/// intercept it crashes `{could_not_start_server,inet_gethost_native}` for every
-/// argument once `lookup` is `[native]` (DREAM ships no native resolver port).
+/// The timer-bearing internal entry point, *exported* from `inet`.
+/// `inet:getaddrs_tm/3` bottoms out here, so a `gen_tcp`/`ssh` connect to a
+/// literal IP string reaches it. Without this intercept it crashes
+/// `{could_not_start_server,inet_gethost_native}` for every argument once
+/// `lookup` is `[native]` (DREAM ships no native resolver port).
 ///
 /// Unlike the exported `gethostbyname/2`, the `_tm` path answers a bad family
-/// (`any`, `local`, ...) with `{error,einval}` rather than raising -- the
+/// (`any`, `local`, ...) with `{error,einval}` rather than raising; the
 /// resolution reaches `gethostbyname_string/2` with a `Type` that matches no
 /// clause and falls through to `{error,einval}` (probed against OTP 29.0.1:
 /// `inet:gethostbyname_tm("127.0.0.1", any, infinity) => {error,einval}`). The
@@ -2817,23 +2813,22 @@ pub fn bif_gethostbyname_tm_3(
 
 /// `inet:gethostbyname(Name, Family, Timeout) -> {ok, hostent()} | {error, posix()}`
 ///
-/// The *exported* arity-3 form (`inet.erl:2582`). It is a thin wrapper that
-/// starts a timer and tail-calls the internal `gethostbyname_tm/3`
-/// (`inet.erl:2583`), so it behaves identically to that function -- including a
-/// bad family (`any`, a non-`inet`/`inet6` atom, a non-atom) answering
-/// `{error,einval}` rather than raising (probed against OTP 29.0.1:
-/// `inet:gethostbyname("127.0.0.1", any, infinity) => {error,einval}`).
+/// The *exported* arity-3 form. It is a thin wrapper that starts a timer and
+/// tail-calls the internal `gethostbyname_tm/3`, so it behaves identically to
+/// that function, including a bad family (`any`, a non-`inet`/`inet6` atom, a
+/// non-atom) answering `{error,einval}` rather than raising (probed against OTP
+/// 29.0.1: `inet:gethostbyname("127.0.0.1", any, infinity) => {error,einval}`).
 ///
-/// This is the entry point `net_adm:names/0`, `erl_epmd:getepmdbyname/2`
-/// (`erl_epmd.erl:152`), and any caller that resolves a host with an explicit
-/// timeout reach via a cross-module `call_ext`. Intercepting the public arity-3
-/// BIF directly is required because `gethostbyname/3`'s *local* call to
-/// `gethostbyname_tm/3` does NOT hit the BIF dispatch (only cross-module
-/// `call_ext` does), so the `gethostbyname_tm/3` intercept alone does not cover
-/// it -- the local call runs the real bytecode and crashes
+/// This is the entry point `net_adm:names/0`, `erl_epmd:getepmdbyname/2`, and
+/// any caller that resolves a host with an explicit timeout reach via a
+/// cross-module `call_ext`. Intercepting the public arity-3 BIF directly is
+/// required because `gethostbyname/3`'s *local* call to `gethostbyname_tm/3`
+/// does NOT hit the BIF dispatch (only cross-module `call_ext` does), so the
+/// `gethostbyname_tm/3` intercept alone does not cover it. The local call runs
+/// the real bytecode and crashes
 /// `{could_not_start_server,inet_gethost_native}` under the default `[native]`
 /// lookup. The `Timeout` is dropped (literal/loopback are synchronous, the name
-/// path traps -- the same stance the `_tm` variants take).
+/// path traps, the same stance the `_tm` variants take).
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 3, cost = 30)]
 pub fn bif_gethostbyname_3(
     hostname: Term,
@@ -2861,7 +2856,7 @@ pub fn bif_gethostbyname_3(
 
 /// `inet:ip(Ip | Name) -> {ok, ip_address()} | {error, posix()}`
 ///
-/// OTP (`lib/kernel/src/inet.erl:2722`):
+/// OTP (`inet:ip/1`):
 ///
 /// ```erlang
 /// ip({A,B,C,D}) when ?ip(A,B,C,D) -> {ok, {A,B,C,D}};
@@ -3005,7 +3000,7 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome
 /// OTP `hostent` shape (from `lib/kernel/include/inet.hrl`):
 /// `{hostent, Name, Aliases, AddrType, AddrLen, AddrList}`
 /// - `Name`: the original hostname as a `string()` (char list), matching
-///   OTP's `make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`).
+///   OTP's `inet:make_hostent/4`.
 /// - `Aliases`: empty list at this level (OS `getaddrinfo` does not return aliases).
 /// - `AddrType`: `inet` or `inet6`.
 /// - `AddrLen`: 4 for IPv4, 16 for IPv6.
@@ -3188,7 +3183,7 @@ mod tests {
     /// used by `inet_res:udp_connect_fam/4` for every resolver query socket.
     /// DREAM must accept it (mapping to an ephemeral bind), not raise `badarg`.
     /// Before the `parse_bind_port` fix this crashed every `inet_res:resolve`.
-    /// OTP source: `lib/kernel/src/inet_res.erl:1141-1147`.
+    /// OTP source: `inet_res:resolve/1`.
     #[test]
     fn udp_open_bind_sentinel_minus_one_returns_socket() {
         let rt = rt();

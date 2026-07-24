@@ -1,4 +1,4 @@
-//! Native host for the modern `socket` API through `prim_socket` (ADR 0025).
+//! Native host for the modern `socket` API through `prim_socket`.
 //!
 //! OTP's `socket.erl` delegates to `prim_socket.erl` and its `esock` NIF.
 //! DREAM does not implement the C NIF ABI; this module hosts the supported
@@ -9,11 +9,11 @@
 //! `socket.erl` calls the `prim_socket` public functions (`prim_socket:open/4`,
 //! `bind/2`, `connect/3`, `accept/2`, `send/4`, `recv/4`, ...) **cross-module**
 //! (`call_ext`), which DREAM's merged BIF table dispatches. The
-//! public functions then locally call `nif_*` -- and a *local* call bypasses BIF
+//! public functions then locally call `nif_*`, and a *local* call bypasses BIF
 //! dispatch. Intercepting the public functions is therefore what fires and
 //! lets DREAM skip `prim_socket.erl`'s
 //! `persistent_term`-backed encode tables (`enc_protocol`, `enc_sockopt`,
-//! `enc_sockaddr`) entirely -- we parse the raw Erlang arguments directly.
+//! `enc_sockaddr`) entirely: we parse the raw Erlang arguments directly.
 //!
 //! ## Async stance (resilience: no `block_on` on a scheduler thread)
 //!
@@ -46,8 +46,7 @@
 //!
 //! This is a partial host. Closed-handle metadata, most socket options,
 //! message-vector and ancillary I/O, local/raw/SCTP sockets, and several
-//! cancellation paths still differ from standard OTP. The crate scope document
-//! tracks the precise boundary.
+//! cancellation paths still differ from standard OTP.
 //!
 //! ## Socket handle
 //!
@@ -56,9 +55,6 @@
 //! `Resource` like the `gen_tcp` path uses). `open`/`accept` mint a fresh
 //! node-local reference (same global counter as `erlang:make_ref/0`) and key the
 //! current VM's socket registry on the reference's id words.
-//!
-//! OTP sources: `lib/kernel/src/socket.erl`,
-//! `erts/preloaded/src/prim_socket.erl`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

@@ -397,7 +397,7 @@ impl ListenerState {
 /// [`AcceptedStream`] tagged by address family; the peer address is discarded
 /// (a connected socket recovers it via `getpeername` in [`SocketState::new`]).
 ///
-/// OTP: `gen_tcp:accept/1,2` -- `lib/kernel/src/gen_tcp.erl:accept/1,2`.
+/// OTP: `gen_tcp:accept/1,2`.
 pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std::io::Error> {
     // Briefly lock to clone the Arc; drop the guard before any await.
     let kind: Option<ListenerKind> = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -416,7 +416,7 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
 /// Takes the `Arc<TcpListener>` out of the cell; when the last `Arc` clone
 /// releases, the OS listening fd is closed. This is synchronous (no `.await`).
 ///
-/// OTP: `gen_tcp:close/1` -- `lib/kernel/src/gen_tcp.erl:close/1`.
+/// OTP: `gen_tcp:close/1`.
 pub fn listener_close(cell: &ListenerCell) {
     let _ = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
@@ -727,12 +727,12 @@ impl SocketStats {
 
 /// Packet-framing mode for the `packet` inet option.
 ///
-/// `getopts` round-trips every value faithfully. On the passive `recv` path,
+/// `getopts` round-trips every stored value. On the passive `recv` path,
 /// DREAM applies framing on both passive receive and active delivery. Supported
 /// modes include line, length-prefixed, HTTP, Sun RPC, TPKT, ASN.1, CDR, and
 /// FastCGI. `raw`/`0` is unframed.
 ///
-/// OTP: `prim_inet:type_opt_1(packet)` enum (`prim_inet.erl:1746`). DREAM stores
+/// OTP: `prim_inet:type_opt_1(packet)` enum. DREAM stores
 /// the named atom (`raw`, `line`, `http`, ...) or the integer length-prefix
 /// width (`0`/`1`/`2`/`4`) verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1422,42 +1422,41 @@ struct DrainOutcome {
 
 /// Frame the socket's buffered stream (any `recv_buf` remainder plus
 /// `new_bytes`) under its *current* packet / mode options, pushing one
-/// [`SocketMessage`] per complete frame -- but only up to the current
-/// active-mode framing budget ([`SocketInner::active_budget`]). Any bytes past
+/// [`SocketMessage`] per complete frame, but only up to the current
+/// active-mode framing budgets ([`SocketInner::active_budget`]). Any bytes past
 /// the budget stay RAW in `recv_buf` for a later re-frame under whatever options
 /// are then current.
 ///
 /// The framing mirrors the passive `recv` path exactly:
 ///
 /// - **raw** (`{packet, 0 | raw}`): the buffered bytes pass through as a single
-///   `Data(bytes)` -- byte-identical to a raw passive `recv(S, 0)`. Routes
+///   `Data(bytes)`, byte-identical to a raw passive `recv(S, 0)`. Routes
 ///   through `recv_buf` so a remainder held raw by a *prior* framing mode (e.g.
 ///   ssh's `{packet, line}` version exchange) is flushed on the switch to raw.
 /// - **length / line** (`1`/`2`/`4`/`line`/`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`):
 ///   accumulate into the shared `recv_buf` and emit each complete frame as a
-///   binary `Framed { payload: <<bin>> }` (list mode: `FramedList(bytes)`) --
+///   binary `Framed { payload: <<bin>> }` (list mode: `FramedList(bytes)`).
 ///   `message_term` wraps it as `{tcp, S, Frame}`, the same payload a passive
 ///   `recv` returns.
 /// - **http / http_bin**: tokenise lines out of `recv_buf`, parse each against
 ///   the shared `http_state`, and emit the PARSED structure as
-///   `FramedHttp { parsed, binary }` -- the `{http_request,...}` tuple is built
+///   `FramedHttp { parsed, binary }`. The `{http_request,...}` tuple is built
 ///   at delivery in `message_term` (owner `Region` installed) so the `http`-mode
 ///   charlist string fields do not leak off-slot, and delivered as
-///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`, `inet_drv.c:2925`).
+///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`).
 ///
 /// # Budget gating (OTP parity)
 ///
 /// OTP's inet driver frames lazily: `{active, once}` delivers exactly one packet
 /// then holds the rest RAW; a later `setopts` re-frames the remainder under the
-/// then-current options (`tcp_deliver`, `inet_drv.c`). This reader frames
-/// eagerly on read, so it must stop at the budget to avoid pre-framing bytes
-/// that a subsequent option change should have re-framed -- the ssh handshake
-/// depends on it (see [`SocketInner::active_budget`]). A budget of `0` (passive
-/// / exhausted) buffers `new_bytes` raw and delivers nothing.
+/// then-current options. This reader frames eagerly on read, so it must stop at
+/// the budget to avoid pre-framing bytes that a subsequent option change should
+/// have re-framed. The ssh handshake depends on it (see
+/// [`SocketInner::active_budget`]). A budget of `0` (passive / exhausted)
+/// buffers `new_bytes` raw and delivers nothing.
 ///
 /// OTP: `tcp_deliver` frames each complete packet out of the driver's
-/// accumulation buffer in active mode exactly as the passive path does
-/// (`erts/emulator/drivers/common/inet_drv.c`).
+/// accumulation buffer in active mode exactly as the passive path does.
 fn drain_active_frames(
     inner: &SocketInner,
     new_bytes: &[u8],
@@ -1779,7 +1778,7 @@ pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
 /// Locks only the write half, so a concurrent `socket_recv` (which locks the
 /// read half) is not blocked.
 ///
-/// OTP: `gen_tcp:send/2` -- `lib/kernel/src/gen_tcp.erl:send/2`.
+/// OTP: `gen_tcp:send/2`.
 pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::io::Error> {
     use tokio::io::AsyncWriteExt;
     let mut wh = inner.write_half.lock().await;
@@ -1812,7 +1811,7 @@ pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::
 /// Locks only the read half, so a concurrent `socket_send` is not blocked.
 /// Only called in passive mode (no active-mode reader task running).
 ///
-/// OTP: `gen_tcp:recv/2,3` -- `lib/kernel/src/gen_tcp.erl:recv/2`.
+/// OTP: `gen_tcp:recv/2,3`.
 pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
     let mut rh = inner.read_half.lock().await;
@@ -1951,8 +1950,8 @@ impl FrameMode {
 /// tokeniser (which always uses `\n`). The HTTP parser strips the trailing
 /// CRLF itself.
 ///
-/// OTP: `TCP_PB_LINE_LF` in `packet_parser.c` -- delimiter included in the
-/// returned frame. `INET_LOPT_LINE_DELIM` (`inet_drv.c`) controls the byte.
+/// OTP: the `TCP_PB_LINE_LF` framing mode includes the delimiter in the
+/// returned frame. `INET_LOPT_LINE_DELIM` controls the delimiter byte.
 fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
     let pos = buf.iter().position(|&b| b == delim)?;
     // Include the delimiter, matching OTP's TCP_PB_LINE.
@@ -1964,12 +1963,12 @@ fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
 /// and more bytes must be read from the socket.
 ///
 /// `delim` is the line-split byte used by `FrameMode::Line` (from
-/// `SoftOpts::line_delimiter`). `FrameMode::Http` always uses `\n` -- the
+/// `SoftOpts::line_delimiter`). `FrameMode::Http` always uses `\n`: the
 /// HTTP parser expects LF-terminated lines regardless of any `{line_delimiter,
 /// C}` setopts.
 /// Passive-recv fast path: if a complete frame is already buffered in
-/// `recv_buf` from a prior read, extract and return its bytes synchronously --
-/// no socket read, no `NativeOutcome::Trap`, no tokio task spawn (the ~35-64 us
+/// `recv_buf` from a prior read, extract and return its bytes synchronously,
+/// with no socket read, no `NativeOutcome::Trap`, no tokio task spawn (the
 /// per-op trap/scheduler round-trip). `None` means "trap as usual" (the buffer
 /// has no complete frame yet, or the fast path must not run).
 ///
@@ -1984,14 +1983,14 @@ fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
 ///
 /// `Http` is excluded: its payload is a parsed `{http_request,...}` tuple built
 /// on the trap's http path from a parsed line, not raw frame bytes. Raw
-/// (`{packet, 0}`, `mode == None`) is not a caller here -- it has no frame
+/// (`{packet, 0}`, `mode == None`) is not a caller here; it has no frame
 /// boundary to pre-extract; the caller only consults this for a framed mode.
 ///
 /// Because the caller builds the payload term from these bytes IN the BIF body
 /// (on-slot, arena installed), the resulting cons cells (list mode) land in the
-/// process young region and are GC-reclaimable -- unlike the trap path, whose
-/// off-slot build + `copy_into(off_heap)` leaks (docs/perf/runs/socket-bulk-
-/// levers-2026-07-10.md). So the fast path is also leak-free for buffered frames.
+/// process young region and are GC-reclaimable, unlike the trap path, whose
+/// off-slot build + `copy_into(off_heap)` leaks. So the fast path is also
+/// leak-free for buffered frames.
 pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Option<Vec<u8>> {
     use std::sync::atomic::Ordering;
     if matches!(mode, FrameMode::Http { .. }) {
@@ -2163,8 +2162,8 @@ fn be32(buf: &[u8], off: usize) -> u32 {
 
 /// Split off a complete frame of `total` bytes from the front of `buf`, or
 /// `None` if fewer than `total` bytes are buffered. The whole frame (header
-/// included) is returned -- the "return as is" default of OTP's
-/// `packet_get_body` (`packet_parser.h:161`).
+/// included) is returned, matching OTP's `packet_get_body` "return as is"
+/// default.
 fn take_total(buf: &mut Vec<u8>, total: usize) -> Option<Vec<u8>> {
     if buf.len() < total {
         return None;
@@ -2174,7 +2173,7 @@ fn take_total(buf: &mut Vec<u8>, total: usize) -> Option<Vec<u8>> {
 
 /// `{packet, sunrm}` (`TCP_PB_RM`): 4-byte big-endian header, top bit a
 /// last-fragment marker, low 31 bits the record length. Frame = 4-byte header +
-/// `plen` payload bytes, returned whole. OTP `packet_parser.c:286`.
+/// `plen` payload bytes, returned whole.
 fn try_extract_sunrm(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     const HLEN: usize = 4;
     if buf.len() < HLEN {
@@ -2186,8 +2185,8 @@ fn try_extract_sunrm(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// `{packet, tpkt}` (`TCP_PB_TPKT`): header `03 00 LenHi LenLo`; `Len` (bytes
 /// 2..4, big-endian) is the total length *including* the 4-byte header. OTP
-/// rejects a header whose version byte is not `3` (`packet_parser.c:451`); on a
-/// bad version we return `None` (await more bytes) rather than erroring -- the
+/// rejects a header whose version byte is not `3`; on a
+/// bad version we return `None` (await more bytes) rather than erroring. The
 /// caller's EOF/short-read path surfaces `{error, closed}`, and a malformed
 /// stream never yields a frame.
 fn try_extract_tpkt(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
@@ -2209,7 +2208,7 @@ fn try_extract_tpkt(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// `{packet, asn1}` (`TCP_PB_ASN1`): BER/DER TLV. Decode the tag (short, or long
 /// `0x1f` form with continuation bytes) and the definite-length encoding (short
 /// form `0x00..0x7f`, or long form `0x8N` with N length bytes). Returns the
-/// whole TLV (tag + length + content). OTP `packet_parser.c:324`.
+/// whole TLV (tag + length + content).
 fn try_extract_asn1(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     // Need at least a tag byte and a length byte.
     if buf.len() < 2 {
@@ -2265,8 +2264,7 @@ fn try_extract_asn1(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// `{packet, cdr}` (`TCP_PB_CDR`): 12-byte GIOP header. `message_size` (bytes
 /// 8..12) is read in big- or little-endian per flags bit 0 (byte 6). The whole
-/// message (12-byte header + `message_size` body) is returned. OTP
-/// `packet_parser.c:365`.
+/// message (12-byte header + `message_size` body) is returned.
 fn try_extract_cdr(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     const HLEN: usize = 12;
     if buf.len() < HLEN {
@@ -2289,8 +2287,8 @@ fn try_extract_cdr(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// `{packet, fcgi}` (`TCP_PB_FCGI`): 8-byte record header. The total record is
 /// header + `contentLength` (bytes 4..6, big-endian) + `paddingLength` (byte 6),
 /// but the delivered frame STRIPS the trailing padding (OTP's `packet_get_body`
-/// subtracts `paddingLength`, `packet_parser.h:158`): the frame returned is the
-/// 8-byte header + `contentLength` content bytes. OTP `packet_parser.c:379`.
+/// subtracts `paddingLength`): the frame returned is the
+/// 8-byte header + `contentLength` content bytes.
 fn try_extract_fcgi(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     const HLEN: usize = 8;
     if buf.len() < HLEN {
@@ -2533,7 +2531,7 @@ pub(crate) async fn socket_recv_http(
 /// the drop of the last `SocketInner` clone, which happens immediately after
 /// `gen_tcp:close/1` removes the resource table entry.
 ///
-/// OTP: `gen_tcp:close/1` -- `lib/kernel/src/gen_tcp.erl:close/1`.
+/// OTP: `gen_tcp:close/1`.
 pub fn socket_close(inner: &SocketInner) {
     // Signal the active-mode reader to stop. If no reader is running, the
     // notification is latched and harmlessly consumed on the next (never-)
@@ -2603,13 +2601,12 @@ pub fn socket_set_sndbuf(fd: impl AsFd, size: usize) {
 
 /// Apply `SO_REUSEADDR` to the underlying socket.
 ///
-/// OTP: `prim_inet:setopts` option `reuseaddr` -> `?INET_OPT_REUSEADDR`
-/// (`prim_inet.erl:1542`), which the driver maps to `SOL_SOCKET / SO_REUSEADDR`
-/// (`inet_drv.c` `INET_OPT_REUSEADDR`). ranch / cowboy / Thousand Island all
-/// pass `{reuseaddr, true}` in their listen option lists.
+/// OTP: `prim_inet:setopts` option `reuseaddr` maps to `?INET_OPT_REUSEADDR`,
+/// which the driver maps to `SOL_SOCKET / SO_REUSEADDR`. ranch / cowboy /
+/// Thousand Island all pass `{reuseaddr, true}` in their listen option lists.
 ///
 /// On an already-bound/connected fd `SO_REUSEADDR` no longer affects the bind,
-/// but the syscall still succeeds and `getsockopt` round-trips the value -- which
+/// but the syscall still succeeds and `getsockopt` round-trips the value, which
 /// matches OTP, where `setopts` on a live socket likewise just stores the flag.
 pub fn socket_set_reuseaddr(fd: impl AsFd, val: bool) {
     let _ = socket2::SockRef::from(&fd).set_reuse_address(val);
@@ -2617,9 +2614,9 @@ pub fn socket_set_reuseaddr(fd: impl AsFd, val: bool) {
 
 /// Apply `IP_TOS` (IPv4 type-of-service / DSCP) to the underlying socket.
 ///
-/// OTP: `prim_inet:setopts` option `tos` -> `?INET_OPT_TOS`
-/// (`prim_inet.erl:1553`), type `int` (`prim_inet.erl:1722`), which the driver
-/// maps to `IPPROTO_IP / IP_TOS`. ranch / cowboy transports pass `{tos, _}`.
+/// OTP: `prim_inet:setopts` option `tos` (`?INET_OPT_TOS`, type `int`),
+/// which the driver maps to `IPPROTO_IP / IP_TOS`. ranch / cowboy transports
+/// pass `{tos, _}`.
 pub fn socket_set_tos(fd: impl AsFd, tos: u32) {
     // Linux may reset SO_PRIORITY while changing IP_TOS. OTP's inet driver
     // explicitly snapshots and restores priority around this call
@@ -2659,10 +2656,9 @@ pub fn socket_set_priority(_fd: impl AsFd, _priority: i32) -> std::io::Result<()
 /// Apply `SO_LINGER` to the underlying socket.
 ///
 /// OTP: `prim_inet:setopts` option `linger` has type `{bool,int}`
-/// (`prim_inet.erl:1717`) -> `?INET_OPT_LINGER` (`prim_inet.erl:1548`), which the
-/// driver maps to `SOL_SOCKET / SO_LINGER`. `onoff` is the boolean; `seconds` is
-/// the linger time. ranch lists `{linger, {boolean(), N}}` among its accepted
-/// transport options.
+/// (`?INET_OPT_LINGER`), which the driver maps to `SOL_SOCKET / SO_LINGER`.
+/// `onoff` is the boolean; `seconds` is the linger time. ranch lists
+/// `{linger, {boolean(), N}}` among its accepted transport options.
 pub fn socket_set_linger(fd: impl AsFd, onoff: bool, seconds: u32) {
     let dur = if onoff {
         Some(std::time::Duration::from_secs(seconds as u64))
@@ -2702,15 +2698,15 @@ pub fn socket_set_broadcast(fd: impl AsFd, val: bool) {
 
 /// Apply `SO_REUSEPORT` to the underlying socket.
 ///
-/// OTP: `prim_inet:setopts` option `reuseport` -> `SOL_SOCKET / SO_REUSEPORT`
-/// (`prim_inet.erl:1712`, `inet_drv.c INET_OPT_REUSEPORT`). Ranch, cowboy, and
-/// Thousand Island pass `{reuseport, true}` to open SO_REUSEPORT acceptor pools.
+/// OTP: `prim_inet:setopts` option `reuseport` maps to `SOL_SOCKET /
+/// SO_REUSEPORT`. Ranch, cowboy, and Thousand Island pass `{reuseport, true}`
+/// to open SO_REUSEPORT acceptor pools.
 ///
-/// On an already-bound/connected fd this no longer affects the current bind, but
-/// the syscall still succeeds and `getsockopt` round-trips the value -- matching
-/// OTP, where `setopts` on a live socket likewise just stores the flag. The
-/// before-bind write that actually enables port sharing happens in the open path
-/// (`reuseport_bound_tcp_listener` / `reuseport_bound_udp_socket`).
+/// On an already-bound/connected fd this no longer affects the current bind,
+/// but the syscall still succeeds and `getsockopt` round-trips the value,
+/// matching OTP, where `setopts` on a live socket likewise just stores the
+/// flag. The before-bind write that actually enables port sharing happens in
+/// the open path (`reuseport_bound_tcp_listener` / `reuseport_bound_udp_socket`).
 ///
 /// Platforms without `SO_REUSEPORT` (Solaris/illumos/cygwin, non-Unix) have no
 /// `socket2` setter; the call is a no-op there, matching the getopts side that

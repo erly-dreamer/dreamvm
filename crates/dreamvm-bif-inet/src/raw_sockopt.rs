@@ -12,8 +12,9 @@
 //! crate's other necessary-FFI seams are isolated independently in
 //! `getifaddrs.rs` and `net_nif.rs`; all remaining modules are safe Rust.
 //!
-//! OTP citation: `erts/preloaded/src/prim_inet.erl` enc_opt for `raw` ->
-//! `inet_drv.c INET_REQ_SETOPTS` -> `inet_set_opts` -> `setsockopt(2)`.
+//! OTP exposes `{raw, Proto, OptNum, ValBin}` as a pass-through to the kernel
+//! `setsockopt(2)` / `getsockopt(2)` syscalls, implemented in OTP's inet
+//! driver as `INET_REQ_SETOPTS`.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -34,7 +35,7 @@ use std::os::unix::io::AsRawFd;
 /// is valid for the duration of the call (stack-local slice borrow). The fd is
 /// borrowed from `AsFd`, so it is valid and open for the call duration. The
 /// only invariant callers must uphold is that `val` contains a well-formed
-/// value for the given `(level, optname)` pair -- an incorrect value is a
+/// value for the given `(level, optname)` pair. An incorrect value is a
 /// caller bug but not memory-unsafe (the kernel validates the payload and
 /// returns `EINVAL`). DREAM passes the bytes directly from the Erlang binary
 /// term without interpretation, matching OTP's pass-through semantics.

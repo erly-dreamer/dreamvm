@@ -1,12 +1,11 @@
-//! `inet:getifaddrs/0` -- native host interface enumeration.
+//! `inet:getifaddrs/0`: native host interface enumeration.
 //!
 //! DREAM creates classic sockets as `Resource` handles, not ports, so OTP's
-//! `prim_inet:getifaddrs(Socket)` -- which guards `is_port(Socket)` at
-//! `erts/preloaded/src/prim_inet.erl:1108` -- raises a `function_clause` on a
-//! DREAM socket. The default `inet` backend (`inet:getifaddrs/0` ->
-//! `do_getifaddrs(inet, [])` -> `prim_inet:getifaddrs(S)`,
-//! `lib/kernel/src/inet.erl:1675`) cannot operate on that representation.
-//! DREAM therefore shadows `inet:getifaddrs/0` with a native walk over the host's `getifaddrs(3)`
+//! `prim_inet:getifaddrs(Socket)`, which guards `is_port(Socket)`, raises a
+//! `function_clause` on a DREAM socket. The default `inet` backend
+//! (`inet:getifaddrs/0` -> `do_getifaddrs(inet, [])` -> `prim_inet:getifaddrs(S)`)
+//! cannot operate on that representation. DREAM therefore shadows
+//! `inet:getifaddrs/0` with a native walk over the host's `getifaddrs(3)`
 //! linked list, producing the identical `{ok, [{Ifname, Ifopts}]}` shape.
 //!
 //! ## Result shape (matches `prim_inet:comp_ifaddrs/1`)
@@ -14,25 +13,22 @@
 //! Per interface, in first-appearance order: `{flags, [Flag]}` once, then for
 //! each address `{addr, _}` / `{netmask, _}` and `{broadaddr, _}` (IFF_BROADCAST)
 //! or `{dstaddr, _}` (IFF_POINTOPOINT), with every `{hwaddr, [byte]}` moved to
-//! the end of the interface's option list -- OTP's `hwaddr_last/1`
-//! (`prim_inet.erl:1170`).
+//! the end of the interface's option list (OTP's `hwaddr_last/1`).
 //!
-//! ## Flag list + ordering
+//! ## Flag list and ordering
 //!
-//! Follows OTP's `IFGET_FLAGS` (`erts/emulator/drivers/common/inet_drv.c:5451`)
-//! composed with `type_ifopt(flags)`'s `bitenumlist` decode order
-//! (`prim_inet.erl:2582`): `up` (IFF_UP), `broadcast` (IFF_BROADCAST),
+//! Follows OTP's `IFGET_FLAGS` composed with `type_ifopt(flags)`'s
+//! `bitenumlist` decode order: `up` (IFF_UP), `broadcast` (IFF_BROADCAST),
 //! `loopback` (IFF_LOOPBACK), `pointtopoint` (IFF_POINTOPOINT), `running`,
-//! `multicast` (IFF_MULTICAST). `running` is deliberately driven by IFF_UP, NOT
-//! the OS IFF_RUNNING -- `inet_drv.c:5456` emulates it as IFF_UP.
+//! `multicast` (IFF_MULTICAST). `running` is deliberately driven by IFF_UP, not
+//! the OS IFF_RUNNING; OTP's inet driver emulates it as IFF_UP.
 //!
 //! ## Unsafe surface
 //!
 //! The `getifaddrs`/`freeifaddrs` FFI pair and the `sockaddr` pointer walk. No
 //! safe Rust wrapper exposes the per-interface flag / hwaddr data (socket2 and
-//! rustix only surface typed socket options, not the interface table). See ADR
-//! 0021 (necessary-FFI: no safe wrapper, module-isolated `allow`, no
-//! benchmark). `#[allow(unsafe_code)]` scopes the exception to this module.
+//! rustix only surface typed socket options, not the interface table).
+//! `#[allow(unsafe_code)]` scopes the exception to this module.
 #![allow(unsafe_code)]
 
 use dreamvm_error::Exception;
@@ -40,7 +36,7 @@ use dreamvm_term::Term;
 
 /// `inet:getifaddrs() -> {ok, [{Ifname, Ifopts}]} | {error, posix()}`.
 ///
-/// OTP: `lib/kernel/src/inet.erl:1962`.
+/// OTP: `inet:getifaddrs/0`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getifaddrs", arity = 0, cost = 30)]
 pub fn bif_getifaddrs_0() -> Result<Term, Exception> {
     match collect_interfaces() {
@@ -190,8 +186,8 @@ fn collect_interfaces() -> Result<Vec<Iface>, i32> {
 
 /// Decode `ifa_flags` into OTP's flag atom list, in OTP's bitenumlist order.
 ///
-/// `running` mirrors `INET_IFF_RUNNING`, which `IFGET_FLAGS` derives from
-/// IFF_UP -- NOT the OS IFF_RUNNING (`inet_drv.c:5456`).
+/// `running` mirrors `INET_IFF_RUNNING`, which OTP's `IFGET_FLAGS` derives from
+/// IFF_UP, not the OS IFF_RUNNING.
 fn decode_flags(ifa_flags: libc::c_uint) -> Vec<&'static str> {
     let f = ifa_flags as i32;
     let mut out = Vec::new();

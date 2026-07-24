@@ -1,20 +1,20 @@
-//! Native `prim_net` host for the modern `net` API (ADR 0025).
+//! Native `prim_net` host for the modern `net` API.
 //!
-//! OTP's `net` module is a thin Erlang veneer (`net.erl`) over
-//! `prim_net.erl`, which calls into the `prim_net_nif.c` C NIF (part of
-//! `esock`). This module provides the standard address, hostname, interface,
-//! interface-index, and service lookups through native POSIX calls.
+//! OTP's `net` module is a thin Erlang veneer over `prim_net`, which calls
+//! into the `prim_net_nif` C NIF (part of `esock`). This module provides the
+//! standard address, hostname, interface, interface-index, and service
+//! lookups through native POSIX calls.
 //!
-//! Per ADR 0025 DREAM does **not** implement the C `erl_nif` ABI. Instead this
-//! module provides a native Rust host that drives the corresponding POSIX
-//! syscalls directly.
+//! DREAM does **not** implement the C `erl_nif` ABI. Instead this module
+//! provides a native Rust host that drives the corresponding POSIX syscalls
+//! directly.
 //!
 //! ## Why intercept the `prim_net` *public* API, not `nif_*`
 //!
 //! `net.erl` calls the `prim_net` public functions (`prim_net:getaddrinfo/2`,
 //! `gethostname/0`, `getifaddrs/1`, ...) **cross-module** (`call_ext`), which is
 //! what DREAM's merged BIF table dispatches. Those public functions then call
-//! `nif_*` **locally** -- and a local call bypasses BIF dispatch. So the public
+//! `nif_*` **locally**, and a local call bypasses BIF dispatch. So the public
 //! functions are both what actually fires AND the point where we can substitute
 //! a native body, skipping the preloaded-NIF machinery entirely. This mirrors
 //! `socket_nif.rs` (the `prim_socket` host). One post-processing wrinkle:
@@ -32,7 +32,7 @@
 //! service / hostname lookups touch only `/etc/services`, `/etc/hosts`, the
 //! kernel interface table and `uname(2)`-class data, so they run synchronously.
 //!
-//! ## Necessary FFI (ADR 0021)
+//! ## Necessary FFI
 //!
 //! No safe Rust wrapper exposes `getaddrinfo`'s full per-socktype enumeration
 //! (`tokio::net::lookup_host` collapses it to one socktype), the `getifaddrs(3)`
@@ -40,10 +40,6 @@
 //! resolution, or the `if_name*` index mapping. This module is
 //! `#[allow(unsafe_code)]`-scoped (module-isolated, audited) for that FFI, the
 //! same pattern `getifaddrs.rs` and `raw_sockopt.rs` use.
-//!
-//! OTP sources: `lib/kernel/src/net.erl`, `erts/preloaded/src/prim_net.erl`,
-//! `erts/emulator/nifs/common/prim_net_nif.c`,
-//! `erts/emulator/nifs/common/socket_util.c` (the sockaddr encoders).
 #![allow(unsafe_code)]
 
 use std::ffi::CString;

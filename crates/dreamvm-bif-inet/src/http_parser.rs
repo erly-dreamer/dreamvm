@@ -2,25 +2,24 @@
 //!
 //! On the passive `recv` path, a socket in `http`/`http_bin` mode parses ONE
 //! HTTP line per `recv` and returns a parsed structure instead of raw bytes.
-//! The parser is a faithful port of OTP's `packet_parse_http`
-//! (`erts/emulator/beam/packet_parser.c`) plus the known-method and
-//! known-header atom tables and the URI sub-parser. The Erlang-tuple shapes
-//! are produced from these structures in `tcp.rs`, matching the
-//! `http_request_inetdrv` / `http_response_inetdrv` / `http_header_inetdrv` /
-//! `http_eoh_inetdrv` / `http_error_inetdrv` builders in
-//! `erts/emulator/drivers/common/inet_drv.c`.
+//! The parser is a direct port of OTP's `packet_parse_http` plus the
+//! known-method and known-header atom tables and the URI sub-parser. The
+//! Erlang-tuple shapes are produced from these structures in `tcp.rs`,
+//! matching OTP's `http_request_inetdrv` / `http_response_inetdrv` /
+//! `http_header_inetdrv` / `http_eoh_inetdrv` / `http_error_inetdrv`
+//! builders.
 //!
 //! `http` vs `http_bin` differ only in how strings are rendered: `http`
-//! produces charlists, `http_bin` produces binaries (`http_load_string`,
-//! `inet_drv.c:2798`). The parser is mode-agnostic and hands back raw byte
-//! slices; the binary-vs-charlist choice lives at the term-build boundary.
+//! produces charlists, `http_bin` produces binaries (`http_load_string`).
+//! The parser is mode-agnostic and hands back raw byte slices; the
+//! binary-vs-charlist choice lives at the term-build boundary.
 //!
 //! ## State machine
 //!
 //! OTP keeps a per-descriptor `statep`: `0` means the next line is a
 //! start-line (request-line or status-line), `!0` means the next line is a
 //! header. End-of-headers (`http_eoh`) resets `statep` to `0` so the next
-//! `recv` parses a fresh start-line -- there is NO implicit switch to raw
+//! `recv` parses a fresh start-line; there is NO implicit switch to raw
 //! after `http_eoh`. A consumer that wants the body reads it by switching the
 //! socket to `{packet, raw}` itself (this is exactly what `httpd` / `cowboy`
 //! do). Verified against OTP 29.0.1: after `http_eoh`, a body with no CRLF
@@ -31,9 +30,8 @@
 /// position in this table (`index + 1`) is the bit14 `FieldNum` returned in
 /// `{http_header, FieldNum, Field, Reserved, Value}`.
 ///
-/// Ported verbatim from `http_hdr_strings[]` in
-/// `erts/emulator/beam/packet_parser.c:68`. Order is load-bearing: it fixes
-/// the `FieldNum` each known header reports.
+/// Ported verbatim from OTP's `http_hdr_strings[]` table. Order is
+/// significant: it fixes the `FieldNum` each known header reports.
 pub(crate) const HTTP_HDR_STRINGS: &[&str] = &[
     "Cache-Control",
     "Connection",
@@ -89,24 +87,23 @@ pub(crate) const HTTP_HDR_STRINGS: &[&str] = &[
     "Proxy-Connection",
 ];
 
-/// Known HTTP methods, ported verbatim from `http_meth_strings[]` in
-/// `erts/emulator/beam/packet_parser.c:125`. A method matched here is rendered
-/// as an atom (e.g. `'GET'`); an unmatched method is rendered as a string.
+/// Known HTTP methods, ported verbatim from OTP's `http_meth_strings[]`
+/// table. A method matched here is rendered as an atom (e.g. `'GET'`); an
+/// unmatched method is rendered as a string.
 pub(crate) const HTTP_METH_STRINGS: &[&str] =
     &["OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE"];
 
-/// Maximum header-name length OTP normalises in place (`HTTP_MAX_NAME_LEN`,
-/// `packet_parser.c:63`). A name longer than this is not case-normalised and
-/// is never matched against the known-header table (returned as the original
-/// bytes with `FieldNum = 0`).
+/// Maximum header-name length OTP normalises in place (`HTTP_MAX_NAME_LEN`).
+/// A name longer than this is not case-normalised and is never matched against
+/// the known-header table (returned as the original bytes with `FieldNum = 0`).
 const HTTP_MAX_NAME_LEN: usize = 50;
 
 /// Look up a header field name (case-insensitively, OTP-canonicalised) in the
 /// known-header table, returning its 1-based `FieldNum` and the canonical atom
 /// name. OTP's hash is just an accelerator over a case-canonical compare; the
 /// canonicalisation is "first letter and each letter after `-` uppercase, all
-/// others lowercase" (`packet_parser.c:817`). We canonicalise both sides and
-/// compare, which is observationally identical.
+/// others lowercase". We canonicalise both sides and compare, which is
+/// observationally identical.
 fn lookup_header(canonical: &str) -> Option<(usize, &'static str)> {
     HTTP_HDR_STRINGS
         .iter()
@@ -123,10 +120,9 @@ fn lookup_method(meth: &[u8]) -> Option<&'static str> {
         .copied()
 }
 
-/// `tspecial` test -- the HTTP token-separator set. A method or header name
-/// runs until the first tspecial. Ported from OTP's `tspecial[]` init in
-/// `init_tspecial` (`packet_parser.c`): SP, HT, and the RFC2616 separators
-/// `()<>@,;:\\"/[]?={}`.
+/// `tspecial` test: the HTTP token-separator set. A method or header name
+/// runs until the first tspecial. Ported from OTP's `tspecial[]` table:
+/// SP, HT, and the RFC2616 separators `()<>@,;:\\"/[]?={}`.
 fn is_tspecial(c: u8) -> bool {
     matches!(
         c,
@@ -180,8 +176,7 @@ pub(crate) enum HttpState {
 ///
 /// `line` is the raw line *including* its terminating `\n` (and optional
 /// preceding `\r`); the trailing CRLF (or lone NL) is stripped internally
-/// before parsing, matching OTP `packet_parse_http`'s
-/// "remove trailing CRNL" step (`packet_parser.c:670`).
+/// before parsing, matching OTP's "remove trailing CRNL" step.
 pub(crate) fn parse_line(line: &[u8], state: HttpState) -> (HttpParsed, HttpState) {
     let n = strip_crlf(line);
     let body = &line[..n];
@@ -208,7 +203,7 @@ pub(crate) fn parse_line(line: &[u8], state: HttpState) -> (HttpParsed, HttpStat
 }
 
 /// Strip a trailing `\r\n` (preferred) or a lone `\n` and return the resulting
-/// length. Mirrors `packet_parser.c:670`.
+/// length. Mirrors OTP's strip-CRNL step.
 fn strip_crlf(line: &[u8]) -> usize {
     let n = line.len();
     if n >= 2 && line[n - 2] == b'\r' {
@@ -231,7 +226,7 @@ fn parse_start_line(buf: &[u8]) -> Option<HttpParsed> {
 }
 
 /// Parse `HTTP-Version SP Status-Code SP Reason-Phrase`. The reason phrase may
-/// be empty (`packet_parser.c:721`).
+/// be empty.
 fn parse_status_line(buf: &[u8]) -> Option<HttpParsed> {
     let mut p = &buf[5..]; // skip "HTTP/"
 
@@ -386,8 +381,8 @@ fn parse_header(buf: &[u8]) -> Option<HttpParsed> {
     })
 }
 
-/// Parse a request-URI into its OTP cases. Ported from `http_parse_uri`
-/// (`packet_parser.c:615`).
+/// Parse a request-URI into its OTP cases. Ported from OTP's
+/// `http_parse_uri`.
 fn parse_uri(uri: &[u8]) -> HttpUri {
     if uri.len() == 1 && uri[0] == b'*' {
         HttpUri::Star
@@ -407,9 +402,9 @@ fn parse_uri(uri: &[u8]) -> HttpUri {
     }
 }
 
-/// Parse the host[:port]path portion of an absolute URI. Ported from
-/// `http_parse_absoluteURI` (`packet_parser.c:521`), including the IPv6
-/// bracket form and the "no path => `/`" default.
+/// Parse the host[:port]path portion of an absolute URI. Ported from OTP's
+/// `http_parse_absoluteURI`, including the IPv6 bracket form and the
+/// "no path => `/`" default.
 fn parse_absolute_uri(rest: &[u8], https: bool) -> HttpUri {
     // Split off the path at the first '/'. No '/' => path defaults to "/".
     let (hostport, path): (&[u8], Vec<u8>) = match rest.iter().position(|&c| c == b'/') {

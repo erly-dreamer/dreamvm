@@ -1,30 +1,81 @@
-//! Native networking for the classic `gen_tcp`, `gen_udp`, and `inet` APIs and
-//! the modern `socket` and `net` APIs.
+//! Native host for DREAM's networking BIFs: the classic `gen_tcp`, `gen_udp`,
+//! and `inet` modules plus the modern `socket` and `net` modules.
 //!
 //! Classic sockets are typed DREAM resources stored in per-VM TCP and UDP
-//! registries. Modern `socket` handles use OTP's `{'$socket', Reference}` shape
-//! and a separate per-VM registry. The crate also supplies address parsing,
-//! host and service resolution, interface enumeration, active-mode delivery,
-//! packet framing, ownership transfer, and owner-exit cleanup. See
-//! [`BIF_REGISTRY`] for the intercepted MFA surface.
+//! registries. Modern `socket` handles use OTP's `{'$socket', Reference}`
+//! shape and a separate per-VM registry. The crate also supplies address
+//! parsing, host and service resolution, interface enumeration, active-mode
+//! delivery, packet framing, ownership transfer, and owner-exit cleanup.
+//!
+//! ## Quick start
+//!
+//! Application code never calls these functions directly. It calls
+//! `gen_tcp:listen/2`, `socket:open/3`, or `inet:getaddr/2` from Erlang, and
+//! the interpreter dispatches to the native body registered in
+//! [`BIF_REGISTRY`]. The VM bootstrap installs a per-VM registry set on each
+//! scheduler thread:
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use dreamvm_bif_inet::{
+//!     PrimSocketRegistry, TcpRegistry, UdpRegistry,
+//!     set_current_prim_socket_registry, set_current_tcp_registry,
+//!     set_current_udp_registry,
+//! };
+//!
+//! set_current_tcp_registry(Arc::new(TcpRegistry::new()));
+//! set_current_udp_registry(Arc::new(UdpRegistry::new()));
+//! set_current_prim_socket_registry(Arc::new(PrimSocketRegistry::new()));
+//! ```
+//!
+//! ## Classic and modern socket APIs
+//!
+//! OTP exposes two socket surfaces. The classic API (`gen_tcp`, `gen_udp`,
+//! `inet`) predates the modern `socket` module and represents a socket as a
+//! port. DREAM represents a classic socket as a typed resource instead of a
+//! port, so wrapper entry points are intercepted and ordinary `gen_tcp`,
+//! `gen_udp`, and `inet` calls work, but user code that directly tests
+//! `is_port(Socket)` observes a different value.
+//!
+//! The modern `socket` module (backed by `prim_socket`) uses
+//! `{'$socket', Reference}` handles and a non-blocking select-message protocol
+//! for wait-bearing operations. DREAM hosts this protocol natively through
+//! the `prim_socket` and `prim_net` public APIs.
 //!
 //! Wait-bearing work never blocks a scheduler slot. Classic operations trap
-//! and resume through [`trap_io`]; `prim_socket` accept, connect, and receive
-//! use OTP's select-message protocol. Non-waiting host operations remain
-//! synchronous. Off-slot calls may drive a future synchronously because no
-//! BEAM process exists to park.
+//! and resume through [`trap_io`]; modern `socket` accept, connect, send, and
+//! receive use OTP's select-message protocol. Non-waiting host operations stay
+//! synchronous.
 //!
-//! ## Layer
+//! ## Main entry points
 //!
-//! Layer 6. Depends on `dreamvm-term` (layer 4), `dreamvm-error` (layer 5),
-//! `dreamvm-bif-traits` (layer 5), `dreamvm-resources` (layer 5). External
-//! crates (tokio, erly-symbols) are not workspace crates and are not subject
-//! to layer enforcement. This is consistent with `dreamvm-port` (layer 7) and
-//! `dreamvm-bif-crypto` (layer 6), both of which use external async crates.
+//! - [`BIF_REGISTRY`]: the link-time-collected list of intercepted MFAs,
+//!   indexed into a [`BifTable`] at VM startup.
+//! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
+//! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
+//! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.
+//! - [`trap_io`] / [`trap_io_build`]: I/O trap adapters over the shared native
+//!   trap machinery in `dreamvm-resources`.
 //!
-//! ## Scope doc
+//! ## Related crates
 //!
-//! `docs/crates/dreamvm-bif-inet.md`.
+//! - `dreamvm-bif-erlang`: sibling BIF family for the core `erlang` module.
+//! - `dreamvm-resources`: typed resources, owner attribution, active socket
+//!   delivery, and the shared native trap machinery.
+//! - `dreamvm-term`: BEAM values and identities.
+//!
+//! ## Runtime stance
+//!
+//! Sockets are scoped to their owning VM: a socket created in one VM is never
+//! found through another's registry. Each resource records its controlling
+//! process, so active deliveries consult that owner, ownership transfer
+//! updates it, and process-exit cleanup closes matching resources.
+//!
+//! The workspace denies unsafe code by default. This crate opens a
+//! module-scoped exception in three places for POSIX interfaces with no safe
+//! Rust wrapper: arbitrary-payload `setsockopt`/`getsockopt`, host interface
+//! enumeration, and the POSIX resolver and service APIs. Each module
+//! documents its pointer and lifetime contract.
 
 mod address;
 mod atoms;

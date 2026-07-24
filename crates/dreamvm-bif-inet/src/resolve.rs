@@ -7,10 +7,10 @@
 //!
 //! # Why a BIF and not bytecode
 //!
-//! `inet:getaddr/2` is pure Erlang in `lib/kernel/src/inet.erl`, but it calls
+//! `inet:getaddr/2` is pure Erlang, but it calls
 //! the *internal* `gethostbyname_tm/3` (not the exported `gethostbyname/1,2`
 //! that DREAM already intercepts), which bottoms out in
-//! `inet_gethost_native:gethostbyname/1` -- a C port program DREAM has no
+//! `inet_gethost_native:gethostbyname/1`, a C port program DREAM has no
 //! driver for. A same-module call does not pass through DREAM's BIF dispatch,
 //! so the host intercepts `getaddr/2` as a whole and preserves the tuple-family
 //! validation (`einval` / `eafnosupport`) that bytecode handles today.
@@ -19,14 +19,13 @@
 //!
 //! OTP's default resolver `lookup` is `[native]`, so `gethostbyaddr/1,2` does a
 //! PTR query via `getnameinfo` in the `inet_gethost_native` port program. DREAM
-//! has no port program; a faithful pure-Rust reverse path covers the common,
+//! has no port program; a pure-Rust reverse path covers the common,
 //! hermetic cases: the hosts file (`/etc/hosts`, which `nss-files` consults for
 //! exactly these addresses) plus OTP's loopback self-entry special case
-//! (`inet.erl:3912-3915`: `{127,0,0,1}` / `{0,0,0,0,0,0,0,1}` resolve to the
-//! local hostname even when every method misses). Addresses without a
-//! hosts-file entry return `{error,nxdomain}`. DREAM does not currently perform
-//! a general PTR query, so an address that OTP resolves only through DNS
-//! differs; the crate scope document records this gap.
+//! (`{127,0,0,1}` / `{0,0,0,0,0,0,0,1}` resolve to the local hostname even
+//! when every method misses). Addresses without a hosts-file entry return
+//! `{error,nxdomain}`. DREAM does not currently perform a general PTR query,
+//! so an address that OTP resolves only through DNS differs.
 //!
 //! # Forward-resolution duplicate nuance
 //!
@@ -110,7 +109,7 @@ enum HostArg {
 }
 
 /// Validate a `getaddr`/`getaddrs` Host argument, mirroring
-/// `inet:getaddrs_tm/3` (`lib/kernel/src/inet.erl:3702-3737`):
+/// `inet:getaddrs_tm/3`:
 ///
 /// - a 4-tuple of `0..=255` ints -> a v4 `IpAddr`; otherwise `BadTuple`;
 /// - an 8-tuple of `0..=65535` ints -> a v6 `IpAddr`; otherwise `BadTuple`;
@@ -154,7 +153,7 @@ fn classify_host(host: &Term) -> HostArg {
     }
 }
 
-/// `visible_string/1` (`inet_parse.erl:395`): every char in `0x21..=0x7e`.
+/// `visible_string/1`: every char in `0x21..=0x7e`.
 /// An empty string is a `visible_string()` in OTP but resolves to nothing.
 fn name_from_str(s: &str) -> HostArg {
     if s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
@@ -183,7 +182,7 @@ fn read_ints(elems: &[Term], max: i64) -> Option<Vec<i64>> {
 
 /// `inet:getaddr(Host, Family) -> {ok, ip_address()} | {error, posix()}`
 ///
-/// First address of `getaddrs/2`. OTP: `lib/kernel/src/inet.erl:2809` ->
+/// First address of `getaddrs/2`. OTP: `inet:getaddr/2` delegates to
 /// `getaddr_tm/3` -> `getaddrs_tm/3`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
 pub fn bif_getaddr_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
@@ -192,7 +191,7 @@ pub fn bif_getaddr_2(host: Term, family: Term) -> Result<NativeOutcome, Exceptio
 
 /// `inet:getaddrs(Host, Family) -> {ok, [ip_address()]} | {error, posix()}`
 ///
-/// OTP: `lib/kernel/src/inet.erl:2856` -> `getaddrs_tm/3`.
+/// OTP: `inet:getaddrs/2` delegates to `getaddrs_tm/3`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
 pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
     resolve_addrs(host, family, /* first_only = */ false)
@@ -201,16 +200,15 @@ pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<NativeOutcome, Excepti
 /// `inet:getaddr_tm(Host, Family, Timer) -> {ok, ip_address()} | {error, posix()}`
 ///
 /// The timer-bearing internal entry point `gen_tcp`/`ssh`/`inet_tcp:getaddr/2`
-/// call (`inet_tcp.erl:68`). It is *exported* from `inet` (`inet.erl:301`) and
-/// dispatches the same `getaddrs_tm/3` body as `getaddr/2`, so a literal-IP or
-/// hosts-file lookup resolves identically -- the only difference is the extra
-/// `Timer` argument. DREAM has no `inet_gethost_native` port, so the bytecode
-/// path crashes `{could_not_start_server,inet_gethost_native}` for *every*
-/// argument (even a literal IP) once `lookup` is `[native]`. This intercept
-/// resolves it in pure Rust like `getaddr/2`; the `Timer` is dropped (the
-/// literal / loopback / hosts-file cases are synchronous and the name case
-/// traps, neither honouring a BEAM-level deadline -- the same stance the
-/// non-`_tm` intercept takes). OTP: `lib/kernel/src/inet.erl:2827`.
+/// call. It is *exported* from `inet` and dispatches the same `getaddrs_tm/3`
+/// body as `getaddr/2`, so a literal-IP or hosts-file lookup resolves
+/// identically; the only difference is the extra `Timer` argument. DREAM has no
+/// `inet_gethost_native` port, so the bytecode path crashes
+/// `{could_not_start_server,inet_gethost_native}` for *every* argument (even a
+/// literal IP) once `lookup` is `[native]`. This intercept resolves it in pure
+/// Rust like `getaddr/2`; the `Timer` is dropped (the literal / loopback /
+/// hosts-file cases are synchronous and the name case traps, neither honouring
+/// a BEAM-level deadline, the same stance the non-`_tm` intercept takes).
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
 pub fn bif_getaddr_tm_3(
     host: Term,
@@ -223,10 +221,9 @@ pub fn bif_getaddr_tm_3(
 /// `inet:getaddrs_tm(Host, Family, Timer) -> {ok, [ip_address()]} | {error, posix()}`
 ///
 /// The timer-bearing sibling of `getaddrs/2`; `gen_tcp:connect1/4` resolves the
-/// target through `inet_tcp:getaddrs/2` -> `inet:getaddrs_tm/3` (`gen_tcp.erl:605`,
-/// `inet_tcp.erl:72`), so this is the path an `ssh:connect`/`gen_tcp:connect`
-/// to a literal IP reaches. See `getaddr_tm/3` for the `Timer`-drop rationale.
-/// OTP: `lib/kernel/src/inet.erl:3702` (`getaddrs_tm/3`).
+/// target through `inet_tcp:getaddrs/2` -> `inet:getaddrs_tm/3`, so this is the
+/// path an `ssh:connect`/`gen_tcp:connect` to a literal IP reaches. See
+/// `getaddr_tm/3` for the `Timer`-drop rationale.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
 pub fn bif_getaddrs_tm_3(
     host: Term,
@@ -341,7 +338,7 @@ fn wrap(term: Term) -> Result<NativeOutcome, Exception> {
 
 /// `inet:gethostbyaddr(Address) -> {ok, hostent()} | {error, posix()}`
 ///
-/// OTP: `lib/kernel/src/inet.erl:2616` -> `gethostbyaddr_tm/3` ->
+/// OTP: `inet:gethostbyaddr/1` delegates to `gethostbyaddr_tm/3` ->
 /// `inet_gethost_native:gethostbyaddr/1`. See the module doc for the reverse
 /// resolution scope.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
@@ -360,10 +357,10 @@ pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<NativeOutcom
 
 /// `inet:gethostbyaddr_tm(Address, Timer) -> {ok, hostent()} | {error, posix()}`
 ///
-/// The timer-bearing internal entry point (`inet.erl:2631`), exported from
-/// `inet` (`inet.erl:297`). Same reverse-resolution body as `gethostbyaddr/1,2`;
-/// without this intercept it crashes `inet_gethost_native` for every argument.
-/// The `Timer` is dropped (DREAM's reverse path is local). See the module doc.
+/// The timer-bearing internal entry point, exported from `inet`. Same
+/// reverse-resolution body as `gethostbyaddr/1,2`; without this intercept it
+/// crashes `inet_gethost_native` for every argument. The `Timer` is dropped
+/// (DREAM's reverse path is local). See the module doc.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
 pub fn bif_gethostbyaddr_tm_2(address: Term, _timer: Term) -> Result<NativeOutcome, Exception> {
     gethostbyaddr_impl(address)
@@ -468,7 +465,7 @@ fn hosts_file_name_for(ip: IpAddr) -> Option<String> {
 
 /// `inet:gethostname() -> {ok, Hostname}`
 ///
-/// OTP: `lib/kernel/src/inet.erl:2436` -> `prim_inet`/`net:gethostname()`,
+/// OTP: `inet:gethostname/0` delegates to `prim_inet`/`net:gethostname()`,
 /// shortened to the part before the first `.` (`do_gethostname/1`). DREAM has
 /// no port driver, so the bytecode path returns the `"nohost.nodomain"`
 /// fallback; this intercept reads the real OS hostname.
@@ -480,24 +477,23 @@ pub fn bif_gethostname_0() -> Result<Term, Exception> {
 
 /// `inet:gethostname(Socket) -> {ok, Hostname}`
 ///
-/// OTP: `lib/kernel/src/inet.erl:2460` -> `prim_inet:gethostname(Socket)`,
+/// OTP: `inet:gethostname/1` delegates to `prim_inet:gethostname(Socket)`,
 /// which returns the *full* (un-shortened) OS hostname. DREAM ships no port
 /// driver, so the real bytecode path runs the `prim_inet:open` stub and
 /// `gethostname/1` raises `function_clause` on a DREAM UDP-socket resource;
-/// `inet_config:set_hostname/0` (`inet_config.erl:226`) then catches nothing
-/// and the boot path falls through to `set_hostname({ok,[]})`, which sets the
-/// resolver domain to `"nodomain"`. That made `inet_db:res_option(domain)`
-/// return `"nodomain"` (OTP returns `[]` on a dotless hostname) and
-/// `net_adm:localhost/0` append a spurious `.nodomain` suffix that no longer
-/// resolves. This intercept returns the real OS hostname so `set_hostname`
-/// splits it into `{Host, []}` and leaves the domain empty, matching OTP on a
-/// box whose hostname has no dot.
+/// `inet_config:set_hostname/0` then catches nothing and the boot path falls
+/// through to `set_hostname({ok,[]})`, which sets the resolver domain to
+/// `"nodomain"`. That made `inet_db:res_option(domain)` return `"nodomain"`
+/// (OTP returns `[]` on a dotless hostname) and `net_adm:localhost/0` append a
+/// spurious `.nodomain` suffix that no longer resolves. This intercept returns
+/// the real OS hostname so `set_hostname` splits it into `{Host, []}` and
+/// leaves the domain empty, matching OTP on a box whose hostname has no dot.
 ///
 /// The `Socket` argument is ignored: DREAM resolves the hostname from the OS
 /// directly rather than over a port. Returns the full hostname (NOT shortened);
 /// OTP's `do_gethostname/1` does the `splitwith($.)` shortening at the
 /// `gethostname/0` layer, and `set_hostname` does its own split on the full
-/// name -- so `/1` must hand back the un-shortened string.
+/// name, so `/1` must hand back the un-shortened string.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 1, cost = 3)]
 pub fn bif_gethostname_1(_socket: Term) -> Result<Term, Exception> {
     let name = os_hostname_full().unwrap_or_else(|| "nohost.nodomain".to_string());

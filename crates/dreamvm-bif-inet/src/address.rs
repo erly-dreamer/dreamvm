@@ -3,13 +3,12 @@
 //! `parse_ipv6strict_address/1`, `parse_address/1`, `parse_strict_address/1`,
 //! and the inverse `inet:ntoa/1`.
 //!
-//! These are pure value transforms (no socket, no I/O) -- OTP implements them
-//! in `lib/kernel/src/inet_parse.erl`. They are the classification primitives
-//! `uri_string` (RFC 3986) uses to decide whether a host component is an IPv4
+//! These are pure value transforms (no socket, no I/O); OTP implements them
+//! in `inet_parse`. They are the classification primitives `uri_string`
+//! (RFC 3986) uses to decide whether a host component is an IPv4
 //! literal, an IPv6 literal, or a reg-name: `uri_string:validate_ipv4_address/1`
-//! and `validate_ipv6_address/1` (`lib/stdlib/src/uri_string.erl:1529,1583`)
-//! call the *strict* variants, and `classify_host/1` routes `encode_host/1`
-//! through them.
+//! and `validate_ipv6_address/1` call the *strict* variants, and
+//! `classify_host/1` routes `encode_host/1` through them.
 //!
 //! # Strict vs non-strict (OTP semantics, verified against OTP 29.0.1)
 //!
@@ -36,12 +35,12 @@ fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_ok()), inner])
 }
 
-/// `{error, einval}` -- the sole error every inet address parser returns.
+/// `{error, einval}`: the sole error every inet address parser returns.
 fn einval() -> Term {
     Term::tuple(vec![Term::atom(atom_error()), Term::atom(atom_einval())])
 }
 
-/// `error:function_clause` -- raised by the `inet_parse` address clauses on a
+/// `error:function_clause`: raised by the `inet_parse` address clauses on a
 /// non-list (or improper-list) argument.
 fn function_clause() -> Exception {
     Exception::function_clause_no_interner()
@@ -50,13 +49,13 @@ fn function_clause() -> Exception {
 /// Classification of a parse-BIF argument by **term shape**, mirroring how OTP's
 /// `inet_parse` reacts. OTP accepts only `string()` (a charlist) here; the
 /// outcome for everything else is determined by the argument's shape, NOT by
-/// whether it could decode to bytes -- so a `binary` is rejected exactly like a
+/// whether it could decode to bytes, so a `binary` is rejected exactly like a
 /// tuple/atom/integer (it is not a list). Verified against live OTP 29.0.1.
 enum ArgShape {
-    /// A proper charlist of byte-valued integers -- the only accepted shape.
+    /// A proper charlist of byte-valued integers: the only accepted shape.
     /// Carries the decoded UTF-8 string to feed the address grammar.
     String(String),
-    /// A proper list that is NOT a clean byte charlist -- an empty list, or a
+    /// A proper list that is NOT a clean byte charlist (an empty list, or a
     /// list with an out-of-range / negative / non-integer element. OTP's parser
     /// runs over it, the grammar fails, the inner `erlang:error(badarg)` is
     /// caught by the `try ... catch error:badarg` wrapper -> `{error,einval}`
@@ -64,7 +63,7 @@ enum ArgShape {
     ProperListFails,
     /// An improper list (`[H|T]` with a non-list, non-nil tail). OTP's
     /// list-recursive `_addr` clauses pattern-match the tail and raise
-    /// `function_clause` (which the `error:badarg` catch does NOT swallow) --
+    /// `function_clause` (which the `error:badarg` catch does NOT swallow),
     /// EXCEPT `ipv6strict_address/1`, whose `ipv6_addr` split tolerates the
     /// improper tail and yields `{error,einval}`.
     Improper,
@@ -79,7 +78,7 @@ enum ArgShape {
 
 /// Classify a parse-BIF argument by shape (see `ArgShape`). Walks the list to
 /// distinguish a clean byte charlist from an improper list or a proper list
-/// with a bad element -- the three list shapes OTP treats differently.
+/// with a bad element: the three list shapes OTP treats differently.
 fn classify_arg(t: &Term) -> ArgShape {
     // A binary is NOT a list -- OTP rejects it like a tuple/atom/integer.
     let (mut head, mut tail) = match t.view() {
@@ -210,7 +209,8 @@ fn bare_reject(shape: ArgShape) -> Result<Term, Exception> {
 
 /// `inet:parse_ipv4strict_address(String) -> {ok, ip4()} | {error, einval}`
 ///
-/// OTP: `lib/kernel/src/inet.erl` -> `inet_parse:ipv4strict_address/1`.
+/// OTP: `inet:parse_ipv4strict_address/1` delegates to
+/// `inet_parse:ipv4strict_address/1`.
 #[dreamvm_bif_macro::bif(
     module = "inet",
     name = "parse_ipv4strict_address",
@@ -301,7 +301,7 @@ pub fn bif_parse_ipv4_address_1(arg: Term) -> Result<Term, Exception> {
 
 /// `inet:parse_ipv6_address(String) -> {ok, ip6()} | {error, einval}`
 ///
-/// OTP's `inet_parse:ipv6_address/1` (`inet_parse.erl:608`) FIRST tries the
+/// OTP's `inet_parse:ipv6_address/1` FIRST tries the
 /// relaxed `ipv4_address/1` and, on success, returns an IPv4-mapped IPv6
 /// address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}`:
 ///
@@ -314,8 +314,8 @@ pub fn bif_parse_ipv4_address_1(arg: Term) -> Result<Term, Exception> {
 ///     end.
 /// ```
 ///
-/// So a bare IPv4 string -- including the abbreviated forms (`"1.2.3"`,
-/// `"1.2"`, `"1"`) -- parses as a v4-mapped IPv6, NOT `einval`. Only if the
+/// So a bare IPv4 string, including the abbreviated forms (`"1.2.3"`,
+/// `"1.2"`, `"1"`), parses as a v4-mapped IPv6, NOT `einval`. Only if the
 /// relaxed IPv4 grammar fails does it fall through to the strict IPv6 parser
 /// (RFC 4291: `::` compression + embedded IPv4). `Ipv4Addr::to_ipv6_mapped`
 /// produces exactly OTP's `::ffff:a.b.c.d` segment layout.
