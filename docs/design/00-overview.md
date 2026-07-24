@@ -34,10 +34,10 @@ covers VM ownership and shutdown.
 ## BEAM compatibility
 
 Code compiled for DREAM's pinned OTP version should observe the same behavior
-under DREAM and the reference VM. This includes bytecode execution, BIFs,
-mailbox ordering, errors, code loading, and distribution protocols. DREAM-only
-features are additive: using a native Rust process must not change the behavior
-seen by otherwise ordinary BEAM code.
+under DREAM and the reference VM. This includes bytecode execution, BIFs
+(built-in functions), mailbox ordering, errors, code loading, and distribution
+protocols. DREAM-only features are additive: using a native Rust process must
+not change the behavior seen by otherwise ordinary BEAM code.
 
 Compatibility-sensitive work uses real `.beam` fixtures and differential
 tests against the OTP version pinned in `mise.toml`. When the two VMs disagree,
@@ -87,21 +87,22 @@ development, and the checked rebar3 workflow compiles through the assembled OTP
 runtime before loading loose output. The checked Gleam workflow gives its
 external compiler only the assembled executable's BEAM commands, then loads the
 loose shipment. An assembled Phoenix server also exercises request-driven code
-reload after source and resource changes. Complete offline toolchain and
-package acquisition are still being completed.
+reload after source and resource changes. A complete offline build is not yet
+available; the build host supplies the language toolchains and external
+packages.
 
 The [assembly guide](../rust-interop/07-assembly.md) describes the supported
 project shapes. Current deployment constraints are kept in
 [Known limitations](../known-limitations.md).
 
-## Current work
+## Current status
 
-The latest tagged internal milestone is v0.7.0. v0.8 focuses on the Rust SDK,
-native process lifecycle, mixed-language assembly, embedding, examples, and
-the tests that make those workflows dependable. DREAM remains pre-1.0 and is
-currently built from source.
+The pinned-OTP parity push has landed, and the remaining deviations are a
+bounded, [tracked list](../otp-parity-gaps.md). Active work centers on the
+external Rust and BEAM interoperability SDK, native process lifecycle,
+mixed-language assembly, embedding, examples, and measured performance. DREAM
+is pre-1.0 and is built from source.
 
-Use the [roadmap](02-roadmap.md) for milestone outcomes, the
-[current plan](../process/plan.md) for orientation, and the
-[backlog](../process/backlog.md) for unfinished engineering work. Release
-history belongs in [CHANGELOG.md](../../CHANGELOG.md), not in design guides.
+Release history lives in [CHANGELOG.md](../../CHANGELOG.md). The
+[current plan](../process/plan.md) names the active arcs and the
+[backlog](../process/backlog.md) tracks the remaining engineering work.
