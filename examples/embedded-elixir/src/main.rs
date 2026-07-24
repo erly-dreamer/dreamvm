@@ -1,3 +1,14 @@
+//! Rust host that boots Elixir inside an embedded DREAM VM, registers a
+//! typed `PriceEngine` service, and compiles an Elixir module at runtime with
+//! `Code.compile_string/1`. The module calls the Rust service through
+//! `GenServer.call/2`, and recompiling it replaces the live code without
+//! restarting the VM or the service.
+//!
+//! OTP and Elixir come from filesystem roots (`DREAM_OTP_ROOT`,
+//! `DREAM_ELIXIR_ROOT`); the `owned` and `lent` modes show DREAM creating its
+//! own Tokio runtime versus borrowing the host's handle.
+//!
+//! See the example `README.md` and `docs/rust-interop/14-embedding.md`.
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
