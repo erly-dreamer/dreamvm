@@ -15,8 +15,16 @@ assembly and [VM tuning](vm-tuning-guide.md) for scheduler and runtime flags.
 Run the same executable and configuration that the service will use:
 
 ```console
-/opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
+$ /opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
+dreamvm daemon: DREAM <version> -- node <name@host>
+dreamvm daemon: BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)
+dreamvm daemon: config OK (--check), not starting
 ```
+
+The `DREAM` and `BEAM-compatible VM` lines are the startup banner; the final
+`config OK (--check), not starting` line is the success signal, and the process
+exits 0 after printing it. On a configuration error the command writes the
+offending field to stderr and exits 2.
 
 `--check` parses `dream.toml`, `sys.config`, and application metadata without
 binding sockets. It does not execute a `.boot` script, load every module, start
@@ -187,7 +195,7 @@ spec:
       terminationGracePeriodSeconds: 35
       containers:
         - name: my-app
-          image: registry.example/my-app:0.8.0
+          image: registry.example/my-app:<version>
           command: ["/app/my_app"]
           args:
             - daemon
@@ -219,6 +227,9 @@ spec:
           configMap:
             name: my-app-config
 ```
+
+Pin the `image:` tag to the release being deployed rather than `latest`, so a
+pod pull is reproducible and a rollback targets a known build.
 
 Readiness is published after boot. On a distributed node, DREAM now waits until
 the distribution listener, `sync_nodes` barrier, and deferred distributed
