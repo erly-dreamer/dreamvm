@@ -25,10 +25,10 @@ that contract.
 | v0.1 | Loader, IR, interpreter, and enough BIFs to run factorial end to end. |
 | v0.2 | BEAM processes, mailboxes, links, monitors, generational GC, and the `#[bif]` macro. |
 | v0.3 | OTP behaviors, ETS, persistent terms, code loading, distribution foundations, and the first native fast paths. |
-| v0.4 | Cranelift JIT, TLS distribution, stronger ETS and hot-code support, and clustered `pg`. |
+| v0.4 | Cranelift JIT, TLS distribution, expanded ETS and hot-code support, and clustered `pg`. |
 | v0.5 | Multi-node Phoenix LiveView acceptance with PubSub and Presence. |
-| v0.6 | OTP-fidelity milestone, compatibility command tree, broader observability and distribution, and an empty known BEAM-shaped parity queue. Performance was reported rather than used as the tag gate. |
-| v0.7 | Performance and native-code milestone: the type-specializing JIT, multi-scheduler scaling, the curated Rust-native NIF boundary, and the standing OTP 29 compatibility sweep. Attributed performance residuals continue in later work. |
+| v0.6 | OTP-fidelity milestone, compatibility command tree, broader observability and distribution, and an empty known BEAM-shaped parity queue. Performance was reported, not used as a release gate. |
+| v0.7 | Performance and native-code milestone: the type-specializing JIT, multi-scheduler scaling, the curated Rust-native NIF boundary, and the standing OTP 29 compatibility sweep. Some performance work continues in later milestones. |
 
 Annotated tags and [CHANGELOG.md](../../CHANGELOG.md) own release history. The
 current user-visible limits are listed in
@@ -44,19 +44,18 @@ contract.
 
 The current program includes:
 
-- a coherent `dreamvm-native` SDK that composes from an external Rust project;
+- a `dreamvm-native` SDK that composes from an external Rust project;
 - typed terms, messages, calls, process handles, lifecycle, and native process
   homes that retain ordinary BEAM semantics;
 - mixed Rust and BEAM application assembly with explicit runtime content and
   reproducible build inputs;
-- embedded operation with clear runtime ownership, shutdown, and local-VM
+- embedded operation with runtime ownership, shutdown, and local-VM
   isolation boundaries;
 - executable examples and task-oriented documentation for Rust, Erlang, and
   Elixir developers;
-- stronger test support, differential and property coverage, fuzzing, and
+- expanded test support, differential and property coverage, fuzzing, and
   reliable parallel test execution; and
-- continued work on the attributed performance residuals carried by the v0.7
-  tag.
+- continued work on performance items remaining after v0.7.
 
 The milestone is ready when the advertised SDK and workflows compile from
 external-shaped projects, mixed Rust/BEAM behavior is covered at real runtime
