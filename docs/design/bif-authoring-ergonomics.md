@@ -9,7 +9,7 @@ authority for the authoring decision, implementation status, and analysis.
 The maintainer settled the direction; the detailed analysis below stands, with
 these choices made on top of it.
 
-- **Authoring shape: mirror Rustler exactly -- a tiny, all-derived `#[bif]` per
+- **Authoring shape: mirror Rustler exactly, a tiny, all-derived `#[bif]` per
   function, module named once.** Not the "no per-function marker / every `pub
   fn` is a BIF" form. A one-word `#[bif]` per exposed function is *better* DX
   than the marker-free alternative for three reasons: (1) it keeps the BEAM
@@ -42,8 +42,8 @@ these choices made on top of it.
   "someday/triggered" item. The rationale is adoption: an
   unmodified Rustler NIF crate should *compile and run on DREAM* (a `rustler`-
   named drop-in shim, swapped in by a `[patch]` on the DREAM build) so a team
-  can run their suite against DREAM -- for the clustering/clock test
-  superpowers -- while keeping BEAM in production during the transition, the
+  can run their suite against DREAM, for the clustering/clock test
+  superpowers, while keeping BEAM in production during the transition, the
   *same* native code on both runtimes. That targets exactly the audience most
   likely to adopt DREAM (performance-NIF authors). Complete the high-level
   Rustler 0.37 surface, including resources, up to the permanent semantic
@@ -63,7 +63,7 @@ these choices made on top of it.
   landed. Continue the Rustler completion roadmap and land cost reporting
   before enabling any generated overlay. ADR-worthy: cost provenance and
   compatibility policy, and the module-authoring
-  surface's relationship to ADR 0003 (`#[bif]` is *the* surface -- the module
+  surface's relationship to ADR 0003 (`#[bif]` is *the* surface; the module
   macro is a pre-processor emitting ordinary `#[bif]`).
 
 ## Implementation status
@@ -72,7 +72,7 @@ Increment 1 (module-level authoring) landed:
 
 - **Field optionality.** `name` defaults to the fn ident, `arity` derives from
   the signature (cross-checked when declared), and `cost` defaults to `1`.
-  `module` stays required -- the one field the signature cannot imply.
+  `module` stays required; the one field the signature cannot imply.
 - **Executable cost model and complete cold metadata.** Plain,
   environment-aware, and process-aware registrations carry `BifCostModel` plus
   `BifCostMetadata`: `declared_provenance` is `Explicit` when the site wrote
@@ -102,7 +102,7 @@ Increment 1 (module-level authoring) landed:
   statement form `bif_module!("mod");` also landed: it emits a crate-root
   `const __BIF_MODULE`, and a module-less `#[bif]` defaults to
   `module = crate::__BIF_MODULE`. This composes through the fixed const name (a
-  convention), not by the attribute reading the statement -- each `#[bif]` bakes
+  convention), not by the attribute reading the statement; each `#[bif]` bakes
   its own module at its own expansion, sidestepping the proc-macro
   attribute-isolation and global-inventory-scoping walls that ruled out a
   statement feeding the attribute directly. It is the native twin of the Rustler
@@ -169,7 +169,7 @@ only the absolute size is smaller.
   (`lib.rs:534-541`) already computes `expected_param_count` from the declared
   `arity` plus the known execution form and rejects a mismatch. The inverse is
   trivial: `arity = param_count - form_adjustment`, where `form_adjustment` is
-  `2` for `wants_process`, `1` for `wants_env` or `dirty`, `0` otherwise -- all
+                   `2` for `wants_process`, `1` for `wants_env` or `dirty`, `0` otherwise; all
   known from the same attribute the macro is already parsing.
 
 The conclusion the numbers force: `arity` and `name` carry almost no
@@ -182,9 +182,9 @@ information it carries today is fictional.
 ## 1. Field optionality
 
 The three structural fields become optional; the fourth (`cost`) is handled by
-section 2. All four remain *accepted* -- this is additive, no site must change.
+section 2. All four remain *accepted*; this is additive, no site must change.
 
-### 1.1 `arity` -- derive, keep as optional cross-check
+### 1.1 `arity`: derive, keep as optional cross-check
 
 Make `arity` optional. When absent, derive it from the signature:
 
@@ -197,12 +197,12 @@ form_adjustment = 2 if wants_process
 
 When present, keep the *existing* equality check (`lib.rs:542`) but reverse its
 role: instead of "declared arity vs derived param count," it becomes "declared
-arity vs derived arity" -- an assertion the author can keep for documentation or
+arity vs derived arity"; an assertion the author can keep for documentation or
 to catch a signature edit that silently changes the BEAM arity. This preserves
 every current error message and adds no failure mode.
 
 Feasibility is not in question: the derivation is the same arithmetic the macro
-runs today, read the other direction. The only subtlety is ordering -- the form
+runs today, read the other direction. The only subtlety is ordering: the form
 flags (`wants_process`, `wants_env`, `schedule`) must be parsed before arity is
 derived, which they already are (`parse_bif_args` collects all keys, then
 `expand_bif` reads them).
@@ -210,18 +210,18 @@ derived, which they already are (`parse_bif_args` collects all keys, then
 **Tradeoff.** Deriving arity removes a redundant number but also removes a
 place a reader sees the BEAM arity at a glance. Mitigation: the generated
 `<FN>_ARITY` const and the `BifDeclaration` still carry it, and
-`register_nif_interception!` still lists `<FN>_BIF` -- the MFA stays auditable at
+`register_nif_interception!` still lists `<FN>_BIF`, so the MFA stays auditable at
 the registration site and via `cargo xtask surface-inventory`. Net: keep the
 override for authors who want the inline assertion; default to derived.
 
-### 1.2 `name` -- default to the fn name, keep the override
+### 1.2 `name`: default to the fn name, keep the override
 
 Make `name` optional, defaulting to `orig_name.to_string()`. Keep `name = "..."`
 for the three override populations above. This is safe because the generated
 item idents (`<FN>_BIF`, the `_inner`/`_cost`/`_shim` fns, `<FN>_MODULE/NAME/
 ARITY`) all derive from the **fn ident**, never from the BEAM name
 (`lib.rs:776-779`). Defaulting the BEAM name therefore does not touch the
-`register_nif_interception!` constant list or any generated symbol -- the
+`register_nif_interception!` constant list or any generated symbol; the
 arity-decorated fns (`bif_udp_recv_2`) keep `name = "recv"` and everything else
 keeps working.
 
@@ -236,7 +236,7 @@ Which population keeps an explicit `name`, and why:
   share a BEAM name but differ in arity, so the fn idents must differ to keep
   the generated symbols unique; the BEAM name is then explicit on both.
 
-**Tradeoff.** The default couples the fn name to the BEAM contract -- renaming
+**Tradeoff.** The default couples the fn name to the BEAM contract; renaming
 the Rust fn silently renames the BIF. This is the same coupling Rustler has and
 is desirable for the 90% where they should match; the 10% that must not match
 already carry an explicit `name` for an independent reason, so the coupling
@@ -244,7 +244,7 @@ never bites them. A `cargo xtask` lint could optionally warn when an explicit
 `name` is redundant (equals the fn name and the fn ident is a plain
 identifier), steering the redundant sites to drop it.
 
-### 1.3 `module` -- a grouping block, not a per-fn default
+### 1.3 `module`: a grouping block, not a per-fn default
 
 `module` cannot default per-fn: nothing in the signature implies it, and a
 proc-macro attribute cannot read the enclosing `mod` or file. The one-module-
@@ -323,7 +323,7 @@ pinned bound marker, and drift gate remain proposed future work.
 
 ### 2.1 The problem restated in the model's terms
 
-`reduction-cost-model.md` is explicit that a charge must be *source-backed* --
+`reduction-cost-model.md` is explicit that a charge must be *source-backed*:
 derived from OTP's `BUMP_REDS`/`BUMP_ALL_REDS` rules, not guessed from result
 size, and never invented where OTP charges only the call baseline. The shipped
 `#[bif] cost = N` constants violate the spirit of that discipline in the other
@@ -331,8 +331,8 @@ direction: they are neither source-backed nor measured. A `cost = 5` is a
 number someone felt was "a bit more than a call." Two failure modes follow:
 
 1. **Silent unfairness.** A BIF that does O(n) work charged `cost = 1` lets a
-   process do unbounded work per reduction, exactly the footgun the model warns
-   about -- and nothing detects it, because the DSL that would express the
+    process do unbounded work per reduction, exactly the footgun the model warns
+    about, and nothing detects it, because the DSL that would express the
    proportional charge is unused (section-0 finding).
 2. **Meaningless precision.** `cost = 5` vs `cost = 3` implies a 1.67x work
    ratio the author never measured. Scheduling decisions ride on noise.
@@ -353,19 +353,19 @@ runtime-intercept and opcode-owned coverage gaps. It invokes no body and has no
 runtime overlay or dispatch effect. The hidden measurement subject and
 maintainer script consume this discovery seam without widening eligibility.
 
-### 2.2 Where costs come from -- resolution order
+### 2.2 Where costs come from: resolution order
 
 The embedded overlay resolves costs while each runtime table is constructed,
 in this order:
 
-1. **Explicit-in-source** (`#[bif(cost = ...)]` present) -- **authoritative,
+1. **Explicit-in-source** (`#[bif(cost = ...)]` present): **authoritative,
    never overridden.** Covers every OTP-parity contract.
-2. **Exact executable-embedded row** -- a reviewed constant keyed by
+2. **Exact executable-embedded row**: a reviewed constant keyed by
    registration pole, MFA, native package, and Rust origin. The production
    slice is currently empty. The landed physical-work evidence cannot populate
    it until a separate reduction policy explains the source-backed semantics
    of every value.
-3. **Default** -- the macro's fallback constant (`1`) when neither of the above
+3. **Default**: the macro's fallback constant (`1`) when neither of the above
    applies.
 
 That resolution order applies automatically only to eligible
@@ -420,7 +420,7 @@ source costs must still win: the override would replace layer 2, not layer 1.
   `build.rs`) to produce the landed embedded-row shape. The generated artifact,
   file format, and include mechanism are not selected or implemented.
 
-### 2.4 The landed metric -- advisory `instructions:u` work
+### 2.4 The landed metric: advisory `instructions:u` work
 
 Wall time is not host-stable and is barred by project discipline for
 regression verdicts. The landed script observes `instructions:u`, fits total
@@ -463,7 +463,7 @@ silently install a proportional charge:
 rooting and yield behavior and "do not add a guessed flat or proportional cost
 when the real missing behavior is an asynchronous gather or continuation."
 Installing a `len(argN)` charge also requires choosing which arg is the size
-driver and retaining it as a GC root -- a semantic decision an author must
+driver and retaining it as a GC root: a semantic decision an author must
 make, not a fitter.
 
 The growing classification exposes candidates for the "O(n) work charged as
@@ -482,7 +482,7 @@ Two uses:
 1. **Proposed static lint** (no measurement needed): warn when a BIF has a
    collection-typed argument *and* a constant
    `cost`, pointing the author at either a DSL cost or a calibration run. This
-   is a `DVM-Lxxx` entry in the existing lint pack -- it composes with that work
+   is a `DVM-Lxxx` entry in the existing lint pack; it composes with that work
    rather than inventing a channel.
 2. **Calibration shape prior:** the future harness would vary the collection
    argument to find the slope and default the *recommended shape* to
@@ -492,9 +492,9 @@ Two uses:
 The proposed type hint would never *set* a cost; it would direct attention and
 pick the size axis. A BIF whose real cost is proportional to a non-argument (a
 resource's internal length) would be invisible to the type hint and caught only
-by 2.5's growing-vs-constant flag -- which is why both are proposed.
+by 2.5's growing-vs-constant flag, which is why both are proposed.
 
-### 2.7 The critical guardrail -- OTP-parity trap bounds
+### 2.7 The critical guardrail: OTP-parity trap bounds
 
 Some costs are **contracts**, not per-call estimates: `lists:keyfind/3` at
 40000, `lists:member/2` at 64000 cells per activation, `binary_to_list/1`'s
@@ -505,7 +505,7 @@ must never be touched by calibration and must never trip the drift warning.
 Any accepted overlay row must preserve three properties:
 
 1. **They are explicit-in-source** (layer 1), so the overlay must never touch
-   them by construction -- the calibrator may only fill eligible `Default`
+   them by construction; the calibrator may only fill eligible `Default`
    entries.
 2. **Their charge owner is explicit metadata.** Continuation-backed sites use
    `charge_owner = "continuation"`; synchronous whole-term walks use `"body"`;
@@ -520,22 +520,22 @@ Any accepted overlay row must preserve three properties:
 
 **The proposed drift warning** (2.8) would therefore fire only for explicit
 costs that are *not* marked as bounds and that measure an order of magnitude or
-more away from their source value -- a genuine "your guess was wrong" signal,
+more away from their source value: a genuine "your guess was wrong" signal,
 never a false alarm on a pinned bound.
 
 ### 2.8 Proposed landing stages
 
-0. **Declaration census -- landed:** the executable-specific `dreamvm inspect
+0. **Declaration census, landed:** the executable-specific `dreamvm inspect
    native-costs` report described above is the versioned input-discovery seam. It
    records declarations and exclusions only; it does not manufacture
    measurement evidence.
-1. **Advisory work evidence -- landed:** the hidden exact-shim subject and
+1. **Advisory work evidence, landed:** the hidden exact-shim subject and
    `scripts/native_cost_calibration.py` emit checksummed instruction evidence
    and flat/growing/indeterminate classifications for eligible stateless DREAM
    defaults only. They write no artifact and recommend no reduction cost.
    Rustler, dirty, explicit, split-owner, legacy, process, and environment rows
    are refused rather than measured through synthetic contexts.
-2. **Reduction policy and report -- proposed:** decide whether any physical-
+2. **Reduction policy and report, proposed:** decide whether any physical-
    work evidence can inform a source-backed descriptor recommendation, define
    drift handling, and only then design a checked cost artifact. This must not
    assume a universal instructions-to-reductions conversion.
@@ -619,7 +619,7 @@ metadata seam are landed. Continue in independently reviewable slices:
   BIF declaration (ADR 0003 named `#[bif]` *the* surface from v0.2), so the
   relationship to ADR 0003 should be stated: `bif_module!` is a pre-processor
   that emits ordinary `#[bif]`, not a competing surface.
-- **Rustler cost-overlay policy** -- ADR-worthy before measured costs may
+- **Rustler cost-overlay policy**: ADR-worthy before measured costs may
   replace a stock-compatible default. It must name the explicit opt-in and
   differential evidence because reductions and scheduling are observable.
 
