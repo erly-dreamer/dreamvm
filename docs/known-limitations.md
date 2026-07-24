@@ -3,8 +3,8 @@
 This page lists current user-visible limits, not completed work or old milestone
 history. Compatibility statements use the OTP version pinned in `mise.toml`.
 
-DREAM is pre-1.0. APIs and packaging may change before the stability gate in
-[ADR 0007](decisions/0007-versioning-and-stability.md).
+DREAM is pre-1.0. APIs and packaging may change before the stability gate; see
+[versioning and stability](decisions/0007-versioning-and-stability.md).
 
 ## Availability
 
@@ -77,7 +77,7 @@ uses the invoked basename.
 
 DREAM does not implement the general C NIF ABI used by `erlang:load_nif/2`.
 This is a deliberate v0.x boundary, not a queued drop-in compatibility layer;
-see [ADR 0025](decisions/0025-rust-native-nif-boundary.md).
+see the [Rust-native NIF boundary decision](decisions/0025-rust-native-nif-boundary.md).
 
 Common native packages require a DREAM-native implementation or curated Rust/C
 backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
