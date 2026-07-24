@@ -1,4 +1,4 @@
-//! `RustProcessHost` -- the runtime wrapper that drives a `RustProcess` impl.
+//! The runtime wrapper that drives a [`RustProcess`] implementation.
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
@@ -51,19 +51,19 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Ter
 /// fires when the process exits, deterministically dropping `T` via
 /// `Resource::close` / `ErasedResource::force_close`.
 ///
-/// ## Driving
+/// # Driving
 ///
 /// Call `drive(&mut table)` to flush all pending messages from the process's
 /// mailbox through `RustProcess::handle_message`. Any reply terms returned
 /// by `handle_message` are accumulated and returned to the caller.
 ///
-/// ## Exit
+/// # Exit
 ///
 /// Call `exit(&mut table)` to mark the process as `Exited`, force-close the
 /// resource (dropping `T` immediately), and remove the process from the table.
 /// Closing is idempotent, so the `Drop` safety net can repeat it harmlessly.
 ///
-/// ## Process identity
+/// # Process identity
 ///
 /// `RustProcessHost` is parameterised on the concrete `RustProcess` type `T`.
 /// The process appears in `ProcessTable` with a normal `ErlPid`; other
@@ -81,15 +81,15 @@ pub struct RustProcessHost<T: RustProcess> {
 
 impl<T: RustProcess> Drop for RustProcessHost<T> {
     /// Safety-net close: if the host is dropped without an explicit `exit()`
-    /// call (e.g. during exception-unwind), force-close the underlying
-    /// `Resource<T>` so that any held NIF resources release and `T::drop`
-    /// runs.
+    /// call (for example during exception unwinding), force-close the
+    /// underlying `Resource<T>` so that any held NIF resources release and
+    /// `T::drop` runs.
     ///
-    /// The process-table entry is NOT cleaned up here -- that requires a
-    /// `&mut ProcessTable` which is unavailable in a `Drop` impl. Callers must
-    /// call `host.exit(&mut table)` for a clean BEAM-faithful exit (link
-    /// propagation, monitor DOWN delivery, table removal). This `Drop` is a
-    /// last-resort safety net for unwind paths only.
+    /// The process-table entry is not cleaned up here; that requires a
+    /// `&mut ProcessTable`, which is unavailable in a `Drop` impl. Callers
+    /// must call `host.exit(&mut table)` for a clean exit (link propagation,
+    /// monitor DOWN delivery, table removal). This `Drop` is a last-resort
+    /// safety net for unwind paths only.
     fn drop(&mut self) {
         // `Resource::as_resource_ref()` produces a `ResourceRef` that shares
         // the same `Arc`. `ResourceRef::close(&self)` calls `force_close` on
@@ -111,7 +111,7 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
 ///
 /// A call to a hosted OTP service first enters its ordinary process-table
 /// mailbox. Driving this trait hands that envelope to the concrete host, which
-/// may then forward it to its Tokio task. See ADR 0015 for the host boundary.
+/// may then forward it to its Tokio task.
 pub trait DriveRustProcess: Send {
     /// The canonical PID of the supervised process.
     fn pid(&self) -> &ErlPid;
@@ -131,10 +131,9 @@ pub trait DriveRustProcess: Send {
     /// The count is the native process's *reduction work* for this drive pass:
     /// one mailbox-message dispatch is the native analog of the interpreter's
     /// per-reduction unit, so the scheduler charges it to the native drive
-    /// ledger. Any reply terms a
-    /// host returns inline are discarded: supervised erly hosts reply via the
-    /// `HostOp::Reply` channel the scheduler drains separately, never via an
-    /// inline `handle_message` return.
+    /// ledger. Any reply terms a host returns inline are discarded; supervised
+    /// host services reply over the `HostOp::Reply` channel the scheduler
+    /// drains separately, never via an inline `handle_message` return.
     ///
     /// A panic in the host body is contained at the drive site and returned as
     /// [`DriveOutcome::fatal_exit`]. It never unwinds into the scheduler
@@ -234,24 +233,23 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// Returns all reply terms produced across the entire drain. The caller
     /// is responsible for routing replies to their intended targets.
     ///
-    /// ## Panic isolation
+    /// # Panic isolation
     ///
-    /// A panic inside the `RustProcess` body is caught here and converted to a
-    /// BEAM-faithful *abnormal exit* (reason `rust_panic`) rather than being
-    /// allowed to unwind into the driving thread. This low-level adapter owns
-    /// only a `ProcessTable`, so it completes that table lifecycle directly;
-    /// scheduler composition uses [`DriveRustProcess::drive`] and performs the
-    /// wider VM cleanup before removing the entry. Links receive the exit
-    /// signal and monitors receive
-    /// `{'DOWN', Ref, process, Pid, rust_panic}` -- the same `rust_panic` reason
+    /// A panic inside the `RustProcess` body is caught here and converted to an
+    /// abnormal exit with reason `rust_panic` rather than unwinding into the
+    /// driving thread. This low-level adapter owns only a `ProcessTable`, so it
+    /// completes that table lifecycle directly; scheduler composition uses
+    /// [`DriveRustProcess::drive`] and performs the wider VM cleanup before
+    /// removing the entry. Links receive the exit signal and monitors receive
+    /// `{'DOWN', Ref, process, Pid, rust_panic}`, the same `rust_panic` reason
     /// atom the `#[bif]` macro raises when a BIF body panics. Draining stops at
     /// the panicking message; the host's resource is force-closed and the
     /// scheduler reaps it via [`DriveRustProcess::is_closed`].
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// Panics if the process's `Resource<T>` is already closed -- indicates
-    /// a programming error (driving a process after `exit()` was called), not a
+    /// Panics if the process's `Resource<T>` is already closed. That signals a
+    /// programming error (driving a process after `exit()` was called), not a
     /// process-body fault, so it stays fail-loud.
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
         let (replies, _messages, fatal_exit) = self.drive_counted(table);
@@ -273,8 +271,13 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// ledger: the scheduler charges one reduction per dispatched message (the
     /// native analog of an interpreter reduction). A message is counted the
     /// moment it is pulled from the mailbox, so a message whose `handle_message`
-    /// panics still counts -- it did a message's worth of work before the body
+    /// panics still counts: it did a message's worth of work before the body
     /// faulted and the process was torn down.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same condition as [`Self::drive`]: the process's
+    /// `Resource<T>` is already closed when a message is dispatched.
     pub fn drive_counted(
         &mut self,
         table: &mut ProcessTable,
@@ -357,9 +360,9 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// monitors, remove the process from the table, and force-close the
     /// resource.
     ///
-    /// Delegates to `ProcessTable::exit_process` for the BEAM-faithful exit
-    /// sequence (link propagation, monitor DOWN delivery, table removal), then
-    /// closes the underlying `Resource<T>` so that `T::drop` runs immediately.
+    /// Delegates to `ProcessTable::exit_process` for the exit sequence (link
+    /// propagation, monitor DOWN delivery, table removal), then closes the
+    /// underlying `Resource<T>` so that `T::drop` runs immediately.
     ///
     /// After this call:
     /// - Linked processes have received the exit signal.

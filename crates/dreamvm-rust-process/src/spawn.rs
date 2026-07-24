@@ -17,7 +17,7 @@ use crate::trait_def::RustProcess;
 /// `Resource<T>` (so the GC drop hook fires on process exit), constructs a
 /// `RustProcessHost`, and returns both the canonical `ErlPid` and the host.
 ///
-/// ## Process table registration
+/// # Process table registration
 ///
 /// `table.try_spawn()` inserts the process into the table with `Runnable` status,
 /// allocating a real `ErlPid` from the same counter used for BEAM processes.
@@ -25,12 +25,12 @@ use crate::trait_def::RustProcess;
 /// send messages to the returned `ErlPid` via `table.send()`, and those
 /// messages will arrive in the host's mailbox.
 ///
-/// ## OTP analogy
+/// # OTP analogy
 ///
 /// Analogous to `erlang:spawn(fun() -> native_rust_loop() end)` where the
 /// "native_rust_loop" is the `handle_message` implementation.
 ///
-/// ## Example
+/// # Examples
 ///
 /// ```rust
 /// use std::sync::Arc;
@@ -60,25 +60,25 @@ use crate::trait_def::RustProcess;
 /// Returns [`SpawnLimitError`] when the process table has reached its configured
 /// process-count limit. No pid or host resource is allocated on failure.
 ///
-/// ## Message-queue residency: `off_heap`, always
+/// # Message-queue residency
 ///
-/// Every native process is spawned with `message_queue_data = off_heap` --
-/// OTP's process flag (`erlang.erl:8176`: "*All* messages in the message queue
-/// will be stored outside the process heap. This implies that *no* messages in
-/// the message queue will be part of a garbage collection of the process"),
-/// forced here rather than left to the caller's [`SpawnOpts`].
+/// Every native process is spawned with `message_queue_data = off_heap`,
+/// OTP's `off_heap` message-queue residency ("*All* messages in the message
+/// queue will be stored outside the process heap. This implies that *no*
+/// messages in the message queue will be part of a garbage collection of the
+/// process"), forced here rather than left to the caller's [`SpawnOpts`].
 ///
 /// It is not a tuning knob for this tier; it is the only correct residency, for
 /// two independent reasons:
 ///
 /// - **The BEAM-side heap of a native process is never collected.** A native
 ///   process runs no bytecode, so it never reaches the interpreter's
-///   slot-boundary GC -- the scheduler's only garbage-collection point. With
+///   slot-boundary GC, the scheduler's only garbage-collection point. With
 ///   `on_heap` residency, `Process::copy_message_home` copies every inbound
 ///   message into the process's young region, and nothing ever sweeps it: the
 ///   heap grew strictly linearly with message traffic, forever, on every native
-///   pid on the node (the long-lived system hosts -- net_kernel, file_server,
-///   io_server, code_server, global, erpc -- most of all). Measured before this
+///   pid on the node (the long-lived system hosts: net_kernel, file_server,
+///   io_server, code_server, global, erpc, most of all). Measured before this
 ///   flag: 5000 messages consumed, mailbox empty, 200_000 live cells retained.
 /// - **The message outlives the scheduler thread.** A host forwards the inbound
 ///   `Term` to its tokio drive task (`SupervisedGenServer::handle_message`), so

@@ -23,24 +23,22 @@ pub enum ExitDisposition {
 /// return zero or more reply terms. The host (`RustProcessHost`) drives the
 /// trait and integrates with the process table.
 ///
-/// ## BEAM analogy
+/// # BEAM analogy
 ///
 /// The closest OTP equivalent is a scheduled NIF (`enif_schedule_nif`) or a
 /// port driver's `output` callback: a Rust function called by the VM when a
 /// message arrives, with access to a term heap for producing results.
-/// OTP source: `erts/emulator/beam/erl_nif.c:3538` -- `enif_schedule_nif`.
-/// DREAM's `RustProcess` is simpler: it is
-/// not a NIF (no C ABI) and it does not need to schedule sub-tasks; it just
-/// consumes messages.
+/// `RustProcess` is simpler: it has no C ABI and does not schedule sub-tasks;
+/// it just consumes messages.
 ///
-/// ## Bounds
+/// # Bounds
 ///
 /// - `Send + Sync`: the host may be moved to a scheduler thread, and the
 ///   `Resource<T>` wrapper requires `Sync` so that `ResourceRef` clones
 ///   held by multiple processes can coexist safely.
 /// - `'static`: no borrows from the call stack.
 ///
-/// ## Scope
+/// # Scope
 ///
 /// The trait deliberately exposes no scheduler handle or peer-send operation.
 /// It receives a message, may mutate its state, and returns terms to its
@@ -66,7 +64,7 @@ pub trait RustProcess: Send + Sync + 'static {
     /// list of reply terms; the host enqueues each reply into the indicated
     /// target mailbox (see `RustProcessHost::drive`).
     ///
-    /// ## Contract
+    /// # Contract
     ///
     /// - Should not panic, but a panic is *contained*: the drive site catches
     ///   it and terminates this process with an abnormal `rust_panic` exit
@@ -74,7 +72,7 @@ pub trait RustProcess: Send + Sync + 'static {
     ///   It never unwinds into the driving scheduler thread or takes the VM
     ///   down. See `RustProcessHost::drive`.
     /// - Must not perform blocking I/O on the caller thread unless the caller
-    ///   is known to be async-aware (e.g. a `tokio::spawn` context).
+    ///   is known to be async-aware (for example a `tokio::spawn` context).
     fn handle_message(&mut self, msg: Term) -> Vec<Term>;
 
     /// Called immediately before a VM-side exit tears this native process
