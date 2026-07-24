@@ -18,9 +18,9 @@
 //!
 //! ## OTP reference
 //!
-//! `lib/kernel/src/net_adm.erl::host_file/0` calls `file:path_consult/2` on
-//! the list `[".", $HOME, code:root_dir()]` with filename `".hosts.erlang"`.
-//! Since `net_adm.beam` is pure Erlang that runs inside the DREAM interpreter,
+//! `net_adm:host_file/0` calls `file:path_consult/2` on the list
+//! `[".", $HOME, code:root_dir()]` with filename `".hosts.erlang"`. Since
+//! `net_adm.beam` is pure Erlang that runs inside the DREAM interpreter,
 //! `host_file/0` works without any Rust-side special-casing as long as the
 //! `file` BIF surface is functional. This module provides the Rust-level
 //! parser for operators and tooling that need the host list before the
@@ -127,11 +127,11 @@ fn candidate_dirs() -> Vec<PathBuf> {
 /// Try to read and parse `.hosts.erlang` from the OTP search path.
 ///
 /// Returns `Ok(hosts)` for the first file that parses successfully, or
-/// `Ok(vec![])` when no `.hosts.erlang` file is found on the search path
-/// (the same result `net_adm:host_file/0` would return on a node with no
-/// file: it returns `{error, enoent}` to the BEAM caller, but for the
-/// Rust-level boot cache we return an empty list -- the BEAM call still
-/// goes through the `file:path_consult` path and is authoritative).
+/// `Ok(vec![])` when no `.hosts.erlang` file is found on the search path.
+/// (`net_adm:host_file/0` would return `{error, enoent}` to the BEAM caller
+/// in that case, but for the Rust-level boot cache an empty list is returned;
+/// the BEAM call still goes through the `file:path_consult` path and is
+/// authoritative.)
 ///
 /// I/O errors on individual candidates are silently skipped (the next
 /// candidate is tried), matching OTP's `file:path_consult/2` semantics.

@@ -1,19 +1,18 @@
 //! `dream.toml` parsing and layered VM configuration.
 //!
-//! `dream.toml` is DREAM's ergonomic single-file front door for the VM's own
-//! knobs (node name, cookie, code paths, logging, scheduler/dist settings).
-//! C BEAM has no equivalent single file; it spreads related knobs across
-//! `vm.args` + `sys.config` + `-args_file`. `dream.toml` configures *the VM*;
-//! `sys.config` configures *the applications running on the VM*.
+//! `dream.toml` is DREAM's single-file front door for the VM's own knobs
+//! (node name, cookie, code paths, logging, scheduler/dist settings). OTP's
+//! launcher has no equivalent single file; it spreads related knobs across
+//! `vm.args`, `sys.config`, and `-args_file`. `dream.toml` configures the VM;
+//! `sys.config` configures the applications running on the VM.
 //!
 //! ## Precedence
 //!
 //! Highest wins: **CLI flags > environment variables > `dream.toml` >
-//! built-in defaults.** Each
-//! field resolves independently (a node name from a CLI flag does not force
-//! the cookie to also come from the CLI). [`resolve`] implements this as a
-//! per-field first-`Some` fold over `[cli, env, file]`, falling back to the
-//! built-in default.
+//! built-in defaults.** Each field resolves independently (a node name from a
+//! CLI flag does not force the cookie to also come from the CLI). [`resolve`]
+//! implements this as a per-field first-`Some` fold over `[cli, env, file]`,
+//! falling back to the built-in default.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -34,7 +33,7 @@ use serde::Deserialize;
 ///
 /// | Mode              | Missing-cookie behaviour                           |
 /// |-------------------|----------------------------------------------------|
-/// | `auto_mint`       | Call `erly_cookie::ensure_default` -- silently     |
+/// | `auto_mint`       | Call `erly_cookie::ensure_default` to silently     |
 /// |                   | mint (or reuse) `~/.erlang.cookie`. The historical |
 /// |                   | default; zero operator friction.                   |
 /// | `warn_if_missing` | Log WARN and proceed with the empty-string cookie  |
@@ -100,10 +99,10 @@ impl CookieMode {
 /// |            | historical pre-embed behaviour).                            |
 ///
 /// The bypass mode (`ERL_DIST_PORT`) skips EPMD entirely and ignores this
-/// knob -- there is no EPMD in that path to embed or reach.
+/// knob: there is no EPMD in that path to embed or reach.
 ///
-/// OTP reference: `erts/etc/common/erlexec.c` + `lib/kernel/src/erl_epmd.erl`
-/// -- `erl` starts `epmd -daemon` on first node when none is running.
+/// OTP's `erl` starts `epmd -daemon` on first node when no external EPMD is
+/// running; the `auto` mode mirrors that behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EpmdMode {
     /// Embed if the configured EPMD address is free, else use the external one.
@@ -168,7 +167,7 @@ pub struct TlsConfig {
 ///
 /// Each `${VAR}` in the string is replaced with the value of the environment
 /// variable named `VAR`. Unknown or unset variables are left as the literal
-/// `${VAR}` -- the substitution never crashes and never replaces with an empty
+/// `${VAR}`: the substitution never crashes and never replaces with an empty
 /// string for a missing variable. Nested or malformed patterns (`$VAR`,
 /// `${VAR` without a closing brace) are left verbatim.
 ///
@@ -185,7 +184,7 @@ pub struct TlsConfig {
 /// ```
 ///
 /// OTP's `relx` / mix-release `RELEASE_NODE` uses a similar `${VAR}` expansion
-/// convention (`relx` calls it "overlay variables").  The `{}` braces are
+/// convention (`relx` calls it "overlay variables"). The `{}` braces are
 /// required; bare `$VAR` is NOT substituted (ambiguous in hostnames).
 pub fn substitute_env_vars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -238,9 +237,9 @@ pub struct VmConfig {
     /// `None` means use the `~/.erlang.cookie` default at dist start.
     pub cookie: Option<String>,
     /// File-level code-path directories (`[code] paths`). These feed the same
-    /// `dreamvm-code-server` resolver D1 fills from `-pa`/`-pz`/`ERL_LIBS`;
-    /// `dream.toml` sits at precedence rung 3 of ADR 0010's path order
-    /// (below the flags + `ERL_LIBS`, above the `.boot` `{path,...}`).
+    /// `dreamvm-code-server` resolver the CLI fills from `-pa`, `-pz`, and
+    /// `ERL_LIBS`. `dream.toml` sits below those flags and above the
+    /// `.boot` `{path,...}` entries in the code-path order.
     pub code_paths: Vec<PathBuf>,
     /// Logging configuration consumed by `dreamvm-logging::configure`.
     pub logging: LoggingConfig,
@@ -252,7 +251,7 @@ pub struct VmConfig {
     pub dist: DistConfig,
     /// Cluster-formation knobs (the seed nodes the daemon dials on boot).
     pub cluster: ClusterConfig,
-    /// Boot config: auto-start list (ADR 0012: OTP path is the only path).
+    /// Boot config: the auto-start application list and code-loading mode.
     pub boot: BootConfig,
     /// The `HEART_COMMAND` value, when present in the environment.
     pub heart_command: Option<String>,
@@ -313,16 +312,16 @@ pub struct LoggingConfig {
     ///
     /// Precedence: `DREAM_LOG_FILE` (env rung) > `dream.toml [logging] file`
     /// (file rung) > `None` (stderr). The env rung mirrors `DREAM_LOG` /
-    /// `DREAM_LOG_FORMAT` -- an operator can route the VM log to a file
+    /// `DREAM_LOG_FORMAT`: an operator can route the VM log to a file
     /// without disturbing a `dream.toml`.
     pub file: Option<PathBuf>,
     /// Optional size-based rotation for the file target. `None` (the default)
-    /// means an unbounded single file -- the historical behaviour, fine for
+    /// means an unbounded single file, the historical behaviour, fine for
     /// trace sessions. `Some(_)` arms size-based rolling for long-lived daemon
     /// logging. Only meaningful when `file` is `Some`; ignored for stderr.
     ///
     /// Knob names mirror OTP's `logger_std_h` (`max_no_bytes`,
-    /// `max_no_files`, see `lib/kernel/src/logger_h_common.erl`).
+    /// `max_no_files`).
     pub rotation: Option<LogRotation>,
 }
 
@@ -334,8 +333,7 @@ pub struct LoggingConfig {
 /// rotation. [`DreamToml::parse`] rejects partial and zero-valued policies so
 /// an operator does not request rotation and receive an unbounded file.
 ///
-/// Reference: OTP `lib/kernel/src/logger_std_h.erl` `{max_no_bytes,
-/// max_no_files}` (the `logger_std_h` file handler's wrap mode).
+/// Reference: OTP `logger_std_h`'s `{max_no_bytes, max_no_files}` wrap mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogRotation {
     /// Roll the active file once it reaches this many bytes. OTP analogue:
@@ -425,11 +423,10 @@ pub struct CrashdumpConfig {
     /// Maximum seconds to spend writing the crashdump before truncation.
     ///
     /// OTP's `ERL_CRASH_DUMP_SECONDS` (default 30 seconds in OTP; `None` here
-    /// = no timeout, which is DREAM's default -- large crashdumps are not yet
-    /// a concern). When `Some(0)`, the dump is attempted but truncated
-    /// immediately if writing takes any time (OTP semantics: `0` disables the
-    /// dump entirely -- DREAM follows the OTP interpretation of `0` as "no
-    /// dump" when the value is 0; a `None` means uncapped).
+    /// means no timeout, which is DREAM's default, since large crashdumps are
+    /// not yet a concern). When `Some(0)`, the dump is attempted but truncated
+    /// immediately if writing takes any time. A `None` means uncapped; a `0`
+    /// value disables the dump entirely, matching OTP's interpretation of `0`.
     pub dump_seconds: Option<u64>,
     /// The on-disk format(s) to emit when a crashdump is triggered.
     /// Default: [`CrashdumpFormat::Both`].
@@ -439,39 +436,38 @@ pub struct CrashdumpConfig {
 /// Scheduler bind type (`+stbt` / `+sbt`).
 ///
 /// Controls how the emulator binds scheduler threads to CPU cores. DREAM
-/// accepts the value for forward-compatibility with stock OTP `vm.args` files
-/// but does not yet implement CPU affinity (tokio owns the thread pool). The
+/// accepts the value for compatibility with stock OTP `vm.args` files but
+/// does not yet implement CPU affinity (tokio owns the thread pool). The
 /// stored value is surfaced via `erlang:system_info(scheduler_bind_type)`.
 ///
-/// OTP reference: `erts/emulator/beam/erl_cpu_topology.c:erts_init_scheduler_bind_type_string`.
+/// Accepted strings match OTP's `erts_init_scheduler_bind_type_string`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SchedulerBindType {
-    /// `u` -- no binding (the OTP default when no topology info is available).
+    /// `u`, no binding (the OTP default when no topology info is available).
     #[default]
     Unbound,
-    /// `db` -- default bind (OTP chooses based on detected topology).
+    /// `db`, default bind (OTP chooses based on detected topology).
     DefaultBind,
-    /// `s` -- spread across cores.
+    /// `s`, spread across cores.
     Spread,
-    /// `ps` -- processor spread.
+    /// `ps`, processor spread.
     ProcessorSpread,
-    /// `ts` -- thread spread.
+    /// `ts`, thread spread.
     ThreadSpread,
-    /// `tnnps` -- thread-no-node-processor spread.
+    /// `tnnps`, thread-no-node-processor spread.
     ThreadNoNodeProcessorSpread,
-    /// `nnps` -- no-node-processor spread.
+    /// `nnps`, no-node-processor spread.
     NoNodeProcessorSpread,
-    /// `nnts` -- no-node-thread spread.
+    /// `nnts`, no-node-thread spread.
     NoNodeThreadSpread,
-    /// `ns` -- no spread.
+    /// `ns`, no spread.
     NoSpread,
 }
 
 impl SchedulerBindType {
     /// Parse an OTP bind-type string. Returns `None` for unrecognised values.
     ///
-    /// Accepted strings match `erts_init_scheduler_bind_type_string` in
-    /// `erl_cpu_topology.c`.
+    /// Accepted strings match OTP's `erts_init_scheduler_bind_type_string`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "u" => Some(Self::Unbound),
@@ -495,21 +491,21 @@ pub struct SchedulerConfig {
     /// host-derived default.
     pub schedulers: Option<usize>,
 
-    /// `+P <N>` -- maximum number of simultaneously existing processes.
+    /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
     /// OTP default: 262 144 (2^18). The `erl` default is actually 1 048 576
     /// (2^20) but DREAM's process table starts at 262 144 unless the operator
-    /// raises it. Range: 1 024 -- 134 217 727 (2^7 -- 2^27).
+    /// raises it. Range: 1 024 to 134 217 727 (2^7 to 2^27).
     pub max_processes: Option<u64>,
 
-    /// `+e <N>` -- maximum number of ETS tables.
+    /// `+e <N>`, maximum number of ETS tables.
     ///
     /// OTP 29 defaults to 8 192. Smaller values are accepted by the argument
     /// parser and clamped to that minimum when ETS is configured, matching
     /// `erl`. Wired into `EtsRegistry::set_max_tables`.
     pub max_ets_tables: Option<u32>,
 
-    /// `+S <N>` / `+S <N>:<M>` -- scheduler thread count (total).
+    /// `+S <N>` / `+S <N>:<M>`, scheduler thread count (total).
     ///
     /// Distinct from [`Self::schedulers`], which records the file-level value;
     /// this field carries the effective `+S`-compatible value. Zero means the
@@ -523,7 +519,7 @@ pub struct SchedulerConfig {
     /// zero selects the host default and negative values are default-relative.
     pub scheduler_online_count: Option<i32>,
 
-    /// `+K true|false` -- kernel-poll mode.
+    /// `+K true|false`, kernel-poll mode.
     ///
     /// No-op on tokio/Linux (epoll is always active); accepted and stored for
     /// `erlang:system_info(kernel_poll)` readback and stock `vm.args`
@@ -531,7 +527,7 @@ pub struct SchedulerConfig {
     /// the effective value on Linux/tokio is always `true`.
     pub kernel_poll: Option<bool>,
 
-    /// `+stbt` / `+sbt` -- scheduler bind type.
+    /// `+stbt` / `+sbt`, scheduler bind type.
     ///
     /// No-op in DREAM (tokio owns thread placement); stored for
     /// `erlang:system_info(scheduler_bind_type)` readback and stock `vm.args`
@@ -539,7 +535,7 @@ pub struct SchedulerConfig {
     /// value is `Unbound` (tokio does not pin threads to cores).
     pub scheduler_bind_type: Option<SchedulerBindType>,
 
-    /// `[resilience] max_message_queue_len` -- DREAM-only hard cap on a
+    /// `[resilience] max_message_queue_len`, a DREAM-only hard cap on a
     /// process's mailbox length.
     ///
     /// `None` (the default, and the `0` sentinel) leaves mailbox length
@@ -549,23 +545,21 @@ pub struct SchedulerConfig {
     ///
     /// OTP has no equivalent setting, so this is a `dream.toml` option rather
     /// than a `vm.args` passthrough.
-    /// See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: Option<u64>,
 
-    /// `[resilience] max_signal_queue_len` -- DREAM-only hard cap on a
-    /// process's off-heap (in-transit) signal-queue length (M5).
+    /// `[resilience] max_signal_queue_len`, a DREAM-only hard cap on a
+    /// process's off-heap (in-transit) signal-queue length.
     ///
     /// `None` (the default, and the `0` sentinel) means OFF / unbounded: the
-    /// signal-queue path is byte-for-byte C BEAM. OTP places no length bound on
-    /// the in-transit signal queue, so like [`Self::max_message_queue_len`]
-    /// the only provably-additive default is OFF.
+    /// signal-queue path is the OTP default, which places no length bound on
+    /// the in-transit signal queue. Like [`Self::max_message_queue_len`], the
+    /// only provably-additive default is OFF.
     ///
     /// `Some(N)` (N > 0) arms the additive resilience bound: when a process's
-    /// typed signal queue (not-yet-folded Exit / Down / Monitor / Link / Unlink
-    /// signals) reaches `N`, the owning process is terminated with the trappable
-    /// exit reason `{signal_queue_overflow, N}` at its next scheduler slot
-    /// boundary (see `dreamvm-sched`'s M3-colocated check). Signals are never
-    /// dropped or reordered.
+    /// typed signal queue (not-yet-folded Exit / Down / Monitor / Link /
+    /// Unlink signals) reaches `N`, the owning process is terminated with the
+    /// trappable exit reason `{signal_queue_overflow, N}` at its next
+    /// scheduler slot boundary. Signals are never dropped or reordered.
     pub max_signal_queue_len: Option<u64>,
 }
 
@@ -577,22 +571,21 @@ pub struct DistConfig {
     /// `inet_dist_listen_min`/`max`.
     pub port_range: Option<(u16, u16)>,
     /// TLS material for node-to-node distribution (the `-proto_dist inet_tls`
-    /// equivalent, v0.5 C5). `None` -> plaintext dist (the default). `Some`
-    /// carries the cert/key/CA PEM paths + verify posture; the boot path
-    /// (`dreamvm daemon`, an L9 consumer) builds a
-    /// `dreamvm_distribution::DistTlsConfig` from it and calls
-    /// `DreamNode::with_tls`. This crate deliberately does not depend on
+    /// equivalent). `None` means plaintext dist (the default). `Some`
+    /// carries the cert/key/CA PEM paths and verify posture; the boot path
+    /// builds a `dreamvm-distribution` transport config from it and enables
+    /// TLS. This crate deliberately does not depend on
     /// `dreamvm-distribution`, so it carries the parsed material forward as
-    /// plain data rather than constructing the transport config itself --
-    /// the same out-of-domain stance it takes for `[code] paths`.
+    /// plain data rather than constructing the transport itself, the same
+    /// out-of-domain stance it takes for `[code] paths`.
     pub tls: Option<DistTlsParams>,
     /// The EPMD daemon address (`[dist] epmd = "host:port"`; `--epmd-address`).
-    /// `None` (the default) -> the standard `127.0.0.1:4369`, matching OTP's
-    /// `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` defaults. A non-default value lets a
-    /// node register with a private EPMD on an ephemeral port -- the knob the
-    /// acceptance harness and parallel dist tests use to stop contending for the
-    /// well-known port (#53). Carried forward as a resolved [`SocketAddr`] so the
-    /// boot path threads it straight into `DreamNode::with_epmd`.
+    /// `None` (the default) selects the standard `127.0.0.1:4369`, matching
+    /// OTP's `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` defaults. A non-default value
+    /// lets a node register with a private EPMD on an ephemeral port, which
+    /// the acceptance harness and parallel dist tests use to avoid contending
+    /// for the well-known port. Carried forward as a resolved [`SocketAddr`]
+    /// so the boot path threads it straight into the node builder.
     pub epmd: Option<SocketAddr>,
     /// Whether the daemon embeds its own EPMD daemon, uses an external one, or
     /// auto-detects (the default). See [`EpmdMode`]. Resolved from
@@ -600,25 +593,25 @@ pub struct DistConfig {
     /// `--epmd-mode` CLI flag. Ignored in the `ERL_DIST_PORT` bypass path,
     /// which skips EPMD entirely.
     pub epmd_mode: EpmdMode,
-    /// Fixed distribution listen port from `ERL_DIST_PORT`, an ADDITIVE DREAM
-    /// extension for the container pattern (NOT an OTP env var -- OTP 29 has
-    /// none; OTP's own EPMD-less mechanism is a pluggable `epmd_module`, see
-    /// [`DistConfig::epmd_module`]). When `Some`, the daemon binds this exact
-    /// port and EPMD registration is bypassed (peers that also know the port can
-    /// connect directly without EPMD lookup). Takes precedence over `port_range`
-    /// and `--listen-port`. `None` = use `port_range` / ephemeral + EPMD.
+    /// Fixed distribution listen port from `ERL_DIST_PORT`, an additive DREAM
+    /// extension for the container pattern (not an OTP env var: OTP 29 has
+    /// none, and OTP's own EPMD-less mechanism is a pluggable `epmd_module`,
+    /// see [`DistConfig::epmd_module`]). When `Some`, the daemon binds this
+    /// exact port and EPMD registration is bypassed (peers that also know the
+    /// port can connect directly without EPMD lookup). Takes precedence over
+    /// `port_range` and `--listen-port`. `None` means use `port_range` or
+    /// ephemeral plus EPMD.
     pub erl_dist_port: Option<u16>,
     /// The resolved distribution `epmd_module` (OTP parity for
-    /// `net_kernel:epmd_module/0`). `None` = the default `erl_epmd` (contact an
-    /// `epmd` daemon); `Some(mod)` names a custom module supplied via
-    /// `-epmd_module Mod` or `-kernel epmd_module Mod` in `vm.args`. Resolved by
-    /// with OTP's precedence and its both-specified error. Read
+    /// `net_kernel:epmd_module/0`). `None` means the default `erl_epmd`
+    /// (contact an `epmd` daemon); `Some(mod)` names a custom module supplied
+    /// via `-epmd_module Mod` or `-kernel epmd_module Mod` in `vm.args`,
+    /// resolved with OTP's precedence and its both-specified error. Read
     /// [`DistConfig::effective_epmd_module`] for the effective name.
     ///
-    /// OTP source: `net_kernel:epmd_module/0`
-    /// (`lib/kernel/src/net_kernel.erl:2509`) reads exactly these two sources --
-    /// `application:get_env(kernel, epmd_module)` and
-    /// `init:get_argument(epmd_module)` -- and defaults to `erl_epmd`.
+    /// OTP reads exactly two sources: `application:get_env(kernel,
+    /// epmd_module)` and `init:get_argument(epmd_module)`, defaulting to
+    /// `erl_epmd` when neither is set.
     pub epmd_module: Option<String>,
 }
 
@@ -627,7 +620,7 @@ impl DistConfig {
     /// OTP default `erl_epmd` when none is set.
     ///
     /// Mirrors `net_kernel:epmd_module/0`'s `{undefined, undefined} -> erl_epmd`
-    /// arm (`lib/kernel/src/net_kernel.erl:2509`).
+    /// arm.
     pub fn effective_epmd_module(&self) -> &str {
         self.epmd_module.as_deref().unwrap_or("erl_epmd")
     }
@@ -644,7 +637,7 @@ impl DistConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClusterConfig {
     /// Node names (`name@host`) the daemon dials on boot and keeps reconnecting
-    /// to while it runs. Order is preserved but not significant -- every seed is
+    /// to while it runs. Order is preserved but not significant: every seed is
     /// dialed. A node's own name appearing here is dialed-and-ignored (the dial
     /// resolves to self; OTP's `sync_nodes` lists likewise tolerate self).
     pub seed_nodes: Vec<String>,
@@ -665,31 +658,31 @@ pub struct ClusterConfig {
 /// |               | the `.boot` script. Referencing an unloaded module raises |
 /// |               | `undef` immediately rather than triggering a disk search. |
 /// | `minimal`     | OTP's minimal kernel supervision tree (no distribution,  |
-/// |               | no `user_drv`). *Not* a code-loading mode -- code loading |
+/// |               | no `user_drv`). Not a code-loading mode; code loading    |
 /// |               | stays on-demand like `interactive`. Accepted so a release |
 /// |               | `vm.args` with `-mode minimal` boots instead of being    |
 /// |               | rejected; the supervision-tree shaping is a kernel-boot   |
 /// |               | concern outside this crate.                               |
 ///
-/// OTP reference: `code.erl` boot-mode check; `code_server.erl::do_get_object_code`
-/// for the on-demand load gate; `lib/kernel/src/kernel.erl` consumes
+/// OTP's `code.erl` checks the boot mode; `code_server`'s
+/// `do_get_object_code` gates the on-demand load; `kernel.erl` consumes
 /// `-mode minimal` via `init:get_argument(mode)` for the supervision tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BootMode {
-    /// `-mode interactive` -- on-demand code loading (the OTP default).
+    /// `-mode interactive`, on-demand code loading (the OTP default).
     #[default]
     Interactive,
-    /// `-mode embedded` -- no on-demand loading; all modules must be
+    /// `-mode embedded`, no on-demand loading; all modules must be
     /// preloaded by the boot script.
     Embedded,
-    /// `-mode minimal` -- OTP's minimal kernel supervision tree (no
+    /// `-mode minimal`, OTP's minimal kernel supervision tree (no
     /// distribution, no `user_drv`). Consumed by `kernel.erl` via the
-    /// `init:get_argument(mode)` -> `["minimal"]` branch; it is *not* a
+    /// `init:get_argument(mode)` `["minimal"]` branch; it is not a
     /// code-loading mode, so code loading stays on-demand exactly like
-    /// `Interactive`. Accepted here so a release `vm.args` carrying
-    /// `-mode minimal` boots instead of being rejected with `BadBootMode`;
-    /// the supervision-tree shaping itself is a kernel-boot concern outside
-    /// this crate.
+    /// [`Interactive`](Self::Interactive). Accepted here so a release
+    /// `vm.args` carrying `-mode minimal` boots instead of being rejected
+    /// with [`ConfigError::BadBootMode`]; the supervision-tree shaping itself
+    /// is a kernel-boot concern outside this crate.
     Minimal,
 }
 
@@ -722,16 +715,13 @@ impl BootMode {
 
 /// `[boot]` config: OTP application names to auto-start after the `.boot`
 /// script (if any) has run.
-///
-/// ADR 0012: the `controller = "otp" | "rust"` knob is removed. The OTP path
-/// is the canonical and only boot path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BootConfig {
     /// `[boot] start_apps = ["kernel", "my_app"]`. OTP application names to
     /// boot via `application:ensure_all_started/1` after the `.boot` script
     /// (if any) has run. Executed in order; each call blocks until the
     /// application tree is fully started. An empty list (the default) is a
-    /// no-op -- the lazy-load-only path (apps must be started over the wire
+    /// no-op, the lazy-load-only path (apps must be started over the wire
     /// or by the `.boot` script itself).
     pub start_apps: Vec<String>,
 
@@ -748,7 +738,7 @@ pub struct BootConfig {
     pub boot_mode: BootMode,
 }
 
-/// `kernel` application `sync_nodes_*` configuration (#co-3).
+/// `kernel` application `sync_nodes_*` configuration.
 ///
 /// OTP's `kernel` application reads three env keys at start to implement
 /// the cluster-join-wait mechanism used in production release scripts:
@@ -759,7 +749,7 @@ pub struct BootConfig {
 /// - `sync_nodes_mandatory`: a list of node names DREAM must connect to.
 ///   If any fails to connect within the timeout, DREAM aborts boot.
 /// - `sync_nodes_timeout`: the wait budget in milliseconds (default:
-///   `infinity`, i.e. wait forever -- the OTP default, which is rarely
+///   `infinity`, i.e. wait forever, the OTP default, which is rarely
 ///   useful in practice). `None` means infinity.
 ///
 /// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
@@ -767,10 +757,9 @@ pub struct BootConfig {
 /// the `kernel` app env that `sys.config` seeds into `ac_tab` and stores
 /// them here so the boot path can implement the wait loop in Rust.
 ///
-/// ## OTP reference
-///
-/// `lib/kernel/src/kernel.erl::sync_nodes_optional/0` and
-/// `lib/kernel/src/dist_ac.erl::init/1` (synchronisation state machine).
+/// OTP's `kernel_config` validates the three options when the kernel
+/// application starts (`get_sync_timeout/0`, `get_sync_mandatory_nodes/0`,
+/// `get_sync_optional_nodes/0`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SyncNodesConfig {
     /// Nodes that DREAM should attempt to connect to; failures are tolerated
@@ -788,7 +777,7 @@ pub struct SyncNodesConfig {
     pub mandatory: Vec<String>,
 
     /// Maximum milliseconds to wait for synchronisation. `None` = infinity
-    /// (the OTP default, rarely appropriate in k8s -- set a finite timeout
+    /// (the OTP default, rarely appropriate in k8s; set a finite timeout
     /// to prevent indefinite boot hangs).
     ///
     /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
@@ -842,25 +831,23 @@ pub struct HealthConfig {
 /// scheduler and subsystem limits at boot.
 ///
 /// All fields are `None` when not supplied; the daemon applies OTP-matching
-/// defaults for any absent field. Future milestones hook each field into the
-/// relevant subsystem; until the subsystem honours a field, the daemon
-/// `tracing::warn!`s the unsupported flag so the operator sees it was
-/// received but not yet applied.
+/// defaults for any absent field. For a field whose owning subsystem does
+/// not yet consume it, the daemon emits a `tracing::warn!` so the operator
+/// sees the flag was received but not yet applied.
 ///
-/// OTP references:
-/// - `erts/etc/common/erlexec.c` -- the flag-to-emulator-arg translation
-/// - `erts/emulator/beam/erl_init.c` -- the emulator-side flag parsing
+/// OTP translates the flag tokens in `erlexec.c` and parses them on the
+/// emulator side in `erl_init.c`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VmFlags {
-    /// `+P <N>` -- maximum number of simultaneously existing processes.
+    /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
-    /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 -- 134 217 727
-    /// (2^7 -- 2^27); `erl` rounds up to the next power-of-two minus one.
+    /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 to 134 217 727
+    /// (2^7 to 2^27); `erl` rounds up to the next power-of-two minus one.
     pub max_processes: Option<u64>,
 
-    /// `+Q <N>` -- maximum number of simultaneously existing ports.
+    /// `+Q <N>`, maximum number of simultaneously existing ports.
     ///
-    /// OTP default: 65 536. The OTP range is 1 024 -- 134 217 727.
+    /// OTP default: 65 536. The OTP range is 1 024 to 134 217 727.
     pub max_ports: Option<u64>,
 
     /// Total half of `+S N`, `+S N:M`, or `+S N:`.
@@ -876,58 +863,58 @@ pub struct VmFlags {
     /// [`Self::schedulers`]. `None` with a total present is ordinary `+S N`.
     pub schedulers_online: Option<i32>,
 
-    /// `+t <N>` -- atom table capacity.
+    /// `+t <N>`, atom table capacity.
     ///
     /// OTP default: 1 048 576. DREAM's `AtomTable` uses a hard cap; this
     /// field lets the operator raise it (pre-boot only).
     pub atom_table_size: Option<u64>,
 
-    /// `+A <N>` -- async thread pool size (Tokio blocking threads at v0.6).
+    /// `+A <N>`, async thread pool size.
     ///
     /// OTP default: 1. Exposed here so `vm.args` from existing OTP releases
     /// is accepted without a warning.
     pub async_threads: Option<u32>,
 
-    /// `+e <N>` -- maximum number of ETS tables.
+    /// `+e <N>`, maximum number of ETS tables.
     ///
-    /// OTP default: 8 192 (`DB_DEF_MAX_TABS` in `erts/emulator/beam/erl_db.h`).
-    /// The argument parser accepts any non-negative integer. ETS clamps values
-    /// below the default back to 8 192 during initialization, as OTP does.
+    /// OTP default: 8 192 (`DB_DEF_MAX_TABS`). The argument parser accepts
+    /// any non-negative integer. ETS clamps values below the default back to
+    /// 8 192 during initialization, as OTP does.
     pub max_tables: Option<u32>,
 
-    /// `+zdbbl <N>` -- distribution buffer busy limit (KB).
+    /// `+zdbbl <N>`, distribution-buffer busy limit (KB).
     ///
-    /// OTP default: 1 024 KB (1 048 576 bytes). `ERTS_DE_BUSY_LIMIT` in
-    /// `erts/emulator/beam/dist.h`. Governs when the dist sender backs off due
-    /// to buffer pressure. The `+zdbbl` flag value is in KB; DREAM stores it
-    /// in bytes (multiplied by 1 024 at parse time). Not yet wired into the
-    /// dist layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
+    /// OTP default: 1 024 KB (1 048 576 bytes), the `ERTS_DE_BUSY_LIMIT`
+    /// constant. Governs when the dist sender backs off due to buffer
+    /// pressure. The `+zdbbl` flag value is in KB; DREAM stores it in bytes
+    /// (multiplied by 1 024 at parse time). Not yet wired into the dist
+    /// layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
     pub dist_buf_busy_limit: Option<u64>,
 
-    /// `+Bd` / `+Bi` / `+Bc` -- Ctrl-C / break-handler mode.
+    /// `+Bd` / `+Bi` / `+Bc`, Ctrl-C / break-handler mode.
     ///
     /// `d` = default (Ctrl-C drops to the break-handler); `i` = ignore
     /// (Ctrl-C ignored, clean SIGTERM still shuts down); `c` = cooperative
-    /// (the VM installs its own handler). DREAM normalises to `BreakMode` so
-    /// future wiring is typesafe.
+    /// (the VM installs its own handler). DREAM normalises to [`BreakMode`]
+    /// so the resolved value is typed.
     pub break_mode: Option<BreakMode>,
 
-    /// `+W w|e|i` -- the `error_logger` warning-map mode.
+    /// `+W w|e|i`, the `error_logger` warning-map mode.
     ///
     /// OTP's `+W` sets how warning-level events are mapped for the legacy
     /// `error_logger` surface, read back via `error_logger:warning_map/0`:
     /// `w` = `warning` (default), `e` = `error`, `i` = `info`. Wired into the
-    /// `error_logger:warning_map/0` BIF at node boot (`configure_vm_flags`).
+    /// `error_logger:warning_map/0` BIF at node boot.
     pub warning_map: Option<WarningMap>,
 
-    /// `+K true|false` -- kernel-poll enable/disable.
+    /// `+K true|false`, kernel-poll enable/disable.
     ///
     /// No-op on modern OTP/tokio (epoll is always active); stored for
     /// `erlang:system_info(kernel_poll)` readback. `true` = request
     /// kernel-poll; `false` = disable (ignored by DREAM on Linux/tokio).
     pub kernel_poll: Option<bool>,
 
-    /// `+stbt BindType` / `+sbt BindType` -- scheduler bind type.
+    /// `+stbt BindType` / `+sbt BindType`, scheduler bind type.
     ///
     /// No-op in DREAM (tokio owns thread placement); stored for
     /// `erlang:system_info(scheduler_bind_type)` readback. `+stbt` is the
@@ -936,7 +923,7 @@ pub struct VmFlags {
     /// and stores the resolved [`SchedulerBindType`].
     pub scheduler_bind_type: Option<SchedulerBindType>,
 
-    /// `+fnl` / `+fnu[wie]` / `+fna[wie]` -- filename encoding at the OS
+    /// `+fnl` / `+fnu[wie]` / `+fna[wie]`, filename encoding at the OS
     /// boundary.
     ///
     /// `None` (the default) means the operator did not request an encoding;
@@ -946,7 +933,7 @@ pub struct VmFlags {
     /// is carried separately in [`VmFlags::filename_warning_mode`].
     pub filename_encoding: Option<FilenameEncoding>,
 
-    /// `+fnu[wie]` / `+fna[wie]` -- the wrongly-coded-name warning mode glued
+    /// `+fnu[wie]` / `+fna[wie]`, the wrongly-coded-name warning mode glued
     /// onto the `+fnu`/`+fna` flag.
     ///
     /// Selects how the emulator reports a filename it cannot decode under the
@@ -955,33 +942,30 @@ pub struct VmFlags {
     /// `+fnl` (latin-1 has no wrongly-coded concept, so OTP's `case 'l':` never
     /// consults a warning mode).
     ///
-    /// Parsed and carried; the honoring (skip/warn/error on wrongly-coded names
-    /// in directory listings) is a deferred sub-chunk: it needs a
-    /// wrongly-coded-name channel DREAM does not yet surface, rooted in the
-    /// latent erly `fs_ops` decodable-vs-undecodable gap (see
-    /// `docs/crates/dreamvm-bif-file.md` Deferred). On the supported UTF-8
-    /// target no wrongly-coded name arises, so the mode is unobservable today.
-    /// Mirrors the parsed-and-stored posture of other filename-mode flags.
+    /// Parsed and carried. The honoring path (skip/warn/error on wrongly-coded
+    /// names in directory listings) is not yet wired: it needs a
+    /// wrongly-coded-name channel DREAM does not yet surface. On the supported
+    /// UTF-8 target no wrongly-coded name arises, so the mode is unobservable
+    /// today.
     ///
-    /// OTP reference: `erts/emulator/beam/erl_init.c` (`case 'f':`,
-    /// `ERL_FILENAME_WARNING_{WARNING,IGNORE,ERROR}`).
+    /// OTP's `erl_init.c` `case 'f':` maps the suffix to the
+    /// `ERL_FILENAME_WARNING_{WARNING,IGNORE,ERROR}` constants.
     pub filename_warning_mode: Option<FilenameWarningMode>,
 
-    /// `+pc latin1|unicode` -- the node-wide printable-character range.
+    /// `+pc latin1|unicode`, the node-wide printable-character range.
     ///
     /// `None` (no flag) means the OTP default (`latin1`); the daemon installs
     /// the resolved range so `io:printable_range/0` reports it and `~tp`/`~tP`
     /// honour it. See [`PrintableRange`].
     pub printable_range: Option<PrintableRange>,
 
-    /// `+C no_time_warp | single_time_warp | multi_time_warp` -- the node's
+    /// `+C no_time_warp | single_time_warp | multi_time_warp`, the node's
     /// time-warp mode, read back by `erlang:system_info(time_warp_mode)`.
     ///
-    /// `None` (no flag) means OTP 29's default, `multi_time_warp` (verified
-    /// live vs the mise-pinned OTP 29.0.1; `erl_init.c::set_default_time_adj`
-    /// sets `ERTS_MULTI_TIME_WARP_MODE`). The daemon installs the resolved mode
-    /// via `dreamvm_process::set_time_warp_mode` so `system_info` reports it and
-    /// the coupled `time_offset` / `tolerant_timeofday` reads follow. See
+    /// `None` (no flag) means OTP 29's default, `multi_time_warp`
+    /// (`set_default_time_adj` sets `ERTS_MULTI_TIME_WARP_MODE`). The daemon
+    /// installs the resolved mode so `system_info` reports it and the coupled
+    /// `time_offset` / `tolerant_timeofday` reads follow. See
     /// [`TimeWarpMode`].
     pub time_warp_mode: Option<TimeWarpMode>,
 }
@@ -989,41 +973,40 @@ pub struct VmFlags {
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakMode {
-    /// `+Bd` -- default OTP break-handler (Ctrl-C prompts abort/continue).
+    /// `+Bd`, default OTP break-handler (Ctrl-C prompts abort/continue).
     Default,
-    /// `+Bi` -- ignore Ctrl-C; the VM shuts down only on SIGTERM.
+    /// `+Bi`, ignore Ctrl-C; the VM shuts down only on SIGTERM.
     Ignore,
-    /// `+Bc` -- cooperative: the VM installs its own break handler.
+    /// `+Bc`, cooperative: the VM installs its own break handler.
     Cooperative,
 }
 
 /// The `error_logger` warning-map mode (`+W`).
 ///
 /// OTP's `+W` flag sets how warning-level `error_logger` events are mapped,
-/// read back via `error_logger:warning_map/0`
-/// (`erts/emulator/beam/erl_init.c::erl_start` `case 'W'` ->
-/// `erts_error_logger_warnings`).
+/// read back via `error_logger:warning_map/0` (the `erl_init.c` `case 'W'`
+/// sets `erts_error_logger_warnings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarningMap {
-    /// `+W w` -- warnings stay `warning` (the OTP default).
+    /// `+W w`, warnings stay `warning` (the OTP default).
     Warning,
-    /// `+W e` -- warnings are mapped to `error`.
+    /// `+W e`, warnings are mapped to `error`.
     Error,
-    /// `+W i` -- warnings are mapped to `info`.
+    /// `+W i`, warnings are mapped to `info`.
     Info,
 }
 
 /// Printable-character range (`+pc latin1|unicode`).
 ///
 /// Sets the node-wide range `io:printable_range/0` reports and the `~tp`/`~tP`
-/// string-vs-list heuristic consults. OTP defaults to `latin1`
-/// (`erts/emulator/beam/erl_init.c`); `+pc unicode` widens printable-list
-/// detection to the full Unicode set. Plain `~p`/`~P` ignore the range.
+/// string-vs-list heuristic consults. OTP defaults to `latin1` (set in
+/// `erl_init.c`); `+pc unicode` widens printable-list detection to the full
+/// Unicode set. Plain `~p`/`~P` ignore the range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintableRange {
-    /// `+pc latin1` (the OTP default) -- only Latin-1 codepoints are printable.
+    /// `+pc latin1` (the OTP default), only Latin-1 codepoints are printable.
     Latin1,
-    /// `+pc unicode` -- the full Unicode printable set is printable.
+    /// `+pc unicode`, the full Unicode printable set is printable.
     Unicode,
 }
 
@@ -1031,22 +1014,24 @@ pub enum PrintableRange {
 ///
 /// Selects the mode `erlang:system_info(time_warp_mode)` reports and tightens
 /// the monotonic-time / time-offset guarantees. OTP 29's default (no `+C`) is
-/// `multi_time_warp` (`erts/emulator/beam/erl_init.c::set_default_time_adj` ->
-/// `ERTS_MULTI_TIME_WARP_MODE`; verified live vs OTP 29.0.1). DREAM's offset is
-/// stable at boot, which every mode permits, so DREAM honours the selected
-/// label and derives the coupled `time_offset` / `tolerant_timeofday` states
-/// from it in `dreamvm-interp`.
+/// `multi_time_warp` (`set_default_time_adj` sets
+/// `ERTS_MULTI_TIME_WARP_MODE`). DREAM's offset is stable at boot, which
+/// every mode permits, so DREAM honours the selected label and derives the
+/// coupled `time_offset` / `tolerant_timeofday` states from it in
+/// `dreamvm-interp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeWarpMode {
-    /// `+C no_time_warp` -- the offset is fixed for the node's lifetime
-    /// (`time_offset` -> `final`, `tolerant_timeofday` -> `enabled`).
+    /// `+C no_time_warp`, the offset is fixed for the node's lifetime
+    /// (`time_offset` becomes `final`, `tolerant_timeofday` becomes
+    /// `enabled`).
     NoTimeWarp,
-    /// `+C single_time_warp` -- one offset adjustment permitted at boot
-    /// finalisation (`time_offset` -> `preliminary`,
-    /// `tolerant_timeofday` -> `disabled`).
+    /// `+C single_time_warp`, one offset adjustment permitted at boot
+    /// finalisation (`time_offset` becomes `preliminary`,
+    /// `tolerant_timeofday` becomes `disabled`).
     SingleTimeWarp,
-    /// `+C multi_time_warp` (the OTP 29 default) -- the offset may change at any
-    /// time (`time_offset` -> `volatile`, `tolerant_timeofday` -> `disabled`).
+    /// `+C multi_time_warp` (the OTP 29 default), the offset may change at
+    /// any time (`time_offset` becomes `volatile`, `tolerant_timeofday`
+    /// becomes `disabled`).
     MultiTimeWarp,
 }
 
@@ -1073,27 +1058,26 @@ impl TimeWarpMode {
 /// mode* (warning / ignore / error). The base letter, not the suffix, decides
 /// `native_name_encoding/0`:
 ///
-/// - `l` -> `ERL_FILENAME_LATIN1` -> reports `latin1`.
-/// - `u[wie]` -> `ERL_FILENAME_UTF8` -> reports `utf8`.
-/// - `a[wie]` -> `ERL_FILENAME_UNKNOWN` -> auto: `erts_init_sys_common_misc`
-///   resolves it from the locale (`LC_ALL`/`LC_CTYPE`/`LANG` containing
-///   `UTF-8` -> `utf8`, else `latin1`). This is also the behaviour when no
-///   `+fn*` flag is given (the default `user_filename_encoding` is `UNKNOWN`
-///   on non-Windows).
+/// - `l` maps to `ERL_FILENAME_LATIN1`, which reports `latin1`.
+/// - `u[wie]` maps to `ERL_FILENAME_UTF8`, which reports `utf8`.
+/// - `a[wie]` maps to `ERL_FILENAME_UNKNOWN`, which is auto:
+///   `erts_init_sys_common_misc` resolves it from the locale
+///   (`LC_ALL`/`LC_CTYPE`/`LANG` containing `UTF-8` selects `utf8`, else
+///   `latin1`). This is also the behaviour when no `+fn*` flag is given (the
+///   default `user_filename_encoding` is `UNKNOWN` on non-Windows).
 ///
 /// The companion `w|i|e` warning-mode suffix is carried separately as a
 /// [`FilenameWarningMode`] (see [`FilenameEncoding::parse`]).
 ///
-/// OTP reference: `erts/emulator/beam/erl_init.c` (`+fn` parse) +
-/// `erts/emulator/sys/common/erl_sys_common_misc.c`
-/// (`erts_init_sys_common_misc`, the auto resolution).
+/// OTP parses `+fn` in `erl_init.c` and resolves the auto case in
+/// `erts_init_sys_common_misc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilenameEncoding {
-    /// `+fnl` -- latin-1. `native_name_encoding/0` reports `latin1`.
+    /// `+fnl`, latin-1. `native_name_encoding/0` reports `latin1`.
     Latin1,
-    /// `+fnu[wie]` -- UTF-8. `native_name_encoding/0` reports `utf8`.
+    /// `+fnu[wie]`, UTF-8. `native_name_encoding/0` reports `utf8`.
     Utf8,
-    /// `+fna[wie]` -- auto (locale-detected). Resolves to `utf8` on a UTF-8
+    /// `+fna[wie]`, auto (locale-detected). Resolves to `utf8` on a UTF-8
     /// locale, `latin1` otherwise. Equivalent to supplying no `+fn*` flag.
     Auto,
 }
@@ -1107,12 +1091,12 @@ pub enum FilenameEncoding {
 /// (`file:list_dir/1`): warn-and-skip, skip-silently, or error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilenameWarningMode {
-    /// `w` (or no suffix) -- emit a warning when a wrongly-coded filename is
+    /// `w` (or no suffix), emit a warning when a wrongly-coded filename is
     /// skipped in a directory listing. The OTP default.
     Warning,
-    /// `i` -- silently ignore (skip) wrongly-coded filenames, no warning.
+    /// `i`, silently ignore (skip) wrongly-coded filenames, no warning.
     Ignore,
-    /// `e` -- report an error when a wrongly-coded filename is encountered.
+    /// `e`, report an error when a wrongly-coded filename is encountered.
     Error,
 }
 
@@ -1129,7 +1113,7 @@ impl FilenameEncoding {
     /// - `a` / `aw` / `ai` / `ae` -> [`Auto`](Self::Auto) with the same warning
     ///   modes.
     ///
-    /// Returns `None` for anything else -- a base that is not `l|u|a`, or a
+    /// Returns `None` for anything else: a base that is not `l|u|a`, or a
     /// `u`/`a` suffix that is not `w|i|e` (e.g. `+fnz`, `+fnuz`). OTP's matching
     /// arms print a usage error and `erts_usage()`-abort; DREAM downgrades the
     /// abort to an unrecognised-flag warning at the call site.
@@ -1279,16 +1263,14 @@ pub struct NativeTable {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HealthTable {
-    /// `enabled = true` -- start the health probe listener. Default `false`.
+    /// `enabled = true`, start the health probe listener. Default `false`.
     pub enabled: Option<bool>,
-    /// `bind = "127.0.0.1:9090"` -- address to bind the listener.
+    /// `bind = "127.0.0.1:9090"`, address to bind the listener.
     /// Default `127.0.0.1:9090` when the probe is enabled.
     pub bind: Option<String>,
 }
 
 /// `[boot]` table: `start_apps = ["app"]`.
-///
-/// ADR 0012: the `controller` knob is removed; the OTP path is canonical.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BootTable {
@@ -1299,7 +1281,7 @@ pub struct BootTable {
     pub start_apps: Vec<String>,
 }
 
-/// `[security]` table: cookie and future security-related knobs.
+/// `[security]` table: cookie and security-related knobs.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SecurityTable {
@@ -1361,15 +1343,15 @@ pub struct LoggingTable {
     pub level: Option<String>,
     /// `ring_capacity = 4096`.
     pub ring_capacity: Option<usize>,
-    /// `format = "json"` -- structured JSON output for log shippers.
+    /// `format = "json"`, structured JSON output for log shippers.
     pub format: Option<String>,
-    /// `file = "/var/log/dream/vm.log"` -- route the tracing log to a file.
+    /// `file = "/var/log/dream/vm.log"`, route the tracing log to a file.
     /// The env rung `DREAM_LOG_FILE` takes precedence over this.
     pub file: Option<PathBuf>,
-    /// `max_no_bytes = 10485760` -- roll the file once it reaches this size.
+    /// `max_no_bytes = 10485760`, roll the file once it reaches this size.
     /// Only armed when both this and `max_no_files` are `> 0`.
     pub max_no_bytes: Option<u64>,
-    /// `max_no_files = 5` -- keep at most this many rolled files.
+    /// `max_no_files = 5`, keep at most this many rolled files.
     /// Only armed when both this and `max_no_bytes` are `> 0`.
     pub max_no_files: Option<u32>,
 }
@@ -1382,9 +1364,9 @@ pub struct CrashdumpTable {
     pub enabled: Option<bool>,
     /// `path = "/var/log/dream.dump"`.
     pub path: Option<PathBuf>,
-    /// `dump_seconds = 30` -- budget cap for crashdump write (seconds).
+    /// `dump_seconds = 30`, budget cap for crashdump write (seconds).
     pub dump_seconds: Option<u64>,
-    /// `format = "text" | "cbor" | "both"` -- on-disk format(s) to emit.
+    /// `format = "text" | "cbor" | "both"`, on-disk format(s) to emit.
     /// Absent: `"both"` (the default).
     pub format: Option<String>,
 }
@@ -1407,14 +1389,12 @@ pub struct SchedulerTable {
 /// ```toml
 /// [resilience]
 /// # Kill a process whose mailbox reaches this many messages. 0 / absent =
-/// # OFF (unbounded -- the C BEAM default). DREAM-only; OTP has no analogue.
+/// # OFF (unbounded, the OTP default). DREAM-only; OTP has no analogue.
 /// max_message_queue_len = 100000
 /// # Kill a process whose off-heap (in-transit) signal queue reaches this many
 /// # signals. 0 / absent = OFF (unbounded). DREAM-only; OTP has no analogue.
 /// max_signal_queue_len = 50000
 /// ```
-///
-/// See `docs/design/mailbox-oom-resilience.md`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ResilienceTable {
@@ -1436,22 +1416,22 @@ pub struct DistTable {
     pub port_min: Option<u16>,
     /// `port_max = 9200`.
     pub port_max: Option<u16>,
-    /// `tls_cert = "node.pem"` -- this node's certificate chain (PEM).
+    /// `tls_cert = "node.pem"`, this node's certificate chain (PEM).
     pub tls_cert: Option<PathBuf>,
-    /// `tls_key = "node.key"` -- this node's private key (PEM).
+    /// `tls_key = "node.key"`, this node's private key (PEM).
     pub tls_key: Option<PathBuf>,
-    /// `tls_ca = "ca.pem"` -- the CA bundle (PEM) peers must chain to.
+    /// `tls_ca = "ca.pem"`, the CA bundle (PEM) peers must chain to.
     pub tls_ca: Option<PathBuf>,
-    /// `tls_verify = "mutual" | "server"` -- verify posture. Defaults to
+    /// `tls_verify = "mutual" | "server"`, verify posture. Defaults to
     /// `mutual` when the cert/key/CA are present.
     pub tls_verify: Option<String>,
-    /// `epmd = "127.0.0.1:4369"` -- the EPMD daemon address. A bare `"host"`
-    /// (no `:port`) is rejected at parse time; supply `host:port`. Absent ->
-    /// the standard `127.0.0.1:4369`.
+    /// `epmd = "127.0.0.1:4369"`, the EPMD daemon address. A bare `"host"`
+    /// (no `:port`) is rejected at parse time; supply `host:port`. Absent
+    /// selects the standard `127.0.0.1:4369`.
     pub epmd: Option<String>,
-    /// `epmd_mode = "auto" | "embedded" | "external"` -- whether to embed the
-    /// in-process EPMD daemon. Absent -> `auto`. An unrecognised value is a
-    /// loud parse error. See [`EpmdMode`].
+    /// `epmd_mode = "auto" | "embedded" | "external"`, whether to embed the
+    /// in-process EPMD daemon. Absent selects `auto`. An unrecognised value is
+    /// a loud parse error. See [`EpmdMode`].
     pub epmd_mode: Option<String>,
 }
 
@@ -1515,7 +1495,7 @@ pub enum ConfigError {
     BadPortRange,
     /// A `[dist]` TLS section was partially specified: the cert/key/CA are
     /// all-or-nothing (a half-configured TLS posture would leave the node
-    /// listening plaintext while believing it was secured -- fail loud).
+    /// listening plaintext while believing it was secured; fail loud).
     #[error(
         "dream.toml [dist]: TLS requires tls_cert, tls_key, and tls_ca to all be set (or none)"
     )]
@@ -1555,8 +1535,7 @@ pub enum ConfigError {
     ///
     /// Mirrors `net_kernel:epmd_module/0`'s
     /// `error({invalid_configuration, "either -epmd_module or kernel epmd_module
-    /// should be specified, not both"})` arm
-    /// (`lib/kernel/src/net_kernel.erl:2530`). The message is byte-identical to
+    /// should be specified, not both"})` arm. The message is byte-identical to
     /// OTP's so a differential harness matches on it.
     #[error(
         "invalid_configuration: either -epmd_module or kernel epmd_module should be specified, not both"
@@ -1573,6 +1552,20 @@ impl DreamToml {
     /// Sans-io: the caller reads the file; this validates the shape. Unknown
     /// keys are rejected (`deny_unknown_fields`) so a typo'd knob is a loud
     /// error rather than a silently-ignored setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] variant for any invalid value: an unknown
+    /// key or malformed TOML ([`ConfigError::Toml`]), an out-of-range or
+    /// unrecognised enum value ([`ConfigError::BadLogLevel`],
+    /// [`ConfigError::BadLogFormat`], [`ConfigError::BadCrashdumpFormat`],
+    /// [`ConfigError::BadSchedulerCount`], [`ConfigError::BadProcessLimit`],
+    /// [`ConfigError::BadPortRange`], [`ConfigError::BadEpmdAddress`],
+    /// [`ConfigError::BadEpmdMode`], [`ConfigError::BadCookieMode`],
+    /// [`ConfigError::BadTlsVerify`]), a partial TLS section
+    /// ([`ConfigError::IncompleteTls`]), an incomplete log-rotation policy
+    /// ([`ConfigError::BadLogRotation`]), or a blank `[native.verified_against]`
+    /// entry ([`ConfigError::BadVerifiedAgainst`]).
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let parsed: DreamToml = toml::from_str(text)?;
         if let Some(level) = &parsed.logging.level
@@ -1776,8 +1769,8 @@ pub struct EnvOverrides {
     pub epmd_address: Option<String>,
     /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
     ///
-    /// An ADDITIVE DREAM extension for the container pattern (NOT an OTP env var
-    /// -- OTP 29 has none; OTP's own EPMD-less mechanism is a pluggable
+    /// An additive DREAM extension for the container pattern (not an OTP env
+    /// var: OTP 29 has none, and OTP's own EPMD-less mechanism is a pluggable
     /// `epmd_module`). When set, the node binds the dist listener on this exact
     /// port and does NOT register with EPMD (peers that also set the var can
     /// find each other directly). The env var is the environment-rung
@@ -1816,7 +1809,7 @@ pub struct EnvOverrides {
     /// reports an unrecognized value.
     pub cookie_mode: Option<CookieMode>,
 
-    /// `DREAM_EPMD_MODE` -- embedded / external / auto EPMD policy.
+    /// `DREAM_EPMD_MODE`, embedded / external / auto EPMD policy.
     ///
     /// Accepted values: `"auto"` (default), `"embedded"`, `"external"`. Sits
     /// at the env rung (above `dream.toml [dist] epmd_mode`, below the
@@ -2038,9 +2031,9 @@ pub struct CliOverrides {
     pub cookie: Option<String>,
     /// `--log-level` -> primary log level.
     pub log_level: Option<String>,
-    /// `--epmd-address` -> the EPMD daemon `host:port`. Highest precedence;
+    /// `--epmd-address`, the EPMD daemon `host:port`. Highest precedence;
     /// beats the `dream.toml [dist] epmd`. A bad value is dropped at resolve
-    /// time (the file value, then the default, then takes over) -- the CLI
+    /// time (the file value, then the default, then takes over); the CLI
     /// layer surfaces the parse error before it reaches here.
     pub epmd_address: Option<String>,
     /// `--epmd-mode` -> embedded / external / auto EPMD policy. Highest

@@ -1,23 +1,21 @@
-//! `vm.args` -> [`crate::CliOverrides`] projection.
+//! `vm.args` projection into [`crate::CliOverrides`].
 //!
 //! `vm.args` is OTP's release-time argument file: the lines in it are exactly
 //! the flags `erl` would otherwise take on its command line (`erl -args_file
 //! vm.args`). For DREAM it is the OTP-release-compatibility front door to the
 //! same VM knobs `dream.toml` and the CLI flags configure.
 //!
-//! Because `vm.args` *is* the command line, its entries feed the precedence
+//! Because `vm.args` is the command line, its entries feed the precedence
 //! chain at the CLI rung: a `-name` in `vm.args` is as authoritative as a
-//! `--name` flag. (D1 already projects the `-pa`/`-pz` entries to code-path
-//! directories through the same reasoning; B2 projects the remaining VM
-//! knobs.) When both an explicit CLI flag and a `vm.args` entry are present,
-//! the explicit flag wins -- see [`CliOverrides::merge_over`].
+//! `--name` flag. The `-pa`/`-pz` entries are projected to code-path
+//! directories through the same code-server resolver; this module projects the
+//! remaining VM knobs. When both an explicit CLI flag and a `vm.args` entry
+//! are present, the explicit flag wins (see [`CliOverrides::merge_over`]).
 //!
-//! OTP source: `erl` consults `vm.args` via `-args_file`; `-name`/`-sname`
-//! set the node name and `-setcookie` the distribution cookie
-//! (`~/github/erlang/otp/erts/etc/common/erlexec.c` arg handling;
-//! `~/github/erlang/otp/lib/kernel/src/net_kernel.erl` for `-name`/`-sname`
-//! semantics). Generic `-Name Value` flags are surfaced for callers that need
-//! release-specific knobs DREAM does not model as typed fields.
+//! OTP's `erl` consults `vm.args` via `-args_file`; `-name`/`-sname` set the
+//! node name and `-setcookie` the distribution cookie. Generic `-Name Value`
+//! flags are surfaced for callers that need release-specific knobs DREAM does
+//! not model as typed fields.
 
 use erly_config::VmArgs;
 
@@ -42,8 +40,7 @@ const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
 /// - [`report_unrecognized_vm_flags`] can distinguish "unknown to DREAM" flags
 ///   from "known but not yet wired" ones (both end up in `parse_vm_flags`'s
 ///   `unknown` return, but the set here is the ground truth for recognition).
-/// - Future callers can consult one canonical list without duplicating
-///   knowledge.
+/// - Callers can consult one canonical list without duplicating knowledge.
 ///
 /// OTP also accepts a large number of emulator flags that are silently passed
 /// through (`+R`, `+T`, `+M*`, `+B`, `+Di`, `+J`, `+SP`, `+SDcpu`,
@@ -88,9 +85,9 @@ impl CliOverrides {
     ///   string is available via [`vm_arg_value`] for diagnostic purposes).
     ///
     /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
-    /// `-pa`/`-pz` are D1's code-path territory, while the CLI layer resolves
-    /// logging from OTP's `kernel` application environment (`sys.config` and
-    /// `-kernel logger_level LEVEL`). Unrecognised flags are available via
+    /// `-pa`/`-pz` feed the code-server resolver directly, while the CLI layer
+    /// resolves logging from OTP's `kernel` application environment (`sys.config`
+    /// and `-kernel logger_level LEVEL`). Unrecognised flags are available via
     /// [`vm_arg_value`].
     pub fn from_vm_args(args: &VmArgs) -> Self {
         let first_value = |name: &str| {
@@ -180,8 +177,8 @@ impl CliOverrides {
 /// usage errors. This permissive function remains useful to read one setting
 /// from partially supported arguments.
 ///
-/// OTP reference: `erts/etc/common/erlexec.c` switch-on-`argv[i][1]` for the
-/// full set of handled `+` flags.
+/// OTP translates the `+` flags in `erlexec.c` (the switch on
+/// `argv[i][1]` covers the full set).
 pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
     let (flags, mut unknown, invalid) = parse_vm_flags_inner(args);
     unknown.extend(invalid.into_iter().map(|entry| entry.flag.to_owned()));
@@ -194,6 +191,13 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
 /// `+Q`, and `+zdbbl` values. OTP exits through its usage path for these
 /// recognized invalid settings; silently selecting a default could start a
 /// node with materially different resource limits.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::BadVmFlag`] for the first recognized capacity flag
+/// (`+P`, `+Q`, `+zdbbl`) whose value is missing, non-numeric, or outside
+/// OTP's accepted range. Unrecognised flags remain in the returned list, not
+/// the error.
 pub fn parse_vm_flags_checked(args: &VmArgs) -> Result<(VmFlags, Vec<String>), ConfigError> {
     let (flags, unknown, mut invalid) = parse_vm_flags_inner(args);
     if let Some(entry) = invalid.drain(..).next() {
@@ -483,29 +487,27 @@ fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> 
 
 /// Report unrecognised `+` flags from [`parse_vm_flags`]'s `unknown` list.
 ///
-/// Call this immediately after [`parse_vm_flags`] on the main startup path
-/// (not on the quiet advisory-defaults or `+A`-extraction paths -- those
+/// Call this immediately after [`parse_vm_flags`] on the main startup path,
+/// not on the quiet advisory-defaults or `+A`-extraction paths (those
 /// intentionally discard the unknown list).
 ///
-/// ## Normal mode (default)
+/// # Normal mode (default)
 ///
 /// Each unknown flag is logged at `WARN` via `tracing`. The VM keeps starting;
 /// typos are visible without killing an existing deployment.
 ///
-/// ## Strict mode (`DREAM_STRICT_VM_FLAGS=1`)
+/// # Strict mode (`DREAM_STRICT_VM_FLAGS=1`)
 ///
 /// When the `DREAM_STRICT_VM_FLAGS` environment variable is set to `1`, the
 /// first unknown flag short-circuits with [`ConfigError::UnrecognizedVmFlag`].
 /// Use this in CI or pre-flight checks where a typo must be a hard failure.
 ///
-/// ## Why here, not at the caller?
-///
 /// Centralising the logic keeps every call site consistent and lets
-/// `RECOGNIZED_VM_FLAGS` serve as the single source of truth for both parsing
-/// and reporting.
+/// [`RECOGNIZED_VM_FLAGS`] serve as the single source of truth for both
+/// parsing and reporting.
 ///
-/// OTP reference: `erlexec.c` emits its own `fprintf(stderr, ...)` warnings
-/// on some unknown flags; this is the DREAM equivalent.
+/// OTP's `erlexec.c` emits its own `fprintf(stderr, ...)` warnings on some
+/// unknown flags; this is the DREAM equivalent.
 pub fn report_unrecognized_vm_flags(unknown: &[String]) -> Result<(), ConfigError> {
     let strict = std::env::var("DREAM_STRICT_VM_FLAGS")
         .map(|v| v == "1")
@@ -596,6 +598,11 @@ fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Opt
 /// The validation is split out from `from_vm_args` so that callers that
 /// intentionally accept unknown values (test harnesses, advisory defaults) are
 /// not forced to handle the error.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::BadBootMode`] when the `-mode` flag is present with
+/// a value that is not `interactive`, `embedded`, or `minimal`.
 pub fn validate_mode_flag(args: &VmArgs) -> Result<(), ConfigError> {
     if let Some(value) = vm_arg_value(args, "-mode")
         && BootMode::parse(value).is_none()
@@ -624,23 +631,25 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
 /// Resolve the distribution `epmd_module` from a parsed [`VmArgs`], mirroring
 /// `net_kernel:epmd_module/0`.
 ///
-/// OTP reads exactly two sources (`lib/kernel/src/net_kernel.erl:2509`):
+/// OTP reads exactly two sources: `application:get_env(kernel, epmd_module)`
+/// and `init:get_argument(epmd_module)`.
 ///
-/// - the kernel application env `epmd_module` -- on the command line / in
-///   `vm.args` this is `-kernel epmd_module Mod` (a `-Application Par Val` pair,
-///   so the `-kernel` flag carries `["epmd_module", "Mod"]` among its args);
-/// - the init argument `-epmd_module Mod`
+/// - The kernel application env `epmd_module`. On the command line or in
+///   `vm.args` this is `-kernel epmd_module Mod` (a `-Application Par Val`
+///   pair, so the `-kernel` flag carries `["epmd_module", "Mod"]` among its
+///   args).
+/// - The init argument `-epmd_module Mod`
 ///   (`init:get_argument(epmd_module)`).
 ///
-/// Resolution, faithful to OTP's `case {ModuleParameterResult,
+/// Resolution mirrors OTP's `case {ModuleParameterResult,
 /// ModuleArgumentResult}`:
 ///
-/// - neither set   -> `Ok(None)` (the effective module is the default
+/// - neither set yields `Ok(None)` (the effective module is the default
 ///   `erl_epmd`; callers use [`super::DistConfig::effective_epmd_module`]);
-/// - only one set  -> `Ok(Some(module))`;
-/// - both set      -> [`ConfigError::EpmdModuleConflict`], byte-identical to
+/// - only one set yields `Ok(Some(module))`;
+/// - both set yields [`ConfigError::EpmdModuleConflict`], byte-identical to
 ///   OTP's `{invalid_configuration, "either -epmd_module or kernel epmd_module
-///   should be specified, not both"}` (`net_kernel.erl:2530`).
+///   should be specified, not both"}`.
 ///
 /// Like [`validate_mode_flag`], this is split out of the infallible
 /// [`CliOverrides::from_vm_args`] projection so the startup path can surface the

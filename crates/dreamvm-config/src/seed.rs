@@ -11,22 +11,22 @@
 //! ## Why tuples instead of direct ETS writes
 //!
 //! The real OTP `application_controller:init/2` creates `ac_tab` itself
-//! (`ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`
-//! at OTP `application_controller.erl:544`). Pre-creating the table before the
-//! AC starts causes the AC's `ets:new` to `badarg` on an already-present named
-//! table. Returning raw tuples from this module keeps `dreamvm-config` free of
-//! ETS writes; the boot wiring in `daemon_cmd.rs` emits one
+//! (`ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`).
+//! Pre-creating the table before the AC starts causes the AC's `ets:new` to
+//! `badarg` on an already-present named table. Returning raw tuples from this
+//! module keeps `dreamvm-config` free of ETS writes; the boot wiring in
+//! `daemon_cmd.rs` emits one
 //! `BootInstruction::Apply(ets:insert(ac_tab, Object))` per tuple, placed
 //! after the `kernelProcess(application_controller, ...)` instruction so the
 //! AC's `init/2` always runs first.
 //!
 //! ## Boot order and precedence
 //!
-//! 1. **`.app` env** -- the `{env, [...]}` key of the application resource.
+//! 1. **`.app` env**: the `{env, [...]}` key of the application resource.
 //!    [`collect_env_tuples_from_app`] extracts these (precedence rung 1).
-//! 2. **`sys.config`** -- the operator's per-deployment overrides.
+//! 2. **`sys.config`**: the operator's per-deployment overrides.
 //!    [`collect_env_tuples_from_sys_config`] extracts these (rung 2).
-//! 3. **`set_env/3` at runtime** -- the running code's own writes via the real
+//! 3. **`set_env/3` at runtime**: the running code's own writes via the real
 //!    OTP `application_controller` gen_server.
 //!
 //! The net order is `set_env > sys.config > .app env`, matching OTP.
@@ -62,18 +62,18 @@ pub enum SeedError {
 /// - `sync_nodes_timeout` must be a positive integer or the atom `infinity`;
 ///   anything else (including `0` and negative integers) is a `badopt`.
 /// - `sync_nodes_mandatory` / `sync_nodes_optional` must each be a list;
-///   a non-list value is a `badopt`. OTP checks only `is_list/1` -- it does
+///   a non-list value is a `badopt`. OTP checks only `is_list/1`; it does
 ///   *not* validate that the elements are node-name atoms.
 ///
 /// This error mirrors that `badopt` throw so the daemon boot path can fail
-/// loud the way C BEAM does instead of silently coercing a bad value
-/// (timeout -> infinity, non-list -> empty list).
+/// loud the way OTP does instead of silently coercing a bad value
+/// (timeout to infinity, non-list to empty list).
 ///
 /// ## OTP reference
 ///
-/// `lib/kernel/src/kernel_config.erl::get_sync_timeout/0`,
-/// `get_sync_mandatory_nodes/0`, `get_sync_optional_nodes/0` (the three
-/// `throw({error, {badopt, ...}})` clauses).
+/// `kernel_config`'s `get_sync_timeout/0`, `get_sync_mandatory_nodes/0`, and
+/// `get_sync_optional_nodes/0` (the three `throw({error, {badopt, ...}})`
+/// clauses).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "badopt: kernel {key} has an invalid value ({value}); \
@@ -104,15 +104,15 @@ pub enum LoadAppError {
 /// These are collected from `.app` env sections and `sys.config` files and
 /// handed to the boot wiring layer, which emits one
 /// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
-/// tuple -- placed **after** the `kernelProcess(application_controller, ...)`
+/// tuple, placed after the `kernelProcess(application_controller, ...)`
 /// instruction so the AC's `ets:new(ac_tab, ...)` in `init/2` runs first.
 ///
 /// The value is kept as an [`erly_etf::Term`] so `dreamvm-config` remains free
 /// of `dreamvm-term` in the collection path (conversion to DREAM terms happens
 /// inside the boot-wiring layer when constructing the Apply arg list).
 ///
-/// OTP reference: `application_controller.erl:927` -- `set_env_l/2` writes
-/// `{{env, App, Key}, Val}` into `ac_tab` after AC is running.
+/// OTP's `application_controller` writes `{{env, App, Key}, Val}` into
+/// `ac_tab` via `set_env_l/2` after the AC is running.
 pub type EnvTuple = (String, erly_etf::Term, erly_etf::Term);
 
 /// Collect env tuples from a `.app` resource's `{env, [...]}` section.
@@ -171,6 +171,11 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 ///
 /// `controller_pid` is the registered `application_controller` placeholder
 /// process that owns the `ac_tab` ETS table.
+///
+/// # Errors
+///
+/// Returns [`SeedError::TermConversion`] if a config value cannot be converted
+/// to a DREAM term.
 pub fn seed_app_env(
     ets: &mut EtsRegistry,
     atoms: &AtomTable,
@@ -186,14 +191,13 @@ pub fn seed_app_env(
     Ok(())
 }
 
-/// Extract `kernel` application `sync_nodes_*` keys from a parsed `sys.config`
-/// (#co-3).
+/// Extract `kernel` application `sync_nodes_*` keys from a parsed `sys.config`.
 ///
 /// `kernel` uses three env keys for the cluster-join-wait mechanism:
 ///
-/// - `sync_nodes_optional` -- list of node-name atoms, failures tolerated.
-/// - `sync_nodes_mandatory` -- list of node-name atoms, failures abort boot.
-/// - `sync_nodes_timeout` -- integer milliseconds, or the atom `infinity`.
+/// - `sync_nodes_optional`, list of node-name atoms, failures tolerated.
+/// - `sync_nodes_mandatory`, list of node-name atoms, failures abort boot.
+/// - `sync_nodes_timeout`, integer milliseconds, or the atom `infinity`.
 ///
 /// This function walks the `kernel` section of `sys.config` and extracts those
 /// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
@@ -205,14 +209,20 @@ pub fn seed_app_env(
 /// `infinity` (so `0` and negatives are rejected, matching `T > 0`). OTP
 /// surfaces this when the kernel application starts; DREAM surfaces it at the
 /// daemon's boot-time consumption point (see `dreamvm-cli::daemon_cmd`). The
-/// VM must fail the way C BEAM does, not silently coerce a bad value to
-/// infinity / an empty node list.
+/// VM must fail the way OTP does, not silently coerce a bad value to infinity
+/// or an empty node list.
+///
+/// # Errors
+///
+/// Returns [`BadSyncOpt`] when `sync_nodes_timeout` is not a positive integer
+/// or `infinity`, or when `sync_nodes_mandatory`/`sync_nodes_optional` is not
+/// a list.
 ///
 /// ## OTP reference
 ///
-/// `lib/kernel/src/kernel_config.erl::get_sync_timeout/0`,
-/// `get_sync_mandatory_nodes/0`, `get_sync_optional_nodes/0` (the validating
-/// clauses + their `throw({error, {badopt, ...}})` else-branches).
+/// `kernel_config`'s `get_sync_timeout/0`, `get_sync_mandatory_nodes/0`, and
+/// `get_sync_optional_nodes/0` (the validating clauses plus their
+/// `throw({error, {badopt, ...}})` else-branches).
 pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesConfig, BadSyncOpt> {
     use crate::SyncNodesConfig;
 
@@ -260,7 +270,7 @@ pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesC
 ///
 /// ## OTP reference
 ///
-/// `lib/kernel/src/error_logger.erl::get_format_depth/0`.
+/// `error_logger`'s `get_format_depth/0`.
 pub fn extract_kernel_format_depth(config: &SysConfig) -> Option<erly_etf::Term> {
     let merged = config.merged_env();
     let kernel_env = merged
@@ -279,8 +289,8 @@ pub fn extract_kernel_format_depth(config: &SysConfig) -> Option<erly_etf::Term>
 /// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
 /// node-name atoms: `['n1@host', 'n2@host']`. OTP validates only `is_list/1`
 /// (`get_sync_mandatory_nodes/0`); a non-list value is a `badopt`. It does
-/// *not* validate element atom-ness, so neither do we -- non-atom elements are
-/// skipped (an improper list or stray non-atom would be a user error C BEAM
+/// *not* validate element atom-ness, so neither do we: non-atom elements are
+/// skipped (an improper list or stray non-atom would be a user error OTP
 /// tolerates here, since the list is only consumed later by `net_adm:ping`).
 fn extract_node_list(term: &erly_etf::Term, key: &'static str) -> Result<Vec<String>, BadSyncOpt> {
     use erly_etf::Term as T;
@@ -307,8 +317,8 @@ fn extract_node_list(term: &erly_etf::Term, key: &'static str) -> Result<Vec<Str
 /// Extract a timeout value from a `sync_nodes_timeout` ETF term.
 ///
 /// OTP (`get_sync_timeout/0`) accepts a positive integer (`is_integer(T),
-/// T > 0`) or the atom `infinity`; anything else -- including `0`, negatives,
-/// and non-integers -- is a `badopt`. A positive integer maps to
+/// T > 0`) or the atom `infinity`; anything else (including `0`, negatives,
+/// and non-integers) is a `badopt`. A positive integer maps to
 /// `Some(milliseconds)`; `infinity` maps to `None`.
 fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
     use erly_etf::Term as T;
@@ -367,6 +377,11 @@ fn render_value(term: &erly_etf::Term) -> String {
 /// duplicate `App` entries) and writes each `{App, Key, Val}` triplet as a
 /// `{{env, App, Key}, Val}` object, overwriting any `.app`-seeded value for
 /// the same key. Returns the number of `(App, Key)` pairs seeded.
+///
+/// # Errors
+///
+/// Returns [`SeedError::TermConversion`] if a config value cannot be converted
+/// to a DREAM term.
 pub fn seed_sys_config(
     ets: &mut EtsRegistry,
     atoms: &AtomTable,

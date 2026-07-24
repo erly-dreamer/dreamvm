@@ -1,12 +1,12 @@
-//! Parse and combine DREAM and OTP configuration.
+//! Parse and combine the configuration that starts a DREAM VM.
 //!
-//! `dream.toml` configures the virtual machine itself: its node identity,
-//! scheduler limits, code paths, logging, crash dumps, distribution, and boot
-//! behavior. `sys.config` and `.app` files configure applications running on
-//! that VM. Keeping those two jobs distinct makes it clear which component
-//! owns a setting.
+//! DREAM keeps two configuration jobs separate. `dream.toml` configures the
+//! VM itself (node identity, scheduler limits, code paths, logging, crash
+//! dumps, distribution, boot behavior). `sys.config` and `.app` files
+//! configure the OTP applications that run on that VM. This crate parses both,
+//! validates them, and folds them into a single resolved [`VmConfig`].
 //!
-//! # Resolving VM configuration
+//! # Quick start
 //!
 //! ```
 //! use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, VmFlags, resolve};
@@ -30,27 +30,63 @@
 //! # Ok::<(), dreamvm_config::ConfigError>(())
 //! ```
 //!
-//! Each field resolves independently. Explicit CLI options win over validated
-//! environment variables, which win over `dream.toml`, which wins over the
-//! built-in default. Parsed `vm.args` values join the CLI rung; use
-//! [`CliOverrides::merge_over`] when an explicit CLI option and `vm.args` both
-//! provide a value.
+//! # Background: configuration precedence
 //!
-//! [`EnvOverrides::from_env`] reports malformed recognized variables rather
-//! than quietly choosing a lower-precedence value. [`DreamToml::parse`] also
-//! rejects unknown keys and invalid values.
+//! Each field of [`VmConfig`] resolves independently from four layered
+//! sources, highest precedence first:
 //!
-//! # OTP application configuration
+//! 1. CLI flags and `vm.args` values (the CLI rung, via [`CliOverrides`] and
+//!    [`VmFlags`]). A `+P` in `vm.args` is as authoritative as a CLI flag;
+//!    use [`CliOverrides::merge_over`] when an explicit CLI option and a
+//!    `vm.args` entry both set the same knob.
+//! 2. Recognized environment variables ([`EnvOverrides`], e.g. `DREAM_NODE`,
+//!    `ERL_CRASH_DUMP`).
+//! 3. `dream.toml` ([`DreamToml`]).
+//! 4. Built-in defaults that mirror OTP.
 //!
-//! [`load_sys_config`] expands `sys.config` includes. The `collect_*` helpers
-//! turn `sys.config` and `.app` environment entries into the tuples the boot
-//! path inserts into `ac_tab`. OTP's `application_controller` owns the table
-//! and the application environment API; this crate only prepares the initial
+//! [`DreamToml::parse`] rejects unknown keys, wrong types, and invalid values
+//! so an operator typo is a loud error rather than a silently ignored
+//! setting. [`EnvOverrides::from_env`] reports malformed recognized variables
+//! instead of quietly choosing a lower-precedence value.
+//!
+//! # OTP compatibility formats
+//!
+//! For releases already shaped around OTP's launcher, this crate also parses
+//! the formats `erl` consumes: [`load_vm_args`] reads `vm.args` (expanding
+//! nested `-args_file`), [`load_sys_config`] reads `sys.config` (expanding
+//! `{config, Path}` and string includes), and the `collect_*` helpers turn
+//! `sys.config` and `.app` environment entries into the tuples the boot path
+//! inserts into `ac_tab`. OTP's `application_controller` owns that table and
+//! the application environment API; this crate only prepares the initial
 //! entries.
 //!
-//! Code-path resolution remains in `dreamvm-code-server`. This crate carries
-//! `[code] paths`; the CLI passes `-pa`, `-pz`, and `ERL_LIBS` directly to the
-//! code-path resolver.
+//! # Main entry points
+//!
+//! - [`resolve`] folds the four sources into a concrete [`VmConfig`].
+//! - [`DreamToml::parse`] validates a `dream.toml` file body.
+//! - [`EnvOverrides::from_env`] reads and validates recognized environment
+//!   variables.
+//! - [`CliOverrides`] / [`VmFlags`] carry CLI and `vm.args` values.
+//! - [`load_vm_args`] / [`load_sys_config`] load OTP-format files with include
+//!   expansion.
+//!
+//! # Related crates
+//!
+//! - `dreamvm-code-server` owns code-path search and module loading; this
+//!   crate carries `[code] paths` but does not resolve them.
+//! - `dreamvm-cli` is the composition root that calls `resolve` and threads
+//!   the result into the VM boot path.
+//! - `erly-config`, `erly-app-resource`, and `erly-erl-term` provide the
+//!   sans-io parsers for the OTP formats this crate loads.
+//!
+//! # Runtime stance
+//!
+//! Synchronous and almost entirely sans-I/O. [`DreamToml::parse`] and the
+//! `collect_*` helpers perform no file I/O; callers read the bytes and pass
+//! them in. The I/O-aware loaders ([`load_vm_args`], [`load_sys_config`],
+//! [`Releases::read`]) are confined to where the OTP format itself includes
+//! other files. No async runtime is used: parsing and resolution happen once
+//! during VM startup.
 
 #![forbid(unsafe_code)]
 

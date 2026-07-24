@@ -5,17 +5,17 @@
 //! OTP's `vm.args` (and `-args_file` includes) support recursive inclusion via
 //! the `-args_file /path/to/other.args` directive. When DREAM encounters
 //! `-args_file` inside a `vm.args` file it reads, parses, and inlines that
-//! file's flags at the directive's position -- exactly as OTP's `erlexec.c`
-//! `get_file_args` does (see `~/github/erlang/otp/erts/etc/common/erlexec.c`).
+//! file's flags at the directive's position, exactly as OTP's `erlexec.c`
+//! `get_file_args` does.
 //!
 //! Recursion is unbounded in depth; cycle detection is required.
 //!
 //! ## Why not extend `erly-config`?
 //!
-//! `erly-config` is a sans-io crate (ADR 0002): bytes in, typed value out.
-//! It deliberately does not perform file I/O. Include expansion requires I/O
-//! at the point of expansion, so it lives here instead -- mirroring the same
-//! split used for `sys.config` include chaining in [`crate::sys_config_include`].
+//! `erly-config` is a sans-io crate: bytes in, typed value out. It
+//! deliberately does not perform file I/O. Include expansion requires I/O at
+//! the point of expansion, so it lives here instead, mirroring the same split
+//! used for `sys.config` include chaining in [`crate::sys_config_include`].
 //!
 //! ## Cycle detection
 //!
@@ -28,13 +28,13 @@
 //! ## Path resolution
 //!
 //! Relative paths in `-args_file` directives are resolved against the
-//! **parent file's directory**, mirroring OTP's path-join behaviour from
+//! parent file's directory, mirroring OTP's path-join behaviour from
 //! `read_args_file` in `erlexec.c`.
 //!
 //! ## OTP source
 //!
-//! `~/github/erlang/otp/erts/etc/common/erlexec.c` -- `get_file_args`,
-//! `read_args_file`, and the `-args_file` branch inside `get_file_args`.
+//! `erlexec.c`: `get_file_args`, `read_args_file`, and the `-args_file`
+//! branch inside `get_file_args`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,15 @@ pub enum VmArgsIncludeError {
 /// returns [`VmArgsIncludeError::CycleDetected`]. Sibling includes (the same
 /// file included more than once at the same level, not in a cycle) are allowed,
 /// matching OTP's behaviour of not deduplicating includes.
+///
+/// # Errors
+///
+/// Returns a [`VmArgsIncludeError`] variant for any failure: a missing or
+/// unreadable include ([`VmArgsIncludeError::IncludeNotFound`]), a cycle
+/// ([`VmArgsIncludeError::CycleDetected`]), a parse error
+/// ([`VmArgsIncludeError::ParseError`]), a canonicalisation failure
+/// ([`VmArgsIncludeError::CanonicaliseFailed`]), or a pathless `-args_file`
+/// directive ([`VmArgsIncludeError::MissingArgsFilePath`]).
 pub fn load_vm_args(path: &Path) -> Result<VmArgs, VmArgsIncludeError> {
     let abs = path
         .canonicalize()

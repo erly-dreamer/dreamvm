@@ -12,9 +12,9 @@
 //!
 //! ## Why not extend `erly-config`?
 //!
-//! `erly-config` is a sans-io crate (ADR 0002): bytes in, typed value out.
-//! It deliberately does not perform file I/O. Include chaining requires I/O
-//! at the point of expansion, so it lives here instead.
+//! `erly-config` is a sans-io crate: bytes in, typed value out. It
+//! deliberately does not perform file I/O. Include chaining requires I/O at
+//! the point of expansion, so it lives here instead.
 //!
 //! `erly-config`'s `parse_sys_config` currently rejects `{config, "path"}`
 //! entries with `SysConfigError::EnvNotProplist` (the second element is a
@@ -129,12 +129,12 @@ pub enum SysConfigIncludeError {
 ///
 /// ## Include forms recognised
 ///
-/// - `{config, "path.config"}` -- DREAM extension: a 2-tuple whose first
+/// - `{config, "path.config"}`, a DREAM extension: a 2-tuple whose first
 ///   element is the atom `config` and whose second element is an Erlang
 ///   charlist string. This form is expanded recursively (the included file
 ///   may itself contain further includes up to any depth, subject to cycle
 ///   detection).
-/// - `"path.config"` (bare Erlang charlist) -- standard OTP string-include
+/// - `"path.config"` (bare Erlang charlist), the standard OTP string-include
 ///   form; expanded one level per OTP semantics (nested string includes in
 ///   the child are rejected with `InvalidEntry`).
 ///
@@ -147,6 +147,17 @@ pub enum SysConfigIncludeError {
 ///
 /// Paths are canonicalised before being added to the `seen` set. A revisit
 /// returns [`SysConfigIncludeError::CycleDetected`].
+///
+/// # Errors
+///
+/// Returns a [`SysConfigIncludeError`] variant for any failure: a missing or
+/// unreadable include ([`SysConfigIncludeError::IncludeNotFound`]), a cycle
+/// ([`SysConfigIncludeError::CycleDetected`]), a parse error
+/// ([`SysConfigIncludeError::ParseError`]), a structural mismatch
+/// ([`SysConfigIncludeError::NotAList`] / [`SysConfigIncludeError::TrailingTerm`]
+/// / [`SysConfigIncludeError::InvalidEntry`]), a canonicalisation failure
+/// ([`SysConfigIncludeError::CanonicaliseFailed`]), or a chain that exceeds
+/// the depth cap ([`SysConfigIncludeError::DepthLimitExceeded`]).
 pub fn load_sys_config(path: &Path) -> Result<SysConfig, SysConfigIncludeError> {
     let abs = path
         .canonicalize()
@@ -316,9 +327,9 @@ fn expand_entries(
 
 /// Classify a top-level `sys.config` list element.
 enum EntryKind {
-    /// `{config, "path"}` -- DREAM recursive include.
+    /// `{config, "path"}`, DREAM recursive include.
     ConfigInclude(String),
-    /// `"path"` (bare charlist) -- OTP-style include.
+    /// `"path"` (bare charlist), OTP-style include.
     StringInclude(String),
     /// Anything else (`{App, Env}` or an entry that will fail validation).
     AppEntry,

@@ -31,17 +31,15 @@
 //!
 //! ## OTP source references
 //!
-//! - `lib/sasl/src/release_handler.erl:2598` -- `do_write_release/3`
-//! - `lib/sasl/src/release_handler.erl:1265` -- read via `file:consult`
-//! - `lib/sasl/src/release_handler.erl:285`  -- `#release{}` record definition
-//! - `lib/sasl/src/release_handler.erl:2575` -- `write_releases/3` (notes that
-//!   `current` is remapped to `unpacked` before write, as a restart would not
-//!   know which was `permanent`; callers must honour this invariant)
+//! - `do_write_release/3` writes the file.
+//! - The file is read via `file:consult`.
+//! - `#release{}` is the record definition (`name`, `vsn`, `erts_vsn`,
+//!   `libs`, `status`).
+//! - `write_releases/3` notes that `current` is remapped to `unpacked` before
+//!   write, as a restart would not know which was `permanent`; callers must
+//!   honour this invariant.
 //!
-//! ## Layer
-//!
-//! Same layer as `dreamvm-config` (layer 7). No new dependencies beyond
-//! `erly_erl_term` which `dreamvm-config` already has.
+//! All four live in `release_handler.erl`.
 
 use std::fmt;
 use std::io;
@@ -53,10 +51,8 @@ use erly_erl_term::Term;
 // Public types
 // ---------------------------------------------------------------------------
 
-/// Status of an installed release, per `release_handler`'s state machine.
-///
-/// OTP source: `lib/sasl/src/release_handler.erl:70-73` (status docs) and
-/// `lib/sasl/src/release_handler.erl:285` (`#release{}` record definition).
+/// Status of an installed release, per `release_handler`'s state machine
+/// (the `#release{}` record's `status` field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseStatus {
     /// Unpacked but not installed.
@@ -88,8 +84,8 @@ impl fmt::Display for ReleaseStatus {
 
 /// A single `{AppName, AppVsn, LibDir}` entry from the `libs` list.
 ///
-/// OTP source: `lib/sasl/src/release_handler.erl:1611-1613` -- the triple is
-/// produced by `check_rel_data/4` and stored in `#release.libs`.
+/// Produced by `release_handler`'s `check_rel_data/4` and stored in the
+/// `#release.libs` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
     /// Application name, e.g. `"kernel"`.
@@ -104,8 +100,8 @@ pub struct AppEntry {
 
 /// A single `{release, Name, Vsn, ErtsVsn, Libs, Status}` entry.
 ///
-/// OTP source: `lib/sasl/src/release_handler.erl:285` -- record definition
-/// `#release{name, vsn, erts_vsn, libs = [], status}`.
+/// Mirrors `release_handler`'s `#release{name, vsn, erts_vsn, libs = [],
+/// status}` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseEntry {
     /// Release name string, e.g. `"myapp"`.
@@ -178,10 +174,17 @@ impl Releases {
     ///
     /// Returns an empty `Vec` if the file does not exist (matches the
     /// `release_handler` fallback that creates the file on first install).
-    /// I/O errors other than `NotFound` are returned as [`ReleasesError::Io`].
     ///
-    /// OTP source: `lib/sasl/src/release_handler.erl:1265` -- reads via
-    /// `consult(filename:join(ReleaseDir, "RELEASES"), Masters)`.
+    /// # Errors
+    ///
+    /// Returns [`ReleasesError::Io`] for an I/O error other than `NotFound`,
+    /// [`ReleasesError::Parse`] if the file is not valid Erlang-term syntax,
+    /// [`ReleasesError::NotAList`] if the top-level term is not a list, or
+    /// [`ReleasesError::MalformedEntry`] if a release tuple has an
+    /// unrecognised shape.
+    ///
+    /// OTP's `release_handler` reads via `consult(filename:join(ReleaseDir,
+    /// "RELEASES"), Masters)`.
     pub fn read(root: &Path) -> Result<Vec<ReleaseEntry>, ReleasesError> {
         let path = releases_path(root);
         let bytes = match std::fs::read(&path) {
@@ -201,8 +204,13 @@ impl Releases {
     /// [{release,...},...].
     /// ```
     ///
-    /// OTP source: `lib/sasl/src/release_handler.erl:2598` --
-    /// `do_write_release/3`: `io:format(Fd, "%% ~s~n~tp.~n", [utf8, Releases])`.
+    /// # Errors
+    ///
+    /// Returns [`ReleasesError::Io`] if the file cannot be written (permission
+    /// denied, disk full, etc.).
+    ///
+    /// OTP's `do_write_release/3` writes via
+    /// `io:format(Fd, "%% ~s~n~tp.~n", [utf8, Releases])`.
     pub fn write(root: &Path, entries: &[ReleaseEntry]) -> Result<(), ReleasesError> {
         let path = releases_path(root);
         let term = build_term(entries);
@@ -439,7 +447,7 @@ fn app_to_term(app: &AppEntry) -> Term {
 
 /// Construct an `Atom` term from a known-valid ASCII string.
 ///
-/// Panics if `name` is not a valid Erlang atom -- only call with compile-time
+/// Panics if `name` is not a valid Erlang atom; only call with compile-time
 /// constants or values already validated as valid atoms.
 fn atom(name: &str) -> Term {
     Term::Atom(
@@ -638,7 +646,7 @@ permanent}].\n";
     /// This fixture matches the content of a real OTP 29 RELEASES file:
     /// `%% coding: utf-8\n[{release,"Erlang/OTP","29","17.0.1",[...],permanent}].`
     ///
-    /// OTP source: lib/sasl/src/release_handler.erl:2598 -- do_write_release/3
+    /// OTP's `do_write_release/3` writes this format.
     #[test]
     fn real_otp_releases_format_parses() {
         let fixture: &[u8] = b"\

@@ -6,9 +6,9 @@
 //! OTP defaults (1 048 576 processes, 1 048 576 atoms) and be OOM-killed
 //! silently under load.
 //!
-//! OTP 26+ does the same: `erts/lib_src/common/erl_misc_utils.c` reads
-//! `/proc/self/cgroup` and the corresponding `memory.max` interface to cap
-//! the default `+P` and related limits under container memory constraints.
+//! OTP 26+ does the same: its `erl_misc_utils` reads `/proc/self/cgroup` and
+//! the corresponding `memory.max` interface to cap the default `+P` and
+//! related limits under container memory constraints.
 //!
 //! ## Path resolution (cgroup v2)
 //!
@@ -26,7 +26,7 @@
 //! cgroup interface is unavailable (non-Linux host, bare-metal without
 //! a memory controller, read-denied in a hardened container, etc.).
 //!
-//! ## Advisory scaling (OTP-faithful)
+//! ## Advisory scaling
 //!
 //! | Memory limit  | max_processes cap | atom_table_size cap |
 //! |---------------|-------------------|---------------------|
