@@ -1,7 +1,9 @@
 # Reference
 
 Reference pages describe the commands, configuration, compatibility, and
-operational contracts of the current source tree. Start with a
+operational contracts of the current source tree. Most of these pages live at
+the `docs/` root rather than under `reference/`; this directory holds one local
+page, the [native cost declaration census](native-cost-census.md). Start with a
 [guide](../guides/README.md) if you want a worked path instead.
 
 ## Commands and configuration

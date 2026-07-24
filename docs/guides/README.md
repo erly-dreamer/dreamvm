@@ -1,7 +1,11 @@
 # Guides
 
-Choose the outcome you want. Each guide starts with a working path and then
-adds the concepts and options needed to adapt it.
+Choose the outcome you want. Most of DREAM's worked paths live as runnable
+examples in [`examples/`](../../examples/) and as task pages in the
+[Rust and BEAM interop guide](../rust-interop/README.md); this directory holds
+one local guide, [Rustler or DREAM-native?](rustler-vs-native.md). The indexes
+below route to the right page for each outcome, then add the concepts and
+options needed to adapt it.
 
 ## Start from Rust
 
