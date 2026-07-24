@@ -1,4 +1,15 @@
-//! BEAM-callable functions backed by a shared Rust resource.
+//! BEAM-callable Rust functions backed by a shared, opaque resource.
+//!
+//! The DREAM-native authoring path: Rust exposed as ordinary
+//! `module:function/arity` calls. `#[bif]` publishes `new/1`, `add/2`, and
+//! `value/1` on the module `native_extension` with signatures naming `u64`
+//! and `Resource<Counter>` directly, so bodies never unpack raw terms.
+//! `#[resource]` gives `Counter` an opaque, reference-counted BEAM handle
+//! that keeps Rust state across calls. `#[app_env]` generates the
+//! `increment_scale` reader over the live OTP application environment,
+//! re-read every call, which is why `add/2` takes an `EnvOps` context.
+//!
+//! See `README.md` and `docs/rust-interop/19-native-functions.md`.
 
 use dreamvm_native::bif::{Exception, Term, bif};
 use dreamvm_native::config::{AppEnvError, app_env};
