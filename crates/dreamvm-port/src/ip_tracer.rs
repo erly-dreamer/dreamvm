@@ -2,7 +2,7 @@
 //!
 //! ## What this is
 //!
-//! OTP's `dbg:trace_port(ip, {PortNo, QueueSize})` installs a *port* (not a
+//! OTP's `dbg:trace_port(ip, {PortNo, QueueSize})` installs a port (not a
 //! process) as a process's tracer. On every trace event the emulator hands the
 //! built trace term to the port driver, which `term_to_binary`-serializes it
 //! and writes a framed record to a TCP socket. A remote
@@ -10,15 +10,14 @@
 //! frames, `binary_to_term`s the payloads, and feeds the decoded trace terms to
 //! a handler.
 //!
-//! This module is the DREAM side: the framing engine + the bounded
-//! drop-coalescing queue + the (non-blocking) socket writer that produces a
+//! This module is the DREAM side: the framing engine, the bounded
+//! drop-coalescing queue, and the non-blocking socket writer that produces a
 //! byte-stream a real OTP `dbg:trace_client(ip, ...)` decodes unchanged.
 //!
-//! ## The wire framing (the load-bearing differential)
+//! ## The wire framing
 //!
 //! Every record on the socket is a 5-byte header optionally followed by an
-//! external-format term payload (OTP `lib/runtime_tools/c_src/trace_ip_drv.c`,
-//! header comment lines 80-92):
+//! external-format term payload (OTP `trace_ip_drv`):
 //!
 //! ```text
 //! +----+------------------+-------------------------------+
@@ -28,40 +27,37 @@
 //! ```
 //!
 //! - `Op` is one byte: [`OP_BINARY`] (`0`) for a trace term, [`OP_DROP`] (`1`)
-//!   for a dropped-message indicator (`trace_ip_drv.c:136-137`).
-//! - `Size` is a 32-bit **big-endian** integer (`put_be32`,
-//!   `trace_ip_drv.c:645-651`). For `OP_BINARY` it is the payload byte length;
-//!   for `OP_DROP` it is the count of consecutive dropped messages and there is
-//!   **no payload**.
-//! - The payload (when present) is a full external-format term *including the
-//!   `0x83` version magic* -- i.e. `term_to_binary(TraceTerm)`. The client
-//!   decodes it with `binary_to_term/1`, which requires the version byte
-//!   (`dbg.erl:2685`).
+//!   for a dropped-message indicator.
+//! - `Size` is a 32-bit big-endian integer (`put_be32`). For `OP_BINARY` it is
+//!   the payload byte length; for `OP_DROP` it is the count of consecutive
+//!   dropped messages and there is no payload.
+//! - The payload (when present) is a full external-format term including the
+//!   `0x83` version magic (`term_to_binary(TraceTerm)`). The client decodes it
+//!   with `binary_to_term/1`, which requires the version byte.
 //!
 //! The client decoder reads exactly 5 header bytes, matches `<<Op, Size:32>>`
 //! (Erlang bit-syntax big-endian), then for `Op == 0` reads `Size` further
 //! bytes and `binary_to_term`s them; for `Op == 1` it yields `{drop, Size}`
-//! and reads nothing further (`dbg.erl:2667-2693`).
+//! and reads nothing further.
 //!
 //! ## Drop coalescing
 //!
 //! `QueueSize` (from `trace_port(ip, {PortNo, QueueSize})`) bounds the number
 //! of queued records. When the queue saturates the driver does not enqueue a
 //! new binary; it instead records a drop. If the trailing queued record is
-//! already an unsent `OP_DROP` frame it increments that frame's BE32 count in
-//! place; otherwise it installs a fresh `OP_DROP` frame with count 1. A partly
-//! written header is immutable because bytes already accepted by the socket
-//! cannot be changed (`enque_message`, `trace_ip_drv.c:689-713`). The count is therefore "the
-//! number of consecutive messages dropped since the last delivered frame", not
+//! already an unsent `OP_DROP` frame it increments that frame's big-endian
+//! count in place; otherwise it installs a fresh `OP_DROP` frame with count 1.
+//! A partly written header is immutable because bytes already accepted by the
+//! socket cannot be changed (`enque_message`). The count is therefore the
+//! number of consecutive messages dropped since the last delivered frame, not
 //! a lifetime total.
 //!
 //! ## Trace-term envelope
 //!
 //! The port adds no envelope of its own: it serializes exactly the trace term
-//! the emulator built -- `{trace, Pid, What, ...}` (or `{trace_ts, ...,
-//! Timestamp}` when a timestamp flag is set), per `erl_trace.c:697-698`. The
-//! shapes are the same ones the process-tracer path already delivers (O5), so
-//! no message-shape work is owed here.
+//! the emulator built: `{trace, Pid, What, ...}` (or `{trace_ts, ...,
+//! Timestamp}` when a timestamp flag is set). The shapes are the same ones the
+//! process-tracer path already delivers.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -75,18 +71,18 @@ use dreamvm_term::Term;
 
 /// Frame opcode: a trace term in external format follows the header.
 ///
-/// OTP: `trace_ip_drv.c:136` (`#define OP_BINARY 0`).
+/// OTP: `OP_BINARY` (`#define OP_BINARY 0`).
 pub const OP_BINARY: u8 = 0;
 
 /// Frame opcode: a dropped-message indicator. `Size` carries the dropped count
 /// and there is no payload.
 ///
-/// OTP: `trace_ip_drv.c:137` (`#define OP_DROP 1`).
+/// OTP: `OP_DROP` (`#define OP_DROP 1`).
 pub const OP_DROP: u8 = 1;
 
 /// Encode a 32-bit value big-endian (network byte order) into 4 bytes.
 ///
-/// OTP: `put_be32` (`trace_ip_drv.c:645-651`).
+/// OTP: `put_be32`.
 #[inline]
 fn put_be32(n: u32) -> [u8; 4] {
     n.to_be_bytes()
@@ -100,7 +96,7 @@ fn put_be32(n: u32) -> [u8; 4] {
 /// `0x83` version magic). The remote `dbg:trace_client` reads the 5-byte
 /// header, then `Size` payload bytes, then `binary_to_term`s them.
 ///
-/// OTP: `trywrite` / `make_buffer` (`trace_ip_drv.c:757-779`, `:673-683`).
+/// OTP: `trywrite` / `make_buffer`.
 pub fn frame_binary(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(OP_BINARY);
@@ -112,7 +108,7 @@ pub fn frame_binary(payload: &[u8]) -> Vec<u8> {
 /// Build a standalone `OP_DROP` frame: the 5-byte header (`OP_DROP` + BE32
 /// dropped count) with no payload.
 ///
-/// OTP: `make_buffer(0, OP_DROP, count)` (`trace_ip_drv.c:678`).
+/// OTP: `make_buffer(0, OP_DROP, count)`.
 pub fn frame_drop(count: u32) -> [u8; 5] {
     let mut out = [0u8; 5];
     out[0] = OP_DROP;
@@ -240,12 +236,12 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 // IpTracerPort
 // ---------------------------------------------------------------------------
 
-/// An IP-tracer port: the framing engine + bounded drop-coalescing queue +
+/// An IP-tracer port: the framing engine, bounded drop-coalescing queue, and
 /// non-blocking socket writer behind `dbg:trace_port(ip, ...)`.
 ///
 /// ## Lifecycle
 ///
-/// 1. The port is created over a bound TCP **listener** ([`Self::listen`], the
+/// 1. The port is created over a bound TCP listener ([`Self::listen`], the
 ///    `dbg:trace_port(ip, {PortNo, QueueSize})` path) or, in tests, directly
 ///    over an already-connected socket ([`Self::new`]). In a live node the
 ///    listener accepts the socket from the remote `dbg:trace_client(ip, Host,
@@ -253,11 +249,11 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 ///    connection.
 /// 2. Each trace event calls [`Self::feed`] with the built trace `Term`. The
 ///    term is `term_to_binary`-serialized and enqueued as an `OP_BINARY`
-///    frame, or -- if the queue is full -- coalesced into a drop count. Events
+///    frame, or, if the queue is full, coalesced into a drop count. Events
 ///    enqueue even before a client connects (OTP's `FILL_ALWAYS`).
 /// 3. [`Self::flush`] first accepts a pending client (transitioning out of the
 ///    listen state), then drains the queue to the socket with non-blocking
-///    writes, matching OTP's non-blocking driver semantics (a slow/absent
+///    writes, matching OTP's non-blocking driver semantics (a slow or absent
 ///    reader cannot block the VM; excess events become drops).
 ///
 /// ## Back-pressure model
@@ -265,7 +261,7 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 /// `queue_limit` is the `QueueSize` from `trace_port(ip, {PortNo, QueueSize})`.
 /// When the queue holds `queue_limit` records, further `feed` calls do not
 /// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
-/// one if the tail is a binary). This is OTP's exact `enque_message` policy.
+/// one if the tail is a binary). This is OTP's `enque_message` policy.
 pub struct IpTracerPort {
     /// Listener kept for the port's lifetime. OTP returns to it when a trace
     /// client disconnects so a replacement client can attach. Direct-connected
@@ -289,6 +285,11 @@ impl IpTracerPort {
     /// QueueSize})`. The socket is switched to non-blocking so a stalled remote
     /// reader cannot block the VM; backed-up events are dropped (and signalled
     /// via `OP_DROP` frames) instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` if the socket cannot be switched to
+    /// non-blocking mode.
     pub fn new(sock: TcpStream, queue_limit: usize) -> std::io::Result<Self> {
         sock.set_nonblocking(true)?;
         Ok(Self {
@@ -299,7 +300,7 @@ impl IpTracerPort {
         })
     }
 
-    /// Build an IP-tracer port over a bound, listening TCP socket -- the
+    /// Build an IP-tracer port over a bound, listening TCP socket: the
     /// live-node `dbg:trace_port(ip, {PortNo, QueueSize})` path.
     ///
     /// `listener` is already bound to `PortNo` (0 = ephemeral) and put in
@@ -308,7 +309,12 @@ impl IpTracerPort {
     /// scheduler thread. Trace events enqueue immediately (OTP's `FILL_ALWAYS`)
     /// and stream once the remote `dbg:trace_client` connects.
     ///
-    /// OTP: `trace_ip_drv` `start` binds + listens (`trace_ip_drv.c:305-343`).
+    /// OTP: `trace_ip_drv` `start` binds and listens.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` if the listener cannot be switched to
+    /// non-blocking mode.
     pub fn listen(listener: TcpListener, queue_limit: usize) -> std::io::Result<Self> {
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -322,9 +328,12 @@ impl IpTracerPort {
     /// The TCP port the listener (or connected socket's local end) is bound to.
     ///
     /// For the ephemeral (`PortNo == 0`) case this is the OS-assigned port the
-    /// remote `dbg:trace_client(ip, Host, PortNo)` must connect to -- the OTP
-    /// analogue of the driver's `$p` get-listen-port control message
-    /// (`trace_ip_drv.c:541`).
+    /// remote `dbg:trace_client(ip, Host, PortNo)` must connect to.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` if neither a listener nor a client is bound, or
+    /// the socket address cannot be read.
     pub fn local_port(&self) -> std::io::Result<u16> {
         let addr = if let Some(listener) = &self.listener {
             listener.local_addr()?
@@ -359,7 +368,7 @@ impl IpTracerPort {
     /// (queue full). A serialization failure (a term ETF cannot encode, which
     /// should not occur for trace tuples) is treated as a drop.
     ///
-    /// OTP: `enque_message` (`trace_ip_drv.c:689-713`).
+    /// OTP: `enque_message`.
     pub fn feed(&mut self, term: &Term) -> bool {
         if self.queue.len() >= self.queue_limit {
             self.record_drop();
@@ -383,11 +392,11 @@ impl IpTracerPort {
     /// Record one dropped message: bump the trailing `OP_DROP` frame's count,
     /// or install a fresh drop frame (count 1) if the tail is a binary.
     ///
-    /// OTP: the queue-full arm of `enque_message` (`trace_ip_drv.c:691-705`),
-    /// which increments the BE32 count of the last frame when it is already a
-    /// drop indicator and otherwise inserts a new `OP_DROP` frame. Once any
-    /// bytes of a drop header have reached the socket, a later drop gets a new
-    /// frame because changing that in-flight header would corrupt the stream.
+    /// OTP: the queue-full arm of `enque_message`, which increments the
+    /// big-endian count of the last frame when it is already a drop indicator
+    /// and otherwise inserts a new `OP_DROP` frame. Once any bytes of a drop
+    /// header have reached the socket, a later drop gets a new frame because
+    /// changing that in-flight header would corrupt the stream.
     fn record_drop(&mut self) {
         if self
             .queue
@@ -439,7 +448,13 @@ impl IpTracerPort {
     /// to its listener, matching `trace_ip_drv`'s `close_client`; a
     /// direct-connected test port without a listener surfaces the error.
     ///
-    /// OTP: `trywrite` / the queued-write drain (`trace_ip_drv.c:757-779`).
+    /// OTP: `trywrite` and the queued-write drain.
+    ///
+    /// # Errors
+    ///
+    /// For a listener-backed port, client errors drop the client and return
+    /// `Ok(completed_so_far)`. For a direct-connected port (no listener), the
+    /// underlying I/O error is returned.
     pub fn flush(&mut self) -> std::io::Result<usize> {
         self.try_accept()?;
         let Some(sock) = &mut self.client else {

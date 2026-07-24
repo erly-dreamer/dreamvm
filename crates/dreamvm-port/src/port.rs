@@ -1,4 +1,4 @@
-//! Per-port state: child process + I/O handles + owner tracking.
+//! Per-port state: child process, I/O handles, and owner tracking.
 //!
 //! ## Port lifecycle
 //!
@@ -9,35 +9,36 @@
 //!   `PortTable::close_ports_for_owner`).
 //!
 //! When a port closes it delivers `{Port, closed}` to the owner mailbox
-//! (OTP `erts/emulator/beam/io.c` -- `deliver_read_message` EOF path).
+//! (OTP `deliver_read_message` EOF path).
 //!
 //! ## Stdin writes
 //!
-//! `port_command/2` writes Data (binary or iolist flattened to bytes) to
-//! the child's stdin pipe.  The write is driven via `trap_io`: when called
-//! from a scheduler slot (`async_bif::current_pid()` is set), the write is
-//! scheduled as a tokio task and the caller process is parked until it
-//! completes.  When called off-slot (unit tests), `trap_io` falls back to
-//! a synchronous `block_on`.
+//! `port_command/2` writes Data (binary or iolist flattened to bytes) to the
+//! child's stdin pipe. The write is driven via `trap_io`: when called from a
+//! scheduler slot (`async_bif::current_pid()` is set), the write is scheduled
+//! as a tokio task and the caller process is parked until it completes. When
+//! called off-slot (unit tests), `trap_io` falls back to a synchronous
+//! `block_on`.
 //!
-//! OTP: `erts_port_command` drives the write asynchronously via the
-//! port-driver I/O infrastructure (`erts/emulator/beam/erl_port.c`); the
-//! BEAM process is suspended until the command is accepted.
+//! OTP: `erts_port_command` drives the write asynchronously via the port-driver
+//! I/O infrastructure; the BEAM process is suspended until the command is
+//! accepted.
 //!
 //! ## Stdout reading
 //!
-//! A dedicated tokio task reads stdout in a loop and sends messages through
-//! an `mpsc::Sender<PortMessage>` channel.  The scheduler (or the BIF call
-//! site that created the port) polls this channel to drain pending messages
-//! into the owner mailbox.
+//! A dedicated tokio task reads stdout in a loop and sends messages through an
+//! `mpsc::Sender<PortMessage>` channel. The scheduler (or the BIF call site
+//! that created the port) polls this channel to drain pending messages into the
+//! owner mailbox.
 //!
-//! ## OTP citations
+//! ## OTP message shapes
 //!
-//! - Message shapes: `erts/emulator/beam/io.c` `deliver_read_message`
-//!   (data: `{Port, {data, Bytes}}`; eof: `{Port, eof}`;
-//!   exit_status: `{Port, {exit_status, N}}`).
-//! - Port close notification: `{Port, closed}` -- `erl_port.c`
-//!   `erts_port_command` / `close_port` paths.
+//! - `{Port, {data, Bytes}}`: stdout data arrived.
+//! - `{Port, eof}`: stdout reached EOF (child closed its write end), only with
+//!   the `eof` (soft-eof) open_port option.
+//! - `{Port, {exit_status, N}}`: child exited with status `N` (only with the
+//!   `exit_status` option).
+//! - `{Port, closed}`: port was closed (by `port_close/1` or owner exit).
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -64,25 +65,22 @@ use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 /// Packet framing mode for a port's stdout stream.
 ///
 /// OTP: `{packet, N}` open_port option.
-/// Reference: `erts/preloaded/src/erlang.erl` line 7960;
-/// `erts/emulator/beam/io.c` `send_msg` packet-mode path.
 ///
 /// The framer is applied at read time in the stdout-reader tokio task:
-/// - `Raw`: no framing -- data is forwarded as it arrives.
-/// - `N1` / `N2` / `N4`: big-endian length prefix of 1/2/4 bytes
-///   followed by exactly that many data bytes.  Each framed unit
-///   is delivered as a single `PortMessage::Data`.
-/// - `Line(max)`: line-buffered delivery (`{line, max}` / the bare `line`
+/// - `Raw`: no framing, data is forwarded as it arrives.
+/// - `N1` / `N2` / `N4`: big-endian length prefix of 1/2/4 bytes followed by
+///   exactly that many data bytes. Each framed unit is delivered as a single
+///   [`PortMessage::Data`].
+/// - `Line(max)`: line-buffered delivery (`{line, max}` or the bare `line`
 ///   option which uses 512). Each delivered unit is a [`PortMessage::LineData`]
 ///   carrying the line bytes and an `eol` flag. A complete line (ended by `\n`,
 ///   newline stripped) delivers `eol = true`; a line longer than `max` is split
-///   into `eol = false` chunks of `max` bytes each, with the final newline-
-///   terminated remainder delivered `eol = true`. A trailing partial line at
-///   EOF (no `\n`) delivers `eol = false`.
+///   into `eol = false` chunks of `max` bytes each, with the final
+///   newline-terminated remainder delivered `eol = true`. A trailing partial
+///   line at EOF (no `\n`) delivers `eol = false`.
 ///
-///   OTP: `erts/emulator/beam/io.c` `read_linebuf` (`LINEBUF_EOL` /
-///   `LINEBUF_NOEOL`); `deliver_read_message` wraps line data as
-///   `{eol | noeol, Line}`.
+///   OTP: `read_linebuf` (`LINEBUF_EOL` / `LINEBUF_NOEOL`);
+///   `deliver_read_message` wraps line data as `{eol | noeol, Line}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacketMode {
     /// No framing. Pass data through as it arrives (default).
@@ -99,7 +97,7 @@ pub enum PacketMode {
     ///
     /// Each delivered unit is a [`PortMessage::LineData`] carrying the line
     /// bytes and an `eol` flag, matching OTP's `{eol | noeol, Line}` line-buffer
-    /// framing (`erts/emulator/beam/io.c` `read_linebuf`).
+    /// framing (`read_linebuf`).
     Line(usize),
 }
 
@@ -113,16 +111,15 @@ pub enum PacketMode {
 /// When the port's queued-but-not-yet-written output crosses `high` the port
 /// is marked *busy* and further `port_command/2` senders suspend; when the
 /// queue drains back to `low` or below the port un-busies and suspended
-/// senders resume. This hysteresis band is exactly OTP's `set_busy_port`
-/// (`erts/emulator/beam/io.c:5199`) driven by the driver output-queue size
-/// (`erts_port_ioq_size`) against the `high_watermark` / `low_watermark`
-/// configured in `erts_open_driver` (`erl_bif_port.c:824` -- default
-/// `high = 8192`, `low = high / 2 = 4096`).
+/// senders resume. This hysteresis band is OTP's `set_busy_port`, driven by
+/// the driver output-queue size against the `high_watermark` /
+/// `low_watermark` configured in `erts_open_driver` (default `high = 8192`,
+/// `low = high / 2 = 4096`).
 ///
 /// `disabled` is represented by [`Self::DISABLED`] (both watermarks at the
-/// `~0` sentinel, `ERL_DRV_BUSY_MSGQ_DISABLED` in `erl_driver.h:320`): a port
-/// whose output queue can never reach `u64::MAX` is thus never busy, so
-/// back-pressure is a no-op.
+/// `~0` sentinel, `ERL_DRV_BUSY_MSGQ_DISABLED`): a port whose output queue
+/// can never reach `u64::MAX` is thus never busy, so back-pressure is a
+/// no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusyLimits {
     /// The low watermark: the port un-busies when the queue drains to `<= low`.
@@ -132,12 +129,11 @@ pub struct BusyLimits {
 }
 
 impl BusyLimits {
-    /// OTP's default port output-queue high watermark (`erl_bif_port.c:824`).
+    /// OTP's default port output-queue high watermark.
     pub const DEFAULT_HIGH: u64 = 8192;
-    /// OTP's default port output-queue low watermark (`high / 2`,
-    /// `erl_bif_port.c:825`).
+    /// OTP's default port output-queue low watermark (`high / 2`).
     pub const DEFAULT_LOW: u64 = Self::DEFAULT_HIGH / 2;
-    /// The `ERL_DRV_BUSY_MSGQ_DISABLED` sentinel (`erl_driver.h:320`, `~0`).
+    /// The `ERL_DRV_BUSY_MSGQ_DISABLED` sentinel (`~0`).
     pub const DISABLED_SENTINEL: u64 = u64::MAX;
 
     /// `{busy_limits_port, disabled}`: a queue that can never reach `u64::MAX`
@@ -189,12 +185,11 @@ pub enum SpawnIo {
 
 /// Configuration for a new port, built by `open_port/2`.
 ///
-/// OTP: `erlang:open_port(PortName, PortSettings)` --
-/// `erts/preloaded/src/erlang.erl` line 7960.
+/// OTP: `erlang:open_port(PortName, PortSettings)`.
 ///
 /// Derives `Default` so that construction sites can use struct-update syntax
 /// (`PortConfig { program, args, ..Default::default() }`) and remain stable
-/// when new fields are added.  The derived defaults match BEAM's documented
+/// when new fields are added. The derived defaults match BEAM's documented
 /// defaults: no `cd`, byte-stream mode (`binary_mode: false`), `eof: false`,
 /// `exit_status: false`, `PacketMode::Raw`, no env overrides, and
 /// `stderr_to_stdout: false`, and standard-descriptor child communication.
@@ -244,10 +239,9 @@ pub struct PortConfig {
     /// `true` when the `eof` option was passed.
     ///
     /// OTP: when `eof` is set, the port is not closed at EOF and a
-    /// `{Port, eof}` message is sent to the owner instead of an exit signal
-    /// (`erts/preloaded/src/erlang.erl` line 7960, `eof` option docs).
+    /// `{Port, eof}` message is sent to the owner instead of an exit signal.
     /// When `false` (the default), EOF closes the port and sends a port-exit
-    /// signal (`{'EXIT', Port, normal}` to a trapping owner) to the owner --
+    /// signal (`{'EXIT', Port, normal}` to a trapping owner) to the owner,
     /// wired through `PortMessage::Exit` and the scheduler's
     /// `deliver_port_exit_signal`.
     pub eof: bool,
@@ -255,14 +249,11 @@ pub struct PortConfig {
     /// `true` when the `exit_status` option was passed.
     ///
     /// OTP: when `exit_status` is set, a `{Port, {exit_status, N}}` message
-    /// is sent to the owner when the child process exits
-    /// (`erts/preloaded/src/erlang.erl` line 7960, `exit_status` option docs).
-    /// When `false` (the default), no exit-status message is delivered.
+    /// is sent to the owner when the child process exits. When `false` (the
+    /// default), no exit-status message is delivered.
     pub exit_status: bool,
 
-    /// Packet framing mode (`{packet, N}` option).  Default is `Raw`.
-    ///
-    /// OTP: `erts/emulator/beam/io.c` packet-mode read path.
+    /// Packet framing mode (`{packet, N}` option). Default is `Raw`.
     pub packet: PacketMode,
 
     /// Environment variables to set or remove in the child process.
@@ -270,17 +261,17 @@ pub struct PortConfig {
     /// Each entry is `(key, Some(value))` to set, or `(key, None)` to remove
     /// the variable from the inherited environment.
     ///
-    /// OTP: `{env, [{Key, Val | false}]}` open_port option --
-    /// `erts/preloaded/src/erlang.erl` line 7960 `env` option;
-    /// `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env-handling path.
+    /// OTP: `{env, [{Key, Val | false}]}` open_port option. The port driver
+    /// spawns the child with the VM-owned environment table as the base, then
+    /// merges the per-port overrides on top.
     pub env: Vec<(String, Option<String>)>,
 
     /// `true` when the `stderr_to_stdout` option was passed: the child's
     /// stderr is merged into the same pipe as stdout (so port owners receive
     /// stderr output as port data on the stdout channel).
     ///
-    /// OTP: `erts/preloaded/src/erlang.erl` line 7960 `stderr_to_stdout`
-    /// option. Used by `peer.erl` when spawning attached child nodes.
+    /// OTP: `stderr_to_stdout` open_port option. Used by `peer.erl` when
+    /// spawning attached child nodes.
     pub stderr_to_stdout: bool,
 
     /// Descriptors used for communication with a spawned child.
@@ -288,28 +279,25 @@ pub struct PortConfig {
 
     /// Data direction (the `in` / `out` open_port options).
     ///
-    /// OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-994, 1015 -- `in` sets
-    /// `DO_READ`, `out` sets `DO_WRITE`, and the absence of any direction option
-    /// defaults to `DO_READ | DO_WRITE`. The Rust default is `ReadWrite`.
+    /// OTP: `in` sets `DO_READ`, `out` sets `DO_WRITE`, and the absence of any
+    /// direction option defaults to `DO_READ | DO_WRITE`. The Rust default is
+    /// `ReadWrite`.
     pub direction: Direction,
 
     /// The port output-queue busy watermarks (`{busy_limits_port, _}` option).
     ///
     /// The default band uses OTP's `high = 8192`, `low = 4096` values.
     /// `{busy_limits_port, disabled}` disables port backpressure.
-    ///
-    /// OTP: `erts/emulator/beam/erl_bif_port.c:920-947` -- `am_busy_limits_port`
-    /// fills `opts.{low,high}_watermark`, applied by `erts_open_driver`.
     pub busy_limits_port: BusyLimits,
 }
 
 /// The data direction of a port (`in` / `out` open_port options).
 ///
-/// OTP encodes this as the `read_write` bitmask (`DO_READ` / `DO_WRITE`,
-/// `erts/emulator/beam/erl_bif_port.c`). A port that does not read from the
-/// child (no `DO_READ`) delivers no `{Port, {data, _}}` messages to its owner;
-/// a port that does not write to the child (no `DO_WRITE`) cannot accept
-/// `port_command/2`. The default (no `in`/`out` option) is bidirectional.
+/// OTP encodes this as the `read_write` bitmask (`DO_READ` / `DO_WRITE`). A
+/// port that does not read from the child (no `DO_READ`) delivers no
+/// `{Port, {data, _}}` messages to its owner; a port that does not write to
+/// the child (no `DO_WRITE`) cannot accept `port_command/2`. The default (no
+/// `in`/`out` option) is bidirectional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Direction {
     /// Bidirectional: read from and write to the child (the OTP default when
@@ -357,21 +345,19 @@ impl PortConfig {
 /// A message produced by the stdout-reader tokio task, to be deposited in
 /// the owner process mailbox by the scheduler or poll site.
 ///
-/// OTP message shapes (all cite `erts/emulator/beam/io.c`):
-/// - `{Port, {data, Bytes}}` -- stdout data arrived.
-/// - `{Port, eof}` -- stdout reached EOF (child closed its write end), only
+/// OTP message shapes:
+/// - `{Port, {data, Bytes}}`: stdout data arrived.
+/// - `{Port, eof}`: stdout reached EOF (child closed its write end), only
 ///   with the `eof` (soft-eof) open_port option.
-/// - `{Port, {exit_status, N}}` -- child exited with status `N` (only with the
+/// - `{Port, {exit_status, N}}`: child exited with status `N` (only with the
 ///   `exit_status` option).
-/// - `{Port, closed}` -- port was closed (by `port_close/1` or owner exit).
-/// - `Exit` -- the port terminated on natural child EOF without the `eof`
+/// - `{Port, closed}`: port was closed (by `port_close/1` or owner exit).
+/// - `Exit`: the port terminated on natural child EOF without the `eof`
 ///   option. This payload-free marker always means `normal`; abnormal child
-///   status travels separately as `ExitStatus`. It is *not* a mailbox message:
-///   the scheduler converts it into a port-exit
-///   signal to the owner (`{'EXIT', Port, Reason}` to a trapping owner, or a
-///   silent unlink for a non-trapping owner on a `normal` reason). OTP:
-///   `driver_failure_eof` -> `driver_failure_term(ix, NIL, 1)` ->
-///   `erts_deliver_port_exit(prt, prt->common.id, am_normal, 0, 0)`.
+///   status travels separately as `ExitStatus`. It is not a mailbox message:
+///   the scheduler converts it into a port-exit signal to the owner
+///   (`{'EXIT', Port, Reason}` to a trapping owner, or a silent unlink for a
+///   non-trapping owner on a `normal` reason).
 #[derive(Debug, Clone)]
 pub enum PortMessage {
     /// Stdout data arrived from the child.
@@ -466,19 +452,17 @@ pub struct Port {
     /// VM-owned I/O aggregate captured before any background work is spawned.
     io_accounting: Arc<IoAccounting>,
 
-    /// The canonical port identifier (wraps `erly_symbols::Port`, ADR 0004).
+    /// The canonical port identifier (wraps `erly_symbols::Port`).
     pub id: ErlPort,
 
     /// The owning process's full `erly_symbols::Pid`.
     ///
-    /// Stored as the canonical identity type (ADR 0004) so that:
+    /// Stored as the canonical identity type so that:
     /// - `port_info(Port, connected)` can return the Pid term without needing
     ///   scheduler context to reconstruct it from a raw numeric `u64`.
     /// - `{connect, NewPid}` ownership transfer can update the field directly.
     /// - `close_ports_for_owner` can match by equality rather than integer
     ///   comparison.
-    ///
-    /// OTP: `erts/emulator/beam/erl_port.h` `ErtsPortTaskHandle::connected`.
     pub owner_pid: ErlPid,
 
     /// The program name / path (for `port_info(name)`).
@@ -492,9 +476,8 @@ pub struct Port {
 
     /// Packet framing mode. On the write path (`port_command`), packet 1/2/4
     /// modes prepend a big-endian length header of that many bytes to each
-    /// command, matching OTP's `outputv`
-    /// (`erts/emulator/sys/unix/sys_drivers.c` line 1055). `Raw`/`Line` write
-    /// the payload bytes unframed.
+    /// command, matching OTP's `outputv`. `Raw`/`Line` write the payload bytes
+    /// unframed.
     pub packet: PacketMode,
 
     /// The port's write handle (the `port_command/2` output stream).
@@ -531,28 +514,26 @@ pub struct Port {
     ///
     /// Shared with the stdout/stderr reader tokio tasks via `Arc` so they can
     /// accumulate from a background context. OTP: `prt->bytes_in`, incremented
-    /// in the driver-output path and read by `erl_bif_info.c`'s `am_input`
-    /// arm. In line mode this is the raw byte count, including delimiters that
-    /// are stripped from delivered line units.
+    /// in the driver-output path. In line mode this is the raw byte count,
+    /// including delimiters that are stripped from delivered line units.
     ///
     /// Packet headers are excluded; raw and packet modes count delivered data
     /// bytes, while line mode counts the raw bytes entering the line buffer.
     pub bytes_in: Arc<AtomicU64>,
 
-    /// Count of bytes Erlang has output to the port -- data written to the
+    /// Count of bytes Erlang has output to the port: data written to the
     /// child's stdin via the `port_command`/write path. Surfaced by
     /// `port_info(P, output)`.
     ///
     /// OTP: `prt->bytes_out`, incremented in the port-command output path by
-    /// the command payload length (`erts/emulator/beam/io.c` lines 1402 and
-    /// 1514; read by `erl_bif_info.c` line 3794, the `am_output` arm).
+    /// the command payload length.
     pub bytes_out: Arc<AtomicU64>,
 
     /// The output-queue busy watermarks for this port (from
     /// `{busy_limits_port, _}`; default `high = 8192`, `low = 4096`).
     ///
     /// OTP: `prt->..._watermark`, set in `erts_open_driver` from
-    /// `opts.{low,high}_watermark` (`erl_bif_port.c:824-825, 945-946`).
+    /// `opts.{low,high}_watermark`.
     pub busy_limits: BusyLimits,
 
     /// The port's live output-queue size in bytes: command payload framed and
@@ -564,8 +545,7 @@ pub struct Port {
     /// `Arc` so the drain (decrement) is observable to the scheduler that reads
     /// `queue_size` and to sibling writers gating on the busy watermark.
     ///
-    /// OTP: `erts_port_ioq_size(prt)` -- the driver output-queue byte count
-    /// (`io.c:141`; read by `erl_bif_info.c:3855`, the `am_queue_size` arm).
+    /// OTP: `erts_port_ioq_size` (the driver output-queue byte count).
     pub out_queue_bytes: Arc<AtomicU64>,
 
     /// The busy flag: `true` while the output queue is over the high watermark
@@ -575,17 +555,16 @@ pub struct Port {
     /// the write future drains the queue to `<= busy_limits.low`, which then
     /// wakes every sender parked on [`Self::busy_notify`].
     ///
-    /// OTP: `ERTS_PTS_FLG_BUSY_PORT` in `prt->sched.flags`
-    /// (`io.c::set_busy_port`, `erl_port_task.h:73`).
+    /// OTP: `ERTS_PTS_FLG_BUSY_PORT` in `prt->sched.flags`.
     pub busy: Arc<AtomicBool>,
 
     /// Wakeup for senders parked on this port because it was busy. Fired by the
     /// write future when the queue drains below the low watermark and the busy
     /// flag clears, so parked writers re-check and proceed.
     ///
-    /// OTP: `erts_port_resume_procs(prt)` resumes the round-robin suspend list
-    /// (`io.c:5257`); DREAM parks the senders as async traps awaiting this
-    /// `Notify` rather than moving them through a per-port `ErtsProcList`.
+    /// OTP: `erts_port_resume_procs` resumes the round-robin suspend list;
+    /// DREAM parks the senders as async traps awaiting this `Notify` rather
+    /// than moving them through a per-port `ErtsProcList`.
     pub busy_notify: Arc<Notify>,
 }
 
@@ -600,13 +579,19 @@ impl Port {
     /// closes its stdout.
     ///
     /// `data_notify` is a shared `Notify` the reader task fires after each
-    /// successful channel send. The scheduler's idle-park path (`park_until_next_timer`)
-    /// awaits this notify so it wakes immediately when port data arrives rather
-    /// than sleeping until the next timer deadline or 1 ms spin expiry.
+    /// successful channel send. The scheduler's idle-park path
+    /// (`park_until_next_timer`) awaits this notify so it wakes immediately when
+    /// port data arrives rather than sleeping until the next timer deadline or
+    /// 1 ms spin expiry.
     ///
-    /// OTP: `open_port({spawn_executable, Path}, Opts)` --
-    /// `erts/preloaded/src/erlang.erl` line 7960;
-    /// `erts/emulator/beam/io.c` `open_driver`.
+    /// OTP: `open_port({spawn_executable, Path}, Opts)` and the `open_driver`
+    /// port-open path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` if the OS process cannot be spawned (the
+    /// executable does not exist, permissions denied, etc.) or if descriptor
+    /// setup fails.
     pub fn spawn(
         config: &PortConfig,
         id: ErlPort,
@@ -1025,24 +1010,23 @@ impl Port {
     }
 
     /// Open a non-spawning port backed by an already-open read stream (`In`)
-    /// and write stream (`Out`) -- the `open_port({fd, In, Out}, Opts)` port
+    /// and write stream (`Out`): the `open_port({fd, In, Out}, Opts)` port
     /// type.
     ///
     /// Unlike [`Self::spawn`] there is no child process: `In` is drained by the
-    /// SAME framing reader task a spawn port uses for child stdout (so `eof`,
+    /// same framing reader task a spawn port uses for child stdout (so `eof`,
     /// `binary`, `{packet, N}`, and `line` opts behave identically), and `Out`
     /// is stored in the write slot so `port_command/2` writes to it. The
     /// motivating consumer is `peer:io_server/0`, whose control channel is
     /// `open_port({fd, 0, 1}, [eof, binary])` over the VM's own stdin/stdout.
     ///
-    /// `read` / `write` are OWNED async stream handles (no raw-fd ownership is
+    /// `read` / `write` are owned async stream handles (no raw-fd ownership is
     /// asserted here). [`Self::open_fd`] resolves the integer descriptors
     /// `In`/`Out` to safe std/tokio stdio handles; tests drive a real owned
     /// pipe pair through this constructor directly.
     ///
-    /// OTP: the `fd` driver (`erts/emulator/sys/unix/sys_drivers.c` `fd_driver`)
-    /// wraps a pair of already-open descriptors with the same port-message
-    /// machinery as a spawn port, minus process management.
+    /// OTP: the `fd` driver wraps a pair of already-open descriptors with the
+    /// same port-message machinery as a spawn port, minus process management.
     pub fn open_fd_streams<R>(
         read: R,
         write: Box<dyn AsyncWrite + Send + Unpin>,
@@ -1197,18 +1181,22 @@ impl Port {
     /// Resolve the integer descriptors of `open_port({fd, In, Out}, Opts)` to
     /// safe stdio stream handles and build the port via [`Self::open_fd_streams`].
     ///
-    /// Only the process's inherited STANDARD descriptors have a safe wrapper in
-    /// std/tokio: `In = 0` -> stdin; `Out = 1` -> stdout, `Out = 2` -> stderr.
-    /// These cover the sole in-tree consumer, `peer:io_server/0`'s
-    /// `open_port({fd, 0, 1}, ...)`. Wrapping an ARBITRARY inherited descriptor
+    /// Only the process's inherited standard descriptors have a safe wrapper in
+    /// std/tokio: `In = 0` maps to stdin; `Out = 1` maps to stdout, `Out = 2`
+    /// maps to stderr. These cover the sole in-tree consumer, `peer:io_server/0`'s
+    /// `open_port({fd, 0, 1}, ...)`. Wrapping an arbitrary inherited descriptor
     /// by number requires `unsafe` (`std::os::fd::FromRawFd`), which this crate
-    /// forbids (`#![forbid(unsafe_code)]`; ADR 0009 gates `unsafe` behind a
-    /// feature + benchmark, which does not fit a correctness path). Such a
-    /// descriptor returns `ErrorKind::Unsupported`, which the BIF surface maps
-    /// to `badarg` -- a loud, visible failure rather than a silent divergence.
+    /// forbids (`#![forbid(unsafe_code)]`). Such a descriptor returns
+    /// `ErrorKind::Unsupported`, which the BIF surface maps to `badarg`: a loud,
+    /// visible failure rather than a silent divergence.
     ///
     /// OTP: the `fd` driver accepts any pair of open descriptors; DREAM's safe
     /// subset is the standard trio, which is all the BEAM consumers in scope use.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ErrorKind::Unsupported` when `in_fd` is not 0 or `out_fd` is
+    /// not 1 or 2, since only the standard trio has safe wrappers.
     pub fn open_fd(
         in_fd: i64,
         out_fd: i64,
@@ -1277,11 +1265,11 @@ impl Port {
     /// until the write completes). Returns `Err(badarg)` if the port stdin is
     /// closed or if the write fails (child exited / pipe broken).
     ///
-    /// The write is driven via `trap_io` (chunk 5 path): when called during a
-    /// scheduler slot (`owning_pid_attribution()` is `Some`), `trap_io` spawns
-    /// a tokio task for the write and returns `NativeOutcome::Trap(future)`. When
-    /// called off-slot (unit tests), `trap_io` falls back to synchronous
-    /// `block_on` and returns `NativeOutcome::Return(result)`.
+    /// The write is driven via `trap_io`: when called during a scheduler slot
+    /// (`owning_pid_attribution()` is `Some`), `trap_io` spawns a tokio task
+    /// for the write and returns `NativeOutcome::Trap(future)`. When called
+    /// off-slot (unit tests), `trap_io` falls back to synchronous `block_on`
+    /// and returns `NativeOutcome::Return(result)`.
     ///
     /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
     /// into the async future without exclusive ownership of `Port`.
@@ -1290,19 +1278,22 @@ impl Port {
     ///
     /// In `{packet, 1 | 2 | 4}` mode the driver prepends a big-endian length
     /// header of that many bytes ahead of each command's payload, matching
-    /// OTP's `outputv` (`erts/emulator/sys/unix/sys_drivers.c` line 1055:
-    /// `put_int32(len, lb); lbp = lb + (4-pb); iov[0] = {lbp, pb}`). `Raw` and
-    /// `Line` modes write the payload unframed.
+    /// OTP's `outputv`. `Raw` and `Line` modes write the payload unframed.
     ///
     /// A payload too large for the header width (`> 0xff` for packet-1,
     /// `> 0xffff` for packet-2) raises `badarg`. OTP instead lets
-    /// `port_command` return and asynchronously fails the port with `EINVAL`
-    /// (`driver_failure_posix`, line 1071); DREAM surfaces the same invalid
-    /// command loudly as a synchronous `badarg` rather than a silent port death.
+    /// `port_command` return and asynchronously fails the port with `EINVAL`;
+    /// DREAM surfaces the same invalid command loudly as a synchronous
+    /// `badarg` rather than a silent port death.
     ///
-    /// OTP: `port_command(Port, Data)` -- `erl_port.c` `erts_port_command`.
+    /// OTP: `port_command(Port, Data)` and the `erts_port_command` write path.
     /// The BEAM process is suspended until the port accepts the command; the
     /// write is genuinely async (the pipe buffer may be full).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Exception::badarg` if the payload is too large for the packet
+    /// header width.
     pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
         // OTP attributes the command payload when it enters the port command
         // path, before the possibly-off-thread OS write completes.
@@ -1433,7 +1424,7 @@ impl Port {
 
     /// The port's live output-queue size in bytes (`port_info(P, queue_size)`).
     ///
-    /// OTP: `erts_port_ioq_size(prt)` (`io.c:141`).
+    /// OTP: `erts_port_ioq_size`.
     pub fn queue_size(&self) -> u64 {
         self.out_queue_bytes.load(Ordering::Acquire)
     }
@@ -1442,7 +1433,7 @@ impl Port {
     /// `port_command/2` sender will suspend until the queue drains below the
     /// low watermark.
     ///
-    /// OTP: `ERTS_PTS_FLG_BUSY_PORT` (`io.c::set_busy_port`).
+    /// OTP: `ERTS_PTS_FLG_BUSY_PORT`.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
@@ -1450,7 +1441,7 @@ impl Port {
     /// Close the port-side data and command descriptors and mark the port as
     /// closed.
     ///
-    /// Does NOT deliver the `{Port, closed}` mailbox message -- that is the
+    /// Does not deliver the `{Port, closed}` mailbox message; that is the
     /// caller's responsibility after this function returns, using the port's
     /// `id` and `owner_pid`.
     ///
@@ -1497,12 +1488,10 @@ impl Port {
     /// Transfer port ownership to a new process (`{connect, Pid}` command).
     ///
     /// Updates `owner_pid` to `new_owner`. The caller is responsible for
-    /// any notifications (OTP sends `{Port, connected}` to the old owner
-    /// -- that delivery is handled by the BIF caller, not here).
+    /// any notifications (OTP sends `{Port, connected}` to the old owner;
+    /// that delivery is handled by the BIF caller, not here).
     ///
-    /// OTP: `erlang:port_connect(Port, Pid)` --
-    /// `erts/preloaded/src/erlang.erl` line 12069;
-    /// `erts/emulator/beam/erl_port.c` `erts_port_connect`.
+    /// OTP: `erlang:port_connect(Port, Pid)` and `erts_port_connect`.
     pub fn connect(&mut self, new_owner: ErlPid) {
         self.owner_pid = new_owner;
     }
@@ -1510,11 +1499,11 @@ impl Port {
     /// Drain any pending messages from the stdout-reader task without blocking.
     ///
     /// Returns a `Vec<PortMessage>` of all messages that are currently in the
-    /// channel buffer.  The caller converts these to mailbox terms and deposits
+    /// channel buffer. The caller converts these to mailbox terms and deposits
     /// them in the owner's mailbox.
     ///
-    /// Uses `try_recv` so it never blocks -- this is safe to call from the
-    /// single-threaded v0.3 scheduler loop.
+    /// Uses `try_recv` so it never blocks; this is safe to call from the
+    /// single-threaded scheduler loop.
     pub fn drain_messages(&mut self) -> Vec<PortMessage> {
         let mut out = Vec::new();
         while let Ok(msg) = self.messages.try_recv() {
@@ -1536,10 +1525,9 @@ impl Port {
 /// Prepend the big-endian packet length header to an outgoing command payload.
 ///
 /// In `{packet, 1 | 2 | 4}` mode OTP's `outputv` prepends a `pb`-byte big-endian
-/// length header (`erts/emulator/sys/unix/sys_drivers.c` line 1055). `Raw` and
-/// `Line` modes write the payload unframed. A payload whose length does not fit
-/// the header width returns `badarg` (OTP fails the port with `EINVAL` -- see
-/// [`Port::write`] for the deviation note).
+/// length header. `Raw` and `Line` modes write the payload unframed. A payload
+/// whose length does not fit the header width returns `badarg` (OTP fails the
+/// port with `EINVAL`; see [`Port::write`] for the deviation note).
 fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
     let pb = match mode {
         PacketMode::Raw | PacketMode::Line(_) => return Ok(payload.to_vec()),
@@ -1582,10 +1570,9 @@ fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exce
 /// status and before EOF / port exit, matching OTP. Returns `None` if the
 /// channel was closed before EOF.
 ///
-/// OTP: `erts/emulator/beam/io.c` `read_port` and
-/// `deliver_read_message` -- the packet mode is applied before
-/// delivery so each `{Port, {data, Bytes}}` message carries a
-/// single framed unit.
+/// OTP: `read_port` and `deliver_read_message`. The packet mode is applied
+/// before delivery so each `{Port, {data, Bytes}}` message carries a single
+/// framed unit.
 async fn read_stdout_framed<R: AsyncRead + Unpin>(
     stdout: R,
     mode: PacketMode,
@@ -1689,9 +1676,8 @@ async fn read_raw<R: AsyncRead + Unpin>(
 /// Length-prefix framing: read a `prefix_bytes`-byte big-endian length,
 /// then read exactly that many data bytes, deliver as one `PortMessage::Data`.
 ///
-/// OTP: `erts/emulator/beam/io.c` packet-1/2/4 paths use a fixed-size
-/// header followed by `len` data bytes.  The header is consumed and not
-/// included in the delivered data.
+/// OTP: the packet-1/2/4 read path uses a fixed-size header followed by `len`
+/// data bytes. The header is consumed and not included in the delivered data.
 ///
 /// Fires `notify.notify_one()` after each successful send.
 async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
@@ -1738,23 +1724,22 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
 /// Line mode: deliver line-buffered data as [`PortMessage::LineData`] units.
 ///
 /// Each complete line (terminated by `\n`, newline stripped) up to `max` bytes
-/// is delivered with `eol = true`.  A line longer than `max` is split into
-/// `eol = false` chunks of exactly `max` bytes, with the final newline-
-/// terminated remainder delivered `eol = true`.  A trailing partial line at
-/// EOF (no `\n`) is flushed with `eol = false`.
+/// is delivered with `eol = true`. A line longer than `max` is split into
+/// `eol = false` chunks of exactly `max` bytes, with the final
+/// newline-terminated remainder delivered `eol = true`. A trailing partial line
+/// at EOF (no `\n`) is flushed with `eol = false`.
 ///
 /// `max` is the `{line, L}` length cap (the bare `line` atom uses 512).
 ///
 /// `\n` is the line delimiter. A `\r` immediately followed by `\n` (CRLF) is
-/// dropped -- only the `\n` ends the line and the CR is not delivered. A `\r`
+/// dropped: only the `\n` ends the line and the CR is not delivered. A `\r`
 /// followed by any other byte is preserved. This mirrors OTP's `read_linebuf`
-/// CR-hold states (`LINEBUF_CR_INSIDE` / `LINEBUF_CR_AFTER`): the CR is held
-/// back and only materialised into the line when the following byte is not a
-/// `\n`.
+/// CR-hold states: the CR is held back and only materialised into the line when
+/// the following byte is not a `\n`.
 ///
-/// OTP: `erts/emulator/beam/io.c` `read_linebuf` -- `LINEBUF_EOL` when a `\n`
-/// is seen, `LINEBUF_NOEOL` when the buffer fills first, plus the CR-hold
-/// states; `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
+/// OTP: `read_linebuf`. `LINEBUF_EOL` when a `\n` is seen, `LINEBUF_NOEOL`
+/// when the buffer fills first, plus the CR-hold states;
+/// `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
 ///
 /// Fires `notify.notify_one()` after each successful send.
 async fn read_lines<R: AsyncRead + Unpin>(

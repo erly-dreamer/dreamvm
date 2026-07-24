@@ -1,13 +1,13 @@
 //! Port identity generator.
 //!
 //! `PortIdGenerator` issues monotonically-increasing local port IDs as
-//! `erly_symbols::Port` values per ADR 0004.  Identity lives in
-//! `erly-symbols`; DREAM wraps it in `dreamvm_term::Port` for in-VM packing
-//! but does not fork the identity type.
+//! `erly_symbols::Port` values. Identity lives in `erly-symbols`; DREAM wraps
+//! it in `dreamvm_term::Port` for in-VM packing but does not fork the identity
+//! type.
 //!
-//! The creation counter is 0, matching OTP's local-encoding fast path (ADR
-//! 0012). Standalone tables use `nonode@nohost`; a VM supplies its actual node
-//! name and shares the resulting generator across its schedulers.
+//! The creation counter is 0, matching OTP's local-encoding fast path.
+//! Standalone tables use `nonode@nohost`; a VM supplies its actual node name
+//! and shares the resulting generator across its schedulers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use erly_symbols::{Atom, Port as ErlPort};
 /// from the same node-wide ID space while retaining its own port table.
 ///
 /// OTP: port IDs on a single node are drawn from a strictly increasing
-/// counter in `erl_port.c`.  DREAM mirrors this with a simple `AtomicU64`.
+/// counter in `erl_port.c`. DREAM mirrors this with a simple `AtomicU64`.
 #[derive(Clone)]
 pub struct PortIdGenerator {
     next_id: Arc<AtomicU64>,

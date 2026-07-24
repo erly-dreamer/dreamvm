@@ -2,10 +2,9 @@
 //!
 //! The port BIFs (`open_port/2`, `port_command/2`, `port_close/1`,
 //! `port_connect/2`, and `port_info/1-2`) mutate a VM-owned
-//! [`PortTable`](crate::PortTable) and
-//! may need the current Tokio runtime. The interpreter therefore routes them
-//! through its scheduler-aware port intercept rather than the context-free
-//! [`BifFn`] signature.
+//! [`PortTable`](crate::PortTable) and may need the current Tokio runtime. The
+//! interpreter therefore routes them through its scheduler-aware port intercept
+//! rather than the context-free [`BifFn`] signature.
 //!
 //! This module keeps those MFAs discoverable to inventory, documentation, and
 //! resolver tooling. The function pointers are defensive stubs; live scheduled

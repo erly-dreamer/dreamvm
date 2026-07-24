@@ -2,22 +2,16 @@
 //! `port_close/1`, and `port_info/1-2`.
 //!
 //! All functions take DREAM `Term` arguments and return `Result<Term, Exception>`.
-//! They are standalone (no `#[bif]` macro at v0.3: the port BIFs need a mutable
-//! reference to `PortTable` and a `tokio::runtime::Handle`, which are not part
-//! of the current `#[bif]` macro signature.  See the deferral note in the scope
-//! doc).
+//! They are standalone (the port BIFs need a mutable reference to `PortTable`
+//! and a `tokio::runtime::Handle`, which are not part of the current `#[bif]`
+//! macro signature).
 //!
 //! ## OTP citations (per BIF)
 //!
-//! - `open_port/2`: `erts/preloaded/src/erlang.erl` line 7960;
-//!   `erts/emulator/beam/io.c` `open_driver`.
-//! - `port_command/2`: `erts/preloaded/src/erlang.erl` line 11944;
-//!   `erts/emulator/beam/erl_port.c` `erts_port_command`.
-//! - `port_close/1`: `erts/preloaded/src/erlang.erl` line 12105;
-//!   `erts/emulator/beam/erl_port.c` `close_port`.
-//! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` line 12248;
-//!   `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_info_1/2`;
-//!   `erts/emulator/beam/erl_bif_info.c` `erts_bld_port_info` line 3661.
+//! - `open_port/2`: `open_driver`.
+//! - `port_command/2`: `erts_port_command`.
+//! - `port_close/1`: `close_port`.
+//! - `port_info/1-2`: `erts_internal_port_info_1/2`; `erts_bld_port_info`.
 
 use std::sync::OnceLock;
 
@@ -56,8 +50,7 @@ fn system_limit() -> Exception {
 
 /// Build the standard `{Port, {data, Data}}` port data message.
 ///
-/// OTP: `erts/emulator/beam/io.c` `deliver_read_message`:
-/// `TUPLE2(hp, port_term, TUPLE2(hp2, am_data, data_term))`.
+/// OTP: `deliver_read_message`.
 pub fn port_data_message(port_id: &ErlPort, data: Vec<u8>, binary_mode: bool) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let data_atom = atom_term("data");
@@ -88,8 +81,7 @@ pub fn port_data_payload(data: Vec<u8>, binary_mode: bool) -> Term {
 /// `{Port, {data, {noeol, Line}}}` for a length-capped chunk or a trailing
 /// partial line at EOF.
 ///
-/// OTP: `erts/emulator/beam/io.c` `deliver_read_message`:
-/// `listp = TUPLE2(hp, (eol) ? am_eol : am_noeol, listp)`.
+/// OTP: `deliver_read_message`.
 pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Term {
     let line = port_data_payload(data, binary_mode);
     let tag = if eol {
@@ -102,7 +94,7 @@ pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Te
 
 /// Build `{Port, eof}`.
 ///
-/// OTP: `erts/emulator/beam/io.c` `deliver_read_message` EOF path.
+/// OTP: `deliver_read_message` EOF path.
 pub fn port_eof_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let eof = atom_term("eof");
@@ -111,26 +103,23 @@ pub fn port_eof_message(port_id: &ErlPort) -> Term {
 
 /// Build `{Port, closed}`.
 ///
-/// OTP: `erts/emulator/beam/erl_port.c` close-port delivery path.
+/// OTP: the close-port delivery path.
 pub fn port_closed_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let closed = atom_term("closed");
     Term::tuple(vec![port_term, closed])
 }
 
-/// Build `{'EXIT', Port, Reason}` -- the link-propagated port-exit signal a
+/// Build `{'EXIT', Port, Reason}`: the link-propagated port-exit signal a
 /// trapping owner receives when the port terminates.
 ///
-/// `erlang:port_close/1` terminates the port with reason `normal`
-/// (`erts_port_exit(BIF_P, 0, ...)`); the owner is atomically linked to the
-/// port at open time (`erl_bif_port.c` `erts_link_create`), so OTP propagates
-/// the exit over that link. A trapping owner sees `{'EXIT', Port, normal}`; a
+/// `erlang:port_close/1` terminates the port with reason `normal`; the owner
+/// is atomically linked to the port at open time, so OTP propagates the exit
+/// over that link. A trapping owner sees `{'EXIT', Port, normal}`; a
 /// non-trapping owner ignores a `normal` exit (the caller gates on
 /// `trap_exit`). `Reason` is an atom (`normal`).
 ///
-/// OTP: `erts/emulator/beam/io.c` `terminate_port` -> link-exit propagation;
-/// `erl_proc_sig_queue.c` exit-signal -> `{'EXIT', From, Reason}` conversion
-/// for a trapping process.
+/// OTP: `terminate_port` link-exit propagation.
 pub fn port_exit_message(port_id: &ErlPort, reason: &str) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let exit_atom = atom_term("EXIT");
@@ -140,7 +129,7 @@ pub fn port_exit_message(port_id: &ErlPort, reason: &str) -> Term {
 
 /// Build `{Port, {exit_status, N}}`.
 ///
-/// OTP: `erts/emulator/beam/io.c` `deliver_exit_status`.
+/// OTP: `deliver_exit_status`.
 pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let exit_status_atom = atom_term("exit_status");
@@ -163,11 +152,15 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 ///
 /// Raises `error:badarg` on invalid arguments or if the OS process cannot be
 /// spawned, and `error:system_limit` when the `+Q` port-table limit is reached.
+/// The `system_limit` path mirrors `erts_open_driver`, which returns
+/// `SYSTEM_LIMIT` when `create_port` cannot allocate a port-table slot.
 ///
-/// OTP: `erlang:open_port(PortName, PortSettings)` --
-/// `erts/preloaded/src/erlang.erl` line 7960. The `system_limit` path mirrors
-/// `erts/emulator/beam/io.c::erts_open_driver`, which returns `SYSTEM_LIMIT`
-/// (`io.c:670`) when `create_port` cannot allocate a port-table slot.
+/// # Errors
+///
+/// Returns `Exception::badarg` on invalid arguments, or `Exception::system_limit`
+/// when the port table is full.
+///
+/// OTP: `erlang:open_port(PortName, PortSettings)`.
 pub fn open_port(
     port_name: Term,
     opts: Term,
@@ -234,10 +227,10 @@ pub fn open_port(
 /// (0 = ephemeral) and the bounded queue size.
 ///
 /// OTP command form: `"trace_ip_drv <PortNo> <QueueSize> <Flags>"`
-/// (`dbg.erl:1339`; the driver parses it with `sscanf` at
-/// `trace_ip_drv.c:283`). `Flags` is always `2` (`FLAG_FILL_ALWAYS`) from dbg;
-/// DREAM's `IpTracerPort` already fills the queue regardless of a connected
-/// client, so the flag value is accepted but not separately stored.
+/// (the driver parses it with `sscanf`). `Flags` is always `2`
+/// (`FLAG_FILL_ALWAYS`) from dbg; DREAM's `IpTracerPort` already fills the
+/// queue regardless of a connected client, so the flag value is accepted but
+/// not separately stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IpTracerSpec {
     port_no: u16,
@@ -270,10 +263,10 @@ fn ip_tracer_spec(port_name: &Term) -> Option<IpTracerSpec> {
 
 /// Parse the `"trace_ip_drv <PortNo> <QueueSize> <Flags>"` command string.
 ///
-/// OTP: `sscanf(buff, "trace_ip_drv %d %d %d", ...)` (`trace_ip_drv.c:283`),
-/// rejecting `portno < 0 || quesiz < 0` (`:286`). DREAM only needs the port and
-/// queue size; the flags field is parsed for shape-validation but ignored
-/// (dbg always passes `FLAG_FILL_ALWAYS`, which is DREAM's queue policy).
+/// OTP: `sscanf(buff, "trace_ip_drv %d %d %d", ...)`, rejecting `portno < 0`
+/// or `quesiz < 0`. DREAM only needs the port and queue size; the flags field
+/// is parsed for shape-validation but ignored (dbg always passes
+/// `FLAG_FILL_ALWAYS`, which is DREAM's queue policy).
 fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
     let mut it = cmd.split_whitespace();
     if it.next()? != "trace_ip_drv" {
@@ -295,12 +288,12 @@ fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
 
 /// Recognise the `{spawn, "ram_file_drv"}` port name.
 ///
-/// The driver name is matched exactly (no trailing args, unlike `trace_ip_drv`)
-/// -- `ram_file.erl` always spawns the bare driver name and passes the file
-/// data via the first `port_command` (`RAM_FILE_OPEN`), not the spawn string.
+/// The driver name is matched exactly (no trailing args, unlike `trace_ip_drv`):
+/// `ram_file.erl` always spawns the bare driver name and passes the file data
+/// via the first `port_command` (`RAM_FILE_OPEN`), not the spawn string.
 ///
 /// OTP: `erlang:open_port({spawn, ?RAM_FILE_DRV}, Opts)` with
-/// `?RAM_FILE_DRV = "ram_file_drv"` (`lib/kernel/src/ram_file.erl`).
+/// `?RAM_FILE_DRV = "ram_file_drv"`.
 fn is_ram_file_drv(port_name: &Term) -> bool {
     let ReprView::Tuple(elems) = port_name.view() else {
         return false;
@@ -327,8 +320,7 @@ fn is_ram_file_drv(port_name: &Term) -> bool {
 /// caller fall through to `parse_port_name` and raise the usual `badarg`.
 ///
 /// OTP: `open_port({fd, In, Out}, Opts)` opens the `fd` driver over the two
-/// already-open descriptors (`erts/preloaded/src/erlang.erl` line 7960;
-/// `erts/emulator/sys/unix/sys_drivers.c` `fd_driver`).
+/// already-open descriptors.
 fn fd_port_fds(port_name: &Term) -> Option<(i64, i64)> {
     let ReprView::Tuple(elems) = port_name.view() else {
         return None;
@@ -382,7 +374,7 @@ fn opts_contains_binary(opts: &Term) -> bool {
 /// on the scheduler's post-slot `flush_ip_tracers` drain. Returns the new
 /// port's `Term`.
 ///
-/// OTP: `trace_ip_drv` `start` binds + listens (`trace_ip_drv.c:305-343`).
+/// OTP: `trace_ip_drv` `start` binds and listens.
 fn open_ip_tracer_port(
     spec: IpTracerSpec,
     owner: erly_symbols::Pid,
@@ -407,9 +399,9 @@ fn open_ip_tracer_port(
 /// equivalent; OTP ignores them or raises `badarg` depending on the version).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PortNameTag {
-    /// `{spawn, Cmd}` -- run `Cmd` via `/bin/sh -c Cmd`.
+    /// `{spawn, Cmd}`: run `Cmd` via `/bin/sh -c Cmd`.
     Spawn,
-    /// `{spawn_executable, Path}` -- exec `Path` directly with explicit args.
+    /// `{spawn_executable, Path}`: exec `Path` directly with explicit args.
     SpawnExecutable,
 }
 
@@ -417,11 +409,10 @@ pub(crate) enum PortNameTag {
 ///
 /// Accepts `{spawn, Cmd}` and `{spawn_executable, Path}`.
 ///
-/// For `{spawn, Cmd}` (OTP: `erts/preloaded/src/erlang.erl` line 7960,
-/// `spawn` case): the command string is passed to `/bin/sh -c Cmd` so that
-/// shell metacharacters (`|`, `;`, `&&`, `$VAR`, etc.) work identically to
-/// how they do in C BEAM. The returned `(program, args)` is
-/// `("/bin/sh", ["-c", cmd])`.
+/// For `{spawn, Cmd}`: the command string is passed to `/bin/sh -c Cmd` so that
+/// shell metacharacters (`|`, `;`, `&&`, `$VAR`, etc.) work identically to how
+/// they do in C BEAM. The returned `(program, args)` is `("/bin/sh", ["-c",
+/// cmd])`.
 ///
 /// For `{spawn_executable, Path}`: the path is used as-is and the argument
 /// list comes from the `{args, [...]}` option.
@@ -429,9 +420,9 @@ pub(crate) enum PortNameTag {
 /// Returns `(program_string, args_from_spawn_name, port_name, tag)`.
 ///
 /// `port_name` is the OTP `erlang:port_info(P, name)` value: the literal
-/// command/path the user passed -- the `Cmd` for `{spawn, Cmd}` (NOT the
-/// `/bin/sh` DREAM execs it through) and the `Path` for
-/// `{spawn_executable, Path}`.
+/// command/path the user passed (the `Cmd` for `{spawn, Cmd}`, not the
+/// `/bin/sh` DREAM execs it through, and the `Path` for
+/// `{spawn_executable, Path}`).
 fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag), Exception> {
     let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
         return Err(badarg());
@@ -477,16 +468,15 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag)
 /// Parse the `PortSettings` option list.
 ///
 /// Recognises `{args, [String]}`, `{arg0, String}`, `{cd, Dir}`, `{env, [...]}`,
-/// `binary`, `eof`, `exit_status`, `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`,
-/// `stream`, `{packet, 1|2|4}`, the bare `line` atom, and `{line, L}`.  Raises
-/// `badarg` on any unrecognised option (and on `{packet, 0}` / `{packet, line}`,
-/// which OTP rejects), matching OTP semantics
-/// (`erts/preloaded/src/erlang.erl` line 7960).
+/// `binary`, `eof`, `exit_status`, `hide`, `use_stdio`/`nouse_stdio`,
+/// `stderr_to_stdout`, `stream`, `{packet, 1|2|4}`, the bare `line` atom, and
+/// `{line, L}`. Raises `badarg` on any unrecognised option (and on `{packet,
+/// 0}` / `{packet, line}`, which OTP rejects).
 ///
-/// `{args, [...]}` is only valid for `spawn_executable`; for `spawn` it
-/// raises `badarg` (OTP raises `badarg` in this case too -- the shell gets
-/// the full command string and explicit `{args, [...]}` has no defined
-/// semantics there).
+/// `{args, [...]}` is only valid for `spawn_executable`; for `spawn` it raises
+/// `badarg` (OTP raises `badarg` in this case too: the shell gets the full
+/// command string and explicit `{args, [...]}` has no defined semantics
+/// there).
 fn parse_port_opts(
     program: String,
     mut args: Vec<String>,
@@ -783,8 +773,8 @@ fn parse_one_opt(
 ///
 /// Returns a `Vec<(String, Option<String>)>` where `None` means "remove".
 ///
-/// OTP: `erts/preloaded/src/erlang.erl` line 7960 `env` option;
-/// `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env-handling path.
+/// OTP: `open_port` `env` option; the port driver spawns the child with the
+/// VM-owned environment table as the base, then merges the per-port overrides.
 fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> {
     let mut out = Vec::new();
     let mut cur = t.clone();
@@ -817,15 +807,14 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
 
 /// Parse the `{packet, N}` open_port option value.
 ///
-/// OTP's `open_port` accepts *only* `1`, `2`, and `4` (length-prefix sizes in
-/// bytes) for the `{packet, N}` tuple. Every other value -- including `0`, the
-/// atom `line`, and the atom `raw` -- is `bad_settings` (raises `badarg`). Line
+/// OTP's `open_port` accepts only `1`, `2`, and `4` (length-prefix sizes in
+/// bytes) for the `{packet, N}` tuple. Every other value, including `0`, the
+/// atom `line`, and the atom `raw`, is `bad_settings` (raises `badarg`). Line
 /// mode is selected by the separate `{line, L}` / bare `line` options, and the
 /// stream (no-framing) default by the `stream` atom.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_port.c` lines 849-866:
-/// the `am_packet` branch switches on `packet_bytes` and `goto bad_settings`
-/// for anything other than 1/2/4 (and `is_not_small` rejects non-integers).
+/// OTP: the `am_packet` branch switches on the prefix byte count and goes to
+/// `bad_settings` for anything other than 1/2/4.
 fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
     match t.view() {
         ReprView::Int(n) => match n {
@@ -844,16 +833,14 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
 /// `Value` is either the atom `disabled` or a `{Low, High}` 2-tuple of
 /// non-negative integers in `[ERL_DRV_BUSY_MSGQ_LIM_MIN, LIM_MAX]`. The bounds
 /// mirror OTP exactly: `MIN = 1`, `MAX = ~0 - 1` (one below the `disabled`
-/// sentinel), so `0` is out of range. A `Low > High` pair is *not* an error --
-/// OTP silently clamps `low = high` (`erl_bif_port.c:942-943`), and DREAM
-/// applies the same clamp.
+/// sentinel), so `0` is out of range. A `Low > High` pair is not an error:
+/// OTP silently clamps `low = high`, and DREAM applies the same clamp.
 ///
 /// Returns [`BusyLimits::DISABLED`] for `disabled` (the `~0` sentinel band, so
 /// the port never goes busy) and `BusyLimits { low, high }` otherwise.
 ///
-/// OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-975
-/// (`am_busy_limits_port` / `am_busy_limits_msgq`);
-/// `ERL_DRV_BUSY_MSGQ_*` in `erts/emulator/beam/erl_driver.h`.
+/// OTP: `am_busy_limits_port` / `am_busy_limits_msgq` option parsing;
+/// `ERL_DRV_BUSY_MSGQ_*` constants in `erl_driver.h`.
 fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     // `LIM_MAX = ERL_DRV_BUSY_MSGQ_DISABLED - 1`, where the sentinel is the
     // all-ones machine word (`~0`). On any host that is `usize::MAX`.
@@ -908,9 +895,12 @@ fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
 /// off-slot (unit tests, synchronous `block_on`). Raises `error:badarg` if the
 /// port is unknown, closed, or if the write fails.
 ///
-/// OTP: `erlang:port_command(Port, Data)` --
-/// `erts/preloaded/src/erlang.erl` line 11944;
-/// `erts/emulator/beam/erl_port.c` `erts_port_command`.
+/// # Errors
+///
+/// Returns `Exception::badarg` if the port term is not a port, the data is not
+/// valid iodata, the port is unknown or closed, or the write fails.
+///
+/// OTP: `erlang:port_command(Port, Data)` and `erts_port_command`.
 pub fn port_command(
     port_term: Term,
     data: Term,
@@ -960,8 +950,7 @@ pub fn port_command(
 /// counterparts do. `operation` must fit in an unsigned 32-bit integer and
 /// `data` must be valid iodata even when the selected driver ignores it.
 ///
-/// OTP sources: `erts/emulator/beam/io.c::erts_port_control` and
-/// `lib/runtime_tools/c_src/trace_ip_drv.c::trace_ip_control`.
+/// OTP: `erts_port_control` and `trace_ip_control`.
 pub fn port_control(
     port_term: Term,
     operation: Term,
@@ -991,21 +980,24 @@ pub fn port_control(
 
 /// Close a port.
 ///
-/// Returns `true`.  Raises `error:badarg` if the port is unknown.
+/// Returns `true`. Raises `error:badarg` if the port is unknown.
 ///
 /// The returned `(ErlPort, ErlPid)` from `PortTable::close_port` identifies the
 /// closed port and its owner; the BIF caller uses it only to distinguish an
-/// open port from an already-closed one (the `None` -> badarg gate above).
-/// The `erlang:port_close/1` BIF does NOT deliver a `{Port, closed}` message:
+/// open port from an already-closed one (the `None` to badarg gate above).
+/// The `erlang:port_close/1` BIF does not deliver a `{Port, closed}` message:
 /// OTP reaches `terminate_port` with the bang-op flag clear, so the
 /// `ERTS_PORT_SFLG_SEND_CLOSED`-guarded `deliver_result(..., am_closed)` is
-/// skipped.  The `{Port, closed}` ack is sent only on the bang-op
-/// `Port ! {Owner, close}` path (`io.c::erts_port_exit` with
-/// `ERTS_PORT_SIG_FLG_BANG_OP`).
+/// skipped. The `{Port, closed}` ack is sent only on the bang-op
+/// `Port ! {Owner, close}` path.
 ///
-/// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` line 12105;
-/// `erts_internal_port_close_1` (`erl_bif_port.c`) calls
-/// `erts_port_exit(BIF_P, 0, ...)` -- bang-op flag clear.
+/// # Errors
+///
+/// Returns `Exception::badarg` if the port term is not a port or does not name
+/// a live port.
+///
+/// OTP: `erlang:port_close(Port)`; `erts_internal_port_close_1` calls
+/// `erts_port_exit` with the bang-op flag clear.
 pub fn port_close(
     port_term: Term,
     table: &mut PortTable,
@@ -1031,11 +1023,15 @@ pub fn port_close(
 /// `erlang:port_set_data(Port, Data) -> true`.
 ///
 /// Stores `data` in the port's opaque data slot. Raises `badarg` when `Port`
-/// is not a port term or does not name a live port -- mirroring OTP's
-/// `data_lookup_port` failure (`erts/emulator/beam/erl_bif_port.c:695`). On
-/// success returns the atom `true`.
+/// is not a port term or does not name a live port, mirroring OTP's
+/// `data_lookup_port` failure. On success returns the atom `true`.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_port.c:687` (`port_set_data_2`).
+/// # Errors
+///
+/// Returns `Exception::badarg` if the port term is not a port or does not name
+/// a live port.
+///
+/// OTP: `port_set_data_2`.
 pub fn port_set_data(
     port_term: Term,
     data: Term,
@@ -1055,7 +1051,12 @@ pub fn port_set_data(
 /// ever set (OTP initialises every port's slot to `undefined`). Raises
 /// `badarg` when `Port` is not a port term or does not name a live port.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_port.c:734` (`port_get_data_1`).
+/// # Errors
+///
+/// Returns `Exception::badarg` if the port term is not a port or does not name
+/// a live port.
+///
+/// OTP: `port_get_data_1`.
 pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     table.get_port_data(port_id).ok_or_else(badarg)
@@ -1067,19 +1068,15 @@ pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Excepti
 
 /// Return a list of `{Item, Value}` pairs for all info items.
 ///
-/// The returned proplist follows `ERTS_PORT_INFO_1_ITEMS` from
-/// `erts/emulator/beam/erl_port.h` line 100:
+/// The returned proplist follows OTP's `ERTS_PORT_INFO_1_ITEMS` order:
 /// `registered_name`, `name`, `links`, `id`, `connected`, `input`, `output`,
-/// `os_pid`.  If the port has no registered name (the common case), OTP omits
-/// the `registered_name` pair -- this matches the behaviour in `io.c`
-/// `make_port_info_term` lines 4803-4806 where `value[0] == am_undefined`
-/// causes `start++` / `len--`.
+/// `os_pid`. If the port has no registered name (the common case), OTP omits
+/// the `registered_name` pair, matching `make_port_info_term`.
 ///
 /// Returns the atom `undefined` if the port is not found (dead port).
 ///
-/// OTP: `erts/preloaded/src/erlang.erl` line 12261;
-/// `erts/emulator/beam/io.c` `make_port_info_term` line 4788;
-/// `erts/emulator/beam/erl_port.h` `ERTS_PORT_INFO_1_ITEMS` line 100.
+/// OTP: `erts_internal_port_info_1`; `make_port_info_term`;
+/// `ERTS_PORT_INFO_1_ITEMS`.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let Some(port) = table.info_snapshot(port_id) else {
@@ -1149,14 +1146,13 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// | `queue_size`     | output queue     | real  |
 /// | `registered_name`| process registry | supplied by interpreter |
 ///
-/// Approximations and unrepresented values are documented with the OTP line
-/// that drives the reference value.
+/// Approximations and unrepresented values are documented with the OTP
+/// reference they derive from.
 /// Raises `badarg` for an unknown key. OTP's `THE_NON_VALUE` result from
 /// `erts_bld_port_info` becomes `ERTS_PORT_OP_BADARG` in `erts_port_info`.
 /// Returns `undefined` if the port is not open (dead port).
 ///
-/// OTP: `erts/preloaded/src/erlang.erl` line 12315;
-/// `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_info_2`.
+/// OTP: `erts_internal_port_info_2`.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let item_str = match item.view() {
@@ -1317,13 +1313,13 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
 /// Metadata returned by [`port_connect`] describing the ownership transfer.
 ///
-/// `(port_id, old_owner, new_owner)` -- returned for callers that need to
+/// `(port_id, old_owner, new_owner)`: returned for callers that need to
 /// know the old and new owners after a BIF `port_connect/2` call.
 ///
-/// Note: the BIF path (`erlang:port_connect/2`) does NOT send `{Port, connected}`
-/// to the old owner.  Only the bang-op path (`Port ! {self(), {connect, Pid}}`)
-/// sends that acknowledgement.  See OTP `erts/emulator/beam/io.c`
-/// `set_port_connected` lines 2339-2407 for the distinction.
+/// Note: the BIF path (`erlang:port_connect/2`) does not send `{Port,
+/// connected}` to the old owner. Only the bang-op path
+/// (`Port ! {self(), {connect, Pid}}`) sends that acknowledgement. See OTP's
+/// `set_port_connected` for the distinction.
 pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
 
 /// Transfer port ownership to a new process (the `erlang:port_connect/2` BIF).
@@ -1332,15 +1328,18 @@ pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
 /// Raises `error:badarg` if the port is unknown or if
 /// `new_owner_term` is not a valid Pid term.
 ///
-/// OTP: `erlang:port_connect(Port, Pid)` --
-/// `erts/preloaded/src/erlang.erl` line 12069;
-/// `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_connect_2`;
-/// `erts/emulator/beam/io.c` `set_port_connected` non-bang-op path lines 2358-2407.
-///
-/// Note: the BIF path does NOT send `{Port, connected}` to the old owner.
+/// Note: the BIF path does not send `{Port, connected}` to the old owner.
 /// Only the bang-op form (`Port ! {self(), {connect, NewOwner}}`) sends
-/// that acknowledgement (OTP `set_port_connected` line 2349).  This function
-/// only updates the owner in the table; no message delivery needed here.
+/// that acknowledgement. This function only updates the owner in the table;
+/// no message delivery is needed here.
+///
+/// # Errors
+///
+/// Returns `Exception::badarg` if the port term is not a port, the new owner
+/// is not a valid Pid, or the port is unknown.
+///
+/// OTP: `erlang:port_connect(Port, Pid)`; `erts_internal_port_connect_2`;
+/// `set_port_connected`.
 pub fn port_connect(
     port_term: Term,
     new_owner_term: Term,
@@ -1371,10 +1370,8 @@ pub fn port_connect(
 
 /// Build `{Port, connected}`.
 ///
-/// OTP: `erts/emulator/beam/io.c` `set_port_connected` bang-op path, line 2349:
-/// `deliver_result(prt, prt->common.id, from, am_connected)`.
-/// `deliver_result` builds `TUPLE2(hp, sender, res)` i.e. `{PortId, connected}`
-/// and queues it into the OLD owner's mailbox.
+/// OTP: `set_port_connected` bang-op path: `deliver_result` builds
+/// `{PortId, connected}` and queues it into the old owner's mailbox.
 pub fn port_connected_message(port_id: &ErlPort) -> Term {
     let port_term = Term::from(Port::new(port_id.clone()));
     let connected = atom_term("connected");
@@ -1387,8 +1384,8 @@ pub fn port_connected_message(port_id: &ErlPort) -> Term {
 
 /// Result of dispatching a port-directed bang-op message.
 ///
-/// OTP: `erts_port_command` in `erts/emulator/beam/io.c` line 3971 dispatches
-/// `Port ! Msg` into one of three branches based on message shape:
+/// OTP: `erts_port_command` dispatches `Port ! Msg` into one of three
+/// branches based on message shape:
 /// - `{Pid, {connect, NewOwner}}` -> `erts_port_connect(bang_op=true)`.
 /// - `{Pid, {command, Data}}` -> `erts_port_output`.
 /// - `{Pid, close}` -> `erts_port_exit`.
@@ -1400,24 +1397,22 @@ pub enum BangOpResult {
     /// The old owner (`old_owner`) must receive `{Port, connected}`.
     /// The port has already been reparented to `new_owner` in the table.
     ///
-    /// OTP: `io.c` line 2348-2349 (bang-op path of `set_port_connected`):
-    /// ```text
-    /// ERTS_PORT_SET_CONNECTED(prt, connect);
-    /// deliver_result(prt, prt->common.id, from, am_connected);
-    /// ```
+    /// OTP: `set_port_connected` bang-op path delivers `{PortId, connected}`
+    /// to the old owner.
     Connected {
         /// The port that was reparented (for building `{Port, connected}`).
         port: ErlPort,
-        /// The old owner -- receives `{Port, connected}`.
+        /// The old owner, which receives `{Port, connected}`.
         old_owner: ErlPid,
     },
 
-    /// `{Pid, {command, Data}}` -- data written to port stdin.
+    /// `{Pid, {command, Data}}`: data written to port stdin.
     CommandWritten,
 
-    /// `{Pid, close}` -- port close initiated.
+    /// `{Pid, close}`: port close initiated.
     ///
-    /// `(port, owner)` carry the closed port identity and owner for `{Port, closed}`.
+    /// `(port, owner)` carry the closed port identity and owner for
+    /// `{Port, closed}`.
     PortClosed {
         /// Port that was closed.
         port: ErlPort,
@@ -1428,16 +1423,15 @@ pub enum BangOpResult {
     /// Badsig: malformed message or sender is not the port owner.
     ///
     /// OTP: `badsig_received` / `bad_port_signal` sends a `badsig` exit signal
-    /// to the PORT's connected (owner) process when the port is alive and the
-    /// signal arrived via a bang-op (`Port ! Msg` *and* `erlang:send/2,3` share
+    /// to the port's connected (owner) process when the port is alive and the
+    /// signal arrived via a bang-op (`Port ! Msg` and `erlang:send/2,3` share
     /// `do_send`, so both surface here). The exit's `From` is the port id and
     /// the reason is the atom `badsig`. The caller delivers the exit:
     /// `{Port, owner}` carry the identities needed to build `{'EXIT', Port,
-    /// badsig}` for a trapping owner / a `badsig` kill for a non-trapping one.
+    /// badsig}` for a trapping owner or a `badsig` kill for a non-trapping
+    /// one.
     ///
-    /// OTP: `io.c::send_badsig` --
-    /// `erts_proc_sig_send_exit(&prt->common, prt->common.id, connected,
-    /// am_badsig, ...)`.
+    /// OTP: `send_badsig`.
     Badsig {
         /// The port that received the malformed signal (the EXIT `From`).
         port: ErlPort,
@@ -1445,14 +1439,14 @@ pub enum BangOpResult {
         owner: ErlPid,
     },
 
-    /// Port not found in the table (dead port).  Silent per OTP semantics.
+    /// Port not found in the table (dead port). Silent per OTP semantics.
     Dropped,
 }
 
 /// Dispatch a bang-op message sent to a port.
 ///
 /// Called from the interpreter's `op_send` when the target is a `Repr::Port`.
-/// Mirrors OTP's `erts_port_command` (`erts/emulator/beam/io.c` line 3971):
+/// Mirrors OTP's `erts_port_command`:
 ///
 /// ```text
 /// if is_tuple_arity(command, 2):
@@ -1471,7 +1465,7 @@ pub enum BangOpResult {
 /// `from_pid` is the sending process (must equal the port's owner for bang-op).
 /// `msg` is the full message term (the right-hand side of `Port ! Msg`).
 ///
-/// Returns a [`BangOpResult`] describing what happened.  The caller
+/// Returns a [`BangOpResult`] describing what happened. The caller
 /// (interpreter) is responsible for:
 /// - On `Connected`: delivering `{Port, connected}` to `old_owner`.
 /// - On `PortClosed`: delivering `{Port, closed}` to `owner`.
@@ -1479,7 +1473,7 @@ pub enum BangOpResult {
 ///   Port, badsig}` for a trapping owner; a `badsig` kill otherwise).
 /// - On `Dropped`: no-op.
 ///
-/// OTP: `erts_port_command` -- `erts/emulator/beam/io.c` line 3971.
+/// OTP: `erts_port_command`.
 pub fn dispatch_bang_op(
     port_id: u64,
     from_pid: &ErlPid,

@@ -1,17 +1,77 @@
-//! Erlang ports for child processes, inherited descriptors, and DREAM's
-//! built-in port drivers.
+//! Erlang ports: child processes, inherited descriptors, and built-in port
+//! drivers for DREAM.
 //!
-//! [`PortTable`] is the scheduler-owned runtime state. It coordinates canonical
-//! port identities, asynchronous child I/O, owner cleanup, port data, limits,
-//! and introspection. [`Port`] represents an OS-backed port; [`RamFilePort`] and
-//! [`IpTracerPort`] provide the linked-in drivers required by OTP applications.
+//! A *port* is the BEAM abstraction for an external resource, usually an OS
+//! process or open file descriptor, that an Erlang process owns and
+//! communicates with by sending and receiving messages. This crate owns the
+//! scheduler-side state for that abstraction: the port table, child-process
+//! I/O, port option parsing, the port-message protocol, and the two built-in
+//! linked-in drivers (`ram_file_drv` and `trace_ip_drv`).
 //!
-//! Live port BIFs need scheduler context and are dispatched by the interpreter.
-//! [`BIF_REGISTRY`] keeps their MFAs available to workspace inventory and
-//! resolution tooling.
+//! Most application authors do not interact with this crate directly. The
+//! public API for opening ports is the `erlang:open_port/2` BIF, dispatched by
+//! the interpreter through its scheduler-aware port intercept. `dreamvm-port`
+//! is for runtime integrations that own the scheduler drive loop and the port
+//! table it polls.
 //!
-//! See `docs/crates/dreamvm-port.md` for supported operations, runtime behavior,
-//! and compatibility limits.
+//! # Example
+//!
+//! Constructing a port table performs no I/O. Opening a port needs a Tokio
+//! runtime handle so child-process stdout can be read asynchronously.
+//!
+//! ```
+//! use dreamvm_port::PortTable;
+//!
+//! let table = PortTable::new();
+//! assert_eq!(table.max_ports(), PortTable::DEFAULT_MAX_PORTS);
+//! ```
+//!
+//! # Background: what a BEAM port is
+//!
+//! On the BEAM, a port is a VM-owned handle to an external resource. The
+//! owning Erlang process sends data to the port with `port_command/2` and
+//! receives data back as `{Port, {data, Bytes}}` mailbox messages. When the
+//! child exits, the owner receives an exit signal, or `{Port, {exit_status,
+//! N}}` when the `exit_status` option is set. Ports are scheduled like
+//! processes: the VM's `+Q` flag bounds how many can be open at once, and the
+//! scheduler drains pending port messages each reduction slice.
+//!
+//! DREAM implements the port abstraction in safe Rust on top of Tokio. Child
+//! stdout is read by a background task that frames data (raw, length-prefixed,
+//! or line-buffered) and delivers it through a channel the scheduler drains.
+//! The two OTP linked-in drivers that have no OS process (`ram_file_drv` for
+//! in-memory files, `trace_ip_drv` for the `dbg` IP tracer) are implemented
+//! directly in this crate rather than loaded as shared libraries.
+//!
+//! # Main entry points
+//!
+//! - [`PortTable`]: per-scheduler registry of open ports. Owns the port-ID
+//!   generator, the `+Q` limit, port data slots, and message drainage.
+//! - [`Port`]: one OS-backed port (spawned child or `{fd, In, Out}`).
+//! - [`PortConfig`]: the parsed `open_port/2` option set.
+//! - [`RamFilePort`]: the in-VM `ram_file_drv` driver backing
+//!   `file:open(Bin, [ram, ...])`.
+//! - [`IpTracerPort`]: the in-VM `trace_ip_drv` driver backing
+//!   `dbg:trace_port(ip, ...)`.
+//! - [`ops`]: the BIF body implementations for `open_port/2`,
+//!   `port_command/2`, `port_close/1`, `port_info/1,2`, and the `Port !
+//!   Message` operation.
+//!
+//! # Related crates
+//!
+//! `dreamvm-bif-inet` owns classic and modern network socket ports.
+//! `dreamvm-process` owns the link and monitor tables that port exit signals
+//! propagate through. The interpreter wires the BIF bodies in [`ops`] into its
+//! scheduler-aware port intercept.
+//!
+//! # Runtime stance
+//!
+//! This crate is runtime-bound: it uses Tokio for asynchronous child I/O and
+//! TCP (for the IP tracer). Runtime handles and VM resources are supplied by
+//! the caller; the crate does not choose a global executor. The crate is
+//! `forbid(unsafe_code)`: inherited-descriptor wrapping is limited to the
+//! process's standard trio (stdin, stdout, stderr), the only descriptors with
+//! safe std/tokio wrappers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

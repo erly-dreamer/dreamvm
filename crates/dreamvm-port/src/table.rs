@@ -1,4 +1,4 @@
-//! `PortTable` -- per-scheduler registry of open ports.
+//! `PortTable`: per-scheduler registry of open ports.
 //!
 //! The table is a plain scheduler-owned `HashMap<u64, Port>` with no concurrent
 //! access. The key is the port's numeric `id` field from `erly_symbols::Port`
@@ -12,10 +12,10 @@
 //! process, closes their port-side streams, and returns the affected port and
 //! owner identities so the scheduler can finish the protocol cleanup.
 //!
-//! The port owner is stored as a full `erly_symbols::Pid` (ADR 0004: identity
-//! lives in erly-symbols). This allows `port_info(Port, connected)` to return
-//! a real Pid term without scheduler context, and `{connect, Pid}` ownership
-//! transfer to work by direct field update.
+//! The port owner is stored as a full `erly_symbols::Pid`. Identity lives in
+//! `erly-symbols`. This allows `port_info(Port, connected)` to return a real
+//! Pid term without scheduler context, and `{connect, Pid}` ownership transfer
+//! to work by direct field update.
 //!
 //! ## Message delivery
 //!
@@ -93,12 +93,12 @@ pub struct PortTable {
     /// IP-tracer routes its trace events here, where each is `term_to_binary`-
     /// framed (the OTP IP-tracer wire format) and written to the remote
     /// `dbg:trace_client(ip, ...)` socket. Held in a separate map from OS
-    /// `Port`s because they have no child process or stdout reader -- they are
+    /// `Port`s because they have no child process or stdout reader: they are
     /// pure trace-event sinks.
     ///
-    /// OTP: the IP tracer is an entry in the same port table as spawn ports
-    /// (`erts/emulator/beam/io.c`); DREAM separates the two backing maps but
-    /// shares the `PortIdGenerator` so the ID spaces do not collide.
+    /// OTP: the IP tracer is an entry in the same port table as spawn ports;
+    /// DREAM separates the two backing maps but shares the `PortIdGenerator`
+    /// so the ID spaces do not collide.
     ip_tracers: HashMap<u64, (IpTracerPort, ErlPort, ErlPid, String)>,
     /// In-VM `ram_file_drv` ports keyed by numeric port ID.
     ///
@@ -111,25 +111,23 @@ pub struct PortTable {
     /// owner's canonical `ErlPort` / `ErlPid` for drain and owner-exit cleanup.
     ///
     /// OTP: `ram_file_drv` is a linked-in driver in the same port table as
-    /// spawn ports (`erts/emulator/beam/drivers/common/ram_file_drv.c`); DREAM
-    /// separates the backing maps but shares the `PortIdGenerator` so the ID
-    /// spaces do not collide.
+    /// spawn ports; DREAM separates the backing maps but shares the
+    /// `PortIdGenerator` so the ID spaces do not collide.
     ram_files: HashMap<u64, (RamFilePort, ErlPort, ErlPid)>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
     /// `erlang:port_get_data/1`).
     ///
     /// OTP gives every port one opaque term slot, initialised to `undefined`
-    /// (`erts/emulator/beam/erl_bif_port.c::erts_init_port_data`). `inet_db`
-    /// uses it to stamp a socket port with its inet module
-    /// (`register_socket/2` / `lookup_socket/1`). DREAM stores the term
-    /// off-heap (`OffHeapTerm`) so it outlives the setting process's heap and
-    /// GC, exactly as `persistent_term` does; a key absent from this map means
-    /// the port has its default `undefined` data. The map is keyed by the same
-    /// numeric port ID as `ports` / `ip_tracers` / `ram_files`, and entries are
-    /// dropped when the port is removed.
+    /// (`erts_init_port_data`). `inet_db` uses it to stamp a socket port with
+    /// its inet module (`register_socket/2` / `lookup_socket/1`). DREAM stores
+    /// the term off-heap (`OffHeapTerm`) so it outlives the setting process's
+    /// heap and GC, exactly as `persistent_term` does; a key absent from this
+    /// map means the port has its default `undefined` data. The map is keyed by
+    /// the same numeric port ID as `ports` / `ip_tracers` / `ram_files`, and
+    /// entries are dropped when the port is removed.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_port.c:644` (init),
-    /// `:687` (`port_set_data_2`), `:734` (`port_get_data_1`).
+    /// OTP source: `erts_init_port_data` (init), `port_set_data_2`,
+    /// `port_get_data_1`.
     port_data: HashMap<u64, OffHeapTerm>,
     id_gen: PortIdGenerator,
     /// Pending owner-delivery messages across OS and linked-in ports.
@@ -145,13 +143,12 @@ pub struct PortTable {
     data_notify: Arc<Notify>,
     /// Maximum number of simultaneously open ports (`+Q`).
     ///
-    /// OTP mirrors `sys_max_files()` (the process' `RLIMIT_NOFILE`, i.e.
-    /// `ulimit -n`) when that exceeds `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)`:
-    /// `erts/emulator/beam/io.c::erts_init_io` starts at
-    /// `ERTS_DEFAULT_MAX_PORTS` and raises to `sys_max_files()` when
-    /// `port_tab_size_ignore_files` is false (the no-`+Q` default). On Linux
-    /// with `ulimit -n = 524288`, OTP probes at 524288, so `DEFAULT_MAX_PORTS`
-    /// mirrors that value.
+    /// OTP mirrors `sys_max_files()` (the process's `RLIMIT_NOFILE`, i.e.
+    /// `ulimit -n`) when that exceeds `ERTS_DEFAULT_MAX_PORTS (1<<16 =
+    /// 65536)`: `erts_init_io` starts at `ERTS_DEFAULT_MAX_PORTS` and raises to
+    /// `sys_max_files()` when `port_tab_size_ignore_files` is false (the no-`+Q`
+    /// default). On Linux with `ulimit -n = 524288`, OTP probes at 524288, so
+    /// `DEFAULT_MAX_PORTS` mirrors that value.
     ///
     /// `system_info(port_limit)` reads this field directly, and the BEAM-facing
     /// open path consults [`Self::at_port_limit`] before opening, so `+Q`
@@ -161,10 +158,10 @@ pub struct PortTable {
     /// Busy-port suspend events pending delivery to `system_monitor`.
     ///
     /// Each entry is `(SusPid, Port)`: a process that called `port_command/2`
-    /// on an already-busy port and therefore suspended (chunk 2). The scheduler
-    /// drains this via [`Self::take_busy_suspends`] once per slot and, when
+    /// on an already-busy port and therefore suspended. The scheduler drains
+    /// this via [`Self::take_busy_suspends`] once per slot and, when
     /// `system_monitor` has the `busy_port` flag set, delivers
-    /// `{monitor, SusPid, busy_port, Port}` to the monitor process (chunk 3).
+    /// `{monitor, SusPid, busy_port, Port}` to the monitor process.
     ///
     /// Recorded at the `port_command` chokepoint rather than inside the write
     /// future so the suspending pid is the running process
@@ -172,9 +169,8 @@ pub struct PortTable {
     /// tokio reactor thread the future runs on).
     ///
     /// OTP: `erts_suspend` fires `monitor_busy_port(c_p, prt->common.id)` at the
-    /// suspend point (`erl_process.c:9396`); DREAM records the event here and
-    /// emits the monitor message from the scheduler where the monitor process
-    /// table lives.
+    /// suspend point; DREAM records the event here and emits the monitor
+    /// message from the scheduler where the monitor process table lives.
     busy_suspends: Vec<(ErlPid, ErlPort)>,
     /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
     /// keyed by the port's numeric id. The target half of a port monitor; the
@@ -189,7 +185,7 @@ pub struct PortTable {
     ///
     /// OTP: the port's monitor tree (`ERTS_P_LT_MONITORS`), walked by
     /// `erts_bld_port_info` for `monitored_by` and by `terminate_port` to fire
-    /// the DOWNs (`erts/emulator/beam/io.c`).
+    /// the DOWNs.
     monitored_by: HashMap<u64, Vec<PortMonitor>>,
     /// `port` monitor DOWNs produced this slot by a terminating monitored port,
     /// pending delivery to their observers.
@@ -198,7 +194,7 @@ pub struct PortTable {
     /// [`Self::close_ports_for_owner`]) drains the dying port's
     /// [`Self::monitored_by`] set into this queue. The scheduler drains it once
     /// per slot via [`Self::take_monitor_downs`] and delivers
-    /// `{'DOWN', Ref, port, Object, normal}` to each observer -- the single
+    /// `{'DOWN', Ref, port, Object, normal}` to each observer: the single
     /// delivery site for all three death modes, mirroring the
     /// [`Self::busy_suspends`] hand-off.
     pending_monitor_downs: Vec<PortMonitorDown>,
@@ -248,12 +244,11 @@ pub struct PortMonitor {
 
 /// A plain-data snapshot of one open port for the crash dump.
 ///
-/// Mirrors the fields OTP's `dump_port` (`erts/emulator/beam/io.c`) writes to a
-/// `=port:<Id>` block that DREAM can report: the port id, its table slot, the
-/// connected (owner) pid, the driver / program name it controls, its binary
-/// mode, and the I/O byte counters. Identity fields are pre-formatted to their
-/// display strings so the consumer (`dreamvm-logging`) need not depend on the
-/// port term types.
+/// Mirrors the fields OTP's `dump_port` writes to a `=port:<Id>` block that
+/// DREAM can report: the port id, its table slot, the connected (owner) pid,
+/// the driver / program name it controls, its binary mode, and the I/O byte
+/// counters. Identity fields are pre-formatted to their display strings so the
+/// consumer (`dreamvm-logging`) need not depend on the port term types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortSnapshot {
     /// The port id, as `erly_symbols::Port` display form `#Port<node.id>`.
@@ -281,9 +276,8 @@ impl PortTable {
     /// The default port limit: matches OTP's `sys_max_files()` baseline on
     /// Linux with `ulimit -n = 524288`.
     ///
-    /// OTP source: `erts/emulator/beam/erl_port.h::ERTS_DEFAULT_MAX_PORTS`
-    /// (`1<<16 = 65536`), raised to `sys_max_files()` in
-    /// `io.c::erts_init_io` when no `+Q` flag is given.
+    /// OTP source: `ERTS_DEFAULT_MAX_PORTS` (`1<<16 = 65536`), raised to
+    /// `sys_max_files()` in `erts_init_io` when no `+Q` flag is given.
     ///
     /// OTP probe (29.0.1, `ulimit -n` = 524288):
     ///   `erlang:system_info(port_limit)` -> `524288`.
@@ -334,15 +328,15 @@ impl PortTable {
         self.id_gen.clone()
     }
 
-    /// Drain the pending busy-port suspend events (chunk 3).
+    /// Drain the pending busy-port suspend events.
     ///
-    /// Returns `(SusPid, Port)` pairs -- one per `port_command/2` sender that
-    /// suspended on a busy port since the last drain -- and clears the queue.
+    /// Returns `(SusPid, Port)` pairs, one per `port_command/2` sender that
+    /// suspended on a busy port since the last drain, and clears the queue.
     /// The scheduler calls this once per slot and, when `system_monitor` has the
     /// `busy_port` flag, delivers `{monitor, SusPid, busy_port, Port}` to the
     /// monitor process.
     ///
-    /// OTP: `monitor_busy_port` (`erl_process.c:9396`).
+    /// OTP: `monitor_busy_port`.
     pub fn take_busy_suspends(&mut self) -> Vec<(ErlPid, ErlPort)> {
         std::mem::take(&mut self.busy_suspends)
     }
@@ -355,7 +349,7 @@ impl PortTable {
     /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
     ///
     /// Covers all port kinds:
-    /// - OS spawn / `fd` ports (`self.ports`): full fidelity -- owner, program
+    /// - OS spawn / `fd` ports (`self.ports`): full fidelity: owner, program
     ///   name, binary mode, and the live `Input`/`Output`/`Queue` byte
     ///   counters.
     /// - In-VM `ram_file_drv` ports (`self.ram_files`): id + owner + the
@@ -422,7 +416,7 @@ impl PortTable {
     /// Set the maximum port count (from `+Q` / `configure_vm_flags`).
     ///
     /// Must be called before any `open_port`; changing it after ports exist
-    /// is safe -- the limit takes effect on the next open attempt.
+    /// is safe: the limit takes effect on the next open attempt.
     pub fn set_max_ports(&mut self, limit: u32) {
         self.max_ports = limit;
     }
@@ -430,7 +424,7 @@ impl PortTable {
     /// Total number of ports occupying a slot in the table: OS spawn ports plus
     /// IP-tracer ports. Both share the `PortIdGenerator` and both count against
     /// `max_ports`, mirroring OTP's single `erts_port` table that holds spawn
-    /// drivers and the IP tracer alike (`erts/emulator/beam/io.c`).
+    /// drivers and the IP tracer alike.
     fn occupied_slots(&self) -> usize {
         self.ports.len() + self.ip_tracers.len() + self.ram_files.len()
     }
@@ -442,7 +436,7 @@ impl PortTable {
     /// `error:system_limit` when it returns `true`.
     ///
     /// OTP: a full port table makes `create_port` return NULL, and
-    /// `erts_open_driver` returns `SYSTEM_LIMIT` (`io.c:670`).
+    /// `erts_open_driver` returns `SYSTEM_LIMIT`.
     pub fn at_port_limit(&self) -> bool {
         self.occupied_slots() >= self.max_ports as usize
     }
@@ -466,8 +460,8 @@ impl PortTable {
     /// Returns the `ErlPort` identifier on success, or an `std::io::Error`
     /// if the OS process could not be spawned.
     ///
-    /// OTP: `open_port({spawn_executable, Path}, Opts)` --
-    /// `erts/emulator/beam/io.c` `open_driver`.
+    /// OTP: `open_port({spawn_executable, Path}, Opts)` and the `open_driver`
+    /// port-open path.
     pub fn open_port(
         &mut self,
         config: &PortConfig,
@@ -495,13 +489,18 @@ impl PortTable {
     ///
     /// Issues a fresh port ID, resolves the inherited descriptors `in_fd` /
     /// `out_fd` to safe stdio handles (see [`Port::open_fd`]), and inserts the
-    /// resulting port into the SAME map as spawn ports -- so it reuses the
+    /// resulting port into the same map as spawn ports, so it reuses the
     /// reader-drain, write, close, and owner-exit machinery unchanged.
     ///
     /// Returns `std::io::Error` (`ErrorKind::Unsupported`) for any descriptor
     /// pair outside the safe standard set; the caller maps that to `badarg`.
     ///
-    /// OTP: the `fd` driver (`erts/emulator/sys/unix/sys_drivers.c`).
+    /// # Errors
+    ///
+    /// Returns `std::io::Error` if the OS descriptors cannot be wrapped or the
+    /// port stream cannot be opened.
+    ///
+    /// OTP: the `fd` driver.
     pub fn open_fd_port(
         &mut self,
         in_fd: i64,
@@ -551,10 +550,10 @@ impl PortTable {
     }
 
     /// Route a built trace term to the IP-tracer port with the given numeric
-    /// ID, framing + queueing it for the remote `dbg:trace_client`.
+    /// ID, framing and queueing it for the remote `dbg:trace_client`.
     ///
     /// Returns `true` if the term was enqueued, `false` if it was dropped
-    /// (queue full -- a drop frame is coalesced) or the ID is not a registered
+    /// (queue full: a drop frame is coalesced) or the ID is not a registered
     /// IP tracer. The bytes are written on the next [`Self::flush_ip_tracers`].
     ///
     /// This is the port-tracer analogue of `ProcessTable::deliver_external`:
@@ -583,8 +582,7 @@ impl PortTable {
     ///
     /// For the ephemeral (`open_port({spawn, "trace_ip_drv 0 ..."})`) case this
     /// is the OS-assigned port the remote `dbg:trace_client(ip, Host, PortNo)`
-    /// must connect to -- the OTP `$p` get-listen-port control message
-    /// (`trace_ip_drv.c:541`).
+    /// must connect to (the OTP `$p` get-listen-port control message).
     pub fn ip_tracer_local_port(&self, port_id: u64) -> Option<u16> {
         self.ip_tracers
             .get(&port_id)
@@ -618,8 +616,8 @@ impl PortTable {
     /// data-reply tail is delivered to the owner). The buffer is empty until the
     /// first `RAM_FILE_OPEN` command arrives via [`Self::write`].
     ///
-    /// OTP: `erlang:open_port({spawn, "ram_file_drv"}, Opts)` --
-    /// `lib/kernel/src/ram_file.erl` `ll_open`.
+    /// OTP: `erlang:open_port({spawn, "ram_file_drv"}, Opts)`; `ram_file.erl`
+    /// `ll_open`.
     pub fn register_ram_file(&mut self, binary_mode: bool, owner_pid: ErlPid) -> ErlPort {
         let id = self.id_gen.next();
         self.ram_files.insert(
@@ -697,7 +695,7 @@ impl PortTable {
     /// off-slot (synchronous `block_on`). Returns `Err(badarg)` if the port is
     /// not open or if the write fails (pipe broken / stdin closed).
     ///
-    /// Delegates to [`Port::write`] which uses `trap_io` (chunk 5 path).
+    /// Delegates to [`Port::write`] which uses `trap_io`.
     pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<NativeOutcome, Exception> {
         // ram_file_drv: run the binary command synchronously against the
         // in-memory buffer and queue its reply. `port_command/2` returns the
@@ -745,7 +743,7 @@ impl PortTable {
     ///
     /// Returns `None` if the port was not found (already closed or unknown ID).
     ///
-    /// OTP: `port_close/1` -- `erl_port.c` `close_port`.
+    /// OTP: `port_close/1` and `close_port`.
     pub fn close_port(
         &mut self,
         port_id: u64,
@@ -773,16 +771,16 @@ impl PortTable {
 
     /// Close all ports owned by the given process (called on owner exit).
     ///
-    /// Returns a `Vec<(ErlPort, ErlPid)>` -- one entry per closed port with
-    /// the port's canonical ID and owner Pid.  The caller should deliver
+    /// Returns a `Vec<(ErlPort, ErlPid)>`, one entry per closed port with
+    /// the port's canonical ID and owner Pid. The caller should deliver
     /// `{Port, closed}` to the owner's mailbox for each entry.
     ///
-    /// This is the owner-EOL integration point.  The scheduler (or
+    /// This is the owner-EOL integration point. The scheduler (or
     /// `ProcessTable::exit_process`) calls this method when a process exits.
     /// No modification to `dreamvm-process` is required: the hook is entirely
     /// within `dreamvm-port`.
     ///
-    /// OTP: `erts/emulator/beam/io.c` -- port cleanup in `erts_exit_process`.
+    /// OTP: port cleanup in `erts_exit_process`.
     pub fn close_ports_for_owner(
         &mut self,
         owner: &ErlPid,
@@ -856,7 +854,7 @@ impl PortTable {
     ///
     /// Returns `true` if the port was found; `false` if not found.
     ///
-    /// OTP: `erlang:port_connect/2` -- `erl_port.c` `erts_port_connect`.
+    /// OTP: `erlang:port_connect/2` and `erts_port_connect`.
     pub fn connect_port(&mut self, port_id: u64, new_owner: ErlPid) -> bool {
         if let Some(port) = self.ports.get_mut(&port_id) {
             port.connect(new_owner);
@@ -875,7 +873,7 @@ impl PortTable {
 
     /// Drain pending messages from all open ports.
     ///
-    /// Returns a `Vec<(ErlPort, ErlPid, PortMessage)>` -- each element carries
+    /// Returns a `Vec<(ErlPort, ErlPid, PortMessage)>`: each element carries
     /// the port identifier, the owner process's Pid, and the message.
     ///
     /// The caller (scheduler) converts each `PortMessage` to a mailbox `Term`
@@ -918,13 +916,13 @@ impl PortTable {
     /// (`PortMessage::Exit`): the child was already reaped by the reader task,
     /// so the port entry is simply dropped. Unlike [`Self::close_port`], this
     /// does not call [`Port::close`] (no explicit cleanup, no `{Port, closed}`
-    /// follow-up) -- the port is already dead.
+    /// follow-up): the port is already dead.
     ///
     /// Returns `true` if a port was removed, `false` if the id was unknown
-    /// (already removed -- e.g. a concurrent `port_close/1`).
+    /// (already removed, e.g. a concurrent `port_close/1`).
     ///
     /// OTP: the terminated port is removed from the port table in
-    /// `erts_deliver_port_exit` -> `terminate_port` (`erts/emulator/beam/io.c`).
+    /// `erts_deliver_port_exit` to `terminate_port`.
     pub fn remove_port(&mut self, port_id: u64) -> bool {
         self.port_data.remove(&port_id);
         if let Some(port) = self.ports.remove(&port_id) {
@@ -945,7 +943,7 @@ impl PortTable {
     }
 
     /// `true` if the numeric ID names any live port (spawn, ram_file, or IP
-    /// tracer) -- the set OTP's `data_lookup_port` resolves before reading or
+    /// tracer): the set OTP's `data_lookup_port` resolves before reading or
     /// writing the per-port data slot. Used by [`Self::set_port_data`] /
     /// [`Self::get_port_data`] to distinguish "no data set" (return
     /// `undefined`) from "no such port" (`badarg`).
@@ -965,9 +963,9 @@ impl PortTable {
     /// Record a process's monitor on a live port (`erlang:monitor(port, _)`).
     ///
     /// Returns `true` if the port is open (the observer was recorded), `false`
-    /// if the ID names no live port -- the caller then delivers an immediate
+    /// if the ID names no live port: the caller then delivers an immediate
     /// `noproc` DOWN instead of a lasting monitor, matching OTP's dead-target
-    /// path (`erts/emulator/beam/erl_bif.c::erts_monitor` -> `am_noproc`).
+    /// path (`erts_monitor` returning `am_noproc`).
     pub fn add_port_monitor(&mut self, port_id: u64, monitor: PortMonitor) -> bool {
         if !self.port_exists(port_id) {
             return false;
@@ -1025,13 +1023,13 @@ impl PortTable {
     /// Drain the `port` monitor DOWNs queued by ports that terminated this slot.
     ///
     /// The scheduler calls this once per slot and delivers
-    /// `{'DOWN', Ref, port, Object, normal}` to each observer -- the single
+    /// `{'DOWN', Ref, port, Object, normal}` to each observer: the single
     /// delivery site for every port-death mode (close, child EOF, owner exit).
     pub fn take_monitor_downs(&mut self) -> Vec<PortMonitorDown> {
         std::mem::take(&mut self.pending_monitor_downs)
     }
 
-    /// `erlang:port_set_data(Port, Data)` -- store `data` in the port's opaque
+    /// `erlang:port_set_data(Port, Data)`: store `data` in the port's opaque
     /// data slot.
     ///
     /// Returns `true` if the port exists (data stored), `false` if the ID names
@@ -1039,7 +1037,7 @@ impl PortTable {
     /// `data_lookup_port` failure). The term is detached off-heap so it
     /// survives the setting process's heap and GC.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_port.c:687` (`port_set_data_2`).
+    /// OTP source: `port_set_data_2`.
     pub fn set_port_data(&mut self, port_id: u64, data: &Term) -> bool {
         if !self.port_exists(port_id) {
             return false;
@@ -1048,15 +1046,15 @@ impl PortTable {
         true
     }
 
-    /// `erlang:port_get_data(Port)` -- read the port's opaque data slot.
+    /// `erlang:port_get_data(Port)`: read the port's opaque data slot.
     ///
-    /// Returns `Some(term)` for a live port -- the stored term copied into the
+    /// Returns `Some(term)` for a live port: the stored term copied into the
     /// caller's arena, or `undefined` if nothing was ever set (OTP initialises
     /// every port's slot to `am_undefined`). Returns `None` if the ID names no
     /// live port (the caller raises `badarg`).
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_port.c:734` (`port_get_data_1`),
-    /// `:644` (`erts_init_port_data` -- default `am_undefined`).
+    /// OTP source: `port_get_data_1`; `erts_init_port_data` (default
+    /// `am_undefined`).
     pub fn get_port_data(&self, port_id: u64) -> Option<Term> {
         if !self.port_exists(port_id) {
             return None;
@@ -1077,7 +1075,7 @@ impl PortTable {
     ///
     /// Used by `erlang:ports/0` in `dreamvm-interp` to build the port-term list.
     ///
-    /// OTP source: `erts/emulator/beam/bif.c::ports_0` -- `erts_ptab_list`.
+    /// OTP source: `ports_0` / `erts_ptab_list`.
     pub fn port_erl_ids(&self) -> impl Iterator<Item = ErlPort> + '_ {
         self.ports
             .values()

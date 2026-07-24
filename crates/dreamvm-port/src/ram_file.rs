@@ -2,28 +2,27 @@
 //!
 //! OTP's `ram_file` module (`lib/kernel/src/ram_file.erl`) backs
 //! `file:open(Bin, [ram, ...])` and `erl_tar:extract({binary, _}, ...)`. It
-//! does *not* touch the filesystem: it opens an in-memory byte buffer via
+//! does not touch the filesystem: it opens an in-memory byte buffer via
 //! `erlang:open_port({spawn, "ram_file_drv"}, Opts)` and drives it with a
 //! binary command protocol over `port_command/2`, receiving each reply as a
 //! `{Port, {data, Reply}}` mailbox message.
 //!
-//! DREAM has no loadable `.so` drivers, so -- exactly like `trace_ip_drv`
-//! (`ip_tracer.rs`) -- this driver is implemented in-VM. `open_port` recognises
-//! the `{spawn, "ram_file_drv"}` name and creates a [`RamFilePort`] instead of
-//! forking a shell. `port_command/2` feeds command bytes to
-//! [`RamFilePort::command`], which mutates the in-memory buffer and queues a
-//! reply; the scheduler's drain loop delivers each queued reply to the owner.
+//! DREAM has no loadable `.so` drivers, so, like `trace_ip_drv`, this driver is
+//! implemented in-VM. `open_port` recognises the `{spawn, "ram_file_drv"}`
+//! name and creates a [`RamFilePort`] instead of forking a shell.
+//! `port_command/2` feeds command bytes to [`RamFilePort::command`], which
+//! mutates the in-memory buffer and queues a reply; the scheduler's drain loop
+//! delivers each queued reply to the owner.
 //!
-//! ## Wire protocol (OTP `erts/emulator/beam/drivers/common/ram_file_drv.c`)
+//! ## Wire protocol (OTP `ram_file_drv`)
 //!
 //! Each command is a binary whose first byte is the op code. Replies are
 //! delivered as a port `data` payload. Critically, even when the port is opened
-//! with `binary`, the *reply* is an **improper list with a binary tail** for
-//! data replies (`[Code, S0, S1, S2, S3 | <<Data>>]`) and a flat list for
-//! number / ok / error replies. This matches `ram_file.erl`'s `get_response/1`,
-//! which pattern-matches `{Port, {data, [Response | Rest]}}` -- a list head
-//! regardless of the open mode. (Confirmed against OTP 29.0.1 by probing the
-//! raw port: `READ_RESP [2,0,0,0,4|<<"abcd">>]`, `SIZE_RESP [3,0,0,0,9]`.)
+//! with `binary`, the reply is an improper list with a binary tail for data
+//! replies (`[Code, S0, S1, S2, S3 | <<Data>>]`) and a flat list for number /
+//! ok / error replies. This matches `ram_file.erl`'s `get_response/1`, which
+//! pattern-matches `{Port, {data, [Response | Rest]}}`: a list head regardless
+//! of the open mode.
 //!
 //! Op codes and reply codes are the `RAM_FILE_*` defines in `ram_file.erl`.
 
@@ -49,9 +48,9 @@ const RAM_FILE_FDATASYNC: u8 = 19;
 const RAM_FILE_GET: u8 = 30;
 /// Op code: return the buffer size (`<<37>>`).
 const RAM_FILE_SIZE: u8 = 37;
-/// Op code: `posix_fadvise` hint -- no-op for RAM (`<<38, ...>>`).
+/// Op code: `posix_fadvise` hint, no-op for RAM (`<<38, ...>>`).
 const RAM_FILE_ADVISE: u8 = 38;
-/// Op code: `posix_fallocate` hint -- no-op for RAM (`<<39, ...>>`).
+/// Op code: `posix_fallocate` hint, no-op for RAM (`<<39, ...>>`).
 const RAM_FILE_ALLOCATE: u8 = 39;
 
 /// Open-mode bit: readable.
@@ -85,7 +84,7 @@ const RAM_FILE_RESP_NUMBER: u8 = 3;
 /// ordinary list elements (a proper list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RamReply {
-    /// The leading bytes (reply code plus any fixed-width header) -- always a
+    /// The leading bytes (reply code plus any fixed-width header), always a
     /// list head.
     pub head: Vec<u8>,
     /// The variable-length data tail, delivered as the binary improper-list
@@ -134,10 +133,10 @@ impl RamReply {
 
 /// State for one in-memory `ram_file_drv` port.
 ///
-/// Mirrors the C `RamFile` struct (`ram_file_drv.c`): a growable byte buffer
-/// (`buf`), the valid-data length (`end`), and the read/write cursor (`cur`).
-/// The mode flags gate read / write access. Unlike the C driver we do not track
-/// a separate allocation `size`; the `Vec` grows on demand, and `end` is the
+/// Mirrors the C `RamFile` struct: a growable byte buffer (`buf`), the
+/// valid-data length (`end`), and the read/write cursor (`cur`). The mode
+/// flags gate read / write access. Unlike the C driver we do not track a
+/// separate allocation `size`; the `Vec` grows on demand, and `end` is the
 /// authoritative valid length.
 pub struct RamFilePort {
     /// Open-mode flags (`RAM_FILE_MODE_READ` / `RAM_FILE_MODE_WRITE`), set by
@@ -176,11 +175,11 @@ impl RamFilePort {
     /// Process one binary command, queueing exactly one reply.
     ///
     /// Empty commands and unknown op codes are ignored with no reply, matching
-    /// the C driver (`rfile_command` falls through the `switch` and "lets the
-    /// caller hang"). For DREAM we still queue nothing -- the caller's
-    /// `receive` would block, which is the same observable behaviour.
+    /// the C driver (`rfile_command` falls through the `switch` and lets the
+    /// caller hang). For DREAM we still queue nothing; the caller's `receive`
+    /// would block, which is the same observable behaviour.
     ///
-    /// OTP: `erts/emulator/beam/drivers/common/ram_file_drv.c` `rfile_command`.
+    /// OTP: `rfile_command`.
     pub fn command(&mut self, cmd: &[u8]) -> bool {
         let Some((&op, args)) = cmd.split_first() else {
             return false; // empty command: C driver does `count--` then reads garbage
@@ -377,7 +376,7 @@ impl RamFilePort {
 }
 
 /// Read a 32-bit big-endian value at byte offset `off`. Out-of-range bytes read
-/// as zero -- the callers pre-validate length where it matters.
+/// as zero; the callers pre-validate length where it matters.
 fn read_u32(buf: &[u8], off: usize) -> u32 {
     let mut v = 0u32;
     for i in 0..4 {
