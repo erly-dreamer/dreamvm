@@ -4,13 +4,13 @@
 //!
 //! - `prim_file:sync(Fd) -> ok | {error, Reason}`.
 //!   Flushes OS page-cache writes to the storage device (full `fsync`).
-//!   OTP reference: `prim_file.erl:290` `sync/1` -> `sync_nif(FRef, 0)`.
+//!   OTP reference: `prim_file:sync/1` (`sync_nif(FRef, 0)`).
 //!
 //! - `prim_file:datasync(Fd) -> ok | {error, Reason}`.
 //!   Like `sync/1` but does not flush file metadata that is not needed to
-//!   recover the data (partial `fdatasync`). OTP reference: `prim_file.erl:298`
-//!   `datasync/1` -> `sync_nif(FRef, 1)`. The OTP `sync_nif` uses the second
-//!   argument as a `data_only` flag: 0 = `fsync`, 1 = `fdatasync`.
+//!   recover the data (partial `fdatasync`). OTP reference:
+//!   `prim_file:datasync/1` (`sync_nif(FRef, 1)`). The OTP `sync_nif` uses the
+//!   second argument as a `data_only` flag: 0 = `fsync`, 1 = `fdatasync`.
 //!
 //! ## Async dispatch
 //!
@@ -30,7 +30,7 @@ use erly_symbols::Atom;
 
 /// `prim_file:sync(Fd) -> ok | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
+/// OTP reference: `prim_file:sync/1`.
 pub(crate) fn sync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
@@ -55,7 +55,7 @@ fn blocking_fsync(file: &File) -> Term {
 
 /// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
+/// OTP reference: `prim_file:datasync/1`.
 pub(crate) fn datasync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
@@ -82,10 +82,9 @@ fn blocking_fdatasync(file: &File) -> Term {
 ///
 /// Returns `Ok(None)` when the handle is already closed. OTP's prim_file NIF
 /// `file_handle_wrapper` returns `{error, einval}` for a CLOSED descriptor, and
-/// `sync/1` / `datasync/1` pass the tuple through unchanged
-/// (`erts/preloaded/src/prim_file.erl:290-304`,
-/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`); the caller emits that
-/// term. `Err(badarg)` is reserved for a malformed fd term (wrong tuple shape).
+/// `sync/1` / `datasync/1` pass the tuple through unchanged; the caller emits
+/// that term. `Err(badarg)` is reserved for a malformed fd term (wrong tuple
+/// shape).
 fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     let handle = crate::handles::extract_handle(fd_term)?;
     let guard = handle

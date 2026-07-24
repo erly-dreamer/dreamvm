@@ -1,4 +1,4 @@
-//! `prim_file:sendfile/8` -- zero-copy file-to-socket transfer.
+//! `prim_file:sendfile/8`: zero-copy file-to-socket transfer.
 //!
 //! ## OTP contract
 //!
@@ -15,9 +15,7 @@
 //! badarg}`, so a non-integer (e.g. an atom) yields `{error, badarg}`, not a
 //! whole-file send.
 //!
-//! OTP reference:
-//! - `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
-//! - `erts/preloaded/src/prim_inet.erl:735` `sendfile/4`.
+//! OTP reference: `prim_file:sendfile/8` and `prim_inet:sendfile/4`.
 //!
 //! ## Linux path
 //!
@@ -40,12 +38,6 @@
 //! clients). Under a scheduler slot, the body returns a trap and runs on
 //! Tokio's blocking pool or DREAM's bounded no-runtime fallback. Direct
 //! off-slot calls remain synchronous.
-//!
-//! ## Layer
-//!
-//! This module is in `dreamvm-bif-file` (layer 6). It imports
-//! `dreamvm_bif_inet::extract_socket_fd` (also layer 6; same-layer DAG
-//! allowed per ADR 0001 / `crates/xtask/src/main.rs::layer_map`).
 
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
@@ -61,16 +53,16 @@ use erly_symbols::Atom;
 
 /// `prim_file:internal_get_nif_resource(FileHandle) -> FRef`
 ///
-/// `socket:sendfile/5` (`lib/kernel/src/socket.erl`) calls this on the source
-/// file handle to obtain the file's NIF resource, then passes it to
-/// `prim_socket:sendfile/5`. OTP's `prim_file` reads the esock NIF resource out
-/// of the descriptor; DREAM's `#file_descriptor{}` carries a `PrimFileHandle`
-/// resource instead, so here we dup the underlying fd and wrap it in the handle
-/// type defined by `dreamvm-bif-inet` (the lower crate) that
-/// `prim_socket:sendfile/5` consumes -- no dependency cycle, since `bif-file`
-/// already depends on `bif-inet`.
+/// `socket:sendfile/5` calls this on the source file handle to obtain the
+/// file's NIF resource, then passes it to `prim_socket:sendfile/5`. OTP's
+/// `prim_file` reads the esock NIF resource out of the descriptor; DREAM's
+/// `#file_descriptor{}` carries a `PrimFileHandle` resource instead, so here we
+/// dup the underlying fd and wrap it in the handle type defined by
+/// `dreamvm-bif-inet` (the lower crate) that `prim_socket:sendfile/5` consumes.
+/// There is no dependency cycle, since `bif-file` already depends on
+/// `bif-inet`.
 ///
-/// OTP: `erts/preloaded/src/prim_file.erl` `internal_get_nif_resource/1`.
+/// OTP reference: `prim_file:internal_get_nif_resource/1`.
 #[dreamvm_bif_macro::bif(
     module = "prim_file",
     name = "internal_get_nif_resource",
@@ -106,7 +98,7 @@ pub fn bif_prim_file_internal_get_nif_resource_1(fd_term: Term) -> Result<Term, 
 
 /// `prim_file:sendfile(Fd, Socket, Offset, Bytes, ChunkSize, Headers, Trailers, Flags)`
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:420`.
+/// OTP reference: `prim_file:sendfile/8`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sendfile(
     fd_term: &Term,
@@ -242,9 +234,9 @@ fn transfer_blocking(
 /// `count` bytes per call; loop until `byte_count` bytes have been sent or
 /// EOF is reached.
 ///
-/// OTP analogue: `prim_inet.erl:773` `sendfile_1/4` issues
+/// OTP analogue: `prim_inet:sendfile_1/4` issues
 /// `ctl_cmd(S, TCP_REQ_SENDFILE, ...)` which maps to the `sendfile(2)` call
-/// in `inet_drv.c`.
+/// in `inet_drv`.
 #[cfg(target_os = "linux")]
 fn transfer_linux(
     file: &std::fs::File,
@@ -297,7 +289,7 @@ fn transfer_linux(
 /// then writes each chunk to the socket fd via `rustix::io::write`.
 ///
 /// This is semantically correct but not zero-copy. It matches what OTP's
-/// `prim_file.erl` would need to do on a platform without a suitable
+/// `prim_file` would need to do on a platform without a suitable
 /// `sendfile(2)` variant.
 #[cfg(not(target_os = "linux"))]
 fn transfer_fallback(
@@ -352,8 +344,8 @@ fn is_nil(t: &Term) -> bool {
 /// Covers the errno values that `sendfile(2)` and `pread(2)` / `write(2)`
 /// can plausibly return on the sendfile path. `PosixError` does not include
 /// socket-specific codes (e.g. `ECONNRESET`); those fall through to `Eio`,
-/// which surfaces as `{error, eio}` to the caller (OTP's sendfile path in
-/// `prim_inet.erl:780` delivers any error as-is; the caller pattern-matches
+/// which surfaces as `{error, eio}` to the caller (OTP's sendfile path
+/// delivers any error as-is; the caller pattern-matches
 /// `{error, Reason}` without inspecting the exact atom, so `eio` is safe).
 fn rustix_errno_to_posix(e: rustix::io::Errno) -> PosixError {
     use rustix::io::Errno;

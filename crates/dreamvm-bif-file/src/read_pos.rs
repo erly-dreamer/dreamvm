@@ -4,8 +4,7 @@
 //!
 //! - `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
 //!   Reads up to `Size` bytes from the current file position. Returns `eof`
-//!   when at end of file. OTP reference: `prim_file.erl:162` `read/2` ->
-//!   `read_nif/2`.
+//!   when at end of file. OTP reference: `prim_file:read/2` (`read_nif/2`).
 //!
 //! - `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
 //!   Seeks the file handle to `Location`. `Location` may be:
@@ -15,11 +14,11 @@
 //!     - `eof` or `{eof, N}`: end-of-file plus N.
 //!
 //!   Returns `{ok, AbsoluteOffset}` on success.
-//!   OTP reference: `prim_file.erl:306` `position/2` -> `seek_nif/3`.
+//!   OTP reference: `prim_file:position/2` (`seek_nif/3`).
 //!
 //! - `prim_file:truncate(Fd) -> ok | {error, Reason}`.
 //!   Truncates the file at the current seek position. OTP reference:
-//!   `prim_file.erl:265` `truncate/1` -> `truncate_nif/1`.
+//!   `prim_file:truncate/1` (`truncate_nif/1`).
 //!
 //! ## Scheduler behavior
 //!
@@ -41,11 +40,11 @@ use erly_symbols::Atom;
 
 /// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:162`.
+/// OTP reference: `prim_file:read/2`.
 ///
 /// DREAM note: OTP's implementation uses a `prim_buffer` read-ahead buffer
 /// on top of `read_nif/2`. DREAM intercepts `prim_file:read` at the BIF level
-/// and calls `read(2)` directly -- the read-ahead is an optimisation inside
+/// and calls `read(2)` directly. The read-ahead is an optimisation inside
 /// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
 /// DREAM implements here.
 pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Exception> {
@@ -71,13 +70,13 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Ex
     Ok(NativeOutcome::Return(blocking_read(&file, size)))
 }
 
-/// Blocking `read(2)` -- reads up to `size` bytes from the current position.
+/// Blocking `read(2)`: reads up to `size` bytes from the current position.
 ///
 /// Returns `eof` on first-byte EOF, `{ok, Binary}` for a partial or full read,
 /// `{error, Reason}` on I/O failure.
 ///
 /// OTP's `read_nif` returns however many bytes a single `read(2)` call
-/// provided; short reads are not errors -- the `file.erl` caller reassembles.
+/// provided; short reads are not errors, and the caller reassembles.
 fn blocking_read(file: &File, size: usize) -> Term {
     use rustix::io::{Errno, read};
     use std::os::unix::io::AsFd;
@@ -106,9 +105,9 @@ fn blocking_read(file: &File, size: usize) -> Term {
 
 /// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:306`.
+/// OTP reference: `prim_file:position/2`.
 ///
-/// Location shapes (matching OTP's `position/2` clauses, `prim_file.erl:322-325`):
+/// Location shapes (matching OTP's `position/2` clauses):
 /// - bare integer N or atom `bof` -> absolute seek from start (bof = 0).
 /// - `{bof, N}` -> absolute seek, N must be >= 0.
 /// - atom `cur` or `{cur, N}` -> seek relative to current position.
@@ -146,7 +145,7 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<NativeOut
 
 /// Parse an OTP `Location` into a `rustix::fs::SeekFrom`.
 ///
-/// OTP shapes (`prim_file.erl:306-325`):
+/// OTP shapes:
 /// - `{bof, Offset}` or `bof` -> `SeekFrom::Start(Offset)`.
 /// - `{cur, Offset}` or `cur` -> `SeekFrom::Current(Offset)`.
 /// - `{eof, Offset}` or `eof` -> `SeekFrom::End(Offset)`.
@@ -154,19 +153,18 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<NativeOut
 ///
 /// A *negative* absolute offset (`{bof, -1}`, bare `-5`) is **not** a `badarg`:
 /// OTP forwards the signed offset straight to `lseek(fd, N, SEEK_SET)`, which
-/// returns `EINVAL`, surfaced as `{error, einval}` (`prim_file.erl:325` ->
-/// `seek_nif/3` -> `prim_file_nif.c:782` `enif_get_int64` -> `unix_prim_file.c:508`
-/// `efile_seek`). We mirror that by casting the signed offset to `u64` and
-/// handing it to `SeekFrom::Start`: rustix casts it back to `i64` ("Silently
-/// cast; we'll get `EINVAL` if the value is negative") so the kernel produces
-/// the same `EINVAL`. Rejecting it here with `badarg` instead crashed the
-/// io-server -- the caller observed `{error, terminated}`.
+/// returns `EINVAL`, surfaced as `{error, einval}` (`prim_file:position/2` to
+/// `seek_nif/3` to `efile_seek`). We mirror that by casting the signed offset
+/// to `u64` and handing it to `SeekFrom::Start`: rustix casts it back to `i64`
+/// ("Silently cast; we'll get `EINVAL` if the value is negative") so the kernel
+/// produces the same `EINVAL`. Rejecting it here with `badarg` instead crashed
+/// the io-server: the caller observed `{error, terminated}`.
 ///
 /// Returns `None` for a malformed `Location` (bad mark atom, non-integer
 /// offset, wrong shape). The caller turns that into the VALUE `{error, badarg}`
 /// rather than raising, matching OTP's `try ... catch error:badarg ->
-/// {error, badarg}` wrapper (`prim_file.erl:306-320`): a `badarg` raise here
-/// would crash the `file_io_server` and the handle would go `terminated`.
+/// {error, badarg}` wrapper: a `badarg` raise here would crash the
+/// `file_io_server` and the handle would go `terminated`.
 fn parse_location(loc: &Term) -> Option<rustix::fs::SeekFrom> {
     match loc.view() {
         // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`).
@@ -224,9 +222,9 @@ fn blocking_seek(file: &File, seek_from: rustix::fs::SeekFrom) -> Term {
 ///
 /// Truncates the open file at the **current seek position**.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:265` `truncate/1` ->
-/// `truncate_nif/1`. The NIF reads the current seek offset (via
-/// `lseek(fd, 0, SEEK_CUR)`) then calls `ftruncate(fd, pos)`.
+/// OTP reference: `prim_file:truncate/1` (`truncate_nif/1`). The NIF reads the
+/// current seek offset (via `lseek(fd, 0, SEEK_CUR)`) then calls
+/// `ftruncate(fd, pos)`.
 pub(crate) fn truncate(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let handle = crate::handles::extract_handle(fd_term)?;
     let file = {
@@ -246,7 +244,7 @@ pub(crate) fn truncate(fd_term: &Term) -> Result<NativeOutcome, Exception> {
 
 /// Blocking truncate: seek to get current position, then `ftruncate(2)`.
 ///
-/// `ftruncate(2)` takes a length, not a mark -- so we must query the current
+/// `ftruncate(2)` takes a length, not a mark, so we must query the current
 /// position first. OTP's `truncate_nif` does the same
 /// (`erts/emulator/drivers/unix/unix_efile.c`: `efile_ftruncate` calls
 /// `lseek(fd, 0, SEEK_CUR)` then `ftruncate(fd, length)`).
@@ -280,10 +278,10 @@ fn atom_eof() -> Term {
 /// The `{error, badarg}` VALUE returned by `prim_file` ops on malformed args.
 ///
 /// OTP's `prim_file:read/2`, `position/2`, `pread/2,3`, `pwrite/2,3` all wrap
-/// their body in `try ... catch error:badarg -> {error, badarg}`
-/// (`prim_file.erl`), so a malformed argument is a RETURNED value, never a
-/// raised exception. Raising would crash the calling `file_io_server`
-/// gen_server, leaving the handle `terminated` -- a silent BEAM divergence.
+/// their body in `try ... catch error:badarg -> {error, badarg}`, so a
+/// malformed argument is a RETURNED value, never a raised exception. Raising
+/// would crash the calling `file_io_server` gen_server, leaving the handle
+/// `terminated`, a silent BEAM divergence.
 pub(crate) fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
@@ -292,9 +290,7 @@ pub(crate) fn badarg_value() -> Term {
 ///
 /// OTP's prim_file NIF `file_handle_wrapper` returns `{error, einval}` for any
 /// operation on a CLOSED descriptor (the read/2, position/2, truncate/1
-/// wrappers pass the tuple through unchanged). Reference:
-/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`,
-/// `erts/preloaded/src/prim_file.erl:162-171,265-272,306-330`.
+/// wrappers pass the tuple through unchanged).
 fn atom_einval() -> Atom {
     Atom::from_utf8(b"einval").expect("static atom")
 }

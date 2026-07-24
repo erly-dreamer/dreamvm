@@ -3,7 +3,7 @@
 //! ## Design
 //!
 //! OTP's `prim_file:open/2` returns `#file_descriptor{module=prim_file,
-//! data=#{handle=>NifRef, owner=>Pid}}` -- the `data` field is a NIF resource
+//! data=#{handle=>NifRef, owner=>Pid}}`. The `data` field is a NIF resource
 //! (an Erlang reference pointing at a C `efile_data_t`). DREAM has no NIF
 //! boundary for file ops; instead, `prim_file:open/2` is a BIF that opens a
 //! real `std::fs::File` and wraps it in a `PrimFileHandle` resource.
@@ -18,31 +18,31 @@
 //! `file_descriptor`).
 //!
 //! `prim_file:write/2` and `prim_file:close/1` extract the resource from
-//! position 3 of the tuple. The internal layout is DREAM-private; interpreted
-//! `file.erl` only observes `element(2, Fd) =:= prim_file` and element(3)
-//! opaquely.
+//! position 3 of the tuple. The internal layout is DREAM-private; the
+//! interpreted `file` module only observes `element(2, Fd) =:= prim_file` and
+//! element(3) opaquely.
 //!
 //! ## Modes
 //!
 //! A subset of OTP's `prim_file:open/2` mode atoms are accepted:
-//! - `write` -- create/overwrite; start at offset 0.
-//! - `append` -- create/append; writes go to the end.
-//! - `read_write` -- create/read-write.
-//! - `read` -- read-only (equivalent to the existing `read_file` BIFs but via
+//! - `write`: create/overwrite; start at offset 0.
+//! - `append`: create/append; writes go to the end.
+//! - `read_write`: create/read-write.
+//! - `read`: read-only (equivalent to the existing `read_file` BIFs but via
 //!   a handle; required when `file_server_2` routes `{open, ..., [read]}`).
-//! - `exclusive` -- `O_EXCL`: opening an existing file fails with
+//! - `exclusive`: `O_EXCL`; opening an existing file fails with
 //!   `{error, eexist}`. Implies write intent (OTP treats `exclusive` as
 //!   "open for writing").
-//! - `binary` -- accepted but inert (DREAM always returns binaries on read).
-//! - `raw` -- accepted but inert (DREAM's BIF layer is always raw).
-//! - All other atoms -- ignored (consistent with OTP's `build_fd_data` loop).
+//! - `binary`: accepted but inert (DREAM always returns binaries on read).
+//! - `raw`: accepted but inert (DREAM's BIF layer is always raw).
+//! - All other atoms: ignored (consistent with OTP's `build_fd_data` loop).
 //!
 //! ## Thread safety
 //!
 //! `PrimFileHandle` is `Send + Sync` (required by `ErasedResource`). The
 //! inner `File` is accessed only from the BIF body, which runs single-threaded
-//! per process. The `Mutex` guard is coarse-grained (whole file) and is
-//! held only for the duration of a BIF call -- never across a yield/trap.
+//! per process. The `Mutex` guard is coarse-grained (whole file) and is held
+//! only for the duration of a BIF call, never across a yield/trap.
 
 use std::any::Any;
 use std::fs::{File, OpenOptions};
@@ -282,11 +282,9 @@ struct Modes {
 
 /// Parse the mode list into the [`Modes`] DREAM acts on.
 ///
-/// OTP reference: `efile_translate_modelist`
-/// (`erts/emulator/nifs/common/prim_file_nif.c:500-526`). `exclusive` maps to
-/// `O_EXCL` in `get_flags` (`erts/emulator/nifs/unix/unix_prim_file.c:159-161`).
-/// Unrecognised atoms are ignored (the NIF's "handled further up the chain"
-/// arm covers `raw` / `binary` / `delayed_write` / etc).
+/// OTP reference: `efile_translate_modelist`. `exclusive` maps to `O_EXCL` in
+/// `get_flags`. Unrecognised atoms are ignored (the NIF's "handled further up
+/// the chain" arm covers `raw` / `binary` / `delayed_write` / etc).
 fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
     let mut m = Modes {
         write: false,

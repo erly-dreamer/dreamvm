@@ -6,25 +6,25 @@
 //! `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
 //! Reads up to `Size` bytes at the absolute byte offset `Offset`, without
 //! advancing the file's seek position. Returns `eof` when `Offset` is at or
-//! beyond EOF. OTP reference: `prim_file.erl:336` `pread/3` -> `pread_nif/3`.
+//! beyond EOF. OTP reference: `prim_file:pread/3` (`pread_nif/3`).
 //!
 //! ### pread/2
 //! `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
 //! Multi-position read: `LocNums` is `[{Offset, Size}]`. Each pair is read
 //! independently; individual `eof` results become the atom `eof` in the result
 //! list; the first I/O error aborts the whole call. OTP reference:
-//! `prim_file.erl:344` `pread/2` -> `pread_list/3`.
+//! `prim_file:pread/2` (`pread_list/3`).
 //!
 //! ### pwrite/3
 //! `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
 //! Writes `IOData` at absolute byte offset `Offset` without moving the seek
-//! position. OTP reference: `prim_file.erl:370` `pwrite/3` -> `pwrite_nif/3`.
+//! position. OTP reference: `prim_file:pwrite/3` (`pwrite_nif/3`).
 //!
 //! ### pwrite/2
 //! `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
 //! Multi-position write: `LocBytes` is `[{Offset, IOData}]`. Writes each pair
 //! in order; on failure returns `{error, {SuccessCount, Reason}}`. OTP
-//! reference: `prim_file.erl:393` `pwrite/2` -> `pwrite_list/3`.
+//! reference: `prim_file:pwrite/2` (`pwrite_list/3`).
 //!
 //! ## Async dispatch
 //!
@@ -46,7 +46,7 @@ use crate::iolist::flatten_iolist;
 
 /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:336`.
+/// OTP reference: `prim_file:pread/3`.
 pub(crate) fn pread3(
     fd_term: &Term,
     offset_term: &Term,
@@ -111,9 +111,9 @@ fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Term {
 
 /// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:344` + `pread_list/3`.
 /// Each `{Offset, Size}` pair is read independently; individual EOF becomes
 /// the atom `eof` in the result list; the first I/O error aborts the call.
+/// OTP reference: `prim_file:pread/2` (`pread_list/3`).
 pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutcome, Exception> {
     // Parse the [{Offset, Size}] list eagerly to catch shape errors before the
     // async task runs. A bad shape is the VALUE {error, badarg}, not a raise --
@@ -179,9 +179,9 @@ fn parse_loc_nums(term: &Term) -> Option<Vec<(u64, usize)>> {
 ///
 /// Each pair is read independently; individual eof becomes [`PreadItem::Eof`];
 /// the first I/O error aborts with the posix reason `Atom`. NO `Term` is built
-/// here -- the `{ok, [eof | Bin]}` term (whose list spine would leak off-slot
+/// here: the `{ok, [eof | Bin]}` term (whose list spine would leak off-slot
 /// under the moving collector) is consed in-slot at resume by
-/// [`build_pread_list_term`]. OTP `pread_list/3` (`prim_file.erl:358`).
+/// [`build_pread_list_term`]. OTP `pread_list/3`.
 fn blocking_pread_list_data(file: &File, pairs: &[(u64, usize)]) -> Result<Vec<PreadItem>, Atom> {
     use rustix::io::{Errno, pread};
     use std::os::unix::io::AsFd;
@@ -243,7 +243,7 @@ fn build_pread_list_term(data: Result<Vec<PreadItem>, Atom>) -> Term {
 
 /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:370`.
+/// OTP reference: `prim_file:pwrite/3`.
 pub(crate) fn pwrite3(
     fd_term: &Term,
     offset_term: &Term,
@@ -304,9 +304,9 @@ fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Term {
 
 /// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:393` + `pwrite_list/3`.
 /// Failure shape: `{error, {SuccessCount, Reason}}` where `SuccessCount` is
-/// the number of pairs that succeeded before the failure.
+/// the number of pairs that succeeded before the failure. OTP reference:
+/// `prim_file:pwrite/2` (`pwrite_list/3`).
 pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<NativeOutcome, Exception> {
     // A bad [{Offset, IOData}] shape is the VALUE {error, badarg}, not a raise
     // -- OTP's prim_file:pwrite/2 catches badarg (see badarg_value).
@@ -351,7 +351,7 @@ fn parse_loc_bytes(term: &Term) -> Option<Vec<(u64, Vec<u8>)>> {
 }
 
 /// Execute the pwrite list: each pair in order; first error aborts with
-/// `{error, {SuccessCount, Reason}}`. OTP `pwrite_list/3` (`prim_file.erl:412`).
+/// `{error, {SuccessCount, Reason}}`. OTP `pwrite_list/3`.
 fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
     use rustix::io::pwrite;
     use std::os::unix::io::AsFd;
@@ -400,17 +400,16 @@ fn blocking_pwrite_list(file: &File, pairs: &[(u64, Vec<u8>)]) -> Term {
 ///   `Size > MaxSize`, or when the payload read returns 0 bytes.
 /// - `{error, Reason}` on I/O error.
 ///
-/// This is the NIF `ipread_s32bu_p32bu_nif` from
-/// `erts/emulator/nifs/common/prim_file_nif.c:914`.  OTP's
-/// `prim_file.erl:ipread_s32bu_p32bu/3` calls `get_fd_data` to extract the
+/// This is OTP's `ipread_s32bu_p32bu_nif`. OTP's
+/// `prim_file:ipread_s32bu_p32bu/3` calls `get_fd_data` to extract the
 /// raw NIF resource and passes it to the NIF.  DREAM intercepts at the
 /// `prim_file:ipread_s32bu_p32bu/3` level (accepting the full fd term) so the
-/// `get_fd_data` extraction in `prim_file.erl` never runs.
+/// `get_fd_data` extraction never runs.
 ///
 /// The `MaxSize` argument is `(1 bsl 31) - 1` when the caller passes
-/// `infinity`; `prim_file.erl` does this substitution before calling the NIF.
-/// DREAM's BIF intercept fires before `prim_file.erl` runs, so we must handle
-/// the `infinity` atom ourselves.
+/// `infinity`; `prim_file:ipread_s32bu_p32bu/3` does this substitution before
+/// calling the NIF. DREAM's BIF intercept fires before that Erlang body runs,
+/// so we must handle the `infinity` atom ourselves.
 ///
 /// Used by `dets_utils:ipread/3` on every slot lookup / member / foldl / traverse.
 pub(crate) fn ipread_s32bu_p32bu3(
@@ -440,7 +439,7 @@ pub(crate) fn ipread_s32bu_p32bu3(
 
 /// Execute the ipread: read the 8-byte index block, then the payload.
 ///
-/// Index block layout (OTP `prim_file_nif.c:935`):
+/// Index block layout (OTP `ipread_s32bu_p32bu_nif`):
 ///   bytes[0..4] -> payload_size  (big-endian u32)
 ///   bytes[4..8] -> payload_offset (big-endian u32)
 ///
@@ -541,11 +540,10 @@ fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
 ///
 /// Returns `Ok(None)` when the handle is already closed. OTP's prim_file NIF
 /// `file_handle_wrapper` returns `{error, einval}` for a CLOSED descriptor, and
-/// the `pread/{2,3}` wrappers pass the tuple through unchanged
-/// (`erts/preloaded/src/prim_file.erl:336-368`,
-/// `erts/emulator/nifs/common/prim_file_nif.c:339-354`); the caller emits the
-/// right shape (`{error, einval}` for pread, `{error, {0, einval}}` for the
-/// pwrite/2 list form). `Err(badarg)` is reserved for a malformed fd term.
+/// the `pread/{2,3}` wrappers pass the tuple through unchanged; the caller
+/// emits the right shape (`{error, einval}` for pread, `{error, {0, einval}}`
+/// for the pwrite/2 list form). `Err(badarg)` is reserved for a malformed fd
+/// term.
 fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, Exception> {
     let guard = handle
         .file_ref()
@@ -572,17 +570,17 @@ fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
 }
 
-/// `{error, einval}` -- the closed-descriptor shape for the single-result
+/// `{error, einval}`: the closed-descriptor shape for the single-result
 /// pread/pwrite forms (see `clone_file`).
 fn closed_einval_term() -> Term {
     error_term(Atom::from_utf8(b"einval").expect("static atom"))
 }
 
-/// `{error, {0, einval}}` -- the closed-descriptor shape for `pwrite/2`.
+/// `{error, {0, einval}}`: the closed-descriptor shape for `pwrite/2`.
 ///
 /// OTP `pwrite_list/3` wraps the NIF's `{error, einval}` as
 /// `{error, {SuccessCount, einval}}`; on a closed handle the first pair fails,
-/// so `SuccessCount` is 0 (`erts/preloaded/src/prim_file.erl:393-418`).
+/// so `SuccessCount` is 0.
 fn closed_pwrite2_einval_term() -> Term {
     let inner = Term::tuple(vec![
         Term::from(0i64),
@@ -603,9 +601,9 @@ fn error_term(reason: Atom) -> Term {
 /// malformed argument (bad offset, non-integer size, bad `[{Off, _}]` shape).
 ///
 /// OTP's `prim_file:pread/2,3` and `pwrite/2,3` wrap their body in
-/// `try ... catch error:badarg -> {error, badarg}` (`prim_file.erl`): the
-/// badarg is a RETURNED value, never a raise. Raising would crash the calling
-/// `file_io_server` gen_server and the handle would go `terminated`.
+/// `try ... catch error:badarg -> {error, badarg}`: the badarg is a RETURNED
+/// value, never a raise. Raising would crash the calling `file_io_server`
+/// gen_server and the handle would go `terminated`.
 fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }

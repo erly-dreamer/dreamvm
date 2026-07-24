@@ -8,39 +8,29 @@
 //!
 //! OTP boundaries the bodies match:
 //!
-//! - `prim_file:read_file/1` -- `{ok, Binary} | {error, Posix}`. Reference:
-//!   `erts/preloaded/src/prim_file.erl` `read_file/1` (wraps `read_file_nif`).
-//! - `prim_file:read_file_info/1` -- `{ok, #file_info{}} | {error, Posix}`,
-//!   posix-integer times. Reference: `prim_file.erl` + the `prim_file_nif.c`
-//!   `read_info_nif` body.
-//! - `prim_file:list_dir/1` -- `{ok, [Charlist]} | {error, Posix}`.
-//!   `SkipInvalid=true` (the OTP `+fnuw` default). Reference: `prim_file.erl`
-//!   `list_dir_1/2`.
-//! - `prim_file:get_cwd/0` -- `{ok, Charlist} | {error, Posix}`. Reference:
-//!   `prim_file.erl` `get_cwd/0`. Routes through `fs_ops::cwd_raw()`.
-//! - `prim_file:set_cwd/1` -- `ok | {error, Posix}`. Reference:
-//!   `prim_file.erl` `set_cwd/1`.
-//! - `erl_prim_loader:read_file/1` -- `{ok, Bin} | error`. Reference:
-//!   `erts/preloaded/src/erl_prim_loader.erl` `read_file/1` (the gen_server
-//!   query API; `error` is the bare-atom failure shape, not a posix tuple).
+//! - `prim_file:read_file/1`: `{ok, Binary} | {error, Posix}`.
+//! - `prim_file:read_file_info/1`: `{ok, #file_info{}} | {error, Posix}`,
+//!   posix-integer times.
+//! - `prim_file:list_dir/1`: `{ok, [Charlist]} | {error, Posix}` with
+//!   `SkipInvalid=true` (the OTP `+fnuw` default).
+//! - `prim_file:get_cwd/0`: `{ok, Charlist} | {error, Posix}`, routed through
+//!   `fs_ops::cwd_raw()`.
+//! - `prim_file:set_cwd/1`: `ok | {error, Posix}`.
+//! - `erl_prim_loader:read_file/1`: `{ok, Bin} | error`. The `error` is the
+//!   bare-atom failure shape of the gen_server query API, not a posix tuple.
 //!
-//! ## v0.6 Chain F additions (write side)
+//! Write side (each `ok | {error, Posix}` unless noted):
 //!
-//! - `prim_file:write_file/2` -- `ok | {error, Posix}`. Whole-file write.
-//! - `prim_file:write_file/3` -- `ok | {error, Posix}`. Whole-file write with mode list.
-//! - `prim_file:delete/1` -- `ok | {error, Posix}`. Delete file.
-//! - `prim_file:rename/2` -- `ok | {error, Posix}`. Rename / move.
-//! - `prim_file:make_dir/1` -- `ok | {error, Posix}`. Create directory (single level).
-//! - `prim_file:del_dir/1` -- `ok | {error, Posix}`. Remove empty directory.
-//! - `prim_file:make_link/2` -- `ok | {error, Posix}`. Hard link.
-//! - `prim_file:make_symlink/2` -- `ok | {error, Posix}`. Symbolic link.
-//! - `prim_file:read_link/1` -- `{ok, Charlist} | {error, Posix}`. Read symlink target.
-//! - `prim_file:read_link_info/1` -- `{ok, #file_info{}} | {error, Posix}`. lstat.
-//! - `prim_file:read_link_info/2` -- `{ok, #file_info{}} | {error, Posix}`. lstat + opts.
-//! - `prim_file:open/2` -- `{ok, #file_descriptor{}} | {error, Posix}`. Open for write/append.
-//! - `prim_file:write/2` -- `ok | {error, Posix}`. Write to open handle.
-//! - `prim_file:close/1` -- `ok | {error, Posix}`. Close open handle.
-//! - `prim_file:write_file_info/{2,3}` -- `ok | {error, Posix | badarg}`.
+//! - `prim_file:write_file/{2,3}`: whole-file write (`/3` honours `append` and
+//!   `exclusive` modes).
+//! - `prim_file:delete/1`, `rename/2`, `make_dir/1`, `del_dir/1`,
+//!   `make_link/2`, `make_symlink/2`.
+//! - `prim_file:read_link/1`: `{ok, Charlist} | {error, Posix}`.
+//! - `prim_file:read_link_info/{1,2}`: `{ok, #file_info{}} | {error, Posix}`
+//!   (lstat).
+//! - `prim_file:open/2`: `{ok, #file_descriptor{}} | {error, Posix}`.
+//! - `prim_file:write/2`, `close/1`: write to / close an open handle.
+//! - `prim_file:write_file_info/{2,3}`: `ok | {error, Posix | badarg}`.
 
 use std::env;
 use std::path::Path;
@@ -72,16 +62,16 @@ use crate::reply::{
 /// `file:native_name_encoding() -> latin1 | utf8`.
 ///
 /// OTP's `file:native_name_encoding/0` reports the encoding the runtime uses
-/// for filenames at the BEAM/OS boundary. The body in `file.erl` is
-/// `erlang:nif_error(undef)` -- the real value is `file_native_name_encoding_0`
-/// in `erts/emulator/beam/erl_unicode.c`, which returns the encoding ERTS
-/// resolved at boot (`erts_init_sys_common_misc`).
+/// for filenames at the BEAM/OS boundary. The Erlang body is
+/// `erlang:nif_error(undef)`; the real value comes from
+/// `file_native_name_encoding_0`, which returns the encoding ERTS resolved at
+/// boot (`erts_init_sys_common_misc`).
 ///
 /// DREAM mirrors that: the boot path resolves the `+fnl`/`+fnu[wie]`/
 /// `+fna[wie]` request and installs it via
 /// [`crate::set_native_name_encoding`]. When no `+fn*` flag is given the
 /// override stays unset and this BIF falls back to the locale probe (the OTP
-/// auto / `+fna` path) -- `utf8` on a UTF-8 Linux locale, preserving today's
+/// auto / `+fna` path): `utf8` on a UTF-8 Linux locale, preserving today's
 /// behaviour.
 #[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
@@ -116,9 +106,8 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
 
 /// `prim_file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}`.
 ///
-/// OTP defaults to `{time, local}` (`prim_file.erl:648` -> `read_info_1(_, 1,
-/// local)`); the three time fields come back as `{{Y,M,D},{H,M,S}}` in the
-/// system's local timezone.
+/// OTP defaults to `{time, local}`; the three time fields come back as
+/// `{{Y,M,D},{H,M,S}}` in the system's local timezone.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
     read_file_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
@@ -130,13 +119,12 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 
 /// `prim_file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}`.
 ///
-/// `Opts` carries `{time, posix | local | universal}` (default `local` per
-/// OTP `prim_file.erl:650`). The `time` value selects the encoding of the
-/// `atime` / `mtime` / `ctime` fields; other `Opts` entries are inert.
-/// An unrecognised `{time, Atom}` yields `{error, badarg}` (stat runs first,
-/// consistent with OTP's `from_posix_seconds/2` raising `function_clause` for an
-/// unknown `TimeType` inside `read_info_1`'s `catch error:_ -> {error, badarg}`
-/// handler at `prim_file.erl:658-664`).
+/// `Opts` carries `{time, posix | local | universal}` (default `local`). The
+/// `time` value selects the encoding of the `atime` / `mtime` / `ctime`
+/// fields; other `Opts` entries are inert. An unrecognised `{time, Atom}`
+/// yields `{error, badarg}` (stat runs first, consistent with OTP's
+/// `from_posix_seconds/2` raising `function_clause` for an unknown `TimeType`
+/// inside `read_info_1`'s `catch error:_ -> {error, badarg}` handler).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
     read_file_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
@@ -145,13 +133,13 @@ pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term
 /// Stat an existing file and render the `#file_info{}` reply with the given
 /// `TimeOpt`.
 ///
-/// OTP stat-first ordering (`prim_file.erl:658-664`):
+/// OTP stat-first ordering:
 /// - The stat (`read_info_nif`) runs before `adjust_times`.
 /// - A missing path returns `{error, enoent}` regardless of `time` option.
 /// - `adjust_times(FileInfo, TimeType)` for any non-`posix` `TimeType` calls
-///   `from_posix_seconds/2`, which has clauses only for `local` / `universal`
-///   (`prim_file.erl:909-911`); an unrecognised `TimeType` raises
-///   `function_clause`, caught by `read_info_1` as `{error, badarg}`.
+///   `from_posix_seconds/2`, which has clauses only for `local` / `universal`;
+///   an unrecognised `TimeType` raises `function_clause`, caught by
+///   `read_info_1` as `{error, badarg}`.
 ///
 /// DREAM delegates time rendering to `erly_file_host_core::fs_ops::read_file_info`
 /// with the resolved `FileTimeFormat` rather than doing a chrono conversion
@@ -216,13 +204,12 @@ pub fn virtual_read_file_info(
 /// Mirrors `erly_file_host_core::request::TimeOption` but lives here to avoid
 /// a cross-crate dep at this layer.
 ///
-/// - `Known(fmt)` -- `posix`, `local`, or `universal`.
-/// - `Badarg` -- the `{time, _}` entry is present but the value is not one of
+/// - `Known(fmt)`: `posix`, `local`, or `universal`.
+/// - `Badarg`: the `{time, _}` entry is present but the value is not one of
 ///   the three recognised atoms. OTP's `adjust_times/2` routes any non-`posix`
 ///   `TimeType` to `from_posix_seconds/2`, which has no clause for an unknown
 ///   `TimeType`, so it raises `function_clause` which is caught by
 ///   `read_info_1`'s outer `catch error:_ -> {error, badarg}`.
-///   (`erts/preloaded/src/prim_file.erl:684-691,909-911`)
 pub(crate) enum TimeOpt {
     Known(FileTimeFormat),
     Badarg,
@@ -233,8 +220,7 @@ pub(crate) enum TimeOpt {
 /// OTP `read_file_info/2` (and `read_link_info/2`) evaluate
 /// `proplist_get_value(time, Opts, local)` as a *call argument*, so it runs
 /// before the body's `try`/`catch` and is NOT demoted to `{error, badarg}`.
-/// `proplist_get_value/3` (`erts/preloaded/src/prim_file.erl:885-892`) is
-/// defined only over `[]` and cons cells:
+/// `proplist_get_value/3` is defined only over `[]` and cons cells:
 ///
 /// ```erlang
 /// proplist_get_value(_Key, [], Default) -> Default;
@@ -243,16 +229,16 @@ pub(crate) enum TimeOpt {
 /// proplist_get_value(Key, [_Other | Rest], Default) -> proplist_get_value(Key, Rest, Default).
 /// ```
 ///
-/// So a non-list `Opts` (atom, tuple, integer, ...) -- or an improper tail
-/// reached mid-traversal -- matches no clause and raises `function_clause`.
+/// So a non-list `Opts` (atom, tuple, integer, ...) or an improper tail
+/// reached mid-traversal matches no clause and raises `function_clause`.
 /// A proper list whose entries do not match `{time, _}` falls through to the
 /// `local` default.
 ///
 /// An unrecognised time value (e.g. `{time, bogus}`) is returned as
-/// `Ok(TimeOpt::Badarg)` -- the stat runs first, and only if it succeeds does
-/// `adjust_times` raise `function_clause` → `{error, badarg}`.  A missing path
-/// therefore surfaces `{error, enoent}` even when the time option is bogus
-/// (stat-first ordering, `prim_file.erl:657-664`).
+/// `Ok(TimeOpt::Badarg)`: the stat runs first, and only if it succeeds does
+/// `adjust_times` raise `function_clause` and surface `{error, badarg}`. A
+/// missing path therefore returns `{error, enoent}` even when the time option
+/// is bogus (stat-first ordering).
 ///
 /// We mirror that exactly: `Err(function_clause)` for the no-clause cases,
 /// `Ok(TimeOpt::Badarg)` for an unrecognised time atom,
@@ -297,17 +283,17 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 
 /// `prim_file:list_dir(Dirname) -> {ok, [Charlist]} | {error, Posix}`.
 ///
-/// OTP `prim_file.erl` `list_dir/1` -> `list_dir_1(Name, true)`
+/// OTP's `prim_file:list_dir/1` calls `list_dir_1(Name, true)`
 /// (`SkipInvalid=true`). `fs_ops::list_dir` returns the raw bytes of every
 /// entry; [`ok_dir_names`] renders each through the boot-installed filename
 /// encoding (`file:native_name_encoding/0`): under `+fnu` a valid-UTF-8 name is
 /// a code-point charlist and an undecodable name is handled per the
-/// `+fn{u,a}{w,i,e}` warning mode -- warned then dropped under
+/// `+fn{u,a}{w,i,e}` warning mode. It is warned then dropped under
 /// `+fnuw`/default ([`InvalidName::Warning`]), silently dropped under `+fnui`
-/// ([`InvalidName::Skip`]), or the whole call failed with
+/// ([`InvalidName::Skip`]), or the whole call fails with
 /// `{error, {no_translation, RawName}}` under `+fnue`
-/// ([`list_dir_invalid_name`] -> [`InvalidName::Error`]); under `+fnl` every
-/// name is a per-byte latin-1 charlist. Differential-verified against OTP 29.0.1.
+/// ([`list_dir_invalid_name`] yields [`InvalidName::Error`]). Under `+fnl`
+/// every name is a per-byte latin-1 charlist.
 #[dreamvm_bif_macro::bif(
     module = "prim_file",
     name = "list_dir",
@@ -387,17 +373,17 @@ fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
 
 /// `prim_file:list_dir_all(Dirname) -> {ok, [Charlist | Binary]} | {error, Posix}`.
 ///
-/// Like `list_dir/1` but `SkipInvalid=false`: OTP `prim_file.erl`
-/// `list_dir_all/1` -> `list_dir_1(Name, false)` returns every entry, falling
-/// back to the raw `binary()` name for entries that cannot be decoded
-/// (`list_dir_convert/3`'s `SkipInvalid =:= false` clause).
+/// Like `list_dir/1` but `SkipInvalid=false`: OTP's `prim_file:list_dir_all/1`
+/// calls `list_dir_1(Name, false)` and returns every entry, falling back to
+/// the raw `binary()` name for entries that cannot be decoded (the
+/// `SkipInvalid =:= false` clause of `list_dir_convert/3`).
 ///
 /// [`ok_dir_names`] with [`InvalidName::KeepAsBinary`] renders each entry
 /// through the boot-installed filename encoding: a valid name is a charlist
 /// (code points under `+fnu`, per-byte under `+fnl`) and an undecodable name
-/// under `+fnu` comes back as a raw `binary()` -- byte-identical to `list_dir/1`
+/// under `+fnu` comes back as a raw `binary()`, byte-identical to `list_dir/1`
 /// on the UTF-8 common case, differing only on the rare undecodable name (raw
-/// binary here, dropped there). Differential-verified against OTP 29.0.1.
+/// binary here, dropped there).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir_all", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
@@ -450,7 +436,7 @@ pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
 ///
 /// The gen_server's external API. Delegates to `prim_file:read_file/1` and
 /// downgrades any `{error, Posix}` to the bare `error` atom that
-/// `erl_prim_loader.erl` returns to its callers (the `check_file_result`
+/// `erl_prim_loader` returns to its callers (the `check_file_result`
 /// wrapper collapses every failure into `error`).
 #[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception> {
@@ -470,9 +456,9 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception
 /// Whole-file write: creates or overwrites the file at `Filename` with the
 /// contents of the iolist `Bytes`.
 ///
-/// OTP reference: `prim_file.erl:write_file/2` -> `open/2` + `write/2` +
-/// `close/1`. DREAM shortcuts to `fs_ops::write_file` directly (the open +
-/// write + close triple is equivalent; no intermediate fd is exposed).
+/// OTP reference: `prim_file:write_file/2` (open + write + close). DREAM
+/// shortcuts to `fs_ops::write_file` directly (the open + write + close triple
+/// is equivalent; no intermediate fd is exposed).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 2, cost = 10)]
 pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&filename) else {
@@ -494,9 +480,9 @@ pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, E
 /// Whole-file write with mode list. OTP's `prim_file:write_file/3` opens
 /// with `[write, binary | Modes]` then writes the full iolist. The `Modes`
 /// list can carry `append` (append instead of overwrite) and `exclusive`
-/// (fail if file exists -- `O_EXCL`).
+/// (fail if the file exists, `O_EXCL`).
 ///
-/// Reference: `prim_file.erl:write_file/3`.
+/// OTP reference: `prim_file:write_file/3`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 3, cost = 10)]
 pub fn bif_prim_file_write_file_3(
     filename: Term,
@@ -591,7 +577,7 @@ pub fn bif_prim_file_write_file_info_2(filename: Term, info: Term) -> Result<Ter
 ///
 /// `Opts` carries `{time, posix | local | universal}` and defaults to `local`.
 /// A non-list `Opts` raises `function_clause`, matching the call-argument
-/// `proplist_get_value/3` evaluation in `prim_file.erl`.
+/// `proplist_get_value/3` evaluation in `prim_file`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file_info", arity = 3, cost = 5)]
 pub fn bif_prim_file_write_file_info_3(
     filename: Term,
@@ -603,7 +589,7 @@ pub fn bif_prim_file_write_file_info_3(
 
 /// Apply the writable pieces of `#file_info{}` to an existing path.
 ///
-/// OTP `prim_file.erl` uses only `mode`, `uid`, `gid`, `atime`, `mtime`, and
+/// OTP's `prim_file` uses only `mode`, `uid`, `gid`, `atime`, `mtime`, and
 /// `ctime` from the record. DREAM follows the same conversion order, then
 /// applies owner, permissions, and timestamps in that order.
 fn write_file_info_with_time_opt(
@@ -852,7 +838,7 @@ fn rustix_errno_to_posix(errno: rustix::io::Errno) -> PosixError {
 
 /// `prim_file:delete(Path) -> ok | {error, Posix}`.
 ///
-/// OTP reference: `prim_file.erl:delete/1` -> `del_file_nif`.
+/// OTP reference: `prim_file:delete/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "delete", arity = 1, cost = 5)]
 pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
     let Ok(p) = extract_path(&path) else {
@@ -870,7 +856,7 @@ pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
 
 /// `prim_file:rename(Source, Destination) -> ok | {error, Posix}`.
 ///
-/// OTP reference: `prim_file.erl:rename/2` -> `rename_nif`.
+/// OTP reference: `prim_file:rename/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "rename", arity = 2, cost = 5)]
 pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
     let (Ok(from), Ok(to)) = (extract_path(&src), extract_path(&dst)) else {
@@ -888,8 +874,7 @@ pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
 
 /// `prim_file:make_dir(Path) -> ok | {error, Posix}`.
 ///
-/// Single-level mkdir (not recursive). OTP reference: `prim_file.erl:make_dir/1`
-/// -> `make_dir_nif`.
+/// Single-level mkdir (not recursive). OTP reference: `prim_file:make_dir/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
     let Ok(p) = extract_path(&path) else {
@@ -907,8 +892,7 @@ pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
 
 /// `prim_file:del_dir(Path) -> ok | {error, Posix}`.
 ///
-/// Remove an empty directory. OTP reference: `prim_file.erl:del_dir/1`
-/// -> `del_dir_nif`.
+/// Remove an empty directory. OTP reference: `prim_file:del_dir/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "del_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
     let Ok(p) = extract_path(&path) else {
@@ -926,8 +910,7 @@ pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
 
 /// `prim_file:make_link(Existing, New) -> ok | {error, Posix}`.
 ///
-/// Create a hard link. OTP reference: `prim_file.erl:make_link/2`
-/// -> `make_hard_link_nif`.
+/// Create a hard link. OTP reference: `prim_file:make_link/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_link", arity = 2, cost = 5)]
 pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exception> {
     let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
@@ -946,7 +929,7 @@ pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exce
 /// `prim_file:make_symlink(Existing, New) -> ok | {error, Posix}`.
 ///
 /// Create a symbolic link. Unix-only (returns `{error, enotsup}` on non-Unix).
-/// OTP reference: `prim_file.erl:make_symlink/2` -> `make_soft_link_nif`.
+/// OTP reference: `prim_file:make_symlink/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "make_symlink", arity = 2, cost = 5)]
 pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, Exception> {
     let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
@@ -968,8 +951,7 @@ pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, E
 /// is not a symlink (consistent with OTP's `translate_raw_name` path when
 /// `AcceptRawNames=false`).
 ///
-/// OTP reference: `prim_file.erl:read_link/1` -> `read_link_1(Name, false)`
-/// -> `read_link_nif`.
+/// OTP reference: `prim_file:read_link/1` (`read_link_1(Name, false)`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
     let Ok(p) = extract_path(&path) else {
@@ -988,8 +970,8 @@ pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
 /// `prim_file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}`.
 ///
 /// Like `read_link/1` but accepts raw (non-UTF-8) names without converting to
-/// `{error, einval}`. OTP reference: `prim_file.erl:read_link_all/1` ->
-/// `read_link_1(Name, true)`.
+/// `{error, einval}`. OTP reference: `prim_file:read_link_all/1`
+/// (`read_link_1(Name, true)`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_all", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
     let Ok(p) = extract_path(&path) else {
@@ -1017,8 +999,8 @@ pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
 
 /// `prim_file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}`.
 ///
-/// lstat: does not follow symlinks. OTP reference: `prim_file.erl:read_link_info/1`
-/// -> `read_info_nif(Path, 0)` (0 = lstat, 1 = stat).
+/// lstat: does not follow symlinks. OTP reference: `prim_file:read_link_info/1`
+/// (`read_info_nif(Path, 0)`, 0 = lstat, 1 = stat).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception> {
     read_link_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
@@ -1040,8 +1022,8 @@ pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term
 /// `TimeOpt`.
 ///
 /// Same stat-first + badarg ordering as `read_file_info_with_time_opt`.
-/// OTP reference: `prim_file.erl:652-664` `read_link_info/1,2` ->
-/// `read_info_1(Name, 0, ...)` (0 = lstat, 1 = stat).
+/// OTP reference: `prim_file:read_link_info/1,2`
+/// (`read_info_1(Name, 0, ...)`, 0 = lstat, 1 = stat).
 fn read_link_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Term, Exception> {
     let Ok(path) = extract_path(filename) else {
         return Ok(error_named_reason("badarg"));
@@ -1074,7 +1056,7 @@ fn read_link_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Te
 /// wraps a `std::fs::File`; DREAM intercepts `prim_file:write/2` and
 /// `prim_file:close/1` to operate on it.
 ///
-/// OTP reference: `prim_file.erl:open/2` -> `open_nif/2` + `make_fd/2`.
+/// OTP reference: `prim_file:open/2` (`open_nif/2` + `make_fd/2`).
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2, cost = 10)]
 pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&name) else {
@@ -1092,7 +1074,7 @@ pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> 
 /// Write `IOData` (iolist or binary) to the open file handle `Fd`. `Fd` must
 /// be a `#file_descriptor{module=prim_file}` returned by `prim_file:open/2`.
 ///
-/// OTP reference: `prim_file.erl:write/2` -> `write_nif/2`.
+/// OTP reference: `prim_file:write/2`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "write", arity = 2, cost = 10)]
 pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<Term, Exception> {
     handles::write(&fd, &data)
@@ -1106,7 +1088,7 @@ pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// Close the open file handle `Fd`. Idempotent.
 ///
-/// OTP reference: `prim_file.erl:close/1` -> `close_nif/1`.
+/// OTP reference: `prim_file:close/1`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "close", arity = 1, cost = 5)]
 pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
     handles::close(&fd)
@@ -1119,7 +1101,6 @@ pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
 /// Shim for `prim_file:read/2`.
 ///
 /// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:162`.
 pub fn bif_prim_file_read_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1137,7 +1118,6 @@ pub fn bif_prim_file_read_2_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:position/2`.
 ///
 /// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:306`.
 pub fn bif_prim_file_position_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1155,7 +1135,6 @@ pub fn bif_prim_file_position_2_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:truncate/1`.
 ///
 /// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:265`.
 pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1176,11 +1155,10 @@ pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> NativeOutcome {
 ///     {ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
 ///
 /// Indexed positioned read used by `dets_utils:ipread/3` on every slot
-/// lookup / member / foldl / traverse operation.  Reads an 8-byte index
+/// lookup / member / foldl / traverse operation. Reads an 8-byte index
 /// block at `Offset` then reads the data block it points to.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:461` wraps
-/// `prim_file_nif.c:ipread_s32bu_p32bu_nif`.
+/// OTP reference: `prim_file:ipread_s32bu_p32bu/3`.
 pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1198,7 +1176,6 @@ pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pread/3`.
 ///
 /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:336`.
 pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1216,7 +1193,6 @@ pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pread/2`.
 ///
 /// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:344`.
 pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1234,7 +1210,6 @@ pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pwrite/3`.
 ///
 /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:370`.
 pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1252,7 +1227,6 @@ pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:pwrite/2`.
 ///
 /// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:393`.
 pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1270,7 +1244,6 @@ pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:sync/1`.
 ///
 /// `prim_file:sync(Fd) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
 pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1288,7 +1261,6 @@ pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:datasync/1`.
 ///
 /// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
 pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1306,7 +1278,6 @@ pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:advise/4`.
 ///
 /// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:274`.
 pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 4 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1324,7 +1295,6 @@ pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> NativeOutcome {
 /// Shim for `prim_file:allocate/3`.
 ///
 /// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
-/// OTP reference: `erts/preloaded/src/prim_file.erl:282`.
 pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1344,8 +1314,6 @@ pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> NativeOutcome {
 /// `prim_file:read_line(Fd) -> eof | {ok, Binary} | {error, Reason}`.
 /// Reads bytes from the open handle up to and including the next `\n` (or EOF).
 /// CRLF (`\r\n`) is normalised to `\n`.
-///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:206`.
 pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1364,8 +1332,6 @@ pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> NativeOutcome {
 ///
 /// `prim_file:read_handle_info(Fd) -> {ok, #file_info{}} | {error, Posix}`.
 /// fstat on the open handle, returning a `#file_info{}` with local times.
-///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:667`.
 pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1384,8 +1350,6 @@ pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> NativeOutcome {
 ///
 /// `prim_file:read_handle_info(Fd, Opts) -> {ok, #file_info{}} | {error, Posix}`.
 /// fstat on the open handle with `{time, posix | local | universal}` option.
-///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:669`.
 pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1405,16 +1369,10 @@ pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
 /// Returns the Windows 8.3 short name (alternative filename) for `Path`.
 /// On Linux and all non-Windows platforms the underlying NIF (`altname_nif/1`)
 /// is not implemented and the kernel has no concept of 8.3 names; the correct
-/// OTP-faithful return is `{error, enotsup}`.
+/// OTP return is `{error, enotsup}` for any path.
 ///
-/// OTP 29.0.1 probe:
-///   `prim_file:altname("/etc/hostname") -> {error, enotsup}`
-///   `prim_file:altname("/no/such/path") -> {error, enotsup}`
-///
-/// Reference: `erts/preloaded/src/prim_file.erl:842` `altname/1` ->
-///   `altname_nif/1` -- on Linux the NIF is not compiled in and the
-///   `erts/emulator/nifs/unix/unix_prim_file.c` does not implement
-///   `efile_altname`; the NIF returns `ENOTSUP`.
+/// OTP reference: `prim_file:altname/1`. On a non-Windows target the NIF is
+/// not compiled in, so it returns `ENOTSUP`.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "altname", arity = 1, cost = 1)]
 pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
     Ok(error_named_reason("enotsup"))
@@ -1440,9 +1398,7 @@ pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
 /// back to a read/write loop on `ENOSYS` / `EXDEV`. On non-Linux: read/write
 /// loop with 128 KB chunks.
 ///
-/// OTP references:
-/// - `erts/preloaded/src/prim_file.erl:124` `copy/3`.
-/// - `lib/kernel/src/file.erl:2141` `copy_opened_int/4`.
+/// OTP references: `prim_file:copy/3` and `file:copy_opened_int/4`.
 pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
         return NativeOutcome::Except(Exception::badarg_no_interner());
@@ -1465,13 +1421,12 @@ pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {
 /// `rustix::fs::sendfile`; falls back to a chunked `pread` + `write` loop on
 /// other platforms. Returns `{ok, BytesSent}` or `{error, Reason}`.
 ///
-/// The supported OTP clause (`prim_file.erl:420`) requires `[], []` for
+/// The supported OTP clause of `prim_file:sendfile/8` requires `[], []` for
 /// `Headers` and `Trailers`; any other value returns `{error, enotsup}`.
-/// `Bytes = 0` means "send from Offset to EOF" (OTP `sendfile_1/4:767`).
+/// `Bytes = 0` means "send from Offset to EOF" (OTP's `sendfile_1/4` maps 0
+/// to a whole-file sentinel).
 ///
-/// OTP references:
-/// - `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
-/// - `erts/preloaded/src/prim_inet.erl:735` `sendfile/4`.
+/// OTP references: `prim_file:sendfile/8` and `prim_inet:sendfile/4`.
 ///
 /// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<NativeOutcome, Exception>`).
 /// `dispatch.rs` registers this directly in `BIF_REGISTRY`.

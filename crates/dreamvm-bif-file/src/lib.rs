@@ -1,57 +1,74 @@
-//! Native `prim_file` operations for DREAM.
+//! Register DREAM's native `prim_file` operations and translate between DREAM
+//! terms and the typed filesystem results erly produces.
 //!
-//! ## What this crate is
+//! ## Quick start
 //!
-//! This crate registers DREAM's `prim_file` BIFs and translates between DREAM
-//! terms and the typed filesystem results provided by `erly-file-host-core`.
-//! Erly owns the host operations and POSIX error mapping. This crate owns BIF
-//! registration, argument decoding, OTP reply envelopes, filename policy, and
-//! raw file-descriptor resources.
+//! The BIF registry is a static slice the canonical BIF-table builder merges
+//! during VM startup:
 //!
-//! ## Surface
+//! ```no_run
+//! use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
 //!
-//! [`BIF_REGISTRY`] carries the stateless entries. Process-aware entries such
-//! as `prim_file:list_dir/1` register through the shared Env-BIF inventory. The
-//! combined surface includes:
+//! // Merged into the VM-local BIF table at boot; reached from Erlang as
+//! // `file:read_file/1`, `prim_file:open/2`, and friends.
+//! for entry in BIF_REGISTRY {
+//!     let _ = (entry.module, entry.function, entry.arity);
+//! }
+//! ```
 //!
-//! - Read side: `prim_file:read_file/1`, `read_file_info/{1,2}`,
-//!   `read_link_info/{1,2}`, `read_link/1`, `read_link_all/1`,
-//!   `list_dir/1`, `list_dir_all/1`, `get_cwd/0`, `set_cwd/1`,
-//!   `erl_prim_loader:read_file/1`, `file:native_name_encoding/0`.
-//! - Write side: `write_file/{2,3}`, `open/2`, `write/2`, `close/1`,
-//!   `write_file_info/{2,3}`, `delete/1`, `rename/2`, `make_dir/1`,
-//!   `del_dir/1`, `make_link/2`, `make_symlink/2`.
-//! - Positioned and bulk I/O: `read/2`, `position/2`, `truncate/1`,
-//!   `pread/{2,3}`, `pwrite/{2,3}`, `ipread_s32bu_p32bu/3`, `sync/1`,
-//!   `datasync/1`, `advise/4`, `allocate/3`, `copy/3`, and `sendfile/8`.
+//! ## Background: the OTP file stack
 //!
-//! `dreamvm-host-runtime` owns the registered `file_server_2` host and its
-//! per-open device processes. `dreamvm-interp` owns selected `file:*` fast paths
-//! and the embedded-archive bridge. Keeping those concerns out of this crate
-//! preserves its process-table-free layer boundary.
+//! `prim_file` is OTP's lowest file surface. Each operation maps to a host
+//! file descriptor (`open`, `read`, `write`, `stat`, `sendfile`, and so on).
+//! The higher-level `file` module wraps `prim_file` with a process-based
+//! device model: `file:open/2` spawns a process that holds the raw handle and
+//! speaks the I/O protocol, and `file:read/2` / `file:write/2` are messages to
+//! that process. DREAM mirrors that boundary: raw operations live here as BIFs,
+//! and the process device model lives in `dreamvm-host-runtime`. A registered
+//! `file_server_2` name owns the non-raw handles and one device process per
+//! open file.
+//!
+//! ## Main entry points
+//!
+//! - [`BIF_REGISTRY`] / [`BifEntry`]: the static `prim_file`, `erl_prim_loader`,
+//!   and `file` BIF registrations the daemon merges into its BIF table.
+//! - [`set_native_name_encoding`] / [`set_filename_warning_mode`]: install the
+//!   boot-resolved `+fn{l,u,a}{w,i,e}` filename policy a VM reports through
+//!   `file:native_name_encoding/0`.
+//! - [`virtual_read_file_info`] / [`VirtualFileInfo`]: render `#file_info{}`
+//!   metadata for a path owned by an immutable embedded application archive.
+//! - [`write_prim_file_fd`] / [`open_prim_file_fd_for_write`]: write directly to
+//!   a prim_file fd tuple, used by `io:format/3` and cross-crate tests.
+//! - [`list_dir_detached`]: process-free `prim_file:list_dir/1` adapter for
+//!   direct filesystem tests.
+//!
+//! ## Related crates
+//!
+//! - `dreamvm-host-runtime` installs the `file_server_2` host and the per-open
+//!   file device processes for non-raw `file:open/2` and the I/O protocol.
+//! - `dreamvm-interp` provides selected `file:*` fast paths and the bridge from
+//!   embedded application archives to the ordinary file API.
+//! - `erly-file-host-core` and `erly-file` own the host filesystem operations
+//!   and the typed `FileInfo` / `PosixError` results this crate wraps.
+//! - `dreamvm-bif-erlang` is the sibling BIF family for the `erlang:` and
+//!   related runtime modules.
+//! - `dreamvm-native` is the facade most application code should depend on.
 //!
 //! ## Runtime stance
 //!
-//! Short path calls and frequent handle operations run synchronously using
-//! `std::fs` and `rustix`; they never call `Handle::block_on` on a scheduler
-//! thread. Operations that may block for a long time, including `pread`,
-//! `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and `sendfile`,
-//! use the dirty-I/O trap path. Tokio-backed drives use Tokio's blocking pool;
-//! drives without Tokio share a bounded set of standard workers. The scheduler
-//! parks the calling BEAM process and continues running other work. If every
-//! fallback worker and queue slot is occupied, admission raises
-//! `error:system_limit` instead of creating another host thread.
+//! Short path operations and frequent raw-handle operations (`read`,
+//! `position`, `truncate`, stat, whole-file read and write) run synchronously
+//! on the scheduler thread and never park. Operations that may hold a thread
+//! for a long time (`pread`, `pwrite`, `sync`, `datasync`, `advise`,
+//! `allocate`, `copy`, and `sendfile`) trap to DREAM's dirty-I/O path: the
+//! calling BEAM process parks, the work runs on a blocking pool, and the
+//! scheduler keeps running other work. Tokio-backed drives use Tokio's blocking
+//! pool; drives without Tokio share a bounded set of standard workers, and
+//! saturation raises `error:system_limit` instead of spawning unbounded host
+//! threads.
 //!
-//! ## Layer
-//!
-//! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `dreamvm-term` (4), `dreamvm-error` (5), `dreamvm-bif-traits` (5),
-//! `dreamvm-bif-macro` (build-time proc-macro), `dreamvm-atom-table` (5),
-//! `dreamvm-resources` (the async-BIF trap substrate), `dreamvm-bif-inet`
-//! (same-layer, for `sendfile/8`'s socket-fd extraction), plus
-//! `erly-file-host-core` / `erly-file` / `erly-symbols` (external erly tiers).
-//! Longer file operations trap and run off the scheduler slot. This crate has
-//! no process-table dependency.
+//! This crate owns no process-table state. It maps terms to typed filesystem
+//! results and back.
 
 #![forbid(unsafe_code)]
 
@@ -81,15 +98,13 @@ pub use reply::{VirtualFileInfo, VirtualFileType};
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.
 ///
-/// After the narrow-Term flip (ADR 0013) an `i64` outside the `i61` immediate
-/// range is stored as a boxed `BigInt` (viewed as [`dreamvm_term::ReprView::BigInt`]),
-/// not [`dreamvm_term::ReprView::Int`]; the small/big boundary is non-observable.
+/// An `i64` outside the immediate small-int range is stored as a boxed
+/// `BigInt` (viewed as [`dreamvm_term::ReprView::BigInt`]), not
+/// [`dreamvm_term::ReprView::Int`]; the small/big boundary is non-observable.
 /// `prim_file:position/2` and the positioned-I/O offsets are plain integers in
-/// OTP -- probed on OTP 29.0.1, `file:position(Fd, 1 bsl 61)` returns
-/// `{ok, 2305843009213693952}`, not `badarg`. Matching only `ReprView::Int`
-/// therefore wrongly rejected a large offset. A bignum outside i64 range yields
-/// `None` (caller raises `badarg` / maps to the same out-of-range posix error
-/// the syscall would surface).
+/// OTP, so a large offset must remain valid. A bignum outside i64 range yields
+/// `None` (the caller raises `badarg` or maps to the same out-of-range posix
+/// error the syscall would surface).
 pub(crate) fn signed_offset_arg(t: &dreamvm_term::Term) -> Option<i64> {
     match t.view() {
         dreamvm_term::ReprView::Int(n) => Some(n),
@@ -100,7 +115,7 @@ pub(crate) fn signed_offset_arg(t: &dreamvm_term::Term) -> Option<i64> {
 
 /// Extract a non-negative file offset (u64), accepting small-int and i64-fitting
 /// bignum. Returns `None` for a negative value, a non-integer, or a bignum
-/// outside i64 range. See [`signed_offset_arg`] for the ADR-0013 rationale.
+/// outside i64 range. See [`signed_offset_arg`] for the rationale.
 pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
     match signed_offset_arg(t) {
         Some(n) if n >= 0 => Some(n as u64),
@@ -118,8 +133,7 @@ pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
 /// Returns `ok` on success, `{error, Posix}` on I/O failure, or
 /// `error:badarg` if `fd_term` is not a valid prim_file fd tuple.
 ///
-/// OTP source: `erts/preloaded/src/prim_file.erl::write/2` (NIF stub);
-/// `erts/emulator/nifs/common/prim_file_nif.c::write_nif`.
+/// OTP reference: `prim_file:write/2`.
 pub fn write_prim_file_fd(
     fd_term: &dreamvm_term::Term,
     bytes: &[u8],
@@ -132,14 +146,14 @@ pub fn write_prim_file_fd(
 /// `{file_descriptor, prim_file, <Resource>}` fd term (unwrapped from the
 /// `{ok, Fd}` envelope).
 ///
-/// Exposed for use in cross-crate tests (e.g. `dreamvm-bif-erlang` testing
-/// the `io:format` -> prim_file fd write path without duplicating the
+/// Exposed for use in cross-crate tests (for example `dreamvm-bif-erlang`
+/// testing the `io:format` to prim_file fd write path without duplicating the
 /// open/resource logic).
 ///
 /// Returns `Err(badarg)` on path-encoding failure; propagates I/O errors
 /// as `{error, Posix}` terms (following the same convention as the BIF).
 ///
-/// OTP source: `erts/preloaded/src/prim_file.erl::open/2` (NIF stub).
+/// OTP reference: `prim_file:open/2`.
 pub fn open_prim_file_fd_for_write(
     path: &std::path::Path,
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {

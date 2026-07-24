@@ -14,9 +14,8 @@
 //! ```erlang
 //! <<Line:CRIndex/binary, "\r\n">> -> {ok, <<Line/binary, "\n">>};
 //! ```
-//! (`erts/preloaded/src/prim_file.erl:239-241`).
 //!
-//! OTP 29.0.1 probed shapes:
+//! Returned shapes:
 //! - `{ok, <<"hello\n">>}` for a line with trailing LF.
 //! - `{ok, <<"hello">>}` for end-of-file before a newline.
 //! - `eof` when already at end of file.
@@ -24,12 +23,11 @@
 //! ## `prim_file:read_handle_info/1,2`
 //!
 //! Call `fstat(2)` on the open file handle and render the result as a
-//! `{ok, #file_info{}}` tuple -- identical shape to `read_file_info/1,2` but
+//! `{ok, #file_info{}}` tuple, identical shape to `read_file_info/1,2` but
 //! operating on an already-open fd rather than a path.
 //!
-//! OTP reference: `prim_file.erl:667` `read_handle_info/1,2` ->
-//! `read_handle_info_nif/1` (`prim_file_nif.c:1040` `read_handle_info_nif_impl`
-//! which calls `efile_read_handle_info` -> `fstat(2)`).
+//! OTP reference: `prim_file:read_handle_info/1,2` (`read_handle_info_nif/1`,
+//! which calls `efileReadHandleInfo` and `fstat(2)`).
 //!
 //! The `{time, posix | local | universal}` option is honoured through the same
 //! `TimeOpt` machinery as `read_file_info/2`.  An unrecognised `{time, _}` atom
@@ -39,12 +37,12 @@
 //! ## Approach for `read_handle_info`
 //!
 //! Rust's `std::fs::File::metadata()` calls `fstat(2)` on the open file
-//! descriptor -- the same syscall the OTP NIF uses.  DREAM uses this to obtain
+//! descriptor, the same syscall the OTP NIF uses.  DREAM uses this to obtain
 //! the `std::fs::Metadata` for the handle, then re-uses the `fs_ops::read_file_info`
 //! path by resolving the open fd via `/proc/self/fd/{N}` (a Linux procfs symlink
 //! that `stat(2)` follows to the underlying file).  This gives access to the
-//! same time-rendering path in `erly_file_host_core::fs_ops` -- including the
-//! `localtime_r` / `gmtime_r` calendar conversion -- without duplicating or
+//! same time-rendering path in `erly_file_host_core::fs_ops`, including the
+//! `localtime_r` / `gmtime_r` calendar conversion, without duplicating or
 //! bypassing erly's private `metadata_to_file_info` helper.
 //!
 //! On the invariant that the `#[forbid(unsafe_code)]` crate attribute is
@@ -72,7 +70,7 @@ use crate::reply::{error_named_reason, ok_binary, ok_file_info};
 /// Read bytes from the current file position to the next `\n` (inclusive) or
 /// to EOF, whichever comes first.  CRLF (`\r\n`) is normalised to `\n`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:206` `read_line/1`.
+/// OTP reference: `prim_file:read_line/1`.
 pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let handle = extract_handle(fd_term)?;
 
@@ -154,7 +152,7 @@ fn blocking_read_line(file: std::fs::File) -> Term {
 ///
 /// fstat on the open file handle, defaulting to `{time, local}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:667` `read_handle_info/1`.
+/// OTP reference: `prim_file:read_handle_info/1`.
 pub(crate) fn read_handle_info_1(fd_term: &Term) -> Result<Term, Exception> {
     read_handle_info_with_time_opt(fd_term, TimeOpt::Known(FileTimeFormat::Local))
 }
@@ -167,7 +165,7 @@ pub(crate) fn read_handle_info_1(fd_term: &Term) -> Result<Term, Exception> {
 ///
 /// fstat on the open handle with optional `{time, posix | local | universal}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:669` `read_handle_info/2`.
+/// OTP reference: `prim_file:read_handle_info/2`.
 pub(crate) fn read_handle_info_2(fd_term: &Term, opts: &Term) -> Result<Term, Exception> {
     read_handle_info_with_time_opt(fd_term, crate::ops::time_opt_from_opts(opts)?)
 }
@@ -176,7 +174,7 @@ pub(crate) fn read_handle_info_2(fd_term: &Term, opts: &Term) -> Result<Term, Ex
 ///
 /// Uses `/proc/self/fd/{N}` to route through `erly_file_host_core::fs_ops::read_file_info`,
 /// which provides the `localtime_r` / `gmtime_r` calendar rendering and the
-/// `clamp_to_otp_filetime` bound that OTP's `prim_file_nif.c` applies.
+/// `clamp_to_otp_filetime` bound OTP's `read_handle_info_nif` applies.
 ///
 /// OTP stat-first + badarg ordering:
 /// - Stat (fstat) runs first.

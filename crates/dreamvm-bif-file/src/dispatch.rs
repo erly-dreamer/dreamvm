@@ -1,14 +1,13 @@
 //! The static BIF registry consumed by `dreamvm::build_bif_table`.
 //!
 //! Same registration shape as `dreamvm-bif-crypto` / `dreamvm-bif-lists` for
-//! stateless entries:
-//! the `#[bif]` macro (ADR 0003) generates `{orig_name}_shim` for each BIF
-//! body in `ops`; the registry exposes a `BifEntry` slice the canonical
+//! stateless entries: the `#[bif]` macro generates `{orig_name}_shim` for each
+//! BIF body in `ops`; the registry exposes a `BifEntry` slice the canonical
 //! builder merges in. `prim_file:list_dir/1` is process-aware so it can send
 //! OTP's filename warning; its macro-generated Env registration lives in the
 //! shared process-BIF inventory instead.
 
-/// Local BIF function pointer alias. Re-exported from `dreamvm_error` -- the
+/// Local BIF function pointer alias. Re-exported from `dreamvm_error`; the
 /// canonical builder in `dreamvm` casts entries to that pointer at merge
 /// time, so the alias is structurally identical.
 pub use dreamvm_error::BifFn;
@@ -40,8 +39,8 @@ use crate::sendfile::bif_prim_file_internal_get_nif_resource_1_shim;
 // ---------------------------------------------------------------------------
 
 /// A single BIF registration entry (same shape as
-/// `dreamvm-bif-crypto::BifEntry` -- the canonical builder consumes the
-/// fields by name).
+/// `dreamvm-bif-crypto::BifEntry`; the canonical builder consumes the fields
+/// by name).
 pub struct BifEntry {
     /// The Erlang module (`"prim_file"` or `"erl_prim_loader"`).
     pub module: &'static str,

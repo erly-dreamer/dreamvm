@@ -1,11 +1,9 @@
 //! The runtime filename-encoding override behind `file:native_name_encoding/0`.
 //!
-//! OTP resolves the filename encoding once at boot in
-//! `erts_init_sys_common_misc` (`erts/emulator/sys/common/erl_sys_common_misc.c`)
+//! OTP resolves the filename encoding once at boot in `erts_init_sys_common_misc`
 //! from the user's `+fn{l,u,a}` request, falling back to a locale probe when no
 //! request is made. `file:native_name_encoding/0` then reports the resolved
-//! value (`latin1 | utf8`) -- see `file_native_name_encoding_0` in
-//! `erts/emulator/beam/erl_unicode.c`.
+//! value (`latin1 | utf8`) via `file_native_name_encoding_0`.
 //!
 //! Each VM owns the resolved policy in `VmSettings`. When the operator gives no
 //! `+fn*` flag the override stays unset and the BIF falls back to the same
@@ -21,12 +19,12 @@ pub use dreamvm_resources::vm_settings::NativeNameEncoding;
 /// The `+fn{u,a}{w,i,e}` warning mode: how a filename that cannot be decoded
 /// under the active encoding is surfaced by `file:list_dir/1`.
 ///
-/// OTP bakes the request into an ERTS static at boot (`erl_init.c`
-/// `warning_type`); `prim_file:list_dir_convert/3` (`prim_file.erl`) then reads
-/// it via the `decode_path` result: `warning` / `ignore` skip the entry (the
-/// former with an optional `error_logger` warning), while `error` fails the
-/// whole call with `{error, {no_translation, RawName}}`. `+fnl` carries no
-/// warning mode (latin-1 decodes every byte, so the channel never fires).
+/// OTP bakes the request into an ERTS static at boot (`warning_type`); the
+/// `prim_file:list_dir_convert/3` path then reads it via the `decode_path`
+/// result: `warning` / `ignore` skip the entry (the former with an optional
+/// `error_logger` warning), while `error` fails the whole call with
+/// `{error, {no_translation, RawName}}`. `+fnl` carries no warning mode (latin-1
+/// decodes every byte, so the channel never fires).
 pub use dreamvm_resources::vm_settings::FilenameWarningMode;
 
 /// Install the boot-resolved filename encoding (the `+fnl`/`+fnu` request, or
@@ -45,9 +43,9 @@ pub fn set_native_name_encoding(encoding: Option<NativeNameEncoding>) {
 /// The encoding `file:native_name_encoding/0` should report.
 ///
 /// Honours a boot-installed override; otherwise falls back to the locale probe
-/// (the OTP auto/default path). Reading the override on every call -- rather
-/// than caching at first call -- means a boot-time `set` wins regardless of
-/// whether a BIF happened to fire during early boot.
+/// (the OTP auto/default path). Reading the override on every call, rather than
+/// caching at first call, means a boot-time `set` wins regardless of whether a
+/// BIF happened to fire during early boot.
 pub(crate) fn resolve_native_name_encoding() -> NativeNameEncoding {
     match dreamvm_resources::vm_settings::with_current_or_fallback(|s| s.native_name_encoding()) {
         Some(encoding) => encoding,
@@ -85,9 +83,9 @@ pub(crate) fn resolve_filename_warning_mode() -> FilenameWarningMode {
 ///
 /// Checks `LC_ALL`, `LC_CTYPE`, and `LANG` in order (first non-empty wins).
 /// Returns `true` if the value contains the substring `UTF-8` (case-sensitive,
-/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch in `erl_sys_common_misc.c`).
-/// Returns `true` by default when no relevant variable is set (modern Linux
-/// and macOS systems are UTF-8 unless explicitly configured otherwise).
+/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch). Returns `true` by default
+/// when no relevant variable is set (modern Linux and macOS systems are UTF-8
+/// unless explicitly configured otherwise).
 fn detect_utf8_filename_encoding() -> bool {
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Ok(val) = std::env::var(var)

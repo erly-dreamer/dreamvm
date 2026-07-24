@@ -1,4 +1,4 @@
-//! `prim_file:copy/3` -- fd-to-fd file copy.
+//! `prim_file:copy/3`: fd-to-fd file copy.
 //!
 //! ## OTP contract
 //!
@@ -7,29 +7,26 @@
 //! non-negative integer or the atom `infinity` (copy to EOF). Returns
 //! `{ok, BytesCopied}` or `{error, Reason}`.
 //!
-//! OTP reference:
-//! - `erts/preloaded/src/prim_file.erl:124` `copy/3`: guards that both args
-//!   are `#file_descriptor{module=prim_file}`, then delegates to
-//!   `file:copy_opened/3`.
-//! - `lib/kernel/src/file.erl:2141` `copy_opened_int/4`: the read/write loop
-//!   (64 KB chunks, recurses until `Length` bytes copied or EOF).
+//! OTP reference: `prim_file:copy/3` guards that both args are
+//! `#file_descriptor{module=prim_file}`, then delegates to
+//! `file:copy_opened/3`, whose `copy_opened_int/4` is a read/write loop
+//! (64 KB chunks, recurses until `Length` bytes copied or EOF).
 //!
 //! ## Linux optimisation
 //!
 //! On Linux 4.5+, `copy_file_range(2)` copies data between two file
 //! descriptors entirely in the kernel when both are regular files on the same
-//! filesystem -- no userspace buffer round-trip. DREAM tries this first; if
+//! filesystem, with no userspace buffer round-trip. DREAM tries this first; if
 //! the kernel returns `ENOSYS` (too old) or `EXDEV` (different filesystems /
 //! unsupported fd type), it falls back to the portable read/write loop.
 //!
-//! OTP's comment in `prim_file.erl:129` ("XXX Should be moved down to the
-//! driver for optimization") acknowledges that the C BEAM does NOT use
+//! OTP's prim_file source comments that the C BEAM does NOT use
 //! `copy_file_range`; DREAM's Linux path is an additive optimisation.
 //!
 //! ## Non-Linux / fallback
 //!
-//! Portable read/write loop with 128 KB chunks (2x OTP's 64 KB from
-//! `file.erl:2142`) using `rustix::io::{read, write}`.
+//! Portable read/write loop with 128 KB chunks (2x OTP's 64 KB) using
+//! `rustix::io::{read, write}`.
 //!
 //! ## Worker dispatch
 //!
@@ -51,7 +48,7 @@ use erly_symbols::Atom;
 
 /// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:124`.
+/// OTP reference: `prim_file:copy/3`.
 pub(crate) fn copy(
     src_term: &Term,
     dst_term: &Term,
@@ -165,9 +162,9 @@ enum CopyFileRangeOutcome {
 /// This matches OTP's `file:copy_opened_int/4` which calls `read/2` + `write/2`
 /// on the live file handles (consuming the current seek position in each).
 ///
-/// OTP note: `prim_file.erl:129` comments "XXX Should be moved down to the
-/// driver for optimization" -- C BEAM does NOT use `copy_file_range`; this
-/// is a DREAM-only optimisation, additive to BEAM semantics.
+/// OTP note: prim_file comments that the C BEAM does NOT use
+/// `copy_file_range`; this is a DREAM-only optimisation, additive to BEAM
+/// semantics.
 #[cfg(target_os = "linux")]
 fn transfer_copy_file_range(
     src: &File,
@@ -220,14 +217,14 @@ fn transfer_copy_file_range(
 
 /// Portable read/write loop using `rustix::io::{read, write}`.
 ///
-/// Uses the current seek position of each fd, advancing them as data flows --
-/// identical semantics to OTP's `file:copy_opened_int/4` (`file.erl:2141`)
-/// which calls `file:read/2` + `file:write/2` on the live handles.
+/// Uses the current seek position of each fd, advancing them as data flows,
+/// identical semantics to OTP's `file:copy_opened_int/4` which calls
+/// `file:read/2` + `file:write/2` on the live handles.
 ///
-/// Chunk size: 128 KB -- 2x OTP's 64 KB (`file.erl:2142`), matching the
-/// chunk size used in `sendfile.rs` for consistency.
+/// Chunk size: 128 KB, 2x OTP's 64 KB, matching the chunk size used in
+/// `sendfile.rs` for consistency.
 ///
-/// OTP reference: `lib/kernel/src/file.erl:2141` `copy_opened_int/4`.
+/// OTP reference: `file:copy_opened_int/4`.
 fn transfer_readwrite(src: &File, dst: &File, limit: u64) -> Result<u64, PosixError> {
     use rustix::io::{read, write};
     use std::os::unix::io::AsFd;

@@ -4,28 +4,24 @@
 //!
 //! - `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
 //!   Declares the expected access pattern for a region of an open file via
-//!   `posix_fadvise(2)`. OTP reference: `erts/preloaded/src/prim_file.erl:274`
-//!   `advise/4` -> `advise_nif/4` -> `efile_advise`
-//!   (`erts/emulator/nifs/unix/unix_prim_file.c:570`).
+//!   `posix_fadvise(2)`. OTP reference: `prim_file:advise/4` (`advise_nif/4`
+//!   to `efile_advise`).
 //!
 //! - `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
 //!   Preallocates disk space for a region of an open file. On Linux OTP uses
 //!   `fallocate(fd, 0, Offset, Length)` (mode 0 = plain allocation) and falls
-//!   back to `posix_fallocate`. OTP reference: `prim_file.erl:282` `allocate/3`
-//!   -> `allocate_nif/3` -> `efile_allocate`
-//!   (`erts/emulator/nifs/unix/unix_prim_file.c:600`).
+//!   back to `posix_fallocate`. OTP reference: `prim_file:allocate/3`
+//!   (`allocate_nif/3` to `efile_allocate`).
 //!
-//! ## Error shape (faithful to the OTP NIF)
+//! ## Error shape
 //!
 //! The Erlang wrappers wrap the NIF in `try ... catch error:badarg ->
 //! {error, badarg} end`. That `badarg` only fires when `get_fd_data/1` or the
-//! NIF's `enif_is_number` argument check raises -- i.e. a malformed fd or a
-//! non-numeric `Offset`/`Length`. Inside the NIF:
+//! NIF's `enif_is_number` argument check raises (a malformed fd or a
+//! non-numeric `Offset`/`Length`). Inside the NIF:
 //!
-//! - A **negative** `Offset`/`Length` returns `{error, einval}` (not badarg) --
-//!   `prim_file_nif.c:843` / `:867` `posix_error_to_tuple(EINVAL)`.
-//! - An **unrecognised** `Advise` atom returns `{error, einval}` (not badarg) --
-//!   "The tests check for EINVAL instead of badarg. Sigh." (`prim_file_nif.c:881`).
+//! - A **negative** `Offset`/`Length` returns `{error, einval}` (not badarg).
+//! - An **unrecognised** `Advise` atom returns `{error, einval}` (not badarg).
 //! - A **closed** descriptor returns `{error, einval}` (the NIF's CLOSED state
 //!   arm), matching the `sync`/`datasync`/`write` shims here.
 //!
@@ -56,8 +52,7 @@ use crate::signed_offset_arg;
 
 /// The resolved `Advise` argument -> `rustix` advice value.
 ///
-/// Mirrors the OTP atom set in `advise_nif_impl`
-/// (`erts/emulator/nifs/common/prim_file_nif.c:869-882`).
+/// Mirrors the OTP atom set in `advise_nif_impl`.
 enum Advise {
     /// A recognised advise atom mapped to its `posix_fadvise` advice.
     Known(rustix::fs::Advice),
@@ -68,8 +63,8 @@ enum Advise {
 
 /// Map an OTP advise atom to the `rustix::fs::Advice` for `posix_fadvise`.
 ///
-/// OTP source: `prim_file_nif.c:869-882` (atom -> `EFILE_ADVISE_*`) and
-/// `unix_prim_file.c:575-582` (`EFILE_ADVISE_*` -> `POSIX_FADV_*`).
+/// OTP source: the atom-to-`EFILE_ADVISE_*` map in `advise_nif_impl`, then
+/// `EFILE_ADVISE_*` to `POSIX_FADV_*` in `efile_advise`.
 fn parse_advise(advise: &Term) -> Advise {
     use dreamvm_term::ReprView;
     use rustix::fs::Advice;
@@ -93,7 +88,7 @@ fn parse_advise(advise: &Term) -> Advise {
 
 /// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:274`.
+/// OTP reference: `prim_file:advise/4`.
 pub(crate) fn advise(
     fd_term: &Term,
     offset_term: &Term,
@@ -135,10 +130,10 @@ pub(crate) fn advise(
 /// Blocking `posix_fadvise(2)` via `rustix::fs::fadvise`.
 ///
 /// `rustix` takes `len` as `Option<NonZeroU64>` where `None` means "to the end
-/// of the file" -- exactly the POSIX `len == 0` semantics OTP relies on (it
+/// of the file", exactly the POSIX `len == 0` semantics OTP relies on (it
 /// passes `length` straight to `posix_fadvise`, and `posix_fadvise(fd, off, 0,
 /// advice)` advises from `off` to EOF). So `NonZeroU64::new(length)` is the
-/// faithful translation: `0 -> None`, positive `-> Some`.
+/// the matching translation: `0 -> None`, positive `-> Some`.
 fn blocking_fadvise(file: &File, offset: u64, length: u64, advice: rustix::fs::Advice) -> Term {
     use std::os::unix::io::AsFd;
     let len = std::num::NonZeroU64::new(length);
@@ -154,7 +149,7 @@ fn blocking_fadvise(file: &File, offset: u64, length: u64, advice: rustix::fs::A
 
 /// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
 ///
-/// OTP reference: `erts/preloaded/src/prim_file.erl:282`.
+/// OTP reference: `prim_file:allocate/3`.
 pub(crate) fn allocate(
     fd_term: &Term,
     offset_term: &Term,
@@ -185,10 +180,10 @@ pub(crate) fn allocate(
 
 /// Blocking `fallocate(fd, 0, Offset, Length)` via `rustix::fs::fallocate`.
 ///
-/// OTP uses `fallocate(u->fd, 0, offset, length)` on Linux
-/// (`unix_prim_file.c:611`); the empty `FallocateFlags` set is mode 0 -- plain
-/// preallocation, no `KEEP_SIZE` / `PUNCH_HOLE`. This grows the file to
-/// `Offset + Length` if needed, exactly as OTP's `file:allocate/3` does.
+/// OTP uses `fallocate(u->fd, 0, offset, length)` on Linux; the empty
+/// `FallocateFlags` set is mode 0 (plain preallocation, no `KEEP_SIZE` /
+/// `PUNCH_HOLE`). This grows the file to `Offset + Length` if needed, exactly
+/// as OTP's `file:allocate/3` does.
 fn blocking_fallocate(file: &File, offset: u64, length: u64) -> Term {
     use rustix::fs::FallocateFlags;
     use std::os::unix::io::AsFd;
@@ -242,8 +237,8 @@ fn error_term(reason: Atom) -> Term {
 
 /// The `{error, badarg}` VALUE returned by `prim_file:advise/4` / `allocate/3`
 /// on a non-integer offset/length. OTP's wrappers catch the NIF's badarg and
-/// return it as a value (`prim_file.erl:274-289`); raising would crash the
-/// calling `file_io_server` before it delivers the reply.
+/// return it as a value; raising would crash the calling `file_io_server`
+/// before it delivers the reply.
 fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }

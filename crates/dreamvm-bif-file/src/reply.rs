@@ -28,7 +28,7 @@ use num_bigint::BigInt;
 
 /// One-time atom cache for the small set of literals these BIFs emit. Each
 /// `OnceLock` is initialized on first use; subsequent calls clone the cached
-/// `Atom` value (a cheap canonical-identity copy per ADR 0004).
+/// `Atom` value (a cheap canonical-identity copy).
 macro_rules! atom_const {
     ($name:ident, $text:literal) => {
         fn $name() -> Atom {
@@ -83,14 +83,14 @@ pub(crate) fn ok_charlist(bytes: &[u8]) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), bytes_to_charlist(bytes)])
 }
 
-/// `ok` -- success for verbs returning the bare atom (`set_cwd`).
+/// `ok`: success for verbs returning the bare atom (`set_cwd`).
 pub(crate) fn ok_atom() -> Term {
     term_atom(atom_ok())
 }
 
 /// How `list_dir` vs `list_dir_all` treat a directory entry whose bytes do not
-/// decode in the active filename encoding -- the OTP `SkipInvalid` flag threaded
-/// through `prim_file:list_dir_convert/3` (`prim_file.erl`).
+/// decode in the active filename encoding (the OTP `SkipInvalid` flag threaded
+/// through `prim_file:list_dir_convert/3`).
 #[derive(Clone, Copy)]
 pub(crate) enum InvalidName {
     /// `list_dir` (`SkipInvalid=true`) under `+fnui`: drop the entry silently.
@@ -114,7 +114,7 @@ pub(crate) enum InvalidName {
 ///
 /// `+fnue` -> [`InvalidName::Error`] (fail the call); `+fnuw`/default ->
 /// [`InvalidName::Warning`] (warn then skip); `+fnui` ->
-/// [`InvalidName::Skip`] (silent skip). `list_dir_all` never calls this -- it
+/// [`InvalidName::Skip`] (silent skip). `list_dir_all` never calls this; it
 /// always keeps the raw binary regardless of the mode.
 pub(crate) fn list_dir_invalid_name() -> InvalidName {
     match crate::encoding::resolve_filename_warning_mode() {
@@ -127,30 +127,27 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 /// `{ok, [Charlist | Binary]}` for `list_dir` / `list_dir_all`, honouring the
 /// boot-installed filename encoding for entries that are not valid in it.
 ///
-/// Mirrors ERTS `prim_file:internal_native2name/1` (`erl_unicode.c`) composed
-/// with `prim_file:list_dir_convert/3` (`prim_file.erl`):
+/// Mirrors ERTS `prim_file:internal_native2name/1` composed with
+/// `prim_file:list_dir_convert/3`:
 ///
 /// - **latin1** (`+fnl`, or `+fna`/auto on a non-UTF-8 locale): every entry is
 ///   a per-byte latin-1 charlist. All byte sequences decode, so `invalid` never
-///   fires -- matching ERTS `erts_bin_bytes_to_list`. A name that happens to be
+///   fires, matching ERTS `erts_bin_bytes_to_list`. A name that happens to be
 ///   valid UTF-8 is still rendered byte-per-byte (ERTS does not collapse
 ///   multi-byte sequences to a single code point under `+fnl`).
 /// - **utf8** (`+fnu`, or `+fna`/auto on a UTF-8 locale): a valid-UTF-8 entry
-///   is a code-point charlist; an undecodable one takes `invalid` -- skipped
-///   (`list_dir`) or returned as a raw `binary()` (`list_dir_all`) -- matching
+///   is a code-point charlist; an undecodable one takes `invalid`, skipped
+///   (`list_dir`) or returned as a raw `binary()` (`list_dir_all`), matching
 ///   ERTS' `{error, _}` arm.
-///
-/// Differential-verified against OTP 29.0.1 (`+fnu`/`+fnl`/`+fna` over a dir
-/// holding a `0xFF`-byte name); see `tests/prim_file_list_dir_encoding.rs`.
 ///
 /// Warning mode: under `+fnue` ([`InvalidName::Error`]) the first undecodable
 /// entry aborts the whole listing with `{error, {no_translation, RawName}}`
 /// (the `{error, _}` catch-all of `list_dir_convert/3`); `+fnuw`/no-flag
 /// ([`InvalidName::Warning`]) warn then skip; `+fnui` ([`InvalidName::Skip`])
 /// skips silently. `list_dir_all` ([`InvalidName::KeepAsBinary`]) keeps the raw
-/// binary regardless of the mode. The boot path selects the
-/// `list_dir` variant via [`list_dir_invalid_name`] from
-/// `VmFlags::filename_warning_mode` installed by `dreamvm-cli`.
+/// binary regardless of the mode. The boot path selects the `list_dir` variant
+/// via [`list_dir_invalid_name`] from `VmFlags::filename_warning_mode`
+/// installed by `dreamvm-cli`.
 pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
     ok_dir_names_with_warning(names, invalid, |_| {})
 }
@@ -181,11 +178,11 @@ pub(crate) fn ok_dir_names_with_warning(
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
 }
 
-/// `{error, {no_translation, RawName}}` -- the `+fnue` `list_dir` failure for a
+/// `{error, {no_translation, RawName}}`: the `+fnue` `list_dir` failure for a
 /// filename that cannot be decoded in the active encoding. `RawName` is the raw
 /// filesystem bytes as a `binary()`, matching the `{error, _}` catch-all arm of
-/// `prim_file:list_dir_convert/3` (`prim_file.erl`), where `RawName` is the
-/// binary the `list_dir_nif` returned.
+/// `prim_file:list_dir_convert/3`, where `RawName` is the binary the
+/// `list_dir_nif` returned.
 fn error_no_translation(raw_name: Vec<u8>) -> Term {
     let inner = Term::tuple(vec![
         term_atom(atom_no_translation()),
@@ -197,7 +194,7 @@ fn error_no_translation(raw_name: Vec<u8>) -> Term {
 /// Decode a raw filesystem name into a charlist `Term` per the active encoding,
 /// or `None` when the bytes are not valid in it.
 ///
-/// - `Latin1`: never `None` -- each byte becomes one code point (`0..=255`),
+/// - `Latin1`: never `None`; each byte becomes one code point (`0..=255`),
 ///   the ERTS `ERL_FILENAME_LATIN1` `erts_bin_bytes_to_list` path.
 /// - `Utf8`: `Some(code-point charlist)` for valid UTF-8, else `None` (the
 ///   ERTS `{error, _}` arm `list_dir_convert/3` turns into a skip or a raw
@@ -294,14 +291,14 @@ pub(crate) fn error_posix(err: PosixError) -> Term {
 
 /// `{error, ReasonAtom}` for a named failure reason (e.g. `{error, badarg}`).
 ///
-/// Used when C BEAM returns a typed error tuple rather than throwing -- for
+/// Used when C BEAM returns a typed error tuple rather than throwing. For
 /// example `prim_file:read_file_info/1` with a non-path argument returns
 /// `{error, badarg}` on C BEAM but DREAM's `extract_path` would throw.
 pub(crate) fn error_named_reason(reason: &str) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_named_atom(reason)])
 }
 
-/// `error` -- the bare atom `erl_prim_loader:read_file/1` returns on failure.
+/// `error`: the bare atom `erl_prim_loader:read_file/1` returns on failure.
 pub(crate) fn error_atom() -> Term {
     term_atom(atom_error())
 }
@@ -335,7 +332,7 @@ fn proper_list(items: Vec<Term>) -> Term {
 
 /// Render a `FileInfo` into the 14-element `#file_info{}` tuple.
 ///
-/// Shape matches `kernel/include/file.hrl` and the wire form
+/// Shape matches OTP's `#file_info{}` record wire form:
 /// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
 ///  MajorDevice, MinorDevice, Inode, Uid, Gid}`.
 ///

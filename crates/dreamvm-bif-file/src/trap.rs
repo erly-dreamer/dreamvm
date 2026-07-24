@@ -4,7 +4,7 @@
 //!
 //! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`, and
 //!   `pread`/`pwrite`) offload to a worker and park the process on a trap
-//!   ([`trap_io_cancellable`]) -- freeing the scheduler thread pays for the
+//!   ([`trap_io_cancellable`]); freeing the scheduler thread pays for the
 //!   park. Tokio supplies its blocking pool when present; a no-runtime
 //!   scheduler drive uses the VM's bounded standard-worker fallback.
 //!   `sync_datasync`, `advise_allocate`, and `pread_pwrite` share this
@@ -20,7 +20,7 @@
 //! The unified helper threads a [`CancelToken`] through to the blocking closure
 //! and installs a [`CancelOnDrop`] guard on the trap future. When the parked
 //! process is killed the scheduler drops `pending_trap`, which drops the guard,
-//! which flips the token -- so a *checkpointing* closure bails promptly instead
+//! which flips the token, so a *checkpointing* closure bails promptly instead
 //! of occupying a worker until natural completion (see
 //! `dreamvm_resources::cancel` for the full lifecycle and the cooperative-only
 //! limit). The prim_file closures are single, uninterruptible syscalls, so they
@@ -33,8 +33,8 @@
 //! completed operation keeps its real result; an operation that is still
 //! pending is abandoned and resolves as `{error, closed}`. Linked exits remain
 //! queued until the operation finishes, matching OTP ordering. The pending
-//! fatal/direct case is an explicit prompt-shutdown deviation described by ADR
-//! 0030 and excluded from the differential suites.
+//! fatal/direct case is an explicit prompt-shutdown deviation and is excluded
+//! from the differential suites.
 
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(test)]
@@ -76,8 +76,8 @@ where
 /// `op` runs the blocking I/O on the pool and yields plain data `T`; `build`
 /// maps it into the `{ok, _}` / `{error, _}` term at resume, in-slot (via
 /// [`dreamvm_resources::native_trap::trap_blocking_with`], which polls
-/// with the resuming process's young `Region` installed). So a list spine --
-/// `prim_file:pread/2`'s `{ok, [Bin]}` -- conses on the resuming process's
+/// with the resuming process's young `Region` installed). So a list spine,
+/// `prim_file:pread/2`'s `{ok, [Bin]}`, conses on the resuming process's
 /// GC-reclaimable heap instead of the off-slot immortal `Box`-RAII form a
 /// worker-thread build strands. Single-result ops ([`trap_io_cancellable`])
 /// pass the identity build; only their term-build site moves.
@@ -127,7 +127,7 @@ fn on_multi_thread_runtime() -> bool {
 ///
 /// On a multi-thread runtime the op runs under `block_in_place` so a slow disk
 /// syscall does not starve the tokio event loop; off it (`Vm::run_scheduled`'s
-/// current-thread drive, or no runtime -- where `block_in_place` would panic)
+/// current-thread drive, or no runtime, where `block_in_place` would panic)
 /// it runs directly. Either way the result returns via [`NativeOutcome::Return`]
 /// with no trap and no yield.
 pub(crate) fn run_io_inline<F>(op: F) -> Result<NativeOutcome, Exception>
