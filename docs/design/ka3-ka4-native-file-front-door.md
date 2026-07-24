@@ -1,15 +1,27 @@
 # KA-3 / KA-4: native erly file device `get_until` + sole file front door
 
-Status: DESIGNED 2026-06-26 (not yet implemented). Tracks the K-B
-Chain-A remainder. Authority for the
-implementation sequence below.
+Status note (currentness): KA-3 has SHIPPED. The `request_apply`
+primitive, `HostOp::ApplyMfa`, the `get_until` device state machine, and
+the transient-applier trampoline are integrated; `file:consult/1`,
+`file:path_consult/2`, and `dets` are served on every path through the
+native host (proof in
+`crates/dreamvm/tests/native_consult_get_until_probe.rs`). KA-4 (the
+sole file front door, retiring `dispatch_file_bif` and OTP's
+`file_server` boot child) was DESCOPED to the v0.7 performance milestone:
+the dual path works and is differentially tested, and retiring it is
+deferred behind a measured perf before/after. The implementation plans
+below remain the design authority for both halves; read the KA-3
+sections as landed and the KA-4 sections as v0.7-deferred.
+
+Original design status: DESIGNED 2026-06-26. Tracks the K-B Chain-A
+remainder. Authority for the implementation sequence below.
 
 ## Problem
 
 OTP's `file_io_server` serves io_requests for opened files. erly's
 pure-Rust file device (`erly/crates/erly-file-host-core/src/device.rs`,
 `io_request/2` around line 310) implements `get_line`, `get_chars`,
-`put_chars`, `setopts`, `getopts`, `position`, `close`, `requests` -- but
+`put_chars`, `setopts`, `getopts`, `position`, `close`, `requests`, but
 NOT `{get_until, Enc, Prompt, Mod, Func, Xtra}` (and the bc 4-tuple).
 Unknown requests hit the catch-all and return `{error, {request, _}}`,
 which `io:read/2` reads as a hard error. So `file:consult/1`,
@@ -19,12 +31,12 @@ through the bare-VM native erly host.
 
 - KA-3: give the native device `get_until`.
 - KA-4 (depends on KA-3, HIGH risk): make the native host the SOLE file
-  front door -- retire OTP's `file_server` boot child + the interp's
+  front door; retire OTP's `file_server` boot child + the interp's
   `dispatch_file_bif` whole-file intercept.
 
 `io:read` drives exactly `request(Io, {get_until, unicode, Prompt,
 erl_scan, tokens, [1]})` (`otp/lib/stdlib/src/io.erl:709`). Mod=`erl_scan`,
-Func=`tokens` -- real loaded BEAM Erlang, arbitrary and user-supplyable.
+Func=`tokens`; real loaded BEAM Erlang, arbitrary and user-supplyable.
 
 ## The crux: there is no apply-MFA-from-host seam anywhere
 
@@ -36,7 +48,7 @@ in Rust.
 - erly host-core is sans-io: side effects sit behind the `NodeSubstrate`
   trait (`erly/crates/erly-node-substrate/src/substrate.rs`); the device
   never reaches back to the substrate. No suspend/await pattern exists in
-  `erly-io-host-core` either -- the primitive is genuinely new.
+  `erly-io-host-core` either; the primitive is genuinely new.
 - The existing "MFA" handling is NOT a general apply: io host's
   `decode_put_chars_mfa` (`erly-io-host-core/src/protocol.rs:215-254`)
   only handles `{put_chars, Enc, io_lib, format|fwrite|write, As}` via a
@@ -68,17 +80,17 @@ erly sans-io (apply behind the trait), file IO in the device (plain
 `std::fs::File` reads), only the BEAM apply on the VM.
 
 Rejected:
-- Reimplement the tokenizer in Rust -- forks `erl_scan`/`io_lib:get_until`
+- Reimplement the tokenizer in Rust; this forks `erl_scan`/`io_lib:get_until`
   (no-fork / erly-boundary / BEAM-compat) AND is incomplete by
   construction (Mod:Func is user-supplied).
-- Reuse the put_chars-MFA seam -- it is a hardcoded pure-Rust reimpl of
+- Reuse the put_chars-MFA seam; it is a hardcoded pure-Rust reimpl of
   three io_lib fns, not a VM apply; collapses to the tokenizer fork.
-- Caller-side run loop (intercept io:request) -- the leftover `Buf` must
+- Caller-side run loop (intercept io:request); the leftover `Buf` must
   persist in the DEVICE across consecutive `io:read` calls; caller-side
   needs a new "unget" request of equal complexity plus fragile message
   interception.
-- Partial front door (keep real `file_io_server.beam` for opened-file IO)
-  -- REJECTED as primary; KEPT as a documented, honestly-recorded
+- Partial front door (keep real `file_io_server.beam` for opened-file IO):
+  REJECTED as primary; KEPT as a documented, honestly-recorded
   fallback ONLY if the trampoline cannot go repeatably green under +S N
   (then KA-4 is explicitly descoped, never silently shipped).
 
@@ -94,7 +106,7 @@ fn request_apply(&mut self, device: Pid, token: u64, module: Atom,
 
 Contract: evaluate `catch module:function(args)` on the VM; re-deliver the
 outcome to `device` as an `ApplyResult { token, result }` event (value, or
-`{'EXIT', Reason}` on raise -- mirrors OTP `catch`); never blocks.
+`{'EXIT', Reason}` on raise, mirroring OTP `catch`); never blocks.
 
 Device state machine (`device.rs`):
 - Add `get_until` arms to `io_request` (5-tuple + bc 4-tuple; default
@@ -124,7 +136,7 @@ Result + correct leftover Buf; EOF -> `eof`; raising Mod:Func ->
 _}}`); (2) a form straddling the `READ_SIZE_LIST` (128-byte) boundary
 needs >= 2 applies; (3) a UTF-8 multibyte sequence split across the
 boundary preserves `new_buff`. Push erly (slot-N, green in erly), bump the
-dreamvm path-dep -- BEFORE any DREAM consumption (erly-boundary: DREAM may
+dreamvm path-dep BEFORE any DREAM consumption (erly-boundary: DREAM may
 not reference `request_apply` before it exists).
 
 DREAM consumption (after erly push): `DreamSubstrateTx::request_apply` ->
@@ -151,7 +163,7 @@ optimization.
 Two reversible sub-flips, each behind `file_diff_oracle`, kept as separate
 bisectable commits:
 
-- KA-4a: flip the device front door to native -- make `file:open` route to
+- KA-4a: flip the device front door to native; make `file:open` route to
   the native device on every path; retire OTP's `kernel_sup` `file_server`
   double-register (make `install_native_file_server_2`,
   `daemon_cmd.rs:5747`, unconditional and suppress/precede the beam
@@ -163,7 +175,7 @@ bisectable commits:
   copy/stat/dir route through `FileHost::handle_event` instead of the
   prim_file fast path. BEFORE deleting the fast path, audit
   `dispatch_file_bif`'s arm list against `FileHost::handle_event` coverage
-  and close gaps in KA-4a (no partial-intercept undef regression -- the
+  and close gaps in KA-4a (no partial-intercept undef regression; the
   K-C lesson). If the round-trip is materially slower at the v0.6
   perceptible-latency bar, narrow KA-4b to keep a prim_file fast path for
   whole-file ops while still retiring the DEVICE double-register (decide on
@@ -172,7 +184,7 @@ bisectable commits:
 Regression gate (mandatory for EACH of KA-4a/KA-4b, not just new tests):
 `file_diff_oracle`; the profiling call-count diffs
 `dream_eprof_lifecycle/call_counts`, `cprof_call_counts`,
-`call_time_count_shape` (the KA-1 trap -- any movement is a blocker);
+`call_time_count_shape` (the KA-1 trap; any movement is a blocker);
 logger `dream_logger_surface/runtime/formatter` +
 `dream_logger_handler_runtime_diff`; `dream_profiler_trace_diff` (discount
 only its known ~10% empty-escript flake); `rpc_erpc_surface_diff` + the
@@ -193,7 +205,7 @@ perf before/after on read_file/write_file tight loops at the v0.6 bar.
 - Transient-applier exception: evaluate under `catch` (always sends a
   result); test a raising Mod:Func -> `{error, Func}` + close + no hang.
 - Mailbox ordering: one outstanding get_until per device; apply-results go
-  to the device pid, the single io_reply to the caller at `{stop,...}` --
+  to the device pid, the single io_reply to the caller at `{stop,...}`,
   OTP-identical. Test two devices in flight for no token cross-talk.
 - N=CPU cross-scheduler (K-A): applier and device pid may be on different
   schedulers; both the `'$file_io_apply_result'` and io_reply sends ride
@@ -204,16 +216,16 @@ perf before/after on read_file/write_file tight loops at the v0.6 bar.
 
 ## Dispatch sequence
 
-1. Lane E1 (erly slot-N) -- KA-3 primitive + device, SOLO, FIRST. Build
+1. Lane E1 (erly slot-N), KA-3 primitive + device, SOLO, FIRST. Build
    `request_apply`, `DeviceOutcome`/`GetUntilState`, failing-first erly
    tests. Green in erly, push erly, bump dreamvm. Blocking.
-2. Lane D1 (dreamvm) -- KA-3 consumption, after E1 push. `HostOp::ApplyMfa`
+2. Lane D1 (dreamvm), KA-3 consumption, after E1 push. `HostOp::ApplyMfa`
    + transient applier + resume wiring + consult/path_consult/net_adm
    proof on the explicitly-installed native host. Low blast radius (real
    beam still default front door).
-3. Lane D2 (dreamvm) -- KA-4a, after D1. Flip device front door to native;
+3. Lane D2 (dreamvm), KA-4a, after D1. Flip device front door to native;
    boot-readiness anchor; FULL gate. SOLO on daemon_cmd.rs.
-4. Lane D3 (dreamvm) -- KA-4b, after D2 green. Retire (or narrow)
+4. Lane D3 (dreamvm), KA-4b, after D2 green. Retire (or narrow)
    `dispatch_file_bif`; FULL gate + perf before/after. SOLO.
 
 D2/D3 are single-lane, sequential, non-parallel (boot path + shared
