@@ -87,6 +87,26 @@ ADR 0029 owns the architecture. Task guides live in
   to a Rust implementation — the inverse of typed imports. Scope the v0.8
   slice to a demo-grade vertical: mount, render+diff, handle_event, server
   push; components/uploads/live-navigation follow the demo's evidence.
+- **Tokenboard placement and the facade seam.** `dreamvm-tokenboard` and
+  `dreamvm-tokenboard-liveview` are the Rust half of the Tokenboard
+  reference/acceptance application, not reusable primitives, yet they live in
+  `crates/` as workspace members and `crates/dreamvm` carries
+  `dreamvm-tokenboard` as a non-optional, non-dev dependency, so the production
+  VM library links the acceptance fixture. The intended shape is a standalone
+  application under `acceptance/` (beside `phoenix_app/`), assembled by the
+  build manifests. The build supports a facade-only native-assembly pattern
+  (`dreamvm-native`, used by every example) and a bundled-workspace-member
+  pattern (tokenboard). Tokenboard reaches past the facade into several
+  internal crates (raw `gen_call_send`, mailbox-await inside a BIF body,
+  `PersistentTermTable` manipulation, BIF interception) to exercise deep
+  interop, and `[patch.crates-io]` patches only `dreamvm-native` and
+  `rustler`, so a standalone crate with version-pinned internal deps cannot
+  resolve. Relocating it therefore requires it to depend on the public facade
+  alone, which is the real design question: which of those internal
+  capabilities are genuine user-facing seams to expose cleanly through
+  `dreamvm-native`, and which is the reference app over-reaching past the
+  intended public surface? Decide that boundary first; the relocation is then
+  mechanical. See [`docs/rust-interop/09-acceptance.md`](../rust-interop/09-acceptance.md).
 - **Application-scale compilation.** Keep `Node::compile_and_load` small and
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,
