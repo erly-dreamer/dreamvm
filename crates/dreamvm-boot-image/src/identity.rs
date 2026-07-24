@@ -35,6 +35,12 @@ pub struct VirtualRoot(Arc<str>);
 
 impl VirtualRoot {
     /// Validate and own a normalized POSIX-style absolute virtual root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocatorError::UnsafeVirtualRoot`] when the value is empty,
+    /// contains a backslash or `NUL`, is not absolute, equals `/`, or contains
+    /// an empty, `.`, or `..` component.
     pub fn new(value: impl Into<String>) -> Result<Self, LocatorError> {
         let value = value.into();
         if !is_normalized_path(&value, true) || value == "/" {
@@ -55,6 +61,12 @@ pub struct EntryPath(Arc<str>);
 
 impl EntryPath {
     /// Validate and own a normalized archive entry path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocatorError::UnsafeEntryPath`] when the value is empty,
+    /// contains a backslash or `NUL`, is absolute, ends with `/`, or contains
+    /// an empty, `.`, or `..` component.
     pub fn new(value: impl Into<String>) -> Result<Self, LocatorError> {
         let value = value.into();
         if !is_normalized_path(&value, false) {

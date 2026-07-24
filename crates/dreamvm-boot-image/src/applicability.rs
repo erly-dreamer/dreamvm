@@ -207,6 +207,14 @@ impl BootImage {
     /// fallback. The consumer remains responsible for validating the selected
     /// symbolic module against [`SelectedModule::metadata`](crate::SelectedModule::metadata)
     /// before mutating live VM state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`](crate::FormatError) only if locating the selected
+    /// module's payload fails the structural and checksum checks of
+    /// [`BootImage::lookup`](crate::BootImage::lookup). A structurally valid
+    /// image that does not match the expected source, entry, or raw BEAM digest
+    /// is returned as [`ModuleApplicability::Rejected`], not as an error.
     pub fn select_source_module(
         &self,
         requirements: &ImageRequirements,
@@ -249,6 +257,14 @@ impl BootImage {
     }
 
     /// Select and verify only one exact module after non-mutating applicability checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`](crate::FormatError) only if locating the selected
+    /// module's payload fails the structural and checksum checks of
+    /// [`BootImage::lookup`](crate::BootImage::lookup). A structurally valid
+    /// image whose loader metadata or `Type` chunk version differs is returned
+    /// as [`ModuleApplicability::Rejected`], not as an error.
     pub fn select_module(
         &self,
         requirements: &ImageRequirements,

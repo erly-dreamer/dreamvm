@@ -161,6 +161,14 @@ pub struct BootImage {
 
 impl BootImage {
     /// Canonically encode unordered value inputs, then validate the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`] when the inputs exceed a configured
+    /// [`DecodeLimits`] bound, contain a duplicate or contradictory source or
+    /// module identity, name an unknown source, or carry an `on_load` MFA that
+    /// does not match the containing module. The same error is returned if the
+    /// just-encoded bytes fail the round-trip decode validation.
     pub fn build(
         header: BootImageHeader,
         sources: Vec<SourceIdentity>,
@@ -172,6 +180,15 @@ impl BootImage {
     }
 
     /// Decode and own a complete canonical envelope without decoding payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`] for an invalid magic byte, an unsupported
+    /// envelope schema, non-zero header flags, truncation, trailing bytes, a
+    /// body or payload checksum mismatch, any count or length that exceeds a
+    /// [`DecodeLimits`] bound, a non-canonical source or module ordering, a
+    /// duplicate source or module locator, an unknown tag, invalid UTF-8, or a
+    /// non-canonical payload layout.
     pub fn decode(bytes: impl Into<Arc<[u8]>>, limits: DecodeLimits) -> Result<Self, FormatError> {
         let bytes = bytes.into();
         if bytes.len() > limits.max_image_bytes {
@@ -260,6 +277,12 @@ impl BootImage {
     }
 
     /// Select one module by bounded binary search and verify only its payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError`] only when the recorded payload offset or length
+    /// falls outside the owned byte buffer, or the sliced payload's SHA-256
+    /// does not match the directory entry.
     pub fn lookup(
         &self,
         locator: &ModuleLocator,
