@@ -74,16 +74,16 @@ pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<(Term,
     Ok((result, reductions))
 }
 
-/// `persistent_term:put_new/2` (OTP 28.4+) -- atomic insert-if-absent.
+/// `persistent_term:put_new/2`: atomic insert-if-absent.
 ///
-/// Matches OTP's `put_common(..., am_true)`
-/// (`erl_bif_persistent.c:319-322,726-734`):
+/// Mirrors OTP's `put_common` with the `am_true` flag:
 /// - Key absent: store and return `ok`.
 /// - Key present with the same value (`=:=`): no-op, return `ok`.
 /// - Key present with a different value: raise `badarg`.
 ///
-/// Race-free vs concurrent `put/2`/`erase/1`: the read + compare + write
-/// happen under one write lock inside `PersistentTermTable::put_new`.
+/// The read, compare, and write run under one write lock inside
+/// [`PersistentTermTable::put_new`], so the decision is race-free against a
+/// concurrent `put/2` or `erase/1`.
 pub fn persistent_term_put_new_2_inner(
     key: Term,
     value: Term,

@@ -1,33 +1,30 @@
 //! Per-VM dispatch for `persistent_term` BIFs.
 //!
-//! ## Two-path design
+//! ## Two dispatch paths
 //!
-//! **Path 1 -- proc_ctx present (normal runtime):** `dreamvm-interp`'s
-//! `try_intercept_persistent_term` fires before the BIF table is consulted.
-//! It routes through [`dispatch`], which delegates to the per-VM
-//! `PersistentTermTable` on the `ProcessBifCtx`. All reads and writes land
-//! in the correct per-VM store.
+//! **VM context present (normal runtime).** `dreamvm-interp` intercepts a
+//! `persistent_term:` call before the BIF table is consulted and routes it
+//! through [`dispatch`], which delegates to the per-VM [`PersistentTermTable`].
+//! All reads and writes land in the correct store for the calling VM.
 //!
-//! **Path 2 -- proc_ctx absent (unit tests, direct-Dispatcher fixtures):**
-//! `try_intercept_persistent_term` returns `None` (no table reachable).
-//! The call falls through to `dreamvm_bif_erlang::BifTable::dispatch`, which
-//! calls the fallback `func` in the complete descriptor registered via
-//! `dreamvm::build_bif_table`. Each BIF in [`BIF_REGISTRY`] carries an
-//! honest empty-table fallback body instead of a panic:
+//! **VM context absent (unit tests, direct-dispatch fixtures).** No table is
+//! reachable, so the call falls through to [`BifTable::dispatch`], which runs
+//! the fallback body registered in [`BIF_REGISTRY`]. Each fallback returns the
+//! value an empty store would return, so the no-context path behaves like an
+//! empty `persistent_term` rather than a crash:
 //!
-//! | BIF                | no-ctx return                   | OTP authority                            |
-//! |--------------------|---------------------------------|------------------------------------------|
-//! | `get/0`            | `[]` (empty list)               | `erl_bif_persistent.c` `get_0`          |
-//! | `get/1`            | `error:badarg`                  | `erl_bif_persistent.c` `get_1`, BADARG  |
-//! | `get/2`            | `Default` (second arg)          | `erl_bif_persistent.c` `get_2`          |
-//! | `erase/1`          | `false`                         | `erl_bif_persistent.c` `erase_1`, line 548 |
-//! | `info/0`           | `#{count => 0, memory => 0}`    | `erl_bif_persistent.c` `do_info`, MAP2  |
-//! | `put/2`            | `error:badarg`                  | can't persist without a table            |
-//! | `put_new/2`        | `error:badarg`                  | can't persist without a table            |
+//! | BIF         | no-context return            |
+//! |-------------|------------------------------|
+//! | `get/0`     | `[]`                         |
+//! | `get/1`     | `badarg`                     |
+//! | `get/2`     | the supplied default         |
+//! | `erase/1`   | `false`                      |
+//! | `info/0`    | `#{count => 0, memory => 0}` |
+//! | `put/2`     | `badarg`                     |
+//! | `put_new/2` | `badarg`                     |
 //!
-//! The no-ctx path behaves as if `persistent_term` is an empty store rather
-//! than broken. Per `docs/stewardship/resilience.md`: a crashing VM is worse
-//! than a typed error.
+//! Writes raise `badarg` here because the table is genuinely unreachable
+//! without a VM context; a typed error is preferable to a crashing VM.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -122,9 +119,14 @@ fn fallback_put_new_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 /// Dispatch a `persistent_term:*` call through the per-VM table.
 ///
 /// Returns the native outcome and operation-observed reduction cost for known
-/// MFAs; returns `None` for unrecognised ones. Called by the normal CallExt and
-/// synchronous external-fun paths in `dreamvm-interp`; both must charge the
-/// returned cost through their active scheduling policy.
+/// MFAs; returns `None` for unrecognised ones. Called by the interpreter's
+/// external-call paths, which charge the returned cost through their active
+/// scheduling policy.
+///
+/// # Panics
+///
+/// Panics if a known BIF is invoked with fewer arguments than its arity. The
+/// interpreter always supplies the arguments matching the dispatched arity.
 pub fn dispatch(
     module: &str,
     function: &str,
@@ -157,14 +159,15 @@ pub fn dispatch(
     })
 }
 
-/// The BIF function pointer type (mirrors `dreamvm-bif-erlang`).
+/// Function pointer signature for a `persistent_term` BIF fallback body,
+/// re-exported from `dreamvm-error`.
 pub use dreamvm_error::BifFn;
 
 /// A single BIF registration entry.
 ///
-/// The `func` field carries an honest empty-table fallback body (Path 2).
-/// Real per-VM dispatch happens via [`dispatch`] when `proc_ctx` is present
-/// (Path 1). See module-level doc for the two-path design.
+/// `func` is the fallback body used when no VM context is reachable (see the
+/// module-level overview). Real per-VM dispatch happens via [`dispatch`] when a
+/// [`PersistentTermTable`] is available.
 pub struct BifEntry {
     /// The Erlang module (`"persistent_term"`).
     pub module: &'static str,
@@ -172,24 +175,24 @@ pub struct BifEntry {
     pub function: &'static str,
     /// The function arity.
     pub arity: u32,
-    /// Reduction cost hint (used by `xtask bif-gap-sweep`).
+    /// Reduction cost hint for the fallback body. Per-VM dispatch reports its
+    /// own observed cost via [`DispatchResult`] instead.
     pub cost: u32,
-    /// Cold metadata recording that the live runtime intercept owns charging.
+    /// Metadata recording that reduction charging is owned by the live runtime
+    /// intercept, not the fallback body.
     pub cost_metadata: BifCostMetadata,
-    /// Empty-table fallback BIF body (Path 2: proc_ctx absent).
+    /// Fallback BIF body used when no VM context is reachable.
     pub func: BifFn,
 }
 
 const RUNTIME_INTERCEPT_COST_METADATA: BifCostMetadata =
     BifCostMetadata::explicit(ReductionChargeOwner::RuntimeIntercept, BifSchedule::Normal);
 
-/// Static `persistent_term` BIF registry (seven entries).
+/// Static `persistent_term` BIF registry: one entry per supported function.
 ///
-/// Each `func` is an honest empty-table fallback -- no panics. The registry
-/// exists for:
-/// - `cargo xtask bif-gap-sweep` MFA enumeration.
-/// - `BifTable::extend_entries` in `dreamvm::build_bif_table` and test helpers.
-/// - Path 2 dispatch (proc_ctx absent) via `BifTable::dispatch`.
+/// Each `func` is a no-panic fallback that returns the value an empty store
+/// would return. The registry drives MFA discovery, BIF-table construction, and
+/// fallback dispatch via [`BifTable::dispatch`] when no VM context is reachable.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "persistent_term",
@@ -249,9 +252,11 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
 ];
 
-/// Runtime `persistent_term:` BIF dispatch table (MFA-lookup only).
+/// MFA index over [`BIF_REGISTRY`], for `persistent_term:` presence checks.
 ///
-/// Used for `bif_table.lookup` presence checks. NOT used for actual dispatch.
+/// Real per-VM dispatch goes through [`dispatch`]; this table resolves a
+/// module/function/arity to a [`BifRef`] and runs the fallback body when no VM
+/// context is reachable (see [`Self::dispatch`]).
 pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
 }
@@ -285,12 +290,21 @@ impl BifTable {
         BIF_REGISTRY.get(bif.index() as usize)
     }
 
-    /// Dispatch a BIF call through the empty-table fallback bodies (Path 2).
+    /// Run a BIF's fallback body, used when no VM context is reachable.
     ///
-    /// Used when `proc_ctx` is absent (unit tests, direct-Dispatcher
-    /// fixtures). Each fallback returns an honest empty-table value.
-    /// Prefer the module-level [`dispatch`] function (Path 1) when a
-    /// `PersistentTermTable` is available.
+    /// Each fallback returns the value an empty store would return (see the
+    /// module-level overview). Prefer the module-level [`dispatch`] function
+    /// when a [`PersistentTermTable`] is available, since it reads and writes
+    /// the real per-VM store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the fallback raises: `badarg` for `get/1`, `put/2`,
+    /// and `put_new/2`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bif` does not index a registered entry.
     pub fn dispatch(
         &self,
         bif: BifRef,

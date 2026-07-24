@@ -11,9 +11,9 @@ use dreamvm_term::{Arena, OffHeapTerm, ReprView, Term};
 
 /// Estimate the BEAM heap-word footprint of a term.
 ///
-/// This mirrors OTP's `copy_shared_calculate` word-counting model
-/// (`erts/emulator/beam/copy.c`): each term variant contributes a number
-/// of heap words proportional to its content rather than a flat constant.
+/// This mirrors OTP's `copy_shared_calculate` word-counting model: each term
+/// variant contributes a number of heap words proportional to its content
+/// rather than a flat constant.
 ///
 /// DREAM's `Repr` differs from BEAM's boxed-pointer model, so the counts
 /// below are DREAM-side approximations of the OTP equivalents:
@@ -166,10 +166,10 @@ fn term_heap_words(term: &Term) -> usize {
 const ENTRY_OVERHEAD_WORDS: usize = 4;
 
 /// Outcome of [`PersistentTermTable::put_new`], mirroring OTP's `put_common`
-/// when called with `am_true` (`erl_bif_persistent.c:726-734`).
+/// called with `am_true`.
 ///
 /// OTP compares an existing value against the new one with `EQ` (`=:=`); the
-/// `PartialEq` impl on [`Term`] is exactly that exact-equality, so the
+/// [`PartialEq`] impl on [`Term`] is that same exact-equality, so the
 /// same-vs-different decision is made by `==` here.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PutNewOutcome {
@@ -225,17 +225,14 @@ impl PersistentTermTable {
         self.inner.write().expect("persistent-term RwLock poisoned")
     }
 
-    /// Insert or replace `key -> value`. Returns the previous value if any.
+    /// Insert or replace the value for `key`, returning the previous value if
+    /// any.
     ///
-    /// The key and value are deep-copied into the heap-independent, table-owned
-    /// `Box`-RAII cons form (`Arena::off_heap`) BEFORE storage -- exactly as
-    /// `ets:insert` does (`dreamvm-ets`, design section 3.3). persistent_term is
-    /// off-heap w.r.t. any process's collectable arena: a process GC must never
-    /// relocate or reclaim a stored cons cell out from under the table. Without
-    /// this, a process that stores an arena-resident term and then GCs leaves the
-    /// store pointing at a bulk-reclaimed young cell -- a use-after-free / value
-    /// divergence (the `erl_features:keywords` failure the compiler hit). Under
-    /// flip-OFF `copy_into` is behaviourally `clone`, so this is inert there.
+    /// Both key and value are detached into heap-independent, table-owned
+    /// storage ([`OffHeapTerm::detach`]) before the map is updated, so a
+    /// process garbage collection can never relocate or reclaim a stored cell
+    /// out from under the table. A reader always receives its own copy (see
+    /// [`PersistentTermTable::get`]), never an alias into this storage.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
         let key = OffHeap::detach(&key);
         self.write()
@@ -244,17 +241,18 @@ impl PersistentTermTable {
     }
 
     /// Atomically insert `key -> value` only if `key` is absent, mirroring
-    /// OTP 28.4's `persistent_term:put_new/2` (`erl_bif_persistent.c:319-322`
-    /// dispatching `put_common(..., am_true)`).
+    /// OTP's `persistent_term:put_new/2` (`put_common` called with `am_true`).
     ///
     /// - Key absent: store and return [`PutNewOutcome::Inserted`].
     /// - Key present with a value `=:=` `value`: no-op, return
     ///   [`PutNewOutcome::AlreadyPresentSame`] (OTP's `EQ` branch returns `ok`).
     /// - Key present with a different value: leave the store untouched and
-    ///   return [`PutNewOutcome::AlreadyPresentDifferent`] (OTP raises `badarg`).
+    ///   return [`PutNewOutcome::AlreadyPresentDifferent`] (OTP raises
+    ///   `badarg`).
     ///
-    /// The read + compare + write happen under one write lock, so the
-    /// insert-if-absent decision is race-free vs concurrent `put/2`/`erase/1`.
+    /// The read, compare, and write happen under one write lock, so the
+    /// insert-if-absent decision is race-free against a concurrent `put/2` or
+    /// `erase/1`.
     pub(crate) fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
         use std::collections::hash_map::Entry;
         // Off-heap before storage (see `put` -- same table-owned discipline).
@@ -278,13 +276,12 @@ impl PersistentTermTable {
         }
     }
 
-    /// Look up `key`, returning a copy of the stored value into the looking-up
-    /// process's arena, or `None`.
+    /// Look up `key`, returning a fresh copy of the stored value, or `None` if
+    /// the key is absent.
     ///
-    /// The copy-OUT mirrors `ets:lookup` (design section 3.3): the reader owns
-    /// an arena-resident copy it can GC as its own, and never holds a pointer
-    /// into the table-owned store (which a later `erase` would dangle). Under
-    /// flip-OFF `copy_into(current)` is behaviourally `clone`.
+    /// The returned term is copied into the caller's arena and owned by the
+    /// caller; it is never an alias into the table's storage, which a later
+    /// [`erase`](Self::erase) could invalidate.
     pub fn get(&self, key: &Term) -> Option<Term> {
         let mut arena = Arena::current();
         self.read().get(key).map(|v| v.copy_into(&mut arena))
@@ -303,23 +300,20 @@ impl PersistentTermTable {
         count
     }
 
-    /// Return `(count, memory_bytes)`.
+    /// Return `(count, memory_bytes)` for `persistent_term:info/0`.
     ///
-    /// `memory` is a DREAM-side estimate of the heap memory occupied by all
-    /// stored key-value pairs. It walks each term via `term_heap_words`
-    /// and sums word counts, then multiplies by the machine word size.  A
-    /// per-entry overhead of `ENTRY_OVERHEAD_WORDS` is added to mirror
-    /// OTP's `ErtsLiteralArea` bookkeeping overhead (`global.h:956`
-    /// `ERTS_LITERAL_AREA_SIZE`).
+    /// `memory` estimates the heap memory occupied by all stored key-value
+    /// pairs: each term is walked by `term_heap_words`, the word counts are
+    /// summed with a per-entry overhead (`ENTRY_OVERHEAD_WORDS`, mirroring
+    /// OTP's `ErtsLiteralArea` bookkeeping), and the total is multiplied by
+    /// the machine word size.
     ///
-    /// The figure is a DREAM-side estimate, not an exact byte count: DREAM's
-    /// `Repr` is a Rust enum with a different memory layout from BEAM's
-    /// boxed-pointer representation.  It is proportional to the real term
-    /// content (large tuples, long binaries, and nested structures produce
-    /// proportionally larger values), unlike the previous flat constant
-    /// `count * size_of::<Term>() * 2` which was 10-100x lower than OTP for
-    /// non-trivial terms.  Exact byte parity with OTP is not required; the map
-    /// key/shape (`#{count => N, memory => Bytes}`) matches OTP 29.0.1.
+    /// The figure is a DREAM-side estimate, not an exact byte count. DREAM's
+    /// `Repr` is a Rust enum with a different layout from BEAM's boxed-pointer
+    /// representation, so the value is proportional to term content (large
+    /// tuples, long binaries, and nested structures produce proportionally
+    /// larger values) rather than identical to OTP. The returned shape
+    /// (`#{count => N, memory => Bytes}`) matches OTP.
     pub fn info(&self) -> (usize, usize) {
         let guard = self.read();
         let count = guard.len();
