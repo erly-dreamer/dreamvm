@@ -1,4 +1,12 @@
-# BeamAsm architecture study -- how OTP's JIT solves the Gate-2 problems
+# BeamAsm architecture study: how OTP's JIT solves the Gate-2 problems
+
+Status: point-in-time architecture study (2026-07-10). It is foundational
+reading for the gate-2 JIT program, which remains deferred. JIT Tier 2 is
+DEFERRED per ADR 0017 (amended by 0018, bar-reframed by 0019); the runtime
+JIT work this study informs is not active implementation. The BeamAsm
+citations and transfer verdicts are unchanged reference. Treat "DREAM should
+adopt", "in-flight", and "#55" language as the study's recommendations at
+time of writing, not as a statement that the work has landed.
 
 Design study, 2026-07-10 (lane GD, task #71). Foundation for
 `gate2-capability-map.md` and `gate2-jit-program.md`. Every "BeamAsm does X"
@@ -7,7 +15,7 @@ GC claim (section 2) was independently re-verified against the source. No
 fabrication from memory (stewardship rule).
 
 Scope: BeamAsm is OTP 29's default amd64-Linux JIT (`emu_flavor=jit`,
-`emu_type=opt`) -- the actual reference every DREAM perf ratio is measured
+`emu_type=opt`), the actual reference every DREAM perf ratio is measured
 against. This doc reads its register/frame discipline, GC-at-native-code model,
 call/return machinery, cross-module dispatch, exception path, reduction
 accounting, and fun/apply resolution, then asks for each: what is DREAM's
@@ -18,14 +26,14 @@ as verdicts, not asides.
 ## Bottom line up front
 
 BeamAsm is a **load-time, per-function template compiler** (asmjit, not an
-optimizing pipeline: no inlining, no trace specialisation, no PGO -- ADR 0017).
+optimizing pipeline: no inlining, no trace specialisation, no PGO; ADR 0017).
 Its speed comes from three structural choices, only one of which transfers
 cleanly to DREAM:
 
 1. **The Erlang stack IS the native stack** (`E = rsp`), so a hardware `call`
    pushes a return address that doubles as the BEAM continuation pointer, and
-   `ret` + the CPU return-address-stack predict it for free. **Does NOT transfer**
-   -- Cranelift owns the native frame; DREAM cannot repoint `rsp` into
+     `ret` + the CPU return-address-stack predict it for free. **Does NOT transfer**:
+     Cranelift owns the native frame; DREAM cannot repoint `rsp` into
    process-owned memory without a stack switch on every shim call, and the
    safe-Rust posture forbids the asm-level control this needs. This is the
    single biggest does-not-transfer finding (section 4/9).
@@ -36,7 +44,7 @@ cleanly to DREAM:
    returns nothing). Every `test_heap`/`allocate` flushes `HTOP`/`E` into `c_p`
    and hands the collector the x-register array plus a `Live` root count; the GC
    scans only x-regs, the Erlang stack, and the heap, never native machine
-   registers. **Transfers as a SIMPLIFICATION** -- and DREAM needs even less of
+   registers. **Transfers as a SIMPLIFICATION**, and DREAM needs even less of
    it, because DREAM's young-gen GC is slot-boundary-only and never fires
    mid-region (section 2).
 
@@ -45,15 +53,15 @@ cleanly to DREAM:
    shape (`ErtsDispatchable.addresses[active_code_ix]`); exceptions unwind
    through C off tagged values on the Erlang stack. There is no "admission
    gate" and no interpreter-primary fallback for loaded modules. **This is the
-   axis DREAM's JIT is furthest from** -- DREAM admits ~2.4% of recursive
-   functions and interprets the rest -- and closing it is what `gate2-jit-
+   axis DREAM's JIT is furthest from**: DREAM admits ~2.4% of recursive
+   functions and interprets the rest, and closing it is what `gate2-jit-
    program.md` is about. The dispatch-table shape itself transfers (as a
    code-index-versioned per-MFA slot); the "compile everything" posture is a
    DREAM decision, not a mechanism to copy.
 
 The cheap-lever flags (days-not-weeks) are in section 9. The honest headline:
-the study found **no unpulled cheap BeamAsm STRUCTURAL trick** -- the big wins
-(dispatch table, real frames) are weeks-plus -- but it did confirm the one
+the study found **no unpulled cheap BeamAsm STRUCTURAL trick**; the big wins
+(dispatch table, real frames) are weeks-plus, but it did confirm the one
 cheap density lever already identified (`sadd_overflow` intrinsic) and that
 DREAM's in-flight type-chunk work (#55) is exactly BeamAsm's "skipped test"
 mechanism.
@@ -81,7 +89,7 @@ mechanism.
   owning `Process` at schedule-out/in (`copy_out_registers`/`copy_in_registers`,
   `x86/process_main.cpp:199-200,276-277`). ARM64 caches the first 6 X regs in
   machine registers (`arm/beam_asm.hpp:106-138`) and must spill them before any
-  GC (section 2e) -- the x86 array-resident choice is the simpler model and the
+  GC (section 2e); the x86 array-resident choice is the simpler model and the
   one relevant to DREAM.
 - **Y registers are real Erlang-stack slots** addressed off `E`
   (`getYRef`, `beam_asm.hpp:260-268`); with `NATIVE_ERLANG_STACK`, `E = rsp`, so
@@ -94,26 +102,26 @@ X-register bank shared across an inlined region, plus `fcalls`), materialised
 through the native ABI's frame and direct code-context pointers. X-register-analog
 values are held in the shared frame's slab; hot loop-carried values are pulled
 into **raw untagged SSA values** (Cranelift virtual registers) and re-boxed only
-at region exit -- DREAM is *more* aggressive here than BeamAsm, which keeps
+at region exit; DREAM is *more* aggressive here than BeamAsm, which keeps
 values tagged and pays `test sil,1` tag-fiddling in every `i_minus`/`i_plus`
 (this is why DREAM's fib IPC is 4.2 vs OTP's 3.4, `recursion-rows.md`). Y
 registers are top-relative frame slots (a callee's `Allocate`/`Deallocate` nest
 above the caller's in an inlined region).
 
-**Transfer verdict.** The *split* -- core VM state pinned, X regs in a
-process-resident array, hot values lifted to native registers within a body --
+**Transfer verdict.** The *split* (core VM state pinned, X regs in a
+process-resident array, hot values lifted to native registers within a body)
 transfers and DREAM already does the interesting part (unboxed hot values). What
 does NOT transfer is `E = rsp`: BeamAsm's Y-slots are the native stack; DREAM's
 frame is Cranelift-owned and its cross-activation continuation lives in a
 separate process-owned continuation stack (section 4). DREAM has no register to
-"pin" `c_p` into across shim calls either -- the current-process identity is
+"pin" `c_p` into across shim calls either: the current-process identity is
 carried in `ProcessBifCtx` (the CurrentProcessSlot substrate,
 `current-process-slot-2026-07-09.md`), a safe-Rust `c_p` analog that stores
 identity, never a raw `&mut Process` across ops.
 
 ---
 
-## 2. GC at native code -- the load-bearing question
+## 2. GC at native code: the load-bearing question
 
 **Question asked:** does BeamAsm keep GC precise via stack maps / safepoint
 tables that describe live pointers at each call site, OR does it materialise all
@@ -150,8 +158,8 @@ GC the x-reg array + Live + fcalls** (`x86/beam_asm_global.cpp:102-152`):
         runtime_call<..., erts_garbage_collect_nobump>();       // (Process*, need, Eterm* xregs, live, fcalls)
 ```
 
-The collector's signature -- `erts_garbage_collect_nobump(Process*, Uint need,
-Eterm* x_regs, int live, int fcalls)` -- proves it scans exactly `c_p`, its
+The collector's signature, `erts_garbage_collect_nobump(Process*, Uint need,
+Eterm* x_regs, int live, int fcalls)`, proves it scans exactly `c_p`, its
 heap/stack, and the passed x-reg array bounded by `live`.
 
 **(c) `emit_enter_runtime` is the materialisation** (`beam_asm.hpp:733-795`): it
@@ -166,7 +174,7 @@ those register-backed X regs into `x_reg_array` before the runtime call
 the direct confirmation: roots that happen to sit in native registers are
 spilled to the array the GC scans; the GC never walks native registers.
 
-**(e) `gc_bif`'s `Live` operand is DISCARDED on BeamAsm** -- guard BIFs are
+**(e) `gc_bif`'s `Live` operand is DISCARDED on BeamAsm**: guard BIFs are
 rewritten to plain `i_bif*` and rely on a prior `test_heap` for root/heap
 accounting (`x86/ops.tab:1276-1278`, the leading `_Live` marks it unused). So
 the authoritative root count reaches the collector through `test_heap`/
@@ -179,7 +187,7 @@ Two facts change the calculus:
 1. **DREAM's young-gen GC is slot-boundary-only. It never fires mid-region.**
    A JIT'd body allocates into the same slot-collected arena the interpreter
    uses and returns (or yields) BEFORE the next slot-boundary collection
-   (`dreamvm-jit-cranelift.md`, "GC safepoints -- SUPERSEDED"). BeamAsm's entire
+   (`dreamvm-jit-cranelift.md`, "GC safepoints", marked SUPERSEDED). BeamAsm's entire
    materialise-before-every-alloc discipline exists to survive a GC that can
    fire at any `test_heap` mid-execution. DREAM has no such GC point inside a
    region, so it needs **none** of the per-allocation Live-count machinery.
@@ -189,14 +197,14 @@ Two facts change the calculus:
    label, pending cont id, x0/y0, cont-stack length) into the process and the
    scheduler parks a `NativeRecursionYieldState`; at return it writes x0 back.
    The GC at the next slot boundary then sees the process x-bank, the Y frame,
-   and the process-owned continuation stack as an ordinary rootset -- exactly
+   and the process-owned continuation stack as an ordinary rootset, exactly
    BeamAsm's "roots are in x/y/heap, never in callee-saved registers", but
    enforced at a *coarser* granularity (once per region suspension, not once per
    allocation).
 
 **The moving-heap caveat is about DATA, and it cuts the SAME way for both VMs.**
 The prompt flags "BeamAsm assumes a non-moving heap for code, DREAM has the C4
-moving young gen" -- but BeamAsm's *code* is also fixed-address once emitted
+moving young gen", but BeamAsm's *code* is also fixed-address once emitted
 (section 5), and so is DREAM's Cranelift code once finalised. And BeamAsm's
 *data* heap ALSO moves (C BEAM's generational copying GC), which is exactly why
 it needs the materialisation discipline. So the moving-young-gen is not a
@@ -233,7 +241,7 @@ context switch (`:3203-3211`); the suspend saves the continuation into `c_p->i`,
 `copy_out_registers`, computes `reds_used = REDS_IN - FCALLS`, calls
 `erts_schedule`, and the resume reloads FCALLS from `c_p->fcalls`, restores
 HTOP/E, and `jmp c_p->i` (`x86/process_main.cpp:140-251,274-313`). The charge is
-coarse -- ~1 reduction per call-ish unit, yield at 4000 -- and OTP explicitly
+coarse (~1 reduction per call-ish unit, yield at 4000), and OTP explicitly
 does NOT correct weights for the emulator-vs-asm flavor asymmetry
 (`reduction-model.md` S2).
 
@@ -241,7 +249,7 @@ does NOT correct weights for the emulator-vs-asm flavor asymmetry
 **per basic block on the taken path** (`charge_reductions`, #207), so JIT
 reductions == interpreter reductions exactly for every acyclic region, and a
 branchy body bills only its executed arm (`dreamvm-jit-cranelift.md`, "JIT
-reduction accounting -- EXACT"). The check itself is 2 instructions and predicts
+reduction accounting", marked EXACT). The check itself is 2 instructions and predicts
 perfectly (`dec+jle`); the cost is entirely in what happens when it FIRES.
 
 **Where DREAM pays and BeamAsm does not.** BeamAsm's yield is O(1): the Erlang
@@ -262,7 +270,7 @@ was tried for DREAM's GENERIC bodies and REJECTED (`plan.md` graveyard: shims
 mutate `frame.fcalls` in memory across every call, so a register-resident
 counter must spill before each shim call anyway; callext ceiling <1%). DREAM's
 per-block SSA accumulator (`HotBudget`, flushed at region exits) already banks
-the register-resident win for the ONE place it pays -- typed hot loops with no
+the register-resident win for the ONE place it pays: typed hot loops with no
 intervening shim call. So the reduction MODEL transfers and is done; the yield
 PATH is where the remaining gap lives, and it is a scheduler-seam problem, not a
 codegen one.
@@ -271,7 +279,7 @@ codegen one.
 
 ## 4. Call / return between native fragments and the emulator
 
-**Local calls are a direct native `call` to the callee's label** -- no dispatch
+**Local calls are a direct native `call` to the callee's label**; no dispatch
 table intra-module (`x86/instr_call.cpp:80`):
 
 ```
@@ -291,7 +299,7 @@ reduction check (`instr_call.cpp:43-70`). Tail calls are a bare `jmp`
 **Shared fragments** keep common sequences out of every module: the
 `BeamGlobalAssembler` emits them once, and each module reaches them through a
 per-module absolute-`jmp` trampoline (`resolve_fragment` +
-`beam_asm_module.cpp:532`, `a.jmp(imm(pair.first))`) -- deliberately avoiding
+`beam_asm_module.cpp:532`, `a.jmp(imm(pair.first))`), deliberately avoiding
 rel32 reach limits.
 
 **DREAM's equivalent.** DREAM has three call shapes, all over a SHARED frame
@@ -310,14 +318,14 @@ That last shape is **DREAM's Erlang-stack analog**: a process-owned stack that
 survives yield, is GC-walkable as an ordinary rootset, and needs no `rsp`
 repointing. It is the safe-Rust answer to BeamAsm's native-stack trick.
 
-**Transfer verdict -- the biggest does-not-transfer.** BeamAsm's model (native
+**Transfer verdict, the biggest does-not-transfer.** BeamAsm's model (native
 `call`/`ret` on a process-owned stack, RAS-predicted, O(1) yield) would delete
 DREAM's cont-stack push/pop traffic and serial `cmp/je` dispatch wholesale
 (recursion-rows items 1-4, ~10-14 ins/node). It does NOT transfer:
 - Cranelift owns the native frame and stack; DREAM cannot make `rsp` point into
   process-owned memory the way `E = rsp` does. Adopting it means an
   enter/leave stack switch (BeamAsm's own runtime-stack dance) on **every shim
-  call** -- and DREAM's Tier-1 model is shim-heavy.
+  call**, and DREAM's Tier-1 model is shim-heavy.
 - The safe-Rust posture (ADR 0009/0023) forbids the asm-level stack control
   BeamAsm hand-writes.
 - Deopt would have to reconstruct interpreter frames from a real native stack
@@ -331,7 +339,7 @@ recover is not worth its cost until (a) the scheduler-seam and type-chunk levers
 are exhausted AND (b) the process-op native program independently wants real
 frames. DREAM's answer stays the process-owned continuation stack. **The one
 piece of BeamAsm's call model that DOES transfer is the shared-fragment pattern**
-(emit cold/common sequences once, reach them via a trampoline) -- DREAM's
+(emit cold/common sequences once, reach them via a trampoline); DREAM's
 cold-exit outliner already does this for materialisation code; generalising it
 would trim the uniform icache/layout cost ADR 0024 measured (~1.9% task-clock).
 
@@ -342,7 +350,7 @@ would trim the uniform icache/layout cost ADR 0024 measured (~1.9% task-clock).
 **A remote call resolves through the export entry's dispatch table**
 (`x86/instr_call.cpp:120`, `emit_setup_dispatchable_call`, `beam_asm.hpp:582`):
 the code loads `Export*`, then indexes `Export->dispatch.addresses[active_code_ix]`
--- a `mem(RET, CodeIndex, 3, offsetof(addresses))` i.e. `addresses[code_ix]`
+, a `mem(RET, CodeIndex, 3, offsetof(addresses))` i.e. `addresses[code_ix]`
 scaled by 8. `Export` leads with the dispatchable (`export.h:40`), and
 `ErtsDispatchable` is just the per-code-index native-address array
 (`code_ix.h:83`).
@@ -380,12 +388,12 @@ slots. Instead:
 - A `JitCache::retire` graveyard keeps a deopt-evicted callee alive until the
   next epoch clear so a baked literal reference never dangles (the UAF guard).
 
-**Transfer verdict -- the shape TRANSFERS and DREAM should adopt it.** OTP's
+**Transfer verdict: the shape TRANSFERS and DREAM should adopt it.** OTP's
 code-index-versioned per-MFA dispatch slot is strictly better than DREAM's
 global epoch + baked-FuncId + whole-cache-clear:
 - It makes cross-module calls resolve through a stable slot instead of a baked
   `FuncId`, so the caller does NOT need a per-site epoch guard (the slot itself
-  carries the current target -- a reload rewrites the slot, exactly like
+  carries the current target; a reload rewrites the slot, exactly like
   `addresses[code_ix]`).
 - It lets old and new code coexist per code-index instead of clearing the whole
   cache on every reload.
@@ -424,14 +432,14 @@ symbolises them via `erts_lookup_function_info`.
 CPs and no `c_p->catches` scan. A raise, a `try`/`catch` body, or any op that can
 throw currently forces the whole region to the interpreter, which owns exception
 shape, stacktrace construction, and catch semantics (this is by design and
-correct -- the region is pure up to the deopt point, so the interpreter re-run
+correct: the region is pure up to the deopt point, so the interpreter re-run
 reproduces the exact `badmatch`/`badarg`/stacktrace). The static-`erlang:++/2`
 and `GetRecordField` lowerings explicitly "deopt instead of constructing a native
 exception" for this reason. W3b's never-returning-error call-out lowers a
-`call_ext erlang:error/1` to an unconditional jump to the deopt/unwind block --
+`call_ext erlang:error/1` to an unconditional jump to the deopt/unwind block,
 no native exception, no leak on the cold path.
 
-**Transfer verdict -- PARTIAL, and DREAM's answer is deliberately different.**
+**Transfer verdict: PARTIAL, and DREAM's answer is deliberately different.**
 BeamAsm's stack-scan-for-catch and CP-chain stacktrace assume the native stack
 IS the Erlang stack (section 4), which DREAM rejected. So DREAM cannot copy the
 mechanism. But DREAM does NOT need to for the common case: most exceptions in hot
@@ -439,9 +447,9 @@ code are COLD (error paths), and deopt-on-raise is correct and adequate there.
 The corpus's 8.6%-primary "exception" blocker is functions whose BODY contains a
 `try`/`catch` or a raise, forcing deopt even when the exception never fires on
 the hot path. The DREAM increment (A3 in the program doc) is therefore **split
-the catch handler to a cold deopt block** -- run the body native, and on a raise
-(or on entering the catch handler) deopt into the interpreter that owns the catch
--- NOT a native `handle_error` analog. A full native catch is a much larger
+the catch handler to a cold deopt block**: run the body native, and on a raise
+(or on entering the catch handler) deopt into the interpreter that owns the
+catch, rather than a native `handle_error` analog. A full native catch is a much larger
 build (materialise + a Rust `handle_error` + interpreter-frame reconstruction of
 the catch target) and is only justified if profiling ever shows a HOT try/catch
 body, which OTP-idiomatic code rarely has.
@@ -453,7 +461,7 @@ body, which OTP-idiomatic code rarely has.
 **A fun is called through the same dispatchable.** `emit_call_fun`
 (`x86/instr_fun.cpp:397`) header-tests the `ErlFunThing` (thing_word carries
 `FUN_SUBTAG | arity`), loads `entry`, and resolves the native address via
-`emit_setup_dispatchable_call` -- i.e. `entry.disp->addresses[active_code_ix]`,
+`emit_setup_dispatchable_call`, i.e. `entry.disp->addresses[active_code_ix]`,
 the SAME table shape as exports (`erl_fun.h:65`, `beam_asm.hpp:582`). Local funs
 spill their free vars into X regs via a per-lambda trampoline before entry
 (`instr_fun.cpp:174`). The loader supplies fast paths that elide the box/arity
@@ -470,19 +478,19 @@ error handler if unknown), and the returned `Export*` is indexed
 call. `MakeFun` builds the closure term but calling it crosses back to the
 interpreter.
 
-**Transfer verdict -- TRANSFERS, and it is a clean increment ON TOP of the
+**Transfer verdict: TRANSFERS, and it is a clean increment ON TOP of the
 dispatch table.** Once DREAM has a per-MFA (or per-FuncId) dispatch slot
 (section 5), a fun call is: header-test the closure term, resolve its target
 FuncId, dispatch through the slot (with the free-var spill DREAM's `MakeFun`
 already knows). It depends on the dispatch-table foundation and is sequenced
 after it (A2 in the program doc). Apply is the same resolution with a runtime
-MFA lookup -- lower-frequency, later.
+MFA lookup, lower-frequency, later.
 
 ---
 
 ## 8. Dispatch-table shape
 
-**Per-module metadata is `BeamCodeHeader.functions[]`** -- a flexible array of
+**Per-module metadata is `BeamCodeHeader.functions[]`**, a flexible array of
 `ErtsCodeInfo*`, one per function, filled at codegen with each function's native
 entry (`beam_code.h:60,129`, `beam_jit_common.cpp:238`). `ErtsCodeInfo` carries
 the MFA and a breakpoint flag; the native entry is the code immediately after it
@@ -496,7 +504,7 @@ per-thread `JITModule`, storing a Cranelift `FuncId` per compiled function. Ther
 is no process-visible, code-index-versioned dispatch array; resolution is either
 a same-`JITModule` `FuncId` (baked) or a deopt.
 
-**Transfer verdict -- TRANSFERS as the program's foundation.** DREAM should grow
+**Transfer verdict: TRANSFERS as the program's foundation.** DREAM should grow
 a persistent, code-index-versioned, per-MFA dispatch slot table (native entry OR
 interpreter-trampoline per generation), the direct analog of
 `ErtsDispatchable.addresses[code_ix]`. This is the single structure that
@@ -509,15 +517,15 @@ doc's first increment builds.
 
 | BeamAsm mechanism | DREAM equivalent today | Transfers? |
 | --- | --- | --- |
-| Core state in pinned regs (c_p/HTOP/E/FCALLS/code_ix) | JitFrame + CurrentProcessSlot + code_load_epoch | Partial -- DREAM lifts hot values to native regs (better); has no `c_p` register (safe-Rust identity slot instead) |
+| Core state in pinned regs (c_p/HTOP/E/FCALLS/code_ix) | JitFrame + CurrentProcessSlot + code_load_epoch | Partial: DREAM lifts hot values to native regs (better); has no `c_p` register (safe-Rust identity slot instead) |
 | X regs in process-resident array | Shared-frame X slab | Yes (already so) |
-| Y regs = native stack slots (`E=rsp`) | Cranelift-owned frame + process-owned cont stack | **NO** -- the biggest fork |
+| Y regs = native stack slots (`E=rsp`) | Cranelift-owned frame + process-owned cont stack | **NO**: the biggest fork |
 | GC precise by materialisation + Live count, no stack maps | Slot-boundary GC, materialise at yield/return | Yes, as a SIMPLIFICATION DREAM barely needs |
-| Reductions in a register, dec at entry, spill at boundary | Per-block CFG-exact charge + HotBudget SSA | Yes -- DREAM is more precise; register-resident for generic bodies rejected with cause |
+| Reductions in a register, dec at entry, spill at boundary | Per-block CFG-exact charge + HotBudget SSA | Yes: DREAM is more precise; register-resident for generic bodies rejected with cause |
 | Native call/ret on process stack, RAS-predicted, O(1) yield | Inline / native JIT->JIT call / cont-stack CPS | **NO** for the native-stack half; cont-stack is DREAM's answer |
 | Cross-module via `Export.addresses[active_code_ix]` | epoch + baked FuncId + whole-cache-clear + co-residence | Shape transfers; DREAM should ADOPT the code-index slot |
-| Exceptions via c_p->freason + tagged-catch stack scan + C handle_error | Deopt to interpreter | Partial -- DREAM keeps deopt; adds cold-catch-split, not native handle_error |
-| Funs/apply via the fun's dispatchable | Reject / interpret | Yes -- clean increment on top of the dispatch table |
+| Exceptions via c_p->freason + tagged-catch stack scan + C handle_error | Deopt to interpreter | Partial: DREAM keeps deopt; adds cold-catch-split, not native handle_error |
+| Funs/apply via the fun's dispatchable | Reject / interpret | Yes: clean increment on top of the dispatch table |
 | Per-function metadata `functions[]` / dispatch array | JitCache `(m,f,a) -> FuncId` | Transfers as the persistent per-MFA slot table |
 
 **Biggest does-not-transfer finding:** the Erlang-stack-as-native-stack
@@ -531,10 +539,10 @@ real but the recursion rows already PASS the bar, so the fork stays deferred.
 **Second-biggest finding (a SIMPLIFICATION, not a gap):** BeamAsm's entire
 GC-at-native-code discipline (materialise-before-every-alloc, Live counts) exists
 to survive mid-execution GC that DREAM's slot-boundary collector does not do.
-DREAM needs no stack maps and no per-alloc Live machinery -- it materialises once
+DREAM needs no stack maps and no per-alloc Live machinery; it materialises once
 per region suspension. Do not add stack maps.
 
-**Cheap-lever flags (days, not weeks) -- with an honest caveat.** The study did
+**Cheap-lever flags (days, not weeks), with an honest caveat.** The study did
 NOT find an unpulled cheap STRUCTURAL BeamAsm trick; the structural wins
 (dispatch table, real frames) are all weeks-plus. The genuinely cheap items are
 DENSITY levers, and both are already identified rather than newly discovered:
@@ -544,10 +552,10 @@ DENSITY levers, and both are already identified rather than newly discovered:
    hardware flags do it in ~1 extra op. Hits fib's cont-2 add, tailchain's
    per-iteration `Acc+1`, mutual's adds. Days-scale, self-contained, measured on
    the recursion counters. This is NOT how BeamAsm does it (BeamAsm SKIPS the
-   check via the type chunk) -- it is the safe-Rust way to cheapen the check DREAM
+   check via the type chunk); it is the safe-Rust way to cheapen the check DREAM
    cannot always skip.
 2. **Type-chunk guard/overflow elision (#55, IN FLIGHT)** IS BeamAsm's actual
-   cheap trick -- "skipped overflow test because the result is always small",
+   cheap trick, "skipped overflow test because the result is always small",
    "simplified test for small operands" (`type-chunk-plumbing.md`). It is already
    the in-progress lane; flag it here only to confirm DREAM is pulling the right
    BeamAsm lever, not a new one.
