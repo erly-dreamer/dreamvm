@@ -1,4 +1,18 @@
-//! DREAM-native implementation of the ported NIF example.
+//! Hand-written DREAM port of the Rustler NIF checked by this example.
+//!
+//! The same corpus runs three ways and must produce byte-identical ETF:
+//! stock BEAM with Rustler (the oracle), this hand-written `#[bif]` port,
+//! and the unchanged Rustler crate built through the compatibility shim
+//! (`dream.build.rustler.toml` sets `rustler_shim = true`). This file is the
+//! middle leg. `register_nif_interception!` acknowledges the Elixir
+//! wrapper's `load_nif/2` call so the port keeps the same module and
+//! function names, and each `#[bif]` mirrors its Rustler `#[nif]` twin in
+//! `../rustler/src/lib.rs` body for body, returning the same observable
+//! values through DREAM's own codec types.
+//!
+//! See `README.md` for the three legs and the shim-versus-port table, and
+//! `docs/rust-interop/19-native-functions.md` with
+//! `docs/rust-interop/20-rustler-resources.md`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
