@@ -1,11 +1,15 @@
 # Testing experience
 
-Status: design search, with pillar 1's Rust wrapper landed (see the Pillar 1
-status note below). Except where a pillar records landed work, nothing here is
-committed API. This document maps the space of testing capabilities DREAM can
-offer that the BEAM ecosystem cannot, ranks them, and names the seams each one
-needs. Implementation increments should be dispatched from the sequencing
-section at the end.
+Status: design search with implementation landing incrementally. Pillars 1
+(hermetic in-process clusters), 2 (connection- and frame-level fault injection),
+and 3 (virtual time, including the BEAM-facing `dreamvm_test` /
+`DreamVM.Test.Clock` veneer) have landed their Rust foundations and, for
+pillar 3, the BEAM door; see each pillar's status note below. Pillars 4
+through 11 remain design-only; except where a pillar records landed work,
+nothing here is committed API. This document maps the space of testing
+capabilities DREAM can offer that the BEAM ecosystem cannot, ranks them, and
+names the seams each one needs. Implementation increments should be dispatched
+from the sequencing section at the end.
 
 ## The bar
 
@@ -14,22 +18,22 @@ term codec, and distribution transport in safe Rust, and can run many VMs in
 one OS process. Those are exactly the levers a test harness wants and exactly
 what OTP's C internals never expose. The bar for everything below: it must be
 meaningfully better than what ExUnit, common_test, PropEr/StreamData, meck/Mox,
-`peer`, or Concuerror already do — not a rewrite of them with a `dreamvm`
+`peer`, or Concuerror already do, not a rewrite of them with a `dreamvm`
 prefix. When an idea reduces to "the BEAM one, but ours," drop it.
 
 The audience is two-sided and the experience must feel native on both:
 
-- `dreamvm-test` — the Rust crate (exists; owns the oracle/differential
+- `dreamvm-test`, the Rust crate (exists; owns the oracle/differential
   helpers today).
-- `dreamvm_test` — the Erlang-visible module, per the naming law.
-- `DreamVM.Test` — the Elixir namespace, integrating with ExUnit idiom
+- `dreamvm_test`, the Erlang-visible module, per the naming law.
+- `DreamVM.Test`, the Elixir namespace, integrating with ExUnit idiom
   (`use DreamVM.Test.Cluster`, tags, async-safe).
 
 One substrate, three doors. The BEAM-facing modules are thin verbs over the
 same scheduler-owned effects the Rust API uses; there is never a second
-implementation behind the Erlang names. How that BEAM-facing door is built --
-the `dreamvm_test` dispatch primitive, its capability-gated presence, and which
-pillar to veneer first -- is proposed in
+implementation behind the Erlang names. How that BEAM-facing door is built
+(the `dreamvm_test` dispatch primitive, its capability-gated presence, and
+which pillar to veneer first) is proposed in
 [beam-test-veneer.md](beam-test-veneer.md).
 
 ## Safety posture
@@ -49,7 +53,7 @@ back; assertions observe at slot boundaries where state is coherent.
 
 ### 1. Hermetic in-process clusters
 
-Status quo: multi-node BEAM tests use `peer`/`ct_master` — real OS processes,
+Status quo: multi-node BEAM tests use `peer`/`ct_master`, real OS processes,
 EPMD and port juggling, seconds of startup, flake under parallelism, teardown
 leaks. Most teams simply do not write multi-node tests.
 
@@ -119,9 +123,9 @@ capability flag through `dreamvm-native`'s production `VmConfig` now would add
 test-only surface to the production boot path for no reachable consumer.
 
 Dogfood: `crates/dreamvm-test/tests/test_cluster.rs` re-expresses the
-`partition_heal` acceptance scenario over `TestCluster` -- full mesh, kill a
+`partition_heal` acceptance scenario over `TestCluster`: full mesh, kill a
 member (survivors observe it leave), restart it (survivors observe it rejoin
-under the same identity) -- with none of the raw-`DreamNode` listener/accept/poll
+under the same identity), with none of the raw-`DreamNode` listener/accept/poll
 ceremony. A blocking twin lives in
 `crates/dreamvm-node/tests/local_cluster_embed.rs`.
 
@@ -137,7 +141,7 @@ BEAM-native; wire-level corruption tests essentially do not exist outside VM
 implementers' own suites.
 
 DREAM owns every peer connection, so a per-link policy hook can drop, delay,
-duplicate, reorder, corrupt, or sever traffic — and a tap can record frames
+duplicate, reorder, corrupt, or sever traffic, and a tap can record frames
 with decoded ETF (`dreamvm dist-tap`, tcpdump for distribution). The same
 hook is the MITM seam for security testing and the record/replay seam for
 debugging.
@@ -192,7 +196,7 @@ whether they touch production public API:
   consulted in the inbound drive loop (`poll_all`, between the concurrent
   gather and the per-peer route), keyed by source peer `NodeName`; it is empty
   in production and does *not* change `DistTransport` or erly. It faults only the
-  SEND family (`Send`/`RegSend`/`SendSender`/`AliasSend`/`AltactSigSend`) --
+  SEND family (`Send`/`RegSend`/`SendSender`/`AliasSend`/`AltactSigSend`);
   control frames always pass through in order, so the connection's bookkeeping is
   never corrupted. Reordering and dropping decoded frames after the wire
   delivered them never desynchronises the byte stream; it is a receiver-side
@@ -204,7 +208,7 @@ whether they touch production public API:
   `delay` is deferred to the pillar-3 virtual clock (a wall-clock delay flakes; a
   drive-count delay is a confusing unit).
 
-- **Byte-level corruption + a true in-memory transport (CROSS-CUTTING -- flag
+- **Byte-level corruption + a true in-memory transport (CROSS-CUTTING: flag
   before building).** "Corrupt a frame's bytes" and "nothing touches real TCP"
   both require raw bytes with no socket. The only ways to get there are (a) a new
   public `DistTransport` arm in the production `dreamvm-distribution` crate that
@@ -235,7 +239,7 @@ Increment 1 (connection-level): `TestCluster` gains `sever(a, b)`,
 `partition(&[..], &[..])` (sever every cross-group link), and `heal()`
 (reconnect every severed link and re-verify the mesh); `LocalCluster` gains the
 same over its `NodeName` API plus `severed_links()`. Dogfood: `partition_heal`
-is re-expressed over `TestCluster` -- a single-link sever (`n3` stays connected
+is re-expressed over `TestCluster`: a single-link sever (`n3` stays connected
 to both sides), `nodedown` observed by the survivors, then `heal` and `nodeup`.
 
 Increment 2 (frame-level): `TestCluster` / `LocalCluster` gain
@@ -244,7 +248,7 @@ Increment 2 (frame-level): `TestCluster` / `LocalCluster` gain
 by the `DreamNode` `LinkFaultController` described above. Dogfood: over a
 committed `msg_probe` collector fixture, `a` sends a sequence to a collector on
 `b`; with two messages dropped `b` records `[3, 4, 5]`, and with a reorder window
-of three it records `[3, 2, 1]` -- while the link stays up. All verbs are
+of three it records `[3, 2, 1]`, while the link stays up. All verbs are
 capability-gated on `TestCluster`.
 
 The in-memory transport and byte-corruption remain the cross-cutting decision
@@ -280,7 +284,7 @@ timeout test in every user's suite.
 Every monotonic reader in DREAM already funnels through two free functions in
 `dreamvm-timer` (layer 5): `now_ms()` / `now_ns()`. The timer wheel is
 deliberately clock-free (it takes an explicit `now`), so *timer arming, timer
-firing, and `erlang:monotonic_time` all read those two functions* -- roughly
+firing, and `erlang:monotonic_time` all read those two functions*, roughly
 twenty call sites across `dreamvm-sched` and `dreamvm-process` plus the BIF.
 That single chokepoint is the seam.
 
@@ -290,7 +294,7 @@ by the scheduler at slot start, exactly where it already installs the current-VM
 globals. `now_ns()` becomes: if a virtual clock is installed on this thread and
 enabled, return its `mono_ns`; else the unchanged `Instant`-epoch read. A
 production VM installs no virtual clock, so its path is one thread-local check
-plus the identical OS read -- the perf-sacrosanct constraint is met without an
+plus the identical OS read; the perf-sacrosanct constraint is met without an
 `Arc` clone or a lock on the hot path (the borrow-free thread-local read is
 cheaper than the existing `current_or_fallback()` Arc RMW). The twenty monotonic
 call sites are **not touched**: virtualising `now_ns()` virtualises all of them.
@@ -298,7 +302,7 @@ call sites are **not touched**: virtualising `now_ns()` virtualises all of them.
 The wall-clock BIFs (`erlang:system_time`, `os:system_time`, `os:timestamp`,
 `erlang:timestamp`, `erlang:now`) read `SystemTime::now()` in
 `dreamvm-bif-erlang`, separately. Under a virtual clock they instead compute
-`monotonic + time_offset` -- the OTP identity `system_time == monotonic_time +
+`monotonic + time_offset`, the OTP identity `system_time == monotonic_time +
 time_offset` that `time_epoch()` already captures once at boot. So freezing or
 advancing the single virtual monotonic value moves system time coherently, and
 `time_offset/0` stays the fixed boot snapshot (single-time-warp semantics, which
@@ -309,10 +313,10 @@ Clock contract under a test VM (recorded here):
 - `erlang:monotonic_time` returns the virtual monotonic value; frozen means
   constant, `advance(D)` adds `D`.
 - `erlang:system_time` / `os:system_time` / `os:timestamp` / `erlang:timestamp`
-  return `virtual monotonic + time_offset` -- they do **not** read the OS
+  return `virtual monotonic + time_offset`; they do **not** read the OS
   wall clock. Under frozen time they are constant; `advance` moves them.
 - `erlang:now/0` stays strictly increasing (its microsecond spin still bumps a
-  counter), so repeated calls under frozen time each advance by 1 us -- the same
+  counter), so repeated calls under frozen time each advance by 1 us, the same
   behaviour OTP's `now/0` has against a stuck clock.
 - `erlang:time_offset/0` is the fixed boot offset, unchanged by freeze/advance.
 - Ownership: `VmRegistries` (layer 6) holds the `Arc<VirtualClock>`; the
@@ -359,12 +363,12 @@ through every time reader) landed first. On top of it:
   through the scheduler-owned `sched_inbox_notify`.
 - **Timeout compression.** `TestClock::compress` engages a mode where an idle
   scheduler (empty run queue) jumps virtual now straight to the next timer
-  deadline instead of parking -- `Scheduler::compress_idle_virtual_clock`,
+  deadline instead of parking; `Scheduler::compress_idle_virtual_clock`,
   called at the top of both park bodies (`do_park_for_io` for the daemon drive,
   `do_park_until_next_timer` for the synchronous drive). A retry loop's 30 s
   backoffs collapse to milliseconds with no explicit `advance` and no
-  per-attempt synchronization. It is suspended -- falling back to a normal park
-  -- whenever a real async-I/O source (an in-flight trap, an armed socket, or an
+  per-attempt synchronization. It is suspended, falling back to a normal park,
+  whenever a real async-I/O source (an in-flight trap, an armed socket, or an
   open port) is pending, so a test mixing real I/O with virtual time never skips
   the wall-clock time that I/O waits on. `unfreeze` leaves the mode. Production
   VMs pay one relaxed atomic load at their idle-park boundary and never engage.
@@ -375,10 +379,10 @@ through every time reader) landed first. On top of it:
   virtual deadline. The daemon/host-runtime drive already re-drives on its 1 ms
   idle-park backstop, so it needs no separate cap. Production VMs
   (`virtual_clock_enabled()` false) keep their exact real-deadline sleep.
-- **Dogfoods.** `dreamvm-test/tests/virtual_clock.rs`: (1) freeze/advance --
+- **Dogfoods.** `dreamvm-test/tests/virtual_clock.rs`: (1) freeze/advance:
   freezes time, starts a compiled monitor that parks on a 30-second `receive
   ... after`, proves the timeout is held while frozen, then advances across the
-  deadline and observes it fire; (2) compression -- a compiled retry worker
+  deadline and observes it fire; (2) compression: a compiled retry worker
   that backs off 30 s between ten attempts reports exhaustion in milliseconds
   under `compress`, with no explicit `advance`. Both deterministic, ~ms rather
   than tens of seconds.
@@ -397,7 +401,7 @@ deadline nor compresses. Both dogfoods therefore drive a compiled fixture. For
 the freeze/advance dogfood there is a second reason: an external call that
 yields between an announcement send and the arm (e.g. `timer:sleep`) can land
 the arm after the manual `advance`, so that fixture keeps `Sink ! armed` and
-its `receive ... after` in one uninterrupted slot -- a message fence, not a
+its `receive ... after` in one uninterrupted slot, a message fence, not a
 wall-clock settle. Compression sidesteps that race entirely: it advances to
 whatever deadline is armed, so it needs no arm/advance ordering.
 
@@ -445,7 +449,7 @@ the tables:
 
 The backlog's test-helper candidates (readable state snapshots, delivery
 assertions, truncation-aware differential errors, incident bundles) are this
-pillar — the cluster/testing program and those entries should merge rather
+pillar; the cluster/testing program and those entries should merge rather
 than proceed separately.
 
 Needs: scheduler-owned snapshot reads (coherent at slot boundaries), a term
@@ -478,12 +482,12 @@ hooks in the three front ends.
 
 ### 7. Parallel-safe mocking: per-VM code overlays and capability sandboxes
 
-Status quo: meck rewrites a module globally through the code server —
+Status quo: meck rewrites a module globally through the code server;
 `async: false`, global pollution, load-order hazards. Mox is behaviour-only
 and requires the code under test to have been written for injection.
 
-DREAM loads code per VM. A test VM can carry a module *overlay* — "in this VM,
-`os:timestamp/0` is this fixture, `httpc:request/1` is that stub" — without
+DREAM loads code per VM. A test VM can carry a module *overlay* ("in this VM,
+`os:timestamp/0` is this fixture, `httpc:request/1` is that stub"), without
 touching any sibling VM. Mocking becomes parallel-safe by construction, and
 un-mockable-by-design code (hard calls to `os:`, NIF-backed modules) becomes
 mockable because the VM, not a rewriting library, owns dispatch.
@@ -521,12 +525,12 @@ test-only snapshot mechanism first.
 Status quo: the two ecosystems test in isolation. A BEAM test cannot express
 "and now assert what the Rust side saw"; a Rust test drives BEAM code through
 whatever surface exists but cannot stand in *for* BEAM code. The boundary
-itself — where mixed applications actually break — is the least-tested layer.
+itself (where mixed applications actually break) is the least-tested layer.
 
 The space, from either direction:
 
 - **BEAM test calling Rust fixtures**: register a Rust test service and call
-  it as `DreamVM.Test.rust(:fixture_name, args)` — no gen_server ceremony,
+  it as `DreamVM.Test.rust(:fixture_name, args)`, no gen_server ceremony,
   typed decode on the Rust side, one line on the BEAM side.
 - **Rust standing in for BEAM, BEAM standing in for Rust**: swap either side
   of a service boundary with a double written in the other language. A Rust
@@ -534,7 +538,7 @@ The space, from either direction:
   to compile in the test); an Elixir module replaces a Rust service (lets the
   BEAM team test their side without building the Rust crate).
 - **Rust closures as BEAM funs**: pass a Rust closure where BEAM code expects
-  a fun — a `handle_call` override, a comparator, a callback. Today that
+  a fun: a `handle_call` override, a comparator, a callback. Today that
   requires a registered process and a protocol; ergonomically it should be
   one combinator on the test VM.
 - **Test-scoped BIF interception from Rust**: override `rand:*`,
@@ -575,7 +579,7 @@ DREAM can offer:
   cluster test in a Jepsen/Elle-compatible format, so users get
   linearizability checking without us reimplementing a checker.
 - The differential harness as a product: "run this suite against DREAM and
-  against the pinned OTP, diff the observable behavior" — for library
+  against the pinned OTP, diff the observable behavior", for library
   authors who want to certify against both, and coincidentally a coverage
   amplifier for our own compatibility program.
 
@@ -586,7 +590,7 @@ gates a library on "this got slower" because the signal is unusable.
 
 DREAM charges reductions deterministically for a fixed schedule. With virtual
 time (pillar 3) and eventually seeded scheduling (pillar 4), a test can
-assert a *reduction budget* — `assert_budget(fn, 50_000 reductions)` — and
+assert a *reduction budget* (`assert_budget(fn, 50_000 reductions)`) and
 get a stable, host-independent performance gate. Allocation budgets
 (process-heap words) follow the same shape. This turns performance into an
 ordinary CI assertion, which no BEAM shop has today.
@@ -599,23 +603,23 @@ measure (native code cycles, GC timing).
 
 Value against dependency order, not strict priority:
 
-1. **Pillar 2 seam + pillar 1 wrapper** — fault injection hook and the
+1. **Pillar 2 seam + pillar 1 wrapper**: fault injection hook and the
    per-test cluster experience over `LocalClusterConfig`. Immediately
    dogfoodable; the transport trait is co-designed with the API review.
-2. **Pillar 5 forensics** — merges with the existing test-helper backlog
+2. **Pillar 5 forensics**: merges with the existing test-helper backlog
    entries; no new runtime seams beyond snapshot reads and the term diff.
-3. **Pillar 3 virtual clock** — narrow seam, giant payoff; unblocks 11.
-4. **Pillar 9 cross-boundary hooks** — mostly dress over existing seams; do
+3. **Pillar 3 virtual clock**: narrow seam, giant payoff; unblocks 11.
+4. **Pillar 9 cross-boundary hooks**: mostly dress over existing seams; do
    the BIF-interception primitive here since 3 and 7 need it anyway.
-5. **Pillar 7 overlays/sandboxes**, **pillar 6 invariants** — independent
+5. **Pillar 7 overlays/sandboxes**, **pillar 6 invariants**: independent
    after the interception primitive exists.
-6. **Pillar 10** — after the verbs settle; generators can start earlier on
+6. **Pillar 10**: after the verbs settle; generators can start earlier on
    the Rust side.
-7. **Pillar 4 DST**, **pillar 8 snapshot fixtures**, **pillar 11 budgets** —
+7. **Pillar 4 DST**, **pillar 8 snapshot fixtures**, **pillar 11 budgets**:
    v0.9-scale; v0.8's job is reserving their seams.
 
 The BEAM-facing `dreamvm_test` / `DreamVM.Test` veneer lands *last* in each
-pillar, after the Rust verbs have been dogfooded by our own suites — the
+pillar, after the Rust verbs have been dogfooded by our own suites; the
 Erlang-visible surface is the hardest to rename. Its build is proposed in
 [beam-test-veneer.md](beam-test-veneer.md): the dispatch primitive is
 [native-module-export.md](native-module-export.md) (already built for the
@@ -627,7 +631,7 @@ it is absent on production, and pillar 3 is the recommended first veneer.
 - Capability-gated at VM construction; absent means absent, not disabled.
 - Pure-BEAM code on a default VM observes BEAM semantics unchanged; every
   pillar is additive (stewardship: beam-compatibility.md).
-- One implementation, three doors — the BEAM modules never grow semantics the
+- One implementation, three doors: the BEAM modules never grow semantics the
   Rust API lacks.
 - Integrate with ExUnit/common_test/eunit as helpers, hooks, and case
   templates. Do not build a test runner.
