@@ -494,8 +494,3 @@ match node.spawn_process_blocking(spec) {
     other => panic!("expected init failure, got {other:?}"),
 }
 ```
-
-The focused suites under `crates/dreamvm-host-runtime/tests` cover raised eval
-exceptions, init failures, timeouts, linked exits, panic reasons, and each
-process home. Fiber cancellation and panic behavior are covered in
-`crates/dreamvm-fiber` and `crates/dreamvm-sched/tests/fiber_integration.rs`.
