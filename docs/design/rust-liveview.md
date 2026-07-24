@@ -1,16 +1,17 @@
 # Rust LiveView
 
-A Phoenix LiveView application whose application code is 100% Rust. Phoenix's
+Write a Phoenix LiveView view whose application code is 100% Rust. Phoenix's
 channels, transport, and diff engine keep running as BEAM bytecode; the Rust
 surface produces `Phoenix.LiveView.Rendered`-compatible trees and Phoenix
 diffs them. The app developer writes no Elixir: a DREAM-shipped generic
 adapter module proxies the LiveView behaviour callbacks to a registered Rust
 view.
 
-The v0.8 slice is a demo-grade vertical: mount, render+diff, handle_event,
-server push. Components, uploads, comprehension diffs, and live navigation
-follow the demo's evidence. The generalizing dispatch primitive is specified
-in [native-module-export.md](native-module-export.md); this document owns the
+What works today is the core vertical: mount, render and diff, `handle_event`,
+and server push, exercised end to end by the `dreamvm-tokenboard-liveview`
+counter example. Not yet supported: components, uploads, comprehension diffs,
+and live navigation. The generalizing dispatch primitive is specified in
+[native-module-export.md](native-module-export.md); this document owns the
 LiveView-specific surface and the Elixir-idiom-to-Rust-idiom mapping record.
 
 ## Verified wire contract
@@ -27,18 +28,18 @@ recalled from memory). Citations are file:line into that package.
 defstruct [:static, :dynamic, :fingerprint, :root, caller: :not_available]
 ```
 
-- `static :: [String.t()]` — literal segments. The engine maintains
+- `static :: [String.t()]`: literal segments. The engine maintains
   `length(static) == length(dynamic slots) + 1`; dynamics are interleaved
   between consecutive statics.
-- `dynamic :: (boolean() -> [dyn()])` — **a fun of one boolean**
+- `dynamic :: (boolean() -> [dyn()])`: **a fun of one boolean**
   (`track_changes?`), engine.ex:119. Each returned element is
   `dyn() :: nil | iodata() | Rendered.t() | Comprehension.t() | Component.t()`
   (engine.ex:110-115). `nil` means "unchanged slot".
-- `fingerprint :: integer()` — an opaque equality token. The diff engine
+- `fingerprint :: integer()`: an opaque equality token. The diff engine
   only compares it against the print tree
   (`lib/phoenix_live_view/diff.ex:400,421`); any stable integer that changes
   when the static structure changes is valid.
-- `root :: nil | true | false` — whether the template has a single static
+- `root :: nil | true | false`: whether the template has a single static
   root tag; the diff emits `:r => 1` on a fresh render when set
   (diff.ex:421-442).
 
@@ -54,7 +55,7 @@ shapes; both are out of the v0.8 vertical.
 
 - fingerprint matches the print tree → `invoke_dynamic(rendered, changed?)`
   and only non-`nil` dynamics emit (diff.ex:400-419);
-- fingerprint differs → `invoke_dynamic(rendered, false)` — a **full
+- fingerprint differs → `invoke_dynamic(rendered, false)`, a **full
   render**; every slot must return its real value, never `nil`
   (diff.ex:421-442).
 
@@ -86,7 +87,7 @@ dynamic is serialized at its slot index; a `nil` is skipped
 Assigns carry a `__changed__` map (`%Socket{assigns: %{__changed__: %{}}}`,
 `lib/phoenix_live_view/socket.ex:61-67`). `Phoenix.Component.assign` records
 changed keys through `Utils.force_assign` (utils.ex:89-111);
-`render_assigns/1` passes the full assigns map — including `__changed__` —
+`render_assigns/1` passes the full assigns map (including `__changed__`)
 into `render/1` (renderer.ex:121-124). The compiled template's dynamic fun
 consults `__changed__` when its boolean is `true` and returns `nil` for
 slots whose referenced assigns are all unchanged (engine.ex:206-219). The
@@ -121,24 +122,24 @@ One generic, DREAM-shipped Elixir module (`DreamVM.LiveView.Adapter`),
 committed as source plus a pinned-toolchain `.beam` fixture (the
 `crates/dreamvm-sched/sources/` pattern, compiled with `elixirc` instead of
 `erlc`). It is the only BEAM code in the system that the LiveView behaviour
-sees, and it exists because DREAM has no native closures —
+sees, and it exists because DREAM has no native closures:
 `Rendered.dynamic` must be a real BEAM fun, so BEAM code must mint it.
 
 It is Elixir for its audience (LiveView users reading the mechanism) and
 for native module naming, but deliberately **not** `use Phoenix.LiveView`:
 every Phoenix call in it is a plain runtime remote call, so the fixture
-compiles with the pinned `elixirc` alone — no Hex dependency tree at
-regeneration time — and stays decoupled from the pinned phoenix_live_view
+compiles with the pinned `elixirc` alone (no Hex dependency tree at
+regeneration time) and stays decoupled from the pinned phoenix_live_view
 version.
 
-- `'__live__'() -> 'Elixir.Phoenix.LiveView':'__live__'([]).` —
+- `'__live__'() -> 'Elixir.Phoenix.LiveView':'__live__'([]).`:
   version-proof delegation.
-- `mount(Params, Session, Socket)` — reads the view key from the route
+- `mount(Params, Session, Socket)`: reads the view key from the route
   session (`"dreamvm_view"`), calls the mount dispatch BIF, merges the
   returned initial assigns (plus a private `'__dreamvm_view__'` assign
   carrying the key) via `'Elixir.Phoenix.Component':assign/2`, returns
   `{ok, Socket1}`.
-- `render(Assigns)` — fetches `{Statics, Fingerprint, Root}` from the
+- `render(Assigns)`: fetches `{Statics, Fingerprint, Root}` from the
   template dispatch BIF and builds the `Rendered` struct-map directly:
 
   ```erlang
@@ -154,7 +155,7 @@ version.
   The closure captures the full assigns map (including `__changed__`), so a
   later `dynamic.(false)` full render re-enters Rust with the same assigns
   and the correct tracking flag.
-- `handle_event(Event, Payload, Socket)` / `handle_info(Msg, Socket)` —
+- `handle_event(Event, Payload, Socket)` / `handle_info(Msg, Socket)`:
   call their dispatch BIFs with the event/message and the current assigns;
   the BIF returns `{reply | noreply, ChangedAssigns}`; the adapter merges
   through `assign/2` and returns the exact tuple shape the channel
@@ -174,9 +175,9 @@ Synchronous `#[bif]`s with `wants_env = true`
   view's compiled template.
 - `mount(ViewKey, Params, Session)` → initial assigns map. `EnvOps` gives
   mount the channel process's identity, so a view can arm a server-push
-  timer (`env.send_after` to self) with no process machinery — the timer
+  timer (`env.send_after` to self) with no process machinery; the timer
   message arrives as `handle_info`.
-- `render_dynamics(ViewKey, Assigns, Track)` → `[dyn()]` — decodes the
+- `render_dynamics(ViewKey, Assigns, Track)` → `[dyn()]`: decodes the
   typed assigns struct plus `__changed__`, evaluates each dynamic slot, and
   returns `nil` for a slot whose referenced fields are unchanged when
   `Track` is `true`.
@@ -209,15 +210,15 @@ time, over a build-script `.heex` file pipeline:
 - **Typed assigns need rustc.** The macro rewrites `@field` to
   `assigns.field` in generated code; an unknown assign fails the ordinary
   type check, with the error span mapped onto the template token. No
-  cross-item introspection, no registry of struct fields — the type system
+  cross-item introspection, no registry of struct fields; the type system
   is the checker. A build script cannot place spans into foreign files and
   would re-implement half of this with worse errors.
 - **The static/dynamic split is a pure function of the template**, so it
   belongs at macro expansion exactly as Phoenix computes it at Elixir
   compile time (engine parity, one mental model).
 - A `heex_file!("templates/counter.heex")` variant for external files and
-  editor tooling is additive later — same compiler core, `include_str!`
-  semantics — and does not change this decision.
+  editor tooling is additive later (same compiler core, `include_str!`
+  semantics) and does not change this decision.
 
 ### Compilation model
 
@@ -226,7 +227,7 @@ The macro mirrors `Phoenix.LiveView.Engine`'s output shape:
 - parse the template into `N+1` static literals and `N` dynamic slots;
 - each dynamic slot is a Rust expression (with `@field` sugar) evaluated
   against `&Assigns`, HTML-escaped by default through a `ToHtml` trait
-  (`Raw(...)` opts out) — the `Phoenix.HTML.Safe` equivalent;
+  (`Raw(...)` opts out), the `Phoenix.HTML.Safe` equivalent;
 - each slot records its referenced assign fields; `render_dynamics` returns
   `nil` for a slot when tracking is on and none of its fields appear in
   `__changed__`;
@@ -279,7 +280,7 @@ register_live_view!(Counter);   // inventory registration under NAME
 ```
 
 Unknown template assigns, unknown event fields, and a payload/enum mismatch
-are compile errors or decoded `badarg`s — never silently-empty renders.
+are compile errors or decoded `badarg`s, never silently-empty renders.
 
 ## Mapping cookbook
 
@@ -299,7 +300,7 @@ Elixir framework" work, LiveView or not.
 | Keyword opts (`{:ok, socket, temporary_assigns: [...]}`) | Typed result builder (`MountResult::ok(a).temporary(...)`) | Open keyword lists become closed builders; unknown options are unrepresentable. |
 | Funs in returned terms (`Rendered.dynamic`) | Cannot exist natively; a DREAM-shipped companion `.beam` mints the closure that re-enters Rust | The one place BEAM code is irreplaceable. Generalized as layer 3 of [native-module-export.md](native-module-export.md). |
 | `send(self(), msg)` / `Process.send_after` for server push | `ViewCtx` over `EnvOps` (`send_after` to the channel process) | The callback context object is the capability surface; no global process dictionary equivalents. |
-| Behaviour-callback state threading (socket in/out) | `&mut Assigns` + returned status enum | Mutation-in-place plus an explicit status is more honest in Rust than rebuilding a socket value; the term-level socket never crosses into Rust. |
+| Behaviour-callback state threading (socket in/out) | `&mut Assigns` + returned status enum | Mutation-in-place plus an explicit status is clearer in Rust than rebuilding a socket value; the term-level socket never crosses into Rust. |
 | Module identity (`socket.view`) | Registry key string (`NAME`) carried in a private assign | Rust views are values, not modules; identity is data. |
 
 ## Bindgen feasibility: generating the Rust surface from Elixir/Erlang artifacts
@@ -308,29 +309,29 @@ Assessment only; nothing here is built in the v0.8 program.
 
 ### What is mechanically extractable
 
-- **Behaviour callback lists** — `behaviour_info(callbacks)` is runtime-
+- **Behaviour callback lists**: `behaviour_info(callbacks)` is runtime-
   callable from any loaded module; `-callback` specs live in the abstract
   code chunk when compiled with `debug_info`. Traits with term-shaped
   signatures (`Term -> Term`) are generatable today.
-- **Types on the callback signatures** — `-spec`/`-callback` types, EEP-48
+- **Types on the callback signatures**: `-spec`/`-callback` types, EEP-48
   signatures, the OTP Type chunk (DREAM already parses it for the JIT
   lattice), and Dialyzer success typings from PLTs (DREAM already builds
   PLTs) refine `Term` into structural Rust types. Records and typespecs map
   to structs mechanically.
-- **Struct shapes** — `defstruct` fields are in the module's `__struct__/0`;
+- **Struct shapes**: `defstruct` fields are in the module's `__struct__/0`;
   Elixir 1.21+ typed structs (announced next-milestone after 1.20) will
   make these nominally typed at the source.
 
 ### What is not extractable from artifacts
 
-The macro DX layer — the part people love — lives in **macro
+The macro DX layer (the part people love) lives in **macro
 implementations**, not in post-expansion AST. `~H` compiles to a fun that
 builds `%Rendered{}`; the expansion tells you nothing about the template
 language. `use Phoenix.LiveView`'s expansion is a pile of defs, not the
 contract "implement these four callbacks and return these tuple shapes".
-Every load-bearing fact in the wire-contract section above was recovered by
+Every essential fact in the wire-contract section above was recovered by
 reading framework *source*, not signatures: "dynamic is a fun of
-track_changes", "nil means unchanged", "assign/2 must own `__changed__`" —
+track_changes", "nil means unchanged", "assign/2 must own `__changed__`";
 none of it is encoded in any machine-readable artifact. A generator
 consuming artifacts alone would emit a correct-but-hostile raw layer and
 could not produce this document's design decisions.
@@ -342,10 +343,10 @@ stronger harvest than static artifact walking:
 
 - **Compilation tracers** (`:tracers` compiler option) observe
   `remote_macro`/`local_macro` events with call-site metadata, pairing
-  pre-expansion forms with their expansions — the information that
+  pre-expansion forms with their expansions, the information that
   post-expansion AST destroys.
 - **Live type harvest**: Elixir 1.20 (the repo pins its rc) completes
-  set-theoretic inference across all constructs — guards, whole-body
+  set-theoretic inference across all constructs: guards, whole-body
   inference, cross-clause occurrence typing, row-typed map key tracking
   with `Map.put/delete/replace` transformers, inference across
   dependencies. *Correction, measured by the spike
@@ -362,13 +363,13 @@ stronger harvest than static artifact walking:
   but workable for disciplined DSL macros (router DSLs, Ecto schemas).
   `use`-style macros stay modeled as module contracts, never typed calls.
 - **Fusable type sources DREAM uniquely holds**: live 1.20 inference, the
-  OTP Type chunk, Dialyzer PLTs, EEP-48, and `-spec`s — five sources, one
+  OTP Type chunk, Dialyzer PLTs, EEP-48, and `-spec`s: five sources, one
   host. `Kernel.ParallelCompiler` `profile: :time` now reports per-module
   type-checking cost, so the harvest can be budgeted.
 - **HEEx-derived assigns structs**: the HEEx engine already computes which
   assigns a template touches (it drives change tracking). A
-  template-compile under the observatory can emit the assign set — and,
-  fused with inference, field types — meaning **typed assigns structs are
+  template-compile under the observatory can emit the assign set, and,
+  fused with inference, field types, meaning **typed assigns structs are
   generatable from templates**. That is the eventual replacement for this
   program's hand-written assigns struct; the hand-written struct stays
   correct (and is the shape the generator must hit) for the v0.8 slice.
@@ -378,7 +379,7 @@ stronger harvest than static artifact walking:
 - Static artifact walking alone: **not worth building** beyond trait
   skeletons; it cannot see macro DX and, post-1.20, cannot see the best
   type information either.
-- Compiler observatory: **credible for the raw layer** — behaviour traits
+- Compiler observatory: **credible for the raw layer**, behaviour traits
   with inferred types, records/structs, and template-derived assigns
   structs are all mechanically reachable, and DREAM's position (hosting
   the compiler, already owning Type-chunk and PLT tooling) is a real
