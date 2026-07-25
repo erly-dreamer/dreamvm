@@ -202,16 +202,6 @@ Reporting + lifecycle:
 
 ### Deferred (with engineering reason)
 
-- **Full auto-regeneration for the `gen-bif`/`gen-interp`/
-  `gen-exception` oracles.** These remain spot-checkers that verify a
-  representative subset and direct hand-curation of the remaining
-  entries. Whether the curated-oracle model is an admitted ADR 0008
-  shape (as the jiffy and code-server oracles already are, per
-  `false-positives.md`) or whether these specific oracles should
-  become full regenerators is a stewardship-level question spanning
-  `dreamvm-bif-erlang`, `dreamvm-interp`, and `dreamvm-error`.
-  *Engineering reason:* the contract clarification is cross-crate and
-  belongs in an ADR 0008 amendment, not a unilateral xtask change.
 - **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch has
   reserved arms for both. Current language coverage builds complete Mix and
   Gleam application graphs through the assembly producers instead. A

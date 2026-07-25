@@ -43,8 +43,10 @@
 //! - `gen-loader-oracle`  -- FULL regenerator: project module, export, and
 //!   function-table metadata from pinned OTP's `beam_disasm:file/1` over a
 //!   small set of committed `.beam` fixtures (ADR 0008).
-//! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
-//!   against the pinned OTP. Verifies spawn + is_pid against OTP.
+//! - `gen-process-oracle` -- PARTIAL regenerator: drive each entry's `otp_expr`
+//!   through the pinned OTP, rewrite the deterministic subset of the committed
+//!   process-lifecycle oracle from OTP's actual output, and read the
+//!   non-deterministic subset through verbatim.
 //! - `gen-mailbox-oracle` -- FULL regenerator: drive each of the 15 mailbox
 //!   oracle entries' `otp_expr` (self-send + receive sequences projecting
 //!   `{ConsumedValue, RemainingLen}` or `{First, Second, RemainingLen}` tuples)
@@ -57,25 +59,35 @@
 //!   gc_accounting oracle is curated (DREAM-internal structural invariants, not
 //!   OTP-comparable byte-for-byte). The `gen-all-oracles` sweep runs the
 //!   gc_stress regenerator in verify-only mode (ADR 0008).
-//! - `gen-lists-oracle`   -- spot-check the committed lists:* oracle against
-//!   the pinned OTP. Verifies reverse, sort, member spot-checks against OTP.
-//! - `gen-maps-oracle`    -- spot-check the committed maps:* oracle against
-//!   the pinned OTP.
-//! - `gen-persistent-term-oracle` -- spot-check the committed persistent_term:*
-//!   oracle against the pinned OTP. Verifies put/get/erase/info spot-checks.
+//! - `gen-lists-oracle`   -- FULL regenerator: drive `apply(lists,'F',[Args])`
+//!   per entry through the pinned OTP and rewrite the committed lists:* oracle
+//!   from OTP's actual output. Higher-order entries (`ho_only`) are the curated
+//!   carve-out: their `fun` argument is not in the TOML, so their values are
+//!   read through verbatim.
+//! - `gen-maps-oracle`    -- FULL regenerator: drive each entry's `otp_expr`
+//!   through the pinned OTP and rewrite the committed maps:* oracle from OTP's
+//!   actual output.
+//! - `gen-persistent-term-oracle` -- PARTIAL regenerator: drive each entry's
+//!   `otp_expr` through the pinned OTP, rewrite the deterministic subset of the
+//!   committed persistent_term:* oracle from OTP's actual output, and read the
+//!   non-deterministic subset through verbatim.
 //! - `gen-code-server-oracle` -- PARTIAL regenerator for the committed
 //!   code-server oracle. Authors the 3 driveable code: BIF entries
 //!   (which/is_loaded classification projections) from the pinned OTP; the
 //!   mechanism entries (two-version model, boot-script parser, purge) are
 //!   curated.
-//! - `gen-ets-oracle`     -- spot-check the committed ETS oracle against the
-//!   pinned OTP. Verifies new/insert/lookup/first/select/bag semantics.
-//! - `gen-crypto-oracle`  -- spot-check the committed crypto:hash oracle
-//!   against the pinned OTP.
-//! - `gen-asn1-oracle`    -- fully regenerate the committed dreamvm-bif-asn1
-//!   oracle by driving OTP's asn1rt_nif NIF (encode_per_complete/1,
-//!   decode_ber_tlv/1, encode_ber_tlv/1). Unlike the spot-check generators
-//!   this one writes the oracle TOML; the provenance carries the command.
+//! - `gen-ets-oracle`     -- PARTIAL regenerator: drive each entry's `otp_expr`
+//!   through the pinned OTP, rewrite the deterministic subset of the committed
+//!   ETS oracle from OTP's actual output, and read the non-deterministic subset
+//!   through verbatim.
+//! - `gen-crypto-oracle`  -- FULL regenerator: drive every committed
+//!   `crypto:hash/2`, `crypto:hash_xof/3`, and `crypto:mac/4` call through the
+//!   pinned OTP and rewrite the committed crypto oracle from OTP's actual
+//!   output.
+//! - `gen-asn1-oracle`    -- FULL regenerator: rewrite the committed
+//!   dreamvm-bif-asn1 oracle by driving OTP's asn1rt_nif NIF
+//!   (encode_per_complete/1, decode_ber_tlv/1, encode_ber_tlv/1). The
+//!   provenance carries the command.
 //! - `gen-pg-oracle`      -- spot-check the committed pg oracle against a live
 //!   single-node pg scope on the pinned OTP. Verifies get_members,
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
@@ -93,12 +105,15 @@
 //!   reproducible, so no static wire-byte oracle is generated; live-node
 //!   conformance is the `tests/live_node.rs` integration test (gated on
 //!   `TEST_ERL_SNAME`).
-//! - `gen-zlib-oracle`    -- spot-check the committed zlib:* oracle against the
-//!   pinned OTP. Verifies compress/uncompress, gzip/gunzip, zip/unzip outputs.
-//! - `gen-exception-oracle` -- fully regenerate the committed exception oracle
-//!   from the pinned OTP (matching `gen-asn1-oracle`): each entry's reason is
-//!   captured from `try <expr> catch Class:R -> io:format("~p~n",[R]) end`, so
-//!   the committed value is OTP's actual output, not a transcription. Covers all
+//! - `gen-zlib-oracle`    -- PARTIAL regenerator: drive each compression
+//!   entry's `input_hex` through the pinned OTP and rewrite the committed
+//!   zlib:* oracle's `compressed_hex` fields from OTP's actual binary output.
+//!   Error entries are read through verbatim.
+//! - `gen-exception-oracle` -- FULL regenerator: rewrite the committed
+//!   exception oracle from the pinned OTP (matching `gen-asn1-oracle`): each
+//!   entry's reason is captured from
+//!   `try <expr> catch Class:R -> io:format("~p~n",[R]) end`, so the committed
+//!   value is OTP's actual output, not a transcription. Covers all
 //!   ten exception-raising scenarios (badarg, badarith, badmatch,
 //!   function_clause, case_clause, if_clause, undef, badfun, badarity,
 //!   system_limit). The `gen-all-oracles` sweep runs it in verify-only mode
@@ -127,10 +142,11 @@
 //!   decode entries (DREAM diverges from jiffy by design) and every exception
 //!   entry (value-only harness). Skips gracefully when git/cc/mise are
 //!   unavailable. `gen-all-oracles` runs the read-only verify path.
-//! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
-//!   aggregate results into a single pass/fail report. All OTP-backed oracles
-//!   are attempted regardless of earlier failures. Useful for pre-tag
-//!   verification (Z4) and CI.
+//! - `gen-all-oracles`    -- run every individual gen-X-oracle's READ-ONLY
+//!   verify path (regenerate in memory, byte-compare against the committed
+//!   file, write nothing) and aggregate results into a single pass/fail report.
+//!   All OTP-backed oracles are attempted regardless of earlier failures.
+//!   Useful for pre-tag verification (Z4) and CI.
 //! - `verify-fixtures`    -- verify that every committed `.erl` source matches
 //!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
 //!   Reports mismatches (source edited without re-running gen-fixtures).
@@ -320,7 +336,9 @@ fn usage() {
     eprintln!("  gen-counters-oracle regenerate the counters:* oracle from pinned OTP (full)");
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-loader-oracle  regenerate the loader projection from pinned OTP (full)");
-    eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
+    eprintln!(
+        "  gen-process-oracle regenerate the process-lifecycle oracle's deterministic subset from pinned OTP"
+    );
     eprintln!("  gen-mailbox-oracle regenerate the mailbox oracle from pinned OTP (full)");
     eprintln!(
         "  gen-messaging-oracle capture OTP mailbox protocol messages as ETF; --verify checks drift"
@@ -328,16 +346,20 @@ fn usage() {
     eprintln!(
         "  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP (full; gc_accounting curated)"
     );
-    eprintln!("  gen-lists-oracle   spot-check the lists:* oracle against pinned OTP");
-    eprintln!("  gen-maps-oracle    spot-check the maps:* oracle against pinned OTP");
     eprintln!(
-        "  gen-persistent-term-oracle  spot-check the persistent_term:* oracle against pinned OTP"
+        "  gen-lists-oracle   regenerate the lists:* oracle from pinned OTP (full; ho_only curated)"
+    );
+    eprintln!("  gen-maps-oracle    regenerate the maps:* oracle from pinned OTP (full)");
+    eprintln!(
+        "  gen-persistent-term-oracle  regenerate the persistent_term:* oracle's deterministic subset from pinned OTP"
     );
     eprintln!(
         "  gen-code-server-oracle      regenerate the driveable code: BIF subset of the code-server oracle from pinned OTP"
     );
-    eprintln!("  gen-ets-oracle     spot-check the ETS oracle against pinned OTP");
-    eprintln!("  gen-crypto-oracle  spot-check the crypto:hash oracle against pinned OTP");
+    eprintln!(
+        "  gen-ets-oracle     regenerate the ETS oracle's deterministic subset from pinned OTP"
+    );
+    eprintln!("  gen-crypto-oracle  regenerate the crypto:hash oracle from pinned OTP (full)");
     eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");
     eprintln!(
         "  gen-pg-oracle      spot-check the pg oracle against a live pg scope on pinned OTP"
@@ -353,8 +375,8 @@ fn usage() {
          distribution oracle; nonces are non-reproducible so no static wire oracle)"
     );
     eprintln!(
-        "  gen-exception-oracle  spot-check exception reason + class for all ten \
-         known exception scenarios against pinned OTP (ADR 0008)"
+        "  gen-exception-oracle  regenerate the exception oracle from pinned OTP (full; \
+         reason + class for all ten known exception scenarios, ADR 0008)"
     );
     eprintln!(
         "  gen-trace-oracle   capture trace scenarios under pinned OTP + verify the committed \
@@ -364,12 +386,17 @@ fn usage() {
         "  check-trace-oracle OTP-free provenance check for the trace oracle (version pin + \
          fixture existence); wired into `just gate`"
     );
-    eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
+    eprintln!(
+        "  gen-zlib-oracle    regenerate the zlib:* oracle's compression subset from pinned OTP"
+    );
     eprintln!(
         "  gen-jiffy-oracle   regenerate jiffy oracle from the real jiffy NIF (git clone + cc; \
          skips gracefully if build env unavailable)"
     );
-    eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
+    eprintln!(
+        "  gen-all-oracles    run every gen-X-oracle's read-only verify path (writes nothing) \
+         and aggregate results"
+    );
     eprintln!("  bif-gap-sweep      enumerate BIF MFAs DREAM doesn't yet implement vs OTP modules");
     eprintln!(
         "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \
