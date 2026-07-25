@@ -10530,6 +10530,11 @@ mod tests {
 
         assert_eq!(plain.cost_model.constant(), Some(3));
         assert_eq!(process.cost_model.constant(), Some(5));
+
+        // The two registrations have genuinely different provenance, and their
+        // metadata says so. The plain one is `#[dreamvm_bif_macro::bif(...,
+        // cost = 3)]`, so the macro records the surface it came through and the
+        // cost spelling it read.
         assert_eq!(
             plain.cost_metadata,
             dreamvm_error::BifCostMetadata::declared(
@@ -10541,6 +10546,10 @@ mod tests {
                 Some("3"),
             )
         );
+        // The process-aware one is a hand-written `inventory::submit!` (its
+        // inner is not a `#[bif]`, so there is no macro to derive from), and
+        // `legacy()` is the accurate description of a hand-written submit: no
+        // authoring surface to attribute, no cost spelling to quote.
         assert_eq!(
             process.cost_metadata,
             dreamvm_error::BifCostMetadata::legacy()
