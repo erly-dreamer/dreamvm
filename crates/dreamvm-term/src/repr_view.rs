@@ -84,9 +84,8 @@ pub enum ReprViewMut<'a> {
     BigInt(&'a mut NumBigInt),
     /// An IEEE 754 double.
     Float(f64),
-    /// An atom. Atoms are immediate words with no in-place
-    /// mutable payload, so -- like `Int` -- the canonical `AtomIndex` is carried
-    /// by value, not borrowed.
+    /// An atom. Atoms are immediate words with no in-place mutable payload, so,
+    /// like `Int`, the canonical `AtomIndex` is carried by value, not borrowed.
     Atom(AtomIndex),
     /// A reference, mutably borrowed.
     Ref(&'a mut Ref),
@@ -336,8 +335,8 @@ impl Term {
     /// subterm as if it were not shared.
     ///
     /// This is the canonical walk used by `erts_debug:flat_size/1` and
-    /// `erts_debug:size/1`. It follows OTP 29's `size_object`
-    /// (`erts/emulator/beam/copy.c`) for the term shapes DREAM can construct.
+    /// `erts_debug:size/1`. It follows OTP 29's `size_object` for the term
+    /// shapes DREAM can construct.
     /// Large maps remain a lower bound because DREAM's `imbl::HashMap` does not
     /// expose OTP's HAMT node geometry. External pid, port, and reference forms
     /// are sized as their local counterparts because this layer has no node

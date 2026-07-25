@@ -12,8 +12,8 @@
 //! extraction or tail that has a partial final byte returns a
 //! `Repr::BitBinary` via [`crate::Term::bitstring`], the analogue of OTP's
 //! `erts_bs_get_binary_2` building an `ErlSubBits` that references the same
-//! base (`erl_bits.c:401`). A whole-byte-length result becomes a
-//! `Repr::Binary`, even when its source view begins at an unaligned offset.
+//! base. A whole-byte-length result becomes a `Repr::Binary`, even when its
+//! source view begins at an unaligned offset.
 //!
 //! The base bytes are shared via `Arc<[u8]>` so a match context and aligned
 //! sub-binaries alias storage without per-field copies. A large whole-byte
@@ -31,10 +31,10 @@ use crate::bit_binary::BitBinary;
 
 /// Field flags for a binary-match segment.
 ///
-/// Mirrors the `BSF_*` bits in OTP `erts/emulator/beam/erl_bits.h:461-465`:
-/// `BSF_ALIGNED=1`, `BSF_LITTLE=2`, `BSF_SIGNED=4`, `BSF_EXACT=8`,
-/// `BSF_NATIVE=16`. Only `little`, `signed`, and `native` carry matching
-/// semantics; the rest are construction or alignment hints.
+/// Mirrors the `BSF_*` bits in OTP: `BSF_ALIGNED=1`, `BSF_LITTLE=2`,
+/// `BSF_SIGNED=4`, `BSF_EXACT=8`, `BSF_NATIVE=16`. Only `little`, `signed`,
+/// and `native` carry matching semantics; the rest are construction or
+/// alignment hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FieldFlags {
     /// Little-endian byte order (otherwise big-endian). `BSF_LITTLE`.
@@ -48,8 +48,6 @@ pub struct FieldFlags {
 
 impl FieldFlags {
     /// Construct from the raw `BSF_*` bitfield as it appears in BEAM bytecode.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_bits.h:461-465`.
     pub fn from_bits(bits: u64) -> Self {
         FieldFlags {
             little: bits & 0x02 != 0,
@@ -81,8 +79,8 @@ impl FieldFlags {
 /// mirrors OTP, where the match context (`ErlSubBits` flagged
 /// `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT`) is not a term ordinary code can inspect.
 ///
-/// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_start_match_3:81`
-/// (`ErlSubBits` with `start`/`end` bit offsets over a shared base).
+/// OTP source: `erts_bs_start_match_3`, which builds an `ErlSubBits` with
+/// `start`/`end` bit offsets over a shared base.
 #[derive(Debug, Clone)]
 pub struct BinaryMatchContext {
     /// The base bytes, shared with the source binary and any sub-binaries.
@@ -113,16 +111,16 @@ pub enum BitExtractError {
     /// in the UTF-16 surrogate range (`0xD800..=0xDFFF`), or it exceeds
     /// `0x10FFFF`. Maps to a match failure at the call site (`bs_get_utf8`
     /// branches to its `fail` label), mirroring OTP's `THE_NON_VALUE` return
-    /// from `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`).
+    /// from `erts_bs_get_utf8`.
     InvalidUtf8,
     /// `bs_get_float2` was asked for a field size that isn't a valid IEEE
     /// width (16, 32, or 64 bits, or 0). OTP returns `THE_NON_VALUE` from
-    /// `erts_bs_get_float_2` (`erl_bits.c:578`), which is observed as a
+    /// `erts_bs_get_float_2`, which is observed as a
     /// match failure at the call site.
     InvalidFloatSize,
     /// `bs_get_float2` decoded a non-finite value (NaN or +/-infinity). OTP's
     /// `erts_bs_get_float_2` runs `ERTS_FP_ERROR_THOROUGH(p, f.fd, return
-    /// THE_NON_VALUE)` after decoding (`erl_bits.c:574-592`): a non-finite
+    /// THE_NON_VALUE)` after decoding: a non-finite
     /// result returns `THE_NON_VALUE`, observed as a match failure (branch to
     /// the fail label) at the call site -- NOT an exception. So matching
     /// `<<F:N/float>>` against NaN / inf bytes fails the clause rather than
@@ -154,8 +152,8 @@ impl std::error::Error for BitPositionError {}
 impl BinaryMatchContext {
     /// Build a match context spanning the whole of `bytes`.
     ///
-    /// OTP analogue: `erts_bs_start_match_3` (`erl_bits.c:81`) initialises an
-    /// `ErlSubBits` with `start = 0`, `end = NBITS(size)`.
+    /// OTP analogue: `erts_bs_start_match_3` initialises an `ErlSubBits` with
+    /// `start = 0`, `end = NBITS(size)`.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Self {
         let bit_end = bytes.len() * 8;
         BinaryMatchContext {
@@ -202,8 +200,8 @@ impl BinaryMatchContext {
     /// cloned (cheap, refcount-only) so the new context aliases the same
     /// storage -- no byte copy.
     ///
-    /// OTP analogue: `erts_bs_start_match_3` (`erl_bits.c:81`) over an existing
-    /// `ErlSubBits`: `start = src->start`, `end = src->end`.
+    /// OTP analogue: `erts_bs_start_match_3` over an existing `ErlSubBits`:
+    /// `start = src->start`, `end = src->end`.
     pub fn from_bitstring(source: &BitBinary) -> Self {
         let bit_pos = source.bit_offset() as usize;
         let bit_end = bit_pos + source.bit_len() as usize;
@@ -262,8 +260,8 @@ impl BinaryMatchContext {
 
     /// Extract `num_bits` as an integer term and advance the position.
     ///
-    /// Implements the same numeric semantics as `erts_bs_get_integer_2`
-    /// (`erl_bits.c:170`): bits are read MSB-first; big-endian assembles the
+    /// Implements the same numeric semantics as `erts_bs_get_integer_2`: bits
+    /// are read MSB-first; big-endian assembles the
     /// most-significant byte first; little-endian reverses byte order; the
     /// `signed` flag applies two's-complement sign extension from the top
     /// bit. Results outside `i64` become `Repr::BigInt`, mirroring OTP's
@@ -372,7 +370,7 @@ impl BinaryMatchContext {
 
     /// Extract `num_bits` as an IEEE-754 float term and advance the position.
     ///
-    /// Mirrors `erts_bs_get_float_2` (`erts/emulator/beam/erl_bits.c:578`):
+    /// Mirrors `erts_bs_get_float_2`:
     /// only `num_bits == 0`, `16`, `32`, or `64` is valid; other sizes return
     /// `Err(InvalidFloatSize)` and the caller branches to `fail`. Endianness
     /// is read from `flags`; the `signed` bit is ignored (floats carry their
@@ -567,8 +565,8 @@ impl BinaryMatchContext {
 
     /// Extract a fixed-size sub-binary of `num_bits` bits and advance.
     ///
-    /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) builds a
-    /// sub-bitstring referencing the same base. DREAM mirrors this via
+    /// OTP analogue: `erts_bs_get_binary_2` builds a sub-bitstring referencing
+    /// the same base. DREAM mirrors this via
     /// [`Term::bitstring`]: a byte-aligned, whole-byte result is demoted to the
     /// `Repr::Binary` fast path, a genuine sub-byte slice becomes a
     /// `Repr::BitBinary` view over the shared base.
@@ -613,8 +611,8 @@ impl BinaryMatchContext {
 
     /// Extract one UTF-8-encoded Unicode code point and advance the position.
     ///
-    /// OTP analogue: `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`),
-    /// the body of the `i_bs_get_utf8` emulator op. Reads 1-4 bytes per RFC
+    /// OTP analogue: `erts_bs_get_utf8`, the body of the `i_bs_get_utf8`
+    /// emulator op. Reads 1-4 bytes per RFC
     /// 3629, validating: the first byte names the sequence length (overlong
     /// lead bytes `0xC0`/`0xC1` and `0xF8..=0xFF` are rejected); each
     /// continuation byte's top two bits are `10`; multi-byte sequences are
@@ -698,8 +696,8 @@ impl BinaryMatchContext {
 
     /// Extract one UTF-16-encoded Unicode code point and advance the position.
     ///
-    /// OTP analogue: `erts_bs_get_utf16` (`erts/emulator/beam/erl_bits.c:2210`),
-    /// the body of the `i_bs_get_utf16` emulator op. Reads either one 16-bit
+    /// OTP analogue: `erts_bs_get_utf16`, the body of the `i_bs_get_utf16`
+    /// emulator op. Reads either one 16-bit
     /// code unit (BMP code point not in the surrogate range) or a surrogate
     /// pair (high `0xD800..=0xDBFF` followed by low `0xDC00..=0xDFFF`, joined
     /// to produce a supplementary code point in `0x10000..=0x10FFFF`).
@@ -764,8 +762,8 @@ impl BinaryMatchContext {
     /// commit-on-success discipline as `get_utf8` / `get_utf16`, just with
     /// no separate retract because we never speculatively advance.
     ///
-    /// Validity per the OTP `validate_unicode_retract` body
-    /// (`erts/emulator/beam/erl_bits.c`): non-negative, `<= 0x10FFFF`, and
+    /// Validity per the OTP `validate_unicode_retract` body: non-negative,
+    /// `<= 0x10FFFF`, and
     /// not in the UTF-16 surrogate range `0xD800..=0xDFFF`. `flags.little`
     /// (or `native` resolved to LE) selects little-endian byte order;
     /// big-endian otherwise. The `signed` flag has no meaning for UTF-32

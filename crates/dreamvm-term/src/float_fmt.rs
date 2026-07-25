@@ -300,7 +300,7 @@ fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_ex
 /// - `format_float_scientific(1.5e99, 4)` -> `"1.5000e+99"`
 /// - `format_float_scientific(0.0, 0)` -> `"0e+00"`
 ///
-/// OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
+/// OTP source: `sys_double_to_chars_ext`
 /// (`erts_snprintf(buffer, ..., "%.*e", decimals, fp)`).
 ///
 /// # Panics

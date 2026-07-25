@@ -1,8 +1,11 @@
-//! `Term` and `Repr` -- the foundational value types.
+//! `Term`, the foundational BEAM value type.
 //!
-//! `Term` is the universal currency across every BEAM-facing surface
-//! in DREAM. `Repr` is its internal discriminant; `Term` is a newtype
-//! wrapper carrying a single `Repr` value.
+//! `Term` is the universal currency across every BEAM-facing surface in DREAM:
+//! a single tagged `u64` machine word (see [`Term`]). Immediate values (small
+//! integers, atoms, nil, the internal non-value sentinel) ride inline in the
+//! word; cons cells and other heap-backed payloads use tagged pointers. The
+//! representation-shaped match surface is the borrowed and owned projections
+//! produced by `view` / `view_mut` / `into_repr_owned`.
 //!
 //! ## BEAM term ordering
 //!
@@ -12,27 +15,22 @@
 //! number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
 //! ```
 //!
-//! This ordering is implemented on `PartialOrd` / `Ord`. The integer
-//! rank of each variant is returned by `term_rank`; cross-type
-//! comparisons compare ranks first, then the values within a rank.
+//! This ordering is implemented on `PartialOrd` / `Ord`. The integer rank of
+//! each variant is returned by `term_rank`; cross-type comparisons compare
+//! ranks first, then the values within a rank.
 //!
-//! ## Placeholder variants
+//! ## Bignums
 //!
-//! `Repr::Map` and `Repr::Binary` are present with minimal
-//! representations. Their internal shapes are deferred to v0.2 with
-//! `dreamvm-gc`; v0.1 programs do not exercise maps or binaries.
+//! Integers outside the small-immediate range box as bignums. Arithmetic BIFs
+//! promote a small integer to a bignum on overflow and demote back to a small
+//! integer when the result fits, matching OTP's normalize-to-small behaviour
+//! (`IS_SSMALL` check).
 //!
-//! `Repr::BigInt(NumBigInt)` is present from v0.4 P2 onward. Arithmetic
-//! BIFs promote `Int` to `BigInt` on overflow and demote back to `Int`
-//! when the result fits in `i64`, matching OTP's normalize-to-small
-//! behaviour (`erts/emulator/beam/erl_arith.c`, `IS_SSMALL` check).
+//! ## `BifRef`
 //!
-//! ## `BifRef` and `Repr`
-//!
-//! `BifRef` is a sibling type in `dreamvm-term`, not a `Repr` variant.
-//! It is an IR-internal operand handle, not a BEAM term; including it in
-//! `Repr` would pollute `Term`'s `Ord` / `Eq` surface with a non-BEAM
-//! concept. The IR layer wraps it in its own operand enum.
+//! `BifRef` is a sibling type in `dreamvm-term`, not a `Term` variant. It is an
+//! IR-internal operand handle, not a BEAM term; the IR layer wraps it in its
+//! own operand enum.
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -115,14 +113,14 @@ fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
 /// Every `Repr::Map(SortedMap)` value therefore carries the invariant by
 /// construction; no consumer needs to remember to sort.
 ///
-/// ## OTP-faithful ordering
+/// ## OTP-compatible ordering
 ///
 /// Keys are stored in BEAM term order (`Term: Ord`), which uses lexicographic
 /// string order for atoms. OTP's flatmap stores atom keys in atom-table-index
 /// order, which differs from string order. `SortedMap` retains string order
 /// for storage (binary-search lookup depends on it); map `<`/`>` comparison
-/// re-sorts the atom partition by index in `compare_maps_sorted`, achieving
-/// OTP-faithful ordering without changing the storage layout.
+/// re-sorts the atom partition by index in `compare_maps_sorted`, matching
+/// OTP's term ordering without changing the storage layout.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SortedMap(Vec<(Term, Term)>);
 
@@ -132,8 +130,8 @@ impl SortedMap {
     /// Sorts the input in ascending BEAM term order by key, then de-duplicates
     /// by key keeping the last value (matching `maps:from_list/1` semantics).
     ///
-    /// OTP source: `lib/stdlib/src/maps.erl` `from_list/1` -- later value for
-    /// duplicate key wins; `cmp_term` (`utils.c`) is the sort predicate.
+    /// OTP source: `maps:from_list/1`, later value for a duplicate key wins;
+    /// `cmp_term` is the sort predicate.
     pub fn new(mut pairs: Vec<(Term, Term)>) -> Self {
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         let mut deduped: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
@@ -268,20 +266,17 @@ impl IntoIterator for SortedMap {
 
 /// Distinguishes a local closure from an external `fun M:F/A` reference.
 ///
-/// OTP stores this as a bit in the `ErlFunThing` header word; the
-/// `is_local_fun` / `is_external_fun` macros read it
-/// (`erts/emulator/beam/erl_fun.h:87`). The kind drives three observable
+/// OTP stores this as a bit in the `ErlFunThing` header word read by the
+/// `is_local_fun` / `is_external_fun` macros. The kind drives three observable
 /// behaviours:
 ///
 /// - **`erlang:fun_info/2` `type` key**: `local` vs `external`.
 /// - **Display**: local funs print `#Fun<module.index.old_uniq>`; external
-///   funs print `fun module:function/arity`
-///   (`erts/emulator/beam/erl_printf_term.c` FUN_DEF case).
+///   funs print `fun module:function/arity` (the `FUN_DEF` print case).
 /// - **Term ordering and `=:=`**: external funs are compared by
 ///   module -> function -> arity (not index/old_uniq/env), local funs by
 ///   module -> index -> old_uniq -> env, and external funs sort *after*
-///   local funs (`erts/emulator/beam/utils.c:2157-2210`,
-///   `:1257-1278`). Local and external funs are never `=:=`.
+///   local funs. Local and external funs are never `=:=`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FunKind {
     /// A closure created by `make_fun3` (NEW_FUN_EXT on the wire).
@@ -300,11 +295,11 @@ pub enum FunKind {
 /// 3. Bind captured free variables (`env`) into the callee's X-register file
 ///    above the call arguments at the time of the call.
 ///
-/// The identity fields (`module`, `function`, `index`, `old_uniq`) are
-/// carried for `erlang:fun_info/1-2` introspection and future ETF
-/// serialisation; they do not affect execution.
+/// The identity fields (`module`, `function`, `index`, `old_uniq`) are carried
+/// for `erlang:fun_info/1-2` introspection and ETF serialisation; they do not
+/// affect execution.
 ///
-/// OTP source: `erts/emulator/beam/erl_fun.h` `ErlFunThing` / `ErlFunEntry`.
+/// OTP source: OTP's `ErlFunThing` / `ErlFunEntry` structures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunClosure {
     /// Module that defines this fun.
@@ -319,80 +314,73 @@ pub struct FunClosure {
     pub arity: u32,
     /// Entry label in the owning `DreamModule::label_offsets` table.
     ///
-    /// The interpreter resolves this label to an instruction-pointer offset
-    /// at call time via `resolve_label`. A `None` value means the module
-    /// was unloaded after the closure was created; calls raise `badfun`.
+    /// The interpreter resolves this label to an instruction-pointer offset at
+    /// call time via `resolve_label`. A `None` value means the module was
+    /// unloaded after the closure was created; calls raise `badfun`.
     pub fun_label: u32,
     /// Captured free variables (the environment vector).
     ///
     /// Bound into X-registers starting at `X[arity]` on call entry, following
-    /// OTP's `call_fun` convention (`beam_common.c:1631-1633`):
+    /// OTP's `call_fun` convention:
     /// `for i in 0..num_free: reg[i + arity] = funp->env[i]`.
     pub env: Vec<Term>,
-    /// Per-module index in the lambda table (`FunT` chunk) -- the
-    /// `fun_index` word of the entry (`beam_file.c:421`, stored as
-    /// `ErlFunEntry.index`). Carried for `fun_info` introspection and for
-    /// `Display`; not used for execution.
+    /// Per-module index in the lambda table (`FunT` chunk): the `fun_index`
+    /// word of the entry, stored as `ErlFunEntry.index`. Carried for `fun_info`
+    /// introspection and for `Display`; not used for execution.
     ///
     /// ## `index` vs OTP's `old_index` (Display divergence)
     ///
-    /// OTP's `#Fun<module.OldIndex.OldUniq>` Display
-    /// (`erl_printf_term.c:686`) prints `ErlFunEntry.old_index`, NOT
-    /// `ErlFunEntry.index`. In OTP the loader sets `old_index` to the
-    /// position `i` of the entry in the `FunT` table
-    /// (`emu_load.c:645-650`: the 3rd `erts_fun_entry_put` argument is the
-    /// loop counter `i`), while `index` is the chunk's `fun_index` word.
+    /// OTP's `#Fun<module.OldIndex.OldUniq>` Display prints
+    /// `ErlFunEntry.old_index`, NOT `ErlFunEntry.index`. In OTP the loader
+    /// sets `old_index` to the position `i` of the entry in the `FunT` table
+    /// (the 3rd `erts_fun_entry_put` argument is the loop counter `i`), while
+    /// `index` is the chunk's `fun_index` word.
     ///
-    /// DREAM does not carry the table position separately: `FunClosure`
-    /// keeps only the chunk `fun_index` here. For funs emitted by the
-    /// modern compiler these coincide (the compiler writes entries in
-    /// index order, so `fun_index == i`), and `Display` prints `index` in
-    /// the `old_index` slot. If a hand-rolled `.beam` ever sets a
-    /// `fun_index` that differs from the table position, DREAM's `#Fun<>`
-    /// would print `fun_index` where OTP prints the position. We accept
-    /// that divergence rather than thread the table position through the
-    /// IR for a print-only field; it is documented here and at the
-    /// `Repr::Fun` `Display` arm.
+    /// DREAM does not carry the table position separately: `FunClosure` keeps
+    /// only the chunk `fun_index` here. For funs emitted by the modern
+    /// compiler these coincide (the compiler writes entries in index order, so
+    /// `fun_index == i`), and `Display` prints `index` in the `old_index`
+    /// slot. If a hand-rolled `.beam` ever sets a `fun_index` that differs
+    /// from the table position, DREAM's `#Fun<>` would print `fun_index` where
+    /// OTP prints the position. We accept that divergence rather than thread
+    /// the table position through the IR for a print-only field; it is
+    /// documented here and at the `Display` fun arm.
     pub index: u32,
     /// Compiler-assigned uniqueness tag (`OldUniq`), the `old_uniq` word of
-    /// the `FunT` entry (`beam_file.c:423`). Carried for `fun_info` and
-    /// `Display`.
+    /// the `FunT` entry. Carried for `fun_info` and `Display`.
     ///
     /// OTP also computes a 16-byte MD5 `uniq` over the fun's bytecode
     /// (`ErlFunEntry.uniq`), but `#Fun<>` Display uses `old_uniq`, not the
-    /// MD5, so DREAM does not need to compute the MD5 for faithful display.
+    /// MD5, so DREAM does not need to compute the MD5 for display.
     pub old_uniq: u32,
     /// Module MD5 checksum, used as the `new_uniq` value by `erlang:fun_info/2`.
     ///
-    /// OTP computes this as `stp->beam.checksum` -- the MD5 of the module's
-    /// significant chunks (AtU8/Atom, Code, StrT, ImpT, ExpT, FunT with
-    /// OldUniq zeroed, LitT, Meta, Recs, DbgB). It is the same 16-byte value
-    /// for all funs in the same compiled module (`beam_file.c:1748-1826`,
-    /// `emu/emu_load.c:643-651`). Stored as `Box<[u8; 16]>` to keep the
-    /// hot-path `FunClosure` size from growing by 16 bytes; `None` for
-    /// closures constructed without a loaded module (tests, make_fun/3,
-    /// ETF-decoded funs), in which case `fun_info/2` returns `undefined`.
+    /// OTP computes this as the MD5 of the module's significant chunks
+    /// (AtU8/Atom, Code, StrT, ImpT, ExpT, FunT with OldUniq zeroed, LitT,
+    /// Meta, Recs, DbgB). It is the same 16-byte value for all funs in the
+    /// same compiled module. Stored as `Box<[u8; 16]>` to keep the hot-path
+    /// `FunClosure` size from growing by 16 bytes; `None` for closures
+    /// constructed without a loaded module (tests, make_fun/3, ETF-decoded
+    /// funs), in which case `fun_info/2` returns `undefined`.
     ///
-    /// OTP source: `erl_bif_info.c` `fun_info_2` case `am_new_uniq`
-    /// (line ~3958): `erts_new_binary_from_data(p, 16, fe->uniq)`.
+    /// OTP source: `erlang:fun_info/2` `new_uniq` case returns the 16-byte
+    /// `fe->uniq` as a binary.
     pub new_uniq: Option<Box<[u8; 16]>>,
     /// Whether this is a local closure or an external `fun M:F/A` reference.
     ///
     /// Drives `fun_info/2` `type`, Display, and term ordering / `=:=`. See
-    /// [`FunKind`]. OTP source: `erts/emulator/beam/erl_fun.h:87`
-    /// (`is_external_fun`).
+    /// [`FunKind`]. OTP source: the `is_external_fun` header-word macro.
     pub kind: FunKind,
     /// Pid of the process that created this closure.
     ///
     /// OTP's NEW_FUN_EXT (local funs) carries the creating process's pid,
-    /// stamped at `make_fun` *runtime* -- not compile time
-    /// (`erts/emulator/beam/external.c` `enc_term` NEW_FUN_EXT). DREAM
-    /// populates it in the `make_fun3` interpreter arm from the running
-    /// process's pid. It is `None` for funs that have not (yet) been created
-    /// by a running process: compile-time `Export` literals (external funs,
-    /// EXPORT_EXT, which carry no creator) and funs built by
-    /// `erlang:make_fun/3`. ETF NEW_FUN_EXT encoding requires this pid, so a
-    /// `None` creator means the fun cannot be faithfully encoded.
+    /// stamped at `make_fun` runtime, not compile time. DREAM populates it in
+    /// the `make_fun3` interpreter arm from the running process's pid. It is
+    /// `None` for funs that have not (yet) been created by a running process:
+    /// compile-time `Export` literals (external funs, EXPORT_EXT, which carry
+    /// no creator) and funs built by `erlang:make_fun/3`. ETF NEW_FUN_EXT
+    /// encoding requires this pid, so a `None` creator means the fun cannot be
+    /// encoded without synthesising one.
     pub creator: Option<Pid>,
 }
 
@@ -415,18 +403,17 @@ impl FunClosure {
 
 /// A native-record instance (OTP 29 typed records, opcodes 186-191).
 ///
-/// OTP's runtime native record (`erts/emulator/beam/erl_record.h`
-/// `ErtsRecordInstance`) is a boxed term with a `RECORD` header tag holding a
-/// pointer to a per-module `ErtsRecordDefinition` plus the field values. DREAM
-/// stores a **self-describing** instance: the module + name + export flag +
-/// the field values paired with their field-name atoms, all inline. That means
-/// every observation *except construction* -- field read, update-copy, pattern
-/// match, `is_record`, accessibility -- answers from the instance alone with no
-/// registry lookup (OTP reaches the definition through the instance's
-/// `record_definition` pointer for the same reads; DREAM inlines the small
-/// slice of the definition each read needs). Only `put_record` *creation*
-/// (`Src == nil`) consults the per-VM record-definition registry, for the full
-/// field set / defaults / mandatory-field (`novalue`) semantics.
+/// OTP's runtime native record (`ErtsRecordInstance`) is a boxed term with a
+/// `RECORD` header tag holding a pointer to a per-module `ErtsRecordDefinition`
+/// plus the field values. DREAM stores a **self-describing** instance: the
+/// module, name, export flag, and the field values paired with their field-name
+/// atoms, all inline. Every observation except construction (field read,
+/// update-copy, pattern match, `is_record`, accessibility) answers from the
+/// instance alone with no registry lookup (OTP reaches the definition through
+/// the instance's `record_definition` pointer for the same reads; DREAM inlines
+/// the small slice of the definition each read needs). Only `put_record`
+/// creation (`Src == nil`) consults the per-VM record-definition registry, for
+/// the full field set, defaults, and mandatory-field (`novalue`) semantics.
 ///
 /// Fields are stored in record-definition order, matching `RECORD_EXT` and the
 /// order reconstructed by OTP's `field_order` mapping over its atom-index-
@@ -701,13 +688,13 @@ impl Term {
     /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
     /// demoting to `Int(i64)` when the value fits.
     ///
-    /// OTP normalises bignum results back to small integers eagerly
-    /// (`erl_arith.c` `IS_SSMALL` check after every big-integer operation).
-    /// DREAM enforces the same invariant at the constructor: the heap bignum
-    /// representation only holds values outside the `i64` range. This preserves
-    /// `Ord` / `Eq` consistency -- without it, `Term::bigint(BigInt::from(5))`
-    /// would cmp-equal but not eq-equal to `Term::int(5)`, violating the
-    /// `Ord` contract that `a.cmp(&b) == Equal => a == b`.
+    /// OTP normalises bignum results back to small integers eagerly (the
+    /// `IS_SSMALL` check after every big-integer operation). DREAM enforces
+    /// the same invariant at the constructor: the heap bignum representation
+    /// only holds values outside the `i64` range. This preserves `Ord` / `Eq`
+    /// consistency; without it, `Term::bigint(BigInt::from(5))` would cmp-equal
+    /// but not eq-equal to `Term::int(5)`, violating the `Ord` contract that
+    /// `a.cmp(&b) == Equal => a == b`.
     ///
     /// The demote is unconditional: the `to_i64()` branch runs in every build
     /// mode, so a heap bignum produced here can never hold an `i64`-range
@@ -760,9 +747,8 @@ impl Term {
     /// This matches BEAM's `is_integer/1` BIF semantics: both small integers
     /// and bignums are integers.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_integer_1` line 149:
-    /// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer`
-    /// covers both `is_small` and `is_big`.
+    /// OTP source: `is_integer_1`, where `is_integer` covers both `is_small`
+    /// and `is_big`.
     #[inline]
     pub fn is_integer(&self) -> bool {
         matches!(self.view(), ReprView::Int(_) | ReprView::BigInt(_))
@@ -773,9 +759,8 @@ impl Term {
     /// Matches BEAM's `is_number/1` BIF semantics: integers (both small and
     /// bignum) and floats are all numbers.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_number_1`:
-    /// `if (is_number(BIF_ARG_1)) BIF_RET(am_true);` where `is_number` covers
-    /// `is_small`, `is_big`, and `is_float`.
+    /// OTP source: `is_number_1`, where `is_number` covers `is_small`,
+    /// `is_big`, and `is_float`.
     #[inline]
     pub fn is_number(&self) -> bool {
         matches!(
@@ -789,8 +774,7 @@ impl Term {
     /// Matches BEAM's `is_float/1` BIF semantics: only IEEE 754 double-precision
     /// floats; integers do not qualify.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_float_1`:
-    /// `if (is_float(BIF_ARG_1)) BIF_RET(am_true);`
+    /// OTP source: `is_float_1`.
     #[inline]
     pub fn is_float(&self) -> bool {
         matches!(self.view(), ReprView::Float(_))
@@ -801,7 +785,7 @@ impl Term {
     /// Matches BEAM's `is_atom/1` BIF semantics. The atom `'true'`, `'false'`,
     /// and `'undefined'` are atoms; they do not have a separate boolean type.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_atom_1` line 133.
+    /// OTP source: `is_atom_1`.
     #[inline]
     pub fn is_atom(&self) -> bool {
         matches!(self.view(), ReprView::Atom(_))
@@ -815,7 +799,7 @@ impl Term {
     /// [`Term::bitstring`] canonicalizes whole-byte-length values to ordinary
     /// binaries, so `BitBinary` values always have a partial final byte.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_binary_1` (line 195).
+    /// OTP source: `is_binary_1`.
     #[inline]
     pub fn is_binary(&self) -> bool {
         matches!(self.view(), ReprView::Binary(_))
@@ -828,8 +812,7 @@ impl Term {
     /// binaries and sub-byte bitstrings. This is the superset of
     /// [`is_binary`](Self::is_binary).
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1`
-    /// (line 209).
+    /// OTP source: `is_bitstring_1`.
     #[inline]
     pub fn is_bitstring(&self) -> bool {
         matches!(self.view(), ReprView::Binary(_) | ReprView::BitBinary(_))
@@ -837,16 +820,14 @@ impl Term {
 
     /// Returns the number of significant bits in a bitstring term.
     ///
-    /// Mirrors BEAM's `bit_size/1` BIF (`bit_size_1`,
-    /// `erts/emulator/beam/erl_bif_guard.c`):
+    /// Mirrors BEAM's `bit_size/1` BIF (`bit_size_1`):
     /// - `Repr::Binary(bytes)` -> `bytes.len() * 8` (byte-aligned; exact).
     /// - `Repr::BitBinary(bb)` -> `bb.bit_len()` (sub-byte; exact).
     ///
     /// Returns `None` for any non-bitstring term (the BIF raises `badarg`
     /// in that case; the caller decides what to do).
     ///
-    /// OTP source: `erl_bif_guard.c` `bit_size_1`;
-    /// `erl_bits.h` `bitstring_size` returns bits directly.
+    /// OTP source: `bit_size_1`; OTP's `bitstring_size` returns bits directly.
     #[inline]
     pub fn bit_size(&self) -> Option<u64> {
         match self.view() {
@@ -858,18 +839,16 @@ impl Term {
 
     /// Returns the number of bytes required to hold a bitstring term.
     ///
-    /// Mirrors BEAM's `byte_size/1` BIF (`byte_size_1`,
-    /// `erts/emulator/beam/erl_bif_guard.c`):
+    /// Mirrors BEAM's `byte_size/1` BIF (`byte_size_1`):
     /// - `Repr::Binary(bytes)` -> `bytes.len()` (byte-aligned; exact).
     /// - `Repr::BitBinary(bb)` -> `(bb.bit_len() + 7) / 8` (ceiling).
     ///
-    /// The ceiling matches OTP's `NBYTES(bitstring_size(...))` macro
-    /// (`erl_bits.h:27`: `(x + 7) >> 3`).
+    /// The ceiling matches OTP's `NBYTES(bitstring_size(...))` macro,
+    /// `(x + 7) >> 3`.
     ///
     /// Returns `None` for any non-bitstring term (the BIF raises `badarg`).
     ///
-    /// OTP source: `erl_bif_guard.c` `byte_size_1`;
-    /// `erl_bits.h` `NBYTES` macro.
+    /// OTP source: `byte_size_1`; OTP's `NBYTES` macro.
     #[inline]
     pub fn byte_size(&self) -> Option<u64> {
         match self.view() {
@@ -884,8 +863,7 @@ impl Term {
     /// Matches BEAM's `is_list/1` BIF semantics: both `[]` (nil) and cons
     /// cells (including improper lists) return `true`.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_list_1`:
-    /// `if (is_list(BIF_ARG_1) || is_nil(BIF_ARG_1)) BIF_RET(am_true);`
+    /// OTP source: `is_list_1`, true for both cons cells and `[]`.
     #[inline]
     pub fn is_list(&self) -> bool {
         matches!(self.view(), ReprView::Nil | ReprView::Cons(_, _))
@@ -896,7 +874,7 @@ impl Term {
     /// Matches BEAM's `is_tuple/1` BIF semantics. The empty tuple `{}` and
     /// tuples of any arity qualify.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_tuple_1`.
+    /// OTP source: `is_tuple_1`.
     #[inline]
     pub fn is_tuple(&self) -> bool {
         matches!(self.view(), ReprView::Tuple(_))
@@ -908,7 +886,7 @@ impl Term {
     /// its caller has performed the OTP-mandated tag validation. The empty
     /// tuple never matches because it has no tag element.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_2`.
+    /// OTP source: `is_record_2`.
     #[inline]
     pub fn is_tuple_record(&self, tag: &Term) -> bool {
         match self.view() {
@@ -926,7 +904,7 @@ impl Term {
     /// Negative arities return `false`, matching OTP because no tuple can have
     /// negative size.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_3`.
+    /// OTP source: `is_record_3`.
     #[inline]
     pub fn is_tuple_record_with_arity(&self, tag: &Term, arity: i64) -> bool {
         match self.view() {
@@ -942,7 +920,7 @@ impl Term {
     ///
     /// Matches BEAM's `is_map/1` BIF semantics. The empty map `#{}` qualifies.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_map_1`.
+    /// OTP source: `is_map_1`.
     #[inline]
     pub fn is_map(&self) -> bool {
         matches!(self.view(), ReprView::Map(_) | ReprView::HamtMap(_))
@@ -952,7 +930,7 @@ impl Term {
     ///
     /// Matches BEAM's `is_pid/1` BIF semantics.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_pid_1`.
+    /// OTP source: `is_pid_1`.
     #[inline]
     pub fn is_pid(&self) -> bool {
         matches!(self.view(), ReprView::Pid(_))
@@ -965,8 +943,7 @@ impl Term {
     /// magic references, so they are reference-shaped even though DREAM keeps
     /// the native-resource close lifecycle in a separate term variant.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1` and
-    /// `erts/emulator/beam/erl_term.h` `is_ref_thing_header`.
+    /// OTP source: `is_reference_1` and `is_ref_thing_header`.
     #[inline]
     pub fn is_reference(&self) -> bool {
         matches!(self.view(), ReprView::Ref(_) | ReprView::Resource(_))
@@ -976,7 +953,7 @@ impl Term {
     ///
     /// Matches BEAM's `is_port/1` BIF semantics.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_port_1`.
+    /// OTP source: `is_port_1`.
     #[inline]
     pub fn is_port(&self) -> bool {
         matches!(self.view(), ReprView::Port(_))
@@ -987,7 +964,7 @@ impl Term {
     /// Matches BEAM's `is_function/1` BIF semantics. Both local closures and
     /// external `fun M:F/A` references qualify.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_function_1`.
+    /// OTP source: `is_function_1`.
     ///
     /// The shorter internal `is_fun()` predicate is an alias. Prefer this name
     /// where the BEAM BIF correspondence should be obvious.
@@ -1065,12 +1042,12 @@ impl Term {
     /// Construct an integer `Term` from an `i64`.
     ///
     /// An `i64` in the `i61` immediate range `[-2^60, 2^60-1]` rides inline in
-    /// the tagged word (the dispatch hot path -- the measured fib lever). An
-    /// `i64` outside that range cannot be an immediate, so it boxes as a
-    /// `BigInt` -- a value-identical integer term whose Display / `cmp` / `eq`
-    /// / `Hash` / ETF are indistinguishable from a small int (the small/big
-    /// boundary is not observable to Erlang). Every
-    /// `i64` is representable and `Term::int(i64::MAX)` is still an integer.
+    /// the tagged word (the arithmetic hot path). An `i64` outside that range
+    /// cannot be an immediate, so it boxes as a `BigInt`: a value-identical
+    /// integer term whose Display / `cmp` / `eq` / `Hash` / ETF are
+    /// indistinguishable from a small int (the small/big boundary is not
+    /// observable to Erlang). Every `i64` is representable and
+    /// `Term::int(i64::MAX)` is still an integer.
     #[inline]
     pub fn int(n: i64) -> Term {
         match tagged::small_encode(n) {
@@ -1084,14 +1061,13 @@ impl Term {
     /// OTP map-key order.
     ///
     /// Sorts the input in ascending BEAM term order by key and de-duplicates
-    /// by key (later value wins -- matching `maps:from_list/1`). Maps with
+    /// by key (later value wins, matching `maps:from_list/1`). Maps with
     /// <= `MAP_SMALL_MAP_LIMIT` (32) entries become `Repr::Map(SortedMap)`;
     /// larger maps become `Repr::HamtMap(imbl::HashMap)`.
     ///
-    /// OTP source: `lib/stdlib/src/maps.erl::from_list/1` -- later value for
-    /// duplicate key wins; the BEAM-internal sort uses `cmp_term`
-    /// (`utils.c::compare_terms`), which is what `Term: Ord` implements.
-    /// `MAP_SMALL_MAP_LIMIT` = 32 (`erts/emulator/beam/erl_map.h`).
+    /// OTP source: `maps:from_list/1`, later value for a duplicate key wins;
+    /// the BEAM-internal sort uses `cmp_term` (`compare_terms`), which is what
+    /// `Term: Ord` implements. `MAP_SMALL_MAP_LIMIT` is 32.
     #[inline]
     pub fn map_from_pairs(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::new(pairs);
@@ -1227,8 +1203,8 @@ impl Term {
     ///
     /// `data` is the shared backing bytes; `bit_offset` is the first
     /// significant bit (MSB-first from `data[0]`); `bit_len` is the number of
-    /// significant bits. Mirrors OTP's `ErlSubBits` (`erl_bits.h:60`):
-    /// `bit_offset` is `start`, `bit_len` is `end - start`.
+    /// significant bits. Mirrors OTP's `ErlSubBits`: `bit_offset` is `start`,
+    /// `bit_len` is `end - start`.
     ///
     /// ## Canonical representation
     ///
@@ -1240,8 +1216,7 @@ impl Term {
     /// byte uses `Repr::BitBinary`.
     ///
     /// This keeps `Eq`, `Ord`, `Hash`, and `is_binary/1` independent of the
-    /// hidden storage layout. See
-    /// `docs/design/bit-level-binary-representation.md`.
+    /// hidden storage layout.
     ///
     /// # Panics
     ///
@@ -1350,13 +1325,14 @@ impl Term {
     ///
     /// This is the safety gate for advancing a match context IN PLACE across a
     /// `bs_match` command list instead of cloning it and re-boxing the advanced
-    /// copy per field (the binary-parse hot path). Under the ADR-0009
-    /// `unsafe-arena` flip a boxed `Term` is a refcounted `Rc`/`Arc<Boxed>`, so
-    /// a shared box (`clone_word` bumped it into a sibling register) must NOT be
-    /// mutated through this borrow -- the mutation would alias into the sibling.
-    /// Returning `None` for a shared box (or a non-match-context term) forces the
-    /// caller onto the clone path, which is always correct; the in-place path is
-    /// a pure allocation-elision fast path taken only when uniqueness is proven.
+    /// copy per field (the binary-parse hot path). Under the `unsafe-arena`
+    /// feature a boxed `Term` is a refcounted `Rc`/`Arc<Boxed>`, so a shared
+    /// box (`clone_word` bumped it into a sibling register) must NOT be mutated
+    /// through this borrow, since the mutation would alias into the sibling.
+    /// Returning `None` for a shared box (or a non-match-context term) forces
+    /// the caller onto the clone path, which is always correct; the in-place
+    /// path is a pure allocation-elision fast path taken only when uniqueness
+    /// is proven.
     ///
     /// Only `bit_pos` is ever mutated through this borrow (`base`/`bit_len` are
     /// invariant across a match), so a caller that saves `bit_pos` before the
@@ -1736,13 +1712,12 @@ impl Term {
     /// The key-lookup BIFs (`keyfind`, `keysearch`, `keymember`, `keydelete`,
     /// `keyreplace`, `keystore`, `keytake`, `member`) use `==` in OTP:
     ///
-    /// OTP source: `erl_bif_lists.c` `key_element_matches` (line ~95):
-    /// `db_is_variable(key) || CMP_EQ(key, element)` where `CMP_EQ` is the
-    /// loose `==` with numeric coercion (`erts/emulator/beam/erl_db_util.h`
-    /// line 47: `(erts_cmp_proc(P, A, B, 0) == 0)`).
+    /// OTP source: `key_element_matches` tests
+    /// `db_is_variable(key) || CMP_EQ(key, element)`, where `CMP_EQ` is the
+    /// loose `==` with numeric coercion (`erts_cmp_proc(P, A, B, 0) == 0`).
     ///
-    /// OTP source: `lists.erl` `member/2` (line 188): `E =:= Elem` for the
-    /// pure-Erlang fallback but the C BIF uses `==` semantics.
+    /// OTP source: `lists:member/2` uses `E =:= Elem` in its pure-Erlang
+    /// fallback, but the C BIF uses `==` semantics.
     ///
     /// ## Behaviour vs `==`
     ///
@@ -1768,11 +1743,10 @@ impl Term {
     /// tie-break, which is the correct behaviour for map key ordering and the
     /// `term_to_binary` canonical form but WRONG for the comparison operators.
     ///
-    /// OTP source: `erts/emulator/beam/erl_utils.h` line 121
-    /// (`CMP(A,B) == erts_cmp(A,B,0,0)`, the arithmetic `exact==0` path used by
-    /// `CMP_LT`/`CMP_GE`), whereas `erts_cmp_compound` (sort / maps /
-    /// term_to_binary) uses `exact==1` where the integer-vs-float tie-break
-    /// applies.
+    /// OTP source: `CMP(A,B)` expands to `erts_cmp(A,B,0,0)`, the arithmetic
+    /// `exact==0` path used by `CMP_LT`/`CMP_GE`, whereas `erts_cmp_compound`
+    /// (sort / maps / term_to_binary) uses `exact==1` where the
+    /// integer-vs-float tie-break applies.
     ///
     /// The arithmetic flag is AMBIENT: OTP threads `exact==0` recursively
     /// through tuples, list spines, and map values, so a numerically-equal

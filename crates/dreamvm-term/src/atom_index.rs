@@ -101,7 +101,7 @@ impl AtomIndex {
 
     /// The 24-bit reserved field from the packed representation.
     ///
-    /// Currently zero and reserved for future use.
+    /// Currently zero.
     pub fn reserved(&self) -> u32 {
         ((self.packed >> RESERVED_SHIFT) & RESERVED_MASK) as u32
     }

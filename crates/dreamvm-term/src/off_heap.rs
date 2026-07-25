@@ -6,10 +6,9 @@
 //! callers from constructing an `OffHeapTerm` without performing the copy.
 //!
 //! OTP analogue: ETS, persistent_term, and the BIF timer service each
-//! `copy_struct` the term into their own heap fragment / literal area, fully
-//! independent of the process heap (`erl_db_util.c::db_store_term`,
-//! `erl_bif_persistent.c`, `erl_hl_timer.c::create_tmo_msg`). [`OffHeapTerm`] is
-//! that copy, expressed once as a type.
+//! `copy_struct` the term into their own heap fragment or literal area, fully
+//! independent of the process heap (`db_store_term`, `create_tmo_msg`).
+//! [`OffHeapTerm`] is that copy, expressed once as a type.
 //!
 //! Without `unsafe-arena`, detaching has the same observable value semantics as
 //! cloning because terms already use independently owned cells.
@@ -177,8 +176,7 @@ impl OffHeapTerm {
     /// numerically equal integer and float compare equal (`1 == 1.0`). This is
     /// named separately because Rust's `Ord` requires an exact total order.
     ///
-    /// Delegates to [`Term::cmp_arith`] (`erts/emulator/beam/erl_arith.c`
-    /// `erl_lt`/`erl_ge`, `exact == 0`).
+    /// Delegates to [`Term::cmp_arith`] (OTP's `erl_lt`/`erl_ge`, `exact == 0`).
     #[inline]
     pub fn cmp_arith(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp_arith(&other.0)

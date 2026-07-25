@@ -562,7 +562,7 @@ pub fn invalidate_current_arena(owner: &ArenaOwner) -> bool {
 /// The calling thread's current process arena pointer, or null if none is set.
 ///
 /// Exposed for scheduler integration tests and for `cons_alloc` to consult.
-/// Returns the exact pointer [`enter_current_arena`]
+/// Returns the exact pointer `enter_current_arena`
 /// installed (or the copy-into sentinel inside a `copy_into` scope, or null).
 #[inline]
 pub fn current_arena_ptr() -> *mut () {

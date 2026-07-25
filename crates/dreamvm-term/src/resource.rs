@@ -1,4 +1,4 @@
-//! `ErasedResource` and `ResourceRef` -- the term-layer resource types.
+//! `ErasedResource` and `ResourceRef`: the term-layer resource types.
 //!
 //! The term layer needs a type-erased resource handle but cannot depend on the
 //! higher-level typed resource crate. [`ErasedResource`] is that narrow
@@ -38,10 +38,11 @@ use std::sync::Arc;
 ///
 /// `Any` is a supertrait so that a `ResourceRef`'s erased `Arc` can be
 /// **upcast** to `Arc<dyn Any + Send + Sync>` (stable trait upcasting) and then
-/// `Arc::downcast`-ed to the concrete backing type -- the mechanism behind
-/// `ResourceRef::clone_any_arc` and the typed `Resource<T>` decode (NIF-3). The
-/// bound is free: every resource state is `'static`, so `Any` is already
-/// auto-implemented for every existing implementor -- no implementor changes.
+/// `Arc::downcast`-ed to the concrete backing type, the mechanism behind
+/// `ResourceRef::clone_any_arc` and the typed `Resource<T>` decode. The bound
+/// is free: every resource state is `'static`, so `Any` is already
+/// auto-implemented for every existing implementor, with no implementor
+/// changes.
 pub trait ErasedResource: Any + Send + Sync {
     /// Returns `true` if the resource has been closed (the inner value was
     /// taken out and dropped).
@@ -59,7 +60,7 @@ pub trait ErasedResource: Any + Send + Sync {
     /// an argument. This method provides the `Any` view required by
     /// `Any::downcast_ref`.
     ///
-    /// OTP analog: `enif_get_resource` in `erl_nif.c` -- typed downcast from
+    /// OTP analog: `enif_get_resource`, typed downcast from
     /// an opaque NIF resource term to the concrete resource type.
     ///
     /// ## Implementor note
@@ -157,7 +158,7 @@ impl ResourceRef {
         self.type_name
     }
 
-    /// Arc pointer equality -- two `ResourceRef`s are identity-equal iff
+    /// Arc pointer equality: two `ResourceRef`s are identity-equal iff
     /// they point to the same `Arc` allocation.
     ///
     /// Used by `Term`'s `Eq` impl for the legacy `Repr::Resource` extension:
@@ -184,7 +185,7 @@ impl ResourceRef {
     /// Delegates to `ErasedResource::as_any`. BIF implementations use this to
     /// downcast a `Repr::Resource` term back to their concrete state type.
     ///
-    /// OTP analog: `enif_get_resource` in `erl_nif.c`.
+    /// OTP analog: `enif_get_resource`.
     pub fn as_erased_any(&self) -> &dyn Any {
         self.inner.as_any()
     }
@@ -195,7 +196,7 @@ impl ResourceRef {
     /// **owned** `Arc` that can be `Arc::downcast`-ed to the concrete backing
     /// type, recovering a typed owning handle that shares this allocation.
     /// `dreamvm_resources::Resource::<T>::from_resource_ref` uses it to rebuild
-    /// a `Resource<T>` from a resource term (the typed-decode path, NIF-3).
+    /// a `Resource<T>` from a resource term (the typed-decode path).
     ///
     /// The upcast (`Arc<dyn ErasedResource>` -> `Arc<dyn Any + Send + Sync>`)
     /// relies on `ErasedResource: Any + Send + Sync` and stable trait

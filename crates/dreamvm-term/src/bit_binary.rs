@@ -2,10 +2,7 @@
 //!
 //! `BitBinary` is a bit-offset / bit-length view over shared backing bytes.
 //! It carries the OTP roles of `ErlSubBits` (a `start`/`end` bit view) and
-//! `BinRef` (the shared, refcounted backing store) fused into one Rust value
-//! (`erts/emulator/beam/erl_bits.h:60` `struct erl_sub_bits`,
-//! `erl_bits.h:135` `struct bin_ref`). The maintained design is in
-//! `docs/design/bit-level-binary-representation.md`.
+//! `BinRef` (the shared, refcounted backing store) fused into one Rust value.
 //!
 //! ## Canonical representation
 //!
@@ -50,10 +47,10 @@ impl std::error::Error for BitstringBoundsError {}
 /// can alias storage without copying. `Arc`'s atomic refcount is the
 /// refc-binary semantic.
 ///
-/// Mirrors OTP's `ErlSubBits` (`erl_bits.h:60`): `bit_offset` is `start`,
-/// `bit_len` is `end - start`. `u64` (not `usize`) matches OTP's `Uint`
-/// fields and the `MAX_BITS = 1 << 48` cap in `binary_builder.rs`, and keeps
-/// the type identical across 32/64-bit targets.
+/// Mirrors OTP's `ErlSubBits`: `bit_offset` is `start`, `bit_len` is
+/// `end - start`. `u64` (not `usize`) matches OTP's `Uint` fields and the
+/// `MAX_BITS = 1 << 48` cap in `binary_builder.rs`, and keeps the type
+/// identical across 32/64-bit targets.
 ///
 /// ## Invariant
 ///
@@ -124,8 +121,8 @@ impl BitBinary {
     /// `tail_bits` significant bits occupy the most-significant positions of
     /// the final byte (BEAM storage layout). When `bit_len` is a multiple of 8
     /// `tail_bits` is 0. This is the offset-normalised form OTP's `make_hash2`
-    /// (`erl_term_hashing.c` ~line 1270) and ETF `BIT_BINARY_EXT` both consume:
-    /// full bytes hashed via `block_hash`, trailing bits via `HCONST_15`.
+    /// and ETF `BIT_BINARY_EXT` both consume: full bytes hashed via
+    /// `block_hash`, trailing bits via `HCONST_15`.
     ///
     /// O(bit_len); used off the hot path (a sub-byte bitstring used as a
     /// hash/ETS key). Returns `(bytes, tail_bits)`.

@@ -10,7 +10,7 @@
 //! # Bit-granular accumulation, bit-granular result
 //!
 //! The construct side owns its buffer, so it accumulates sub-byte fields
-//! exactly as BEAM does -- a 1-bit flag here, a 7-bit length there -- packing
+//! exactly as BEAM does: a 1-bit flag here, a 7-bit length there, packing
 //! them MSB-first across byte boundaries. This is what WebSocket frame-header
 //! construction (`<<Fin:1, Op:4, Mask:1, Len:7, ...>>`) needs.
 //!
@@ -23,9 +23,8 @@
 //! constructions and bitstring concatenation that produces a sub-byte result
 //! now succeed instead of surfacing `UnsupportedInstruction`.
 //!
-//! OTP source: `erts/emulator/beam/erl_bits.c` (`erts_bs_put_integer:1019`,
-//! `erts_new_bs_put_binary:1209`, `erts_bs_put_utf8:1330`,
-//! `erts_bs_put_utf16:1378`, `erts_bs_put_float`).
+//! OTP source: `erts_bs_put_integer`, `erts_new_bs_put_binary`,
+//! `erts_bs_put_utf8`, `erts_bs_put_utf16`, and `erts_bs_put_float`.
 
 use num_bigint::{BigInt as NumBigInt, Sign};
 
@@ -130,10 +129,9 @@ impl BinaryBuilder {
     /// bytes. Used by `bs_init_writable` to forward the size hint from the
     /// BEAM opcode so subsequent appends do not trigger reallocations.
     ///
-    /// OTP source: `erts/emulator/beam/emu/bs_instrs.tab:285`
-    /// (`erts_bs_init_writable`): allocates a refc binary with `orig_size`
-    /// rounded up from the hint. DREAM does not have an off-heap refc binary
-    /// yet, so this is the closest equivalent: a Vec pre-sized to the hint.
+    /// OTP source: `erts_bs_init_writable` allocates a refc binary with
+    /// `orig_size` rounded up from the hint. DREAM does not model an off-heap
+    /// refc binary, so the closest equivalent is a Vec pre-sized to the hint.
     pub fn with_capacity(capacity: usize) -> Self {
         BinaryBuilder {
             bytes: Vec::with_capacity(capacity),
@@ -246,7 +244,7 @@ impl BinaryBuilder {
     /// complement, in the requested byte order. `value` must be an integer
     /// term (`Int` or `BigInt`); anything else raises [`BuildError::Badarg`].
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_integer:1019`.
+    /// OTP source: `erts_bs_put_integer`.
     /// The value is masked to `num_bits` and laid out MSB-first (big) or with
     /// bytes reversed (little); negative values use two's complement, so a
     /// negative `value` and the equivalent unsigned value produce identical
@@ -378,9 +376,9 @@ impl BinaryBuilder {
     /// must be a multiple of `unit` or OTP raises `badarg` (a sub-byte source in
     /// a `/binary` segment).
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_binary:1271`
-    /// (fixed size: `num_bits > size` -> badarg) and `erts_bs_put_binary_all`
-    /// (the `all` case: `size % unit != 0` -> badarg). Both read the source via
+    /// OTP source: `erts_bs_put_binary` (fixed size: `num_bits > size` ->
+    /// badarg) and `erts_bs_put_binary_all` (the `all` case:
+    /// `size % unit != 0` -> badarg). Both read the source via
     /// `ERTS_GET_BITSTRING(base, offset, size)`, so a sub-byte bitstring source
     /// copies from its bit offset exactly like DREAM's `BitBinary` view.
     pub fn push_binary(
@@ -447,7 +445,7 @@ impl BinaryBuilder {
     /// Append a UTF-8 encoded codepoint. The value must be an integer that is
     /// a valid Unicode codepoint.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_utf8:1330`.
+    /// OTP source: `erts_bs_put_utf8`.
     pub fn push_utf8(&mut self, value: &Term) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let mut buf = [0u8; 4];
@@ -457,7 +455,7 @@ impl BinaryBuilder {
 
     /// Append a UTF-16 encoded codepoint in the requested byte order.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_utf16:1378`.
+    /// OTP source: `erts_bs_put_utf16`.
     pub fn push_utf16(&mut self, value: &Term, flags: BuildFlags) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let little = flags.resolved_little();
@@ -477,8 +475,8 @@ impl BinaryBuilder {
     /// Append a UTF-32 encoded codepoint (a single 32-bit code unit) in the
     /// requested byte order.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` UTF-32 put path (the
-    /// 32-bit sibling of `erts_bs_put_utf16`).
+    /// OTP source: OTP's UTF-32 put path (the 32-bit sibling of
+    /// `erts_bs_put_utf16`).
     pub fn push_utf32(&mut self, value: &Term, flags: BuildFlags) -> Result<(), BuildError> {
         let cp = codepoint(value)?;
         let little = flags.resolved_little();
@@ -494,7 +492,7 @@ impl BinaryBuilder {
     /// Append an IEEE-754 float segment of `num_bits` bits (16, 32, or 64).
     /// The value may be a float or an integer (BEAM coerces integers).
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_float`.
+    /// OTP source: `erts_bs_put_float`.
     pub fn push_float(
         &mut self,
         value: &Term,
@@ -550,7 +548,7 @@ impl BinaryBuilder {
     /// Append a literal string segment's raw bytes (the `string` segment type,
     /// from a string literal like `<<"hello">>`). Always byte-aligned input.
     ///
-    /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_string`.
+    /// OTP source: `erts_bs_put_string`.
     pub fn push_string(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
         self.push_binary(&Term::binary(bytes.to_vec()), None, 1)
     }
