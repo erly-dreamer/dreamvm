@@ -713,7 +713,12 @@ flake means the isolation is incomplete.
   a load flake rather than a test-isolation bug. Each test needs its own
   counter handed to its cache callback, not a shared static. The rotating
   failure also makes this expensive to leave: it trains readers to re-run
-  rather than read.
+  rather than read. Note that `just preflight` cannot see it: nextest runs each
+  test in its own process, so the static is not shared there and all six pass.
+  It reproduces only under `cargo test`, which runs a binary's tests as threads
+  in one process. That difference is worth remembering generally -- a
+  shared-mutable-state bug in a test binary is invisible to the nextest path
+  that preflight uses.
 - Re-audit the `socket:is_supported/1` capability table against what is
   actually implemented. `prim_socket:sendfile/5` ships
   (`dreamvm-bif-inet/src/socket_nif.rs`, `bif_ps_sendfile_5`), but the
