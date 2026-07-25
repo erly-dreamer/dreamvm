@@ -701,6 +701,19 @@ flake means the isolation is incomplete.
 - Audit hard-coded subprocess timeouts and sleep-based races across CLI
   differentials. Extract a shared contention-aware helper if that removes the
   duplicated wall-cap logic.
+- Give `dreamvm-host-runtime`'s `gen_server_hibernate` tests an isolated drop
+  counter. `CACHE_DROPS` is a process-global `AtomicUsize`, and five tests in
+  the binary each `store(0)` it and then assert an exact value while the test
+  harness runs them concurrently on several threads. One test's reset lands
+  inside another's measurement window, so a hibernation gets attributed to a
+  service that must not have hibernated. It fails roughly four runs in six and
+  the failing test rotates between `an_idle_service_sheds_its_working_set...`,
+  `hibernate_after_never_means_never`, and
+  `raw_hibernating_services_start_through_node`, which is what makes it read as
+  a load flake rather than a test-isolation bug. Each test needs its own
+  counter handed to its cache callback, not a shared static. The rotating
+  failure also makes this expensive to leave: it trains readers to re-run
+  rather than read.
 - Re-audit the `socket:is_supported/1` capability table against what is
   actually implemented. `prim_socket:sendfile/5` ships
   (`dreamvm-bif-inet/src/socket_nif.rs`, `bif_ps_sendfile_5`), but the
