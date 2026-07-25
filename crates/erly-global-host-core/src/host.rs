@@ -199,7 +199,14 @@ impl GlobalHost {
         Some(pid.clone())
     }
 
-    /// Send `message` to the pid registered under `name`.
+    /// Send `message` to the pid registered under `name`, returning that pid.
+    ///
+    /// The returned pid is the one the message was delivered to, matching OTP
+    /// `global:send/2` -- `Pid ! Msg, Pid` (`global.erl:362-373`). Callers that
+    /// need the recipient therefore do not re-run `whereis_name` after the
+    /// send; a second lookup would open a window in which the name is
+    /// unregistered or its holder dies, reporting "unknown recipient" for a
+    /// message that was in fact delivered.
     ///
     /// Returns `Err(NotRegistered)` if `name` has no live registered pid --
     /// either the name is absent, or its registered local pid is dead. This
@@ -228,7 +235,7 @@ impl GlobalHost {
         substrate: &mut S,
         name: &Term,
         message: Term,
-    ) -> Result<(), SubErr<S>> {
+    ) -> Result<Pid, SubErr<S>> {
         // OTP send/2 delegates to whereis_name/1 for the where/1 liveness
         // check: a dead local pid reads as undefined and produces {badarg,...}.
         let pid =
@@ -238,14 +245,14 @@ impl GlobalHost {
                 })?;
 
         let target = if substrate.is_local_pid(&pid) {
-            SendTarget::LocalPid(pid)
+            SendTarget::LocalPid(pid.clone())
         } else {
-            SendTarget::RemotePid(pid)
+            SendTarget::RemotePid(pid.clone())
         };
         substrate
             .send(target, message)
             .map_err(GlobalHostError::Substrate)?;
-        Ok(())
+        Ok(pid)
     }
 
     /// Return the number of locally-registered names.

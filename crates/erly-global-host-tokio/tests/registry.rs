@@ -220,13 +220,17 @@ async fn send_to_local_pid_delivers_message() {
     let mut global = GlobalHost::new();
     let name = atom_name("receiver");
     global
-        .register_name(&node, name.clone(), local_pid)
+        .register_name(&node, name.clone(), local_pid.clone())
         .await
         .expect("register");
-    global
+    let recipient = global
         .send(&node, &name, Term::Atom(Atom::known("hello")))
         .await
         .expect("send");
+    assert_eq!(
+        recipient, local_pid,
+        "send returns the recipient pid, as OTP global:send/2 does"
+    );
     let event = mb.try_recv().expect("message present");
     assert!(matches!(event, Some(MailboxEvent::Message(Term::Atom(_)))));
 }

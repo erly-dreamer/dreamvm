@@ -170,9 +170,13 @@ fn send_to_local_pid_delivers_message() {
         .register_name(name.clone(), local_pid.clone(), &node)
         .expect("register");
 
-    global
+    let recipient = global
         .send(&mut node, &name, Term::Atom(Atom::known("hello")))
         .expect("send");
+    assert_eq!(
+        recipient, local_pid,
+        "send returns the recipient pid, as OTP global:send/2 does"
+    );
 
     let event = mb.try_recv().expect("recv ok").expect("message present");
     assert!(matches!(

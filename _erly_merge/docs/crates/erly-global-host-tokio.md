@@ -45,7 +45,8 @@ registry operations -- no node lock is acquired.
 - `async fn register_name(&mut self, node: &Node, name: Term, pid: Pid) -> Result<(), GlobalHostError>`
 - `fn unregister_name(&mut self, name: &Term)` -- synchronous; idempotent.
 - `async fn whereis_name(&self, node: &Node, name: &Term) -> Option<Pid>`
-- `async fn send(&self, node: &Node, name: &Term, message: Term) -> Result<(), GlobalHostError>`
+- `async fn send(&self, node: &Node, name: &Term, message: Term) -> Result<Pid, GlobalHostError>`
+  -- returns the recipient pid, delegated from the core.
 - `fn registered_names(&self) -> Vec<Term>` -- synchronous.
 - `fn registered_count(&self) -> usize` -- synchronous.
 

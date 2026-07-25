@@ -29,10 +29,12 @@
 //! global.register_name(name.clone(), pid.clone(), &node)?;
 //!
 //! // Resolve the name back to a pid (None once the holder is no longer alive).
-//! assert_eq!(global.whereis_name(&node, &name), Some(pid));
+//! assert_eq!(global.whereis_name(&node, &name), Some(pid.clone()));
 //!
-//! // Send by name; routing uses the node's creation-aware local-pid check.
-//! global.send(&mut node, &name, Term::Atom(Atom::known("ping")))?;
+//! // Send by name; routing uses the node's creation-aware local-pid check. The
+//! // recipient pid comes back, as it does from OTP `global:send/2`.
+//! let recipient = global.send(&mut node, &name, Term::Atom(Atom::known("ping")))?;
+//! assert_eq!(recipient, pid);
 //! ```
 //!
 //! ## Background

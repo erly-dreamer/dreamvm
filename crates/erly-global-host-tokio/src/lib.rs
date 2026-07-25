@@ -31,10 +31,12 @@
 //! global.register_name(&node, name.clone(), pid.clone()).await?;
 //!
 //! // Resolve the name back to a pid (None once the holder is no longer alive).
-//! assert_eq!(global.whereis_name(&node, &name).await, Some(pid));
+//! assert_eq!(global.whereis_name(&node, &name).await, Some(pid.clone()));
 //!
-//! // Send by name; routing uses the node's local-pid check.
-//! global.send(&node, &name, Term::Atom(Atom::known("ping"))).await?;
+//! // Send by name; routing uses the node's local-pid check. The recipient pid
+//! // comes back, as it does from OTP `global:send/2`.
+//! let recipient = global.send(&node, &name, Term::Atom(Atom::known("ping"))).await?;
+//! assert_eq!(recipient, pid);
 //! # Ok(())
 //! # }
 //! ```
@@ -182,8 +184,9 @@ impl GlobalHost {
         self.core.whereis_name(&sub, name)
     }
 
-    /// Send `message` to the pid registered under `name`.
+    /// Send `message` to the pid registered under `name`, returning that pid.
     ///
+    /// The returned pid is the recipient, matching OTP `global:send/2`.
     /// See [`erly_global_host_core::GlobalHost::send`].
     ///
     /// # Errors
@@ -196,7 +199,7 @@ impl GlobalHost {
         node: &Node,
         name: &Term,
         message: Term,
-    ) -> Result<(), GlobalHostError> {
+    ) -> Result<Pid, GlobalHostError> {
         let mut sub = node.substrate().await;
         self.core.send(&mut sub, name, message)
     }

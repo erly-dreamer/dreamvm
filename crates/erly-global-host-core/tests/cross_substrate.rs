@@ -163,6 +163,29 @@ fn remote_pid_skips_liveness_gate_over_foreign_substrate() {
     );
 }
 
+/// OTP `global:send/2` returns the pid it delivered to (`global.erl:362-373`:
+/// `Pid ! Msg, Pid`), never `ok`. The host returns the same pid it resolved, so
+/// a caller does not have to re-run `whereis_name` after the send to learn who
+/// received the message.
+#[test]
+fn send_returns_the_resolved_pid() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("svc"), pid.clone(), &stub)
+        .expect("register over the foreign substrate");
+
+    assert_eq!(
+        global
+            .send(&mut stub, &name("svc"), name("ping"))
+            .expect("send to the registered local pid"),
+        pid,
+        "send returns the pid it resolved, matching OTP global:send/2"
+    );
+}
+
 /// `send` to an unknown name surfaces `NotRegistered` over the foreign substrate,
 /// exactly as on the concrete `Node`.
 #[test]

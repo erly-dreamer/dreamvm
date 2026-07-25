@@ -87,13 +87,15 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   substrate's `is_process_alive`; dead local pids return `None` even if
   still in the registry. Remote pids are returned as-is. Returns `None` if
   the name is not registered.
-- `send<S: NodeSubstrate>(substrate: &mut S, name: &Term, message: Term) -> Result<(), GlobalHostError<S::Error>>`
-  -- send a message to the pid registered under `name`. Routes local vs
-  remote via the substrate's `is_local_pid`. Returns `NotRegistered` if the
-  name is absent OR its registered local pid is dead, mirroring OTP
-  `send/2` exiting `{badarg, ...}` when `whereis_name/1` returns
-  `undefined` (`global.erl:360-373`); we do not silently route to a dead
-  pid.
+- `send<S: NodeSubstrate>(substrate: &mut S, name: &Term, message: Term) -> Result<Pid, GlobalHostError<S::Error>>`
+  -- send a message to the pid registered under `name`, returning the pid it
+  was delivered to. Routes local vs remote via the substrate's
+  `is_local_pid`. The returned pid matches OTP `global:send/2`, which ends
+  `Pid ! Msg, Pid` (`global.erl:362-373`), so a caller never re-runs
+  `whereis_name` after the send to learn the recipient. Returns
+  `NotRegistered` if the name is absent OR its registered local pid is dead,
+  mirroring OTP `send/2` exiting `{badarg, ...}` when `whereis_name/1`
+  returns `undefined`; we do not silently route to a dead pid.
 - `registered_names() -> Vec<Term>` -- all locally-registered names (raw
   keys, including any whose local pid has since died).
 - `registered_count() -> usize` -- number of registered names (raw count).
@@ -230,11 +232,12 @@ local registry; no shared state, no thread-ownership model.
   pid.
 - Idempotent `unregister_name` matching `global:unregister_name/1`
   (`global.erl:484-500`).
-- Local/remote `send` routing via `is_local_pid`.
+- Local/remote `send` routing via `is_local_pid`, returning the recipient pid
+  as OTP `global:send/2` does (`global.erl:362-373`).
 - `global_multi_name_action = allow` escape hatch via
   `new_allowing_multi_name`.
 - `GlobalHostError<E>` generic over substrate error.
-- 7-test cross-substrate suite over `StubSubstrate`
+- 8-test cross-substrate suite over `StubSubstrate`
   (`tests/cross_substrate.rs`).
 
 ---
